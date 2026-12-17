@@ -1,6 +1,4 @@
 //! Shared private-file input for canonical sponsored-agent credentials.
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
 const TOKEN_BYTES: usize = 72;
@@ -21,22 +19,6 @@ fn validate(bytes: &[u8]) -> Result<&[u8], String> {
     Ok(bytes)
 }
 
-fn metadata(metadata: &fs::Metadata) -> Result<(), String> {
-    if !metadata.is_file() || metadata.len() > (TOKEN_BYTES + 1) as u64 {
-        return Err("agent token must be a bounded regular file, not a symlink or device".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(
-                "agent token file must have no group/world permissions (use chmod 600)".into(),
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Read one bounded private credential file. The optional final LF is removed.
 /// Error messages never contain file contents or bearer bytes.
 ///
@@ -47,21 +29,79 @@ fn metadata(metadata: &fs::Metadata) -> Result<(), String> {
 /// Refuses symlinks, non-regular or oversized files, group/world access on Unix,
 /// malformed tokens, or failed filesystem reads.
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
-    // The command requires a stable operator-controlled file. Neither following
-    // symlinks nor accepting an oversized file is part of that profile.
-    metadata(
-        &fs::symlink_metadata(path)
-            .map_err(|error| format!("cannot inspect token file: {error}"))?,
+    // Open with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, verify stable inode and
+    // private 0600 permissions before reading, and cap allocation strictly at
+    // TOKEN_BYTES + 1.
+    let bytes = fgit_node::bounded_file::read_private_regular_bytes(
+        path,
+        TOKEN_BYTES + 1,
+        "agent token file",
     )?;
-    let file = File::open(path).map_err(|error| format!("cannot open token file: {error}"))?;
-    metadata(
-        &file
-            .metadata()
-            .map_err(|error| format!("cannot inspect opened token: {error}"))?,
-    )?;
-    let mut bytes = Vec::with_capacity(TOKEN_BYTES + 2);
-    file.take((TOKEN_BYTES + 2) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read token file: {error}"))?;
     Ok(validate(&bytes)?.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_enforces_private_mode_symlink_size_and_format_bounds() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "fgit-agent-token-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let valid_token = format!("fgagent_{}", "a".repeat(64));
+        let valid_path = dir.join("valid.token");
+        fs::write(&valid_path, format!("{valid_token}\n")).expect("write valid token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+        assert_eq!(
+            read(&valid_path).expect("valid 0600 token"),
+            valid_token.as_bytes()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let world_path = dir.join("world.token");
+            fs::write(&world_path, &valid_token).expect("write world token");
+            fs::set_permissions(&world_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            assert!(
+                read(&world_path).is_err(),
+                "0644 token file must be refused"
+            );
+
+            let link_path = dir.join("link.token");
+            symlink(&valid_path, &link_path).expect("create symlink");
+            assert!(
+                read(&link_path).is_err(),
+                "symlink token file must be refused"
+            );
+        }
+
+        let oversized_path = dir.join("oversized.token");
+        fs::write(&oversized_path, format!("{valid_token}\n\n")).expect("write oversized");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+        }
+        assert!(
+            read(&oversized_path).is_err(),
+            "oversized token file must be refused"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1220,48 +1220,15 @@ const MAX_DISCOVERY_CREDENTIALS_BYTES: usize = 64 * 1024;
 fn read_repo_ids_from_credentials_header(
     creds_path: &Path,
 ) -> Result<(TenantId, RepositoryId), PlacementRefusal> {
-    use std::io::Read as _;
-
-    let meta = fs::symlink_metadata(creds_path).map_err(|e| {
-        PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: format!("cannot inspect credentials file: {e}"),
-        }
+    let buf = fgit_node::bounded_file::read_regular_bytes(
+        creds_path,
+        MAX_DISCOVERY_CREDENTIALS_BYTES,
+        "credentials file",
+    )
+    .map_err(|detail| PlacementRefusal::CanonicalDiscoveryFailed {
+        path: creds_path.to_path_buf(),
+        detail,
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: "credentials file must be a regular non-symlink file".to_owned(),
-        });
-    }
-    if meta.len() > MAX_DISCOVERY_CREDENTIALS_BYTES as u64 {
-        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: format!(
-                "credentials file exceeds {MAX_DISCOVERY_CREDENTIALS_BYTES} byte limit"
-            ),
-        });
-    }
-    let file =
-        fs::File::open(creds_path).map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: format!("cannot open credentials file: {e}"),
-        })?;
-    let mut buf = Vec::new();
-    file.take((MAX_DISCOVERY_CREDENTIALS_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: format!("cannot read credentials header: {e}"),
-        })?;
-    if buf.len() > MAX_DISCOVERY_CREDENTIALS_BYTES {
-        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
-            path: creds_path.to_path_buf(),
-            detail: format!(
-                "credentials file exceeds {MAX_DISCOVERY_CREDENTIALS_BYTES} byte limit"
-            ),
-        });
-    }
     let raw =
         std::str::from_utf8(&buf).map_err(|_| PlacementRefusal::CanonicalDiscoveryFailed {
             path: creds_path.to_path_buf(),

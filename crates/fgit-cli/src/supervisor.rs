@@ -219,8 +219,7 @@ fn run_plan(args: &[String]) -> Result<u8, String> {
         idx += 1;
     }
     let path = spec_path.ok_or("--spec is required")?;
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read spec {}: {e}", path.display()))?;
+    let text = runtime::read_bounded_spec_file(&path)?;
     let mut spec = SupervisorSpec::parse_text(&text).map_err(|e| e.to_string())?;
     if let Some(cap) = max_shared_override {
         spec.max_routes_per_shared_listener = cap;
