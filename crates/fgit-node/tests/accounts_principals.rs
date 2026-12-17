@@ -2389,7 +2389,7 @@ fn read_only_collaborator_pat_is_attenuated_to_read_only_while_active_owner_reta
     };
 
     let temp = TempDir::new("pat-ro-collab").unwrap();
-    let node = init_serving_node(temp.path(), TENANT, REPO_A);
+    let node = init_serving_node(temp.path(), REPO_A);
     let req = node.request_context();
     let limits = AdmissionLimits::default();
     let now = 1_700_000_000_u64;

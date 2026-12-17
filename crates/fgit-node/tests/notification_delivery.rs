@@ -703,7 +703,7 @@ fn notification_selection_preflights_then_defers_every_unscheduled_member() {
     let mut invalid = route(1);
     invalid.retry_schedule.initial_delay = Duration::from_nanos(1_000_002);
     assert!(store.register(invalid.clone()).is_err());
-    invalid.retry_schedule.max_delay = Duration::from_secs(86_400) + Duration::from_nanos(1);
+    invalid.retry_schedule.max_delay = Duration::from_hours(24) + Duration::from_nanos(1);
     assert!(store.register(invalid).is_err());
     let reopened = node.notification_route_store().unwrap().list().unwrap();
     assert_eq!(reopened, persisted);

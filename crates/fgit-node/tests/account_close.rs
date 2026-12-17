@@ -1738,16 +1738,18 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
         alice_ssh_hex.as_bytes(),
         alice_pat_sha_hex.as_bytes(),
     ];
-    let scan_roots: Vec<&Path> = vec![
-        fx.repo_storage.as_path(),
-        ext_idx.as_path(),
-        ext_cache.as_path(),
-        http_creds_file.as_path(),
-        ssh_keys_file.as_path(),
-    ];
-
     // Pre-deletion scan MUST find our planted markers (proving the scanner works!).
-    let before_scan = scan_paths_for_markers(&scan_roots, &all_markers).unwrap();
+    let before_scan = scan_paths_for_markers(
+        &[
+            fx.repo_storage.as_path(),
+            ext_idx.as_path(),
+            ext_cache.as_path(),
+            http_creds_file.as_path(),
+            ssh_keys_file.as_path(),
+        ],
+        &all_markers,
+    )
+    .unwrap();
     assert!(
         before_scan.marker_hits >= 11,
         "expected >= 11 pre-deletion marker hits, got {}",
@@ -1804,17 +1806,17 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
 
     let receipt_path = work.path().join("deletion-receipt.json");
     let mut opts = AccountDeletionOptions::new(del_date);
-    opts.external_index_dirs.push(ext_idx.clone());
-    opts.external_cache_dirs.push(ext_cache.clone());
+    opts.external_index_dirs.push(ext_idx);
+    opts.external_cache_dirs.push(ext_cache);
     opts.http_credential_targets
         .push(HttpCredentialRegenTarget {
-            path: http_creds_file.clone(),
+            path: http_creds_file,
             target_tenant: TENANT,
             target_repository: REPO_A,
             target_incarnation: fx.repo_incarnation,
         });
     opts.ssh_deploy_key_targets.push(SshKeyRegenTarget {
-        path: ssh_keys_file.clone(),
+        path: ssh_keys_file,
         target_repository: REPO_A,
     });
     opts.receipt_out = Some(receipt_path.clone());
@@ -1834,7 +1836,14 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
     assert!(receipt_path.is_file());
 
     // Post-deletion raw byte scan across EVERY surface MUST find ZERO planted markers!
-    let after_scan = scan_paths_for_markers(&scan_roots, &all_markers).unwrap();
+    let post_scan_roots: Vec<&Path> = vec![
+        fx.repo_storage.as_path(),
+        opts.external_index_dirs[0].as_path(),
+        opts.external_cache_dirs[0].as_path(),
+        opts.http_credential_targets[0].path.as_path(),
+        opts.ssh_deploy_key_targets[0].path.as_path(),
+    ];
+    let after_scan = scan_paths_for_markers(&post_scan_roots, &all_markers).unwrap();
     assert_eq!(
         after_scan.marker_hits, 0,
         "zero planted markers may survive deletion; matched files: {:?}",

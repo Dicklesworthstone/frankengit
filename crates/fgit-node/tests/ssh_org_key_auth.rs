@@ -975,7 +975,7 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
     );
 
     // Assign REPO_SHARED (private by default) and public_repo (explicitly public) to acme.
-    assign_repo_owner(
+    assign_owner(
         &id_node,
         REPO_SHARED,
         1,
@@ -983,7 +983,7 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
         "acme/secret.git",
         "own-priv",
     );
-    assign_repo_owner(
+    assign_owner(
         &id_node,
         public_repo,
         1,

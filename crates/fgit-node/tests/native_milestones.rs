@@ -112,7 +112,7 @@ fn issue_open(number: u64) -> IssueCommand {
         },
     )
 }
-fn assignment(number: u64, version: u64, target: u64, target_version: u64) -> IssueCommand {
+const fn assignment(number: u64, version: u64, target: u64, target_version: u64) -> IssueCommand {
     issue(
         number,
         version,

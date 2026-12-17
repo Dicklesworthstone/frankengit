@@ -182,14 +182,15 @@ fn fixture(root: &Path, format: GitHashAlgorithm, mode: u8) -> Fixture {
         (b"selected", 0o100755, selected),
         (b"target", 0o100644, target_only),
     ]);
-    let target_tree = put(
-        GitObjectKind::Tree,
-        &match mode {
+    let target_tree_owned;
+    let target_tree_bytes: &[u8] = if mode == 2 {
+        &expected_tree
+    } else {
+        target_tree_owned = match mode {
             1 => tree(&[
                 (b"keep", 0o100644, keep),
                 (b"selected", 0o100755, target_only),
             ]),
-            2 => expected_tree.clone(),
             4 => tree(&[
                 (b"keep", 0o100644, keep),
                 (b"later", 0o100644, target_only),
@@ -199,8 +200,10 @@ fn fixture(root: &Path, format: GitHashAlgorithm, mode: u8) -> Fixture {
                 (b"keep", 0o100644, keep),
                 (b"target", 0o100644, target_only),
             ]),
-        },
-    );
+        };
+        &target_tree_owned
+    };
+    let target_tree = put(GitObjectKind::Tree, target_tree_bytes);
     let base = put(GitObjectKind::Commit, &commit(base_tree, &[], "base\n"));
     let target = put(
         GitObjectKind::Commit,
