@@ -32,8 +32,9 @@ use fgit_node::org_impact::{
     resume_org_impact_from_storage,
 };
 use fgit_node::{
-    AttachReleaseAssetInput, BundleRefMapping, CreateReleaseInput, LocalGitFetchUpdatePolicy,
-    LoopbackReceiveSession, NodeConfig, OneNode,
+    AttachReleaseAssetInput, BundleRefMapping, CreateReleaseInput, DeprovisionPrincipalRequest,
+    LocalGitFetchUpdatePolicy, LoopbackReceiveSession, NodeConfig, OneNode,
+    PrincipalDeprovisionRefusal,
 };
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
@@ -1370,4 +1371,166 @@ fn live_onenode_respects_canonical_head_target_and_blocks_closing_principal() {
             .iter()
             .any(|b| b.repository_id == trunk_repo && b.head_oid == trunk_commit)
     );
+}
+
+#[test]
+fn live_onenode_blocks_deprovisioned_principal_including_sole_org_owner() {
+    let org = LiveOrgFixture::build("deprov-sole-owner", true);
+    let owner_cfg = org.config_for(OWNER);
+    let analyst_cfg = org.config_for(ANALYST);
+    let seed_v2 = ImpactNodeKey::SourceCommit {
+        repo: PRODUCER_REPO,
+        oid: org.producer_v2_commit,
+    };
+
+    // 1. Permitted twin before deprovisioning: Active sole org OWNER pauses a
+    //    live checkpoint and completes a full query cleanly.
+    let paused = execute_org_impact_from_storage(
+        &owner_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: Some(1),
+        },
+    )
+    .expect("Active OWNER must pause cleanly before deprovisioning");
+    let NodeOrgImpactOutcome::Paused { bundle, .. } = paused else {
+        panic!("expected Paused for Active OWNER");
+    };
+    let cp_bytes = bundle.encode_bytes().expect("encode owner checkpoint");
+
+    // 2. Deprovision OWNER via canonical `deprovision_principal_in`. Because
+    //    OWNER is the sole organisation owner, `OrganisationAction::RemoveMember`
+    //    records a ContainmentFailure leaving OWNER inside `org.members`, while
+    //    `PrincipalLifecycle(OWNER)` commits `Deprovisioned` and OWNER's account
+    //    remains `AccountLifecycleState::Active`.
+    {
+        let id_node = open_serving_node(
+            org.identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        let err = id_node
+            .runtime()
+            .block_on(id_node.deprovision_principal_in(
+                &ireq,
+                &op_session(OWNER, "deprovision-sole-org-owner"),
+                &DeprovisionPrincipalRequest {
+                    target_principal: OWNER,
+                    reason: "emergency sole-owner offboarding".to_owned(),
+                    http_credentials_files: Vec::new(),
+                    ssh_deploy_keys_files: Vec::new(),
+                    target_repositories: Vec::new(),
+                },
+                AdmissionLimits::default(),
+            ))
+            .expect_err("sole org owner deprovision must record ContainmentFailure");
+        assert!(
+            matches!(err, PrincipalDeprovisionRefusal::ContainmentFailure(_)),
+            "expected ContainmentFailure for sole org owner, got {err:?}"
+        );
+        id_node.shutdown().expect("shutdown identity node");
+    }
+
+    // 3. Pre-deprovision checkpoint MUST fail closed with PolicySnapshotChanged.
+    let resume_err = resume_org_impact_from_storage(&owner_cfg, &cp_bytes, 1024).unwrap_err();
+    assert!(
+        matches!(
+            resume_err,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::SnapshotInvalidated(
+                InvalidationReason::PolicySnapshotChanged { .. }
+            ))
+        ),
+        "expected PolicySnapshotChanged after OWNER deprovisioning, got {resume_err:?}"
+    );
+
+    // 4. Fresh org_impact query by deprovisioned OWNER MUST fail closed with
+    //    EmptySnapshotVector (zero repo or secret disclosure) even though OWNER
+    //    remains in `org.members` and has an `Active` AccountLifecycleState.
+    let deprov_err = execute_org_impact_from_storage(
+        &owner_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect_err("deprovisioned sole org owner must fail closed with EmptySnapshotVector");
+    assert!(
+        matches!(
+            deprov_err,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::EmptySnapshotVector)
+        ),
+        "expected EmptySnapshotVector for deprovisioned OWNER, got {deprov_err:?}"
+    );
+
+    // 5. Paired permitted twin: non-deprovisioned active org member ANALYST
+    //    still queries the exact same live org storage cleanly.
+    let analyst_out = execute_org_impact_from_storage(
+        &analyst_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect("Active ANALYST must still query the live org");
+    assert!(matches!(
+        analyst_out,
+        NodeOrgImpactOutcome::Completed {
+            outcome: OrgImpactExecutionOutcome::Explained(_),
+            ..
+        }
+    ));
+
+    // 6. After membership-only reactivation, OWNER regains fresh query access
+    //    while the pre-deprovisioning checkpoint STILL fails closed because the
+    //    lifecycle stream version advanced.
+    {
+        let id_node = open_serving_node(
+            org.identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        id_node
+            .runtime()
+            .block_on(id_node.reactivate_principal_in(
+                &ireq,
+                &op_session(OWNER, "reactivate-sole-org-owner"),
+                OWNER,
+                "owner restored after incident".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .expect("reactivate OWNER");
+        id_node.shutdown().expect("shutdown identity node");
+    }
+    let replay_after_reactivate =
+        resume_org_impact_from_storage(&owner_cfg, &cp_bytes, 1024).unwrap_err();
+    assert!(
+        matches!(
+            replay_after_reactivate,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::SnapshotInvalidated(
+                InvalidationReason::PolicySnapshotChanged { .. }
+            ))
+        ),
+        "pre-deprovision checkpoint must remain invalidated after reactivation, got {replay_after_reactivate:?}"
+    );
+    let restored_out = execute_org_impact_from_storage(
+        &owner_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2,
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect("reactivated OWNER must be able to run a fresh org_impact query");
+    assert!(matches!(
+        restored_out,
+        NodeOrgImpactOutcome::Completed {
+            outcome: OrgImpactExecutionOutcome::Explained(_),
+            ..
+        }
+    ));
 }

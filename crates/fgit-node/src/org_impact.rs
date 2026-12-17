@@ -41,6 +41,7 @@ use fgit_crypto::{
 };
 use fgit_forge::aggregate::OrganisationNumber;
 use fgit_forge::event::account::AccountLifecycleState;
+use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
 use fgit_forge::event::repository_access::{
     AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryVisibility,
     evaluate_repository_access,
@@ -598,17 +599,39 @@ fn evaluate_canonical_authorization(
             .iter()
             .map(|account| (account.number, account))
             .collect();
+        let principal_lifecycle = identity_node
+            .runtime()
+            .block_on(
+                fgit_admission::merge::native::principal_lifecycle::read_snapshot_at(
+                    &identity_node.authority,
+                    req.authority(),
+                    &basis,
+                    config.principal,
+                    &cancelled,
+                ),
+            )
+            .map_err(|err| {
+                NodeOrgImpactRefusal::Authority(format!("read principal lifecycle: {err}"))
+            })?;
+        let principal_deprovisioned = principal_lifecycle
+            .as_ref()
+            .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
+        let principal_lifecycle_version = principal_lifecycle
+            .as_ref()
+            .map_or(0_u64, |snap| snap.version.get());
         let principal_account_allows_read = principal_account
             .is_none_or(|account| account_lifecycle_allows_read(&account.lifecycle));
-        let is_active_org_member =
-            org.members.contains_key(&config.principal) && principal_account_allows_read;
+        let is_active_org_member = org.members.contains_key(&config.principal)
+            && principal_account_allows_read
+            && !principal_deprovisioned;
 
         // Policy snapshot & epoch incorporate ONLY canonical ownership/access
         // records for repositories this principal is authorized to read.
         // Denied repositories contribute ZERO bytes, guaranteeing zero-leak
         // authorization non-interference while still invalidating checkpoints
         // whenever any previously authorized repo is revoked or mutated, or
-        // when the requesting principal's account transitions to Closing/Deleted.
+        // when the requesting principal's account transitions to Closing/Deleted
+        // or their canonical lifecycle transitions through Deprovisioned.
         let mut policy_hasher = Sha256Hasher::new();
         DigestHasher::update(
             &mut policy_hasher,
@@ -621,6 +644,10 @@ fn evaluate_canonical_authorization(
         );
         DigestHasher::update(&mut policy_hasher, config.principal.as_bytes());
         DigestHasher::update(&mut policy_hasher, &[u8::from(is_active_org_member)]);
+        DigestHasher::update(
+            &mut policy_hasher,
+            &principal_lifecycle_version.to_be_bytes(),
+        );
 
         let mut policy_epoch_raw: u64 = 1;
         let mut authorized_repos = BTreeSet::new();
