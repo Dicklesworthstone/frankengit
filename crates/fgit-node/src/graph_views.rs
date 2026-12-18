@@ -2719,8 +2719,7 @@ const fn to_git_kind(kind: ObjectType) -> GitObjectKind {
 }
 
 fn parse_oid_hex(format: GitHashAlgorithm, raw_hex: &[u8]) -> Option<GitOid> {
-    let s = std::str::from_utf8(raw_hex).ok()?;
-    GitOid::from_hex(format, s).ok()
+    crate::loose_import::graph::parse_commit_oid_hex(format, raw_hex)
 }
 
 fn parse_oid_raw(format: GitHashAlgorithm, raw_bytes: &[u8]) -> Option<GitOid> {

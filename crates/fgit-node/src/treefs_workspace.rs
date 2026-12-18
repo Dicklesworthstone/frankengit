@@ -503,8 +503,15 @@ impl OneNode {
             let tree = parsed
                 .tree_reference()
                 .ok_or(NodeWorkspaceRefusal::CommitRequired)?;
-            let tree =
-                std::str::from_utf8(tree).map_err(|_| NodeWorkspaceRefusal::CommitRequired)?;
+            let mut tree_lower = [0_u8; 64];
+            if A::HEX_LEN > tree_lower.len() || tree.len() != A::HEX_LEN {
+                return Err(NodeWorkspaceRefusal::CommitRequired);
+            }
+            for (dst, &src) in tree_lower[..A::HEX_LEN].iter_mut().zip(tree.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let tree = std::str::from_utf8(&tree_lower[..A::HEX_LEN])
+                .map_err(|_| NodeWorkspaceRefusal::CommitRequired)?;
             let tree = A::parse_hex(tree).map_err(|_| NodeWorkspaceRefusal::CommitRequired)?;
             let base = BaseView::new(
                 self.repository_id(),

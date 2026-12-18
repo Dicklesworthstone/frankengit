@@ -728,3 +728,264 @@ mod ref_roots;
 
 #[path = "admitted_blob_tests.rs"]
 mod admitted_blob_tests;
+
+fn flip_one_hex_letter(hex: &str) -> String {
+    let mut bytes = hex.as_bytes().to_vec();
+    for byte in &mut bytes {
+        if byte.is_ascii_lowercase() {
+            *byte = byte.to_ascii_uppercase();
+            break;
+        }
+    }
+    String::from_utf8(bytes).expect("ascii hex")
+}
+
+#[test]
+fn uppercase_and_mixed_case_commit_edges_receive_admit_preserve_bytes_and_round_trip() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = ScratchDirectory::new();
+        let mut node = node(format, &scratch);
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let cx = node.request_context();
+        let before = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&cx))
+            .unwrap();
+
+        let blob_a = raw(format, ObjectType::Blob, b"alpha\n".to_vec());
+        let tree_a = tree(format, &[("100644", "a.txt", blob_a.id)]);
+        let parent_a = commit(format, tree_a.id, &[], "parent a");
+
+        let blob_b = raw(format, ObjectType::Blob, b"beta\n".to_vec());
+        let tree_b = tree(format, &[("100644", "b.txt", blob_b.id)]);
+        let parent_b = commit(format, tree_b.id, &[], "parent b");
+
+        let blob_tip = raw(format, ObjectType::Blob, b"merge payload\n".to_vec());
+        let tree_tip = tree(format, &[("100644", "tip.txt", blob_tip.id)]);
+
+        let upper_tree = tree_tip.id.to_string().to_ascii_uppercase();
+        let zero = "0".repeat(2 * format.digest_len());
+        let wrong_domain = "F".repeat(match format {
+            GitHashAlgorithm::Sha1 => 64,
+            GitHashAlgorithm::Sha256 => 40,
+        });
+        let malformed_cases = [
+            format!("tree G{}\n\nmalformed", &upper_tree[1..]),
+            format!("tree {upper_tree}\ntree {}\n\nambiguous", tree_tip.id),
+            format!("tree {upper_tree}\n folded\n\nfolded tree"),
+            format!(
+                "tree {upper_tree}\nparent {}\n folded\n\nfolded parent",
+                parent_a.id.to_string().to_ascii_uppercase()
+            ),
+            "author A <a@example.invalid> 1 +0000\n\nmissing tree".to_owned(),
+            format!("tree {}\n\nshort", &upper_tree[..upper_tree.len() - 1]),
+            format!("tree {upper_tree}A\n\nlong"),
+            format!("tree {wrong_domain}\n\nwrong domain"),
+            format!("tree {zero}\n\nzero tree"),
+            format!("tree {upper_tree}\nparent {zero}\n\nzero parent"),
+        ];
+        for body in malformed_cases {
+            let bad = raw(format, ObjectType::Commit, body.into_bytes());
+            let (bad_pack, bad_receipt) = packed(
+                format,
+                &[
+                    full(&blob_tip),
+                    full(&tree_tip),
+                    full(&parent_a),
+                    full(&bad),
+                ],
+            );
+            let mut req = request(format, &[bad.id]);
+            req.commands[0].ref_name = b"refs/heads/main".to_vec();
+            let validator = node
+                .production_quarantine_validator(
+                    &before,
+                    PackLimits::default(),
+                    ParseLimits {
+                        tree_reference_bytes: format.digest_len(),
+                        ..ParseLimits::default()
+                    },
+                )
+                .unwrap();
+            let mut handoff =
+                ProductionReceiveQuarantineHandoff::new(validator, before.basis().clone());
+            assert_eq!(
+                handoff.handoff_with_deadline(&req, Some(&bad_pack), &bad_receipt, &mut || true),
+                Err(ReceiveError::AuthoritativeRefusal(
+                    RefusalCode::ObjectHeaderInvalid
+                ))
+            );
+            assert!(handoff.into_validated_receive().is_err());
+            assert!(node.read_git_object(bad.id).is_err());
+            assert_eq!(
+                node.runtime()
+                    .block_on(node.materialize_admission_in(&cx))
+                    .unwrap()
+                    .basis(),
+                before.basis(),
+                "refused receive must never move refs or authority basis"
+            );
+        }
+
+        // Permitted receive: uppercase tree + mixed-case ordered parents [parent_a, parent_b].
+        let merge_body = format!(
+            "tree {}\nparent {}\nparent {}\n\
+             author Fixture <fixture@example.invalid> 1700000001 +0000\n\
+             committer Fixture <fixture@example.invalid> 1700000001 +0000\n\n\
+             uppercase and mixed-case receive\n",
+            tree_tip.id.to_string().to_ascii_uppercase(),
+            flip_one_hex_letter(&parent_a.id.to_string()),
+            parent_b.id.to_string().to_ascii_uppercase(),
+        )
+        .into_bytes();
+        let merge = raw(format, ObjectType::Commit, merge_body.clone());
+        let (pack, receipt) = packed(
+            format,
+            &[
+                full(&blob_a),
+                full(&tree_a),
+                full(&parent_a),
+                full(&blob_b),
+                full(&tree_b),
+                full(&parent_b),
+                full(&blob_tip),
+                full(&tree_tip),
+                full(&merge),
+            ],
+        );
+        let mut requested = request(format, &[merge.id]);
+        requested.commands[0].ref_name = b"refs/heads/main".to_vec();
+        let validator = node
+            .production_quarantine_validator(
+                &before,
+                PackLimits::default(),
+                ParseLimits {
+                    tree_reference_bytes: format.digest_len(),
+                    ..ParseLimits::default()
+                },
+            )
+            .unwrap();
+        let mut handoff =
+            ProductionReceiveQuarantineHandoff::new(validator, before.basis().clone());
+        handoff
+            .handoff_with_deadline(&requested, Some(&pack), &receipt, &mut || true)
+            .unwrap();
+        let validated = handoff.into_validated_receive().unwrap();
+        let session = LoopbackReceiveSession::authenticated(
+            PrincipalId::from_bytes([0x81; 16]),
+            IdempotencyKey::new(b"upper-merge-receive".to_vec()).unwrap(),
+        );
+        let result = node
+            .runtime()
+            .block_on(node.admit_basis_bound_loopback_receive_durable_in(
+                &cx,
+                &session,
+                &validated,
+                fgit_admission::AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            result.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+
+        let after_merge = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&cx))
+            .unwrap();
+        assert_eq!(
+            after_merge.snapshot().refs[&RefName::try_new(b"refs/heads/main").unwrap()],
+            merge.id
+        );
+        assert_eq!(
+            merge.id.to_string(),
+            merge.id.to_string().to_ascii_lowercase()
+        );
+        assert_eq!(
+            node.read_git_object(merge.id).unwrap().payload(),
+            merge_body.as_slice()
+        );
+
+        // Full authority-selected upload-pack round-trip exercises object_references on the
+        // admitted uppercase/mixed-case commit and proves reachability of every edge.
+        let served = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&cx))
+            .unwrap();
+        assert_eq!(
+            served.closure().closure().objects(),
+            &BTreeSet::from([
+                blob_a.id,
+                tree_a.id,
+                parent_a.id,
+                blob_b.id,
+                tree_b.id,
+                parent_b.id,
+                blob_tip.id,
+                tree_tip.id,
+                merge.id,
+            ])
+        );
+        assert!(served.into_bytes().unwrap().starts_with(b"PACK"));
+
+        // Follow-up fast-forward receive referencing `merge.id` via an uppercase parent header.
+        let child_body = format!(
+            "tree {}\nparent {}\n\
+             author Fixture <fixture@example.invalid> 1700000002 +0000\n\
+             committer Fixture <fixture@example.invalid> 1700000002 +0000\n\n\
+             fast-forward over uppercase parent\n",
+            flip_one_hex_letter(&tree_tip.id.to_string()),
+            merge.id.to_string().to_ascii_uppercase(),
+        )
+        .into_bytes();
+        let child = raw(format, ObjectType::Commit, child_body.clone());
+        let (ff_pack, ff_receipt) = packed(format, &[full(&child)]);
+        let mut ff_request = request(format, &[child.id]);
+        ff_request.commands[0].ref_name = b"refs/heads/main".to_vec();
+        ff_request.commands[0].old = merge.id;
+        let ff_validator = node
+            .production_quarantine_validator(
+                &after_merge,
+                PackLimits::default(),
+                ParseLimits {
+                    tree_reference_bytes: format.digest_len(),
+                    ..ParseLimits::default()
+                },
+            )
+            .unwrap();
+        let mut ff_handoff =
+            ProductionReceiveQuarantineHandoff::new(ff_validator, after_merge.basis().clone());
+        ff_handoff
+            .handoff_with_deadline(&ff_request, Some(&ff_pack), &ff_receipt, &mut || true)
+            .unwrap();
+        let ff_validated = ff_handoff.into_validated_receive().unwrap();
+        let ff_session = LoopbackReceiveSession::authenticated(
+            PrincipalId::from_bytes([0x81; 16]),
+            IdempotencyKey::new(b"upper-child-ff".to_vec()).unwrap(),
+        );
+        let ff_result = node
+            .runtime()
+            .block_on(node.admit_basis_bound_loopback_receive_durable_in(
+                &cx,
+                &ff_session,
+                &ff_validated,
+                fgit_admission::AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            ff_result.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(
+            node.read_git_object(child.id).unwrap().payload(),
+            child_body.as_slice()
+        );
+        let served_ff = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&cx))
+            .unwrap();
+        assert!(served_ff.closure().closure().objects().contains(&child.id));
+        assert!(served_ff.closure().closure().objects().contains(&merge.id));
+        node.shutdown().unwrap();
+    }
+}

@@ -1302,11 +1302,8 @@ fn read_committed_dependency_manifest(
     let Some(tree_hex) = commit.tree_reference() else {
         return Ok(None);
     };
-    let tree_str = std::str::from_utf8(tree_hex)
-        .map_err(|_| NodeOrgImpactRefusal::Authority("non-UTF8 commit tree OID".to_owned()))?;
-    let root_tree_oid = GitOid::from_hex(format, tree_str.trim()).map_err(|err| {
-        NodeOrgImpactRefusal::Authority(format!("invalid commit tree OID: {err}"))
-    })?;
+    let root_tree_oid = crate::loose_import::graph::parse_commit_oid_hex(format, tree_hex)
+        .ok_or_else(|| NodeOrgImpactRefusal::Authority("invalid commit tree OID".to_owned()))?;
 
     let Some(fg_dir_oid) = find_tree_entry(
         source,

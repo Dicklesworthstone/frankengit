@@ -206,7 +206,15 @@ impl<S: HistorySource> Walker<'_, S> {
             }
             reference_header = false;
             let oid = |bytes: &[u8]| {
-                std::str::from_utf8(bytes)
+                let hex_len = self.format.digest_len() * 2;
+                let mut lower = [0_u8; 64];
+                if hex_len > lower.len() || bytes.len() != hex_len {
+                    return Err(HistoryError::InvalidObject(id));
+                }
+                for (dst, &src) in lower[..hex_len].iter_mut().zip(bytes.iter()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&lower[..hex_len])
                     .ok()
                     .and_then(|value| GitOid::from_hex(self.format, value).ok())
                     .ok_or(HistoryError::InvalidObject(id))

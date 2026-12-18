@@ -656,10 +656,62 @@ pub(crate) fn oid_from_hex_bytes(
     format: GitHashAlgorithm,
     raw: &[u8],
 ) -> Result<GitOid, PorcelainError> {
-    let text = std::str::from_utf8(raw).map_err(|_| PorcelainError::InvalidOid {
+    let hex_len = format.digest_len() * 2;
+    let mut lower = [0_u8; 64];
+    if hex_len > lower.len() || raw.len() != hex_len {
+        return Err(PorcelainError::InvalidOid {
+            detail: format!("expected {hex_len} hex bytes, observed {}", raw.len()),
+        });
+    }
+    for (dst, &src) in lower[..hex_len].iter_mut().zip(raw.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let text = std::str::from_utf8(&lower[..hex_len]).map_err(|_| PorcelainError::InvalidOid {
         detail: "non-UTF8 hex object ID".to_owned(),
     })?;
-    GitOid::from_hex(format, text.trim()).map_err(|err| PorcelainError::InvalidOid {
+    GitOid::from_hex(format, text).map_err(|err| PorcelainError::InvalidOid {
         detail: err.to_string(),
     })
+}
+
+#[cfg(test)]
+mod oid_hex_tests {
+    use super::{GitHashAlgorithm, GitOid, PorcelainError, oid_from_hex_bytes};
+
+    #[test]
+    fn commit_header_hex_accepts_upper_and_mixed_case_and_refuses_whitespace_or_wrong_width() {
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let len = format.digest_len() * 2;
+            let lower = "de09".repeat(len / 4);
+            let upper = lower.to_ascii_uppercase();
+            let mixed = format!("D{}", &lower[1..]);
+            let expected = GitOid::from_hex(format, &lower).unwrap();
+
+            assert_eq!(
+                oid_from_hex_bytes(format, lower.as_bytes()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                oid_from_hex_bytes(format, upper.as_bytes()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                oid_from_hex_bytes(format, mixed.as_bytes()).unwrap(),
+                expected
+            );
+
+            for bad in [
+                lower[..len - 1].to_owned(),
+                format!("{lower}a"),
+                format!("G{}", &upper[1..]),
+                format!(" {lower}"),
+                format!("{lower}\n"),
+            ] {
+                assert!(matches!(
+                    oid_from_hex_bytes(format, bad.as_bytes()),
+                    Err(PorcelainError::InvalidOid { .. })
+                ));
+            }
+        }
+    }
 }

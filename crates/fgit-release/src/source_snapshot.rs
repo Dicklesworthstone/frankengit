@@ -90,10 +90,18 @@ impl GitObjectTreeAssembler {
             &store.parse_limits,
         )
         .map_err(|_| SourceSnapshotRefusal::ObjectRejected { oid: commit })?;
-        let tree_text = parsed
+        let tree_hex = parsed
             .tree_reference()
             .ok_or(SourceSnapshotRefusal::CommitMissingTree { commit })?;
-        let tree_text = std::str::from_utf8(tree_text)
+        let hex_len = store.format.digest_len() * 2;
+        let mut lower = [0_u8; 64];
+        if hex_len > lower.len() || tree_hex.len() != hex_len {
+            return Err(SourceSnapshotRefusal::CommitTreeReferenceMalformed { commit });
+        }
+        for (dst, &src) in lower[..hex_len].iter_mut().zip(tree_hex.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let tree_text = std::str::from_utf8(&lower[..hex_len])
             .map_err(|_| SourceSnapshotRefusal::CommitTreeReferenceMalformed { commit })?;
         let tree = GitOid::from_hex(store.format, tree_text)
             .map_err(|_| SourceSnapshotRefusal::CommitTreeReferenceMalformed { commit })?;

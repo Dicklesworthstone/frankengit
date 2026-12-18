@@ -763,3 +763,237 @@ fn identified_custody_reads_validate_like_hashed_reads_and_mismatches_still_refu
         ));
     }
 }
+
+fn flip_single_hex_letter(hex: &str) -> String {
+    let mut bytes = hex.as_bytes().to_vec();
+    for byte in &mut bytes {
+        if byte.is_ascii_lowercase() {
+            *byte = byte.to_ascii_uppercase();
+            break;
+        }
+    }
+    String::from_utf8(bytes).expect("ascii hex")
+}
+
+#[test]
+fn uppercase_and_mixed_case_commit_edges_import_preserve_bytes_and_refuse_malformed_twins() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for packed in [false, true] {
+            for mode in ["lower", "upper", "tree_upper", "parent_upper", "mixed"] {
+                let scratch = Scratch::new();
+                let mut objects = Objects::default();
+                let blob_a = objects.put(format, ObjectType::Blob, b"parent a payload\n".to_vec());
+                let tree_a = objects.tree(format, "100644", blob_a);
+                let parent_a = objects.commit(format, tree_a, &[], "first parent");
+                let blob_b = objects.put(format, ObjectType::Blob, b"parent b payload\n".to_vec());
+                let tree_b = objects.tree(format, "100644", blob_b);
+                let parent_b = objects.commit(format, tree_b, &[], "second parent");
+                let blob_tip = objects.put(format, ObjectType::Blob, b"preserved tip\n".to_vec());
+                let tree_tip = objects.tree(format, "100644", blob_tip);
+
+                let tree_hex = tree_tip.to_string();
+                let parent_a_hex = parent_a.to_string();
+                let parent_b_hex = parent_b.to_string();
+                let (tree_field, pa_field, pb_field) = match mode {
+                    "lower" => (tree_hex.clone(), parent_a_hex.clone(), parent_b_hex.clone()),
+                    "upper" => (
+                        tree_hex.to_ascii_uppercase(),
+                        parent_a_hex.to_ascii_uppercase(),
+                        parent_b_hex.to_ascii_uppercase(),
+                    ),
+                    "tree_upper" => (
+                        tree_hex.to_ascii_uppercase(),
+                        parent_a_hex.clone(),
+                        parent_b_hex.clone(),
+                    ),
+                    "parent_upper" => (
+                        tree_hex.clone(),
+                        parent_a_hex.to_ascii_uppercase(),
+                        parent_b_hex.to_ascii_uppercase(),
+                    ),
+                    _ => (
+                        flip_single_hex_letter(&tree_hex),
+                        flip_single_hex_letter(&parent_a_hex),
+                        parent_b_hex.to_ascii_uppercase(),
+                    ),
+                };
+                let raw_body = format!(
+                    "tree {tree_field}\nparent {pa_field}\nparent {pb_field}\n\
+                     author Fixture <fixture@example.invalid> 1700000001 +0000\n\
+                     committer Fixture <fixture@example.invalid> 1700000001 +0000\n\n\
+                     import case {mode}\n"
+                )
+                .into_bytes();
+                let tip = objects.put(format, ObjectType::Commit, raw_body.clone());
+                assert_eq!(
+                    tip.to_string(),
+                    tip.to_string().to_ascii_lowercase(),
+                    "public OID formatting must remain canonical lowercase"
+                );
+
+                // Ordered reference extraction must resolve exact tree and ordered parents.
+                let parsed = parse_object_body(
+                    ObjectType::Commit,
+                    &raw_body,
+                    AcceptanceProfile::GitCompatibleImport,
+                    &limits(format),
+                )
+                .unwrap();
+                let mut edges_left = 16;
+                let mut live = || true;
+                let edges = references(
+                    format,
+                    &parsed,
+                    &raw_body,
+                    &limits(format),
+                    &mut edges_left,
+                    &mut live,
+                )
+                .unwrap();
+                assert_eq!(
+                    edges,
+                    vec![
+                        (tree_tip, ObjectType::Tree),
+                        (parent_a, ObjectType::Commit),
+                        (parent_b, ObjectType::Commit),
+                    ],
+                    "format={format:?} mode={mode}"
+                );
+
+                let path = scratch.0.join("source");
+                source(&path, format, &objects, &[("refs/heads/main", tip)], packed);
+                let mut est_live = || true;
+                let estimate = crate::loose_import::estimate::estimate_local_git_repository(
+                    &path,
+                    &mut est_live,
+                )
+                .unwrap();
+                assert_eq!(
+                    estimate.tip_tree_bytes,
+                    b"preserved tip\n".len() as u64,
+                    "estimate must walk uppercase/mixed-case commit root tree ({format:?}, {mode})"
+                );
+
+                let node = scratch.node(format);
+                let staged = node.stage_loose_git_import(&path).unwrap();
+                assert_eq!(
+                    staged.closure().objects(),
+                    &objects.0.keys().copied().collect(),
+                    "format={format:?} packed={packed} mode={mode}"
+                );
+                let stored = node.read_git_object(tip).unwrap();
+                assert_eq!(
+                    stored.payload(),
+                    raw_body.as_slice(),
+                    "original raw commit bytes must be preserved unchanged ({format:?}, {mode})"
+                );
+                node.shutdown().unwrap();
+            }
+        }
+
+        // Refusal twins: malformed, ambiguous, folded, missing, wrong-width, and zero edges.
+        let zero = "0".repeat(format.digest_len() * 2);
+        let wrong_other_domain = "A".repeat(match format {
+            GitHashAlgorithm::Sha1 => 64,
+            GitHashAlgorithm::Sha256 => 40,
+        });
+        let sample_tree = git_object_id(format, ObjectType::Tree, b"");
+        let upper_tree = sample_tree.to_string().to_ascii_uppercase();
+        let short_hex = &upper_tree[..upper_tree.len() - 1];
+        let long_hex = format!("{upper_tree}A");
+        let non_hex = format!("G{}", &upper_tree[1..]);
+        let padded_hex = format!(" {upper_tree}");
+
+        let invalid_cases: [(&str, String, bool); 11] = [
+            (
+                "malformed_non_hex_tree",
+                format!("tree {non_hex}\n\nmsg"),
+                false,
+            ),
+            (
+                "malformed_padded_tree",
+                format!("tree {padded_hex}\n\nmsg"),
+                false,
+            ),
+            (
+                "ambiguous_duplicate_tree",
+                format!("tree {upper_tree}\ntree {sample_tree}\n\nmsg"),
+                false,
+            ),
+            (
+                "folded_upper_tree",
+                format!("tree {upper_tree}\n continuation\n\nmsg"),
+                false,
+            ),
+            (
+                "folded_upper_parent",
+                format!("tree {upper_tree}\nparent {upper_tree}\n continuation\n\nmsg"),
+                false,
+            ),
+            (
+                "missing_tree",
+                "author A <a@b> 1 +0000\n\nmsg".to_owned(),
+                true,
+            ),
+            (
+                "short_width_tree",
+                format!("tree {short_hex}\n\nmsg"),
+                false,
+            ),
+            ("long_width_tree", format!("tree {long_hex}\n\nmsg"), false),
+            (
+                "cross_domain_width_tree",
+                format!("tree {wrong_other_domain}\n\nmsg"),
+                false,
+            ),
+            ("zero_tree", format!("tree {zero}\n\nmsg"), false),
+            (
+                "zero_parent",
+                format!("tree {upper_tree}\nparent {zero}\n\nmsg"),
+                false,
+            ),
+        ];
+
+        for (label, body, expect_missing_tree) in invalid_cases {
+            let scratch = Scratch::new();
+            let mut objects = Objects::default();
+            let _ = objects.put(format, ObjectType::Tree, Vec::new());
+            let bad = objects.put(format, ObjectType::Commit, body.into_bytes());
+            let path = scratch.0.join("source");
+            source(&path, format, &objects, &[("refs/heads/main", bad)], false);
+            let node = scratch.node(format);
+            let request = node.request_context();
+            let before = node
+                .runtime()
+                .block_on(node.materialize_admission_in(&request))
+                .unwrap();
+            let err = node.stage_loose_git_import(&path).unwrap_err();
+            if expect_missing_tree {
+                assert!(
+                    matches!(err, LooseGitImportRefusal::CommitTreeMissing(id) if id == bad),
+                    "{format:?} {label}: got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        err,
+                        LooseGitImportRefusal::ObjectGraph {
+                            code: RefusalCode::ObjectHeaderInvalid,
+                            ..
+                        }
+                    ),
+                    "{format:?} {label}: got {err:?}"
+                );
+            }
+            assert_unstaged(&node, &objects);
+            assert_eq!(
+                node.runtime()
+                    .block_on(node.materialize_admission_in(&request))
+                    .unwrap()
+                    .basis(),
+                before.basis()
+            );
+            node.shutdown().unwrap();
+        }
+    }
+}

@@ -449,7 +449,16 @@ impl ObjectGraphAudit {
 }
 
 fn native_hex(format: GitHashAlgorithm, bytes: &[u8]) -> Result<GitOid, ObjectError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ObjectError::MalformedObjectReference)?;
+    let hex_len = format.digest_len() * 2;
+    let mut lower = [0_u8; 64];
+    if hex_len > lower.len() || bytes.len() != hex_len {
+        return Err(ObjectError::MalformedObjectReference);
+    }
+    for (dst, &src) in lower[..hex_len].iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let text = std::str::from_utf8(&lower[..hex_len])
+        .map_err(|_| ObjectError::MalformedObjectReference)?;
     GitOid::from_hex(format, text).map_err(|_| ObjectError::MalformedObjectReference)
 }
 fn native_bytes(format: GitHashAlgorithm, bytes: &[u8]) -> Result<GitOid, ObjectError> {

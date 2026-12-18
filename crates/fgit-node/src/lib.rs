@@ -4685,9 +4685,9 @@ impl VerifiedFabricPackSource<'_> {
                     .map_err(|_| PackError::AllocationFailed {
                         requested: parent_count.saturating_add(1),
                     })?;
-                references.push(self.native_reference_from_hex(tree)?);
+                references.push(self.native_commit_reference_from_hex(tree)?);
                 for parent in commit.parent_references() {
-                    references.push(self.native_reference_from_hex(parent)?);
+                    references.push(self.native_commit_reference_from_hex(parent)?);
                 }
                 Ok(references)
             }
@@ -4721,6 +4721,11 @@ impl VerifiedFabricPackSource<'_> {
             },
             ..ParseLimits::default()
         }
+    }
+
+    fn native_commit_reference_from_hex(&self, value: &[u8]) -> Result<GitOid, PackWriteError> {
+        crate::loose_import::graph::parse_commit_oid_hex(self.object_format, value)
+            .ok_or_else(|| PackError::ObjectParse(ObjectError::MalformedObjectReference).into())
     }
 
     fn native_reference_from_hex(&self, value: &[u8]) -> Result<GitOid, PackWriteError> {
@@ -5167,10 +5172,10 @@ impl CeiledFabricSource<'_, '_> {
                 ObjectError::MissingOrDuplicateCommitTree,
             ))
         })?;
-        let tree = self.inner.native_reference_from_hex(tree)?;
+        let tree = self.inner.native_commit_reference_from_hex(tree)?;
         let parents = commit
             .parent_references()
-            .map(|parent| self.inner.native_reference_from_hex(parent))
+            .map(|parent| self.inner.native_commit_reference_from_hex(parent))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some((tree, parents)))
     }

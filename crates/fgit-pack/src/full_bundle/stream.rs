@@ -984,7 +984,15 @@ impl Graph {
 }
 
 fn hex_reference(format: ObjectFormat, bytes: &[u8]) -> Result<ObjectId, FullBundleError> {
-    std::str::from_utf8(bytes)
+    let hex_len = format.digest_len() * 2;
+    let mut lower = [0_u8; 64];
+    if hex_len > lower.len() || bytes.len() != hex_len {
+        return Err(FullBundleError::Invalid("native graph reference"));
+    }
+    for (dst, &src) in lower[..hex_len].iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&lower[..hex_len])
         .ok()
         .and_then(|text| ObjectId::from_hex(format, text).ok())
         .ok_or(FullBundleError::Invalid("native graph reference"))
@@ -1097,5 +1105,38 @@ impl<W: Write + ?Sized> Output<'_, W> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hex_reference_tests {
+    use super::{FullBundleError, ObjectFormat, ObjectId, hex_reference};
+
+    #[test]
+    fn accepts_lower_upper_and_mixed_case_while_refusing_malformed_and_wrong_width() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let len = format.digest_len() * 2;
+            let lower = "ab01".repeat(len / 4);
+            let upper = lower.to_ascii_uppercase();
+            let mixed = format!("A{}", &lower[1..]);
+            let expected = ObjectId::from_hex(format, &lower).unwrap();
+
+            assert_eq!(hex_reference(format, lower.as_bytes()).unwrap(), expected);
+            assert_eq!(hex_reference(format, upper.as_bytes()).unwrap(), expected);
+            assert_eq!(hex_reference(format, mixed.as_bytes()).unwrap(), expected);
+            assert_eq!(expected.to_string(), lower);
+
+            for bad in [
+                lower[..len - 1].to_owned(),
+                format!("{lower}a"),
+                format!("G{}", &upper[1..]),
+                format!(" {upper}"),
+            ] {
+                assert!(matches!(
+                    hex_reference(format, bad.as_bytes()),
+                    Err(FullBundleError::Invalid(_))
+                ));
+            }
+        }
     }
 }

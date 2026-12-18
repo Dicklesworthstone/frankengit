@@ -1046,8 +1046,14 @@ fn checked_agent_commit_tree(
     };
     commit
         .tree_reference()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| GitOid::from_hex(format, text).ok())
+        .and_then(|bytes| match profile {
+            AcceptanceProfile::GitCompatibleImport => {
+                crate::loose_import::graph::parse_commit_oid_hex(format, bytes)
+            }
+            AcceptanceProfile::StrictCreate => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| GitOid::from_hex(format, text).ok()),
+        })
         .ok_or_else(|| invalid("publication commit has no valid tree"))
 }
 

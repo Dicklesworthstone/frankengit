@@ -386,10 +386,8 @@ pub fn references(
                     return Err(RefusalCode::ObjectHeaderInvalid);
                 }
                 charge_edge(edges_left)?;
-                let text = std::str::from_utf8(&header.value)
-                    .map_err(|_| RefusalCode::ObjectHeaderInvalid)?;
-                let id =
-                    GitOid::from_hex(format, text).map_err(|_| RefusalCode::ObjectHeaderInvalid)?;
+                let id = parse_commit_oid_hex(format, &header.value)
+                    .ok_or(RefusalCode::ObjectHeaderInvalid)?;
                 push(&mut edges, id, kind)?;
             }
             if trees != 1 {
@@ -414,6 +412,23 @@ pub fn references(
     }
     checkpoint(deadline)?;
     Ok(edges)
+}
+
+/// Parse a raw Git commit `tree` or `parent` hexadecimal object ID accepting
+/// lowercase, uppercase, or mixed-case ASCII hex (matching pinned Git 2.54.0)
+/// while enforcing exact width, rejecting non-hex/whitespace, and returning a
+/// canonical [`GitOid`] without mutating the original commit bytes.
+pub(crate) fn parse_commit_oid_hex(format: GitHashAlgorithm, raw: &[u8]) -> Option<GitOid> {
+    let hex_len = format.digest_len() * 2;
+    let mut lower = [0_u8; 64];
+    if hex_len > lower.len() || raw.len() != hex_len {
+        return None;
+    }
+    for (dst, &src) in lower[..hex_len].iter_mut().zip(raw.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let text = std::str::from_utf8(&lower[..hex_len]).ok()?;
+    GitOid::from_hex(format, text).ok()
 }
 
 fn checkpoint(deadline: &mut impl Deadline) -> Result<(), RefusalCode> {

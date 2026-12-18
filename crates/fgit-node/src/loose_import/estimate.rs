@@ -872,10 +872,7 @@ fn measure_tip_tree(
     let Some(tree_hex) = commit.tree_reference() else {
         return Ok(TipTreeStats::default());
     };
-    let Ok(tree_str) = std::str::from_utf8(tree_hex) else {
-        return Ok(TipTreeStats::default());
-    };
-    let Ok(root_tree) = GitOid::from_hex(object_format, tree_str) else {
+    let Some(root_tree) = super::graph::parse_commit_oid_hex(object_format, tree_hex) else {
         return Ok(TipTreeStats::default());
     };
 
