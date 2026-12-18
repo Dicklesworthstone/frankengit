@@ -364,6 +364,7 @@ fn check_required_files(root: &Path, report: &mut Report) {
         "registries/claims.tsv",
         "registries/compatibility_tiers.tsv",
         "registries/crate_layers.tsv",
+        "registries/degradation_modes.tsv",
         "registries/dependency_policy.tsv",
         "registries/durable_objects.tsv",
         "registries/evidence_packs.tsv",
@@ -390,6 +391,9 @@ fn check_required_files(root: &Path, report: &mut Report) {
 
 /// How many coordination classes `docs/CALM_AND_OBLIGATIONS.md` section 1 declares.
 const CALM_CLASS_COUNT: usize = 7;
+
+/// How many degradation rows `ARCHITECTURE.md` section 20 declares.
+const DEGRADATION_CLASS_COUNT: usize = 12;
 
 fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
     BTreeMap::from([
@@ -479,6 +483,21 @@ fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "layer",
                 "allowed_dependency_layers",
                 "owner",
+                "status",
+            ][..],
+        ),
+        (
+            "degradation_modes.tsv",
+            &[
+                "id",
+                "failure_class",
+                "architecture_failure",
+                "allowed_service_mode",
+                "forbidden_behavior",
+                "profiles",
+                "owning_subsystem",
+                "owning_bead",
+                "owning_suite",
                 "status",
             ][..],
         ),
@@ -818,6 +837,7 @@ fn check_registries(root: &Path, report: &mut Report) {
     }
     check_evidence_packs(root, report);
     check_attack_matrix(root, report);
+    check_degradation_modes(root, report);
     check_compatibility_tiers(root, report);
     check_artifact_inventory(root, report);
     check_negative_evidence_ledger_parity(root, report);
@@ -1369,6 +1389,282 @@ fn check_attack_matrix(root: &Path, report: &mut Report) {
             report.error(format!(
                 "threat control `{control}` from SECURITY_THREAT_MODEL.md has no mapped attack rows in {display}; \
                  completeness check requires every control to be covered by >= 1 attack row"
+            ));
+        }
+    }
+}
+
+/// Parses the twelve failure labels from `ARCHITECTURE.md` section 20 (`## 20. Degradation matrix`).
+fn architecture_degradation_failures(root: &Path, report: &mut Report) -> BTreeSet<String> {
+    let path = root.join("ARCHITECTURE.md");
+    let display = relative(root, &path);
+    let mut failures = BTreeSet::new();
+    let Ok(text) = fs::read_to_string(&path) else {
+        report.error(format!("cannot read {display}"));
+        return failures;
+    };
+    let mut in_section = false;
+    let mut in_table = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## 20.") {
+            in_section = true;
+            continue;
+        }
+        if in_section && trimmed.starts_with("## ") {
+            break;
+        }
+        if !in_section {
+            continue;
+        }
+        if trimmed.starts_with("| Failure |") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            if !failures.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let Some(first) = trimmed.trim_matches('|').split('|').next() else {
+            continue;
+        };
+        let label = first.trim();
+        if !label.is_empty() && !label.starts_with("---") {
+            failures.insert(label.to_owned());
+        }
+    }
+    if failures.len() != DEGRADATION_CLASS_COUNT {
+        report.error(format!(
+            "expected {DEGRADATION_CLASS_COUNT} failure classes in {display} section 20, parsed {}; \
+             the degradation_modes completeness check would be vacuous",
+            failures.len()
+        ));
+    }
+    failures
+}
+
+/// Normative safety bindings for `registries/degradation_modes.tsv` (`FG-088`).
+/// Tuple layout: `(failure_class, architecture_failure, required_allowed_mode, required_forbidden_behavior)`.
+const NORMATIVE_DEGRADATION_ROWS: [(&str, &str, &str, &str); DEGRADATION_CLASS_COUNT] = [
+    (
+        "authority_unavailable",
+        "Authority unavailable",
+        "verified_snapshot_or_bounded_stale_reads",
+        "canonical_mutation",
+    ),
+    (
+        "cas_loss",
+        "CAS loss",
+        "no_visibility_deterministic_same_seal_retry",
+        "uncommitted_visibility_or_seal_rewrite",
+    ),
+    (
+        "cell_local_disk_lost",
+        "Cell/local disk lost",
+        "rebuild_from_head_and_object_fabric",
+        "canonical_state_loss",
+    ),
+    (
+        "gossip_lost",
+        "Gossip lost",
+        "direct_authority_verification",
+        "unverified_gossip_as_authority",
+    ),
+    (
+        "object_placement_corrupt",
+        "Object placement corrupt",
+        "quarantine_repair_or_refuse_by_durability",
+        "serve_or_admit_corrupt_object",
+    ),
+    (
+        "projection_generation_lost",
+        "Projection/generation lost",
+        "rebuild_from_canonical_with_degraded_freshness",
+        "claim_fresh_generation_or_promote_projection",
+    ),
+    (
+        "atp_unavailable",
+        "ATP unavailable",
+        "fallback_to_ordinary_git_transfer",
+        "drop_objects_or_bypass_closure_verification",
+    ),
+    (
+        "semantic_refinement_unavailable",
+        "Semantic refinement unavailable",
+        "conservative_conflict_or_retry_unchanged_correctness",
+        "silent_edit_drop_or_corrupt_merge",
+    ),
+    (
+        "model_statistical_evidence_unavailable",
+        "Model/statistical evidence unavailable",
+        "deterministic_fallback_policy",
+        "unbacked_statistical_or_adaptive_decision",
+    ),
+    (
+        "runner_compromised",
+        "Runner compromised",
+        "contain_revoke_untrusted_receipts_authority_intact",
+        "admit_compromised_receipt_or_mutate_authority",
+    ),
+    (
+        "release_host_unavailable",
+        "Release host unavailable",
+        "target_incomplete_no_release_manifest",
+        "emit_partial_or_unsigned_release_manifest",
+    ),
+    (
+        "higher_acknowledged_root_unresolved",
+        "Higher acknowledged root unresolved",
+        "fail_closed_no_silent_rollback",
+        "silent_rollback_to_older_root",
+    ),
+];
+
+/// Validates `registries/degradation_modes.tsv` (`frankengit-fg088-degradation-matrix-3rvu`):
+/// - exact 1-to-1 coverage of all twelve `ARCHITECTURE.md` section 20 failure classes;
+/// - typed closed `allowed_service_mode` and `forbidden_behavior` vocabularies with zero
+///   over-permissive rules (e.g. allowing canonical mutation under authority-unavailable);
+/// - both `embedded` and `hosted` deployment profiles covered on every row;
+/// - every row maps to >= 1 existing owning suite file on disk.
+fn check_degradation_modes(root: &Path, report: &mut Report) {
+    let expected_arch_failures = architecture_degradation_failures(root, report);
+    let path = root.join("registries/degradation_modes.tsv");
+    let display = relative(root, &path);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return; // The generic registry gate reports the missing file.
+    };
+
+    let normative: BTreeMap<&str, (&str, &str, &str)> = NORMATIVE_DEGRADATION_ROWS
+        .iter()
+        .map(|(class, arch, allowed, forbidden)| (*class, (*arch, *allowed, *forbidden)))
+        .collect();
+    let known_allowed: BTreeSet<&str> = NORMATIVE_DEGRADATION_ROWS
+        .iter()
+        .map(|(_, _, allowed, _)| *allowed)
+        .collect();
+    let known_forbidden: BTreeSet<&str> = NORMATIVE_DEGRADATION_ROWS
+        .iter()
+        .map(|(_, _, _, forbidden)| *forbidden)
+        .collect();
+
+    let mut covered_arch_failures = BTreeSet::new();
+    let mut seen_classes = BTreeSet::new();
+    let mut in_header = true;
+    for (line_index, line) in text.lines().enumerate() {
+        let line_no = line_index + 1;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if in_header {
+            in_header = false;
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() != 10 {
+            continue; // The generic registry gate reports column count mismatches.
+        }
+        let id = fields[0].trim();
+        let failure_class = fields[1].trim();
+        let arch_failure = fields[2].trim();
+        let allowed_mode = fields[3].trim();
+        let forbidden = fields[4].trim();
+        let profiles = fields[5].trim();
+        let suites = fields[8].trim();
+
+        let id_valid = id
+            .strip_prefix("DEG-")
+            .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+        if !id_valid {
+            report.error(format!(
+                "degradation row at {display}:{line_no} must use `DEG-NNN` identifier, observed `{id}`"
+            ));
+        }
+
+        if !seen_classes.insert(failure_class.to_owned()) {
+            report.error(format!(
+                "duplicate degradation failure_class `{failure_class}` at {display}:{line_no}"
+            ));
+        }
+
+        match normative.get(failure_class) {
+            Some(&(expected_arch, expected_allowed, expected_forbidden)) => {
+                if arch_failure != expected_arch {
+                    report.error(format!(
+                        "degradation row {id} at {display}:{line_no} has architecture_failure `{arch_failure}`, expected `{expected_arch}`"
+                    ));
+                }
+                if expected_arch_failures.contains(arch_failure) {
+                    covered_arch_failures.insert(arch_failure.to_owned());
+                } else {
+                    report.error(format!(
+                        "degradation row {id} at {display}:{line_no} references unknown ARCHITECTURE.md §20 failure `{arch_failure}`"
+                    ));
+                }
+                if !known_allowed.contains(allowed_mode) || allowed_mode != expected_allowed {
+                    report.error(format!(
+                        "degradation row {id} ({failure_class}) at {display}:{line_no} has over-permissive or invalid allowed_service_mode `{allowed_mode}`; required `{expected_allowed}`"
+                    ));
+                }
+                if !known_forbidden.contains(forbidden) || forbidden != expected_forbidden {
+                    report.error(format!(
+                        "degradation row {id} ({failure_class}) at {display}:{line_no} has weakened or invalid forbidden_behavior `{forbidden}`; required `{expected_forbidden}`"
+                    ));
+                }
+            }
+            None => {
+                report.error(format!(
+                    "degradation row {id} at {display}:{line_no} references unknown/orphan failure_class `{failure_class}`"
+                ));
+            }
+        }
+
+        let mut profile_set = BTreeSet::new();
+        for token in profiles.split(',') {
+            let trimmed = token.trim();
+            if trimmed != "embedded" && trimmed != "hosted" {
+                report.error(format!(
+                    "degradation row {id} at {display}:{line_no} declares unknown deployment profile `{trimmed}`"
+                ));
+            } else {
+                profile_set.insert(trimmed);
+            }
+        }
+        for required_profile in ["embedded", "hosted"] {
+            if !profile_set.contains(required_profile) {
+                report.error(format!(
+                    "degradation row {id} at {display}:{line_no} omits required deployment profile `{required_profile}`"
+                ));
+            }
+        }
+
+        let suite_list: Vec<&str> = suites
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if suite_list.is_empty() {
+            report.error(format!(
+                "degradation row {id} at {display}:{line_no} maps to zero owning suites"
+            ));
+        }
+        for suite in suite_list {
+            if !root.join(suite).is_file() {
+                report.error(format!(
+                    "degradation row {id} at {display}:{line_no} references non-existent owning suite `{suite}`"
+                ));
+            }
+        }
+    }
+
+    for expected in &expected_arch_failures {
+        if !covered_arch_failures.contains(expected) {
+            report.error(format!(
+                "ARCHITECTURE.md §20 failure `{expected}` has no mapped row in {display}; completeness check requires all {DEGRADATION_CLASS_COUNT} rows"
             ));
         }
     }
@@ -10558,6 +10854,115 @@ impl CanonicalBody for EvidenceRecordBody {
         assert!(
             collected.contains(&planted_manifest),
             "non-active .rch-tmp manifest must remain visible to collect_files"
+        );
+    }
+
+    #[test]
+    fn degradation_modes_completeness_and_over_permissive_negative_controls() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut live_report = Report::new();
+        check_degradation_modes(root, &mut live_report);
+        assert!(
+            live_report.errors.is_empty(),
+            "live registries/degradation_modes.tsv must validate cleanly: {:?}",
+            live_report.errors
+        );
+
+        let workspace = empty_fixture_workspace("degradation-modes");
+        fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
+        fs::create_dir_all(workspace.root.join("scripts/e2e/suites/policy"))
+            .expect("create suites/policy");
+        fs::write(
+            workspace.root.join("ARCHITECTURE.md"),
+            fs::read_to_string(root.join("ARCHITECTURE.md")).expect("read ARCHITECTURE.md"),
+        )
+        .expect("write ARCHITECTURE.md");
+        fs::write(
+            workspace
+                .root
+                .join("scripts/e2e/suites/policy/degradation_matrix.sh"),
+            "#!/usr/bin/env bash\nfge_kind e2e-binary\n",
+        )
+        .expect("write fixture suite");
+
+        let clean_rows = NORMATIVE_DEGRADATION_ROWS
+            .iter()
+            .enumerate()
+            .map(|(idx, (class, arch, allowed, forbidden))| {
+                format!(
+                    "DEG-{:03}\t{class}\t{arch}\t{allowed}\t{forbidden}\tembedded,hosted\tsubsystem\tfrankengit-fg088\tscripts/e2e/suites/policy/degradation_matrix.sh\tactive",
+                    idx + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clean_tsv = format!(
+            "# franken-registry-v1\nid\tfailure_class\tarchitecture_failure\tallowed_service_mode\tforbidden_behavior\tprofiles\towning_subsystem\towning_bead\towning_suite\tstatus\n{clean_rows}\n"
+        );
+        fs::write(
+            workspace.root.join("registries/degradation_modes.tsv"),
+            &clean_tsv,
+        )
+        .expect("write clean degradation_modes.tsv");
+        let mut clean_report = Report::new();
+        check_degradation_modes(&workspace.root, &mut clean_report);
+        assert!(
+            clean_report.errors.is_empty(),
+            "clean 12-row degradation matrix must pass: {:?}",
+            clean_report.errors
+        );
+
+        // Planted negative 1: seeded over-permissive rule (canonical_mutation allowed under authority_unavailable).
+        let over_permissive = clean_tsv.replace(
+            "verified_snapshot_or_bounded_stale_reads",
+            "canonical_mutation",
+        );
+        fs::write(
+            workspace.root.join("registries/degradation_modes.tsv"),
+            &over_permissive,
+        )
+        .expect("write over-permissive matrix");
+        let mut over_report = Report::new();
+        check_degradation_modes(&workspace.root, &mut over_report);
+        assert_error(
+            &over_report,
+            "over-permissive or invalid allowed_service_mode `canonical_mutation`",
+        );
+
+        // Planted negative 2: hosted-only row omitting embedded + missing suite + missing row DEG-012.
+        let defective = clean_tsv
+            .lines()
+            .filter(|line| !line.starts_with("DEG-012\t"))
+            .map(|line| {
+                if line.starts_with("DEG-001\t") {
+                    line.replace("\tembedded,hosted\t", "\thosted\t").replace(
+                        "scripts/e2e/suites/policy/degradation_matrix.sh",
+                        "scripts/e2e/suites/policy/does_not_exist.sh",
+                    )
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            workspace.root.join("registries/degradation_modes.tsv"),
+            format!("{defective}\n"),
+        )
+        .expect("write defective matrix");
+        let mut def_report = Report::new();
+        check_degradation_modes(&workspace.root, &mut def_report);
+        assert_error(&def_report, "omits required deployment profile `embedded`");
+        assert_error(
+            &def_report,
+            "references non-existent owning suite `scripts/e2e/suites/policy/does_not_exist.sh`",
+        );
+        assert_error(
+            &def_report,
+            "ARCHITECTURE.md §20 failure `Higher acknowledged root unresolved` has no mapped row",
         );
     }
 }

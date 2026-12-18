@@ -40,3 +40,11 @@ target rows measured by `./scripts/verify.sh perf` (`LANE-014`). Every row is
 constrained to benchmark/SLO claim classes (`CLAIM-006` / `CLAIM-005`), names
 its exact equivalence oracle and owning benchmark suite, and binds writer
 throughput (`PERF-006`) directly to `frankengit-root-doctrine-x2mv.4.9`.
+
+`degradation_modes.tsv` (`FG-088`) turns `ARCHITECTURE.md` section 20's twelve-row
+degradation matrix into a checked registry binding each failure class to its typed
+`allowed_service_mode`, `forbidden_behavior`, required `embedded,hosted` deployment
+profiles, owning subsystem/bead, and executable conformance suites. `fgit-registry-check`
+enforces exact 12-row completeness against `ARCHITECTURE.md` section 20 and rejects
+over-permissive rules (such as permitting canonical mutation when authority is unavailable)
+or missing suite references.

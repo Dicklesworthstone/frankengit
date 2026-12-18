@@ -133,6 +133,7 @@ pub mod basis;
 pub mod break_glass;
 pub mod compile;
 pub mod content;
+pub mod degradation;
 pub mod error;
 pub mod eval;
 pub mod glob;
@@ -155,6 +156,11 @@ pub use compile::{compile, resolve};
 pub use content::{
     POLICY_SNAPSHOT_DOMAIN, POLICY_SNAPSHOT_SCHEMA_FAMILY, PolicySnapshot, PolicySnapshotBody,
     PolicySnapshotId,
+};
+pub use degradation::{
+    AllowedServiceMode, DEGRADATION_REGISTRY_HEADER, DEGRADATION_REGISTRY_MARKER,
+    DegradationActionRefusal, DegradationMatrix, DegradationMatrixRefusal, DegradationRule,
+    DeploymentProfile, FailureClass, ForbiddenBehavior, ServiceAction,
 };
 pub use error::{
     PolicyCompileRefusal, PolicyEvalRefusal, PolicyInputRefusal, PolicySyntaxRefusal,
