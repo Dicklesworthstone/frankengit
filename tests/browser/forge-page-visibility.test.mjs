@@ -18,7 +18,7 @@ registerHooks({
 });
 const { viewer } = await import('../../web/src/viewer/route.ts');
 const { configuredRepository, readPublicRepositoryVisibility, repositoryUnavailable } = await import('../../web/src/visibility.ts');
-const { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } = await import('../../web/src/viewer/keys.ts');
+const { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } = await import('../../web/src/viewer/keys.ts');
 const { CSS_PATH } = await import('../../web/src/viewer/shell.ts');
 
 const ID = '1234567890abcdef1234567890abcdef';
@@ -48,7 +48,10 @@ async function fixture(t) {
   const pages = {
     async get(key) {
       state.reads++;
-      if (key === chromeKey('demo')) return chrome;
+      if (key === chromeKey('demo')) {
+        state.onFrameRead?.();
+        return chrome;
+      }
       if (key === idsKey(SCOPE, 'aa')) return [OID];
       return null;
     },
@@ -96,6 +99,61 @@ test('every generated repository response rechecks visibility and forbids browse
   const head = await f.request('/forge/demo/', { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
+});
+
+test('file searches and page continuations require the displayed source and current visibility', async t => {
+  const { chrome, request, state, values } = await fixture(t);
+  chrome.snapshot = 'first-snapshot';
+  values.set(await pageKey(SCOPE, 'blob/main-file'), { value: bytes('Selected file'), metadata: { t: 'File', b: 'code' } });
+  const current = async () => (await (await request()).text()).match(/data-source="([a-f0-9]{64})"/)?.[1];
+  const source = await current();
+  assert.ok(source);
+  assert.notEqual(source, await navigationSource(repositoryScope('demo', 'f'.repeat(32)), chrome));
+  chrome.generatedAt = '2026-12-14T00:00:00Z';
+  assert.equal(await current(), source);
+  const files = '/forge/demo/_files.json?fg_source=';
+  const selected = '/forge/demo/blob/main/main-file?fg_source=' + source;
+  const list = await request(files + source);
+  assert.equal(list.headers.get('x-frankengit-source'), source);
+  assert.deepEqual(await list.json(), ['private-after-revocation.txt']);
+  assert.match(await (await request(selected)).text(), /Selected file/);
+
+  for (const pin of ['', 'bad', source + '&fg_source=' + source, source + '&fg_source=bad']) {
+    assert.equal((await request(files + pin)).status, 409);
+  }
+  for (const [key, value] of [['branch', 'trunk'], ['tip', BLOB], ['snapshot', 'second-snapshot']]) {
+    const previous = chrome[key];
+    chrome[key] = value;
+    const { probes, reads } = state;
+    const stale = await request(files + source);
+    assert.equal(stale.status, 409, key);
+    assert.equal(stale.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await stale.json(), { error: 'source_changed' });
+    assert.equal(state.reads - reads, 1, 'do not read a payload from the wrong frame');
+    assert.equal(state.probes - probes, 2);
+    const next = await current();
+    assert.notEqual(next, source);
+    assert.equal((await request(files + next)).status, 200);
+    chrome[key] = previous;
+  }
+  chrome.snapshot = 'new-discussions-only';
+  const head = await request(selected, { method: 'HEAD' });
+  assert.equal(head.status, 409);
+  assert.equal(await head.text(), '');
+  assert.doesNotMatch(await (await request(selected)).text(), /Selected file/);
+  for (const list of ['commits/', 'issues/', 'issues/?state=closed', 'pulls/?state=closed']) {
+    const restart = '/forge/demo/' + list;
+    const response = await request(restart + (list.includes('?') ? '&' : '?') + 'page=2&fg_source=' + source);
+    assert.equal(response.status, 409);
+    assert.ok((await response.text()).includes(`href="${restart}">Start at page one</a>`), list);
+  }
+  const denied = await result(await request('/forge/absent/'));
+  state.onFrameRead = () => { state.visibility = 'private'; };
+  assert.deepEqual(await result(await request(selected)), denied, 'revocation overrides a source conflict');
+  const reads = state.reads;
+  assert.equal(state.visibility, 'private');
+  assert.deepEqual(await result(await request(files + source)), denied);
+  assert.equal(state.reads, reads);
 });
 
 test('public to private revocation blocks every old URL with KV intact, matching an absent repository', async t => {

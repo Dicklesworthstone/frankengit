@@ -35,7 +35,7 @@ import { type Commit, splitOn } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
+import { commitList, commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, recordList, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { pageMetadata, Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
@@ -521,6 +521,26 @@ test("ordinary Git names cannot select inherited highlighting or language entrie
   expect(language("lib.RS")).toBe("rust");
   const entries = [...names, "lib.RS"].map(path => ({ path, type: "blob" as const, oid: A, size: 10, mode: "100644" }));
   expect(languages(entries)).toEqual([{ name: "Rust", color: "#dea584", share: 1 }]);
+});
+
+test("Older and Newer retain the source and discussion filter, including the return to page one", () => {
+  const r = repo([A]);
+  const source = "a".repeat(64);
+  const links = (html: string, path: string, closed = false) => {
+    const base = `/forge/demo/${path}/?${closed ? "state=closed&amp;" : ""}`;
+    expect(html).toContain(`href="${base}fg_source=${source}" rel="prev"`);
+    expect(html).toContain(`href="${base}page=3&amp;fg_source=${source}" rel="next"`);
+  };
+  links(commitList(r, [commit(A)], 2, 3, source).html, "commits");
+  for (const kind of ["issues", "pulls"] as const) {
+    for (const state of ["open", "closed"] as const) {
+      const items = Array.from({ length: 101 }, (_, i) => ({
+        number: 101 - i, title: "Topic", state, labels: [], comments: 0, principal: null,
+      }));
+      const counts = { open: 0, closed: 0, [state]: items.length };
+      links(recordList(r, kind, items, state, 2, counts, source).html, kind, state === "closed");
+    }
+  }
 });
 
 describe("resolveCommit", () => {
@@ -4223,6 +4243,11 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       await writeFrame(first, index);
       const initialHome = await read("");
       expect(initialHome.body).toContain("First home");
+      const source = initialHome.body.match(/data-source="([a-f0-9]{64})"/)?.[1];
+      expect(source).toBeDefined();
+      expect((await read("blob-hex/main/ff?fg_source=" + source)).body).toContain("Byte filename");
+      expect((await read("blob/main/ff?fg_source=" + source)).body).toContain("Literal hex digits");
+      expect((await read("blob-hex/main/ff?fg_source=" + "0".repeat(64))).status).toBe(409);
       expect(initialHome.body).not.toContain(index.shards[hash(home.key).slice(0, 2)]!);
       expect((await read("issues/150")).body).toContain("First home");
       expect((await read("blob-hex/main/ff")).body).toContain("Byte filename");

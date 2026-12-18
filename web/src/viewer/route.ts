@@ -3,10 +3,10 @@
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
 import {
-  chromeKey, filesKey, idsKey, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
+  chromeKey, filesKey, idsKey, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
   rawKey, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
 } from "./keys";
-import { type Chrome, CSS_PATH, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
+import { type Chrome, CSS_PATH, type DisplayFrame, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
 import { configuredRepository, readPublicRepositoryVisibility, repositoryBinding, repositoryUnavailable, type RepositoryEnvironment } from "../visibility";
 
 interface KV {
@@ -165,7 +165,7 @@ function respond(request: Request, body: string | ArrayBuffer | null, status: nu
   return new Response(request.method === "HEAD" ? null : body, { status, headers });
 }
 
-function missing(request: Request, chrome: Chrome, why: string) {
+function missing(request: Request, chrome: DisplayFrame, why: string) {
   const fragment = `<div class="box"><div class="note"><h1 class="h2">Not found</h1><p>${esc(why)}</p><p><a href="/forge/${chrome.slug}/">Back to ${esc(chrome.name)}</a></p></div></div>`;
   return respond(request, page({ chrome, title: "Not found", tab: "code", fragment }), 404, htmlHeaders("no-store"));
 }
@@ -215,7 +215,9 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
     if (chrome.tip === null) {
       if (!chrome.pageIndex || !chrome.snapshot || !oidLength(chrome)) return repositoryUnavailable(request);
     } else if (!fullOid(chrome, chrome.tip)) return repositoryUnavailable(request);
-    const response = await generatedResponse(request, env.PAGES, url, m[2], slug, chrome, repositoryScope(slug, binding.repositoryId));
+    const scope = repositoryScope(slug, binding.repositoryId);
+    const frame = { ...chrome, source: await navigationSource(scope, chrome) };
+    const response = await generatedResponse(request, env.PAGES, url, m[2], slug, frame, scope);
     // A privacy change while KV was being read must not release the bytes already fetched.
     if (!(await readPublicRepositoryVisibility(binding, binding.token, { signal: request.signal }))) return repositoryUnavailable(request);
     response.headers.set("cache-control", "no-store");
@@ -262,11 +264,25 @@ async function readPayload(pages: KV, scope: string, index: PageIndex | undefine
   return payload;
 }
 
-async function generatedResponse(request: Request, pages: KV, url: URL, suffix: string | undefined, slug: string, chrome: Chrome, scope: string): Promise<Response> {
+async function generatedResponse(request: Request, pages: KV, url: URL, suffix: string | undefined, slug: string, chrome: DisplayFrame, scope: string): Promise<Response> {
   const base = `/forge/${slug}`;
   if (suffix === undefined) return redirect(new URL(`${base}/${url.search}`, url).href, 308);
   if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed\n", { status: 405, headers: { allow: "GET, HEAD", "cache-control": "no-store" } });
 
+  // Check the displayed source before reading even a directory shard. The outer visibility
+  // check still applies to conflicts, including when a repository just became private.
+  const pins = url.searchParams.getAll("fg_source");
+  if (pins.length && (pins.length !== 1 || pins[0] !== chrome.source)) {
+    if (suffix === "/_files.json") {
+      return respond(request, JSON.stringify({ error: "source_changed" }), 409, { "content-type": "application/json", "x-content-type-options": "nosniff" });
+    }
+    const tab = suffix === "/issues/" ? "issues" : suffix === "/pulls/" ? "pulls" : suffix === "/commits/" ? "commits" : "code";
+    const closed = (tab === "issues" || tab === "pulls") && url.searchParams.get("state") === "closed";
+    const restart = tab === "code" ? base + "/" : `${base}/${tab}/${closed ? "?state=closed" : ""}`;
+    const title = "Repository changed";
+    const fragment = `<div class="box"><div class="note"><h1 class="h2">${title}</h1><p>This link belongs to a different version of the repository.</p><p><a class="btn" href="${restart}">${tab === "code" ? "Browse latest files" : "Start at page one"}</a></p></div></div>`;
+    return respond(request, page({ chrome, title, tab, fragment }), 409, htmlHeaders("no-store"));
+  }
   const route = parse(suffix.slice(1), url.searchParams, chrome, base);
   switch (route.kind) {
     case "redirect":
@@ -276,7 +292,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     case "files": {
       const { value } = await readPayload(pages, scope, chrome.pageIndex, filesKey(scope));
       if (!value) return missing(request, chrome, "The file list is not available.");
-      return respond(request, await gunzip(value), 200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      return respond(request, await gunzip(value), 200, { "content-type": "application/json", "x-frankengit-source": chrome.source, "x-content-type-options": "nosniff" });
     }
     case "abbreviated": {
       // The redirect is temporary: a prefix that names one commit today may name two tomorrow.

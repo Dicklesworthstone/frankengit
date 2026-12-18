@@ -41,6 +41,8 @@ export interface Chrome {
   liveUi?: string;
 }
 
+/** The Worker derives the navigation condition from the validated frame on each read. */
+export type DisplayFrame = Chrome & { source: string };
 export type Tab = "code" | "commits" | "branches" | "tags" | "issues" | "pulls";
 
 const fnv = (s: string) => {
@@ -311,9 +313,10 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 dialog.finder{width:min(680px,94vw);max-height:min(70vh,640px);margin:12vh auto auto;padding:0;border:1px solid var(--line-3);border-radius:14px;background:var(--panel-2);color:var(--text);box-shadow:0 30px 90px rgb(0 0 0/.7);overflow:hidden}
 dialog.finder::backdrop{background:rgb(2 4 8/.62);backdrop-filter:blur(3px)}
 .finder label{display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line-2);color:var(--muted)}
-.finder input{flex:1;border:0;background:transparent;color:var(--text);font:15px var(--sans);outline:none}
+.finder input{flex:1;min-width:0;border:0;background:transparent;color:var(--text);font:15px var(--sans);outline:none}
+.finder .note .btn{margin-top:12px}
 .finder ol{list-style:none;margin:0;padding:6px;max-height:calc(min(70vh,640px) - 100px);overflow:auto}
-.finder li a{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--soft);font:13px var(--mono);font-variant-ligatures:none}
+.finder li a[aria-selected]{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--soft);font:13px var(--mono);font-variant-ligatures:none}
 .finder .filename{min-width:0;overflow-wrap:anywhere}
 .finder li a[aria-selected=true]{background:rgb(255 138 61/.14);color:var(--text);text-decoration:none}
 .finder li a mark{background:none;color:var(--accent);font-weight:700}
@@ -376,23 +379,57 @@ if(/^#L\\d/.test(location.hash))$('[data-view=code]')?.click();
 const code=$('table.code');
 if(code){const rows=$$('tr',code);const mark=scroll=>{for(const r of rows)r.classList.remove('hl');const m=location.hash.match(/^#L(\\d+)(?:-L?(\\d+))?$/);if(!m)return;let a=+m[1],b=+(m[2]||m[1]);if(a>b)[a,b]=[b,a];for(let i=a;i<=b&&i<=rows.length;i++)rows[i-1]?.classList.add('hl');if(scroll!==false)rows[a-1]?.scrollIntoView({block:'center'})};let anchor=0;code.addEventListener('click',e=>{const a=e.target.closest('.ln a');if(!a)return;e.preventDefault();const n=+a.dataset.n;if(e.shiftKey&&anchor){history.replaceState(null,'','#L'+Math.min(anchor,n)+'-L'+Math.max(anchor,n))}else{anchor=n;history.replaceState(null,'','#L'+n)}mark(false)});addEventListener('hashchange',()=>mark());mark()}
 const dlg=$('dialog.finder');
-if(dlg){const input=$('input',dlg),list=$('ol',dlg),base=dlg.dataset.base,branch=dlg.dataset.branch;let files=null,sel=0,shown=[];
-const load=()=>files||(files=fetch(base+'/_files.json').then(r=>r.json()).catch(()=>[]));
+if(dlg){const input=$('input',dlg),list=$('ol',dlg),{base,branch,source}=dlg.dataset;
+const pin='?fg_source='+encodeURIComponent(source);
+let active,files=null,sel=0,shown=[];
 const score=(p,q)=>{let i=0,s=0,last=-2;const lp=p.toLowerCase();for(const ch of q){const j=lp.indexOf(ch,i);if(j<0)return -1;s+=j===last+1?3:1;if(j===0||lp[j-1]==='/'||lp[j-1]==='_'||lp[j-1]==='-'||lp[j-1]==='.')s+=2;last=j;i=j+1}return Math.max(0,s*100-p.length)};
 const hl=(p,q)=>{let i=0,out='';const lp=p.toLowerCase();for(let k=0;k<p.length;k++){const c=p[k].replace(/[&<>]/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[x]);if(i<q.length&&lp[k]===q[i]){out+='<mark>'+c+'</mark>';i++}else out+=c}return out};
 const label=p=>typeof p==='string'?p:p.label;
-const url=p=>typeof p==='string'?base+'/blob/'+encodeURIComponent(branch)+'/'+p.split('/').map(encodeURIComponent).join('/'):base+'/blob-hex/'+encodeURIComponent(branch)+'/'+encodeURIComponent(p.hex);
-const render=async()=>{
-  const all=await load(),q=input.value.trim().toLowerCase().replace(/\\s+/g,'');
-  shown=q?all.map(p=>[score(label(p),q),p]).filter(x=>x[0]>=0).sort((a,b)=>b[0]-a[0]).slice(0,60).map(x=>x[1]):all.slice(0,60);
+const url=p=>base+(typeof p==='string'?'/blob/':'/blob-hex/')+encodeURIComponent(branch)+'/'+
+  (typeof p==='string'?p.split('/').map(encodeURIComponent).join('/'):encodeURIComponent(p.hex))+pin;
+const render=()=>{
+  if(!files)return;
+  const q=input.value.trim().toLowerCase().replace(/\\s+/g,'');
+  shown=q?files.map(p=>[score(label(p),q),p]).filter(x=>x[0]>=0).sort((a,b)=>b[0]-a[0]).slice(0,60).map(x=>x[1]):files.slice(0,60);
   sel=Math.min(sel,Math.max(0,shown.length-1));
   list.innerHTML=shown.map((p,i)=>'<li><a href="'+url(p)+'" aria-selected="'+(i===sel)+'">'+(typeof p==='string'?'':'<span class="badge">bytes</span>')+'<span class="filename">'+hl(label(p),q)+'</span></a></li>').join('')||'<li class="note">No matching files</li>'
 };
-const open=()=>{if(!dlg.open){dlg.showModal();input.value='';sel=0;render();input.focus()}};
+const clear=()=>{active?.abort();files=null;shown=[];sel=0;list.replaceChildren()};
+const load=async()=>{
+  clear();
+  active=new AbortController();
+  const {signal}=active;
+  const note=document.createElement('li');
+  note.className='note';note.setAttribute('role','status');note.textContent='Loading files…';list.append(note);
+  input.focus();
+  try{
+    const res=await fetch(base+'/_files.json'+pin,{signal,cache:'no-store',redirect:'error'});
+    if(signal.aborted)return;
+    if(res.status===409||(res.ok&&res.headers.get('x-frankengit-source')!==source)){
+      const link=document.createElement('a');
+      link.href=base+'/';link.className='btn primary';link.textContent='Browse latest files';
+      note.textContent='The repository changed.';note.append(document.createElement('br'),link);
+      return;
+    }
+    if(!res.ok)throw Error();
+    const rows=await res.json();
+    if(signal.aborted)return;
+    if(!Array.isArray(rows)||!rows.every(p=>typeof p==='string'||(typeof p?.label==='string'&&typeof p.hex==='string')))throw Error();
+    files=rows;render();
+  }catch{
+    if(signal.aborted)return;
+    files=null;shown=[];
+    const retry=document.createElement('button');
+    retry.className='btn primary';retry.textContent='Retry';retry.addEventListener('click',load);
+    note.textContent='Could not load the file list.';note.append(document.createElement('br'),retry);
+  }
+};
+const open=()=>{if(!dlg.open){dlg.showModal();input.value='';load()}};
+dlg.addEventListener('close',()=>{if(!dlg.open)clear()});
 for(const b of $$('[data-finder]'))b.addEventListener('click',open);
 addEventListener('keydown',e=>{const t=e.target;if(t.closest&&t.closest('input,textarea,select,[contenteditable]'))return;if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==='t'||e.key==='/'){e.preventDefault();open()}});
 input.addEventListener('input',()=>{sel=0;render()});
-input.addEventListener('keydown',e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sel=Math.max(0,Math.min(shown.length-1,sel+(e.key==='ArrowDown'?1:-1)));$$('a',list).forEach((a,i)=>a.setAttribute('aria-selected',i===sel));$$('a',list)[sel]?.scrollIntoView({block:'nearest'})}else if(e.key==='Enter'&&shown[sel]){location.href=url(shown[sel])}});
+input.addEventListener('keydown',e=>{if(!shown.length)return;if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sel=Math.max(0,Math.min(shown.length-1,sel+(e.key==='ArrowDown'?1:-1)));$$('a',list).forEach((a,i)=>a.setAttribute('aria-selected',i===sel));$$('a',list)[sel]?.scrollIntoView({block:'nearest'})}else if(e.key==='Enter'){location.href=url(shown[sel])}});
 dlg.addEventListener('click',e=>{if(e.target===dlg)dlg.close()})}
 if(!(HTMLScriptElement.supports&&HTMLScriptElement.supports('speculationrules'))){const done=new Set();const warm=e=>{const a=e.target.closest&&e.target.closest('a[href^="/forge/"]');if(!a||done.has(a.href)||a.origin!==location.origin||/\\.git\\/|\\/raw\\//.test(a.pathname))return;done.add(a.href);const l=document.createElement('link');l.rel='prefetch';l.href=a.href;document.head.append(l)};addEventListener('pointerover',warm,{passive:true});addEventListener('touchstart',warm,{passive:true})}
 })();`;
@@ -443,7 +480,7 @@ function tabCount(tab: Tab, c: Chrome["counts"]) {
 }
 
 /** The complete page around one generated fragment. */
-export function page(o: { chrome: Chrome; title: string; tab: Tab; fragment: string; description?: string }) {
+export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragment: string; description?: string }) {
   const c = o.chrome;
   const base = `/forge/${c.slug}`;
   const repo = `${c.owner}/${c.name}`;
@@ -465,6 +502,6 @@ export function page(o: { chrome: Chrome; title: string; tab: Tab; fragment: str
 <div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
 <main id="main"><div class="wrap">${o.fragment}</div></main>
 <footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${at}.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
-${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
+${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" data-source="${c.source}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
 </body></html>`;
 }

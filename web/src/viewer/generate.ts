@@ -38,7 +38,7 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -496,6 +496,8 @@ let chrome: Chrome;
 
   /* ---------------------------------------------------------------- history */
 
+  const source = await navigationSource(scope, chrome);
+
   // Abbreviated commit URLs (/commit/1a2b3c4) resolve through the ids sharing their first two hex
   // digits: 256 small lists rather than one key per commit.
   {
@@ -514,7 +516,7 @@ let chrome: Chrome;
     const pages = Math.max(1, Math.ceil(order.length / COMMITS_PER_PAGE));
     for (let p = 1; p <= pages; p++) {
       const list = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE).map((oid) => commits.get(oid)!);
-      await putPage(`commits/${p}`, commitList(repo, list, p, pages));
+      await putPage(`commits/${p}`, commitList(repo, list, p, pages, source));
     }
     step(`${pages} commit list pages`);
   }
@@ -575,7 +577,7 @@ let chrome: Chrome;
     for (const state of ["open", "closed"] as const) {
       const subset = items.filter((i) => (state === "open" ? i.state === "open" : i.state !== "open")).sort((a, b) => b.number - a.number);
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
-      for (let p = 1; p <= pages; p++) await putPage(`${kind}/${state}/${p}`, recordList(repo, kind, subset, state, p, counts));
+      for (let p = 1; p <= pages; p++) await putPage(`${kind}/${state}/${p}`, recordList(repo, kind, subset, state, p, counts, source));
     }
   }
 

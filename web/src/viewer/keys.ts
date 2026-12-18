@@ -48,6 +48,12 @@ export function repositoryScope(slug: string, repositoryId: string): string {
   return `${slug}:${repositoryId}`;
 }
 
+// A continuation precondition, never a lookup key or a visibility grant. A regeneration
+// of the same input must keep working, including when its publication time changes.
+export function navigationSource(scope: string, frame: { branch: string; tip: string | null; snapshot?: string | null }) {
+  return sha256(JSON.stringify([scope, frame.branch, frame.tip, frame.snapshot ?? null]));
+}
+
 export async function pageKey(slug: string, page: string): Promise<string> {
   const key = `p:${slug}:${page}`;
   if (encoder.encode(key).length <= MAX_KEY_BYTES) return key;

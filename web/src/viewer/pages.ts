@@ -404,10 +404,17 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
 
 export const COMMITS_PER_PAGE = 50;
 
-function pager(base: string, page: number, pages: number, query: (p: number) => string) {
+function pager(base: string, page: number, pages: number, source: string, state?: "open" | "closed") {
   if (pages <= 1) return "";
-  const prev = page > 1 ? `<a class="btn" href="${base}${query(page - 1)}" rel="prev">Newer</a>` : `<span class="btn" aria-disabled="true">Newer</span>`;
-  const next = page < pages ? `<a class="btn" href="${base}${query(page + 1)}" rel="next">Older</a>` : `<span class="btn" aria-disabled="true">Older</span>`;
+  const href = (p: number) => {
+    const query = new URLSearchParams();
+    if (state === "closed") query.set("state", state);
+    if (p > 1) query.set("page", String(p));
+    query.set("fg_source", source);
+    return escape(base + "?" + query);
+  };
+  const prev = page > 1 ? `<a class="btn" href="${href(page - 1)}" rel="prev">Newer</a>` : `<span class="btn" aria-disabled="true">Newer</span>`;
+  const next = page < pages ? `<a class="btn" href="${href(page + 1)}" rel="next">Older</a>` : `<span class="btn" aria-disabled="true">Older</span>`;
   return `<nav class="pager" aria-label="Pages">${prev}<span>Page ${grouped(page)} of ${grouped(pages)}</span>${next}</nav>`;
 }
 
@@ -415,7 +422,7 @@ function personLine(p: Person, verb: string) {
   return `${avatar(p.name, " sm")}<span class="who">${escape(p.name)}</span> ${verb} ${date(p.time)}`;
 }
 
-export function commitList(r: Repo, list: Commit[], page: number, pages: number): Fragment {
+export function commitList(r: Repo, list: Commit[], page: number, pages: number, source: string): Fragment {
   const days: [string, Commit[]][] = [];
   for (const c of list) {
     const key = dayKey(c.committer.time);
@@ -438,7 +445,7 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number)
   return {
     title: page > 1 ? `Commits on ${r.branch}, page ${page}` : `Commits on ${r.branch}`,
     tab: "commits",
-    html: head + (r.tip ? html + pager(`${r.base}/commits/`, page, pages, (p) => (p === 1 ? "" : `?page=${p}`))
+    html: head + (r.tip ? html + pager(`${r.base}/commits/`, page, pages, source)
       : `<p class="note">The default branch has no commits yet.</p>`),
   };
 }
@@ -684,7 +691,7 @@ export interface ListItem {
   prov?: Imported;
 }
 
-export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number, counts: { open: number; closed: number }): Fragment {
+export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number, counts: { open: number; closed: number }, source: string): Fragment {
   const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
   const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
   const noun = kind === "issues" ? "issue" : "pull request";
@@ -701,14 +708,10 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
     })
     .join("");
   const empty = `<div class="box"><p class="note">${state === "open" ? `No open ${noun}s.` : `No closed ${noun}s.`}${kind === "pulls" && !counts.open && !counts.closed ? " This repository has no pull requests on the forge yet." : ""}</p></div>`;
-  const q = (p: number) => {
-    const parts = [state === "closed" ? "state=closed" : "", p > 1 ? `page=${p}` : ""].filter(Boolean);
-    return parts.length ? `?${parts.join("&")}` : "";
-  };
   return {
     title: `${kind === "issues" ? "Issues" : "Pull requests"}${state === "closed" ? " (closed)" : ""}${page > 1 ? `, page ${page}` : ""}`,
     tab: kind,
-    html: `<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(`${r.base}/${kind}/`, page, pages, q)}`,
+    html: `<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(`${r.base}/${kind}/`, page, pages, source, state)}`,
   };
 }
 

@@ -126,6 +126,10 @@ Use a single writer per state directory and publication target. Local previews v
 
 Every generated page request checks live canonical visibility before reading KV and again before returning content. This includes raw files, commit pages, file indexes, abbreviated-commit redirects and error pages. Repository responses are never shared-cacheable. Only the common versioned viewer scripts and styles retain immutable caching.
 
+After deploying the Worker, regenerate pages to update the **Older** and **Newer** links on commits, issues and pull requests. These links and **Go to file** requests carry `fg_source`, a digest of the repository scope, branch, tip and forge snapshot. Generating the same source again keeps the links usable. A different source returns HTTP 409 with a way to start over. The digest cannot select an earlier snapshot or grant access. Direct links without it still open the current published view.
+
+The file finder checks the returned source and keeps the same condition when opening a result. If the file list is unavailable, choose **Retry** to repeat the search. Closing and reopening the finder also fetches a fresh list.
+
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
 ## Copy rules
