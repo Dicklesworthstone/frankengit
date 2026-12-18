@@ -41,7 +41,7 @@ struct DebtReconciler {
 }
 
 impl DebtReconciler {
-    fn new(capacity: ResourceVector) -> Self {
+    const fn new(capacity: ResourceVector) -> Self {
         Self {
             capacity,
             active: BTreeMap::new(),
