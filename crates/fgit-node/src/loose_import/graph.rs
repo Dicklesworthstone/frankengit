@@ -418,7 +418,7 @@ pub fn references(
 /// lowercase, uppercase, or mixed-case ASCII hex (matching pinned Git 2.54.0)
 /// while enforcing exact width, rejecting non-hex/whitespace, and returning a
 /// canonical [`GitOid`] without mutating the original commit bytes.
-pub(crate) fn parse_commit_oid_hex(format: GitHashAlgorithm, raw: &[u8]) -> Option<GitOid> {
+pub fn parse_commit_oid_hex(format: GitHashAlgorithm, raw: &[u8]) -> Option<GitOid> {
     let hex_len = format.digest_len() * 2;
     let mut lower = [0_u8; 64];
     if hex_len > lower.len() || raw.len() != hex_len {
