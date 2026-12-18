@@ -1603,7 +1603,6 @@ fn graph_views_enforce_private_access_ownership_precondition_and_collaborator_re
                 ),
                 action: RepositoryAccessAction::RevokeCollaborator {
                     account: AccountNumber::try_new(2).unwrap(),
-                    principal: BOB,
                 },
             },
             AdmissionLimits::default(),
