@@ -1360,6 +1360,109 @@ fn credential_without_read_access_is_refused_paired_with_permitted_twins() {
     assert_eq!(err.cause_code(), "unauthenticated");
     assert!(!bad_dir.exists());
 
+    // Refusal 5: Pre-auth account-existence oracle — malformed and revoked
+    // credentials probing an absent AccountNumber(999) MUST return
+    // `Unauthenticated`, NEVER `UnknownAccount(999)`.
+    let absent_account = AccountNumber::try_new(999).unwrap();
+    for (label, cred) in [
+        (
+            "bad-absent-acct",
+            AccountExportCredential::PersonalAccessToken("not-a-valid-pat".to_owned()),
+        ),
+        (
+            "revoked-absent-acct",
+            AccountExportCredential::PersonalAccessToken(fixture.alice_revoked_pat.clone()),
+        ),
+    ] {
+        let dir = out_temp.path().join(label);
+        let err = export_account_from_storage(
+            &fixture.identity_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &fixture.repo_storage,
+            &BTreeMap::new(),
+            absent_account,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("invalid credential probing absent account must return Unauthenticated");
+        assert!(
+            matches!(err, AccountExportRefusal::Unauthenticated { .. }),
+            "{label} expected Unauthenticated, got {err:?}"
+        );
+        assert!(!dir.exists());
+    }
+
+    // Refusal 6: Repository-ownership enumeration oracle —
+    // - Revoked credential with `--repo <absent>` returns `Unauthenticated` (not `RepositoryNotOwnedByAccount`).
+    // - Authenticated non-owner Bob with `--repo <absent>` returns `ReadAccessDenied` (indistinguishable from probing Alice's real private repo).
+    // - Permitted owner twin Alice with `--repo <absent>` still receives `RepositoryNotOwnedByAccount`.
+    let unowned_repo = RepositoryId::from_bytes([0xEE; 16]);
+    let mut filter_opts = AccountExportOptions::new(now);
+    filter_opts.only_repositories = Some(vec![unowned_repo]);
+
+    let revoked_filter_dir = out_temp.path().join("revoked-filter");
+    let err = export_account_from_storage(
+        &fixture.identity_storage,
+        TENANT,
+        IDENTITY_REPO,
+        &fixture.repo_storage,
+        &BTreeMap::new(),
+        AccountNumber::try_new(1).unwrap(),
+        &AccountExportCredential::PersonalAccessToken(fixture.alice_revoked_pat.clone()),
+        &revoked_filter_dir,
+        &filter_opts,
+    )
+    .expect_err("revoked PAT with --repo filter must return Unauthenticated");
+    assert!(
+        matches!(err, AccountExportRefusal::Unauthenticated { .. }),
+        "expected Unauthenticated, got {err:?}"
+    );
+    assert!(!revoked_filter_dir.exists());
+
+    let bob_filter_dir = out_temp.path().join("bob-filter");
+    let err = export_account_from_storage(
+        &fixture.identity_storage,
+        TENANT,
+        IDENTITY_REPO,
+        &fixture.repo_storage,
+        &BTreeMap::new(),
+        AccountNumber::try_new(1).unwrap(),
+        &AccountExportCredential::PersonalAccessToken(fixture.bob_read_pat.clone()),
+        &bob_filter_dir,
+        &filter_opts,
+    )
+    .expect_err("non-owner probing unowned repo must return ReadAccessDenied");
+    assert!(
+        matches!(err, AccountExportRefusal::ReadAccessDenied { .. }),
+        "non-owner probing unowned repo must not get RepositoryNotOwnedByAccount oracle, got {err:?}"
+    );
+    assert!(!bob_filter_dir.exists());
+
+    let alice_filter_dir = out_temp.path().join("alice-filter");
+    let err = export_account_from_storage(
+        &fixture.identity_storage,
+        TENANT,
+        IDENTITY_REPO,
+        &fixture.repo_storage,
+        &BTreeMap::new(),
+        AccountNumber::try_new(1).unwrap(),
+        &AccountExportCredential::PersonalAccessToken(fixture.alice_read_pat.clone()),
+        &alice_filter_dir,
+        &filter_opts,
+    )
+    .expect_err("owner passing unowned repo must get RepositoryNotOwnedByAccount");
+    assert!(
+        matches!(
+            err,
+            AccountExportRefusal::RepositoryNotOwnedByAccount { repository_id, .. }
+                if repository_id == unowned_repo
+        ),
+        "owner expected RepositoryNotOwnedByAccount, got {err:?}"
+    );
+    assert!(!alice_filter_dir.exists());
+
     // Permitted twin 1: Owner Alice's active PAT with read scope -> SUCCEEDS!
     let alice_ok_dir = out_temp.path().join("alice-ok");
     let r1 = export_account_from_storage(

@@ -53,14 +53,11 @@ use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_chronicle::PublicationBasis;
 use fgit_crypto::{DigestHasher, GitObjectKind, Sha256Hasher, git_object_id, sha256_digest};
 use fgit_forge::PullRequestNumber;
-use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
+use fgit_forge::event::account::AccountKind;
 use fgit_forge::event::attachment::AttachmentTarget;
 use fgit_forge::event::issue::cross_reference::CrossReferenceTarget;
-use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
 use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
-use fgit_forge::event::repository_access::{
-    AccessDecision, AccessRequirement, evaluate_repository_access,
-};
+use fgit_forge::event::repository_access::{AccessDecision, AccessRequirement};
 use fgit_forge::event::workflow_check::{WorkflowCheckConclusion, WorkflowCheckId};
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, parse_annotated_tag, parse_commit, parse_tree,
@@ -2600,25 +2597,30 @@ async fn evaluate_graph_access_on_store(
         None
     };
 
-    let Some(owner) = owner else {
-        // Standalone unowned repository: surface-level launch/transport read grant governs.
+    if owner.is_none() && access.is_none() {
+        // Standalone uncontrolled repository: surface-level launch/transport
+        // read grant governs.
         return Ok(());
-    };
+    }
 
-    let owner_account = if let Some(all_accounts) = caller_accounts {
-        all_accounts
-            .into_iter()
-            .find(|acc| acc.number == owner.owner_account)
+    let owner_account = if let Some(ref own) = owner {
+        if let Some(all_accounts) = caller_accounts {
+            all_accounts
+                .into_iter()
+                .find(|acc| acc.number == own.owner_account)
+        } else {
+            accounts::read_snapshot_at(
+                store,
+                request.authority(),
+                basis,
+                own.owner_account,
+                &cancelled,
+            )
+            .await
+            .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
+        }
     } else {
-        accounts::read_snapshot_at(
-            store,
-            request.authority(),
-            basis,
-            owner.owner_account,
-            &cancelled,
-        )
-        .await
-        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
+        None
     };
     if owner_account
         .as_ref()
@@ -2627,61 +2629,36 @@ async fn evaluate_graph_access_on_store(
         return Err(GraphViewRefusal::Unauthorized);
     }
 
-    let decision = evaluate_repository_access(
-        Some(&owner),
+    let all_orgs = if owner_account
+        .as_ref()
+        .is_some_and(|acc| acc.kind == AccountKind::Organisation)
+    {
+        organisations::read_all_at(store, request.authority(), basis, &cancelled)
+            .await
+            .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let owner_org = match owner_account.as_ref() {
+        Some(owner_acc) => crate::account_records::resolve_owner_organisation(owner_acc, &all_orgs)
+            .map_err(|_| GraphViewRefusal::Unauthorized)?,
+        None => None,
+    };
+
+    match crate::account_records::evaluate_repository_access_with_org(
+        owner.as_ref(),
         access.as_ref(),
+        owner_org,
         principal,
         AccessRequirement::Read,
-    );
-    match decision {
+    ) {
         AccessDecision::AllowOwner
         | AccessDecision::AllowCollaborator(_)
         | AccessDecision::AllowPublicRead
-        | AccessDecision::Uncontrolled => return Ok(()),
+        | AccessDecision::Uncontrolled => Ok(()),
         AccessDecision::DenyPrivate
         | AccessDecision::DenyUnauthenticated
-        | AccessDecision::DenyInsufficientPermission => {}
-    }
-
-    // Also admit current canonical organisation members when an organisation account owns the repo.
-    if let (Some(caller), Some(owner_acc)) = (principal, owner_account.as_ref())
-        && owner_acc.kind == AccountKind::Organisation
-    {
-        let orgs = organisations::read_all_at(store, request.authority(), basis, &cancelled)
-            .await
-            .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
-        if let Some(org) = resolve_owner_org(owner_acc, &orgs)
-            && org.members.contains_key(&caller)
-        {
-            return Ok(());
-        }
-    }
-
-    Err(GraphViewRefusal::Unauthorized)
-}
-
-fn resolve_owner_org<'a>(
-    owner_account: &AccountSnapshot,
-    all_organisations: &'a [OrganisationSnapshot],
-) -> Option<&'a OrganisationSnapshot> {
-    if let AccountIdentityKey::OperatorHandle { handle } = &owner_account.identity {
-        let matches: Vec<&OrganisationSnapshot> = all_organisations
-            .iter()
-            .filter(|org| org.slug == *handle)
-            .collect();
-        match matches.as_slice() {
-            [org] => return Some(org),
-            [] => {}
-            _ => return None,
-        }
-    }
-    let principal_matches: Vec<&OrganisationSnapshot> = all_organisations
-        .iter()
-        .filter(|org| org.members.get(&owner_account.principal) == Some(&OrganisationRole::Owner))
-        .collect();
-    match principal_matches.as_slice() {
-        [org] => Some(org),
-        _ => None,
+        | AccessDecision::DenyInsufficientPermission => Err(GraphViewRefusal::Unauthorized),
     }
 }
 

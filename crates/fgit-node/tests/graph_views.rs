@@ -1417,3 +1417,100 @@ fn smart_http_graph_views_enforces_sponsored_agent_scope_and_private_repo_sponso
     let owner_tok = "a".repeat(64);
     support::status(&call("GET", "graph-002", Some(&owner_tok)), 200);
 }
+
+#[test]
+fn graph_views_enforce_explicit_private_access_without_ownership_record() {
+    use fgit_forge::event::repository_access::{
+        CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand,
+        RepositoryVisibility,
+    };
+
+    let temp = TempDir::new("access-only-private");
+    let repo_root = temp.path().join("repo");
+    let node = init_serving_node(
+        &repo_root,
+        TENANT_A,
+        REPO_MAIN,
+        GitHashAlgorithm::Sha1,
+        None,
+    );
+    let (git_dir, _, _) = seed_multi_commit_repo(temp.path(), GitHashAlgorithm::Sha1, 2, false);
+    let import_req = node.import_request_context(None);
+    node.runtime()
+        .block_on(node.import_loose_git_directory_durable_in(
+            &import_req,
+            &git_dir,
+            ADMIN,
+            b"gv-access-only-import",
+        ))
+        .expect("import git repo");
+
+    // Admit canonical `Private` RepositoryAccess + Read collaborator BOB WITHOUT
+    // any `RepositoryOwnership` record (`owner == None`, `access == Some(Private)`).
+    let req = node.request_context();
+    let (_, t_vis) = node
+        .runtime()
+        .block_on(node.admit_repository_access_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-only-private"),
+            &RepositoryAccessCommand {
+                repository_id: REPO_MAIN,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryAccessAction::SetVisibility {
+                    visibility: RepositoryVisibility::Private,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("admit private access");
+    assert!(matches!(t_vis.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, t_bob) = node
+        .runtime()
+        .block_on(node.admit_repository_access_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-only-grant-bob"),
+            &RepositoryAccessCommand {
+                repository_id: REPO_MAIN,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                action: RepositoryAccessAction::GrantCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: BOB,
+                    permission: CollaboratorPermission::Read,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("grant bob collaborator");
+    assert!(matches!(t_bob.outcome, DecisionOutcome::Committed { .. }));
+
+    // Anonymous and outsider MUST fail closed with Unauthorized across all 8 views,
+    // while explicit Read collaborator BOB succeeds.
+    for view in GraphViewKind::ALL {
+        assert!(
+            matches!(
+                node.runtime()
+                    .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, None))),
+                Err(GraphViewRefusal::Unauthorized)
+            ),
+            "{view:?} must refuse anonymous caller on access-only Private repo"
+        );
+        assert!(
+            matches!(
+                node.runtime().block_on(
+                    node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(OUTSIDER)))
+                ),
+                Err(GraphViewRefusal::Unauthorized)
+            ),
+            "{view:?} must refuse outsider on access-only Private repo"
+        );
+        let ok = node
+            .runtime()
+            .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(BOB))))
+            .expect("explicit Read collaborator permitted twin must succeed");
+        assert!(ok.authority_grant_forbidden);
+    }
+
+    drop(req);
+    node.shutdown().unwrap();
+}
