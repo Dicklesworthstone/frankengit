@@ -37,6 +37,11 @@ import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, reposit
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { blob, commitList, commitPage, diffSection, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
+import {
+  createRecoveryCounters,
+  probePublishedPage,
+  verifyIndistinguishableRefusal,
+} from "./recovery_probe";
 import { pageMetadata, Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
 import { viewer } from "./route";
@@ -5078,6 +5083,379 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       expect(await recovered!.text()).toContain("Hello");
     } finally {
       server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("independent recovery probe, version skew, and observability fault isolation (frankengit-ztev)", () => {
+  const ROUTE_DEMO = "/acme/demo.git";
+  const ROUTE_OTHER = "/acme/other.git";
+  const REPO_DEMO = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const REPO_OTHER = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const TOKEN_A = "11".repeat(32);
+  const TOKEN_B = "22".repeat(32);
+
+  test("rejects stale content hash with fresh timestamp, correct hash on wrong route, and empty 200 body", async () => {
+    const counters = createRecoveryCounters();
+    const freshDate = new Date().toUTCString();
+    const validHtml = '<!doctype html><html lang="en"><a href="/forge/demo/">demo</a><p>rev:commit-new-991</p></html>';
+    const staleHtml = '<!doctype html><html lang="en"><a href="/forge/demo/">demo</a><p>rev:commit-old-001</p></html>';
+    const otherRouteHtml = '<!doctype html><html lang="en"><a href="/forge/other/">other</a><p>rev:commit-new-991</p></html>';
+    const validSha = hash(validHtml);
+
+    // 1. Stale content hash with a brand-new Date header MUST fail with stale_content_hash.
+    const staleObs = await probePublishedPage(
+      "https://frankengit.com/forge/demo/",
+      {
+        expectedPath: "/forge/demo/",
+        expectedRouteMarker: 'href="/forge/demo/"',
+        expectedBodySha256: validSha,
+        expectedContentToken: "rev:commit-new-991",
+      },
+      {
+        counters,
+        fetch: (async () =>
+          new Response(staleHtml, {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", date: freshDate, "cache-control": "no-store" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(staleObs.ok).toBe(false);
+    expect(staleObs.reason).toBe("stale_content_hash");
+    expect(staleObs.status).toBe(200);
+    expect(staleObs.ageMs).not.toBeNull();
+    expect(staleObs.ageMs!).toBeLessThan(5000);
+
+    // 2a. Correct hash served on the wrong URL path MUST fail with route_mismatch.
+    const wrongUrlObs = await probePublishedPage(
+      "https://frankengit.com/forge/other/",
+      {
+        expectedPath: "/forge/demo/",
+        expectedRouteMarker: 'href="/forge/demo/"',
+        expectedBodySha256: validSha,
+      },
+      {
+        counters,
+        fetch: (async () =>
+          new Response(validHtml, {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", date: freshDate, "cache-control": "no-store" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(wrongUrlObs.ok).toBe(false);
+    expect(wrongUrlObs.reason).toBe("route_mismatch");
+
+    // 2b. Crossed-route HTML (wrong route marker) served on the requested path MUST fail with route_mismatch.
+    const crossedMarkerObs = await probePublishedPage(
+      "https://frankengit.com/forge/demo/",
+      {
+        expectedPath: "/forge/demo/",
+        expectedRouteMarker: 'href="/forge/demo/"',
+        expectedContentToken: "rev:commit-new-991",
+      },
+      {
+        counters,
+        fetch: (async () =>
+          new Response(otherRouteHtml, {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", date: freshDate, "cache-control": "no-store" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(crossedMarkerObs.ok).toBe(false);
+    expect(crossedMarkerObs.reason).toBe("route_mismatch");
+
+    // 3. Empty body with HTTP 200 MUST fail with empty_body.
+    const emptyObs = await probePublishedPage(
+      "https://frankengit.com/forge/demo/",
+      {
+        expectedPath: "/forge/demo/",
+        expectedRouteMarker: 'href="/forge/demo/"',
+      },
+      {
+        counters,
+        fetch: (async () =>
+          new Response("", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", date: freshDate, "cache-control": "no-store" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(emptyObs.ok).toBe(false);
+    expect(emptyObs.reason).toBe("empty_body");
+    expect(emptyObs.bodyBytes).toBe(0);
+
+    // 4. Matching paired control succeeds.
+    const okObs = await probePublishedPage(
+      "https://frankengit.com/forge/demo/",
+      {
+        expectedPath: "/forge/demo/",
+        expectedRouteMarker: 'href="/forge/demo/"',
+        expectedBodySha256: validSha,
+        expectedContentToken: "rev:commit-new-991",
+      },
+      {
+        counters,
+        fetch: (async () =>
+          new Response(validHtml, {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", date: freshDate, "cache-control": "no-store" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(okObs.ok).toBe(true);
+    expect(okObs.reason).toBe("ok");
+    expect(okObs.bodySha256).toBe(validSha);
+    expect(counters.probeAttempts).toBe(5);
+    expect(counters.okCount).toBe(1);
+    expect(counters.refusals).toBe(4);
+    expect(counters.byReason.stale_content_hash).toBe(1);
+    expect(counters.byReason.route_mismatch).toBe(2);
+    expect(counters.byReason.empty_body).toBe(1);
+  });
+
+  test("refuses repeated unsafe redirects before contact and preserves public behavior when observability fails", async () => {
+    const counters = createRecoveryCounters();
+    let targetHits = 0;
+    const redirectTarget = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        targetHits++;
+        return new Response("SHOULD NEVER BE CONTACTED", { status: 200 });
+      },
+    });
+    const redirectOrigin = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/forge/ok/") {
+          return new Response('<a href="/forge/ok/">ok</a><p>fresh-rev-77</p>', {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        const status = path.includes("301") ? 301 : path.includes("302") ? 302 : path.includes("307") ? 307 : 308;
+        return new Response(null, {
+          status,
+          headers: { location: `http://127.0.0.1:${redirectTarget.port}/steal` },
+        });
+      },
+    });
+    try {
+      for (const code of [301, 302, 307, 308]) {
+        const obs = await probePublishedPage(
+          `http://127.0.0.1:${redirectOrigin.port}/forge/redir-${code}/`,
+          { expectedPath: `/forge/redir-${code}/` },
+          { counters },
+        );
+        expect(obs.ok, `redirect ${code}`).toBe(false);
+        expect(obs.reason, `redirect ${code}`).toBe("unsafe_redirect");
+        expect(obs.status, `redirect ${code}`).toBe(code);
+      }
+      expect(targetHits).toBe(0);
+      expect(counters.redirectRefusals).toBe(4);
+
+      // Observability callback throwing MUST NOT alter the public probe result.
+      const obsWithBrokenHook = await probePublishedPage(
+        `http://127.0.0.1:${redirectOrigin.port}/forge/ok/`,
+        {
+          expectedPath: "/forge/ok/",
+          expectedRouteMarker: 'href="/forge/ok/"',
+          expectedContentToken: "fresh-rev-77",
+        },
+        {
+          counters,
+          onObservation() {
+            throw new Error("simulated metrics sink outage");
+          },
+        },
+      );
+      expect(obsWithBrokenHook.ok).toBe(true);
+      expect(obsWithBrokenHook.reason).toBe("ok");
+      expect(obsWithBrokenHook.status).toBe(200);
+      expect(counters.observabilityFailures).toBe(1);
+    } finally {
+      redirectOrigin.stop(true);
+      redirectTarget.stop(true);
+    }
+  });
+
+  test("version skew (legacy 404/405 server) refuses fallback on both empty cache and previously cached KV, and crossed-route/rotation recovers cleanly through real worker fetches", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fgit-ztev-unit-"));
+    const cachedKvDir = join(dir, "kv-cached");
+    const emptyKvDir = join(dir, "kv-empty");
+    mkdirSync(cachedKvDir, { recursive: true });
+    mkdirSync(emptyKvDir, { recursive: true });
+
+    let mode: "public" | "private" | "legacy-404" | "legacy-405" | "crossed-route" | "wrong-repo" = "public";
+    let activeToken = TOKEN_A;
+    let visibilityProbes = 0;
+
+    const origin = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `${ROUTE_DEMO}/api/v1/visibility`) {
+          visibilityProbes++;
+          if (mode === "legacy-404") return new Response("not found\n", { status: 404 });
+          if (mode === "legacy-405") return new Response("method not allowed\n", { status: 405 });
+          if (req.headers.get("authorization") !== `Bearer ${activeToken}`) {
+            return new Response("unauthorized\n", { status: 401 });
+          }
+          if (mode === "crossed-route") {
+            return Response.json({
+              type: "repository_visibility",
+              schema_version: 1,
+              repository_id: REPO_DEMO,
+              route: ROUTE_OTHER,
+              controlled: true,
+              visibility: "public",
+              version: 2,
+              account_state: "active",
+              deletion_date: null,
+            });
+          }
+          if (mode === "wrong-repo") {
+            return Response.json({
+              type: "repository_visibility",
+              schema_version: 1,
+              repository_id: REPO_OTHER,
+              route: ROUTE_DEMO,
+              controlled: true,
+              visibility: "public",
+              version: 2,
+              account_state: "active",
+              deletion_date: null,
+            });
+          }
+          return Response.json({
+            type: "repository_visibility",
+            schema_version: 1,
+            repository_id: REPO_DEMO,
+            route: ROUTE_DEMO,
+            controlled: true,
+            visibility: mode === "public" ? "public" : "private",
+            version: 2,
+            account_state: "active",
+            deletion_date: null,
+          });
+        }
+        return new Response("not found\n", { status: 404 });
+      },
+    });
+
+    try {
+      // Seed a real published KV snapshot in cachedKvDir using publicPageStore.
+      const binding: RepositoryBinding = {
+        origin: `http://127.0.0.1:${origin.port}`,
+        route: ROUTE_DEMO,
+        repositoryId: REPO_DEMO,
+      };
+      const store = await publicPageStore(binding, () => activeToken, join(dir, "state"), { kind: "dir", dir: cachedKvDir }, 8);
+      const scope = repositoryScope("demo", REPO_DEMO);
+      store.beginPages(scope);
+      const pageKeyName = await pageKey(scope, "");
+      await store.put({
+        key: pageKeyName,
+        value: Bun.gzipSync(bytes('<section class="overview"><p>CACHED_REV_ALPHA</p></section>')),
+        metadata: pageMetadata("demo", "code", "Demo"),
+      });
+      const pageIndex = await store.sealPages();
+      await store.flush();
+      await store.put({
+        key: chromeKey("demo"),
+        value: bytes(
+          JSON.stringify({
+            repository: binding,
+            pageIndex,
+            slug: "demo",
+            owner: "acme",
+            name: "demo",
+            description: "Demo",
+            branch: "main",
+            tip: "1".repeat(40),
+            counts: { commits: 1, branches: 1, tags: 0, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0, files: 1 },
+            generatedAt: new Date().toISOString(),
+          }),
+        ),
+      });
+      await store.close();
+
+      const makeWorkerEnv = (kvDir: string, token: string) => ({
+        ASSETS: { fetch: async () => new Response("static-404\n", { status: 404 }) },
+        PAGES: dirKv(kvDir),
+        FORGE_ORIGIN: `http://127.0.0.1:${origin.port}`,
+        FORGE_TOKEN: token,
+        FORGE_REPOSITORIES: { demo: { route: ROUTE_DEMO, repositoryId: REPO_DEMO } },
+      });
+
+      const fetchEdge = async (kvDir: string, slug: string, token = activeToken) => {
+        const res = await worker.fetch(new Request(`https://frankengit.com/forge/${slug}/`), makeWorkerEnv(kvDir, token));
+        const body = await res.text();
+        return {
+          status: res.status,
+          body,
+          bodySha256: hash(body),
+          cacheControl: res.headers.get("cache-control") ?? "",
+        };
+      };
+
+      // Baseline: public repository serves from cachedKvDir.
+      const pubBaseline = await fetchEdge(cachedKvDir, "demo");
+      expect(pubBaseline.status).toBe(200);
+      expect(pubBaseline.body).toContain("CACHED_REV_ALPHA");
+
+      // Missing repository baseline.
+      const missingCached = await fetchEdge(cachedKvDir, "absent");
+      const missingEmpty = await fetchEdge(emptyKvDir, "absent");
+      expect(missingCached.status).toBe(404);
+      expect(missingEmpty.status).toBe(404);
+
+      // Every version-skew, privacy, crossed-route, wrong-repo, and revoked-token state MUST
+      // refuse identically to missing on BOTH previously-cached KV and empty KV (zero fallback!).
+      const denialMatrix: Array<{ label: string; setup: () => string }> = [
+        { label: "legacy-404", setup: () => { mode = "legacy-404"; return activeToken; } },
+        { label: "legacy-405", setup: () => { mode = "legacy-405"; return activeToken; } },
+        { label: "private", setup: () => { mode = "private"; return activeToken; } },
+        { label: "crossed-route", setup: () => { mode = "crossed-route"; return activeToken; } },
+        { label: "wrong-repo", setup: () => { mode = "wrong-repo"; return activeToken; } },
+        { label: "revoked-token", setup: () => { mode = "public"; activeToken = TOKEN_B; return TOKEN_A; } },
+      ];
+
+      for (const tc of denialMatrix) {
+        const presentedToken = tc.setup();
+        const cachedResp = await fetchEdge(cachedKvDir, "demo", presentedToken);
+        const emptyResp = await fetchEdge(emptyKvDir, "demo", presentedToken);
+        expect(cachedResp.body, `${tc.label} cached leak`).not.toContain("CACHED_REV_ALPHA");
+        expect(emptyResp.body, `${tc.label} empty leak`).not.toContain("CACHED_REV_ALPHA");
+        const parity = verifyIndistinguishableRefusal(
+          {
+            missingCached,
+            missingEmpty,
+            cached: cachedResp,
+            empty: emptyResp,
+          },
+          404,
+        );
+        expect(parity, `${tc.label} refusal parity`).toEqual({ ok: true });
+      }
+
+      // After credential rotation to TOKEN_B and restoring valid public mode, service recovers cleanly.
+      mode = "public";
+      activeToken = TOKEN_B;
+      const recovered = await fetchEdge(cachedKvDir, "demo", TOKEN_B);
+      expect(recovered.status).toBe(200);
+      expect(recovered.body).toContain("CACHED_REV_ALPHA");
+      expect(recovered.bodySha256).toBe(pubBaseline.bodySha256);
+      expect(visibilityProbes).toBeGreaterThanOrEqual(14);
+    } finally {
+      origin.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });
