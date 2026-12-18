@@ -1361,7 +1361,7 @@ impl CompatibilityLedger {
         let generated_digest = compute_generated_digest(context, &rows);
         Ok(Self {
             context: context.clone(),
-            target_digest: target.target_digest().clone(),
+            target_digest: *target.target_digest(),
             generated_digest,
             rows,
         })
@@ -1599,8 +1599,8 @@ impl CompatibilityLedger {
             profile: self.context.selected_profile,
             revision: self.context.expected_revision.clone(),
             toolchain: self.context.expected_toolchain.clone(),
-            target_digest: self.target_digest.clone(),
-            generated_digest: self.generated_digest.clone(),
+            target_digest: self.target_digest,
+            generated_digest: self.generated_digest,
             claim_records,
             non_claimed_visible_rows,
         })
@@ -1699,14 +1699,13 @@ fn evaluate_row(
                 clients.insert(verdict.client_version.clone());
             }
 
-            let mut producer_ok = true;
+            let demotions_before = demotion_reasons.len();
             if verdict.revision != context.expected_revision {
                 demotion_reasons.push(DemotionReason::StaleRevision {
                     producer_id: producer_id.clone(),
                     expected: context.expected_revision.clone(),
                     observed: verdict.revision.clone(),
                 });
-                producer_ok = false;
             }
             if verdict.toolchain != context.expected_toolchain {
                 demotion_reasons.push(DemotionReason::ToolchainMismatch {
@@ -1714,7 +1713,6 @@ fn evaluate_row(
                     expected: context.expected_toolchain.clone(),
                     observed: verdict.toolchain.clone(),
                 });
-                producer_ok = false;
             }
             if verdict.profile != context.selected_profile.tag() {
                 demotion_reasons.push(DemotionReason::ProfileMismatch {
@@ -1722,18 +1720,16 @@ fn evaluate_row(
                     expected: context.selected_profile,
                     observed: verdict.profile.clone(),
                 });
-                producer_ok = false;
             }
-            if !is_hex_sha256(&verdict.artifact_sha256) {
-                demotion_reasons.push(DemotionReason::InvalidArtifactDigest {
-                    producer_id: producer_id.clone(),
-                });
-                producer_ok = false;
-            } else {
+            if is_hex_sha256(&verdict.artifact_sha256) {
                 artifacts.push(VerdictArtifactRef {
                     producer_id: producer_id.clone(),
                     artifact_path: verdict.artifact_path.clone(),
                     artifact_sha256: verdict.artifact_sha256.clone(),
+                });
+            } else {
+                demotion_reasons.push(DemotionReason::InvalidArtifactDigest {
+                    producer_id: producer_id.clone(),
                 });
             }
 
@@ -1742,55 +1738,47 @@ fn evaluate_row(
                     demotion_reasons.push(DemotionReason::ZeroRunVerdict {
                         producer_id: producer_id.clone(),
                     });
-                    producer_ok = false;
                 }
                 VerdictKind::Fail => {
                     demotion_reasons.push(DemotionReason::ProducerFailed {
                         producer_id: producer_id.clone(),
                         failed: verdict.assertions_failed.max(1),
                     });
-                    producer_ok = false;
                 }
                 VerdictKind::Skipped => {
                     demotion_reasons.push(DemotionReason::ProducerSkipped {
                         producer_id: producer_id.clone(),
                         skipped: verdict.assertions_skipped.max(1),
                     });
-                    producer_ok = false;
                 }
                 VerdictKind::Unsupported => {
                     demotion_reasons.push(DemotionReason::ProducerUnsupported {
                         producer_id: producer_id.clone(),
                     });
                     unsupported_count += 1;
-                    producer_ok = false;
                 }
                 VerdictKind::Pass | VerdictKind::PassWithAcceptedDivergence => {
                     if verdict.assertions_total == 0 || verdict.assertions_passed == 0 {
                         demotion_reasons.push(DemotionReason::ZeroRunVerdict {
                             producer_id: producer_id.clone(),
                         });
-                        producer_ok = false;
                     }
                     if verdict.assertions_failed > 0 {
                         demotion_reasons.push(DemotionReason::ProducerFailed {
                             producer_id: producer_id.clone(),
                             failed: verdict.assertions_failed,
                         });
-                        producer_ok = false;
                     }
                     if verdict.assertions_skipped > 0 {
                         demotion_reasons.push(DemotionReason::ProducerSkipped {
                             producer_id: producer_id.clone(),
                             skipped: verdict.assertions_skipped,
                         });
-                        producer_ok = false;
                     }
                     if verdict.assertions_unsupported > 0 {
                         demotion_reasons.push(DemotionReason::ProducerUnsupported {
                             producer_id: producer_id.clone(),
                         });
-                        producer_ok = false;
                     }
                 }
             }
@@ -1804,11 +1792,10 @@ fn evaluate_row(
                         producer_id: producer_id.clone(),
                         divergence: div.clone(),
                     });
-                    producer_ok = false;
                 }
             }
 
-            if producer_ok {
+            if demotion_reasons.len() == demotions_before {
                 if had_registered_div
                     || verdict.verdict_kind == VerdictKind::PassWithAcceptedDivergence
                 {
@@ -1946,10 +1933,10 @@ fn digest_from_hex_sha256(hex: &str) -> Result<Digest, EvidenceRefusal> {
         });
     }
     let mut bytes = [0u8; 32];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let hi = hex_nibble(chunk[0]);
-        let lo = hex_nibble(chunk[1]);
-        bytes[idx] = (hi << 4) | lo;
+    for (dst, &[hi_b, lo_b]) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let hi = hex_nibble(hi_b);
+        let lo = hex_nibble(lo_b);
+        *dst = (hi << 4) | lo;
     }
     let digest_bytes = DigestBytes::try_new(&bytes).map_err(|_| EvidenceRefusal::InvalidText {
         field: "artifact_sha256",

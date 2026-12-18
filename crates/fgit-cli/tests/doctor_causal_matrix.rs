@@ -206,9 +206,11 @@ fn find_first_sqlite_file(root: &Path) -> Option<PathBuf> {
             if path.is_dir() {
                 stack.push(path);
             } else if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(".sqlite") || name.ends_with(".db"))
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("sqlite") || ext.eq_ignore_ascii_case("db")
+                })
             {
                 return Some(path);
             }
