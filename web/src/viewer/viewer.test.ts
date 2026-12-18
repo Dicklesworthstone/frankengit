@@ -365,7 +365,9 @@ describe("reference snapshot", () => {
         if (path !== "/api/v1/source/tags/inspect" || form.get("ref_hex") !== tag.ref_hex ||
             form.get("expected_object") !== tag.object_id) return new Response(null, { status: 400 });
         return Response.json({ ...page, type: "source_tag", ...tag, ref_hex: fault === "tag" ? raw.ref_hex : tag.ref_hex,
+          signature_verified: false, tagger_is_authenticated_principal: false,
           peeled_kind: "commit", peeled_object: C, annotation_count: 1, annotations: [{ object_id: tag.object_id,
+            signature: "absent", signature_verified: false,
             target: C, target_kind: "commit", body_bytes: Buffer.byteLength(body), body_hex: strToHex(body) }] });
       },
     });
@@ -384,6 +386,8 @@ describe("reference snapshot", () => {
       const tags = refList(r, refs, "tags").html;
       expect(tags).toContain(tag.ref_hex);
       expect(tags).toContain("/commit/" + C);
+      expect(tags).toContain("Notes");
+      expect(tags).toContain(tag.object_id);
       for (fault of ["lossy", "hex", "oid", "null", "cursor", "tag", "encoding"]) {
         await expect(read()).rejects.toThrow("Invalid forge page");
       }
@@ -452,11 +456,12 @@ describe("reference snapshot", () => {
     const head = "refs/heads/trunk";
     const id = pullScope.repository_id;
     const { branch, page } = refReplies(snap, tip, id, head);
-    const annotation = (target: string, target_kind: string) => {
+    const annotation = (target: string, target_kind: string, message = "Notes\n") => {
       // GitCompatibleImport also accepts reordered headers and no message separator.
       const raw = target_kind === "commit" ? `type commit\ntag imported\nobject ${target}\n`
-        : `object ${target}\ntype ${target_kind}\ntag v\ntagger A <a@example.test> 100 +0000\n\nNotes\n`;
+        : `object ${target}\ntype ${target_kind}\ntag v\ntagger A <a@example.test> 100 +0000\n\n${message}`;
       return { object_id: fixtureOid("tag", bytes(raw), "sha256"), target, target_kind,
+        signature: "absent", signature_verified: false,
         body_hex: strToHex(raw), body_bytes: Buffer.byteLength(raw) };
     };
     const peeled = "2".repeat(64);
@@ -464,8 +469,19 @@ describe("reference snapshot", () => {
     const outer = annotation(inner.object_id, "tag");
     const tag = refRow("refs/tags/v", outer.object_id);
     const blob = refRow("refs/tags/artwork", "3".repeat(64));
+    const tree = "5".repeat(64);
+    const display = annotation(tree, "tree", "<script>雪 & #7</script>\nInner line\n");
+    const atLimit = "雪".repeat(85) + "!";
+    const boundary = annotation(tree, "tree", atLimit);
+    const oversized = annotation(tree, "tree", atLimit + "!");
+    const binary = annotation(tree, "tree", "before\0after");
+    const invalid = annotation(tree, "tree", "?");
+    invalid.body_hex = invalid.body_hex.slice(0, -2) + "ff";
+    invalid.object_id = fixtureOid("tag", Buffer.from(invalid.body_hex, "hex"), "sha256");
+    const entries = [display, oversized, binary, invalid, boundary, display];
+    const trees = entries.map((entry, i) => refRow("refs/tags/tree-" + i, entry.object_id));
     const rows = [...Array.from({ length: 99 }, (_, i) => refRow("refs/heads/b" + String(i).padStart(2, "0"), tip)),
-      refRow(head, tip), refRow("refs/heads/é", tip), blob, tag];
+      refRow(head, tip), refRow("refs/heads/é", tip), blob, ...trees, tag];
     const ad = { head, format: "sha256" as const, refs: new Map(rows.map(row => [row.ref, row.object_id])) };
     const requests: [number, string | null][] = [];
     let fault = "";
@@ -496,14 +512,19 @@ describe("reference snapshot", () => {
         if (url.pathname !== "/api/v1/source/tags/inspect") return new Response(null, { status: 404 });
         const name = form.get("ref_hex");
         const object_id = form.get("expected_object");
-        if (object_id !== (name === blob.ref_hex ? blob : tag).object_id) return new Response(null, { status: 400 });
+        if (object_id !== rows.find(row => row.ref_hex === name)?.object_id) return new Response(null, { status: 400 });
         const inspected = { ...pullScope, snapshot_token: snap, object_format: "sha256", type: "source_tag",
+          signature_verified: fault === "verified", tagger_is_authenticated_principal: fault === "tagger",
           read_only: true, transaction_created: false, published: false, object_id, ref_hex: name };
         if (name === blob.ref_hex) return Response.json({ ...inspected, annotation_count: 0, annotations: [],
-          peeled_kind: "blob", peeled_object: object_id });
+          peeled_kind: "blob", peeled_object: fault === "blob" ? tip : object_id });
+        const entry = entries.find(x => x.object_id === object_id);
+        if (entry) return Response.json({ ...inspected, annotation_count: 1, annotations: [entry],
+          peeled_kind: fault === "kind" ? "commit" : "tree", peeled_object: tree });
         return Response.json({ ...inspected, ref_hex: fault === "name" ? blob.ref_hex : name,
           peeled_kind: "commit", peeled_object: fault === "target" || fault === "edge" ? tip : peeled, annotation_count: 2,
           annotations: [outer, { ...inner, target: fault === "edge" ? tip : peeled,
+            signature_verified: fault === "inner", signature: fault === "signature" ? "trusted" : "opaque_unverifiable",
             body_hex: fault === "body" ? inner.body_hex.replace(/..$/, "ff") : inner.body_hex }],
         });
       },
@@ -513,13 +534,46 @@ describe("reference snapshot", () => {
     try {
       const { refs } = await resolveRefs();
       expect(requests).toEqual([[100, null], [100, rows[99]!.ref_hex], [50, rows[99]!.ref_hex]]);
-      expect(refs).toHaveLength(rows.length - 1);
-      expect(refs.at(-1)).toEqual({ name: tag.ref, oid: tag.object_id, commit: peeled, annotated: true });
+      expect(refs).toHaveLength(rows.length);
+      expect(refs.at(-1)).toEqual({ name: tag.ref, oid: tag.object_id,
+        tag: { kind: "commit", target: peeled, depth: 2, subject: "Notes" } });
       const html = refList(repo([tip]), refs, "tags").html;
+      expect(html.match(/class="refrow"/g)).toHaveLength(entries.length + 2);
+      expect(html).toContain("artwork");
+      expect(html).toContain("blob");
+      expect(html).toContain(blob.object_id);
+      expect(html).toContain(tree);
+      expect(html).toContain("2 annotations");
+      expect(html).toContain(outer.object_id);
+      expect(html).toContain("&lt;script&gt;雪 &amp; #7&lt;/script&gt;");
+      expect(html).not.toContain("Inner line");
+      expect(html).not.toContain("/issues/7");
+      expect(html).toContain(atLimit);
+      expect(html).not.toContain(atLimit + "!");
+      expect(html).not.toContain("\ufffd");
+      expect(html).not.toContain("\0");
+      expect(html.match(/Message preview unavailable/g)).toHaveLength(3);
+      expect(html).toContain("tree-5");
+      expect(html.indexOf("artwork")).toBeLessThan(html.indexOf("tree-0"));
       expect(html).toContain(peeled);
       expect(html).not.toContain("/commit/" + peeled);
-      expect(refList(repo([peeled]), refs, "tags").html).toContain("/commit/" + peeled);
-      for (fault of ["order", "bytes", "cursor", "after", "moved", "name", "target", "edge", "body"]) {
+      const linked = refList(repo([peeled, tree, blob.object_id]), refs, "tags").html;
+      expect(linked).toContain("/commit/" + peeled);
+      expect(linked).not.toContain("/commit/" + tree);
+      expect(linked).not.toContain("/commit/" + blob.object_id);
+      const paths = repo([tip]);
+      const raw = pathKey(Buffer.of(255));
+      paths.entries.set(raw, { path: raw, type: "blob", oid: blob.object_id, size: 5, mode: "100644" });
+      paths.entries.set("lib #1", { path: "lib #1", type: "tree", oid: tree, size: -1, mode: "040000" });
+      const render = () => refList(paths, refs, "tags").html;
+      expect(render()).toContain('href="/forge/demo/blob-hex/main/ff" data-fg-select');
+      expect(render()).toContain('href="/forge/demo/tree/main/lib%20%231/" data-fg-select');
+      paths.entries.set("copy", { ...paths.entries.get(raw)!, path: "copy" });
+      paths.entries.set("third", { ...paths.entries.get(raw)!, path: "third" });
+      paths.entries.set("lib #1", { path: "lib #1", type: "commit", oid: tree, size: -1, mode: "160000" });
+      expect(render()).not.toContain("data-fg-select");
+      for (fault of ["order", "bytes", "cursor", "after", "moved", "name", "target", "edge", "body",
+        "kind", "blob", "verified", "tagger", "inner", "signature"]) {
         requests.length = 0;
         await expect(resolveRefs()).rejects.toThrow("Invalid forge page");
       }
@@ -3508,6 +3562,9 @@ describe("native Forge Source API viewer client", () => {
     const merge = scenario === "merges" ? mergeFixture() : undefined;
     const tipOid = merge?.tip ?? rootOid;
     const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
+    const tagRefs = scenario === "publication"
+      ? [refRow("refs/tags/docs", blobOid), refRow("refs/tags/source", treeOid), refRow("refs/tags/v1", tipOid)]
+      : [];
     const docs = byteName ? [
       { path_hex: strToHex("docs"), mode: "040000", kind: "directory", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs"]), size: null },
       { path_hex: docPath, mode: "100644", kind: "file", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs/README.md"]), size: 7 },
@@ -3558,6 +3615,7 @@ describe("native Forge Source API viewer client", () => {
             "0000" +
             pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) +
             pkt(`${tipOid} refs/heads/main\n`) +
+            tagRefs.map(row => pkt(`${row.object_id} ${row.ref}\n`)).join("") +
             (fault === "retired" ? pkt(`${tipOid} refs/heads/retired\n`) : "") +
             "0000";
           return new Response(adBody, {
@@ -3629,7 +3687,17 @@ describe("native Forge Source API viewer client", () => {
           if (fault === "landed") page.refs.unshift(refRow("refs/heads/landed", tipOid));
           if (fault === "changed-tip") page.refs[0]!.object_id = A;
           if (fault === "incarnation") page.repository_incarnation = "f".repeat(32);
+          page.refs.push(...tagRefs);
           return Response.json(page);
+        }
+        if (p === "/api/v1/source/tags/inspect") {
+          const row = tagRefs.find(row => row.ref_hex === form.get("ref_hex"));
+          if (!row || form.get("expected_head") !== snap || form.get("expected_object") !== row.object_id) {
+            return new Response("unbound tag", { status: 400 });
+          }
+          return Response.json({ ...page, ...row, type: "source_tag", signature_verified: false,
+            tagger_is_authenticated_principal: false, annotation_count: 0, annotations: [], peeled_object: row.object_id,
+            peeled_kind: row.object_id === treeOid ? "tree" : row.object_id === blobOid ? "blob" : "commit" });
         }
         if (unborn) return new Response("no tree or history before the first commit", { status: 400 });
         if (p === "/api/v1/source/whole-tree") {
@@ -4078,6 +4146,7 @@ describe("native Forge Source API viewer client", () => {
       }
       fault = "";
       const reads = scenario === "snapshot" ? ["/api/v1/default-branch", "/api/v1/source/refs"] : ["/api/v1/issues", "/api/v1/pulls"];
+      if (tagRefs.length) reads.push("/api/v1/source/tags/inspect");
       for (moved of reads) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode).not.toBe(0);
@@ -4165,6 +4234,28 @@ describe("native Forge Source API viewer client", () => {
       expect(selected).not.toBe(updated);
       for (const [held, pin] of [[frame, selected], [later, updated]] as const) {
         const home = (await read(held, "")).text;
+        expect(held.counts.tags).toBe(3);
+        for (const kind of ["branches", "tags"]) {
+          const href = `${kind}/?fg_source=${pin}`;
+          expect(home.split(`href="/forge/demo/${href}"`)).toHaveLength(3); // tab and toolbar
+          const list = await read(held, href);
+          expect(list.status).toBe(200);
+          const main = list.text.split('<main id="main">')[1]!.split("</main>")[0]!;
+          expect(main).toContain(`href="/forge/demo/commit/${tipOid}?fg_source=${pin}"`);
+          expect(main).not.toContain(`/commit/${tipOid}"`);
+          if (kind === "tags") {
+            expect(main).toContain(`href="/forge/demo/blob/main/README.md?fg_source=${pin}"`);
+            expect(main).toContain(`href="/forge/demo/?fg_source=${pin}"`);
+            expect(main).toContain(`data-copy="${treeOid}"`);
+            expect(main).toContain(`data-copy="${blobOid}"`);
+            expect(main).not.toContain("/commit/" + treeOid);
+            expect(main).not.toContain("/commit/" + blobOid);
+          }
+          const stale = await read(held === frame ? later : frame, href + "&extra=discard-me");
+          expect(stale.status).toBe(409);
+          expect(stale.text).toContain(`href="/forge/demo/${kind}/">View latest ${kind}</a>`);
+          expect(stale.text).not.toContain("discard-me");
+        }
         const targets = ["blob/main/README.md", receiptPath, "pulls/9"];
         if (byteName) targets.push("blob-hex/main/" + byteName);
         const rows = home + (await read(held, "pulls/")).text + (await read(held, "pulls/?state=closed")).text;

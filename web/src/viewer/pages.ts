@@ -137,7 +137,7 @@ function linkIds(r: Repo, escaped: string) {
  * With `href` the rest of the subject links there (lists); without it, commit ids in the subject
  * link to their commits (the commit page).
  */
-function subjectHtml(r: Repo, subject: string, href?: string) {
+function subjectHtml(r: Repo, subject: string, href?: string, pin = false) {
   const parts = subject.split(/(#[1-9]\d{0,15}\b)/);
   return parts
     .map((part) => {
@@ -145,7 +145,9 @@ function subjectHtml(r: Repo, subject: string, href?: string) {
       const kind = m && r.numbers.get(Number(m[1]));
       if (kind) return `<a ${selectionHref(`${r.base}/${kind}/${m![1]}`)}>${escape(part)}</a>`;
       if (!part) return "";
-      return href ? `<a href="${href}">${escape(part)}</a>` : linkIds(r, escape(part));
+      if (!href) return linkIds(r, escape(part));
+      const link = pin ? selectionHref(href) : `href="${escape(href)}"`;
+      return `<a ${link}>${escape(part)}</a>`;
     })
     .join("");
 }
@@ -361,7 +363,7 @@ export interface HomeExtras {
 export function home(r: Repo, x: HomeExtras): Fragment {
   const langs = languages(r.entries.values());
   const files = [...r.entries.values()].filter((e) => e.type === "blob").length;
-  const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" href="${r.base}/branches/">${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" href="${r.base}/tags/">${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" href="${r.base}/commits/">${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
+  const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" ${selectionHref(`${r.base}/branches/`)}>${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" ${selectionHref(`${r.base}/tags/`)}>${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" href="${r.base}/commits/">${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
   const list = r.tip
     ? `<div class="box">${lastCommitBar(r, "")}${fileTable(r, "")}</div>`
     : `<div class="box"><p class="note">The default branch <code>${escape(r.branch)}</code> has no commits yet. Files will appear here after its first commit.</p></div>`;
@@ -655,32 +657,77 @@ export function commitPage(r: Repo, c: Commit, files: FileDiff[] | null): Fragme
 
 /* ---------------------------------------------------------------- refs */
 
+// Index only requested targets. Git tags identify objects, so never pick one
+// filename arbitrarily when several paths share the same object.
+function tagLocations(r: Repo, refs: ForgeRef[]) {
+  const paths = new Map<string, TreeEntry | null>();
+  for (const { tag } of refs) {
+    if (tag && tag.kind !== "commit") paths.set(tag.target, null);
+  }
+  if (paths.size) {
+    for (const entry of r.entries.values()) {
+      const previous = paths.get(entry.oid);
+      if (previous === undefined) continue;
+      if (previous) paths.delete(entry.oid); // Further matches cannot restore uniqueness.
+      else paths.set(entry.oid, entry);
+    }
+  }
+  return (tag: ForgeRef["tag"]) => {
+    if (!tag || tag.kind === "commit") return;
+    if (tag.kind === "tree" && tag.target === r.tip?.tree) return treeUrl(r, "");
+    const entry = paths.get(tag.target);
+    if (entry?.type === tag.kind) return pathUrl(r, tag.kind, entry.path);
+  };
+}
+
+function tagDetails(oid: string, tag: NonNullable<ForgeRef["tag"]>) {
+  const id = (label: string, value: string) =>
+    `<div class="sub tag-id"><span>${label}</span><code>${escape(value)}</code>${copyButton(value, `Copy ${label} ID`)}</div>`;
+  const target = id(tag.kind, tag.target);
+  if (!tag.depth) return target;
+  const depth = tag.depth === 1 ? "1 annotation" : `${tag.depth} annotations`;
+  const preview = tag.subject === null ? "<i>Message preview unavailable</i>" : escape(tag.subject);
+  return `<div class="sub"><span class="badge">${depth}</span><bdi>${preview}</bdi></div>${id("tag", oid)}${target}`;
+}
+
 export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): Fragment {
   const isBranch = kind === "branches";
   const prefix = isBranch ? "refs/heads/" : "refs/tags/";
+  const location = isBranch ? undefined : tagLocations(r, refs);
   const rows = refs
     .filter((x) => refStartsWith(x.name, prefix))
-    .map((x) => ({ ref: x, c: r.commits.get(x.commit) }))
+    .map(ref => {
+      const c = ref.tag && ref.tag.kind !== "commit" ? undefined : r.commits.get(ref.tag?.target ?? ref.oid);
+      return { ref, c };
+    })
     .sort((a, b) => {
       if (isBranch && a.ref.name === `refs/heads/${r.branch}`) return -1;
       if (isBranch && b.ref.name === `refs/heads/${r.branch}`) return 1;
       // Stable ties preserve the inventory's Git byte order across locales.
-      return (b.c?.committer.time ?? 0) - (a.c?.committer.time ?? 0);
+      if (!a.c || !b.c) return a.c ? -1 : b.c ? 1 : 0;
+      return b.c.committer.time - a.c.committer.time;
     })
     .map(({ ref, c }) => {
       const name = typeof ref.name === "string" ? escape(ref.name.slice(prefix.length))
         : `<span class="badge">ref hex</span> ${escape(ref.name.hex)}`;
       const dflt = isBranch && ref.name === `refs/heads/${r.branch}` ? ` <span class="default">default</span>` : "";
-      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)} · ${personLine(c.committer, "")}</div>` : "";
+      const url = c ? `${r.base}/commit/${c.oid}` : location?.(ref.tag);
+      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, url, true)} · ${personLine(c.committer, "")}</div>` : "";
       const label = `${isBranch ? ICON.branch : ICON.tag} ${name}`;
-      const title = c ? `<a class="title" href="${r.base}/commit/${ref.commit}">${label}</a>` : `<span class="title">${label}</span>`;
-      return `<li class="refrow"><div class="main">${title}${dflt}${sub}</div><div class="side">${commitReference(r, ref.commit)}</div></li>`;
+      const title = url ? `<a class="title" ${selectionHref(url)}>${label}</a>` : `<span class="title">${label}</span>`;
+      const details = ref.tag ? tagDetails(ref.oid, ref.tag) : "";
+      let side = "";
+      if (isBranch) {
+        const id = c && url ? `<a class="sha" ${selectionHref(url)}>${short(c.oid)}</a>` : `<code>${escape(ref.oid)}</code>`;
+        side = `<div class="side">${id}</div>`;
+      }
+      return `<li class="refrow"><div class="main">${title}${dflt}${details}${sub}</div>${side}</li>`;
     });
   const n = rows.length;
   return {
     title: isBranch ? "Branches" : "Tags",
     tab: kind,
-    html: `<div class="toolbar"><span class="stat"><b>${grouped(n)}</b> ${isBranch ? (n === 1 ? "branch" : "branches") : n === 1 ? "tag" : "tags"}${isBranch ? "" : ", newest first"}</span></div>${n ? `<ul class="rows box">${rows.join("")}</ul>` : `<div class="box"><p class="note">No ${kind}.</p></div>`}`,
+    html: `<div class="toolbar"><span class="stat"><b>${grouped(n)}</b> ${isBranch ? (n === 1 ? "branch" : "branches") : n === 1 ? "tag" : "tags"}</span>${!isBranch && n ? '<span class="meta">Tag signatures are not verified.</span>' : ""}</div>${n ? `<ul class="rows box">${rows.join("")}</ul>` : `<div class="box"><p class="note">No ${kind}.</p></div>`}`,
   };
 }
 

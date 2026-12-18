@@ -243,7 +243,18 @@ function checkHistory(rows: readonly { version: number }[], high: number, { afte
 
 /** Only names without a lossless UTF-8 spelling use the exact Git bytes in hex. */
 export type SourceRef = string | { readonly hex: string };
-export type ForgeRef = Omit<Ref, "name"> & { name: SourceRef };
+/** One advertised ref. Only the direct object can anchor a native history read. */
+export interface ForgeRef {
+  name: SourceRef;
+  oid: string;
+  tag?: {
+    kind: "commit" | "tree" | "blob";
+    target: string;
+    depth: number;
+    /** First line of the outer message, empty if absent, null if omitted. */
+    subject: string | null;
+  };
+}
 function refHexOf(name: SourceRef) {
   return typeof name === "string" ? strToHex(name) : name.hex;
 }
@@ -1375,32 +1386,49 @@ interface TagRead extends RefRead {
   ref_hex: string;
   object_id: string;
   peeled_object: string;
-  peeled_kind: string;
+  peeled_kind: "commit" | "tree" | "blob";
+  signature_verified: false;
+  tagger_is_authenticated_principal: false;
   annotation_count: number;
-  annotations: { object_id: string; target: string; target_kind: string; body_bytes: number; body_hex: string }[];
+  annotations: { object_id: string; target: string; target_kind: string; body_bytes: number; body_hex: string;
+    signature: "absent" | "opaque_unverifiable"; signature_verified: false }[];
+}
+
+// Imported messages are arbitrary bytes. Keep only complete, displayable first lines.
+function tagSubject(body: Buffer, start: number, budget: number) {
+  const newline = body.indexOf(10, start);
+  const line = body.subarray(start, newline < 0 ? body.length : newline);
+  if (line.length > Math.min(256, budget) || line.includes(0)) return null;
+  const text = line.toString("utf8");
+  return Buffer.from(text).equals(line) ? text.trim() : null;
 }
 
 // The outer tag's Git ID commits to every target link. Check the original bytes before rendering a peel.
-function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
+function checkTag(tag: TagRead, refHex: string, oid: string, peeled: string | undefined, budget: number) {
   const format = tag.object_format;
   if (tag.ref_hex !== refHex || tag.object_id !== oid || !validOid(format, tag.peeled_object) ||
+      tag.signature_verified !== false || tag.tagger_is_authenticated_principal !== false ||
       (peeled !== undefined && peeled !== tag.peeled_object) || !["blob", "tree", "commit"].includes(tag.peeled_kind) ||
       !Array.isArray(tag.annotations) || tag.annotation_count !== tag.annotations.length || tag.annotation_count > 64) {
     throw new ForgePageError("mismatched advertised tag");
   }
   let expected = oid;
+  let subject: string | null = "";
   let remaining = 4 * 1024 * 1024;
   for (const [i, entry] of tag.annotations.entries()) {
     const kind = i + 1 === tag.annotation_count ? tag.peeled_kind : "tag";
     if (entry?.object_id !== expected || !validOid(format, entry.target) || entry.target_kind !== kind ||
+        entry.signature_verified !== false || (entry.signature !== "absent" && entry.signature !== "opaque_unverifiable") ||
         !Number.isSafeInteger(entry.body_bytes) || entry.body_bytes < 1 || entry.body_bytes > Math.min(remaining, 1024 * 1024) ||
         typeof entry.body_hex !== "string" || entry.body_hex.length !== entry.body_bytes * 2) {
       throw new ForgePageError("invalid tag chain");
     }
-    const body = hexToBytes(entry.body_hex);
+    const body = Buffer.from(hexToBytes(entry.body_hex));
     verifyObject(format, "tag", expected, body);
     // Match parse_annotated_tag's import profile. Only the two target fields must be unique and unfolded.
-    const headers = Buffer.from(body).toString("latin1").split("\n\n", 1)[0]!;
+    const separator = body.indexOf("\n\n");
+    const headers = body.toString("latin1", 0, separator < 0 ? body.length : separator);
+    if (i === 0 && separator >= 0) subject = tagSubject(body, separator + 2, budget);
     const targets = new Map<string, string>();
     let targetField = false;
     for (const line of headers.split("\n")) {
@@ -1419,6 +1447,7 @@ function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
     expected = entry.target;
   }
   if (expected !== tag.peeled_object) throw new ForgePageError("mismatched tag target");
+  return { kind: tag.peeled_kind, target: expected, depth: tag.annotation_count, subject };
 }
 
 // Native RefName syntax is defined in ASCII. Callers bound the original bytes.
@@ -1465,6 +1494,7 @@ export async function resolveForgeRefs(
     throw new ForgePageError("mismatched default ref");
   }
   const refs: ForgeRef[] = [];
+  let previewBytes = 1024 * 1024;
   for (const { name, oid, peeled } of await checkInventory(forge, ad, selection)) {
     if (refStartsWith(name, "refs/tags/")) {
       const refHex = refHexOf(name);
@@ -1472,11 +1502,11 @@ export async function resolveForgeRefs(
         object_format: format, ref_hex: refHex, expected_head: selection.snapshot_token, expected_object: oid,
       }, 12 * 1024 * 1024);
       refSelection(tag, "source_tag", selection);
-      checkTag(tag, refHex, oid, peeled);
-      if (tag.peeled_kind !== "commit") continue;
-      refs.push({ name, oid, commit: tag.peeled_object, annotated: tag.annotation_count > 0 });
+      const inspected = checkTag(tag, refHex, oid, peeled, previewBytes);
+      if (inspected.subject) previewBytes -= Buffer.byteLength(inspected.subject);
+      refs.push({ name, oid, tag: inspected });
     } else {
-      refs.push({ name, oid, commit: oid, annotated: false });
+      refs.push({ name, oid });
     }
   }
   return { refs, selection, defaultRef };

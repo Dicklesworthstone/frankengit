@@ -323,6 +323,10 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 @media (max-width:720px){.timeline::before{left:15px}.post{grid-template-columns:32px minmax(0,1fr);gap:10px}.post .avatar{width:32px;height:32px;font-size:12px}}
 /* branches & tags */
 .refrow .title{font:600 13.5px var(--mono);font-variant-ligatures:none;white-space:normal;overflow-wrap:anywhere}
+.refrow a.title{color:var(--sky)}.refrow a.title:hover{text-decoration:underline}
+.refrow .sub{overflow-wrap:anywhere}
+.refrow .tag-id{display:grid;grid-template-columns:4.5em minmax(0,max-content) auto;justify-content:start}
+.tag-id code{font:12px var(--mono);font-variant-ligatures:none}
 .default{font-size:11px;font-weight:700;color:var(--accent);border:1px solid rgb(255 138 61/.4);border-radius:999px;padding:0 7px}
 /* finder */
 dialog.finder{width:min(680px,94vw);max-height:min(70vh,640px);margin:12vh auto auto;padding:0;border:1px solid var(--line-3);border-radius:14px;background:var(--panel-2);color:var(--text);box-shadow:0 30px 90px rgb(0 0 0/.7);overflow:hidden}
@@ -344,6 +348,7 @@ footer .grow{flex:1}
 @media (max-width:720px){
 .top .wrap{gap:8px}.brand span{display:none}.finder-btn{min-width:0;width:36px;padding:0;justify-content:center}.finder-btn span,.finder-btn kbd{display:none}
 .repohead{padding-top:16px}.repotitle h1{font-size:18px}.repoactions{margin-left:0;width:100%}
+.tabs{flex-wrap:wrap}.tabs a{gap:5px;padding:8px 7px}
 .boxhead{padding:10px 12px}.rows>li{padding:11px 12px}.rows .side .sha{display:none}
 .commit-hero{padding:16px}.commit-meta{padding:12px 16px}.md table{font-size:.86em}
 .commit-meta .right{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:8px}
@@ -529,7 +534,8 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
   const desc = o.description ?? c.description;
   const tabs = TABS.map(([tab, label, icon, href]) => {
     const count = tabCount(tab, c.counts);
-    return `<a href="${base}/${href}"${tab === o.tab ? ' aria-current="page"' : ""}>${ICON[icon]}${label}${count !== undefined ? ` <span class="count">${n(count)}</span>` : ""}</a>`;
+    const pin = tab === "branches" || tab === "tags" ? `?fg_source=${c.source}` : "";
+    return `<a href="${base}/${href}${pin}"${tab === o.tab ? ' aria-current="page"' : ""}>${ICON[icon]}${label}${count !== undefined ? ` <span class="count">${n(count)}</span>` : ""}</a>`;
   }).join("");
   const clone = c.cloneUrl && c.tip
     ? `<details class="clone"><summary class="btn primary">${ICON.code}Clone</summary><div class="pop"><p>Clone the latest snapshot over HTTPS from FrankenGit's own server:</p><div class="field"><input readonly value="git clone --depth 1 ${esc(c.cloneUrl)}" aria-label="Clone command"><button type="button" data-copy="git clone --depth 1 ${esc(c.cloneUrl)}" aria-label="Copy clone command">${ICON.copy}</button></div></div></details>`

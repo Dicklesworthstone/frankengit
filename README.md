@@ -616,6 +616,36 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Reading a tag without guessing what it names
+
+Suppose a release has a tag on the release commit and a separate tag on
+the exact bytes of a generated file. Open **Tags** in the generated viewer
+to compare them. Both names count. The file tag shows a `blob` ID, which
+stays the same if someone renames the file without changing its contents.
+If those bytes occur at exactly one path in the selected default tree,
+the tag name opens that file. If two paths contain the same bytes, the ID
+is still available to copy and the viewer leaves the name unlinked.
+Directory tags use the same rule. A tag on the root tree opens the
+repository home page.
+
+An annotated tag has its own identity. For example, two release notes can
+point to the same commit while having different tag IDs. The page shows
+the outer ID, the number of annotations, a short preview when available,
+and the final target kind and ID. The generator checks the
+[native tag inspection](docs/HTTP_TAG_API.md#inspect-a-tag-and-its-nested-annotation-chain)
+against the advertised ref at the selected source head. It hashes the
+original bytes of each annotation in the repository's object format and
+checks each link before using the next one. These checks establish object
+identity. Signatures remain unverified.
+
+Only a ref pointing directly to a commit can start a
+[history read](docs/HTTP_SOURCE_API.md). A tag can link to a commit page
+already obtained through such a ref. For a tagged file or directory, the
+generator scans the verified default tree once, keeping matches only for
+requested IDs and discarding a match when another path shares it. This
+also works for Git paths without a UTF-8 spelling. Following a link from
+**Tags** or **Branches** checks the same source selection as the list.
+
 ### Native milestone planning
 
 `fg milestone` now opens, edits, closes and reopens repository milestones with

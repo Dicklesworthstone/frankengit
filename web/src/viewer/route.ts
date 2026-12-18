@@ -123,7 +123,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     case "branches":
     case "tags": {
       if (rest === head) return slashed(`${head}/`);
-      if (rest === `${head}/`) return { kind: "page", page: head, immutable: false };
+      if (rest === `${head}/`) return { kind: "page", page: head, immutable: false, retryLabel: `View latest ${head}` };
       break;
     }
     case "milestones": {

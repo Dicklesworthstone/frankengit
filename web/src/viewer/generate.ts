@@ -198,7 +198,7 @@ let chrome: Chrome;
   const branch = defaultRef.slice("refs/heads/".length);
   const tipRef = refs.find(r => r.name === defaultRef);
   if (!!treeData !== !!tipRef) throw new ForgePageError("mismatched default ref");
-  step(`${refs.length} refs (${format}); ${branch} ${tipRef ? "at " + tipRef.commit : "has no commits"}`);
+  step(`${refs.length} refs (${format}); ${branch} ${tipRef ? "at " + tipRef.oid : "has no commits"}`);
   const commits = new Map<string, Commit>();
   const commitAnchor = new Map<string, { ref: SourceRef; tip: string }>();
   const order: string[] = [];
@@ -226,21 +226,21 @@ let chrome: Chrome;
       selection,
       format,
       expectedHead: snapshotHead,
-      expectedRefTip: tipRef.commit,
+      expectedRefTip: tipRef.oid,
     });
     const root = defaultRange.commits[0]?.tree;
     if (!root || treeData.rootTree !== root) throw new ForgePageError("mismatched tip tree");
     verifyTree(format, root, byPath, children);
     for (const c of defaultRange.commits) {
       commits.set(c.oid, c);
-      commitAnchor.set(c.oid, { ref: defaultRef, tip: tipRef.commit });
+      commitAnchor.set(c.oid, { ref: defaultRef, tip: tipRef.oid });
       order.push(c.oid);
     }
     last = await forgeLastChanges(forge, {
       ref: defaultRef,
       format,
       expectedHead: snapshotHead,
-      expectedRefTip: tipRef.commit,
+      expectedRefTip: tipRef.oid,
       maxCommits: 128,
       maxTreeEntries: 500_000,
       limit: 5000,
@@ -255,7 +255,7 @@ let chrome: Chrome;
         }
       },
     });
-    if (!last.has("")) last.set("", tipRef.commit);
+    if (!last.has("")) last.set("", tipRef.oid);
     step(`last change found for ${last.size} paths`);
   }
   async function extendHistory(ref: SourceRef, tip: string, startCommit?: string) {
@@ -274,8 +274,9 @@ let chrome: Chrome;
     }
   }
   for (const r of refs) {
-    if (r.annotated || commits.has(r.commit)) continue;
-    await extendHistory(r.name, r.commit);
+    // History requires a direct commit. A verified peel is only a display target.
+    if (r.tag && (r.tag.depth !== 0 || r.tag.kind !== "commit")) continue;
+    if (!commits.has(r.oid)) await extendHistory(r.name, r.oid);
   }
   // Map iteration visits appended commits too, so nested merges need no recursion.
   // Each first-parent walk already covered parent zero. Follow the other edges in
@@ -324,7 +325,7 @@ let chrome: Chrome;
     description: cfg.description,
     upstream: cfg.upstream,
     branch,
-    tip: tipRef ? commits.get(tipRef.commit)! : null,
+    tip: tipRef ? commits.get(tipRef.oid)! : null,
     entries: byPath,
     children,
     last,
@@ -350,7 +351,7 @@ let chrome: Chrome;
     description: cfg.description,
     upstream: cfg.upstream,
     branch,
-    tip: tipRef?.commit ?? null,
+    tip: tipRef?.oid ?? null,
     objectFormat: format,
     counts: {
       commits: order.length,
@@ -437,7 +438,7 @@ let chrome: Chrome;
         expectedEntries: byPath,
         format,
         expectedHead: snapshotHead,
-        expectedCommit: tipRef.commit,
+        expectedCommit: tipRef.oid,
         maxTotalBytes: BATCH_TARGET_BYTES,
         maxBlobBytes: RAW_MAX,
       });
@@ -558,11 +559,8 @@ let chrome: Chrome;
     step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits` : ""}`);
   }
 
-  {
-    const all = refs;
-    await putPage("branches", refList(repo, all, "branches"));
-    await putPage("tags", refList(repo, all, "tags"));
-  }
+  await putPage("branches", refList(repo, refs, "branches"));
+  await putPage("tags", refList(repo, refs, "tags"));
 
   /* ---------------------------------------------------------------- issues and pull requests */
 
