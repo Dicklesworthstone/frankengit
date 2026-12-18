@@ -378,6 +378,10 @@ footer .grow{flex:1}
 
 export const VIEWER_JS = `(()=>{
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+// The Worker never receives URL fragments. Keep the heading or line number
+// on the explicit retry of the same path, never on the list restart.
+const retry=$('.selection-actions a.primary');
+if(retry&&location.hash)retry.hash=location.hash;
 const now=Date.now();
 const rel=t=>{const s=(now-t)/1e3;if(s<0)return null;const u=[[60,'second'],[60,'minute'],[24,'hour'],[30,'day']];let v=s;for(const[k,n]of u){if(v<k)return Math.max(1,Math.floor(v))+' '+n+(Math.floor(v)===1?'':'s')+' ago';v/=k}return null};
 for(const e of $$('time[data-rel]')){const r=rel(Date.parse(e.dateTime));if(r)e.textContent=r}
@@ -496,12 +500,17 @@ export function selectionHref(path: string) {
 
 function bindSelections(fragment: string, base: string, source: string) {
   if (!fragment.includes(" data-fg-select")) return fragment;
-  // These links have no fragment. A # in the escaped attribute can be part
-  // of a character reference such as &#39; in a Git filename.
-  return fragment.replace(/ href="([^"?]+)(\?state=closed)?" data-fg-select(?=[ >])/g,
-    (match, path: string, filter?: string) => path.startsWith(base + "/")
-      ? ` href="${path}${filter ? "?state=closed&amp;" : "?"}fg_source=${source}"`
-      : match);
+  return fragment.replace(/ href="([^"]+)" data-fg-select(?=[ >])/g, (match, href: string) => {
+    if (!href.startsWith(base + "/")) return match;
+    // Insert the query before a document fragment. The # in an escaped
+    // apostrophe (&#39;) is part of the path. A literal & is escaped by esc.
+    const hash = href.search(/(?<!&)#/);
+    const path = hash < 0 ? href : href.slice(0, hash);
+    const anchor = hash < 0 ? "" : href.slice(hash);
+    const query = path.indexOf("?");
+    if (query >= 0 && path.slice(query) !== "?state=closed") return match;
+    return ` href="${path}${query < 0 ? "?" : "&amp;"}fg_source=${source}${anchor}"`;
+  });
 }
 
 /** The complete page around one generated fragment. */

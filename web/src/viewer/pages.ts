@@ -143,7 +143,7 @@ function subjectHtml(r: Repo, subject: string, href?: string) {
     .map((part) => {
       const m = part.match(/^#([1-9]\d{0,15})$/);
       const kind = m && r.numbers.get(Number(m[1]));
-      if (kind) return `<a href="${r.base}/${kind}/${m![1]}">${escape(part)}</a>`;
+      if (kind) return `<a ${selectionHref(`${r.base}/${kind}/${m![1]}`)}>${escape(part)}</a>`;
       if (!part) return "";
       return href ? `<a href="${href}">${escape(part)}</a>` : linkIds(r, escape(part));
     })
@@ -154,7 +154,7 @@ function subjectHtml(r: Repo, subject: string, href?: string) {
 function messageHtml(r: Repo, body: string) {
   return linkIds(r, escape(body)).replace(/(?<![&\w])#([1-9]\d{0,15})\b/g, (whole, n: string) => {
     const kind = r.numbers.get(Number(n));
-    return kind ? `<a href="${r.base}/${kind}/${n}">${whole}</a>` : whole;
+    return kind ? `<a ${selectionHref(`${r.base}/${kind}/${n}`)}>${whole}</a>` : whole;
   });
 }
 
@@ -172,7 +172,7 @@ export function pageSources(r: Repo) {
       if (!r.tip) throw new Error("Cannot render a file without a default tip");
       const last = r.commits.get(r.last.get(entry.path) ?? r.tip.oid) ?? r.tip;
       return digest(
-        entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
+        "source-breadcrumbs-v1", entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
         last.subject.includes("#") ? subjectHtml(r, last.subject, `${r.base}/commit/${last.oid}`) : null,
         // The same bytes can be a file or a link. A match can appear or disappear
         // in a later tree without changing the link or its last-change commit.
@@ -225,12 +225,12 @@ function lastCommitBar(r: Repo, path: string, extra = "") {
 function crumbs(r: Repo, path: string, isFile: boolean) {
   const parts = path.split("/");
   let at = "";
-  const out = [`<a href="${r.base}/">${escape(r.name)}</a>`];
+  const out = [`<a ${selectionHref(treeUrl(r, ""))}>${escape(r.name)}</a>`];
   parts.forEach((part, i) => {
     at = at ? `${at}/${part}` : part;
     const lastPart = i === parts.length - 1;
     out.push(`<span class="sep">/</span>`);
-    out.push(lastPart ? `<b>${componentHtml(part)}</b>` : `<a href="${treeUrl(r, at)}">${componentHtml(part)}</a>`);
+    out.push(lastPart ? `<b>${componentHtml(part)}</b>` : `<a ${selectionHref(treeUrl(r, at))}>${componentHtml(part)}</a>`);
   });
   const copy = hasBytePath(path)
     ? `<button type="button" class="btn small" data-copy="${pathHex(path)}" aria-label="Copy path as hex">${ICON.copy} Copy path as hex</button>`

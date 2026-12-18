@@ -173,6 +173,22 @@ test('one stored selection follows its serving frame while direct links and othe
   }
 });
 
+test('document selections bind before the fragment and preserve escaped path bytes on reuse', async t => {
+  const { chrome, request, values } = await fixture(t);
+  const path = "/forge/demo/blob/main/O'Brien%23.md";
+  const fragment = `<a ${selectionHref(path + "#part?x&y'#end")}>Chapter</a>`;
+  values.set(await pageKey(SCOPE, ''), { value: bytes(fragment), metadata: { t: 'Code', b: 'code' } });
+  let old;
+  for (const snapshot of ['initial', 'changed-discussion']) {
+    chrome.snapshot = snapshot;
+    const pin = await navigationSource(SCOPE, chrome);
+    const body = await (await request()).text();
+    assert.ok(body.includes(`href="/forge/demo/blob/main/O&#39;Brien%23.md?fg_source=${pin}#part?x&amp;y&#39;#end">Chapter</a>`));
+    if (old) assert.equal((await request(old)).status, 409);
+    old = path + '?fg_source=' + pin;
+  }
+});
+
 test('short commit redirects preserve a validated source through the second request', async t => {
   const { request, chrome, state } = await fixture(t);
   const path = '/forge/demo/commit/';

@@ -5,6 +5,7 @@
 import hljs from "highlight.js";
 import { Marked, type Tokens } from "marked";
 import { pathKey, pathLabel, pathUrl } from "./paths";
+import { selectionHref } from "./shell";
 export { encodePath } from "./paths";
 
 export const escape = (s: string) =>
@@ -218,6 +219,12 @@ const ATTRS: Record<string, Set<string>> = {
   div: new Set(["width"]),
 };
 
+// Only local destinations produced by resolveUrl depend on the selected tree.
+// Fragment-only, mail and external links keep their original navigation.
+function documentHref(url: string, ctx: LinkContext | undefined) {
+  return ctx && url.startsWith(ctx.base + "/") ? selectionHref(url) : `href="${escape(url)}"`;
+}
+
 function attributes(tag: string, raw: string, ctx: LinkContext | undefined): string | undefined {
   let out = "";
   const re = /([^\s"'>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
@@ -227,8 +234,8 @@ function attributes(tag: string, raw: string, ctx: LinkContext | undefined): str
     let value = decodeEntities(m[2] ?? m[3] ?? m[4] ?? "");
     if (name === "href") {
       const url = resolveUrl(value, ctx, false);
-      if (!url) continue;
-      value = url;
+      if (url) out += " " + documentHref(url, ctx);
+      continue;
     } else if (name === "src") {
       const url = resolveUrl(value, ctx, true);
       if (!url) return undefined;
@@ -319,18 +326,25 @@ export function slugify(text: string) {
 /** GitHub-flavoured Markdown with sanitized HTML, resolved links and highlighted code. */
 export function markdown(src: string, ctx?: LinkContext): string {
   const ids = new Map<string, number>();
+  let inAnchor = false;
   const md = new Marked({ gfm: true, breaks: false, async: false });
   md.use({
     renderer: {
       html(token: Tokens.HTML | Tokens.Tag) {
-        return sanitizeHtml(token.text, ctx);
+        // Inline HTML can open and close an anchor in separate tokens.
+        const html = sanitizeHtml(token.text, ctx);
+        for (const tag of html.matchAll(/<\/?a(?=[ >])/g)) inAnchor = tag[0] === "<a";
+        return html;
       },
       link(token: Tokens.Link) {
+        if (inAnchor) return this.parser.parseInline(token.tokens);
+        inAnchor = true;
         const inner = this.parser.parseInline(token.tokens);
+        inAnchor = false;
         const href = resolveUrl(token.href, ctx, false);
         if (!href) return inner;
         const external = /^https?:/i.test(href);
-        return `<a href="${escape(href)}"${token.title ? ` title="${escape(token.title)}"` : ""}${external ? ' rel="nofollow noopener" target="_blank"' : ""}>${inner}</a>`;
+        return `<a ${documentHref(href, ctx)}${token.title ? ` title="${escape(token.title)}"` : ""}${external ? ' rel="nofollow noopener" target="_blank"' : ""}>${inner}</a>`;
       },
       image(token: Tokens.Image) {
         const src = resolveUrl(token.href, ctx, true);
@@ -361,7 +375,7 @@ export function markdown(src: string, ctx?: LinkContext): string {
       text(token: Tokens.Text | Tokens.Escape) {
         if ("tokens" in token && token.tokens) return this.parser.parseInline(token.tokens);
         const html = "escaped" in token && token.escaped ? token.text : escape(token.text);
-        return references(html, ctx);
+        return inAnchor ? html : references(html, ctx);
       },
       table(token: Tokens.Table) {
         const head = `<tr>${token.header.map((c) => this.tablecell(c)).join("")}</tr>`;
@@ -382,7 +396,7 @@ function references(html: string, ctx: LinkContext | undefined) {
   if (!ctx?.numbers) return html;
   return html.replace(/(^|[\s(\[])#([1-9]\d{0,15})\b/g, (all, before: string, digits: string) => {
     const kind = ctx.numbers!(Number(digits));
-    return kind ? `${before}<a href="${ctx.base}/${kind}/${digits}">#${digits}</a>` : all;
+    return kind ? `${before}<a ${selectionHref(`${ctx.base}/${kind}/${digits}`)}>#${digits}</a>` : all;
   });
 }
 

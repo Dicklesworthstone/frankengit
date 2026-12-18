@@ -603,6 +603,38 @@ describe("Git symlinks in generated pages", () => {
   });
 });
 
+describe("Document selections", () => {
+  const r = repo([A]);
+  const ctx = { base: r.base, branch: r.branch, dir: "docs", lookup: () => undefined, numbers: (n: number) => r.numbers.get(n) };
+
+  test("relative Markdown and HTML, byte paths and breadcrumbs select from the displayed tree", () => {
+    const content = markdown(
+      "[guide](guide.md#intro) [bytes](../%FF#L1) [top](../#home)\n\n" +
+      '<a title="read" href="guide.md#intro">Manual</a> [section](#intro) [mail](mailto:a@example.org)\n\n' +
+      '<a href="https://example.org/" data-fg-select>External</a> [external](https://example.org/#intro)', ctx);
+    expect(content.split('href="/forge/demo/blob/main/docs/guide.md#intro" data-fg-select')).toHaveLength(3);
+    expect(content).toContain('href="/forge/demo/blob-hex/main/ff#L1" data-fg-select');
+    expect(content).toContain('href="/forge/demo/#home" data-fg-select');
+    expect(content).toContain('href="#intro">section</a>');
+    expect(content).toContain('href="mailto:a@example.org">mail</a>');
+    expect(content.match(/ data-fg-select/g)).toHaveLength(4);
+    const crumbs = tree(r, "docs/sub").html;
+    expect(crumbs).toContain('href="/forge/demo/" data-fg-select>demo</a>');
+    expect(crumbs).toContain('href="/forge/demo/tree/main/docs/" data-fg-select>docs</a>');
+  });
+
+  test("an explicit link keeps its entire label and only adjacent prose links the record", () => {
+    for (const link of ['[See **#7**](guide.md)', '<a href="guide.md">See <strong>#7</strong></a>']) {
+      const content = markdown(link + " and #7", ctx);
+      expect(content).toContain('>See <strong>#7</strong></a> and ');
+      expect(content.match(/<a /g)).toHaveLength(2);
+      expect(content).toContain('href="/forge/demo/issues/7" data-fg-select>#7</a>');
+    }
+    const linked = { ...commit(A, "Fixes #7"), subject: "Fixes #7" };
+    expect(commitPage(r, linked, []).html.split('href="/forge/demo/issues/7" data-fg-select')).toHaveLength(3);
+  });
+});
+
 test("Older and Newer retain the source and discussion filter, including the return to page one", () => {
   const r = repo([A]);
   const source = "a".repeat(64);
@@ -3614,13 +3646,14 @@ describe("native Forge Source API viewer client", () => {
       expect(fresh.text).toContain("Updated text.");
       expect(fresh.text).not.toContain("Old text");
       expect(fresh.text).toContain("<h2>Milestone</h2><p>#23</p>");
-      expect(fresh.text).toContain('href="/forge/demo/pulls/9"');
+      expect(fresh.text).toContain(`href="/forge/demo/pulls/9?fg_source=${updated}"`);
+      expect((await read(frame, "pulls/9?fg_source=" + updated)).status).toBe(409);
       expect((await read(frame, "issues/7")).status).toBe(404);
       const earlierList = await read(frame, "issues/");
       expect(earlierList.status).toBe(200);
       expect(earlierList.text).not.toContain("Newly opened");
       expect((await read(later, "issues/")).text).toContain("Newly opened");
-      expect((await read(frame, "commit/" + tipOid)).text).not.toContain('href="/forge/demo/issues/7"');
+      expect((await read(frame, "commit/" + tipOid)).text).not.toMatch(/href="\/forge\/demo\/issues\/7["?]/);
 
       // The two namespaces can both have a #7. Refresh the cached links without changing Git.
       fault = "shared-number";
@@ -3631,8 +3664,9 @@ describe("native Forge Source API viewer client", () => {
         const current = await read(shared, path);
         expect(current.status).toBe(200);
         expect(current.text).toContain("#7");
-        expect(current.text).not.toMatch(/href="\/forge\/demo\/(issues|pulls)\/7"/);
-        expect((await read(later, path)).text).toContain('href="/forge/demo/issues/7"');
+        expect(current.text).not.toMatch(/href="\/forge\/demo\/(issues|pulls)\/7["?]/);
+        expect((await read(later, path)).text).toContain(`href="/forge/demo/issues/7?fg_source=${updated}"`);
+        expect((await read(shared, "issues/7?fg_source=" + updated)).status).toBe(409);
       }
       expect((await read(shared, "issues/7")).text).toContain("Updated text.");
       expect((await read(shared, "pulls/7")).text).toContain("Merge receipt #7");
