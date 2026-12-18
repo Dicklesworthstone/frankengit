@@ -31,6 +31,7 @@ suites-agent-agent_adversarial	frankengit-fg030c-agent-adversarial-diw	g4	script
 suites-agent-agent_delegation	frankengit-fg074-agent-delegation-128n	single-node	scripts/e2e/suites/agent/agent_delegation.sh	linux	optional	mechanism	pass
 suites-agent-agent_principals	frankengit-root-doctrine-x2mv.4.34	single-node	scripts/e2e/suites/agent/agent_principals.sh	linux	optional	mechanism	pass
 suites-agent-effect_broker_ledger	frankengit-fg073-effect-broker-ledger-7kh3	g4	scripts/e2e/suites/agent/effect_broker_ledger.sh	any	required	security	pass
+suites-agent-situation_collectors	frankengit-audit-agent-collectors-sjzo	single-node	scripts/e2e/suites/agent/situation_collectors.sh	linux	optional	mechanism	pass
 suites-agent-source_publication	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/agent/source_publication.sh	linux	optional	mechanism	pass
 suites-agent-task_store_persistence	frankengit-audit-agent-task-store-xcu9	single-node	scripts/e2e/suites/agent/task_store_persistence.sh	linux	optional	mechanism	pass
 suites-agent-verifier_independence	frankengit-fg072-verifier-independence-0vuk	g4	scripts/e2e/suites/agent/verifier_independence.sh	any	required	security	pass

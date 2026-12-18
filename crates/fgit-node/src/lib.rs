@@ -52,6 +52,14 @@ mod admission_authentication;
 pub mod agent_credentials;
 pub mod agent_journal;
 pub mod agent_publication;
+pub mod agent_situation;
+pub use agent_situation::{
+    AGENT_SITUATION_COLLECTOR_PROFILE, AGENT_SITUATION_LOG_SCHEMA, ActivePeerRecord,
+    AgentActionClass, AgentSituationBudgets, AgentSituationCollectionRequest,
+    AgentSituationDisclosurePolicy, AgentSituationRefusal, CollectedAgentSituation,
+    ComponentDisclosureLevel, DisclosedPeerSummary, SituationActionEligibility,
+    SituationComponentObservation, SituationSearchHit, TestEvidenceRecord,
+};
 pub mod atp_transfer;
 pub mod bounded_file;
 pub mod evidence_exchange;

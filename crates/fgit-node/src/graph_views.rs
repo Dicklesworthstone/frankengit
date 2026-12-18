@@ -1139,7 +1139,7 @@ impl OneNode {
         }
     }
 
-    async fn enforce_graph_read_access_in(
+    pub(crate) async fn enforce_graph_read_access_in(
         &self,
         request: &NodeRequestContext,
         principal: Option<PrincipalId>,
