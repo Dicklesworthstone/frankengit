@@ -848,6 +848,33 @@ const file = (path: string, over: Partial<FileDiff> = {}): FileDiff => ({
 });
 
 describe("diffSection", () => {
+  test("gitlinks keep their own commit IDs and byte paths cannot impersonate text paths", () => {
+    const link = (object_id: string) => ({ object_id, mode: "160000" });
+    const changed: NativeReviewEntry = { path_hex: strToHex("vendor"), kind: "modified",
+      before: link(A), after: link(B), content: { kind: "object_only" } };
+    for (const entry of [changed, { ...changed, before: null, kind: "added" },
+      { ...changed, after: null, kind: "deleted" }] as const) {
+      const html = diffSection(reviewEntriesToFileDiffs([entry]));
+      expect(html).toContain("Submodule");
+      expect(html).not.toContain("Empty file");
+      expect(html).not.toContain("/commit/");
+      expect(html.includes(A)).toBe(!!entry.before);
+      expect(html.includes(B)).toBe(!!entry.after);
+    }
+    const pair = reviewEntriesToFileDiffs(["hex ff", "%FF"].map(path => ({ ...changed, path_hex: strToHex(path) }))
+      .concat({ ...changed, path_hex: "ff" }));
+    const html = diffSection(pair);
+    expect(html.match(/class="badge">bytes</g)?.length).toBe(2);
+    expect(html).toContain("hex ff");
+    expect(html).toContain("%FF");
+    expect(html).toContain('data-copy="ff"');
+    expect(html).not.toContain("\0");
+    const nested = diffSection(reviewEntriesToFileDiffs(["2546462fff", "ff2f254646"].map(path_hex => ({ ...changed, path_hex }))));
+    expect(nested).toContain('%FF/<span class="badge">bytes</span> %FF');
+    expect(nested).toContain('<span class="badge">bytes</span> %FF/%FF');
+    expect(nested).toContain('data-copy="ff2f254646"');
+  });
+
   test("draws at most 300 files, links only those, and lists the rest", () => {
     const files = Array.from({ length: 305 }, (_, i) => file(`f${i}.txt`));
     const html = diffSection(files);
@@ -2058,6 +2085,23 @@ describe("native Forge Source API viewer client", () => {
       });
       change = withHunk(strToHex("x\r\né\ny"));
       await expect(render()).rejects.toThrow(/blob/);
+      // Even without a comment, the comparison must match both native blob identities.
+      const withoutComments = () => pullDiff(forge, row, result.selection);
+      await expect(withoutComments()).rejects.toThrow(/blob/);
+      change = { entries: [tree, { ...entry, before: { ...entry.before, object_id: C } }] };
+      await expect(withoutComments()).rejects.toThrow(/blob/);
+      const splitOld = { ...hunk.old, byte_end: 0, line_count: 0 };
+      const prefix = { old: splitOld, new: { ...hunk.new, byte_end: 3, line_count: 1 }, before_hex: "", after_hex: "780d0a" };
+      const suffix = { ...hunk, new: { ...hunk.new, byte_start: 3, line_start: 1, line_count: 2 }, after_hex: strToHex("é\nz") };
+      const pieces = (last: typeof suffix) => ({
+        entries: [tree, { ...entry, content: { ...entry.content, hunks: [prefix, last] } }],
+      });
+      change = pieces(suffix);
+      expect(await withoutComments()).toHaveProperty("files");
+      change = pieces({ ...suffix, after_hex: strToHex("é\ny") });
+      await expect(withoutComments()).rejects.toThrow(/blob/);
+      change = pieces({ ...suffix, new: { ...suffix.new, line_start: 2 } });
+      await expect(withoutComments()).rejects.toThrow(/hunk/);
       // Unchanged context can be outside a bounded hunk. Keep the original
       // location and never point it at the nearest drawn row.
       change = withHunk(strToHex("x\r\n"), { ...hunk.new, byte_end: 3, line_count: 1 });
@@ -2247,6 +2291,49 @@ describe("native Forge Source API viewer client", () => {
       expect([...result.values()].every(v => v?.length === 1 && v[0] === 120)).toBe(true);
     } finally {
       server.stop(true);
+    }
+  });
+
+  test("complete blob checks use native bytes and reject gaps against an empty side", async () => {
+    const snapshot_token = "alg:1:" + "c".repeat(64);
+    for (const format of ["sha1", "sha256"] as const) {
+      const oid = "b".repeat(format === "sha1" ? 40 : 64);
+      const tree = "c".repeat(oid.length);
+      const empty = { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 };
+      const body = "ff0d0a7a"; // Non-UTF-8, CRLF and an unterminated last line.
+      const blob = (hex: string) => ({ object_id: fixtureOid("blob", Buffer.from(hex, "hex"), format), mode: "100644" });
+      const text = { kind: "text", before_bytes: 0, after_bytes: 4, additions: 2, deletions: 0 } as const;
+      const hunk = { old: empty, new: { ...empty, byte_end: 4, line_count: 2 }, before_hex: "", after_hex: body };
+      const added: NativeReviewEntry = { path_hex: "61", kind: "added", before: null, after: blob(body),
+        content: { ...text, hunks: [hunk] } };
+      let entry = added;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: () => Response.json({
+          ...browseHeaders("source_commit_diffs", format), snapshot_token, source_ref_tip: oid, next_index: null,
+          commits: [{ commit: oid, first_parent: null, before_tree: null, after_tree: tree, listed_only: false,
+            paths_only: false, too_many_paths: false, entries: [entry] }],
+        }),
+      });
+      try {
+        const read = () => commitDiffs({ url: server.url.origin, token: "" }, {
+          ref: "refs/heads/main", format, commits: [oid], expectedHead: snapshot_token, expectedRefTip: oid,
+          history: new Map([[oid, { ...commit(oid), parents: [], tree }]]),
+        });
+        expect((await read())[0]!.files![0]!.additions).toBe(2);
+        entry = { ...added, after: blob("fe0d0a7a") };
+        await expect(read()).rejects.toThrow(/blob/);
+        entry = { ...added, content: { ...text, hunks: [{
+          ...hunk, after_hex: "7a", new: { ...hunk.new, byte_start: 3, line_start: 1, line_count: 1 },
+        }] } };
+        await expect(read()).rejects.toThrow(/incomplete review blob/);
+        entry = { ...added, after: blob(""), content: { ...text, after_bytes: 0, additions: 0, hunks: [] } };
+        expect((await read())[0]!.files![0]!.hunks).toEqual([]);
+        entry = { ...entry, after: blob(body) };
+        await expect(read()).rejects.toThrow(/blob/);
+      } finally {
+        server.stop(true);
+      }
     }
   });
 
@@ -3024,7 +3111,7 @@ describe("native Forge Source API viewer client", () => {
                     old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
                     new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
                     before_hex: "",
-                    after_hex: strToHex(readme),
+                    after_hex: strToHex(fault === "diff-bytes" ? "See #8\n" : readme),
                   },
                 ],
               },
@@ -3187,15 +3274,21 @@ describe("native Forge Source API viewer client", () => {
           expect(current()).toEqual(previous);
         }
         expect(diffBatches).toBe(3);
+        fault = "diff-bytes";
+        const altered = await run();
+        expect(altered.exitCode).not.toBe(0);
+        expect(altered.stderr).toContain("blob");
+        expect(current()).toEqual(previous);
+        expect(diffBatches).toBe(4);
         fault = "";
         expect((await run()).exitCode).toBe(0);
-        expect(diffBatches).toBe(4);
+        expect(diffBatches).toBe(5);
         expect(JSON.parse(current().toString()).snapshot).toBe(snap);
         expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBeGreaterThan(6);
         const unchanged = await run();
         expect(unchanged.exitCode).toBe(0);
         expect(unchanged.stdout).toMatch(/[1-9]\d* skipped as current/);
-        expect(diffBatches).toBe(4);
+        expect(diffBatches).toBe(5);
         expect(credentialOnDataRequest).toBe(false);
         return;
       }

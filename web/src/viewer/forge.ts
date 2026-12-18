@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
 import { componentBytes, hasBytePath, pathHex, pathKey } from "./paths";
-import type { DiffLine, FileDiff, Hunk } from "./render";
+import type { DiffLine, FileDiff } from "./render";
 
 export type { Commit, Person, Ref, TreeEntry };
 
@@ -1811,10 +1811,12 @@ export interface NativeReviewEntry {
 function hunkLines(span: NativeReviewHunk["old"], hex: string, size: number, prior?: NativeReviewHunk["old"]) {
   if (!span || typeof hex !== "string") throw new ForgePageError("missing review hunk span");
   const { byte_start, byte_end, line_start, line_count } = span;
+  const byteGap = byte_start - (prior?.byte_end ?? 0);
+  const lineGap = line_start - (prior ? prior.line_start + prior.line_count : 0);
   if (![byte_start, byte_end, line_start, line_count, size].every(n => Number.isSafeInteger(n) && n >= 0) ||
       size > 1024 * 1024 || line_count > 100_000 ||
-      byte_end > size || line_start > byte_start || (byte_end - byte_start) * 2 !== hex.length ||
-      (prior && (byte_start < prior.byte_end || line_start < prior.line_start + prior.line_count)) ||
+      byte_end > size || (byte_end - byte_start) * 2 !== hex.length ||
+      lineGap < 0 || lineGap > byteGap || (lineGap === 0) !== (byteGap === 0) ||
       (hex.length && byte_end < size && !hex.endsWith("0a"))) {
     throw new ForgePageError("inconsistent review hunk span");
   }
@@ -1885,10 +1887,37 @@ function buildHunkLines(a: string[], b: string[]): DiffLine[] {
   return displayed;
 }
 
+function reviewBlob(side: NativeReviewEntry["before"]) {
+  return side !== null && side.mode !== "040000" && side.mode !== "160000";
+}
+
+// hunkLines has checked the spans and original hex. A gap can hide unchanged
+// context, but there is no such context against an absent or empty side.
+function checkReviewBlob(entry: NativeReviewEntry, side: "before" | "after", format: ObjectFormat) {
+  const object = entry[side];
+  const { content } = entry;
+  if (!object || !reviewBlob(object) || content.kind !== "text") return;
+  const before = side === "before";
+  const size = before ? content.before_bytes : content.after_bytes;
+  const otherSize = before ? content.after_bytes : content.before_bytes;
+  const hash = objectHash(format, "blob", size);
+  let end = 0;
+  for (const h of content.hunks) {
+    const span = before ? h.old : h.new;
+    if (span.byte_start !== end) break;
+    hash.update(before ? h.before_hex : h.after_hex, "hex");
+    end = span.byte_end;
+  }
+  if (end !== size) {
+    if (!otherSize) throw new ForgePageError("incomplete review blob");
+    return;
+  }
+  if (hash.digest("hex") !== object.object_id) throw new ForgePageError("mismatched review blob");
+}
+
 /** Validate the native path list before the display layer omits directories. */
 function reviewFiles(entries: NativeReviewEntry[], format: ObjectFormat, listedOnly?: string) {
   if (!Array.isArray(entries)) throw new ForgePageError("missing review entries");
-  const blob = (side: NativeReviewEntry["before"]) => side !== null && side.mode !== "040000" && side.mode !== "160000";
   let last = "";
   for (const e of entries) {
     if (typeof e?.path_hex !== "string" || e.path_hex <= last || e.path_hex.length > 8192 ||
@@ -1909,14 +1938,14 @@ function reviewFiles(entries: NativeReviewEntry[], format: ObjectFormat, listedO
       : before.mode !== after.mode ? "mode_changed"
       : before.object_id !== after.object_id ? "modified" : null;
     if (!kind || kind !== e.kind) throw new ForgePageError("inconsistent review change");
-    const hasBlob = blob(before) || blob(after);
+    const hasBlob = reviewBlob(before) || reviewBlob(after);
     if (listedOnly || !hasBlob) {
       if (content?.kind !== "object_only") throw new ForgePageError("invalid review object listing");
     } else if (content?.kind === "identical") {
-      if (!blob(before) || !blob(after) || before?.object_id !== after?.object_id) throw new ForgePageError("invalid review identity");
+      if (!reviewBlob(before) || !reviewBlob(after) || before?.object_id !== after?.object_id) throw new ForgePageError("invalid review identity");
     } else if (content?.kind === "binary" || content?.kind === "text") {
       if (![content.before_bytes, content.after_bytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
-          (!blob(before) && content.before_bytes) || (!blob(after) && content.after_bytes)) {
+          (!reviewBlob(before) && content.before_bytes) || (!reviewBlob(after) && content.after_bytes)) {
         throw new ForgePageError("invalid review sizes");
       }
       if (content.kind === "text" && (!Array.isArray(content.hunks) || content.hunks.length > 4096 ||
@@ -1929,7 +1958,12 @@ function reviewFiles(entries: NativeReviewEntry[], format: ObjectFormat, listedO
       throw new ForgePageError("unknown review content");
     }
   }
-  return reviewEntriesToFileDiffs(entries, listedOnly);
+  const files = reviewEntriesToFileDiffs(entries, listedOnly);
+  for (const entry of entries) {
+    checkReviewBlob(entry, "before", format);
+    checkReviewBlob(entry, "after", format);
+  }
+  return files;
 }
 
 function directoryOnly(e: NativeReviewEntry) {
@@ -1942,8 +1976,7 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
   for (const e of entries) {
     // Skip pure directory entries; files, symlinks, and gitlinks stay.
     if (directoryOnly(e)) continue;
-    const decoded = hexToStr(e.path_hex);
-    const path = strToHex(decoded) === e.path_hex ? decoded : "hex " + e.path_hex;
+    const path = pathKey(Buffer.from(hexToBytes(e.path_hex)));
     const status: FileDiff["status"] =
       e.kind === "added"
         ? "added"
@@ -1952,9 +1985,17 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
           : e.kind === "mode_changed"
             ? "mode"
             : "modified";
+    const file: FileDiff = {
+      oldPath: path, newPath: path, status, oldMode: e.before?.mode, newMode: e.after?.mode,
+      oldGitlink: e.before?.mode === "160000" ? e.before.object_id : undefined,
+      newGitlink: e.after?.mode === "160000" ? e.after.object_id : undefined,
+      binary: e.content.kind === "binary", additions: 0, deletions: 0, hunks: [], omitted: 0,
+    };
     if (e.content.kind === "text") {
       const { before_bytes, after_bytes } = e.content;
-      const hunks: Hunk[] = e.content.hunks.map((h, i, all) => {
+      file.additions = e.content.additions;
+      file.deletions = e.content.deletions;
+      file.hunks = e.content.hunks.map((h, i, all) => {
         if (!h?.old || !h.new) throw new ForgePageError("missing review hunk");
         const headerOldStart = h.old.line_count === 0 ? h.old.line_start : h.old.line_start + 1;
         const headerNewStart = h.new.line_count === 0 ? h.new.line_start : h.new.line_start + 1;
@@ -1968,46 +2009,10 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
           ),
         };
       });
-      files.push({
-        oldPath: path,
-        newPath: path,
-        status,
-        binary: false,
-        additions: e.content.additions,
-        deletions: e.content.deletions,
-        hunks,
-        omitted: 0,
-        oldMode: e.before?.mode,
-        newMode: e.after?.mode,
-      });
-    } else if (e.content.kind === "binary") {
-      files.push({
-        oldPath: path,
-        newPath: path,
-        status,
-        binary: true,
-        additions: 0,
-        deletions: 0,
-        hunks: [],
-        omitted: 0,
-        oldMode: e.before?.mode,
-        newMode: e.after?.mode,
-      });
-    } else {
-      files.push({
-        oldPath: path,
-        newPath: path,
-        status,
-        binary: false,
-        additions: 0,
-        deletions: 0,
-        hunks: [],
-        omitted: 0,
-        notDrawn: notDrawnReason,
-        oldMode: e.before?.mode,
-        newMode: e.after?.mode,
-      });
+    } else if (e.content.kind === "object_only") {
+      file.notDrawn = notDrawnReason;
     }
+    files.push(file);
   }
   return files;
 }
@@ -2199,25 +2204,17 @@ interface PullDiffReply extends SourceSelection {
 
 // Index original byte offsets once per referenced side, before display escaping or
 // line alignment. Unchanged context outside the hunks is a legitimate selection.
-function reviewOffsets(content: Extract<NativeReviewEntry["content"], { kind: "text" }>, a: SourceAnchor, format: ObjectFormat) {
-  const side = a.side;
+function reviewOffsets(content: Extract<NativeReviewEntry["content"], { kind: "text" }>, side: SourceAnchor["side"]) {
   const size = side === "before" ? content.before_bytes : content.after_bytes;
-  const hash = objectHash(format, "blob", size);
   let byteEnd = 0;
-  let lineEnd = 0;
   let block = 0;
   const lines = new Map<number, { start: number; end: number; block: number }>();
   for (const h of content.hunks) {
     const span = side === "before" ? h.old : h.new;
     const bytes = Buffer.from(side === "before" ? h.before_hex : h.after_hex, "hex");
     if (!bytes.length) continue;
-    const skipped = span.line_start - lineEnd;
-    const gap = span.byte_start - byteEnd;
-    if (skipped > gap || (skipped === 0) !== (gap === 0)) throw new ForgePageError("mismatched pull hunk origin");
-    if (gap) block++;
-    if (!block) hash.update(bytes);
+    if (span.byte_start !== byteEnd) block++;
     byteEnd = span.byte_end;
-    lineEnd = span.line_start + span.line_count;
     let line = span.line_start;
     for (let start = 0; start < bytes.length; ) {
       const lf = bytes.indexOf(10, start);
@@ -2227,7 +2224,6 @@ function reviewOffsets(content: Extract<NativeReviewEntry["content"], { kind: "t
     }
   }
   const complete = !block && byteEnd === size;
-  if (complete && hash.digest("hex") !== a.blob) throw new ForgePageError("mismatched pull comment blob");
   return { lines, complete };
 }
 
@@ -2254,7 +2250,7 @@ function reviewLocations(page: PullDiffReply, comments: readonly PullComment[]) 
     const key = match.file + a.side;
     let index = offsets.get(key);
     if (!index) {
-      index = reviewOffsets(content, a, page.object_format);
+      index = reviewOffsets(content, a.side);
       offsets.set(key, index);
     }
     const first = index.lines.get(a.line_start);

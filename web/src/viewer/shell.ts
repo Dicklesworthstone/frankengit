@@ -266,6 +266,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .diffhead{position:sticky;top:56px;z-index:2;display:flex;align-items:center;gap:10px;padding:9px 14px;background:rgb(17 24 36/.96);backdrop-filter:blur(10px);border-bottom:1px solid var(--line-2);font:12.5px var(--mono);color:var(--soft);font-variant-ligatures:none}
 .diffhead .p{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .diffhead .p a{color:var(--text)}
+.gitlink{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:9px 14px;font-size:13px;color:var(--soft)}
+.gitlink.old{background:var(--del)}.gitlink.new{background:var(--add)}
+.gitlink code{display:inline-block;max-width:100%;vertical-align:middle;overflow-wrap:anywhere;font:12px/18px var(--mono)}
 .badge{font:600 11px var(--sans);padding:1px 7px;border-radius:999px;border:1px solid var(--line-2);color:var(--muted)}
 .badge.added{color:#56d364;border-color:rgb(86 211 100/.35)}.badge.deleted{color:#ff7b72;border-color:rgb(255 123 114/.35)}.badge.renamed{color:var(--gold);border-color:rgb(255 200 87/.35)}
 .dtab{width:100%;border-collapse:collapse;font:12.5px/20px var(--mono);tab-size:4;font-variant-ligatures:none}

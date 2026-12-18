@@ -3,10 +3,10 @@
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
 import { createHash } from "node:crypto";
 import type { Commit, Person, TreeEntry } from "./git";
-import { hasBytePath, pathHex, pathLabel, pathUrl } from "./paths";
+import { hasBytePath, pathHex, pathKey, pathLabel, pathUrl } from "./paths";
 import {
-  githubLink, hexToStr, type Imported, imported, type IssueHistory, type Observation, observations,
-  type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith, strToHex,
+  githubLink, type Imported, imported, type IssueHistory, type Observation, observations,
+  type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith,
 } from "./forge";
 import {
   bytes,
@@ -178,7 +178,7 @@ export function pageSources(r: Repo) {
     },
     commit(c: Commit) {
       // Reuse the renderer's own resolution of potentially ambiguous abbreviated IDs.
-      return digest("native-diff-v2", subjectHtml(r, c.subject), messageHtml(r, c.body), c.parents.map(id => r.commits.has(id)));
+      return digest("native-diff-v3", subjectHtml(r, c.subject), messageHtml(r, c.body), c.parents.map(id => r.commits.has(id)));
     },
   };
 }
@@ -205,6 +205,10 @@ export const rawUrl = (r: Repo, oid: string, path: string) =>
 function componentHtml(key: string) {
   const badge = hasBytePath(key) ? '<span class="badge">bytes</span> ' : "";
   return badge + escape(pathLabel(key));
+}
+
+function pathHtml(key: string) {
+  return hasBytePath(key) ? key.split("/").map(componentHtml).join("/") : escape(key);
 }
 
 /** The newest commit touching `path`, as the bar above a file list or file. */
@@ -481,6 +485,11 @@ function diffTable(f: FileDiff, file: number, targets?: ReadonlySet<string>) {
   return rows.length ? `<div class="codewrap"><table class="dtab"><tbody>${rows.join("")}</tbody></table></div>` : "";
 }
 
+function submoduleRow(id: string, added: boolean) {
+  const side = added ? "new" : "old";
+  return `<div class="gitlink ${side}"><span class="${added ? "plus" : "minus"}">${added ? "+" : "−"}</span><span>Submodule commit <code>${escape(id)}</code></span>${copyButton(id, `Copy ${side} submodule commit id`)}</div>`;
+}
+
 function diffBlocks(a: number, d: number) {
   const total = a + d;
   if (!total) return "";
@@ -509,7 +518,7 @@ export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<
           const mark = f.status === "added" ? '<span class="plus">+</span>' : f.status === "deleted" ? '<span class="minus">−</span>' : "<span>·</span>";
           // Only drawn files have a section to jump to.
           const href = !unread && i < MAX_DRAWN_FILES ? ` href="#diff-${i}"` : "";
-          return `<li><a${href}>${mark}<span>${escape(pathOf(f))}</span>${counts(f)}</a></li>`;
+          return `<li><a${href}>${mark}<span>${pathHtml(pathOf(f))}</span>${counts(f)}</a></li>`;
         })
         .join("")}${unlisted ? `<li class="more">and ${plural(unlisted, "more file")}</li>` : ""}</ul></details>`
     : "";
@@ -520,13 +529,17 @@ export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<
   const blocks = files
     .slice(0, MAX_DRAWN_FILES)
     .map((f, i) => {
-      const label = f.status === "renamed" || f.status === "copied" ? `${escape(f.oldPath)} → ${escape(f.newPath)}` : escape(pathOf(f));
+      const path = pathOf(f);
+      const label = f.status === "renamed" || f.status === "copied" ? `${pathHtml(f.oldPath)} → ${pathHtml(f.newPath)}` : pathHtml(path);
+      const copy = hasBytePath(path) ? copyButton(pathHex(path), "Copy path as hex") : "";
       const badge = STATUS[f.status] ? `<span class="badge ${f.status}">${STATUS[f.status]}</span>` : "";
       const mode = f.oldMode && f.newMode && f.oldMode !== f.newMode ? `<span class="badge">${f.oldMode} → ${f.newMode}</span>` : "";
-      let body: string;
-      if (f.binary) body = `<p class="note">Binary, or larger than 1 MiB: the change is not drawn.</p>`;
-      else body = diffTable(f, i, targets) || `<p class="note">${f.status === "renamed" ? "File renamed without changes." : f.status === "mode" ? "Mode changed." : "Empty file."}</p>`;
-      return `<section class="box diff" id="diff-${i}"><div class="diffhead">${badge}<span class="p">${label}</span>${mode}${counts(f)}${diffBlocks(f.additions, f.deletions)}</div>${body}</section>`;
+      let body = diffTable(f, i, targets);
+      if (f.binary) body += `<p class="note">Binary, or larger than 1 MiB: the change is not drawn.</p>`;
+      if (f.oldGitlink) body = submoduleRow(f.oldGitlink, false) + body;
+      if (f.newGitlink) body += submoduleRow(f.newGitlink, true);
+      if (!body) body = `<p class="note">${f.status === "renamed" ? "File renamed without changes." : mode || f.status === "mode" ? "Mode changed." : "Empty file."}</p>`;
+      return `<section class="box diff" id="diff-${i}"><div class="diffhead">${badge}<span class="p">${label}</span>${copy}${mode}${counts(f)}${diffBlocks(f.additions, f.deletions)}</div>${body}</section>`;
     })
     .join("");
   const rest = files.length > MAX_DRAWN_FILES ? `<div class="box"><p class="note">The other ${plural(files.length - MAX_DRAWN_FILES, "changed file")} ${files.length - MAX_DRAWN_FILES === 1 ? "is" : "are"} listed above but not drawn: a page draws at most ${MAX_DRAWN_FILES}.</p></div>` : "";
@@ -804,8 +817,7 @@ function reviewLocation(c: PullComment, comparison: PullDiff | undefined, target
   const file = comparison && "base" in comparison ? comparison.fileByComment?.get(c.version) : undefined;
   const id = file !== undefined && file < MAX_DRAWN_FILES ? reviewId(file, a.side, a.line_start + 1) : undefined;
   if (id) targets.add(id);
-  const path = hexToStr(a.path_hex);
-  const name = strToHex(path) === a.path_hex ? escape(path) : "hex " + a.path_hex;
+  const name = pathHtml(pathKey(Buffer.from(a.path_hex, "hex")));
   const lines = `L${a.line_start + 1}${a.line_count > 1 ? "–L" + (a.line_start + a.line_count) : ""}`;
   const label = `<code><bdi>${name}</bdi> ${lines}</code>`;
   return `<div class="review-location"><span class="badge">${c.anchor_status === "exact" ? "Exact" : "Outdated"}</span>
@@ -815,7 +827,7 @@ function reviewLocation(c: PullComment, comparison: PullDiff | undefined, target
     <div>${a.comparison === "direct" ? "Direct comparison" : "Merge base"} · <code>${a.compared_base}</code></div>
     <div>Source <code>${a.source_tip}</code> · ref hex <code>${a.source_ref_hex}</code></div>
     <div>Target <code>${a.target_tip}</code> · ref hex <code>${a.target_ref_hex}</code></div>
-    <div>Path hex <code>${a.path_hex}</code></div></details></div>`;
+    <div>Path <code>hex ${a.path_hex}</code></div></details></div>`;
 }
 
 export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined): Fragment {
