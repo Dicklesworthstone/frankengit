@@ -356,6 +356,7 @@ function languageSection(langs: ReturnType<typeof languages>) {
 export interface HomeExtras {
   readme?: ReadmePreview;
   issues: { open: number; closed: number };
+  milestones: number;
   pulls: { open: number; closed: number };
   generatedAt: string;
 }
@@ -373,7 +374,8 @@ export function home(r: Repo, x: HomeExtras): Fragment {
 ${r.upstream ? `<li>${ICON.link}<a href="${escape(r.upstream)}" rel="nofollow noopener">${escape(r.upstream.replace(/^https:\/\//, ""))}</a></li>` : ""}
 <li>${ICON.history}<a href="${r.base}/commits/"><b>${grouped(r.counts.commits)}</b> commits on ${escape(r.branch)}</a></li>
 ${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span></li>` : ""}
-<li>${ICON.issue}<a href="${r.base}/issues/"><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
+<li>${ICON.issue}<a ${selectionHref(r.base + "/issues/")}><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
+<li>${ICON.milestone}<a ${selectionHref(r.base + "/milestones/")}><b>${grouped(x.milestones)}</b> ${x.milestones === 1 ? "milestone" : "milestones"}</a></li>
 <li>${ICON.pull}<a href="${r.base}/pulls/"><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
 </ul></section>`;
   const tip = r.tip ? ` ${escape(r.branch)} is <a href="${r.base}/commit/${r.tip.oid}"><code>${short(r.tip.oid)}</code></a>.` : "";
@@ -489,7 +491,8 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
 
 export const COMMITS_PER_PAGE = 50;
 
-function pager(base: string, page: number, pages: number, source: string, state?: "open" | "closed") {
+function pager(base: string, page: number, pages: number, source: string, state?: "open" | "closed",
+  [previous, following]: ["Newer", "Older"] | ["Previous", "Next"] = ["Newer", "Older"]) {
   if (pages <= 1) return "";
   const href = (p: number) => {
     const query = new URLSearchParams();
@@ -498,8 +501,8 @@ function pager(base: string, page: number, pages: number, source: string, state?
     query.set("fg_source", source);
     return escape(base + "?" + query);
   };
-  const prev = page > 1 ? `<a class="btn" href="${href(page - 1)}" rel="prev">Newer</a>` : `<span class="btn" aria-disabled="true">Newer</span>`;
-  const next = page < pages ? `<a class="btn" href="${href(page + 1)}" rel="next">Older</a>` : `<span class="btn" aria-disabled="true">Older</span>`;
+  const prev = page > 1 ? `<a class="btn" href="${href(page - 1)}" rel="prev">${previous}</a>` : `<span class="btn" aria-disabled="true">${previous}</span>`;
+  const next = page < pages ? `<a class="btn" href="${href(page + 1)}" rel="next">${following}</a>` : `<span class="btn" aria-disabled="true">${following}</span>`;
   return `<nav class="pager" aria-label="Pages">${prev}<span>Page ${grouped(page)} of ${grouped(pages)}</span>${next}</nav>`;
 }
 
@@ -831,16 +834,41 @@ export interface ListItem {
   milestone?: Milestone;
 }
 
-function milestoneLink(r: Repo, m: Milestone) {
+export type MilestoneListItem = Pick<Milestone, "number" | "title" | "state" | "due_at" | "open_issues" | "closed_issues">;
+
+function milestoneLink(r: Repo, m: MilestoneListItem) {
   return `<a class="milestone-link" ${selectionHref(`${r.base}/milestones/${m.number}`)}>#${m.number} ${escape(m.title)}</a>`;
 }
 
-function milestoneProgress(m: Milestone) {
+function milestoneProgress(m: MilestoneListItem) {
   const total = m.open_issues + m.closed_issues;
   const status = m.state === "closed" ? "Milestone closed" : "Milestone open";
   const label = total ? `${grouped(m.closed_issues)} of ${plural(total, "issue")} closed` : "No issues assigned";
   const meter = total ? `<progress aria-label="Issues closed" max="${total}" value="${m.closed_issues}"></progress>` : "";
   return `<div class="milestone-progress">${status}${m.due_at === null ? "" : ` · Due ${date(m.due_at, false)}`}${meter}<span>${label}</span></div>`;
+}
+
+function stateLinks(path: string, state: "open" | "closed", counts: { open: number; closed: number },
+  kind: "issues" | "pulls" | "milestones") {
+  const open = kind === "milestones" ? ICON.milestone : stateIcon(kind, "open");
+  const closed = kind === "pulls" ? ICON.merged : ICON.issueClosed;
+  return `<div class="seg"><a ${selectionHref(path)}${state === "open" ? ' aria-current="page"' : ""}>${open}${grouped(counts.open)} Open</a><a ${selectionHref(path + "?state=closed")}${state === "closed" ? ' aria-current="page"' : ""}>${closed}${grouped(counts.closed)} Closed</a></div>`;
+}
+
+export function milestoneList(r: Repo, items: MilestoneListItem[], state: "open" | "closed", page: number,
+  counts: { open: number; closed: number }, source: string): Fragment {
+  const path = r.base + "/milestones/";
+  const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
+  const rows = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE).map(m =>
+    `<li><div class="main">${milestoneLink(r, m)}${milestoneProgress(m)}</div></li>`).join("");
+  const heading = `<div class="ihead milestone"><a ${selectionHref(r.base + "/issues/")}>All issues</a><h1>Milestones</h1></div>`;
+  const list = rows ? `<ul class="rows box plans">${rows}</ul>`
+    : `<div class="box"><p class="note">No ${state} milestones.</p></div>`;
+  return {
+    title: `${state === "open" ? "Open" : "Closed"} milestones${page > 1 ? `, page ${page}` : ""}`,
+    tab: "issues",
+    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, "milestones")}</div>${list}${pager(path, page, pages, source, state, ["Previous", "Next"])}`,
+  };
 }
 
 export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number,
@@ -849,7 +877,8 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
   const noun = kind === "issues" ? "issue" : "pull request";
   const path = milestone ? `${r.base}/milestones/${milestone.number}` : `${r.base}/${kind}/`;
-  const seg = `<div class="seg" role="tablist"><a ${selectionHref(path)}${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a ${selectionHref(path + "?state=closed")}${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
+  const index = r.base + "/milestones/" + (milestone?.state === "closed" ? "?state=closed" : "");
+  const plans = kind === "issues" ? `<a class="btn" ${selectionHref(index)}>${ICON.milestone}Milestones</a>` : "";
   const heading = milestone ? `<div class="ihead milestone"><a ${selectionHref(r.base + "/issues/")}>All issues</a>
     <h1>${escape(milestone.title)} <span>Milestone #${milestone.number}</span></h1>${milestoneProgress(milestone)}
     ${page === 1 && milestone.body ? `<div class="milestone-body">${escape(milestone.body)}</div>` : ""}</div>` : "";
@@ -871,7 +900,7 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   return {
     title: title + (page > 1 ? `, page ${page}` : ""),
     tab: kind,
-    html: `${heading}<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(path, page, pages, source, state)}`,
+    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, kind)}${plans}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(path, page, pages, source, state)}`,
   };
 }
 

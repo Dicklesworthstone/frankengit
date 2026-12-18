@@ -30,6 +30,7 @@ import {
   issues as forgeIssues,
   MAX_BATCH_BLOBS,
   type Milestone,
+  milestoneCatalog,
   pullDiff,
   pulls as forgePulls,
   readBlobs,
@@ -54,6 +55,8 @@ import {
   isBinary,
   type ListItem,
   MAX_INLINE_TEXT,
+  milestoneList,
+  type MilestoneListItem,
   pageSources,
   provenance,
   pullCommentCount,
@@ -369,6 +372,10 @@ let chrome: Chrome;
     liveUi: cfg.liveUi,
   };
 
+  const source = await navigationSource(scope, chrome);
+  const milestoneCount = await writeIssues();
+  step(`${milestoneCount} milestones`);
+
   /* ---------------------------------------------------------------- files */
 
   // A directory needs its README even when the file page is already current.
@@ -377,7 +384,7 @@ let chrome: Chrome;
   const documents = new Map<string, Directory>();
   const writeDirectory = async (dir: Directory, readme?: ReadmePreview) => {
     if (dir.path === "") {
-      await putPage("", home(repo, { readme, issues: issueCounts, pulls: pullCounts, generatedAt }));
+      await putPage("", home(repo, { readme, issues: issueCounts, milestones: milestoneCount, pulls: pullCounts, generatedAt }));
     } else {
       await putPage(pathPage("tree", dir.path), treePage(repo, dir.path, readme), dir.source);
     }
@@ -490,8 +497,6 @@ let chrome: Chrome;
 
   /* ---------------------------------------------------------------- history */
 
-  const source = await navigationSource(scope, chrome);
-
   // Abbreviated commit URLs (/commit/1a2b3c4) resolve through the ids sharing their first two hex
   // digits: 256 small lists rather than one key per commit.
   {
@@ -575,31 +580,51 @@ let chrome: Chrome;
     }
   }
 
-  // Group once. Even a milestone whose last member left can still be linked
-  // from a historical assignment in this publication.
-  const groups = new Map<number, ListItem[]>();
-  const issueItems = issueData.issues.map(({ issue, events }) => {
-    const open = events[0]!;
-    const item: ListItem = {
-      number: issue.number, title: issue.title, state: issue.state, labels: issue.labels,
-      comments: issue.comments, principal: open.actor, prov: provenance(repo, open.actor, open.action.body),
-      milestone: issue.milestone === null ? undefined : issueData.milestones.get(issue.milestone),
-    };
-    if (item.milestone) {
-      const members = groups.get(item.milestone.number) ?? [];
-      members.push(item);
-      groups.set(item.milestone.number, members);
+  async function writeIssues() {
+    const groups = new Map<number, ListItem[]>();
+    const issueItems = issueData.issues.map(({ issue, events }) => {
+      const open = events[0]!;
+      const item: ListItem = {
+        number: issue.number, title: issue.title, state: issue.state, labels: issue.labels,
+        comments: issue.comments, principal: open.actor, prov: provenance(repo, open.actor, open.action.body),
+        milestone: issue.milestone === null ? undefined : issueData.milestones.get(issue.milestone),
+      };
+      if (item.milestone) {
+        const members = groups.get(item.milestone.number) ?? [];
+        members.push(item);
+        groups.set(item.milestone.number, members);
+      }
+      return item;
+    });
+
+    // Stage both member filters before reading the next batch. Only the list
+    // fields of never-assigned milestones need to outlive a batch.
+    const plans: Record<"open" | "closed", MilestoneListItem[]> = { open: [], closed: [] };
+    await milestoneCatalog(forge, selection, issueData.milestones, async batch => {
+      for (const m of batch) {
+        const { number, title, state, due_at, open_issues, closed_issues } = m;
+        plans[state].push({ number, title, state, due_at, open_issues, closed_issues });
+        await lists("issues", groups.get(number) ?? [], { open: open_issues, closed: closed_issues }, m);
+      }
+    });
+
+    // Native pages are strictly ascending by number across both states.
+    const totals = { open: plans.open.length, closed: plans.closed.length };
+    for (const state of ["open", "closed"] as const) {
+      const subset = plans[state].reverse();
+      const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
+      for (let p = 1; p <= pages; p++) {
+        await putPage(milestonePage(null, state, p), milestoneList(repo, subset, state, p, totals, source));
+      }
     }
-    return item;
-  });
-  await lists("issues", issueItems, issueCounts);
-  for (const m of issueData.milestones.values()) {
-    await lists("issues", groups.get(m.number) ?? [], { open: m.open_issues, closed: m.closed_issues }, m);
+
+    await lists("issues", issueItems, issueCounts);
+    for (const h of issueData.issues) {
+      await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets, issueData.milestones));
+    }
+    step(`${issueData.issues.length} issue pages`);
+    return totals.open + totals.closed;
   }
-  for (const h of issueData.issues) {
-    await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets, issueData.milestones));
-  }
-  step(`${issueData.issues.length} issue pages`);
 
   await lists(
     "pulls",

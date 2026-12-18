@@ -208,13 +208,31 @@ later edits and transitions, and compares the reported totals with the
 current issue memberships. A missing history, changed snapshot or inconsistent
 count stops publication. The previous frame stays selected.
 
-This view covers milestones referenced by issue history. A milestone that
-has never had an issue assigned has no generated page. Repositories without
-membership history need no milestone requests. The generator uses anonymous
-reads for these pages as it does for issues. Deploy the updated Worker before
-regenerating pages so it can serve the new routes. If the source changes
-between clicks, the HTTP 409 page offers a fresh start at the same milestone
-and keeps the open or closed filter.
+### Browse every milestone
+
+Choose **Milestones** from **Issues** or follow the milestone count on the
+repository home page. In the demo, `/forge/demo/milestones/` shows open
+plans and `/forge/demo/milestones/?state=closed` shows closed ones. Each
+list runs from the highest milestone number to the lowest, with up to
+[50 entries per page](src/viewer/pages.ts). A plan with no assignments
+still has a page with its description and optional due date. You can share
+that link even before the first commit.
+
+On a milestone page the filters apply to **issues**. The **Milestones**
+button returns to the list for that milestone's own state. If the source
+changes between clicks, the HTTP 409 page offers a fresh start on page one
+of the same list with the same filter.
+
+Deploy the updated Worker before regenerating pages. The generator needs
+anonymous access to `GET /api/v1/milestones` on the public repository, even
+when the list is empty. A missing or denied endpoint stops publication.
+The [reader](src/viewer/forge.ts) requests each batch at the original
+snapshot and checks increasing numbers across page boundaries. Every plan
+named in an issue history must appear with matching metadata and counts.
+For a plan never referenced by an issue, both counts must be zero. The
+generator can use that summary directly, avoiding a separate history request
+for each empty plan. It stages detail pages one batch at a time and keeps
+only the index fields for these plans between batches.
 
 ### Inspect a local preview across two runs
 

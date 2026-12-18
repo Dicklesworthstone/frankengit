@@ -127,11 +127,15 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       break;
     }
     case "milestones": {
+      if (!chrome.pageIndex) break;
+      if (rest === head) return slashed("milestones/");
       const id = segs[1] ?? "";
       const state = query.get("state") ?? "open";
       const n = pageNumber(query);
-      if (!chrome.pageIndex || segs.length !== 2 || !/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)) ||
-          !n || query.getAll("page").length > 1 || query.getAll("state").length > 1 || (state !== "open" && state !== "closed")) break;
+      if (segs.length !== 2 || !n || query.getAll("page").length > 1 || query.getAll("state").length > 1 ||
+          (state !== "open" && state !== "closed")) break;
+      if (!id) return { kind: "page", page: milestonePage(null, state, n), immutable: false, retryLabel: "View latest milestones" };
+      if (!/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id))) break;
       return { kind: "page", page: milestonePage(Number(id), state, n), immutable: false, retryLabel: `View milestone #${id}` };
     }
     case "issues":
@@ -290,12 +294,14 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     const tab = suffix.startsWith("/issues/") || suffix.startsWith("/milestones/") ? "issues" : suffix.startsWith("/pulls/") ? "pulls"
       : suffix === "/commits/" || suffix.startsWith("/commit/") ? "commits" : "code";
     const closed = (tab === "issues" || tab === "pulls") && url.searchParams.get("state") === "closed";
-    const restart = tab === "code" ? base + "/" : `${base}/${tab}/${closed ? "?state=closed" : ""}`;
     const title = "Repository changed";
-    // Restart a milestone at page one with its validated issue filter.
+    // Keep the validated filter on its original list. A closed milestone
+    // can still have open issues, so never apply its state to All issues.
     // Never copy arbitrary query fields or re-resolve an abbreviated ID.
     const milestone = route.kind === "page" && route.page.startsWith("milestones/");
     const current = base + suffix + (milestone && closed ? "?state=closed" : "");
+    const keepClosed = closed && suffix !== "/milestones/";
+    const restart = tab === "code" ? base + "/" : `${base}/${tab}/${keepClosed ? "?state=closed" : ""}`;
     const retry = route.kind === "page" && route.retryLabel
       ? `<a class="btn primary" href="${esc(current)}">${esc(route.retryLabel)}</a>` : "";
     const restartLabel = milestone ? "All issues" : tab === "code" ? "Browse latest files" : "Start at page one";

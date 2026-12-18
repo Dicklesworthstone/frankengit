@@ -61,6 +61,7 @@ const n = (v: number) => v.toLocaleString("en-US");
 // Icon paths follow GitHub's Octicons, MIT License, Copyright (c) 2023 GitHub Inc.
 // (https://github.com/primer/octicons/blob/main/LICENSE).
 export const ICON = {
+  milestone: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill-rule="evenodd" d="M7 0h1.5v2H12l3.5 3.5L12 9H8.5v7H7V9H1V2h6zM2.5 3.5v4h8.88l2-2-2-2z"/></svg>',
   repo: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.71 1.71.75.75 0 0 1-1.06 1.06A2.49 2.49 0 0 1 2 11.5Zm10.5-1h-8a1 1 0 0 0-1 1v6.71c.3-.13.64-.21 1-.21h8ZM5 12.25a.25.25 0 0 1 .25-.25h3.5a.25.25 0 0 1 .25.25v3.25a.25.25 0 0 1-.4.2l-1.45-1.09a.25.25 0 0 0-.3 0L5.4 15.7a.25.25 0 0 1-.4-.2Z"/></svg>',
   code: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m11.28 3.22 4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06-1.06L13.94 8l-3.72-3.72a.75.75 0 0 1 1.06-1.06Zm-6.56 0a.75.75 0 0 1 1.06 1.06L2.06 8l3.72 3.72a.75.75 0 0 1-1.06 1.06L.47 8.53a.75.75 0 0 1 0-1.06Z"/></svg>',
   commit: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>',
@@ -294,6 +295,8 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .milestone-progress{font-size:13px;color:var(--muted)}
 .milestone-progress progress{display:block;max-width:100%;width:300px;height:9px;margin:8px 0 4px;accent-color:var(--ok)}
 .milestone-progress span{display:block}
+.plans .main{display:grid;grid-template-columns:minmax(0,1fr) minmax(240px,34%);gap:8px 24px;align-items:center}
+.plans .milestone-link{font-weight:600;font-size:15px;justify-self:start}
 .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:9px;overflow:hidden}
 .seg a{display:flex;align-items:center;gap:7px;padding:7px 13px;color:var(--muted);font-weight:600;font-size:13px}
 .seg a+a{border-left:1px solid var(--line-2)}.seg a[aria-current]{color:var(--text);background:var(--panel-3)}.seg a:hover{text-decoration:none;color:var(--text)}
@@ -349,6 +352,7 @@ footer .grow{flex:1}
 .top .wrap{gap:8px}.brand span{display:none}.finder-btn{min-width:0;width:36px;padding:0;justify-content:center}.finder-btn span,.finder-btn kbd{display:none}
 .repohead{padding-top:16px}.repotitle h1{font-size:18px}.repoactions{margin-left:0;width:100%}
 .tabs{flex-wrap:wrap}.tabs a{gap:5px;padding:8px 7px}
+.plans .main{grid-template-columns:minmax(0,1fr)}
 .boxhead{padding:10px 12px}.rows>li{padding:11px 12px}.rows .side .sha{display:none}
 .commit-hero{padding:16px}.commit-meta{padding:12px 16px}.md table{font-size:.86em}
 .commit-meta .right{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:8px}
@@ -534,7 +538,7 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
   const desc = o.description ?? c.description;
   const tabs = TABS.map(([tab, label, icon, href]) => {
     const count = tabCount(tab, c.counts);
-    const pin = tab === "branches" || tab === "tags" ? `?fg_source=${c.source}` : "";
+    const pin = tab === "branches" || tab === "tags" || tab === "issues" ? `?fg_source=${c.source}` : "";
     return `<a href="${base}/${href}${pin}"${tab === o.tab ? ' aria-current="page"' : ""}>${ICON[icon]}${label}${count !== undefined ? ` <span class="count">${n(count)}</span>` : ""}</a>`;
   }).join("");
   const clone = c.cloneUrl && c.tip

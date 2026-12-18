@@ -657,6 +657,20 @@ HTTP API and MCP expose the same operations under the existing independent issue
 read/write grants. See [native milestones](docs/NATIVE_MILESTONES.md) for commands,
 membership preconditions, retry behavior and the current migration boundary.
 
+The generated viewer lets a team share a release plan before anyone has
+filed the first issue. Open **Milestones** from the repository home page
+or **Issues**. The [milestone index](web/README.md#browse-every-milestone)
+shows due dates and progress. **Closed** on the index finds finished
+milestones. Open one and choose **Open** to see which issues still need
+attention. Closing the milestone leaves those issues in place.
+
+Issue history alone misses plans that have never had an assignment. The
+[generator](web/src/viewer/generate.ts) also reads the native milestone list
+at the same repository snapshot. It checks each previously referenced plan
+against its history and counts current members from the issues themselves.
+If a release moves an issue from one plan to another, both totals and the
+issue timeline therefore change together in the next published view.
+
 Native issue archives can also retain milestones and complete membership history
 with `archive_native_issues.mjs export --include-milestones`. The
 [migration command](docs/NATIVE_ISSUE_IMPORT.md#preserve-milestones-with-an-explicit-number-map)

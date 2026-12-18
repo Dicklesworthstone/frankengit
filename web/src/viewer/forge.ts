@@ -187,7 +187,7 @@ async function numberedPages<T>(
   forge: Forge,
   path: string,
   head: string,
-  rows: (page: T, window: PageWindow) => void,
+  rows: (page: T, window: PageWindow) => void | Promise<void>,
   cursor: "after" | "after_version" = "after",
 ) {
   const query = new URLSearchParams({ expected_head: head });
@@ -214,7 +214,7 @@ async function numberedPages<T>(
         next === undefined || (next !== null && (!Number.isSafeInteger(next) || next <= after))) {
       throw new ForgePageError("invalid numeric continuation");
     }
-    rows(page, { after, limit, next });
+    await rows(page, { after, limit, next });
     if (next === null) return;
     after = next;
   }
@@ -463,13 +463,13 @@ export interface IssueHistory {
 // including on an empty listing and on subsequent history windows.
 type IssuePage = Omit<SourceSelection, "repository_incarnation"> & { type: string; repository_incarnation?: string };
 
-function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue_page" | "issue_history" | "milestone_history") {
+function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue_page" | "issue_history" | "milestone_page" | "milestone_history") {
   if (page.type !== type || page.schema_version !== expected.schema_version ||
       page.tenant_id !== expected.tenant_id || page.repository_id !== expected.repository_id ||
       page.object_format !== expected.object_format || page.source_head !== expected.source_head ||
       page.snapshot_token !== expected.snapshot_token ||
       (page.repository_incarnation !== undefined && page.repository_incarnation !== expected.repository_incarnation)) {
-    throw new ForgePageError(type === "milestone_history" ? "inconsistent milestone selection" : "inconsistent issue selection");
+    throw new ForgePageError(type.startsWith("milestone_") ? "inconsistent milestone selection" : "inconsistent issue selection");
   }
 }
 
@@ -697,6 +697,22 @@ function validDueDate(value: number | null) {
   return value === null || (Number.isSafeInteger(value) && value >= 0 && value <= 253402300799);
 }
 
+function milestoneSummary(row: Milestone, number: number, open: number, closed: number, previous?: Milestone): Milestone {
+  if (row?.number !== number || !Number.isSafeInteger(row.version) || row.version < 1 || row.version > 65_536 ||
+      !recordText(row.title, 256, true) || !recordText(row.body, 65536) || !validDueDate(row.due_at) ||
+      !validPrincipal(row.opened_by) || !validPrincipal(row.last_actor) || (row.state !== "open" && row.state !== "closed") ||
+      (row.version === 1 && (row.state !== "open" || row.last_actor !== row.opened_by)) ||
+      row.open_issues !== open || row.closed_issues !== closed) {
+    throw new ForgePageError("inconsistent milestone summary");
+  }
+  const { version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues } = row;
+  if (previous && (version !== previous.version || title !== previous.title || body !== previous.body ||
+      due_at !== previous.due_at || state !== previous.state || opened_by !== previous.opened_by || last_actor !== previous.last_actor)) {
+    throw new ForgePageError("inconsistent milestone inventory or history");
+  }
+  return previous ?? { number, version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues };
+}
+
 // Only the versions selected by set-milestone have to be open. The milestone
 // can subsequently close, even while some of its issues are still open.
 async function readMilestone(forge: Forge, expected: SourceSelection, number: number, members: Memberships): Promise<Milestone> {
@@ -706,23 +722,13 @@ async function readMilestone(forge: Forge, expected: SourceSelection, number: nu
   await numberedPages<IssuePage & { scope: string; found: boolean; milestone: Milestone; events: MilestoneEvent[] }>(
     forge, `/api/v1/milestones/${number}`, expected.snapshot_token, (page, window) => {
       checkIssuePage(page, expected, "milestone_history");
-      const row = page.milestone;
       // Match the native milestone replay ceiling. Count current memberships
       // from this same issue listing, including closed and locked issues.
-      if (page.scope !== "repository_milestones" || page.found !== true || row?.number !== number ||
-          !Number.isSafeInteger(row.version) || row.version < 1 || row.version > 65_536 ||
-          !recordText(row.title, 256, true) || !recordText(row.body, 65536) || !validDueDate(row.due_at) ||
-          !validPrincipal(row.opened_by) || !validPrincipal(row.last_actor) || (row.state !== "open" && row.state !== "closed") ||
-          row.open_issues !== members.open || row.closed_issues !== members.closed ||
-          (summary && (row.version !== summary.version || row.title !== summary.title || row.body !== summary.body ||
-            row.due_at !== summary.due_at || row.state !== summary.state || row.opened_by !== summary.opened_by ||
-            row.last_actor !== summary.last_actor))) {
+      if (page.scope !== "repository_milestones" || page.found !== true) {
         throw new ForgePageError("inconsistent milestone summary");
       }
-      if (!summary) {
-        const { version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues } = row;
-        summary = { number, version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues };
-      }
+      const row = milestoneSummary(page.milestone, number, members.open, members.closed, summary);
+      summary = row;
       checkHistory(page.events, row.version, window);
       for (const { version, actor, action } of page.events) {
         if (!validPrincipal(actor) || !action || (version === 1) !== (action.name === "open") ||
@@ -792,6 +798,32 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
     milestones.set(number, await readMilestone(forge, expected, number, members));
   }
   return { snapshot, issues: out, milestones };
+}
+
+/** Issue history identifies every past assignment, but cannot discover plans that
+ * have never had members. Their native summary suffices and both counts must be zero. */
+export async function milestoneCatalog(
+  forge: Forge, expected: SourceSelection, referenced: ReadonlyMap<number, Milestone>,
+  stage: (batch: readonly Milestone[]) => Promise<void>,
+) {
+  let matched = 0;
+  await numberedPages<IssuePage & { scope: string; milestones: Milestone[] }>(
+    forge, "/api/v1/milestones", expected.snapshot_token, (page, window) => {
+      checkIssuePage(page, expected, "milestone_page");
+      checkList(page.milestones, window);
+      if (page.scope !== "repository_milestones" || (window.after && !page.milestones.length)) {
+        throw new ForgePageError("invalid milestone inventory");
+      }
+      const batch = page.milestones.map(row => {
+        const prior = referenced.get(row.number);
+        if (prior) matched++;
+        return milestoneSummary(row, row.number, prior?.open_issues ?? 0, prior?.closed_issues ?? 0, prior);
+      });
+      return stage(batch);
+    },
+  );
+  // Strict numeric order across all pages means each reference matched at most once.
+  if (matched !== referenced.size) throw new ForgePageError("incomplete milestone inventory");
 }
 
 export interface PullRecord {
