@@ -289,6 +289,14 @@ fn populate_commit(
         ))
         .expect("import loose repo");
     assert!(!imported.commands.is_empty());
+    assert!(
+        imported
+            .commands
+            .iter()
+            .all(|cmd| matches!(cmd.terminal.outcome, DecisionOutcome::Committed { .. })),
+        "loose import commands must commit cleanly: {:?}",
+        imported.commands
+    );
     commit
 }
 
@@ -555,6 +563,7 @@ fn ac1_all_ten_components_resolve_real_sources_and_drive_frontier_and_eligibilit
             .durable_position()
             .expect("unsettled pos")
             .expect("unsettled pos present");
+        drop(_grant);
         drop(unsettled_broker);
         let unsettled_recovered =
             recover_in(&journal_cx, &unsettled_dir, &run, Some(unsettled_tail))
@@ -566,6 +575,12 @@ fn ac1_all_ten_components_resolve_real_sources_and_drive_frontier_and_eligibilit
             .runtime()
             .block_on(node.collect_agent_situation_in(&req, &unsettled_req))
             .expect("collect with unsettled debt");
+        assert!(
+            with_debt
+                .reconciliation
+                .as_ref()
+                .is_some_and(fgit_agent::RunReconciliationReport::has_unsettled_effects)
+        );
         assert!(
             !with_debt
                 .action_eligibility
@@ -845,18 +860,50 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
         open_authenticated_run(&node, 501, LogicalTime::new(10), LogicalTime::new(200));
     let req = node.request_context();
 
-    // Commit 2: valid claims & compat, advances authority head!
+    // (a0) Malformed compatibility ledger at head1 emits ProjectionFailed while valid claims stay Observed.
+    let bad_compat_req = AgentSituationCollectionRequest::new(
+        &run1,
+        LogicalTime::new(15),
+        RefName::try_new(b"refs/heads/main").expect("main"),
+    );
+    let bad_compat_res = node
+        .runtime()
+        .block_on(node.collect_agent_situation_in(&req, &bad_compat_req))
+        .expect("malformed compat ledger emits typed omission");
+    assert!(
+        bad_compat_res
+            .receipt
+            .component(SituationComponentKind::ClaimRegistry)
+            .is_observed()
+    );
+    assert_eq!(
+        bad_compat_res
+            .receipt
+            .component(SituationComponentKind::CompatibilityRegistry)
+            .omission_reason(),
+        Some(SituationOmissionReason::ProjectionFailed)
+    );
+    assert!(
+        !bad_compat_res
+            .action_eligibility
+            .is_eligible(AgentActionClass::PublishChange)
+    );
+
+    // Commit 2 on a fresh branch ref in a self-contained loose repo: valid claims & compat,
+    // advancing the canonical authority head from head1 -> head2!
+    let git_dir2 = scratch.path().join("src-v2.git");
     let commit2 = populate_commit(
         &node,
-        &git_dir,
+        &git_dir2,
         GitHashAlgorithm::Sha1,
-        "refs/heads/main",
+        "refs/heads/v2",
         b"pub fn alpha() -> u32 { 2 }\n",
         Some(VALID_CLAIMS_TSV.as_bytes()),
         Some(VALID_COMPAT_TSV.as_bytes()),
-        Some(commit1),
+        None,
         "commit-2-clean",
     );
+    assert_ne!(commit1, commit2);
 
     // (a) Changed authority head: run1 pinned to head1 refuses with AuthorityHeadChanged!
     let stale_head_req = AgentSituationCollectionRequest::new(
@@ -876,12 +923,13 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     // Open fresh run2 at head2.
     let (_, run2, head2) =
         open_authenticated_run(&node, 502, LogicalTime::new(20), LogicalTime::new(200));
+    assert_ne!(head1, head2);
 
-    // (b) Stale test revision: TestEvidenceRecord points to commit1 while HEAD is commit2 -> Stale omission & PublishChange blocked!
+    // (b) Stale test revision: TestEvidenceRecord points to commit1 while refs/heads/v2 is commit2 -> Stale omission & PublishChange blocked!
     let mut stale_test_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(30),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     stale_test_req.test_evidence = vec![TestEvidenceRecord {
         suite_id: "unit_suite".to_owned(),
@@ -895,6 +943,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
         .runtime()
         .block_on(node.collect_agent_situation_in(&req, &stale_test_req))
         .expect("stale test revision emits typed omission");
+    assert_eq!(stale_test_res.pinned_commit_oid, Some(commit2));
     assert_eq!(
         stale_test_res
             .receipt
@@ -912,7 +961,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     let mut mixed_peer_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(31),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     mixed_peer_req.active_peers = vec![ActivePeerRecord {
         peer_run_id: RunId::new(999),
@@ -936,7 +985,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     let mut missing_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(32),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     missing_req.claims_registry_path = "registries/does_not_exist.tsv".to_owned();
     let missing_res = node
@@ -967,7 +1016,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     let mut budget_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(33),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     budget_req.budgets = AgentSituationBudgets {
         graph_limits: GraphLimits { nodes: 1, edges: 1 },
@@ -1016,7 +1065,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     let mut earlier_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(25),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     earlier_req.search_terms = vec!["alpha".to_owned()];
     let earlier_res = node
@@ -1035,7 +1084,7 @@ fn ac3_stale_revisions_changed_authority_source_loss_budgets_rollback_and_cancel
     let expired_req = AgentSituationCollectionRequest::new(
         &run2,
         LogicalTime::new(250),
-        RefName::try_new(b"refs/heads/main").expect("main"),
+        RefName::try_new(b"refs/heads/v2").expect("v2"),
     );
     let exp_err = node
         .runtime()
