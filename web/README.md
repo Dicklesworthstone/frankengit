@@ -179,6 +179,37 @@ including an empty array when there are none, and `labels` on opening events.
 Missing fields, unknown actions, inconsistent history or a cut through a
 UTF-8 character stop generation before the new frame is published.
 
+### Follow a milestone from an issue
+
+Open **Issues** and select the milestone beside an issue, or follow it from
+the issue sidebar. For example, `/forge/demo/milestones/7` lists open issues
+in milestone 7. Choose **Closed** to see completed or otherwise closed issues.
+The title, description, UTC due date and progress come from the same repository
+snapshot as the member list. Descriptions appear as literal text on page one.
+
+**Milestone closed** can appear alongside **2 Open**. Closing a milestone
+preserves membership. If one of three issues is closed, the progress bar
+still reads **1 of 3 issues closed**. Moving an issue changes both groups'
+counts. The old assignment stays in the issue timeline with the milestone
+version selected at the time. Its link opens the group at the displayed
+repository snapshot, which may now be empty.
+
+The generator collects the distinct milestone numbers and versions named in
+issue histories. For each number it reads the [native milestone history](../docs/NATIVE_MILESTONES.md#read-history-and-progress-consistently)
+once across as many pages as needed, using the original snapshot token.
+It checks that each recorded assignment selected an open version, replays
+later edits and transitions, and compares the reported totals with the
+current issue memberships. A missing history, changed snapshot or inconsistent
+count stops publication. The previous frame stays selected.
+
+This view covers milestones referenced by issue history. A milestone that
+has never had an issue assigned has no generated page. Repositories without
+membership history need no milestone requests. The generator uses anonymous
+reads for these pages as it does for issues. Deploy the updated Worker before
+regenerating pages so it can serve the new routes. If the source changes
+between clicks, the HTTP 409 page offers a fresh start at the same milestone
+and keeps the open or closed filter.
+
 ### Inspect a local preview across two runs
 
 Run this from `web/` with the site built and the local proxy configured for

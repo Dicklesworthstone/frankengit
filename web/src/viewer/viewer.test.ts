@@ -159,6 +159,16 @@ const openedIssue = {
   number: 7, version: 1, title: "Newly opened", body: "linked", labels: [], state: "open" as const,
   opened_by: issueAuthor, last_actor: issueAuthor, comments: 0, assignees: [], locked: false, milestone: null, cross_references: [],
 };
+function milestoneHistory(snapshot_token: string) {
+  const fields = { title: "Release <next>", body: "Review <img src=x>", due_at: 0 };
+  return {
+    ...issueScope, snapshot_token, type: "milestone_history", scope: "repository_milestones", found: true,
+    after_version: 0, next_after_version: null, limit: 100,
+    milestone: { number: 23, version: 1, state: "open", opened_by: reviewer, last_actor: reviewer,
+      ...fields, open_issues: 1, closed_issues: 0 },
+    events: [{ version: 1, actor: reviewer, action: { name: "open", ...fields } }],
+  };
+}
 const refRow = (ref: string, object_id: string) => ({ ref, ref_hex: strToHex(ref), object_id });
 function browseHeaders(type: string, format: "sha1" | "sha256" = "sha1") {
   const ref = "refs/heads/main";
@@ -2030,6 +2040,7 @@ describe("native Forge Source API viewer client", () => {
     let listing: unknown = list;
     let history: unknown = detail;
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      if (new URL(req.url).pathname.endsWith("/milestones/23")) return Response.json(milestoneHistory(snapshot_token));
       return Response.json(new URL(req.url).pathname.endsWith("/issues") ? listing : history);
     } });
     try {
@@ -2092,6 +2103,135 @@ describe("native Forge Source API viewer client", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  test("legacy issues without a milestone field stay unassigned and need no milestone endpoint", async () => {
+    const snapshot_token = "alg:1:" + "b".repeat(64);
+    const { milestone: _missing, ...legacy } = openedIssue;
+    const shared = { ...issueScope, snapshot_token, limit: 100 };
+    const requests: string[] = [];
+    let listed = legacy, shown = legacy;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const path = new URL(req.url).pathname;
+      requests.push(path);
+      if (path.endsWith("/issues")) return Response.json({ ...shared, type: "issue_page", after: 0, next_after: null, issues: [listed] });
+      return Response.json({ ...shared, type: "issue_history", found: true, issue: shown, after_version: 0, next_after_version: null,
+        events: [{ version: 1, actor: issueAuthor, action: { name: "open", title: legacy.title, body: legacy.body, labels: [] } }] });
+    } });
+    try {
+      const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, { ...pullScope, snapshot_token });
+      expect((await read()).issues[0]!.issue.milestone).toBeNull();
+      shown = openedIssue;
+      expect((await read()).milestones.size).toBe(0);
+      listed = openedIssue;
+      shown = legacy;
+      expect((await read()).milestones.size).toBe(0);
+      expect(requests).toEqual(Array(3).fill(["/api/v1/issues", "/api/v1/issues/7"]).flat());
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("milestone membership checks the selected open version and reconciles progress across history windows", async () => {
+    const snapshot_token = "alg:1:" + "9".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    const initial = milestoneHistory(snapshot_token);
+    const milestone = { ...initial.milestone, version: 101, state: "closed" as const, closed_issues: 1, last_actor: issueAuthor,
+      title: "Ship", body: "", due_at: null };
+    const lifecycle = [
+      ...initial.events,
+      { version: 2, actor: reviewer, action: { name: "close" } },
+      { version: 3, actor: reviewer, action: { name: "reopen" } },
+      ...Array.from({ length: 96 }, (_, i) => ({ version: i + 4, actor: reviewer, action: { name: "edit", title: "Ship" } })),
+      { version: 100, actor: reviewer, action: { name: "close" } },
+      { version: 101, actor: issueAuthor, action: { name: "edit", body: "", due_at: null } },
+    ];
+    const first = { ...openedIssue, version: 2, milestone: 23 };
+    const second = { ...first, number: 8, version: 3, state: "closed" };
+    const shared = { ...issueScope, snapshot_token, limit: 100 };
+    const requests: string[] = [];
+    let version: unknown = 1, fault = "";
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const url = new URL(req.url);
+      if (url.searchParams.get("expected_head") !== snapshot_token || req.headers.has("authorization")) return new Response(null, { status: 403 });
+      const cleared = fault === "clear";
+      const repeated = fault === "repeat";
+      const rows = cleared ? [{ ...first, version: 3, milestone: null }] : [repeated ? { ...first, version: 3 } : first, second];
+      if (url.pathname === "/api/v1/issues") return Response.json({ ...shared, type: "issue_page", after: 0, next_after: null, issues: rows });
+      const issue = rows.find(row => url.pathname === "/api/v1/issues/" + row.number);
+      if (issue) return Response.json({ ...shared, type: "issue_history", found: true, issue, after_version: 0, next_after_version: null,
+        events: [
+          { version: 1, actor: issueAuthor, action: { name: "open", title: issue.title, body: issue.body, labels: [] } },
+          { version: 2, actor: issueAuthor, action: { name: "set-milestone", milestone: 23,
+            expected_milestone_version: issue.number === 7 ? version : 99 } },
+          ...(issue.version === 3 ? [{ version: 3, actor: issueAuthor, action: repeated && issue.number === 7
+            ? { name: "set-milestone", milestone: 23, expected_milestone_version: 3 }
+            : { name: cleared ? "clear-milestone" : "close" } }] : []),
+        ] });
+      if (url.pathname !== "/api/v1/milestones/23") return new Response(null, { status: 404 });
+      const after = Number(url.searchParams.get("after_version")), limit = Number(url.searchParams.get("limit"));
+      requests.push(after + "/" + limit);
+      if (fault === "denied") return new Response(null, { status: 403 });
+      if (fault === "limit" && limit === 100) return Response.json({ code: "resource_limit" }, { status: 413 });
+      const row = cleared ? { ...milestone, open_issues: 0, closed_issues: 0 } : milestone;
+      const events = lifecycle.slice(after, after + limit);
+      return Response.json({ ...initial, after_version: after, limit, next_after_version: after + limit < 101 ? after + limit : null,
+        milestone: row, events,
+        ...(fault === "progress" ? { milestone: { ...row, open_issues: 2 } } : {}),
+        ...(fault === "forged" ? { milestone: { ...row, due_at: 0 } } : {}),
+        ...(fault === "huge" ? { milestone: { ...row, version: 65_537 } } : {}),
+        ...(fault === "actor" ? { milestone: { ...row, last_actor: reviewer } } : {}),
+        ...(fault === "invalid-date" && !after ? { events: [{ ...initial.events[0], action: { ...initial.events[0]!.action, due_at: -1 } }, ...events.slice(1)] } : {}),
+        ...(fault === "transition" && !after ? { events: [events[0], { ...events[1], action: { name: "reopen" } }, ...events.slice(2)] } : {}),
+        ...(after && fault === "changed" ? { milestone: { ...row, title: "different" } } : {}),
+        ...(after && fault === "moved" ? { snapshot_token: "other" } : {}),
+        ...(after && fault === "scope" ? { scope: "other" } : {}),
+        ...(after && fault === "missing" ? { found: false } : {}),
+        ...(after && fault === "tenant" ? { tenant_id: "0".repeat(32) } : {}),
+        ...(after && fault === "stall" ? { next_after_version: after } : {}),
+      });
+    } });
+    try {
+      const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, selection);
+      expect((await read()).milestones.get(23)).toEqual(milestone);
+      expect(requests).toEqual(["0/100", "100/100"]);
+      requests.length = 0;
+      fault = "limit";
+      expect((await read()).milestones.get(23)).toEqual(milestone);
+      expect(requests).toEqual(["0/100", "0/50", "50/50", "100/50"]);
+      fault = "clear";
+      expect((await read()).milestones.get(23)?.open_issues).toBe(0);
+      version = 2;
+      await expect(read()).rejects.toThrow(/milestone/);
+      fault = "";
+      for (version of [undefined, "1", 0, 2, 100, 102, 2 ** 53]) await expect(read()).rejects.toThrow(/milestone/);
+      version = 3;
+      expect((await read()).milestones.size).toBe(1);
+      fault = "repeat";
+      expect((await read()).milestones.get(23)?.open_issues).toBe(1);
+      version = 4;
+      await expect(read()).rejects.toThrow("invalid issue milestone");
+      version = 1;
+      for (fault of ["progress", "forged", "huge", "actor", "invalid-date", "transition", "changed", "moved", "scope", "missing", "tenant", "stall", "denied"]) {
+        await expect(read()).rejects.toThrow(/milestone|selection|snapshot|continuation|403/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("milestone pagination retains group, source and closed filter without duplicating issues", () => {
+    const group = { ...milestoneHistory("head").milestone, state: "closed" as const, due_at: null, open_issues: 0, closed_issues: 51 };
+    const items = Array.from({ length: 51 }, (_, i) => ({
+      number: 51 - i, title: "Done", comments: 0, state: "closed", labels: [], principal: issueAuthor, milestone: group,
+    }));
+    const page = (n: number) => recordList(repo([]), "issues", items, "closed", n, { open: 0, closed: 51 }, "pinned", group).html;
+    expect(page(1)).toContain('href="/forge/demo/milestones/23?state=closed&amp;page=2&amp;fg_source=pinned"');
+    expect(page(2)).toContain('href="/forge/demo/milestones/23?state=closed&amp;fg_source=pinned"');
+    expect(page(1)).not.toContain('href="/forge/demo/issues/1"');
+    expect(page(2)).toContain('href="/forge/demo/issues/1" data-fg-select');
+    expect(page(1)).toContain("51 of 51 issues closed");
+    expect(page(1)).not.toContain("Due ");
   });
 
   test("issue metadata replays versioned deltas and keeps typed targets distinct across history pages", async () => {
@@ -3329,6 +3469,14 @@ describe("native Forge Source API viewer client", () => {
           };
           return Response.json(comparison(fault === "crossed" ? { ...ordinary, number: 10 } : ordinary, snap, [entry]));
         }
+        if (p === "/api/v1/milestones/23" && issueVisible) {
+          if (u.searchParams.get("expected_head") !== snap || u.searchParams.get("after_version") !== "0") {
+            return new Response("missing milestone pin", { status: 400 });
+          }
+          const history = milestoneHistory(snap);
+          if (fault === "progress") history.milestone.open_issues++;
+          return Response.json(history);
+        }
         if (p === "/api/v1/issues/7" && issueVisible) {
           if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
           return Response.json({
@@ -3859,10 +4007,10 @@ describe("native Forge Source API viewer client", () => {
       issueVisible = true;
       snap = "alg:1:" + "1".repeat(64);
       const beforeIssue = readFileSync(join(nativeOut, chromeName));
-      for (fault of ["issue-body", "issue-link"]) {
+      for (fault of ["issue-body", "issue-link", "progress"]) {
         const inconsistent = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(inconsistent.exitCode).not.toBe(0);
-        expect(inconsistent.stderr).toContain(fault === "issue-body" ? "issue detail" : "issue history");
+        expect(inconsistent.stderr).toContain(fault === "issue-body" ? "issue detail" : fault === "progress" ? "milestone summary" : "issue history");
         expect(readFileSync(join(nativeOut, chromeName))).toEqual(beforeIssue);
       }
       fault = "";
@@ -3928,7 +4076,30 @@ describe("native Forge Source API viewer client", () => {
       expect(fresh.text).toContain("Newly opened");
       expect(fresh.text).toContain("Updated text.");
       expect(fresh.text).not.toContain("Old text");
-      expect(fresh.text).toContain("<h2>Milestone</h2><p>#23</p>");
+      const milestoneUrl = "milestones/23?fg_source=" + updated;
+      const milestoneLink = `href="/forge/demo/${milestoneUrl}"`;
+      expect(fresh.text).toContain("<h2>Milestone</h2>");
+      expect(fresh.text).toContain(milestoneLink);
+      expect(fresh.text).toContain("#23 Release &lt;next&gt;");
+      expect((await read(later, "issues/")).text).toContain(milestoneLink);
+      const planning = await read(later, milestoneUrl);
+      expect(planning.status).toBe(200);
+      expect(planning.text).toContain("Review &lt;img src=x&gt;");
+      expect(planning.text).not.toContain("<img src=x>");
+      expect(planning.text).toContain("0 of 1 issue closed");
+      expect(planning.text).toContain('datetime="1970-01-01T00:00:00.000Z"');
+      expect(planning.text).toContain(`href="/forge/demo/issues/7?fg_source=${updated}"`);
+      expect(planning.text).toContain(`href="/forge/demo/milestones/23?state=closed&amp;fg_source=${updated}"`);
+      expect((await read(later, "milestones/23?state=closed")).text).toContain("No closed issues.");
+      expect((await read(frame, milestoneUrl)).status).toBe(409);
+      const stale = await read(frame, `milestones/23?state=closed&page=2&fg_source=${updated}&extra=discard-me`);
+      expect(stale.status).toBe(409);
+      expect(stale.text).toContain('href="/forge/demo/milestones/23?state=closed"');
+      expect(stale.text).not.toContain("discard-me");
+      for (const path of ["milestones/023", "milestones/9007199254740992", "milestones/23?page=0",
+        "milestones/23?page=2", "milestones/23?page=1&page=2", "milestones/23?state=bogus", "milestones/23?state=open&state=closed", "milestones/23/extra"]) {
+        expect((await read(later, path)).status).toBe(404);
+      }
       expect(fresh.text).toContain(`href="/forge/demo/pulls/9?fg_source=${updated}"`);
       expect((await read(frame, "pulls/9?fg_source=" + updated)).status).toBe(409);
       expect((await read(frame, "issues/7")).status).toBe(404);
@@ -3959,6 +4130,7 @@ describe("native Forge Source API viewer client", () => {
       expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
       const removed = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
       expect((await read(removed, "issues/7")).status).toBe(404);
+      expect((await read(removed, "milestones/23")).status).toBe(404);
       expect(await read(later, "issues/7")).toEqual(fresh);
 
       // A version-5 preview could have internally consistent storage hashes over the wrong Git bytes.

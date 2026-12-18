@@ -3,7 +3,7 @@
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
 import {
-  chromeKey, filesKey, idsKey, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
+  chromeKey, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
   rawKey, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
 } from "./keys";
 import { type Chrome, CSS_PATH, type DisplayFrame, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
@@ -125,6 +125,14 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       if (rest === head) return slashed(`${head}/`);
       if (rest === `${head}/`) return { kind: "page", page: head, immutable: false };
       break;
+    }
+    case "milestones": {
+      const id = segs[1] ?? "";
+      const state = query.get("state") ?? "open";
+      const n = pageNumber(query);
+      if (!chrome.pageIndex || segs.length !== 2 || !/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id)) ||
+          !n || query.getAll("page").length > 1 || query.getAll("state").length > 1 || (state !== "open" && state !== "closed")) break;
+      return { kind: "page", page: milestonePage(Number(id), state, n), immutable: false, retryLabel: `View milestone #${id}` };
     }
     case "issues":
     case "pulls": {
@@ -279,17 +287,20 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     if (route.kind === "files") {
       return respond(request, JSON.stringify({ error: "source_changed" }), 409, { "content-type": "application/json", "x-content-type-options": "nosniff" });
     }
-    const tab = suffix.startsWith("/issues/") ? "issues" : suffix.startsWith("/pulls/") ? "pulls"
+    const tab = suffix.startsWith("/issues/") || suffix.startsWith("/milestones/") ? "issues" : suffix.startsWith("/pulls/") ? "pulls"
       : suffix === "/commits/" || suffix.startsWith("/commit/") ? "commits" : "code";
     const closed = (tab === "issues" || tab === "pulls") && url.searchParams.get("state") === "closed";
     const restart = tab === "code" ? base + "/" : `${base}/${tab}/${closed ? "?state=closed" : ""}`;
     const title = "Repository changed";
-    // Reuse only a validated local path. Drop all query fields and never
-    // re-resolve an abbreviated ID that could now name a different commit.
+    // Restart a milestone at page one with its validated issue filter.
+    // Never copy arbitrary query fields or re-resolve an abbreviated ID.
+    const milestone = route.kind === "page" && route.page.startsWith("milestones/");
+    const current = base + suffix + (milestone && closed ? "?state=closed" : "");
     const retry = route.kind === "page" && route.retryLabel
-      ? `<a class="btn primary" href="${esc(base + suffix)}">${esc(route.retryLabel)}</a>` : "";
+      ? `<a class="btn primary" href="${esc(current)}">${esc(route.retryLabel)}</a>` : "";
+    const restartLabel = milestone ? "All issues" : tab === "code" ? "Browse latest files" : "Start at page one";
     const fragment = `<div class="box"><div class="note"><h1 class="h2">${title}</h1><p>This link belongs to a different version of the repository.</p>
-      <p class="selection-actions">${retry}<a class="btn" href="${restart}">${tab === "code" ? "Browse latest files" : "Start at page one"}</a></p></div></div>`;
+      <p class="selection-actions">${retry}<a class="btn" href="${restart}">${restartLabel}</a></p></div></div>`;
     return respond(request, page({ chrome, title, tab, fragment }), 409, htmlHeaders("no-store"));
   }
   switch (route.kind) {

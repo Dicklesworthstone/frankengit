@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { Commit, Person, TreeEntry } from "./git";
 import { hasBytePath, pathHex, pathKey, pathLabel, pathUrl } from "./paths";
 import {
-  githubLink, type Imported, imported, type IssueHistory, type IssueReference, type Observation, observations,
+  githubLink, type Imported, imported, type IssueHistory, type IssueReference, type Milestone, type Observation, observations,
   type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith,
 } from "./forge";
 import {
@@ -781,13 +781,31 @@ export interface ListItem {
   comments: number;
   principal: string | null;
   prov?: Imported;
+  milestone?: Milestone;
 }
 
-export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number, counts: { open: number; closed: number }, source: string): Fragment {
+function milestoneLink(r: Repo, m: Milestone) {
+  return `<a class="milestone-link" ${selectionHref(`${r.base}/milestones/${m.number}`)}>#${m.number} ${escape(m.title)}</a>`;
+}
+
+function milestoneProgress(m: Milestone) {
+  const total = m.open_issues + m.closed_issues;
+  const status = m.state === "closed" ? "Milestone closed" : "Milestone open";
+  const label = total ? `${grouped(m.closed_issues)} of ${plural(total, "issue")} closed` : "No issues assigned";
+  const meter = total ? `<progress aria-label="Issues closed" max="${total}" value="${m.closed_issues}"></progress>` : "";
+  return `<div class="milestone-progress">${status}${m.due_at === null ? "" : ` · Due ${date(m.due_at, false)}`}${meter}<span>${label}</span></div>`;
+}
+
+export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number,
+  counts: { open: number; closed: number }, source: string, milestone?: Milestone): Fragment {
   const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
   const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
   const noun = kind === "issues" ? "issue" : "pull request";
-  const seg = `<div class="seg" role="tablist"><a ${selectionHref(`${r.base}/${kind}/`)}${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a ${selectionHref(`${r.base}/${kind}/?state=closed`)}${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
+  const path = milestone ? `${r.base}/milestones/${milestone.number}` : `${r.base}/${kind}/`;
+  const seg = `<div class="seg" role="tablist"><a ${selectionHref(path)}${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a ${selectionHref(path + "?state=closed")}${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
+  const heading = milestone ? `<div class="ihead milestone"><a ${selectionHref(r.base + "/issues/")}>All issues</a>
+    <h1>${escape(milestone.title)} <span>Milestone #${milestone.number}</span></h1>${milestoneProgress(milestone)}
+    ${page === 1 && milestone.body ? `<div class="milestone-body">${escape(milestone.body)}</div>` : ""}</div>` : "";
   const rows = shown
     .map((it) => {
       const who = opener(it.principal, it.prov);
@@ -796,14 +814,17 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
       const comments = it.comments ? `<span class="side meta" title="${plural(it.comments, "comment")}">${ICON.comment}${grouped(it.comments)}</span>` : "";
       const attribution = it.mergeOnly ? "Merged without a pull request" :
         `#${it.number} opened${when ? ` ${date(when)}` : ""} by ${who.html}${it.prov ? ` · <span class="imported">imported from GitHub</span>` : ""}`;
-      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" ${selectionHref(`${r.base}/${kind}/${it.number}`)}>${escape(it.title)}</a> ${labels}<div class="sub">${attribution}</div></div>${comments}</li>`;
+      const group = it.milestone && !milestone ? ` · Milestone ${milestoneLink(r, it.milestone)}` : "";
+      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" ${selectionHref(`${r.base}/${kind}/${it.number}`)}>${escape(it.title)}</a> ${labels}<div class="sub">${attribution}${group}</div></div>${comments}</li>`;
     })
     .join("");
   const empty = `<div class="box"><p class="note">${state === "open" ? `No open ${noun}s.` : `No closed ${noun}s.`}${kind === "pulls" && !counts.open && !counts.closed ? " This repository has no pull requests on the forge yet." : ""}</p></div>`;
+  const title = milestone ? `${milestone.title} · Milestone #${milestone.number} · ${state === "closed" ? "Closed" : "Open"} issues`
+    : `${kind === "issues" ? "Issues" : "Pull requests"}${state === "closed" ? " (closed)" : ""}`;
   return {
-    title: `${kind === "issues" ? "Issues" : "Pull requests"}${state === "closed" ? " (closed)" : ""}${page > 1 ? `, page ${page}` : ""}`,
+    title: title + (page > 1 ? `, page ${page}` : ""),
     tab: kind,
-    html: `<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(`${r.base}/${kind}/`, page, pages, source, state)}`,
+    html: `${heading}<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(path, page, pages, source, state)}`,
   };
 }
 
@@ -817,7 +838,7 @@ function eventLine(icon: string, cls: string, html: string) {
   return `<div class="event"><span class="dot ${cls}">${icon}</span><span>${html}</span></div>`;
 }
 
-export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>): Fragment {
+export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>, milestones?: ReadonlyMap<number, Milestone>): Fragment {
   const is = h.issue;
   function reference(kind: IssueReference["target_kind"], id: string) {
     // Link only to a page selected for this run. Never resolve a typed target
@@ -880,6 +901,11 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
       timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${when !== undefined ? `${reason} ${date(when)}` : ""}`));
     } else if (a.name === "reopen") {
       timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
+    } else if (a.name === "set-milestone") {
+      const number = a.milestone!;
+      const target = milestones?.has(number)
+        ? `<a ${selectionHref(`${r.base}/milestones/${number}`)}>#${number}</a>` : `#${number}`;
+      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} set milestone ${target} at version ${a.expected_milestone_version}`));
     } else if (a.name === "assign" || a.name === "unassign") {
       const ids = a.assignees!.map(id => `<code>${escape(id)}</code>`).join(", ");
       timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
@@ -893,8 +919,7 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
       if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
       if (a.name === "edit" && a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
       if ((a.name === "edit" || a.name === "add-labels") && a.labels) changes.push(a.labels.length ? a.labels.map(labelPill).join(" ") : "cleared labels");
-      const action = a.name === "set-milestone" ? `set milestone #${a.milestone}`
-        : a.name === "clear-milestone" ? "cleared the milestone"
+      const action = a.name === "clear-milestone" ? "cleared the milestone"
         : a.name === "add-labels" ? "added labels"
         : a.name === "lock" ? "locked the discussion"
         : a.name === "unlock" ? "unlocked the discussion" : "";
@@ -905,7 +930,11 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
   const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
   const related = is.cross_references.map(edge =>
     `<p>${reference(edge.target_kind, edge.target_id)}${edge.note ? `<br>${escape(edge.note)}` : ""}</p>`).join("");
-  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>#${is.milestone}</p></section>` : ""}${related ? `<section><h2>Cross-references</h2>${related}</section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
+  const milestone = is.milestone === null ? undefined : milestones?.get(is.milestone);
+  const plan = milestone ? `<p>${milestoneLink(r, milestone)}</p>${milestoneProgress(milestone)}` : is.milestone ? `<p>#${is.milestone}</p>` : "";
+  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>
+    ${plan ? `<section><h2>Milestone</h2>${plan}</section>` : ""}
+    ${related ? `<section><h2>Cross-references</h2>${related}</section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
   return {
     title: `${is.title} · Issue #${is.number}`,
     tab: "issues",

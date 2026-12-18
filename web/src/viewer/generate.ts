@@ -29,6 +29,7 @@ import {
   ForgePageError,
   issues as forgeIssues,
   MAX_BATCH_BLOBS,
+  type Milestone,
   pullDiff,
   pulls as forgePulls,
   readBlobs,
@@ -39,7 +40,7 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, filesKey, idsKey, milestonePage, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -154,7 +155,7 @@ const forge: Forge = {
   token: "",
   onRequest(path, outcome, retried) {
     totalRequests++;
-    const bucket = path.replace(/^\/api\/v1\/(issues|pulls)\/\d+(\/comments|\/diff)?$/, "/api/v1/$1/:n$2");
+    const bucket = path.replace(/^\/api\/v1\/(issues|pulls|milestones)\/\d+(\/comments|\/diff)?$/, "/api/v1/$1/:n$2");
     requestCounts.set(bucket, (requestCounts.get(bucket) ?? 0) + 1);
     if (outcome === "reset") transportResets++;
     else if (retried) quotaRetries++;
@@ -565,31 +566,41 @@ let chrome: Chrome;
 
   /* ---------------------------------------------------------------- issues and pull requests */
 
-  async function lists(kind: "issues" | "pulls", items: ListItem[], counts: { open: number; closed: number }) {
+  async function lists(kind: "issues" | "pulls", items: ListItem[], counts: { open: number; closed: number }, milestone?: Milestone) {
     for (const state of ["open", "closed"] as const) {
       const subset = items.filter((i) => (state === "open" ? i.state === "open" : i.state !== "open")).sort((a, b) => b.number - a.number);
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
-      for (let p = 1; p <= pages; p++) await putPage(`${kind}/${state}/${p}`, recordList(repo, kind, subset, state, p, counts, source));
+      for (let p = 1; p <= pages; p++) {
+        const path = milestone ? milestonePage(milestone.number, state, p) : `${kind}/${state}/${p}`;
+        await putPage(path, recordList(repo, kind, subset, state, p, counts, source, milestone));
+      }
     }
   }
 
-  await lists(
-    "issues",
-    issueData.issues.map((h) => {
-      const open = h.events.find((e) => e.action.name === "open");
-      return {
-        number: h.issue.number,
-        title: h.issue.title,
-        state: h.issue.state,
-        labels: h.issue.labels,
-        comments: h.issue.comments,
-        principal: open?.actor ?? h.issue.opened_by,
-        prov: open ? provenance(repo, open.actor, open.action.body) : provenance(repo, h.issue.opened_by, h.issue.body),
-      };
-    }),
-    issueCounts,
-  );
-  for (const h of issueData.issues) await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets));
+  // Group once. Even a milestone whose last member left can still be linked
+  // from a historical assignment in this publication.
+  const groups = new Map<number, ListItem[]>();
+  const issueItems = issueData.issues.map(({ issue, events }) => {
+    const open = events[0]!;
+    const item: ListItem = {
+      number: issue.number, title: issue.title, state: issue.state, labels: issue.labels,
+      comments: issue.comments, principal: open.actor, prov: provenance(repo, open.actor, open.action.body),
+      milestone: issue.milestone === null ? undefined : issueData.milestones.get(issue.milestone),
+    };
+    if (item.milestone) {
+      const members = groups.get(item.milestone.number) ?? [];
+      members.push(item);
+      groups.set(item.milestone.number, members);
+    }
+    return item;
+  });
+  await lists("issues", issueItems, issueCounts);
+  for (const m of issueData.milestones.values()) {
+    await lists("issues", groups.get(m.number) ?? [], { open: m.open_issues, closed: m.closed_issues }, m);
+  }
+  for (const h of issueData.issues) {
+    await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets, issueData.milestones));
+  }
   step(`${issueData.issues.length} issue pages`);
 
   await lists(

@@ -17,7 +17,8 @@
 //                        an abbreviated commit id
 //
 // Page names: "" (home), tree/<path>, blob/<path>, commits/<n>, commit/<id>, branches, tags,
-// issues/open/<n>, issues/closed/<n>, issues/<number>, and the same three for pulls.
+// issues/open/<n>, issues/closed/<n>, issues/<number>, the same three for pulls,
+// and milestones/<number>/<open|closed>/<n> for issue membership.
 
 const encoder = new TextEncoder();
 
@@ -61,6 +62,7 @@ export async function pageKey(slug: string, page: string): Promise<string> {
 }
 
 export const chromeKey = (slug: string) => `c:${slug}`;
+export const milestonePage = (number: number, state: "open" | "closed", page: number) => `milestones/${number}/${state}/${page}`;
 export const filesKey = (slug: string) => `j:${slug}:files`;
 export const rawKey = (slug: string, oid: string) => `r:${slug}:${oid}`;
 export const idsKey = (slug: string, prefix: string) => `x:${slug}:${prefix}`;

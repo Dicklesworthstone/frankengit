@@ -289,6 +289,11 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .dtab tr:has(td:target) td{box-shadow:inset 0 1px var(--gold),inset 0 -1px var(--gold)}
 .dtab tr td[id]:target{color:var(--ink);background:var(--gold)}
 /* issues */
+.milestone{margin-bottom:20px}.milestone h1{margin-top:10px}
+.milestone-link,.milestone-body{overflow-wrap:anywhere}.milestone-body{margin-top:12px;white-space:pre-wrap}
+.milestone-progress{font-size:13px;color:var(--muted)}
+.milestone-progress progress{display:block;max-width:100%;width:300px;height:9px;margin:8px 0 4px;accent-color:var(--ok)}
+.milestone-progress span{display:block}
 .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:9px;overflow:hidden}
 .seg a{display:flex;align-items:center;gap:7px;padding:7px 13px;color:var(--muted);font-weight:600;font-size:13px}
 .seg a+a{border-left:1px solid var(--line-2)}.seg a[aria-current]{color:var(--text);background:var(--panel-3)}.seg a:hover{text-decoration:none;color:var(--text)}

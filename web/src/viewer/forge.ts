@@ -399,7 +399,7 @@ export interface IssueEvent {
   action: {
     name: string; title?: string; body?: string; labels?: string[]; assignees?: string[];
     target_kind?: IssueReference["target_kind"]; target_id?: string; note?: string;
-    milestone?: number; anchor?: IssueAnchor; [k: string]: unknown;
+    milestone?: number; expected_milestone_version?: number; anchor?: IssueAnchor; [k: string]: unknown;
   };
 }
 
@@ -414,13 +414,13 @@ export interface IssueHistory {
 // including on an empty listing and on subsequent history windows.
 type IssuePage = Omit<SourceSelection, "repository_incarnation"> & { type: string; repository_incarnation?: string };
 
-function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue_page" | "issue_history") {
+function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue_page" | "issue_history" | "milestone_history") {
   if (page.type !== type || page.schema_version !== expected.schema_version ||
       page.tenant_id !== expected.tenant_id || page.repository_id !== expected.repository_id ||
       page.object_format !== expected.object_format || page.source_head !== expected.source_head ||
       page.snapshot_token !== expected.snapshot_token ||
       (page.repository_incarnation !== undefined && page.repository_incarnation !== expected.repository_incarnation)) {
-    throw new ForgePageError("inconsistent issue selection");
+    throw new ForgePageError(type === "milestone_history" ? "inconsistent milestone selection" : "inconsistent issue selection");
   }
 }
 
@@ -469,7 +469,7 @@ function checkIssue(issue: IssueRecord, format: ObjectFormat) {
 function sameIssue(a: IssueRecord, b: IssueRecord) {
   const same = (x: string[], y: string[]) => Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
   return a.number === b?.number && a.version === b.version && a.title === b.title && a.body === b.body &&
-    a.state === b.state && a.locked === b.locked && a.milestone === b.milestone && a.comments === b.comments &&
+    a.state === b.state && a.locked === b.locked && a.milestone === (b.milestone ?? null) && a.comments === b.comments &&
     a.opened_by === b.opened_by && a.last_actor === b.last_actor && same(a.labels, b.labels) && same(a.assignees, b.assignees) &&
     Array.isArray(b.cross_references) && a.cross_references.length === b.cross_references.length &&
     a.cross_references.every((edge, i) => sameReference(edge, b.cross_references[i]));
@@ -506,7 +506,7 @@ function issueExcerpt(events: IssueEvent[], version: number, anchor: IssueAnchor
 
 // Reconcile the discussion with the selected snapshot before rendering it.
 // A title-only edit preserves the description, while an explicit empty body clears it.
-function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: ObjectFormat) {
+function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: ObjectFormat, memberships: Map<number, Memberships>) {
   let title: string | undefined;
   let body: string | undefined;
   let labels = new Set<string>();
@@ -516,6 +516,7 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: Obj
   const excerpts = new Map<number, { text: string; truncated: boolean }>();
   let comments = 0, closed = false, locked = false;
   let milestone: number | null = null;
+  const lastSelected = new Map<number, number>();
   for (const { actor, version, action } of events) {
     if (!validPrincipal(actor) || typeof action?.name !== "string" ||
         (version === 1) !== (action.name === "open") ||
@@ -589,12 +590,18 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: Obj
         if (locked === (action.name === "lock")) throw new ForgePageError("invalid issue lock transition");
         locked = !locked;
         break;
-      case "set-milestone":
-        if (!action.milestone || !Number.isSafeInteger(action.milestone) || action.milestone < 1) {
+      case "set-milestone": {
+        const selected = action.expected_milestone_version;
+        if (!action.milestone || !Number.isSafeInteger(action.milestone) || action.milestone < 1 ||
+            !selected || !Number.isSafeInteger(selected) || selected < 1 || selected < (lastSelected.get(action.milestone) ?? 0)) {
           throw new ForgePageError("invalid issue milestone");
         }
         milestone = action.milestone;
+        lastSelected.set(milestone, selected);
+        if (!memberships.has(milestone)) memberships.set(milestone, { selected: new Set(), open: 0, closed: 0 });
+        memberships.get(milestone)!.selected.add(selected);
         break;
+      }
       case "clear-milestone": milestone = null; break;
       default: throw new ForgePageError("unknown issue action");
     }
@@ -608,19 +615,114 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: Obj
       issue.locked !== locked || issue.milestone !== milestone) {
     throw new ForgePageError("inconsistent issue history");
   }
+  if (milestone !== null) memberships.get(milestone)![issue.state]++;
   return excerpts;
 }
 
+interface Memberships {
+  selected: Set<number>;
+  open: number;
+  closed: number;
+}
+
+export interface Milestone {
+  number: number;
+  version: number;
+  title: string;
+  body: string;
+  due_at: number | null;
+  state: "open" | "closed";
+  opened_by: string;
+  last_actor: string;
+  open_issues: number;
+  closed_issues: number;
+}
+
+interface MilestoneEvent {
+  version: number;
+  actor: string;
+  action: { name: string; title?: string; body?: string; due_at?: number | null };
+}
+
+function validDueDate(value: number | null) {
+  return value === null || (Number.isSafeInteger(value) && value >= 0 && value <= 253402300799);
+}
+
+// Only the versions selected by set-milestone have to be open. The milestone
+// can subsequently close, even while some of its issues are still open.
+async function readMilestone(forge: Forge, expected: SourceSelection, number: number, members: Memberships): Promise<Milestone> {
+  let summary: Milestone | undefined;
+  let title: string | undefined, body: string | undefined, due: number | null | undefined;
+  let closed = false;
+  await numberedPages<IssuePage & { scope: string; found: boolean; milestone: Milestone; events: MilestoneEvent[] }>(
+    forge, `/api/v1/milestones/${number}`, expected.snapshot_token, (page, window) => {
+      checkIssuePage(page, expected, "milestone_history");
+      const row = page.milestone;
+      // Match the native milestone replay ceiling. Count current memberships
+      // from this same issue listing, including closed and locked issues.
+      if (page.scope !== "repository_milestones" || page.found !== true || row?.number !== number ||
+          !Number.isSafeInteger(row.version) || row.version < 1 || row.version > 65_536 ||
+          !recordText(row.title, 256, true) || !recordText(row.body, 65536) || !validDueDate(row.due_at) ||
+          !validPrincipal(row.opened_by) || !validPrincipal(row.last_actor) || (row.state !== "open" && row.state !== "closed") ||
+          row.open_issues !== members.open || row.closed_issues !== members.closed ||
+          (summary && (row.version !== summary.version || row.title !== summary.title || row.body !== summary.body ||
+            row.due_at !== summary.due_at || row.state !== summary.state || row.opened_by !== summary.opened_by ||
+            row.last_actor !== summary.last_actor))) {
+        throw new ForgePageError("inconsistent milestone summary");
+      }
+      if (!summary) {
+        const { version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues } = row;
+        summary = { number, version, title, body, due_at, state, opened_by, last_actor, open_issues, closed_issues };
+      }
+      checkHistory(page.events, row.version, window);
+      for (const { version, actor, action } of page.events) {
+        if (!validPrincipal(actor) || !action || (version === 1) !== (action.name === "open") ||
+            (version === 1 && actor !== row.opened_by) || (version === row.version && actor !== row.last_actor)) {
+          throw new ForgePageError("invalid milestone event");
+        }
+        const fields = action.title !== undefined || action.body !== undefined || action.due_at !== undefined;
+        if (action.name === "open" || action.name === "edit") {
+          if (!fields || (action.title !== undefined && !recordText(action.title, 256, true)) ||
+              (action.body !== undefined && !recordText(action.body, 65536)) ||
+              (action.due_at !== undefined && !validDueDate(action.due_at))) {
+            throw new ForgePageError("invalid milestone metadata");
+          }
+          title = action.title ?? title;
+          body = action.body ?? body;
+          if (action.due_at !== undefined) due = action.due_at;
+          if (title === undefined || body === undefined || due === undefined) throw new ForgePageError("incomplete milestone opening");
+        } else {
+          if (fields || (action.name !== "close" && action.name !== "reopen") || closed === (action.name === "close")) {
+            throw new ForgePageError("invalid milestone transition");
+          }
+          closed = !closed;
+        }
+        if (!closed) members.selected.delete(version);
+      }
+    }, "after_version",
+  );
+  if (!summary || members.selected.size || summary.title !== title || summary.body !== body ||
+      summary.due_at !== due || summary.state !== (closed ? "closed" : "open")) {
+    throw new ForgePageError("inconsistent milestone history or membership");
+  }
+  return summary;
+}
+
 /** Every issue at one forge snapshot, ascending by number, with its full event history. */
-export async function issues(forge: Forge, snapshot: string, expected: SourceSelection): Promise<{ snapshot: string; issues: IssueHistory[] }> {
+export async function issues(forge: Forge, snapshot: string, expected: SourceSelection) {
   const all: IssueRecord[] = [];
   await numberedPages<IssuePage & { issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
     checkIssuePage(page, expected, "issue_page");
     checkList(page.issues, window);
-    for (const row of page.issues) checkIssue(row, expected.object_format);
+    for (const row of page.issues) {
+      // Historical JSON before milestone support omitted this field (§20.2.4).
+      if (!Object.hasOwn(row, "milestone")) row.milestone = null;
+      checkIssue(row, expected.object_format);
+    }
     all.push(...page.issues);
   });
   const out: IssueHistory[] = [];
+  const memberships = new Map<number, Memberships>();
   for (const issue of all) {
     const events: IssueEvent[] = [];
     await numberedPages<IssuePage & { found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
@@ -633,10 +735,14 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
         events.push(...page.events);
       }, "after_version",
     );
-    const excerpts = checkIssueHistory(issue, events, expected.object_format);
+    const excerpts = checkIssueHistory(issue, events, expected.object_format, memberships);
     out.push({ issue, events, excerpts });
   }
-  return { snapshot, issues: out };
+  const milestones = new Map<number, Milestone>();
+  for (const [number, members] of memberships) {
+    milestones.set(number, await readMilestone(forge, expected, number, members));
+  }
+  return { snapshot, issues: out, milestones };
 }
 
 export interface PullRecord {
