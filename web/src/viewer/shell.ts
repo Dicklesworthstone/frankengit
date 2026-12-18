@@ -346,15 +346,18 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 /* finder */
 dialog.finder{width:min(680px,94vw);max-height:min(70vh,640px);margin:12vh auto auto;padding:0;border:1px solid var(--line-3);border-radius:14px;background:var(--panel-2);color:var(--text);box-shadow:0 30px 90px rgb(0 0 0/.7);overflow:hidden}
 dialog.finder::backdrop{background:rgb(2 4 8/.62);backdrop-filter:blur(3px)}
+dialog.finder[open]{display:flex;flex-direction:column}
 .finder label{display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line-2);color:var(--muted)}
 .finder input{flex:1;min-width:0;border:0;background:transparent;color:var(--text);font:15px var(--sans);outline:none}
 .finder .note .btn{margin-top:12px}
-.finder ol{list-style:none;margin:0;padding:6px;max-height:calc(min(70vh,640px) - 100px);overflow:auto}
+.finder ol{list-style:none;margin:0;padding:6px;min-height:0;overflow:auto;overscroll-behavior:contain}
 .finder li a[aria-selected]{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--soft);font:13px var(--mono);font-variant-ligatures:none}
-.finder .filename{min-width:0;overflow-wrap:anywhere}
+.finder .filename{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
 .finder li a[aria-selected=true]{background:rgb(255 138 61/.14);color:var(--text);text-decoration:none}
 .finder li a mark{background:none;color:var(--accent);font-weight:700}
-.finder .hint{padding:9px 16px;border-top:1px solid var(--line-2);color:var(--faint);font-size:12px;display:flex;gap:14px}
+.finder .hint,.finder-pages:not([hidden]){padding:9px 16px;border-top:1px solid var(--line-2);color:var(--muted);font-size:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.finder-pages{justify-content:space-between}.finder-pages button:disabled{opacity:.45;cursor:default}
+@media(max-height:540px){dialog.finder{max-height:90dvh;margin-top:5dvh}.finder .hint{display:none}}
 /* footer */
 footer{border-top:1px solid var(--line);padding:22px 0 30px;color:var(--faint);font-size:12.5px}
 footer .wrap{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}footer a{color:var(--muted)}
@@ -547,20 +550,134 @@ if(code){
 const dlg=$('dialog.finder');
 if(dlg){const input=$('input',dlg),list=$('ol',dlg),{base,branch,source}=dlg.dataset;
 const pin='?fg_source='+encodeURIComponent(source);
-let active,files=null,sel=0,shown=[];
-const score=(p,q)=>{let i=0,s=0,last=-2;const lp=p.toLowerCase();for(const ch of q){const j=lp.indexOf(ch,i);if(j<0)return -1;s+=j===last+1?3:1;if(j===0||lp[j-1]==='/'||lp[j-1]==='_'||lp[j-1]==='-'||lp[j-1]==='.')s+=2;last=j;i=j+1}return Math.max(0,s*100-p.length)};
-const hl=(p,q)=>{let i=0,out='';const lp=p.toLowerCase();for(let k=0;k<p.length;k++){const c=p[k].replace(/[&<>]/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[x]);if(i<q.length&&lp[k]===q[i]){out+='<mark>'+c+'</mark>';i++}else out+=c}return out};
+// The Worker can answer an older asset URL with this script. Install the
+// controls next to the existing list so earlier HTML also supports paging.
+list.insertAdjacentHTML('afterend','<div class="finder-pages" hidden><button class="btn small" type="button" data-prev>Previous</button><span role="status"></span><button class="btn small" type="button" data-next>Next</button></div>');
+const prev=$('[data-prev]',dlg),next=$('[data-next]',dlg),pages=$('.finder-pages',dlg);
+const size=60;
+let active,files=null,results=[],sel=0,fragment='',query='';
 const label=p=>typeof p==='string'?p:p.label;
 const url=p=>base+(typeof p==='string'?'/blob/':'/blob-hex/')+encodeURIComponent(branch)+'/'+
-  (typeof p==='string'?p.split('/').map(encodeURIComponent).join('/'):encodeURIComponent(p.hex))+pin;
-const render=()=>{
-  if(!files)return;
-  const q=input.value.trim().toLowerCase().replace(/\\s+/g,'');
-  shown=q?files.map(p=>[score(label(p),q),p]).filter(x=>x[0]>=0).sort((a,b)=>b[0]-a[0]).slice(0,60).map(x=>x[1]):files.slice(0,60);
-  sel=Math.min(sel,Math.max(0,shown.length-1));
-  list.innerHTML=shown.map((p,i)=>'<li><a href="'+url(p)+'" aria-selected="'+(i===sel)+'">'+(typeof p==='string'?'':'<span class="badge">bytes</span>')+'<span class="filename">'+hl(label(p),q)+'</span></a></li>').join('')||'<li class="note">No matching files</li>'
+  (typeof p==='string'?p.split('/').map(encodeURIComponent).join('/'):encodeURIComponent(p.hex))+pin+fragment;
+const score=(path,q)=>{
+  const lower=path.toLowerCase();
+  let at=0,points=0;
+  for(const ch of q){
+    const i=lower.indexOf(ch,at);
+    if(i<0)return -1;
+    points+=at>0&&i===at?3:1;
+    if(i===0||'/_-.'.includes(lower[i-1]))points+=2;
+    at=i+ch.length;
+  }
+  return Math.max(0,points*100-path.length);
 };
-const clear=()=>{active?.abort();files=null;shown=[];sel=0;list.replaceChildren()};
+// A real Git path may contain a colon, hash, percent sign or whitespace.
+// Recognize a line suffix only after checking the complete spelling.
+const search=()=>{
+  if(!files)return;
+  let path=input.value;
+  fragment='';
+  const exists=name=>files.some(file=>label(file)===name);
+  const line=path.match(/^(.+)(?::([1-9]\\d{0,7})|#L([1-9]\\d{0,7})(?:-L?([1-9]\\d{0,7}))?)$/);
+  if(line&&!exists(path)){
+    if(exists(line[1])){
+      path=line[1];
+      fragment='#L'+(line[2]||line[3])+(line[4]?'-L'+line[4]:'');
+    }else if(line[2]){
+      // In path:line:column prefer a real path:line filename. Otherwise
+      // the viewer can locate the line but has no column selection.
+      const diagnostic=line[1].match(/^(.+):([1-9]\\d{0,7})$/);
+      if(diagnostic&&exists(diagnostic[1])){
+        path=diagnostic[1];fragment='#L'+diagnostic[2];
+      }
+    }
+  }
+  query=path.toLowerCase().replace(/\\s+/g,'');
+  if(!path)results=files;
+  else{
+    const ranked=[];
+    for(const file of files){
+      const name=label(file);
+      const exact=name===path?(typeof file==='string'?2:1):0;
+      if(fragment&&!exact)continue;
+      const points=exact?0:score(name,query);
+      if(points>=0)ranked.push({file,exact,points});
+    }
+    // Stable ties retain the generator's native path order.
+    ranked.sort((a,b)=>b.exact-a.exact||b.points-a.points);
+    results=ranked.map(r=>r.file);
+  }
+  sel=0;
+  render();
+};
+const highlight=(node,path)=>{
+  if(!query){node.textContent=path;return}
+  let at=0,text='';
+  for(const ch of path){
+    const lower=ch.toLowerCase();
+    if(at<query.length&&query.startsWith(lower,at)){
+      const mark=document.createElement('mark');
+      mark.textContent=ch;
+      node.append(text,mark);text='';at+=lower.length;
+    }else text+=ch;
+  }
+  node.append(text);
+};
+const pageStart=i=>i-i%size;
+const select=()=>{
+  const link=list.children[sel%size].firstElementChild;
+  link.setAttribute('aria-selected','true');
+  input.setAttribute('aria-activedescendant',link.id);
+  link.scrollIntoView({block:'nearest'});
+};
+const render=()=>{
+  const start=pageStart(sel),end=Math.min(start+size,results.length);
+  pages.hidden=results.length<=size;
+  prev.disabled=start===0;
+  next.disabled=end===results.length;
+  $('[role=status]',pages).textContent=results.length?(start+1)+'–'+end+' of '+results.length:'';
+  list.replaceChildren();
+  list.scrollTop=0;
+  if(!results.length){
+    input.removeAttribute('aria-activedescendant');
+    const note=document.createElement('li');
+    note.className='note';note.textContent='No matching files';list.append(note);return;
+  }
+  const rows=document.createDocumentFragment();
+  for(let i=start;i<end;i++){
+    const file=results[i],row=document.createElement('li'),link=document.createElement('a');
+    row.setAttribute('role','presentation');
+    link.id='finder:option:'+i;
+    link.setAttribute('role','option');
+    link.setAttribute('aria-selected','false');
+    link.setAttribute('aria-posinset',i+1);
+    link.setAttribute('aria-setsize',results.length);
+    link.href=url(file);link.tabIndex=-1;
+    if(typeof file!=='string'){
+      const badge=document.createElement('span');
+      badge.className='badge';badge.textContent='bytes';link.append(badge);
+    }
+    const name=document.createElement('span');
+    name.className='filename';highlight(name,label(file));link.append(name);
+    if(fragment)link.append(' '+fragment);
+    row.append(link);rows.append(row);
+  }
+  list.append(rows);select();
+};
+const move=i=>{
+  if(!results.length)return;
+  const old=sel;
+  sel=Math.max(0,Math.min(i,results.length-1));
+  if(pageStart(old)!==pageStart(sel))render();
+  else{
+    list.children[old%size].firstElementChild.setAttribute('aria-selected','false');
+    select();
+  }
+};
+const clear=()=>{
+  active?.abort();files=null;results=[];sel=0;fragment='';pages.hidden=true;
+  input.removeAttribute('aria-activedescendant');list.replaceChildren();
+};
 const load=async()=>{
   clear();
   active=new AbortController();
@@ -581,10 +698,10 @@ const load=async()=>{
     const rows=await res.json();
     if(signal.aborted)return;
     if(!Array.isArray(rows)||!rows.every(p=>typeof p==='string'||(typeof p?.label==='string'&&typeof p.hex==='string')))throw Error();
-    files=rows;render();
+    files=rows;search();
   }catch{
     if(signal.aborted)return;
-    files=null;shown=[];
+    files=null;results=[];
     const retry=document.createElement('button');
     retry.className='btn primary';retry.textContent='Retry';retry.addEventListener('click',load);
     note.textContent='Could not load the file list.';note.append(document.createElement('br'),retry);
@@ -592,10 +709,30 @@ const load=async()=>{
 };
 const open=()=>{if(!dlg.open){dlg.showModal();input.value='';load()}};
 dlg.addEventListener('close',()=>{if(!dlg.open)clear()});
+addEventListener('pagehide',()=>{if(dlg.open)dlg.close();clear()});
 for(const b of $$('[data-finder]'))b.addEventListener('click',open);
 addEventListener('keydown',e=>{const t=e.target;if(t.closest&&t.closest('input,textarea,select,[contenteditable]'))return;if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==='t'||e.key==='/'){e.preventDefault();open()}});
-input.addEventListener('input',()=>{sel=0;render()});
-input.addEventListener('keydown',e=>{if(!shown.length)return;if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sel=Math.max(0,Math.min(shown.length-1,sel+(e.key==='ArrowDown'?1:-1)));$$('a',list).forEach((a,i)=>a.setAttribute('aria-selected',i===sel));$$('a',list)[sel]?.scrollIntoView({block:'nearest'})}else if(e.key==='Enter'){location.href=url(shown[sel])}});
+input.addEventListener('input',search);
+// A page button can disable itself on the last click. Keep Enter and
+// subsequent typing on the newly selected result.
+const turn=delta=>{move(pageStart(sel)+delta);input.focus({preventScroll:true})};
+prev.addEventListener('click',()=>turn(-size));
+next.addEventListener('click',()=>turn(size));
+list.addEventListener('click',e=>{
+  if(e.target.closest('a')&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)dlg.close();
+});
+input.addEventListener('keydown',e=>{
+  if(!results.length||e.isComposing)return;
+  switch(e.key){
+    case 'ArrowDown':move(sel+1);break;
+    case 'ArrowUp':move(sel-1);break;
+    case 'PageDown':move(sel+size);break;
+    case 'PageUp':move(sel-size);break;
+    case 'Enter':list.children[sel%size].firstElementChild.click();break;
+    default:return;
+  }
+  e.preventDefault();
+});
 dlg.addEventListener('click',e=>{if(e.target===dlg)dlg.close()})}
 if(!(HTMLScriptElement.supports&&HTMLScriptElement.supports('speculationrules'))){const done=new Set();const warm=e=>{const a=e.target.closest&&e.target.closest('a[href^="/forge/"]');if(!a||done.has(a.href)||a.origin!==location.origin||/\\.git\\/|\\/raw\\//.test(a.pathname))return;done.add(a.href);const l=document.createElement('link');l.rel='prefetch';l.href=a.href;document.head.append(l)};addEventListener('pointerover',warm,{passive:true});addEventListener('touchstart',warm,{passive:true})}
 })();`;
@@ -694,6 +831,9 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
 <div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/${pin}">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/${pin}">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
 <main id="main"><div class="wrap">${bindSelections(o.fragment, base, c.source)}</div></main>
 <footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${at}.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
-${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" data-source="${c.source}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
+${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" data-source="${c.source}" aria-label="Go to file">
+<label>${ICON.search}<input type="text" placeholder="File name or path:line" autocomplete="off" spellcheck="false" aria-label="File name or path and line" role="combobox" aria-expanded="true" aria-controls="finder:files" aria-autocomplete="list"></label>
+<ol id="finder:files" role="listbox" aria-label="Matching files"></ol>
+<div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
 </body></html>`;
 }

@@ -616,6 +616,20 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Opening a file from a diagnostic
+
+In a generated repository view, press **t** and paste a path such as
+`src/viewer/pages.ts:317:8`. If that path exists in the displayed tree,
+**Enter** opens line 317. The viewer ignores the column. For a review
+that spans several lines, enter `src/viewer/pages.ts#L317-L325`.
+
+Git permits filenames that look like locations. The finder first checks
+the spelling you supplied, including case and spaces. A file named
+`notes:42` wins over line 42 of `notes`. Partial names still use fuzzy
+matching. You can page through every result without leaving the selected
+snapshot. See [how the finder orders results](web/README.md#using-go-to-file)
+for shortcuts, byte names and examples.
+
 ### Finding your way back in a large directory
 
 Directory listings follow the same snapshot as the file you open. If a

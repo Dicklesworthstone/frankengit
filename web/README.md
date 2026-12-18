@@ -154,6 +154,37 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Using Go to file
+
+Press **t** or **/** outside a text field to open the finder. Type a
+partial name to search, or paste an exact repository-relative path.
+Use the arrow keys to move, **Page Up** and **Page Down** to move by a
+page, **Enter** to open a file and **Esc** to close. The **Previous**
+and **Next** buttons work with a pointer or touch.
+
+| Input | What opens when the path exists |
+|---|---|
+| `docs/a b.md` | The path with the space, even if `docs/ab.md` also exists |
+| `src/main.rs:42` | Line 42 |
+| `src/main.rs:42:8` | Line 42, ignoring the column |
+| `src/main.rs#L41-L45` | The highlighted range starting on line 41 |
+
+A literal filename takes precedence. If both `notes` and `notes:42`
+exist, `notes:42:3` opens line 3 of `notes:42`. A line suffix requires
+an exact path. Line selection works on files with a text view.
+
+The [finder](src/viewer/shell.ts) ranks exact paths first. For partial
+matches it looks for characters in order, rewards adjacent matches and
+matches at the start of a path component or word, and favors shorter
+paths. Ties preserve the order of the generated index. If a literal
+percent sequence looks like an escaped byte name, the text path comes
+first and the **bytes** result keeps its separate byte address.
+
+Opening the dialog loads the full file index for the displayed source.
+Typing ranks matches locally. The browser renders at most 60 results
+at once and reuses that ordering between pages. Closing the dialog
+cancels an outstanding read. Reopening it requests a fresh index.
+
 ### Browsing a large directory
 
 The repository root and nested directories show up to 250 entries at a
