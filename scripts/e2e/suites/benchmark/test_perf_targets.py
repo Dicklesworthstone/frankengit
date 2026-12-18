@@ -984,6 +984,437 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertTrue(pt.evaluate_threshold(s_row, {"p95": 400}, {"index_freshness_lag_p95_ms": 900})[0])
         self.assertFalse(pt.evaluate_threshold(s_row, {"p95": 400}, {"index_freshness_lag_p95_ms": 3000})[0])
 
+    def test_perf001_ref_parity_catches_swapped_refs_wrong_default_duplicates_tags_and_substitutions(self) -> None:
+        for width in (40, 64):
+            main_oid, rel_oid, tag_oid, extra_oid = (c * width for c in "abcd")
+            oids = {main_oid, rel_oid, tag_oid}
+            source = (
+                f"HEAD\t{main_oid}\trefs/heads/main\n"
+                f"refs/heads/main\t{main_oid}\t\n"
+                f"refs/heads/release\t{rel_oid}\t\n"
+                f"refs/tags/v0-base\t{tag_oid}\t\n"
+            )
+            advertised = (
+                f"ref: refs/heads/main\tHEAD\n"
+                f"{main_oid}\tHEAD\n"
+                f"{main_oid}\trefs/heads/main\n"
+                f"{rel_oid}\trefs/heads/release\n"
+                f"{tag_oid}\trefs/tags/v0-base\n"
+            )
+            cloned = (
+                f"HEAD\t{main_oid}\trefs/heads/main\n"
+                f"refs/heads/main\t{main_oid}\t\n"
+                f"refs/remotes/origin/HEAD\t{main_oid}\trefs/remotes/origin/main\n"
+                f"refs/remotes/origin/main\t{main_oid}\t\n"
+                f"refs/remotes/origin/release\t{rel_oid}\t\n"
+                f"refs/tags/v0-base\t{tag_oid}\t\n"
+            )
+            # Permitted twin: exact parity across source, advertised, upstream advertised, cloned, and OIDs.
+            self.assertEqual(
+                pt.verify_perf001_ref_parity(
+                    source, advertised, cloned, oids, oids.copy(),
+                    oid_width=width, upstream_advertised_listing=advertised,
+                ),
+                [],
+            )
+
+            # 1. Identical OID set with swapped refs (main <-> release in advertised or cloned).
+            swapped_adv = (
+                f"ref: refs/heads/main\tHEAD\n"
+                f"{rel_oid}\tHEAD\n"
+                f"{rel_oid}\trefs/heads/main\n"
+                f"{main_oid}\trefs/heads/release\n"
+                f"{tag_oid}\trefs/tags/v0-base\n"
+            )
+            swapped_clone = cloned.replace(
+                f"refs/remotes/origin/main\t{main_oid}\t\nrefs/remotes/origin/release\t{rel_oid}\t\n",
+                f"refs/remotes/origin/main\t{rel_oid}\t\nrefs/remotes/origin/release\t{main_oid}\t\n",
+            )
+            # 2. Wrong default branch (HEAD symref or origin/HEAD points to release, or detached HEAD).
+            wrong_default_adv = advertised.replace("ref: refs/heads/main\tHEAD", "ref: refs/heads/release\tHEAD")
+            wrong_default_clone = cloned.replace("refs/remotes/origin/main", "refs/remotes/origin/release")
+            detached_clone = cloned.replace(f"HEAD\t{main_oid}\trefs/heads/main", f"HEAD\t{main_oid}\t")
+            # 3. Duplicates in advertised or cloned listings.
+            dup_adv = advertised + f"{tag_oid}\trefs/tags/v0-base\n"
+            dup_clone = cloned + f"refs/tags/v0-base\t{tag_oid}\t\n"
+            # 4. Equal-count missing/extra tag substitution.
+            sub_adv = advertised.replace("refs/tags/v0-base", "refs/tags/v0-other")
+            sub_clone = cloned.replace("refs/tags/v0-base", "refs/tags/v0-other")
+            # 5. Tag wrongly mapped under remote tracking namespace.
+            mismapped_tag = cloned.replace("refs/tags/v0-base", "refs/remotes/origin/v0-base")
+
+            for label, adv_case, clone_case, oid_case in (
+                ("swapped_advertised", swapped_adv, cloned, oids),
+                ("swapped_cloned", advertised, swapped_clone, oids),
+                ("wrong_default_advertised", wrong_default_adv, cloned, oids),
+                ("wrong_default_cloned", advertised, wrong_default_clone, oids),
+                ("detached_head_cloned", advertised, detached_clone, oids),
+                ("duplicate_advertised", dup_adv, cloned, oids),
+                ("duplicate_cloned", advertised, dup_clone, oids),
+                ("substituted_tag_advertised", sub_adv, cloned, oids),
+                ("substituted_tag_cloned", advertised, sub_clone, oids),
+                ("mismapped_tag", advertised, mismapped_tag, oids),
+                ("missing_oid", advertised, cloned, oids - {tag_oid}),
+                ("extra_oid", advertised, cloned, oids | {extra_oid}),
+            ):
+                with self.subTest(width=width, case=label):
+                    errs = pt.verify_perf001_ref_parity(
+                        source, adv_case, clone_case, oids, oid_case,
+                        oid_width=width, upstream_advertised_listing=advertised,
+                    )
+                    self.assertTrue(errs, f"expected discrepancy for {label}")
+
+    def test_perf007_catches_order_duplicates_substitutions_and_unrelated_limit_errors(self) -> None:
+        repo_id = "72000000000000000000000000000001"
+        tip = "a" * 40
+        branches = [("agent-lane-0", "b" * 40), ("agent-lane-1", "c" * 40)]
+        exp_issues = pt.expected_perf007_issues(4, pt.PRINCIPAL_HEX)
+        exp_prs = pt.expected_perf007_prs(branches, 2, tip, pt.PRINCIPAL_HEX)
+
+        issue_page = {
+            "type": "issue_page",
+            "schema_version": 1,
+            "scope": "repository_issues",
+            "tenant_id": pt.TENANT_HEX,
+            "repository_id": repo_id,
+            "object_format": "sha1",
+            "after": 0,
+            "limit": 100,
+            "count": 4,
+            "has_more": False,
+            "next_after": None,
+            "node_closed": True,
+            "issues": deepcopy(exp_issues),
+        }
+        pr_page = {
+            "type": "pull_request_page",
+            "schema_version": 1,
+            "scope": "native_prs_and_merge_receipts",
+            "tenant_id": pt.TENANT_HEX,
+            "repository_id": repo_id,
+            "object_format": "sha1",
+            "after": 0,
+            "limit": 100,
+            "count": 2,
+            "has_more": False,
+            "next_after": None,
+            "node_closed": True,
+            "pull_requests": [
+                {
+                    "number": pr["number"],
+                    "version": pr["version"],
+                    "kind": pr["kind"],
+                    "state": pr["state"],
+                    "last_action": pr["last_action"],
+                    "opened_by": pr["opened_by"],
+                    "data": {
+                        "title": pr["title"],
+                        "body": pr["body"],
+                        "source_reference_hex": pr["source_reference_hex"],
+                        "source_tip": pr["source_tip"],
+                        "target_reference_hex": pr["target_reference_hex"],
+                        "target_tip": pr["target_tip"],
+                    },
+                }
+                for pr in exp_prs
+            ],
+        }
+        # Permitted twins.
+        self.assertEqual(
+            pt.verify_perf007_issue_page(
+                issue_page, exp_issues, tenant_id=pt.TENANT_HEX, repo_id=repo_id, object_format="sha1"
+            ),
+            [],
+        )
+        self.assertEqual(
+            pt.verify_perf007_pr_page(
+                pr_page, exp_prs, tenant_id=pt.TENANT_HEX, repo_id=repo_id, object_format="sha1"
+            ),
+            [],
+        )
+        self.assertEqual(pt.verify_perf007_limit_refusal("issue list", 2, "", "fg: --limit must be 1..100\n"), [])
+        self.assertEqual(pt.verify_perf007_limit_refusal("pr list", 2, "", "fg: --limit must be 1..100\n"), [])
+
+        # Failure twins on issue page: reversed, permuted, duplicate, equal-count substitution, version/state drift.
+        reversed_issues = deepcopy(issue_page)
+        reversed_issues["issues"].reverse()
+        permuted_issues = deepcopy(issue_page)
+        permuted_issues["issues"][1], permuted_issues["issues"][2] = (
+            permuted_issues["issues"][2], permuted_issues["issues"][1]
+        )
+        dup_issues = deepcopy(issue_page)
+        dup_issues["issues"][1] = deepcopy(dup_issues["issues"][0])
+        sub_issues = deepcopy(issue_page)
+        sub_issues["issues"][-1]["number"] = 99
+        wrong_ver = deepcopy(issue_page)
+        wrong_ver["issues"][0]["version"] = 2
+        wrong_state = deepcopy(issue_page)
+        wrong_state["issues"][0]["state"] = "closed"
+        wrong_limit = deepcopy(issue_page)
+        wrong_limit["limit"] = 50
+        for label, bad_doc in (
+            ("reversed", reversed_issues),
+            ("permuted", permuted_issues),
+            ("duplicate", dup_issues),
+            ("equal_count_substitution", sub_issues),
+            ("wrong_version", wrong_ver),
+            ("wrong_state", wrong_state),
+            ("wrong_limit", wrong_limit),
+        ):
+            with self.subTest(surface="issue", case=label):
+                self.assertTrue(
+                    pt.verify_perf007_issue_page(
+                        bad_doc, exp_issues, tenant_id=pt.TENANT_HEX, repo_id=repo_id, object_format="sha1"
+                    )
+                )
+
+        # Failure twins on PR page: reversed, duplicate, equal-count substitution, wrong source_tip/state/version.
+        rev_prs = deepcopy(pr_page)
+        rev_prs["pull_requests"].reverse()
+        dup_prs = deepcopy(pr_page)
+        dup_prs["pull_requests"][1] = deepcopy(dup_prs["pull_requests"][0])
+        sub_prs = deepcopy(pr_page)
+        sub_prs["pull_requests"][1]["number"] = 9
+        bad_tip_prs = deepcopy(pr_page)
+        bad_tip_prs["pull_requests"][0]["data"]["source_tip"] = "f" * 40
+        bad_state_prs = deepcopy(pr_page)
+        bad_state_prs["pull_requests"][0]["state"] = "merged"
+        for label, bad_doc in (
+            ("reversed", rev_prs),
+            ("duplicate", dup_prs),
+            ("equal_count_substitution", sub_prs),
+            ("wrong_tip", bad_tip_prs),
+            ("wrong_state", bad_state_prs),
+        ):
+            with self.subTest(surface="pr", case=label):
+                self.assertTrue(
+                    pt.verify_perf007_pr_page(
+                        bad_doc, exp_prs, tenant_id=pt.TENANT_HEX, repo_id=repo_id, object_format="sha1"
+                    )
+                )
+
+        # Failure twins on --limit 101 refusal: exit 101 panic, exit 0, unrelated exit 2, stdout leakage.
+        for label, rc, out, err in (
+            ("accepted_zero", 0, "{}", ""),
+            ("rust_panic_101", 101, "", "thread 'main' panicked"),
+            ("unrelated_error_rc1", 1, "", "storage error"),
+            ("wrong_reason_rc2", 2, "", "fg: unknown flag --limit"),
+            ("unexpected_stdout", 2, '{"issues":[]}\n', "fg: --limit must be 1..100\n"),
+        ):
+            with self.subTest(refusal_case=label):
+                self.assertTrue(pt.verify_perf007_limit_refusal("issue list", rc, out, err))
+
+    def test_perf008_catches_offsets_utf8_char_vs_byte_stale_gen_wrong_repeats_and_empty_files(self) -> None:
+        repo_id = "72000000000000000000000000000001"
+        commit = "1" * 40
+        root_tree = "2" * 40
+        blob_oid = "3" * 40
+        raw_path = b"crates/fgit-graph/src/lib.rs"
+        # Prefix contains multi-byte UTF-8 so char offset != byte offset!
+        text = "// caf\u00e9 \u2014 r\u00e9sum\u00e9 \u2014 \u65e5\u672c\u8a9e\npub struct GraphGenerationId(u64);\n"
+        blob_bytes = text.encode("utf-8")
+        term = b"GraphGenerationId"
+        byte_off = blob_bytes.index(term)
+        char_off = text.index("GraphGenerationId")
+        self.assertNotEqual(byte_off, char_off)
+        lex_gen = {"index_token": "alg:2:" + "a" * 64, "index_number": 1}
+        sym_gen = {"index_token": "alg:2:" + "b" * 64, "index_number": 1}
+        blobs = {raw_path: (blob_oid, blob_bytes)}
+
+        valid_doc = {
+            "type": "source_context_initial",
+            "schema_version": 1,
+            "read_only": True,
+            "transaction_created": False,
+            "source_material_untrusted": True,
+            "returned_files": 1,
+            "retrieval": {
+                "type": "source_search_initial",
+                "tenant_id": pt.TENANT_HEX,
+                "repository_id": repo_id,
+                "object_format": "sha1",
+                "ref": "refs/heads/main",
+                "source_commit": commit,
+                "root_tree": root_tree,
+                "generation_vector": {"lexical": lex_gen, "symbols": sym_gen},
+                "content": {
+                    "index_token": lex_gen["index_token"],
+                    "index_number": lex_gen["index_number"],
+                    "source_commit": commit,
+                    "root_tree": root_tree,
+                    "hits": [
+                        {
+                            "path_hex": raw_path.hex(),
+                            "blob": blob_oid,
+                            "content_bytes": len(blob_bytes),
+                            "spans": [{"query_index": 0, "byte_offset": byte_off, "byte_length": len(term)}],
+                        }
+                    ],
+                },
+                "path": {
+                    "index_token": lex_gen["index_token"],
+                    "index_number": lex_gen["index_number"],
+                    "source_commit": commit,
+                    "root_tree": root_tree,
+                    "hits": [],
+                },
+                "symbols": {
+                    "state": "available",
+                    "result": {
+                        "index_token": sym_gen["index_token"],
+                        "index_number": sym_gen["index_number"],
+                        "source_commit": commit,
+                        "root_tree": root_tree,
+                        "matches": [
+                            {
+                                "path_hex": raw_path.hex(),
+                                "blob": blob_oid,
+                                "byte_offset": byte_off,
+                                "match_length": len(term),
+                                "excerpt_offset": byte_off,
+                                "excerpt_hex": term.hex(),
+                            }
+                        ],
+                    },
+                },
+            },
+            "files": [
+                {
+                    "path_hex": raw_path.hex(),
+                    "blob": blob_oid,
+                    "source_bytes": len(blob_bytes),
+                    "position_domain": "source-blob-bytes",
+                    "anchors": [
+                        {
+                            "channel": "content",
+                            "byte_offset": byte_off,
+                            "byte_length": len(term),
+                            "position_domain": "source-blob-bytes",
+                        },
+                        {
+                            "channel": "symbol",
+                            "byte_offset": byte_off,
+                            "byte_length": len(term),
+                            "position_domain": "source-blob-bytes",
+                        },
+                    ],
+                    "excerpts": [
+                        {
+                            "byte_offset": 0,
+                            "position_domain": "source-blob-bytes",
+                            "untrusted_bytes_hex": blob_bytes.hex(),
+                        }
+                    ],
+                }
+            ],
+        }
+        valid_text = json.dumps(valid_doc, sort_keys=True) + "\n"
+        common = dict(
+            expected_tenant=pt.TENANT_HEX,
+            expected_repo=repo_id,
+            expected_format="sha1",
+            expected_ref="refs/heads/main",
+            expected_commit=commit,
+            expected_root_tree=root_tree,
+            expected_lex_gen=lex_gen,
+            expected_sym_gen=sym_gen,
+            expected_blobs=blobs,
+            expected_term_bytes=term,
+        )
+        # Permitted twin (initial + byte-identical repeat).
+        self.assertEqual(pt.verify_perf008_context_packet(valid_text, None, **common), [])
+        self.assertEqual(pt.verify_perf008_context_packet(valid_text, valid_text, **common), [])
+
+        def mutate(fn):
+            doc = deepcopy(valid_doc)
+            fn(doc)
+            return json.dumps(doc, sort_keys=True) + "\n"
+
+        bad_cases = {
+            "empty_file_dict": mutate(lambda d: d.__setitem__("files", [{}])),
+            "negative_anchor_offset": mutate(lambda d: d["files"][0]["anchors"][0].__setitem__("byte_offset", -1)),
+            "oob_anchor_offset": mutate(lambda d: d["files"][0]["anchors"][0].__setitem__("byte_offset", len(blob_bytes))),
+            "utf8_char_offset_not_byte": mutate(lambda d: d["files"][0]["anchors"][0].__setitem__("byte_offset", char_off)),
+            "utf8_char_length_source_bytes": mutate(lambda d: d["files"][0].__setitem__("source_bytes", len(text))),
+            "mutated_excerpt_byte": mutate(
+                lambda d: d["files"][0]["excerpts"][0].__setitem__("untrusted_bytes_hex", (b"X" + blob_bytes[1:]).hex())
+            ),
+            "anchor_uncovered_by_excerpt": mutate(
+                lambda d: d["files"][0]["excerpts"][0].__setitem__("untrusted_bytes_hex", blob_bytes[:4].hex())
+            ),
+            "wrong_blob_oid": mutate(lambda d: d["files"][0].__setitem__("blob", "9" * 40)),
+            "stale_lexical_generation": mutate(
+                lambda d: d["retrieval"]["generation_vector"]["lexical"].__setitem__("index_number", 99)
+            ),
+            "stale_symbol_generation": mutate(
+                lambda d: d["retrieval"]["generation_vector"]["symbols"].__setitem__("index_token", "alg:2:" + "f" * 64)
+            ),
+            "stale_inner_content_gen": mutate(lambda d: d["retrieval"]["content"].__setitem__("index_number", 2)),
+            "stale_inner_symbol_gen": mutate(lambda d: d["retrieval"]["symbols"]["result"].__setitem__("index_number", 2)),
+            "utf8_char_offset_in_hit": mutate(
+                lambda d: d["retrieval"]["content"]["hits"][0]["spans"][0].__setitem__("byte_offset", char_off)
+            ),
+            "negative_symbol_match_offset": mutate(
+                lambda d: d["retrieval"]["symbols"]["result"]["matches"][0].__setitem__("byte_offset", -1)
+            ),
+            "zero_retrieval_channel_matches": mutate(
+                lambda d: (
+                    d["retrieval"]["content"].__setitem__("hits", []),
+                    d["retrieval"]["symbols"]["result"].__setitem__("matches", []),
+                )
+            ),
+        }
+        for label, bad_text in bad_cases.items():
+            with self.subTest(case=label):
+                # Must fail on first observation AND on a consistently wrong repeat!
+                self.assertTrue(pt.verify_perf008_context_packet(bad_text, None, **common))
+                self.assertTrue(pt.verify_perf008_context_packet(bad_text, bad_text, **common))
+
+        # Non-identical repeat (even when both packets are individually valid) must fail.
+        self.assertTrue(pt.verify_perf008_context_packet(valid_text + " ", valid_text, **common))
+
+    def test_failed_oracle_emits_bounded_discrepancies_and_never_affirmative_detail(self) -> None:
+        rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)}
+        many = [f"secret={pt.TOKEN_HEX} err {i} " + ("x" * 300) for i in range(30)]
+        bounded = pt.bound_discrepancies(many)
+        self.assertEqual(len(bounded), pt.MAX_ORACLE_DISCREPANCIES)
+        self.assertTrue(all(pt.TOKEN_HEX not in line for line in bounded))
+        self.assertTrue(all(len(line) <= pt.MAX_DISCREPANCY_CHARS for line in bounded))
+        self.assertIn("more discrepancies omitted", bounded[-1])
+
+        observations = [
+            pt.RowMeasurement(
+                rows["PERF-001"],
+                pt.WORKLOADS["PERF-001"].unit,
+                [10],
+                [10],
+                False,
+                "Fresh client and server, fsck, exact installed refs",
+                {"discrepancies": ["advertised vs source: ref refs/heads/main mismatch"]},
+            ),
+            pt.RowMeasurement(
+                rows["PERF-007"],
+                pt.WORKLOADS["PERF-007"].unit,
+                [10],
+                [10],
+                True,
+                "ordered issues + PRs verified",
+            ),
+        ]
+        args = Namespace(smoke=False, strict_thresholds=False, fg="fg")
+        report, _ = pt.prepare_report(
+            args, observations, "deadbeef", False, "0" * 64, {}, "", {},
+            {"os": "linux", "arch": "x86_64", "nvme_observed": True, "cpu_model": "x", "ram_gib": 64},
+        )
+        self.assertEqual(report["oracle_failures"], 1)
+        p1, p7 = report["rows"]
+        self.assertEqual(p1["verdict"], "ORACLE_FAIL")
+        self.assertIsNone(p1["threshold_ok"])
+        self.assertTrue(p1["oracle_detail"].startswith("equivalence failed"))
+        self.assertNotIn("exact installed refs", p1["oracle_detail"])
+        self.assertEqual(p7["verdict"], "PASS")
+        self.assertEqual(p7["limits"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -505,9 +505,10 @@ def packed_payload_bytes(listing: str, reachable: set[str]) -> int:
     return total
 
 
-def check_import_integrity(receipt: dict, repo_id: str, objects: int, payload: int) -> None:
+def check_import_integrity(receipt: dict, repo_id: str, objects: int, payload: int, *,
+                           refs: int = 1) -> None:
     """Check the authority-selected import before the writers extend its history."""
-    check_fsck(receipt, "import", repo_id, objects, payload, 1)
+    check_fsck(receipt, "import", repo_id, objects, payload, refs)
 
 
 def check_receipt(receipt: dict, stage: str, **expected: Any) -> None:
@@ -557,6 +558,824 @@ def storage_prediction(estimate: dict, objects: int, packed: int, commits: int, 
         raise transport.Incomplete(str(error)) from error
 
 
+CORPUS_BASE_TAG = "v0-base"
+MAX_ORACLE_DISCREPANCIES = 16
+MAX_DISCREPANCY_CHARS = 240
+
+
+def bound_discrepancies(errors: list[str]) -> list[str]:
+    """Return a bounded, redacted list of oracle discrepancies."""
+    cleaned: list[str] = []
+    for err in errors:
+        text = str(err).replace(TOKEN_HEX, "<redacted>")
+        text = " ".join(text.splitlines()).strip()
+        if len(text) > MAX_DISCREPANCY_CHARS:
+            text = text[: MAX_DISCREPANCY_CHARS - 3] + "..."
+        cleaned.append(text)
+    if len(cleaned) <= MAX_ORACLE_DISCREPANCIES:
+        return cleaned
+    omitted = len(cleaned) - (MAX_ORACLE_DISCREPANCIES - 1)
+    return [*cleaned[: MAX_ORACLE_DISCREPANCIES - 1], f"... (+{omitted} more discrepancies omitted)"]
+
+
+def oracle_failure_detail(errors: list[str]) -> str:
+    """Format a bounded, non-affirmative oracle failure summary."""
+    bounded = bound_discrepancies(errors)
+    if not bounded:
+        return "equivalence failed"
+    noun = "discrepancy" if len(errors) == 1 else "discrepancies"
+    return f"equivalence failed ({len(errors)} {noun}): {bounded[0]}"
+
+
+def _is_canonical_oid(value: Any, oid_width: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == oid_width
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _decode_strict_hex(value: Any, label: str) -> tuple[bytes | None, str | None]:
+    if not isinstance(value, str) or len(value) % 2 != 0:
+        return None, f"{label}: invalid hex string"
+    if not all(ch in "0123456789abcdef" for ch in value):
+        return None, f"{label}: non-canonical hex string"
+    try:
+        return bytes.fromhex(value), None
+    except ValueError:
+        return None, f"{label}: malformed hex string"
+
+
+def parse_raw_refs(listing: str, *, oid_width: int) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Parse sorted `for-each-ref --include-root-refs` output strictly."""
+    errors: list[str] = []
+    refs: dict[str, tuple[str, str]] = {}
+    if not isinstance(listing, str) or not listing:
+        return refs, ["raw ref listing is empty or malformed"]
+    if not listing.endswith("\n"):
+        errors.append("raw ref listing is missing trailing newline")
+    prev_name: str | None = None
+    for idx, line in enumerate(listing.splitlines(), 1):
+        parts = line.split("\t")
+        if len(parts) != 3:
+            errors.append(f"raw ref line {idx} does not have 3 tab-separated fields")
+            continue
+        refname, oid, symref = parts
+        if not refname:
+            errors.append(f"raw ref line {idx} has empty refname")
+            continue
+        if prev_name is not None:
+            if refname == prev_name:
+                errors.append(f"duplicate raw ref: {refname}")
+                continue
+            if refname < prev_name:
+                errors.append(f"unsorted raw refs: {refname!r} after {prev_name!r}")
+        if refname in refs:
+            errors.append(f"duplicate raw ref: {refname}")
+            continue
+        if not _is_canonical_oid(oid, oid_width):
+            errors.append(f"raw ref {refname} has invalid {oid_width}-hex OID: {oid!r}")
+            continue
+        if symref and not symref.startswith("refs/"):
+            errors.append(f"raw ref {refname} has invalid symref target: {symref!r}")
+            continue
+        refs[refname] = (oid, symref)
+        prev_name = refname
+    return refs, errors
+
+
+def parse_advertised_refs(listing: str, *, oid_width: int) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Parse `git ls-remote --symref` output strictly, retaining symbolic HEAD and tags."""
+    errors: list[str] = []
+    refs: dict[str, tuple[str, str]] = {}
+    symrefs: dict[str, str] = {}
+    if not isinstance(listing, str) or not listing.strip():
+        return refs, ["advertised ref listing is empty or malformed"]
+    for idx, line in enumerate(listing.splitlines(), 1):
+        parts = line.split("\t")
+        if len(parts) != 2:
+            errors.append(f"advertised ref line {idx} does not have 2 tab-separated fields")
+            continue
+        left, refname = parts
+        if not refname:
+            errors.append(f"advertised ref line {idx} has empty refname")
+            continue
+        if left.startswith("ref: "):
+            target = left[5:]
+            if not target.startswith("refs/"):
+                errors.append(f"advertised symref {refname} has invalid target: {target!r}")
+                continue
+            if refname in symrefs:
+                errors.append(f"duplicate advertised symref for {refname}")
+                continue
+            symrefs[refname] = target
+            continue
+        if not _is_canonical_oid(left, oid_width):
+            errors.append(f"advertised ref {refname} has invalid {oid_width}-hex OID: {left!r}")
+            continue
+        if refname in refs:
+            errors.append(f"duplicate advertised ref: {refname}")
+            continue
+        refs[refname] = (left, "")
+    for sym_name, target in symrefs.items():
+        if sym_name not in refs:
+            errors.append(f"advertised symref {sym_name} -> {target} has no matching OID entry")
+            continue
+        oid, _ = refs[sym_name]
+        refs[sym_name] = (oid, target)
+    return refs, errors
+
+
+def expected_cloned_refs(
+    source_refs: dict[str, tuple[str, str]],
+    *,
+    remote: str = "origin",
+    local_head_oid: str | None = None,
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Derive exact post-clone raw refs from source raw refs with remote-tracking mapping."""
+    errors: list[str] = []
+    head = source_refs.get("HEAD")
+    if head is None:
+        return {}, ["source refs missing HEAD"]
+    head_oid, head_sym = head
+    if not head_sym or not head_sym.startswith("refs/heads/"):
+        return {}, [f"source HEAD is not symbolic to a branch: {head_sym!r}"]
+    if head_sym not in source_refs:
+        return {}, [f"source HEAD target {head_sym} is missing from source refs"]
+    target_oid, target_sym = source_refs[head_sym]
+    if target_sym:
+        return {}, [f"source default branch {head_sym} must not be symbolic"]
+    if target_oid != head_oid:
+        return {}, [f"source HEAD OID {head_oid} disagrees with {head_sym} OID {target_oid}"]
+
+    default_branch = head_sym.removeprefix("refs/heads/")
+    local_oid = head_oid if local_head_oid is None else local_head_oid
+    expected: dict[str, tuple[str, str]] = {
+        "HEAD": (local_oid, head_sym),
+        head_sym: (local_oid, ""),
+        f"refs/remotes/{remote}/HEAD": (head_oid, f"refs/remotes/{remote}/{default_branch}"),
+    }
+    for refname, (oid, sym) in sorted(source_refs.items()):
+        if refname == "HEAD":
+            continue
+        if sym:
+            errors.append(f"unexpected symbolic non-HEAD source ref: {refname} -> {sym}")
+            continue
+        if refname.startswith("refs/heads/"):
+            branch = refname.removeprefix("refs/heads/")
+            expected[f"refs/remotes/{remote}/{branch}"] = (oid, "")
+        elif refname.startswith("refs/tags/"):
+            expected[refname] = (oid, "")
+        else:
+            errors.append(f"unsupported source ref namespace for clone mapping: {refname}")
+    return expected, errors
+
+
+def _diff_ref_maps(
+    label: str,
+    actual: dict[str, tuple[str, str]],
+    expected: dict[str, tuple[str, str]],
+) -> list[str]:
+    errors: list[str] = []
+    for name in sorted(set(expected) - set(actual)):
+        errors.append(f"{label}: missing ref {name} (expected {expected[name][0]})")
+    for name in sorted(set(actual) - set(expected)):
+        errors.append(f"{label}: unexpected extra ref {name} (got {actual[name][0]})")
+    for name in sorted(set(expected) & set(actual)):
+        if actual[name] != expected[name]:
+            exp_oid, exp_sym = expected[name]
+            act_oid, act_sym = actual[name]
+            errors.append(
+                f"{label}: ref {name} mismatch (expected oid={exp_oid} sym={exp_sym!r}, "
+                f"got oid={act_oid} sym={act_sym!r})"
+            )
+    return errors
+
+
+def verify_perf001_ref_parity(
+    source_listing: str,
+    advertised_listing: str,
+    cloned_listing: str,
+    expected_oids: set[str],
+    cloned_oids: set[str],
+    *,
+    oid_width: int,
+    upstream_advertised_listing: str | None = None,
+    remote: str = "origin",
+    local_head_oid: str | None = None,
+) -> list[str]:
+    """Compare independent expected raw refs (including HEAD symref and tags) against advertised and cloned refs."""
+    errors: list[str] = []
+    source_refs, src_errs = parse_raw_refs(source_listing, oid_width=oid_width)
+    errors.extend(f"source: {e}" for e in src_errs)
+    advertised_refs, adv_errs = parse_advertised_refs(advertised_listing, oid_width=oid_width)
+    errors.extend(f"advertised: {e}" for e in adv_errs)
+    cloned_refs, clone_errs = parse_raw_refs(cloned_listing, oid_width=oid_width)
+    errors.extend(f"cloned: {e}" for e in clone_errs)
+
+    if source_refs and not src_errs:
+        errors.extend(_diff_ref_maps("advertised vs source", advertised_refs, source_refs))
+        if upstream_advertised_listing is not None:
+            up_refs, up_errs = parse_advertised_refs(upstream_advertised_listing, oid_width=oid_width)
+            errors.extend(f"upstream advertised: {e}" for e in up_errs)
+            if not up_errs:
+                errors.extend(_diff_ref_maps("advertised vs upstream", advertised_refs, up_refs))
+        expected_clone, map_errs = expected_cloned_refs(
+            source_refs, remote=remote, local_head_oid=local_head_oid
+        )
+        errors.extend(map_errs)
+        if not map_errs:
+            errors.extend(_diff_ref_maps("cloned vs expected", cloned_refs, expected_clone))
+
+    if cloned_oids != expected_oids:
+        missing = len(expected_oids - cloned_oids)
+        extra_oids = len(cloned_oids - expected_oids)
+        errors.append(
+            f"reachable OID set mismatch (missing={missing}, extra={extra_oids}, "
+            f"expected={len(expected_oids)}, got={len(cloned_oids)})"
+        )
+    return bound_discrepancies(errors)
+
+
+def expected_perf007_issues(issue_count: int, principal: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "number": n,
+            "version": 1,
+            "state": "open",
+            "title": f"Perf Issue {n}",
+            "body": f"Bounded canonical forge event {n} under 16384 state-entry ceiling.",
+            "opened_by": principal,
+            "last_actor": principal,
+        }
+        for n in range(1, issue_count + 1)
+    ]
+
+
+def expected_perf007_prs(
+    pr_branches: list[tuple[str, str]],
+    pr_count: int,
+    target_tip: str,
+    principal: str,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "number": idx + 1,
+            "version": 1,
+            "kind": "pull_request",
+            "state": "open",
+            "last_action": "open",
+            "opened_by": principal,
+            "title": f"Perf PR {idx + 1}",
+            "body": f"Bounded canonical PR {idx + 1} from {branch} to main.",
+            "source_reference_hex": f"refs/heads/{branch}".encode("utf-8").hex(),
+            "source_tip": branch_tip,
+            "target_reference_hex": b"refs/heads/main".hex(),
+            "target_tip": target_tip,
+        }
+        for idx, (branch, branch_tip) in enumerate(pr_branches[:pr_count])
+    ]
+
+
+def verify_perf007_limit_refusal(surface: str, rc: int, stdout: str, stderr: str) -> list[str]:
+    """Prove the actual --limit 101 refusal exit code and documented reason on a forge list surface."""
+    errors: list[str] = []
+    if type(rc) is not int or rc != 2:
+        errors.append(f"{surface} --limit 101 exited {rc!r} (expected refusal exit 2)")
+    if not isinstance(stdout, str) or stdout.strip():
+        errors.append(f"{surface} --limit 101 emitted unexpected stdout payload")
+    if not isinstance(stderr, str) or "--limit must be 1..100" not in stderr:
+        errors.append(f"{surface} --limit 101 missing documented refusal '--limit must be 1..100'")
+    return bound_discrepancies(errors)
+
+
+def verify_perf007_issue_page(
+    doc: Any,
+    expected_issues: list[dict[str, Any]],
+    *,
+    tenant_id: str,
+    repo_id: str,
+    object_format: str,
+    limit: int = 100,
+) -> list[str]:
+    """Verify ordered issue identities, versions, state, and pagination envelope."""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return ["issue list response is not a JSON object"]
+    expected_env = {
+        "type": "issue_page",
+        "schema_version": 1,
+        "scope": "repository_issues",
+        "tenant_id": tenant_id,
+        "repository_id": repo_id,
+        "object_format": object_format,
+        "after": 0,
+        "limit": limit,
+        "count": len(expected_issues),
+        "has_more": False,
+        "next_after": None,
+        "node_closed": True,
+    }
+    for key, exp in expected_env.items():
+        actual = doc.get(key)
+        if type(actual) is not type(exp) or actual != exp:
+            errors.append(f"issue_page.{key} mismatch (expected {exp!r}, got {actual!r})")
+    rows = doc.get("issues")
+    if not isinstance(rows, list):
+        errors.append("issue_page.issues is missing or not a list")
+        return bound_discrepancies(errors)
+    if len(rows) != len(expected_issues):
+        errors.append(f"issue_page length mismatch (expected {len(expected_issues)}, got {len(rows)})")
+    seen_numbers: set[int] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            errors.append(f"issue_page.issues[{idx}] is not an object")
+            continue
+        num = row.get("number")
+        if type(num) is int:
+            if num in seen_numbers:
+                errors.append(f"issue_page.issues[{idx}] duplicate issue number {num}")
+            seen_numbers.add(num)
+        if idx < len(expected_issues):
+            exp = expected_issues[idx]
+            for field, exp_val in exp.items():
+                got_val = row.get(field)
+                if type(got_val) is not type(exp_val) or got_val != exp_val:
+                    errors.append(
+                        f"issue_page.issues[{idx}].{field} mismatch (expected {exp_val!r}, got {got_val!r})"
+                    )
+    return bound_discrepancies(errors)
+
+
+def verify_perf007_pr_page(
+    doc: Any,
+    expected_prs: list[dict[str, Any]],
+    *,
+    tenant_id: str,
+    repo_id: str,
+    object_format: str,
+    limit: int = 100,
+) -> list[str]:
+    """Verify ordered PR identities, versions, state, ref tips, and pagination envelope."""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return ["pr list response is not a JSON object"]
+    expected_env = {
+        "type": "pull_request_page",
+        "schema_version": 1,
+        "scope": "native_prs_and_merge_receipts",
+        "tenant_id": tenant_id,
+        "repository_id": repo_id,
+        "object_format": object_format,
+        "after": 0,
+        "limit": limit,
+        "count": len(expected_prs),
+        "has_more": False,
+        "next_after": None,
+        "node_closed": True,
+    }
+    for key, exp in expected_env.items():
+        actual = doc.get(key)
+        if type(actual) is not type(exp) or actual != exp:
+            errors.append(f"pull_request_page.{key} mismatch (expected {exp!r}, got {actual!r})")
+    rows = doc.get("pull_requests")
+    if not isinstance(rows, list):
+        errors.append("pull_request_page.pull_requests is missing or not a list")
+        return bound_discrepancies(errors)
+    if len(rows) != len(expected_prs):
+        errors.append(f"pull_request_page length mismatch (expected {len(expected_prs)}, got {len(rows)})")
+    seen_numbers: set[int] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            errors.append(f"pull_request_page.pull_requests[{idx}] is not an object")
+            continue
+        num = row.get("number")
+        if type(num) is int:
+            if num in seen_numbers:
+                errors.append(f"pull_request_page.pull_requests[{idx}] duplicate PR number {num}")
+            seen_numbers.add(num)
+        if idx < len(expected_prs):
+            exp = expected_prs[idx]
+            for field in ("number", "version", "kind", "state", "last_action", "opened_by"):
+                got_val = row.get(field)
+                exp_val = exp[field]
+                if type(got_val) is not type(exp_val) or got_val != exp_val:
+                    errors.append(
+                        f"pull_request_page.pull_requests[{idx}].{field} mismatch "
+                        f"(expected {exp_val!r}, got {got_val!r})"
+                    )
+            data = row.get("data")
+            if not isinstance(data, dict):
+                errors.append(f"pull_request_page.pull_requests[{idx}].data is missing or not an object")
+                continue
+            for field in (
+                "title",
+                "body",
+                "source_reference_hex",
+                "source_tip",
+                "target_reference_hex",
+                "target_tip",
+            ):
+                got_val = data.get(field)
+                exp_val = exp[field]
+                if type(got_val) is not type(exp_val) or got_val != exp_val:
+                    errors.append(
+                        f"pull_request_page.pull_requests[{idx}].data.{field} mismatch "
+                        f"(expected {exp_val!r}, got {got_val!r})"
+                    )
+    return bound_discrepancies(errors)
+
+
+def parse_index_activation(
+    doc: Any,
+    *,
+    expected_type: str,
+    expected_commit: str,
+    expected_root_tree: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract and validate a current lexical or symbol index generation pin."""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return None, [f"{expected_type}: output is not a JSON object"]
+    if doc.get("type") != expected_type:
+        errors.append(f"{expected_type}: unexpected type {doc.get('type')!r}")
+    if doc.get("source_commit") != expected_commit:
+        errors.append(
+            f"{expected_type}: source_commit {doc.get('source_commit')!r} != expected {expected_commit!r}"
+        )
+    if doc.get("root_tree") != expected_root_tree:
+        errors.append(
+            f"{expected_type}: root_tree {doc.get('root_tree')!r} != expected {expected_root_tree!r}"
+        )
+    idx_token = doc.get("index_token")
+    idx_num = doc.get("index_number")
+    if not isinstance(idx_token, str) or not idx_token:
+        errors.append(f"{expected_type}: missing index_token")
+    if type(idx_num) is not int or idx_num <= 0:
+        errors.append(f"{expected_type}: invalid index_number {idx_num!r}")
+    if errors:
+        return None, bound_discrepancies(errors)
+    return {"index_token": idx_token, "index_number": idx_num}, []
+
+
+def git_commit_blobs(
+    git: transport.PinnedGit,
+    git_dir: Path,
+    commit: str,
+) -> tuple[str, dict[bytes, tuple[str, bytes]]]:
+    """Read exact root tree OID and raw blob bytes at `commit` via pinned networkless Git."""
+    base_cmd = git.file_command(git_dir, readonly=True)
+    tree_proc = transport.capture([*base_cmd, "rev-parse", f"{commit}^{{tree}}"], timeout=30)
+    if tree_proc.returncode:
+        raise transport.Incomplete("unable to resolve root tree from pinned Git")
+    root_tree = tree_proc.stdout.decode("ascii").strip()
+    ls_proc = transport.capture([*base_cmd, "ls-tree", "-r", "-z", commit], timeout=30)
+    if ls_proc.returncode:
+        raise transport.Incomplete("unable to enumerate commit tree from pinned Git")
+    blobs: dict[bytes, tuple[str, bytes]] = {}
+    for entry in ls_proc.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep or not raw_path:
+            raise transport.Incomplete("malformed ls-tree entry")
+        meta_parts = meta.split(b" ")
+        if len(meta_parts) != 3:
+            raise transport.Incomplete("malformed ls-tree metadata")
+        _, kind, oid_bytes = meta_parts
+        if kind != b"blob":
+            continue
+        oid = oid_bytes.decode("ascii")
+        blob_proc = transport.capture([*base_cmd, "cat-file", "blob", oid], timeout=30)
+        if blob_proc.returncode:
+            raise transport.Incomplete(f"unable to read pinned Git blob {oid}")
+        blobs[raw_path] = (oid, blob_proc.stdout)
+    if not blobs:
+        raise transport.Incomplete("commit tree contained no blobs")
+    return root_tree, blobs
+
+
+def _span_matches_term(channel: str, span_bytes: bytes, term_bytes: bytes) -> bool:
+    if not span_bytes or not term_bytes:
+        return False
+    if channel == "symbol":
+        candidate = span_bytes.removeprefix(b"r#")
+        return candidate.startswith(term_bytes)
+    return span_bytes.lower() == term_bytes.lower()
+
+
+def verify_perf008_context_packet(
+    packet_text: str,
+    prev_packet_text: str | None,
+    *,
+    expected_tenant: str,
+    expected_repo: str,
+    expected_format: str,
+    expected_ref: str,
+    expected_commit: str,
+    expected_root_tree: str,
+    expected_lex_gen: dict[str, Any],
+    expected_sym_gen: dict[str, Any],
+    expected_blobs: dict[bytes, tuple[str, bytes]],
+    expected_term_bytes: bytes,
+) -> list[str]:
+    """Verify search context packet against exact Git blobs, raw byte spans, current generations, and repeatability."""
+    errors: list[str] = []
+    if prev_packet_text is not None and packet_text != prev_packet_text:
+        errors.append("repeated search context packet diverged byte-for-byte")
+    if not isinstance(packet_text, str) or not packet_text.strip():
+        return bound_discrepancies([*errors, "empty search context packet"])
+    try:
+        doc = parse_json_line(packet_text, "search context")
+    except (ValueError, transport.Incomplete) as error:
+        return bound_discrepancies([*errors, f"malformed search context JSON: {error}"])
+    if not isinstance(doc, dict):
+        return bound_discrepancies([*errors, "search context response is not a JSON object"])
+
+    for key, exp in (
+        ("type", "source_context_initial"),
+        ("read_only", True),
+        ("transaction_created", False),
+        ("source_material_untrusted", True),
+    ):
+        if type(doc.get(key)) is not type(exp) or doc.get(key) != exp:
+            errors.append(f"context.{key} mismatch (expected {exp!r}, got {doc.get(key)!r})")
+
+    retrieval = doc.get("retrieval")
+    if not isinstance(retrieval, dict):
+        errors.append("context.retrieval is missing or not an object")
+    else:
+        for key, exp in (
+            ("type", "source_search_initial"),
+            ("tenant_id", expected_tenant),
+            ("repository_id", expected_repo),
+            ("object_format", expected_format),
+            ("ref", expected_ref),
+            ("source_commit", expected_commit),
+            ("root_tree", expected_root_tree),
+        ):
+            if retrieval.get(key) != exp:
+                errors.append(f"retrieval.{key} mismatch (expected {exp!r}, got {retrieval.get(key)!r})")
+        gen_vec = retrieval.get("generation_vector")
+        if not isinstance(gen_vec, dict):
+            errors.append("retrieval.generation_vector is missing or not an object")
+        else:
+            if gen_vec.get("lexical") != expected_lex_gen:
+                errors.append(
+                    f"stale or mismatched lexical generation (expected {expected_lex_gen!r}, got {gen_vec.get('lexical')!r})"
+                )
+            if gen_vec.get("symbols") != expected_sym_gen:
+                errors.append(
+                    f"stale or mismatched symbol generation (expected {expected_sym_gen!r}, got {gen_vec.get('symbols')!r})"
+                )
+
+        # Verify inner channel generation pins and reported hits against exact Git blobs.
+        verified_channel_matches = 0
+        for channel_name in ("content", "path"):
+            chan_doc = retrieval.get(channel_name)
+            if not isinstance(chan_doc, dict):
+                errors.append(f"retrieval.{channel_name} is missing or not an object")
+                continue
+            if (
+                chan_doc.get("index_token") != expected_lex_gen["index_token"]
+                or chan_doc.get("index_number") != expected_lex_gen["index_number"]
+            ):
+                errors.append(f"retrieval.{channel_name} generation pin disagrees with current lexical index")
+            if chan_doc.get("source_commit") != expected_commit or chan_doc.get("root_tree") != expected_root_tree:
+                errors.append(f"retrieval.{channel_name} source commit/tree pin mismatch")
+            hits = chan_doc.get("hits")
+            if not isinstance(hits, list):
+                errors.append(f"retrieval.{channel_name}.hits is missing or not a list")
+                continue
+            for h_idx, hit in enumerate(hits):
+                if not isinstance(hit, dict):
+                    errors.append(f"retrieval.{channel_name}.hits[{h_idx}] is not an object")
+                    continue
+                raw_path, p_err = _decode_strict_hex(hit.get("path_hex"), f"{channel_name}.hits[{h_idx}].path_hex")
+                if p_err or raw_path is None:
+                    errors.append(p_err or f"{channel_name}.hits[{h_idx}]: invalid path")
+                    continue
+                if raw_path not in expected_blobs:
+                    errors.append(f"retrieval.{channel_name}.hits[{h_idx}] path not in commit tree")
+                    continue
+                exp_blob_oid, exp_blob_bytes = expected_blobs[raw_path]
+                if hit.get("blob") != exp_blob_oid:
+                    errors.append(
+                        f"retrieval.{channel_name}.hits[{h_idx}] blob mismatch "
+                        f"(expected {exp_blob_oid}, got {hit.get('blob')!r})"
+                    )
+                if type(hit.get("content_bytes")) is not int or hit.get("content_bytes") != len(exp_blob_bytes):
+                    errors.append(f"retrieval.{channel_name}.hits[{h_idx}] content_bytes mismatch")
+                spans = hit.get("spans")
+                if not isinstance(spans, list) or not spans:
+                    errors.append(f"retrieval.{channel_name}.hits[{h_idx}] missing spans")
+                    continue
+                target_bytes = raw_path if channel_name == "path" else exp_blob_bytes
+                for s_idx, span in enumerate(spans):
+                    if not isinstance(span, dict):
+                        errors.append(f"retrieval.{channel_name}.hits[{h_idx}].spans[{s_idx}] is not an object")
+                        continue
+                    off = span.get("byte_offset")
+                    length = span.get("byte_length")
+                    if (
+                        type(off) is not int
+                        or type(length) is not int
+                        or off < 0
+                        or length <= 0
+                        or off + length > len(target_bytes)
+                    ):
+                        errors.append(
+                            f"retrieval.{channel_name}.hits[{h_idx}].spans[{s_idx}] out-of-range offset/length "
+                            f"({off!r}, {length!r}) for {len(target_bytes)} bytes"
+                        )
+                        continue
+                    if not _span_matches_term(channel_name, target_bytes[off : off + length], expected_term_bytes):
+                        errors.append(
+                            f"retrieval.{channel_name}.hits[{h_idx}].spans[{s_idx}] raw bytes at [{off}:{off + length}] "
+                            "do not match query term"
+                        )
+                    else:
+                        verified_channel_matches += 1
+
+        sym_wrapper = retrieval.get("symbols")
+        if not isinstance(sym_wrapper, dict) or sym_wrapper.get("state") != "available":
+            errors.append("retrieval.symbols is not available")
+        else:
+            sym_res = sym_wrapper.get("result")
+            if not isinstance(sym_res, dict):
+                errors.append("retrieval.symbols.result is missing or not an object")
+            else:
+                if (
+                    sym_res.get("index_token") != expected_sym_gen["index_token"]
+                    or sym_res.get("index_number") != expected_sym_gen["index_number"]
+                ):
+                    errors.append("retrieval.symbols.result generation pin disagrees with current symbol index")
+                if sym_res.get("source_commit") != expected_commit or sym_res.get("root_tree") != expected_root_tree:
+                    errors.append("retrieval.symbols.result source commit/tree pin mismatch")
+                matches = sym_res.get("matches")
+                if not isinstance(matches, list):
+                    errors.append("retrieval.symbols.result.matches is missing or not a list")
+                else:
+                    for m_idx, match in enumerate(matches):
+                        if not isinstance(match, dict):
+                            errors.append(f"retrieval.symbols.matches[{m_idx}] is not an object")
+                            continue
+                        raw_path, p_err = _decode_strict_hex(match.get("path_hex"), f"symbols.matches[{m_idx}].path_hex")
+                        if p_err or raw_path is None or raw_path not in expected_blobs:
+                            errors.append(p_err or f"symbols.matches[{m_idx}] path not in commit tree")
+                            continue
+                        exp_blob_oid, exp_blob_bytes = expected_blobs[raw_path]
+                        if match.get("blob") != exp_blob_oid:
+                            errors.append(f"symbols.matches[{m_idx}] blob mismatch")
+                        off = match.get("byte_offset")
+                        mlen = match.get("match_length")
+                        if (
+                            type(off) is not int
+                            or type(mlen) is not int
+                            or off < 0
+                            or mlen <= 0
+                            or off + mlen > len(exp_blob_bytes)
+                        ):
+                            errors.append(f"symbols.matches[{m_idx}] out-of-range offset/length ({off!r}, {mlen!r})")
+                            continue
+                        if not _span_matches_term("symbol", exp_blob_bytes[off : off + mlen], expected_term_bytes):
+                            errors.append(
+                                f"symbols.matches[{m_idx}] raw bytes at [{off}:{off + mlen}] do not match symbol prefix"
+                            )
+                        ex_off = match.get("excerpt_offset")
+                        ex_bytes, ex_err = _decode_strict_hex(match.get("excerpt_hex"), f"symbols.matches[{m_idx}].excerpt_hex")
+                        if ex_err or ex_bytes is None or type(ex_off) is not int or ex_off < 0 or ex_off + len(ex_bytes) > len(exp_blob_bytes):
+                            errors.append(ex_err or f"symbols.matches[{m_idx}] invalid excerpt span")
+                        elif exp_blob_bytes[ex_off : ex_off + len(ex_bytes)] != ex_bytes:
+                            errors.append(f"symbols.matches[{m_idx}] excerpt bytes differ from Git blob")
+                        else:
+                            verified_channel_matches += 1
+        if verified_channel_matches == 0:
+            errors.append("retrieval reported zero verified lexical or symbol matches")
+
+    files = doc.get("files")
+    if not isinstance(files, list) or not files:
+        errors.append("context.files is missing or empty")
+        return bound_discrepancies(errors)
+    if type(doc.get("returned_files")) is not int or doc.get("returned_files") != len(files):
+        errors.append(
+            f"context.returned_files mismatch (expected {len(files)}, got {doc.get('returned_files')!r})"
+        )
+
+    seen_paths: set[bytes] = set()
+    for f_idx, item in enumerate(files):
+        if not isinstance(item, dict):
+            errors.append(f"context.files[{f_idx}] is not an object")
+            continue
+        raw_path, p_err = _decode_strict_hex(item.get("path_hex"), f"context.files[{f_idx}].path_hex")
+        if p_err or raw_path is None:
+            errors.append(p_err or f"context.files[{f_idx}] invalid path_hex")
+            continue
+        if raw_path in seen_paths:
+            errors.append(f"context.files[{f_idx}] duplicate path entry")
+            continue
+        seen_paths.add(raw_path)
+        if raw_path not in expected_blobs:
+            errors.append(f"context.files[{f_idx}] path does not exist in pinned commit tree")
+            continue
+        exp_blob_oid, exp_blob_bytes = expected_blobs[raw_path]
+        if item.get("blob") != exp_blob_oid:
+            errors.append(
+                f"context.files[{f_idx}] blob mismatch (expected {exp_blob_oid}, got {item.get('blob')!r})"
+            )
+        if type(item.get("source_bytes")) is not int or item.get("source_bytes") != len(exp_blob_bytes):
+            errors.append(
+                f"context.files[{f_idx}] source_bytes mismatch "
+                f"(expected {len(exp_blob_bytes)}, got {item.get('source_bytes')!r})"
+            )
+        if item.get("position_domain") != "source-blob-bytes":
+            errors.append(f"context.files[{f_idx}] invalid position_domain {item.get('position_domain')!r}")
+
+        excerpts = item.get("excerpts")
+        excerpt_ranges: list[tuple[int, int]] = []
+        if not isinstance(excerpts, list):
+            errors.append(f"context.files[{f_idx}].excerpts is missing or not a list")
+        else:
+            for e_idx, ex in enumerate(excerpts):
+                if not isinstance(ex, dict):
+                    errors.append(f"context.files[{f_idx}].excerpts[{e_idx}] is not an object")
+                    continue
+                if ex.get("position_domain") != "source-blob-bytes":
+                    errors.append(f"context.files[{f_idx}].excerpts[{e_idx}] invalid position_domain")
+                e_off = ex.get("byte_offset")
+                ex_bytes, ex_err = _decode_strict_hex(
+                    ex.get("untrusted_bytes_hex"), f"context.files[{f_idx}].excerpts[{e_idx}].untrusted_bytes_hex"
+                )
+                if ex_err or ex_bytes is None or not ex_bytes:
+                    errors.append(ex_err or f"context.files[{f_idx}].excerpts[{e_idx}] empty excerpt")
+                    continue
+                if type(e_off) is not int or e_off < 0 or e_off + len(ex_bytes) > len(exp_blob_bytes):
+                    errors.append(
+                        f"context.files[{f_idx}].excerpts[{e_idx}] out-of-range byte_offset "
+                        f"({e_off!r}, len={len(ex_bytes)}, blob_len={len(exp_blob_bytes)})"
+                    )
+                    continue
+                if exp_blob_bytes[e_off : e_off + len(ex_bytes)] != ex_bytes:
+                    errors.append(
+                        f"context.files[{f_idx}].excerpts[{e_idx}] bytes at [{e_off}:{e_off + len(ex_bytes)}] "
+                        "differ from pinned Git blob"
+                    )
+                    continue
+                excerpt_ranges.append((e_off, e_off + len(ex_bytes)))
+
+        anchors = item.get("anchors")
+        if not isinstance(anchors, list) or not anchors:
+            errors.append(f"context.files[{f_idx}].anchors is missing or empty")
+            continue
+        for a_idx, anchor in enumerate(anchors):
+            if not isinstance(anchor, dict):
+                errors.append(f"context.files[{f_idx}].anchors[{a_idx}] is not an object")
+                continue
+            channel = anchor.get("channel")
+            if channel not in ("content", "path", "symbol"):
+                errors.append(f"context.files[{f_idx}].anchors[{a_idx}] invalid channel {channel!r}")
+                continue
+            expected_domain = "raw-path-bytes" if channel == "path" else "source-blob-bytes"
+            if anchor.get("position_domain") != expected_domain:
+                errors.append(
+                    f"context.files[{f_idx}].anchors[{a_idx}] position_domain mismatch "
+                    f"(expected {expected_domain!r}, got {anchor.get('position_domain')!r})"
+                )
+            a_off = anchor.get("byte_offset")
+            a_len = anchor.get("byte_length")
+            target_bytes = raw_path if channel == "path" else exp_blob_bytes
+            if (
+                type(a_off) is not int
+                or type(a_len) is not int
+                or a_off < 0
+                or a_len <= 0
+                or a_off + a_len > len(target_bytes)
+            ):
+                errors.append(
+                    f"context.files[{f_idx}].anchors[{a_idx}] out-of-range offset/length "
+                    f"({a_off!r}, {a_len!r}) for {len(target_bytes)} bytes"
+                )
+                continue
+            span = target_bytes[a_off : a_off + a_len]
+            if not _span_matches_term(channel, span, expected_term_bytes):
+                errors.append(
+                    f"context.files[{f_idx}].anchors[{a_idx}] raw bytes at [{a_off}:{a_off + a_len}] "
+                    f"do not match query term for channel {channel}"
+                )
+            if channel != "path" and not any(start <= a_off and a_off + a_len <= end for start, end in excerpt_ranges):
+                errors.append(
+                    f"context.files[{f_idx}].anchors[{a_idx}] span [{a_off}:{a_off + a_len}] is not covered by any excerpt"
+                )
+    return bound_discrepancies(errors)
+
+
+def advertised_refs_observation(git: transport.PinnedGit, exchange) -> tuple[str, int]:
+    """Query advertised refs (including symbolic HEAD and tags) outside timed clone intervals."""
+    with transport.CloneMeter(exchange) as meter:
+        _, out, _, _ = git.run(["ls-remote", "--symref", meter.url])
+    return out, len(meter.messages)
+
+
 def build_dogfood_git_repo(corpus: Corpus, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
     """Create a deterministic multi-commit Git repository seeded with real crates/fgit-graph/src/ files."""
     dst.mkdir(parents=True)
@@ -577,6 +1396,8 @@ def build_dogfood_git_repo(corpus: Corpus, git: transport.PinnedGit, dst: Path, 
             cwd=dst,
             env=git_env(ts=1734177600 + i * 10),
         )
+        if i == 1:
+            git.run(["tag", CORPUS_BASE_TAG], cwd=dst, env=git_env(ts=1734177600 + i * 10))
     # PERF-010 uses the complete packed objects directory.
     git.run(["gc", "--aggressive", "--quiet"], cwd=dst, env=git_env())
     return dst / ".git"
@@ -594,33 +1415,41 @@ def corpus_refs(git: transport.PinnedGit, git_dir: Path) -> str:
 
 
 def check_corpus_refs(listing: str, tip: str, *, cloned: bool, writers: dict[str, str] | None = None,
-                      local_tip: str | None = None) -> None:
+                      local_tip: str | None = None, tags: dict[str, str] | None = None) -> None:
     """After fetch, only the tracking refs advance. HEAD still names the original checkout."""
     local = tip if local_tip is None else local_tip
-    expected = f"HEAD\t{local}\trefs/heads/main\nrefs/heads/main\t{local}\t\n"
+    rows: dict[str, tuple[str, str]] = {
+        "HEAD": (local, "refs/heads/main"),
+        "refs/heads/main": (local, ""),
+    }
     if cloned:
-        expected += f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+        rows["refs/remotes/origin/HEAD"] = (tip, "refs/remotes/origin/main")
         for branch, oid in sorted({**(writers or {}), "main": tip}.items()):
-            expected += f"refs/remotes/origin/{branch}\t{oid}\t\n"
+            rows[f"refs/remotes/origin/{branch}"] = (oid, "")
+    for tag, oid in sorted((tags or {}).items()):
+        rows[f"refs/tags/{tag}"] = (oid, "")
+    expected = "".join(f"{name}\t{oid}\t{sym}\n" for name, (oid, sym) in sorted(rows.items()))
     if listing != expected:
         stage = "clone" if cloned else "source"
         raise transport.Incomplete(f"{stage} refs differ from the dogfood corpus")
 
 
 def check_client_history(listing: str, oids: set[str], tip: str, expected_oids: set[str], *,
-                         local_tip: str | None = None, writers: dict[str, str] | None = None) -> None:
-    check_corpus_refs(listing, tip, cloned=True, writers=writers, local_tip=local_tip)
+                         local_tip: str | None = None, writers: dict[str, str] | None = None,
+                         tags: dict[str, str] | None = None) -> None:
+    check_corpus_refs(listing, tip, cloned=True, writers=writers, local_tip=local_tip, tags=tags)
     if oids != expected_oids:
         raise transport.Incomplete("client objects differ from the pinned writer history")
 
 
 def verify_client(git: transport.PinnedGit, client: Path, tip: str, expected_oids: set[str], *,
-                  local_tip: str | None = None, writers: dict[str, str] | None = None) -> dict:
+                  local_tip: str | None = None, writers: dict[str, str] | None = None,
+                  tags: dict[str, str] | None = None) -> dict:
     """Check each readback before any later fetch can repair its contents."""
     _, _, _, fsck_ms = git.run(["fsck", "--strict", "--full"], cwd=client, env=git_env())
     listing = corpus_refs(git, client / ".git")
     oids = git_all_oids(git, client / ".git")
-    check_client_history(listing, oids, tip, expected_oids, local_tip=local_tip, writers=writers)
+    check_client_history(listing, oids, tip, expected_oids, local_tip=local_tip, writers=writers, tags=tags)
     sizes = git.run(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objectsize)"],
                     cwd=client)[1]
     return dict(fsck_ms=fsck_ms, objects=len(oids), payload_bytes=packed_payload_bytes(sizes, expected_oids),
@@ -629,23 +1458,28 @@ def verify_client(git: transport.PinnedGit, client: Path, tip: str, expected_oid
 
 
 def check_restored_clone(listing: str, oids: set[str], tip: str, writers: dict[str, str],
-                         expected_oids: set[str]) -> None:
+                         expected_oids: set[str], *, tags: dict[str, str] | None = None) -> None:
     if oids != expected_oids:
         raise transport.Incomplete("restored clone objects differ from the source clone")
     try:
-        check_corpus_refs(listing, tip, cloned=True, writers=writers)
+        check_corpus_refs(listing, tip, cloned=True, writers=writers, tags=tags)
     except transport.Incomplete as error:
         raise transport.Incomplete("restored clone refs differ from the writer tips") from error
 
 
-def corpus_tip(git: transport.PinnedGit, git_dir: Path) -> str:
+def corpus_tip(git: transport.PinnedGit, git_dir: Path, *, tags: dict[str, str] | None = None) -> str:
     tip = git.run(["rev-parse", "refs/heads/main"], cwd=git_dir)[1].strip()
-    check_corpus_refs(corpus_refs(git, git_dir), tip, cloned=False)
+    check_corpus_refs(corpus_refs(git, git_dir), tip, cloned=False, tags=tags)
     return tip
 
 
+def corpus_tags(git: transport.PinnedGit, git_dir: Path) -> dict[str, str]:
+    base = git.run(["rev-parse", f"refs/tags/{CORPUS_BASE_TAG}"], cwd=git_dir)[1].strip()
+    return {CORPUS_BASE_TAG: base}
+
+
 def advance_writer(git: transport.PinnedGit, writer: Path, upstream: Path, fmt: str,
-                   iteration: int) -> tuple[str, set[str]]:
+                   iteration: int, *, tags: dict[str, str] | None = None) -> tuple[str, set[str]]:
     """Create the same single commit independently on the writer and pinned upstream."""
     timestamp = 1734180000 if fmt == "sha1" else 1734181000
     env = git_env(ts=timestamp + iteration)
@@ -655,14 +1489,14 @@ def advance_writer(git: transport.PinnedGit, writer: Path, upstream: Path, fmt: 
             fh.write(f"push-{fmt} iter={iteration}\n")
         git.run(["add", str(marker)], cwd=directory, env=env)
         git.run(["commit", "-q", "-m", f"{fmt} push {iteration}"], cwd=directory, env=env)
-    tip = corpus_tip(git, upstream / ".git")
+    tip = corpus_tip(git, upstream / ".git", tags=tags)
     if git.run(["rev-parse", "refs/heads/main"], cwd=writer)[1].strip() != tip:
         raise transport.Incomplete(f"{fmt} writer tip differs from pinned upstream before push")
     return tip, git_all_oids(git, upstream / ".git")
 
 
 def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream: Path,
-                     base: str, tip: str, oids: set[str]) -> dict:
+                     base: str, tip: str, oids: set[str], *, tags: dict[str, str] | None = None) -> dict:
     """Separate byte controls, outside the direct fetch and push timers."""
     def reference(*args):
         return git.backend(upstream / ".git", *args)
@@ -675,7 +1509,7 @@ def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream
         with transport.CloneMeter(backend, measure_fetch=True, **options) as meter:
             git.run(["remote", "set-url", "origin", meter.url], cwd=client)
             _, _, _, elapsed = git.run(["fetch", "--quiet", "origin"], cwd=client, env=git_env())
-        checked = verify_client(git, client, tip, oids, local_tip=base)
+        checked = verify_client(git, client, tip, oids, local_tip=base, tags=tags)
         fetches = [msg["fetch"] for msg in meter.messages if "fetch" in msg]
         packs = [cost for cost in fetches if cost["pack_objects"] is not None]
         if len(packs) != 1 or not packs[0]["pack_objects"]:
@@ -691,14 +1525,16 @@ def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream
 
 
 def read_back_push(git: transport.PinnedGit, server: SmartHttpHarness, destination: Path,
-                   tip: str, oids: set[str], pass_idx: int, iteration: int) -> dict:
+                   tip: str, oids: set[str], pass_idx: int, iteration: int, *,
+                   tags: dict[str, str] | None = None) -> dict:
     git.run(["clone", "--quiet", server.url, str(destination)], authenticated=True, env=git_env())
     return {"pass": pass_idx, "iteration": iteration, "tip": tip,
-            **verify_client(git, destination, tip, oids)}
+            **verify_client(git, destination, tip, oids, tags=tags)}
 
 
 def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None,
-                      writers: dict[str, str] | None = None):
+                      writers: dict[str, str] | None = None, tags: dict[str, str] | None = None,
+                      parity_out: dict[str, Any] | None = None):
     if dst.exists():
         raise transport.Incomplete("clone destination is not fresh")
     with transport.CloneMeter(exchange, record=record, replay=replay) as meter:
@@ -706,10 +1542,13 @@ def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record
     _, _, _, fsck_ms = git.run(["fsck", "--strict", "--full"], cwd=dst)
     listing = corpus_refs(git, dst / ".git")
     oids = git_all_oids(git, dst / ".git")
+    if parity_out is not None:
+        parity_out["refs_listing"] = listing
+        parity_out["cloned_oids"] = oids
     if writers is not None:
-        check_restored_clone(listing, oids, expected_tip, writers, expected_oids)
+        check_restored_clone(listing, oids, expected_tip, writers, expected_oids, tags=tags)
     else:
-        check_corpus_refs(listing, expected_tip, cloned=True)
+        check_corpus_refs(listing, expected_tip, cloned=True, tags=tags)
         if oids != expected_oids:
             raise transport.Incomplete("clone differs from the pinned source closure")
     return dict(clone_ms=elapsed, fsck_ms=fsck_ms, requests_detail=meter.messages,
@@ -825,7 +1664,8 @@ def import_corpus(fg_bin: Path, store: Path, repo_id: str, fmt: str, source: Pat
 
 def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id: str,
                     incarnation: str, clients: Path, pass_idx: int, iteration: int,
-                    tip: str, writers: dict[str, str], expected_oids: set[str]) -> dict:
+                    tip: str, writers: dict[str, str], expected_oids: set[str], *,
+                    tags: dict[str, str] | None = None) -> dict:
     """Return one RTO sample only after checking this exact destination."""
     work = store.parent
     archive = work / f"backup-{iteration}.fgitcap"
@@ -854,9 +1694,10 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
                                   "--trusted-local", "--object-format", "sha1"])
     audit = parse_json_line(out, "restored node fsck")
     size = archive.stat().st_size
+    expected_refs = 1 + len(writers) + len(tags or {})
     check_restore_receipts(exported, verified, receipt, audit, repo_id=repo_id, incarnation=incarnation,
                            archive_sha=archive_sha, archive_bytes=size,
-                           objects=len(expected_oids), refs=1 + len(writers),
+                           objects=len(expected_oids), refs=expected_refs,
                            verify_instance=verify_instance, restore_instance=restore_instance)
     client = clients / f"restored-verify-clone-{iteration}"
     with closing(SmartHttpHarness(fg_bin, restored, TENANT_HEX, repo_id, "sha1", incarnation,
@@ -864,7 +1705,7 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
         exchange = transport.fg_response(srv.url, TOKEN_HEX)
         # Verify the first clone before a fetch can repair it. Give each
         # command its own meter so retries stay with the right operation.
-        clone = clone_observation(git, client, exchange, tip, expected_oids, writers=writers)
+        clone = clone_observation(git, client, exchange, tip, expected_oids, writers=writers, tags=tags)
         with transport.CloneMeter(exchange) as meter:
             git.run(["remote", "set-url", "origin", meter.url], cwd=client)
             _, _, _, fetch_ms = git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
@@ -874,7 +1715,7 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
         git.run(["fsck", "--strict", "--full"], cwd=client, env=git_env())
         listing = corpus_refs(git, client / ".git")
         oids = git_all_oids(git, client / ".git")
-        check_restored_clone(listing, oids, tip, writers, expected_oids)
+        check_restored_clone(listing, oids, tip, writers, expected_oids, tags=tags)
     # Capture the cost of reopening and serving only after the server drains.
     storage_after_readback = measured_store(restored)
     return {"pass": pass_idx, "iteration": iteration, "archive_bytes": size, "sha256": archive_sha,
@@ -907,7 +1748,10 @@ def measure_all_targets(
     git_objects = src_sha1_git / "objects"
     after_repack = transport.storage_counts(git_objects)
     repack_ns = time.monotonic_ns()
-    expected_tip = corpus_tip(git, src_sha1_git)
+    expected_sha1_tags = corpus_tags(git, src_sha1_git)
+    expected_tip = corpus_tip(git, src_sha1_git, tags=expected_sha1_tags)
+    expected_sha1_source_refs = corpus_refs(git, src_sha1_git)
+    expected_sha1_ref_count = 1 + len(expected_sha1_tags)
     expected_sha1_oids = git_all_oids(git, src_sha1_git)
     listing = git.run(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objectsize)"],
                       cwd=src_sha1_git)[1]
@@ -933,13 +1777,17 @@ def measure_all_targets(
         inc = import_corpus(fg_bin, store, repo_sha1_id, "sha1", src_sha1_git)
         imports.append((store, inc, measured_store(store), time.monotonic_ns(), forecast))
     src_sha256_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha256", "sha256", commits)
-    expected_tip256 = corpus_tip(git, src_sha256_git)
+    expected_sha256_tags = corpus_tags(git, src_sha256_git)
+    expected_tip256 = corpus_tip(git, src_sha256_git, tags=expected_sha256_tags)
+    expected_sha256_source_refs = corpus_refs(git, src_sha256_git)
+    expected_sha256_ref_count = 1 + len(expected_sha256_tags)
 
     # Storage buckets per row for pass A1 and pass A2.
     samples_a1: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
     samples_a2: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
     oracle_ok: dict[str, bool] = {r.row_id: True for r in rows}
     oracle_detail: dict[str, str] = {r.row_id: "" for r in rows}
+    discrepancies: dict[str, list[str]] = {r.row_id: [] for r in rows}
     extra: dict[str, dict[str, Any]] = {r.row_id: {} for r in rows}
     extra["PERF-004"]["source_tip"] = expected_tip
     extra["PERF-005"]["source_tip"] = expected_tip256
@@ -968,7 +1816,8 @@ def measure_all_targets(
         _, check_out, _, check_ms = run_cmd([str(fg_bin), "fsck", str(store_sha1), TENANT_HEX,
                                             repo_sha1_id, "--trusted-local", "--object-format", "sha1"])
         integrity = parse_json_line(check_out, "fg fsck on import")
-        check_import_integrity(integrity, repo_sha1_id, len(expected_sha1_oids), payload)
+        check_import_integrity(integrity, repo_sha1_id, len(expected_sha1_oids), payload,
+                               refs=expected_sha1_ref_count)
         # Compare the pre-index prediction to the entire closed import, including
         # any ancestry projection written by import itself. Keep the sign.
         error_bytes = forecast["prediction"]["totals"]["without_index"] - stored["logical_bytes"]
@@ -993,13 +1842,32 @@ def measure_all_targets(
                     return git.backend(src_sha1_git, *args)
 
                 upstream = clone_observation(git, clients / f"reference-{i}",
-                    reference, expected_tip, expected_sha1_oids)
+                    reference, expected_tip, expected_sha1_oids, tags=expected_sha1_tags)
                 exchange = transport.fg_response(cold.url, TOKEN_HEX)
                 sequence = []
+                parity_out: dict[str, Any] = {}
                 served = clone_observation(git, clients / f"cold-{i}", exchange,
-                                           expected_tip, expected_sha1_oids, record=sequence)
+                                           expected_tip, expected_sha1_oids, record=sequence,
+                                           tags=expected_sha1_tags, parity_out=parity_out)
                 matched = clone_observation(git, clients / f"paired-{i}", reference,
-                                            expected_tip, expected_sha1_oids, replay=sequence)
+                                            expected_tip, expected_sha1_oids, replay=sequence,
+                                            tags=expected_sha1_tags)
+                # Outside the timed clone interval, verify exact advertised raw refs
+                # (including symbolic HEAD and tags) and cloned remote-tracking mapping.
+                fg_adv, adv_reqs = advertised_refs_observation(git, exchange)
+                up_adv, _ = advertised_refs_observation(git, reference)
+                p1_errs = verify_perf001_ref_parity(
+                    expected_sha1_source_refs,
+                    fg_adv,
+                    parity_out["refs_listing"],
+                    expected_sha1_oids,
+                    parity_out["cloned_oids"],
+                    oid_width=40,
+                    upstream_advertised_listing=up_adv,
+                )
+                if p1_errs:
+                    oracle_ok["PERF-001"] = False
+                    discrepancies["PERF-001"].extend(f"A{pass_idx} sha1 iter={i}: {e}" for e in p1_errs)
                 record = {"pass": pass_idx, "iteration": i, "upstream": upstream, "fg": served,
                           "upstream_same_requests": matched,
                           "negotiated_ratio_pct": byte_percent(served["http_bytes"], upstream["http_bytes"]),
@@ -1007,14 +1875,18 @@ def measure_all_targets(
                 record["same_request_ratio_pct"] = paired_upload_percent(record)
                 if i == 0:
                     record["fg_warm"] = clone_observation(
-                        git, clients / "warm", exchange, expected_tip, expected_sha1_oids)
-                cold.expected_requests = served["requests"] + record.get("fg_warm", {}).get("requests", 0)
+                        git, clients / "warm", exchange, expected_tip, expected_sha1_oids,
+                        tags=expected_sha1_tags)
+                cold.expected_requests = served["requests"] + adv_reqs + record.get("fg_warm", {}).get("requests", 0)
                 bucket["PERF-001"].append(served["clone_ms"])
                 bucket["PERF-002"].append(record["same_request_ratio_pct"])
             record["fg_drain"] = cold.drain
             extra["PERF-002"].setdefault("observations", []).append(record)
         bucket["PERF-010"].append(amplification)
-        oracle_detail["PERF-001"] = "Fresh client and server, fsck, exact installed refs and reachable OIDs"
+        oracle_detail["PERF-001"] = (
+            "Fresh client and server, fsck, exact advertised and cloned refs "
+            "(HEAD symref, tags, remote-tracking names) and reachable OIDs (SHA-1 & SHA-256)"
+        )
         oracle_detail["PERF-002"] = (
             "HTTP response octets from discovery through clone over identical requests, excluding TCP/IP. "
             "The independently negotiated Git clone is a separate control."
@@ -1030,11 +1902,11 @@ def measure_all_targets(
                 fg_bin, store_sha256, TENANT_HEX, repo_sha256_id, "sha256", inc2, pass_dir)))
             last_clone = clients / "writer"
             git.run(["clone", "--quiet", srv1.url, str(last_clone)], authenticated=True)
-            verify_client(git, last_clone, expected_tip, expected_sha1_oids)
+            verify_client(git, last_clone, expected_tip, expected_sha1_oids, tags=expected_sha1_tags)
             # PERF-003 & PERF-004: Single-writer SHA-1 push admission latency + warm incremental fetch latency.
             fetcher = clients / "fetcher-sha1"
             git.run(["clone", "--quiet", srv1.url, str(fetcher)], authenticated=True, env=git_env())
-            verify_client(git, fetcher, expected_tip, expected_sha1_oids)
+            verify_client(git, fetcher, expected_tip, expected_sha1_oids, tags=expected_sha1_tags)
             # Give the two wire controls identical initial refs, objects and
             # configuration. Each retains its own history across the updates.
             for name in ("fg", "upstream_same_requests"):
@@ -1043,18 +1915,18 @@ def measure_all_targets(
             previous_tip, previous_oids = expected_tip, expected_sha1_oids
             updates = []
             for i in range(iters):
-                push_tip, main_oids = advance_writer(git, last_clone, upstream1, "sha1", i)
+                push_tip, main_oids = advance_writer(git, last_clone, upstream1, "sha1", i, tags=expected_sha1_tags)
                 _, _, _, push_ms = git.run(["push", "--quiet", "origin", "main"], cwd=last_clone, authenticated=True, env=git_env())
                 _, _, _, fetch_ms = git.run(["fetch", "--quiet", "origin"], cwd=fetcher, authenticated=True, env=git_env())
-                direct = verify_client(git, fetcher, push_tip, main_oids, local_tip=expected_tip)
-                pair = incremental_pair(git, clients, exchange, upstream1, expected_tip, push_tip, main_oids)
+                direct = verify_client(git, fetcher, push_tip, main_oids, local_tip=expected_tip, tags=expected_sha1_tags)
+                pair = incremental_pair(git, clients, exchange, upstream1, expected_tip, push_tip, main_oids, tags=expected_sha1_tags)
                 updates.append(push_tip)
                 extra["PERF-003"].setdefault("observations", []).append({
                     "pass": pass_idx, "iteration": i, "previous_tip": previous_tip, "tip": push_tip,
                     "local_tip": expected_tip, "new_objects": sorted(main_oids - previous_oids),
                     "direct": dict(fetch_ms=fetch_ms, **direct), **pair,
                 })
-                readback = read_back_push(git, srv1, clients / f"verify-sha1-{i}", push_tip, main_oids, pass_idx, i)
+                readback = read_back_push(git, srv1, clients / f"verify-sha1-{i}", push_tip, main_oids, pass_idx, i, tags=expected_sha1_tags)
                 extra["PERF-004"].setdefault("readbacks", []).append(readback)
                 previous_tip, previous_oids = push_tip, main_oids
                 bucket["PERF-004"].append(push_ms)
@@ -1064,24 +1936,41 @@ def measure_all_targets(
             )
             oracle_detail["PERF-004"] = "SHA-1 push committed + clone/fetch parity + fg fsck verified"
 
-            # PERF-005: Single-writer SHA-256 push admission latency.
+            # PERF-005: Single-writer SHA-256 push admission latency (+ SHA-256 PERF-001 ref parity).
             clone256 = clients / "clone-sha256"
+            expected_sha256_oids = git_all_oids(git, src_sha256_git)
             git.run(["clone", "--quiet", srv2.url, str(clone256)], authenticated=True, env=git_env())
-            verify_client(git, clone256, expected_tip256, git_all_oids(git, src_sha256_git))
+            verify_client(git, clone256, expected_tip256, expected_sha256_oids, tags=expected_sha256_tags)
+            exchange256 = transport.fg_response(srv2.url, TOKEN_HEX)
+            def reference256(*args):
+                return git.backend(src_sha256_git, *args)
+            fg_adv256, _ = advertised_refs_observation(git, exchange256)
+            up_adv256, _ = advertised_refs_observation(git, reference256)
+            p1_sha256_errs = verify_perf001_ref_parity(
+                expected_sha256_source_refs,
+                fg_adv256,
+                corpus_refs(git, clone256 / ".git"),
+                expected_sha256_oids,
+                git_all_oids(git, clone256 / ".git"),
+                oid_width=64,
+                upstream_advertised_listing=up_adv256,
+            )
+            if p1_sha256_errs:
+                oracle_ok["PERF-001"] = False
+                discrepancies["PERF-001"].extend(f"A{pass_idx} sha256: {e}" for e in p1_sha256_errs)
             # Stock Git may gzip the longer SHA-256 have list. Keep both
             # readers on their own copies of the unmodified initial clone.
             readers256 = clients / "fetch-sha256"
             for name in ("fg", "upstream_same_requests"):
                 shutil.copytree(clone256, readers256 / name)
-            exchange256 = transport.fg_response(srv2.url, TOKEN_HEX)
             updates256 = []
             for i in range(iters):
-                tip256, oids256 = advance_writer(git, clone256, upstream2, "sha256", i)
+                tip256, oids256 = advance_writer(git, clone256, upstream2, "sha256", i, tags=expected_sha256_tags)
                 _, _, _, push256_ms = git.run(["push", "--quiet", "origin", "main"], cwd=clone256, authenticated=True, env=git_env())
-                checked256 = read_back_push(git, srv2, clients / f"verify-sha256-{i}", tip256, oids256, pass_idx, i)
+                checked256 = read_back_push(git, srv2, clients / f"verify-sha256-{i}", tip256, oids256, pass_idx, i, tags=expected_sha256_tags)
                 updates256.append(tip256)
                 extra["PERF-005"].setdefault("readbacks", []).append(checked256)
-                pair256 = incremental_pair(git, readers256, exchange256, upstream2, expected_tip256, tip256, oids256)
+                pair256 = incremental_pair(git, readers256, exchange256, upstream2, expected_tip256, tip256, oids256, tags=expected_sha256_tags)
                 extra["PERF-005"].setdefault("fetch_controls", []).append({
                     "pass": pass_idx, "iteration": i, "tip": tip256, **pair256,
                 })
@@ -1097,7 +1986,7 @@ def measure_all_targets(
             for w in range(writers):
                 wdir = clients / f"writer-{w}"
                 git.run(["clone", "--quiet", srv1.url, str(wdir)], authenticated=True, env=git_env())
-                verify_client(git, wdir, push_tip, main_oids)
+                verify_client(git, wdir, push_tip, main_oids, tags=expected_sha1_tags)
                 branch = f"agent-lane-{w}"
                 git.run(["checkout", "-q", "-b", branch], cwd=wdir, env=git_env())
                 wf = wdir / f"lane_{w}.txt"
@@ -1133,9 +2022,9 @@ def measure_all_targets(
             # Oracle: fresh clone sees all 4 disjoint refs at exact tips; retain OID set for PERF-009 restore parity.
             verify_clone = clients / "verify-concurrent"
             git.run(["clone", "--quiet", srv1.url, str(verify_clone)], authenticated=True, env=git_env())
-            checked = verify_client(git, verify_clone, push_tip, expected_post_push_oids, writers=expected_branches)
+            checked = verify_client(git, verify_clone, push_tip, expected_post_push_oids, writers=expected_branches, tags=expected_sha1_tags)
             git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=verify_clone, authenticated=True, env=git_env())
-            verify_client(git, verify_clone, push_tip, expected_post_push_oids, writers=expected_branches)
+            verify_client(git, verify_clone, push_tip, expected_post_push_oids, writers=expected_branches, tags=expected_sha1_tags)
             aa_tips.append({"sha1": push_tip, "sha256": tip256, "updates_sha1": updates, "updates_sha256": updates256,
                             "writers": expected_branches})
             oracle_detail["PERF-006"] = f"{writers} disjoint refs converged at exact tips in both passes"
@@ -1143,8 +2032,8 @@ def measure_all_targets(
         # Both servers have drained. Require the complete selected graph,
         # including the exact payload and reference counts for each domain.
         for fmt, store, repo_id, refs, client, targets, server in (
-            ("sha1", store_sha1, repo_sha1_id, writers + 1, checked, ("PERF-004", "PERF-006"), srv1),
-            ("sha256", store_sha256, repo_sha256_id, 1, checked256, ("PERF-005",), srv2),
+            ("sha1", store_sha1, repo_sha1_id, writers + expected_sha1_ref_count, checked, ("PERF-004", "PERF-006"), srv1),
+            ("sha256", store_sha256, repo_sha256_id, expected_sha256_ref_count, checked256, ("PERF-005",), srv2),
         ):
             _, out, _, fsck_ms = run_cmd([str(fg_bin), "fsck", str(store), TENANT_HEX, repo_id,
                                           "--trusted-local", "--object-format", fmt])
@@ -1218,18 +2107,24 @@ def measure_all_targets(
                     f"Bounded canonical PR {pr_num} from {branch} to main.",
                 ]
             )
-        # Paired over-bound refusal twins: --limit 101 must refuse cleanly on BOTH issue list and pr list!
-        over_issue_rc, _, _, _ = run_cmd(
+        # Paired over-bound refusal twins: --limit 101 must refuse cleanly with exit 2 and documented reason!
+        expected_issues = expected_perf007_issues(issue_count, PRINCIPAL_HEX)
+        expected_prs = expected_perf007_prs(pr_branches, pr_count, push_tip, PRINCIPAL_HEX)
+        over_issue_rc, over_issue_out, over_issue_err, _ = run_cmd(
             [str(fg_bin), "issue", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "101"],
             check=False,
         )
-        over_pr_rc, _, _, _ = run_cmd(
+        over_pr_rc, over_pr_out, over_pr_err, _ = run_cmd(
             [str(fg_bin), "pr", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "101"],
             check=False,
         )
-        if over_issue_rc == 0 or over_pr_rc == 0:
+        for err in (
+            verify_perf007_limit_refusal("issue list", over_issue_rc, over_issue_out, over_issue_err)
+            + verify_perf007_limit_refusal("pr list", over_pr_rc, over_pr_out, over_pr_err)
+        ):
             oracle_ok["PERF-007"] = False
-        for _ in range(iters):
+            discrepancies["PERF-007"].append(f"A{pass_idx}: {err}")
+        for q_idx in range(iters):
             _, list_out, _, issue_ms = run_cmd(
                 [str(fg_bin), "issue", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "100"]
             )
@@ -1240,13 +2135,30 @@ def measure_all_targets(
             bucket["PERF-007"].append(pr_ms)
             list_doc = parse_json_line(list_out, "issue list")
             pr_doc = parse_json_line(pr_out, "pr list")
-            issues_arr = list_doc.get("issues", [])
-            prs_arr = pr_doc.get("pull_requests", [])
-            if len(issues_arr) != issue_count or len(prs_arr) != pr_count:
+            p7_errs = (
+                verify_perf007_issue_page(
+                    list_doc,
+                    expected_issues,
+                    tenant_id=TENANT_HEX,
+                    repo_id=repo_sha1_id,
+                    object_format="sha1",
+                    limit=100,
+                )
+                + verify_perf007_pr_page(
+                    pr_doc,
+                    expected_prs,
+                    tenant_id=TENANT_HEX,
+                    repo_id=repo_sha1_id,
+                    object_format="sha1",
+                    limit=100,
+                )
+            )
+            if p7_errs:
                 oracle_ok["PERF-007"] = False
+                discrepancies["PERF-007"].extend(f"A{pass_idx} iter={q_idx}: {e}" for e in p7_errs)
         oracle_detail["PERF-007"] = (
-            f"{issue_count} issues + {pr_count} PRs, counts checked; "
-            f"paired --limit 101 refused (issue_rc={over_issue_rc}, pr_rc={over_pr_rc})"
+            f"{issue_count} ordered issues + {pr_count} ordered PRs verified (identities, versions, state, tips); "
+            f"paired 100/101 limit refusal verified (issue_rc={over_issue_rc}, pr_rc={over_pr_rc})"
         )
 
         # PERF-009: Backup export + verify + clean restore RTO (runs before derived index heads are added,
@@ -1255,7 +2167,8 @@ def measure_all_targets(
         for i in range(iters):
             try:
                 sample = measure_restore(fg_bin, git, store_sha1, repo_sha1_id, inc1, clients, pass_idx, i,
-                                         push_tip, expected_branches, expected_post_push_oids)
+                                         push_tip, expected_branches, expected_post_push_oids,
+                                         tags=expected_sha1_tags)
             except transport.Incomplete as error:
                 raise transport.Incomplete(f"PERF-009 restore A{pass_idx} iteration {i}: {error}") from error
             restores.append(sample)
@@ -1267,17 +2180,35 @@ def measure_all_targets(
         )
 
         # PERF-008: Search freshness lag (fg index + fg symbol-index) + context query latency.
-        _, _, _, lex_ms = run_cmd(
+        _, lex_out, _, lex_ms = run_cmd(
             [str(fg_bin), "index", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1", "refs/heads/main", "build", "genesis"]
         )
-        _, _, _, sym_ms = run_cmd(
+        _, sym_out, _, sym_ms = run_cmd(
             [str(fg_bin), "symbol-index", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1", "refs/heads/main", "build", "genesis"]
         )
         lag_ms = lex_ms + sym_ms
         extra["PERF-008"].setdefault("index_lag_samples_ms", []).append(lag_ms)
-        term_hex = "GraphGenerationId".encode("utf-8").hex()
+        # Derive independent expected root tree, raw blobs, and current generation pins outside timed queries.
+        expected_root_tree, expected_blobs = git_commit_blobs(git, last_clone / ".git", push_tip)
+        lex_gen, lex_errs = parse_index_activation(
+            parse_json_line(lex_out, "fg index"),
+            expected_type="index_activation",
+            expected_commit=push_tip,
+            expected_root_tree=expected_root_tree,
+        )
+        sym_gen, sym_errs = parse_index_activation(
+            parse_json_line(sym_out, "fg symbol-index"),
+            expected_type="symbol_index_activation",
+            expected_commit=push_tip,
+            expected_root_tree=expected_root_tree,
+        )
+        for err in lex_errs + sym_errs:
+            oracle_ok["PERF-008"] = False
+            discrepancies["PERF-008"].append(f"A{pass_idx}: {err}")
+        term_bytes = b"GraphGenerationId"
+        term_hex = term_bytes.hex()
         prev_ctx: str | None = None
-        for _ in range(iters):
+        for q_idx in range(iters):
             _, ctx_out, _, q_ms = run_cmd(
                 [
                     str(fg_bin),
@@ -1298,13 +2229,41 @@ def measure_all_targets(
                 ]
             )
             bucket["PERF-008"].append(q_ms)
-            if prev_ctx is not None and ctx_out != prev_ctx:
+            if lex_gen is None or sym_gen is None:
                 oracle_ok["PERF-008"] = False
+                discrepancies["PERF-008"].append(f"A{pass_idx} iter={q_idx}: missing valid index generation pins")
+            else:
+                p8_errs = verify_perf008_context_packet(
+                    ctx_out,
+                    prev_ctx,
+                    expected_tenant=TENANT_HEX,
+                    expected_repo=repo_sha1_id,
+                    expected_format="sha1",
+                    expected_ref="refs/heads/main",
+                    expected_commit=push_tip,
+                    expected_root_tree=expected_root_tree,
+                    expected_lex_gen=lex_gen,
+                    expected_sym_gen=sym_gen,
+                    expected_blobs=expected_blobs,
+                    expected_term_bytes=term_bytes,
+                )
+                if p8_errs:
+                    oracle_ok["PERF-008"] = False
+                    discrepancies["PERF-008"].extend(f"A{pass_idx} iter={q_idx}: {e}" for e in p8_errs)
             prev_ctx = ctx_out
-            ctx_doc = parse_json_line(ctx_out, "search context")
-            if ctx_doc.get("type") != "source_context_initial" or not ctx_doc.get("files"):
-                oracle_ok["PERF-008"] = False
-        oracle_detail["PERF-008"] = f"lexical+symbol index lag={lag_ms}ms; byte-identical context packet verified"
+        oracle_detail["PERF-008"] = (
+            f"lexical+symbol index lag={lag_ms}ms; exact blob, path, raw byte spans, "
+            "current generation pins, and packet repeatability verified"
+        )
+
+    for row in rows:
+        row_errs = discrepancies[row.row_id]
+        if row_errs:
+            oracle_ok[row.row_id] = False
+            extra[row.row_id]["discrepancies"] = bound_discrepancies(row_errs)
+            oracle_detail[row.row_id] = oracle_failure_detail(row_errs)
+        elif not oracle_ok[row.row_id]:
+            oracle_detail[row.row_id] = "equivalence failed"
 
     if aa_tips[0] != aa_tips[1]:
         raise transport.Incomplete("A/A writer histories diverged")
@@ -1491,17 +2450,20 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
 
         verdict = "PASS" if (m.oracle_ok and thresh_ok) else ("ORACLE_FAIL" if not m.oracle_ok else "THRESHOLD_EXCEEDED")
         # Keep the original comparisons and strict failures. Do not promote
-        # smoke runs, unconfirmed hardware or the weak predicates on nb4f.
+        # smoke runs or unconfirmed hardware.
         limits = []
         if args.smoke:
             limits.append("reduced smoke corpus")
         if not qualified_host:
             limits.append("hardware class unconfirmed")
-        if m.row.row_id in {"PERF-001", "PERF-007", "PERF-008"}:
-            limits.append("pending full semantic comparison on frankengit-nb4f")
         if verdict == "PASS" and limits:
             verdict = "DIAGNOSTIC"
         actual_corpus = WORKLOADS[m.row.row_id].corpus(SMOKE if args.smoke else FULL)
+        failed_detail = (
+            m.oracle_detail
+            if m.oracle_detail.startswith("equivalence failed")
+            else oracle_failure_detail(m.extra.get("discrepancies", []))
+        )
         rec = {
             "limits": limits,
             "hardware_class": m.row.hardware_class,
@@ -1522,7 +2484,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             "stats": stats,
             "aa_control": aa,
             "oracle_ok": m.oracle_ok,
-            "oracle_detail": m.oracle_detail if m.oracle_ok else "equivalence failed",
+            "oracle_detail": m.oracle_detail if m.oracle_ok else failed_detail,
             "threshold_ok": thresh_ok,
             "threshold_detail": thresh_detail,
             "verdict": verdict,

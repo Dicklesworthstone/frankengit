@@ -226,12 +226,14 @@ class PinnedGit:
         return head.stdout.decode().strip(), bool(state.stdout)
 
     def run(self, args, *, cwd=None, env=None, authenticated=False):
-        # Only repository-owned clone, push and fetch calls reach the network.
+        # Only repository-owned clone, push, fetch and ls-remote calls reach the network.
         args = list(args)
-        network = args[0] in ("clone", "push", "fetch")
+        network = args[0] in ("clone", "push", "fetch", "ls-remote")
         if network:
             if args[0] == "clone":
                 loopback(args[2])
+            elif args[0] == "ls-remote":
+                loopback(args[-1])
             else:
                 # Use the validated URL directly, never a configured push URL.
                 if args[2] != "origin":
