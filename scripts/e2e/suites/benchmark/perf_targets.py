@@ -2432,15 +2432,27 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             and hw["os"] == "linux" and hw["arch"] == "x86_64" and hw["nvme_observed"]
             and hw["cpu_model"] and hw["ram_gib"] > 0
         )
+        partial_samples = (
+            len(m.pass_a1_samples) == 0
+            or len(m.pass_a2_samples) == 0
+            or len(m.pass_a1_samples) != len(m.pass_a2_samples)
+        )
+        effective_oracle_ok = bool(m.oracle_ok) and not partial_samples
         combined = m.pass_a1_samples + m.pass_a2_samples
-        stats = summarize_samples(combined)
-        aa = compute_aa_noise(m.pass_a1_samples, m.pass_a2_samples)
-        if m.oracle_ok:
+        stats = summarize_samples(combined) if combined else None
+        aa = (
+            compute_aa_noise(m.pass_a1_samples, m.pass_a2_samples)
+            if (m.pass_a1_samples and m.pass_a2_samples)
+            else None
+        )
+        if partial_samples:
+            thresh_ok, thresh_detail = None, "no threshold verdict on partial or unbalanced A/A samples"
+        elif effective_oracle_ok:
             thresh_ok, thresh_detail = evaluate_threshold(m.row, stats, m.extra)
         else:
             thresh_ok, thresh_detail = None, "no threshold verdict after equivalence failure"
 
-        if not m.oracle_ok:
+        if not effective_oracle_ok:
             oracle_failures += 1
         if thresh_ok is False:
             if m.row.status in ("active", "verified") or args.strict_thresholds:
@@ -2448,7 +2460,14 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             else:
                 specified_threshold_exceeded += 1
 
-        verdict = "PASS" if (m.oracle_ok and thresh_ok) else ("ORACLE_FAIL" if not m.oracle_ok else "THRESHOLD_EXCEEDED")
+        if partial_samples:
+            verdict = "INCOMPLETE"
+        elif not effective_oracle_ok:
+            verdict = "ORACLE_FAIL"
+        elif thresh_ok:
+            verdict = "PASS"
+        else:
+            verdict = "THRESHOLD_EXCEEDED"
         # Keep the original comparisons and strict failures. Do not promote
         # smoke runs or unconfirmed hardware.
         limits = []
@@ -2456,16 +2475,31 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             limits.append("reduced smoke corpus")
         if not qualified_host:
             limits.append("hardware class unconfirmed")
+        if partial_samples:
+            limits.append("partial or unbalanced A/A samples")
         if verdict == "PASS" and limits:
             verdict = "DIAGNOSTIC"
         actual_corpus = WORKLOADS[m.row.row_id].corpus(SMOKE if args.smoke else FULL)
-        failed_detail = (
-            m.oracle_detail
-            if m.oracle_detail.startswith("equivalence failed")
-            else oracle_failure_detail(m.extra.get("discrepancies", []))
+        if partial_samples:
+            failed_detail = (
+                f"equivalence failed: partial or unbalanced A/A samples "
+                f"(a1={len(m.pass_a1_samples)}, a2={len(m.pass_a2_samples)})"
+            )
+        else:
+            failed_detail = (
+                m.oracle_detail
+                if m.oracle_detail.startswith("equivalence failed")
+                else oracle_failure_detail(m.extra.get("discrepancies", []))
+            )
+        evidence_class = (
+            "benchmark_smoke"
+            if args.smoke
+            else ("benchmark_qualified" if not limits else "benchmark_diagnostic")
         )
         rec = {
             "limits": limits,
+            "evidence_class": evidence_class,
+            "timing_credit_allowed": effective_oracle_ok,
             "hardware_class": m.row.hardware_class,
             "id": m.row.row_id,
             "metric": m.row.metric,
@@ -2483,8 +2517,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             "raw_samples_a2": m.pass_a2_samples,
             "stats": stats,
             "aa_control": aa,
-            "oracle_ok": m.oracle_ok,
-            "oracle_detail": m.oracle_detail if m.oracle_ok else failed_detail,
+            "oracle_ok": effective_oracle_ok,
+            "oracle_detail": m.oracle_detail if effective_oracle_ok else failed_detail,
             "threshold_ok": thresh_ok,
             "threshold_detail": thresh_detail,
             "verdict": verdict,
@@ -2498,6 +2532,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
                     "sha": sha,
                     "fg_sha256": fg_sha256,
                     "row_id": m.row.row_id,
+                    "evidence_class": evidence_class,
+                    "timing_credit_allowed": effective_oracle_ok,
                     "measured_corpus": actual_corpus,
                     "object_format": m.row.object_format,
                     "hot_cold_state": m.row.hot_cold_state,
@@ -2510,7 +2546,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
                     "unit": m.unit,
                     "stats": stats,
                     "aa_control": aa,
-                    "oracle_ok": m.oracle_ok,
+                    "oracle_ok": effective_oracle_ok,
                     "threshold_ok": thresh_ok,
                     "verdict": verdict,
                 },
@@ -2563,6 +2599,12 @@ def print_report(report: dict) -> None:
         return f"{float(value):.4f}" if isinstance(value, Fraction) else str(value)
 
     for rec in report["rows"]:
+        if not rec.get("timing_credit_allowed", rec["oracle_ok"]):
+            print(
+                f"  {rec['id']} [{rec['verdict']:18s}] {rec['metric']:38s} "
+                f"timing=WITHHELD(no_credit) | {rec['threshold_detail']}"
+            )
+            continue
         s = {key: display(value) for key, value in rec["stats"].items()}
         aa = {key: display(value) for key, value in rec["aa_control"].items()}
         print(

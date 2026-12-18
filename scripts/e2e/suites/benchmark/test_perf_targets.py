@@ -1416,5 +1416,236 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertEqual(p7["limits"], [])
 
 
+class IndependentSemanticAndCostReplayTests(unittest.TestCase):
+    """frankengit-gzlq: single-field mutations preserving lengths/totals/timing must fail closed."""
+
+    @staticmethod
+    def _pkt(payload: bytes) -> bytes:
+        return f"{len(payload) + 4:04x}".encode() + payload
+
+    def _valid_v2_fetch_body(self) -> tuple[bytes, bytes]:
+        pack = b"PACK" + (2).to_bytes(4, "big") + (1).to_bytes(4, "big") + b"\x00" * 20
+        oid = b"a" * 40
+        body = (
+            self._pkt(b"acknowledgments\n")
+            + self._pkt(b"ACK " + oid + b" ready\n")
+            + b"0001"
+            + self._pkt(b"packfile\n")
+            + self._pkt(b"\x01" + pack[:16])
+            + self._pkt(b"\x01" + pack[16:])
+            + b"0000"
+        )
+        return body, pack
+
+    def test_fetch_counts_rejects_duplicate_packets_and_changed_wire_framing(self) -> None:
+        valid_body, pack = self._valid_v2_fetch_body()
+        ok = transport.fetch_counts(valid_body)
+        self.assertEqual(ok["ack_count"], 1)
+        self.assertEqual(ok["pack_bytes"], len(pack))
+        self.assertEqual(ok["pack_packets"], 2)
+        self.assertEqual(ok["pack_objects"], 1)
+
+        oid = b"a" * 40
+        bad_cases: dict[str, bytes] = {
+            "duplicate_ack_packet": (
+                self._pkt(b"acknowledgments\n")
+                + self._pkt(b"ACK " + oid + b" ready\n")
+                + self._pkt(b"ACK " + oid + b" ready\n")
+                + b"0001"
+                + self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "duplicate_section_header": (
+                self._pkt(b"acknowledgments\n")
+                + self._pkt(b"acknowledgments\n")
+                + b"0001"
+                + self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "duplicate_delimiter": (
+                self._pkt(b"acknowledgments\n")
+                + b"0001"
+                + b"0001"
+                + self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "empty_sideband1_packet": (
+                self._pkt(b"packfile\n")
+                + self._pkt(b"\x01")
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "uppercase_wire_framing_hex": (
+                b"000Dpackfile\n"
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "unexpected_pre_packfile_packet": (
+                self._pkt(b"forged-section\n")
+                + self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + pack)
+                + b"0000"
+            ),
+            "invalid_pack_version": (
+                self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + b"PACK" + (99).to_bytes(4, "big") + (1).to_bytes(4, "big") + b"\x00" * 20)
+                + b"0000"
+            ),
+            "delimiter_inside_packfile": (
+                self._pkt(b"packfile\n")
+                + self._pkt(b"\x01" + pack[:16])
+                + b"0001"
+                + self._pkt(b"\x01" + pack[16:])
+                + b"0000"
+            ),
+            "sideband_error_channel3": (
+                self._pkt(b"packfile\n")
+                + self._pkt(b"\x03fatal: corrupted\n")
+                + b"0000"
+            ),
+            "trailing_bytes_after_flush": valid_body + b"0000",
+        }
+        for label, bad_body in bad_cases.items():
+            with self.subTest(case=label), self.assertRaises(transport.Incomplete):
+                transport.fetch_counts(bad_body)
+
+    def test_compare_tool_rejects_altered_helper_same_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installed = root / "git-remote-http"
+            built = root / "built-git-remote-http"
+            installed.write_bytes(b"#!/bin/sh\necho ok\n")
+            built.write_bytes(b"#!/bin/sh\necho ok\n")
+            installed.chmod(0o700)
+            built.chmod(0o700)
+            self.assertEqual(len(transport.compare_tool(installed, built)), 64)
+
+            # Mutate 1 byte while preserving exact file size.
+            installed.write_bytes(b"#!/bin/sh\necho OK\n")
+            installed.chmod(0o700)
+            with self.assertRaises(transport.Incomplete):
+                transport.compare_tool(installed, built)
+
+    def test_partial_samples_and_failed_oracle_refuse_credit_and_withhold_timing_claims(self) -> None:
+        rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)}
+        hw = {"os": "linux", "arch": "x86_64", "nvme_observed": True, "cpu_model": "x", "ram_gib": 64, "cpu_cores": 8}
+        args = Namespace(smoke=False, strict_thresholds=False, fg="fg")
+
+        observations = [
+            pt.RowMeasurement(rows["PERF-001"], pt.WORKLOADS["PERF-001"].unit, [10, 11], [10], True, "unbalanced A2"),
+            pt.RowMeasurement(rows["PERF-002"], pt.WORKLOADS["PERF-002"].unit, [100], [], True, "empty A2"),
+            pt.RowMeasurement(rows["PERF-007"], pt.WORKLOADS["PERF-007"].unit, [12, 13], [12, 14], True, "clean twin"),
+            pt.RowMeasurement(rows["PERF-008"], pt.WORKLOADS["PERF-008"].unit, [20, 21], [20, 22], False, "swapped span"),
+        ]
+        report, ndjson = pt.prepare_report(args, observations, "deadbeef", False, "0" * 64, {}, "", {}, hw)
+        by_id = {row["id"]: row for row in report["rows"]}
+
+        # Row-specific refusal: PERF-001 and PERF-002 are INCOMPLETE, PERF-008 is ORACLE_FAIL, PERF-007 stays PASS.
+        self.assertEqual(report["oracle_failures"], 3)
+        self.assertEqual(by_id["PERF-001"]["verdict"], "INCOMPLETE")
+        self.assertFalse(by_id["PERF-001"]["timing_credit_allowed"])
+        self.assertIsNone(by_id["PERF-001"]["threshold_ok"])
+        self.assertEqual(by_id["PERF-002"]["verdict"], "INCOMPLETE")
+        self.assertFalse(by_id["PERF-002"]["timing_credit_allowed"])
+        self.assertEqual(by_id["PERF-008"]["verdict"], "ORACLE_FAIL")
+        self.assertFalse(by_id["PERF-008"]["timing_credit_allowed"])
+        self.assertEqual(by_id["PERF-007"]["verdict"], "PASS")
+        self.assertTrue(by_id["PERF-007"]["timing_credit_allowed"])
+
+        # NDJSON rows preserve timing_credit_allowed and evidence_class distinctly.
+        ndjson_by_id = {json.loads(line)["row_id"]: json.loads(line) for line in ndjson.splitlines()}
+        self.assertFalse(ndjson_by_id["PERF-001"]["timing_credit_allowed"])
+        self.assertTrue(ndjson_by_id["PERF-007"]["timing_credit_allowed"])
+        self.assertEqual(ndjson_by_id["PERF-007"]["evidence_class"], "benchmark_qualified")
+
+        # Printed report MUST withhold timing claims for every failed/incomplete row.
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            pt.print_report(report)
+        rendered = buf.getvalue()
+        for row_id in ("PERF-001", "PERF-002", "PERF-008"):
+            line = next(ln for ln in rendered.splitlines() if f"  {row_id} " in ln)
+            self.assertIn("timing=WITHHELD(no_credit)", line)
+            self.assertNotIn("p50=", line)
+        p7_line = next(ln for ln in rendered.splitlines() if "  PERF-007 " in ln)
+        self.assertIn("p50=", p7_line)
+
+    def test_single_field_same_length_mutations_across_perf001_007_008(self) -> None:
+        # PERF-001: swapped refs preserving exact ref count and hex length.
+        oid_a, oid_b = "1" * 40, "2" * 40
+        src_raw = f"HEAD\t{oid_a}\trefs/heads/main\nrefs/heads/main\t{oid_a}\t\nrefs/tags/v1\t{oid_b}\t\n"
+        adv_ok = f"ref: refs/heads/main\tHEAD\n{oid_a}\tHEAD\n{oid_a}\trefs/heads/main\n{oid_b}\trefs/tags/v1\n"
+        clone_ok = (
+            f"HEAD\t{oid_a}\trefs/heads/main\n"
+            f"refs/heads/main\t{oid_a}\t\n"
+            f"refs/remotes/origin/HEAD\t{oid_a}\trefs/remotes/origin/main\n"
+            f"refs/remotes/origin/main\t{oid_a}\t\n"
+            f"refs/tags/v1\t{oid_b}\t\n"
+        )
+        adv_swapped = f"ref: refs/heads/main\tHEAD\n{oid_b}\tHEAD\n{oid_b}\trefs/heads/main\n{oid_a}\trefs/tags/v1\n"
+        clone_swapped = (
+            f"HEAD\t{oid_b}\trefs/heads/main\n"
+            f"refs/heads/main\t{oid_b}\t\n"
+            f"refs/remotes/origin/HEAD\t{oid_b}\trefs/remotes/origin/main\n"
+            f"refs/remotes/origin/main\t{oid_b}\t\n"
+            f"refs/tags/v1\t{oid_a}\t\n"
+        )
+        self.assertEqual(
+            pt.verify_perf001_ref_parity(src_raw, adv_ok, clone_ok, {oid_a, oid_b}, {oid_a, oid_b}, oid_width=40, local_head_oid=oid_a),
+            [],
+        )
+        self.assertTrue(
+            pt.verify_perf001_ref_parity(src_raw, adv_swapped, clone_swapped, {oid_a, oid_b}, {oid_a, oid_b}, oid_width=40, local_head_oid=oid_b)
+        )
+
+        # PERF-007: same-count reordered issue pages preserving exact length + unrelated exit-2 refusal on limit 101.
+        tenant_id, repo_id = "11" * 16, "22" * 16
+        expected_issues = [
+            {"number": 1, "version": 1, "state": "open", "title": "issue-001"},
+            {"number": 2, "version": 1, "state": "open", "title": "issue-002"},
+        ]
+        reordered_issues = list(reversed(expected_issues))
+        base_env = {
+            "type": "issue_page",
+            "schema_version": 1,
+            "scope": "repository_issues",
+            "tenant_id": tenant_id,
+            "repository_id": repo_id,
+            "object_format": "sha1",
+            "after": 0,
+            "limit": 100,
+            "count": 2,
+            "has_more": False,
+            "next_after": None,
+            "node_closed": True,
+        }
+        self.assertEqual(
+            pt.verify_perf007_issue_page(
+                {**base_env, "issues": expected_issues},
+                expected_issues,
+                tenant_id=tenant_id,
+                repo_id=repo_id,
+                object_format="sha1",
+            ),
+            [],
+        )
+        self.assertTrue(
+            pt.verify_perf007_issue_page(
+                {**base_env, "issues": reordered_issues},
+                expected_issues,
+                tenant_id=tenant_id,
+                repo_id=repo_id,
+                object_format="sha1",
+            )
+        )
+        self.assertEqual(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: --limit must be 1..100"), [])
+        self.assertTrue(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: storage root not found"))
+
+
 if __name__ == "__main__":
     unittest.main()

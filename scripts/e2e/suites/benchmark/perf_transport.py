@@ -291,46 +291,90 @@ def fetch_counts(body: bytes | bytearray) -> dict:
 
     Count the pack on channel 1 before client unpacking. Packet headers,
     delimiters, channel selectors and progress are separate from pack data.
-    Git still verifies the actual pack and installed history.
+    Rejects non-canonical pkt-line framing, duplicate ACK/section packets,
+    empty channel-1 frames, and malformed pack headers. Git still verifies the
+    actual pack and installed history.
     """
-    pos = ack_count = ack_bytes = pack_bytes = 0
+    pos = ack_count = ack_bytes = pack_bytes = pack_packets = 0
     pack_header = bytearray()
     pack_hash = hashlib.sha256()
     in_pack = False
+    seen_sections: set[bytes] = set()
+    seen_acks: set[bytes] = set()
+    seen_nak = False
+    seen_ready = False
+    prev_was_delim = False
     while True:
         prefix = body[pos:pos + 4]
-        if not re.fullmatch(rb"[0-9a-fA-F]{4}", prefix):
-            raise Incomplete("missing fetch packet length or flush")
+        if not re.fullmatch(rb"[0-9a-f]{4}", prefix):
+            raise Incomplete("missing or non-canonical fetch packet length or flush")
         length = int(prefix, 16)
         pos += 4
         if length == 0:
             if pos != len(body):
                 raise Incomplete("unexpected data after fetch flush")
             break
-        if length == 1 and not in_pack:
+        if length == 1:
+            if in_pack or prev_was_delim:
+                raise Incomplete("unexpected or duplicate fetch delimiter")
+            prev_was_delim = True
             continue
+        prev_was_delim = False
         if not 5 <= length <= 65520 or pos + length - 4 > len(body):
             raise Incomplete("invalid fetch packet length")
-        packet = body[pos:pos + length - 4]
+        packet = bytes(body[pos:pos + length - 4])
         pos += len(packet)
         if in_pack:
             if packet[0] == 1:
+                if len(packet) < 2:
+                    raise Incomplete("empty sideband-1 pack packet")
+                pack_packets += 1
                 pack_bytes += len(packet) - 1
                 # Compare the exact pack across runs independently of how
                 # HTTP and sideband packets split it or interleave progress.
                 pack_hash.update(memoryview(packet)[1:])
-                pack_header.extend(packet[1:1 + 12 - len(pack_header)])
-            elif packet[0] != 2:
+                if len(pack_header) < 12:
+                    pack_header.extend(packet[1:1 + 12 - len(pack_header)])
+            elif packet[0] == 2:
+                continue
+            else:
                 raise Incomplete("unexpected fetch sideband")
         elif packet == b"packfile\n":
+            if b"packfile\n" in seen_sections:
+                raise Incomplete("duplicate packfile section header")
+            seen_sections.add(b"packfile\n")
             in_pack = True
+        elif packet in (b"acknowledgments\n", b"shallow-info\n", b"wanted-refs\n", b"packfile-uris\n"):
+            if packet in seen_sections:
+                raise Incomplete("duplicate fetch section header")
+            seen_sections.add(packet)
         elif packet.startswith(b"ACK "):
+            if packet in seen_acks:
+                raise Incomplete("duplicate ACK packet in fetch response")
+            seen_acks.add(packet)
             ack_count += 1
             ack_bytes += length
-    # Even an empty pack needs the 12-byte header and at least a SHA-1 trailer.
-    if in_pack and (pack_bytes < 32 or pack_header[:4] != b"PACK"):
-        raise Incomplete("truncated or invalid fetch pack")
+        elif packet == b"NAK\n":
+            if seen_nak:
+                raise Incomplete("duplicate NAK packet in fetch response")
+            seen_nak = True
+        elif packet == b"ready\n":
+            if seen_ready:
+                raise Incomplete("duplicate ready packet in fetch response")
+            seen_ready = True
+        elif packet.startswith((b"shallow ", b"unshallow ")):
+            continue
+        else:
+            raise Incomplete("unexpected pre-packfile fetch packet")
+    # Even an empty pack needs the 12-byte header (version 2 or 3) and at least a SHA-1 trailer.
+    if in_pack:
+        if pack_bytes < 32 or pack_header[:4] != b"PACK":
+            raise Incomplete("truncated or invalid fetch pack")
+        pack_version = int.from_bytes(pack_header[4:8], "big")
+        if pack_version not in (2, 3):
+            raise Incomplete("unsupported fetch pack version")
     return dict(ack_count=ack_count, ack_bytes=ack_bytes, pack_bytes=pack_bytes,
+                pack_packets=pack_packets,
                 pack_sha256=pack_hash.hexdigest() if in_pack else None,
                 pack_objects=int.from_bytes(pack_header[8:12], "big") if in_pack else None,
                 other_bytes=len(body) - ack_bytes - pack_bytes)
