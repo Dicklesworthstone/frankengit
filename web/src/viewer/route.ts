@@ -29,7 +29,7 @@ const KV_TTL_IMMUTABLE = 86400;
 const KV_TTL_MUTABLE = 60;
 
 type Route =
-  | { kind: "page"; page: string; immutable: boolean }
+  | { kind: "page"; page: string; immutable: boolean; retryLabel?: string }
   | { kind: "raw"; oid: string; name: string }
   | { kind: "files" }
   | { kind: "abbreviated"; prefix: string }
@@ -78,7 +78,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     }
     case "commit": {
       const oid = segs[1] ?? "";
-      if (segs.length === 2 && fullOid(chrome, oid)) return { kind: "page", page: `commit/${oid}`, immutable: true };
+      if (segs.length === 2 && fullOid(chrome, oid)) return { kind: "page", page: `commit/${oid}`, immutable: true, retryLabel: "View this commit" };
       if (segs.length === 2 && oid.length < oidLength(chrome) && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
       break;
     }
@@ -91,7 +91,8 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
           !hex || hex.length > 8192 || hex.length % 2 || /[^0-9a-f]/.test(hex)) break;
       if (head === "tree-hex" && segs.length === 3) return slashed(rest + "/");
       if (head === "tree-hex" ? segs.length !== 4 || segs[3] !== "" : segs.length !== 3) break;
-      return { kind: "page", page: head + "/" + hex, immutable: false };
+      return { kind: "page", page: head + "/" + hex, immutable: false,
+        retryLabel: head === "tree-hex" ? "View latest directory" : "View latest file" };
     }
     case "tree":
     case "blob": {
@@ -107,11 +108,11 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       if (head === "tree") {
         if (!path) return slashed("");
         if (!trailing) return slashed(`${rest}/`);
-        return { kind: "page", page: `tree/${path}`, immutable: false };
+        return { kind: "page", page: `tree/${path}`, immutable: false, retryLabel: "View latest directory" };
       }
       if (!path) break;
       if (trailing) return slashed(`tree/${segs[1]}/${parts.join("/")}/`);
-      return { kind: "page", page: `blob/${path}`, immutable: false };
+      return { kind: "page", page: `blob/${path}`, immutable: false, retryLabel: "View latest file" };
     }
     case "raw": {
       const oid = segs[1] ?? "";
@@ -135,7 +136,8 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       }
       const number = segs[1] ?? "";
       if (segs.length === 2 && /^[1-9][0-9]{0,15}$/.test(number) && Number.isSafeInteger(Number(number))) {
-        return { kind: "page", page: `${head}/${number}`, immutable: false };
+        return { kind: "page", page: `${head}/${number}`, immutable: false,
+          retryLabel: `View ${head === "issues" ? "issue" : "pull request"} #${number}` };
       }
       break;
     }
@@ -271,19 +273,25 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
 
   // Check the displayed source before reading even a directory shard. The outer visibility
   // check still applies to conflicts, including when a repository just became private.
+  const route = parse(suffix.slice(1), url.searchParams, chrome, base);
   const pins = url.searchParams.getAll("fg_source");
   if (pins.length && (pins.length !== 1 || pins[0] !== chrome.source)) {
-    if (suffix === "/_files.json") {
+    if (route.kind === "files") {
       return respond(request, JSON.stringify({ error: "source_changed" }), 409, { "content-type": "application/json", "x-content-type-options": "nosniff" });
     }
-    const tab = suffix === "/issues/" ? "issues" : suffix === "/pulls/" ? "pulls" : suffix === "/commits/" ? "commits" : "code";
+    const tab = suffix.startsWith("/issues/") ? "issues" : suffix.startsWith("/pulls/") ? "pulls"
+      : suffix === "/commits/" || suffix.startsWith("/commit/") ? "commits" : "code";
     const closed = (tab === "issues" || tab === "pulls") && url.searchParams.get("state") === "closed";
     const restart = tab === "code" ? base + "/" : `${base}/${tab}/${closed ? "?state=closed" : ""}`;
     const title = "Repository changed";
-    const fragment = `<div class="box"><div class="note"><h1 class="h2">${title}</h1><p>This link belongs to a different version of the repository.</p><p><a class="btn" href="${restart}">${tab === "code" ? "Browse latest files" : "Start at page one"}</a></p></div></div>`;
+    // Reuse only a validated local path. Drop all query fields and never
+    // re-resolve an abbreviated ID that could now name a different commit.
+    const retry = route.kind === "page" && route.retryLabel
+      ? `<a class="btn primary" href="${esc(base + suffix)}">${esc(route.retryLabel)}</a>` : "";
+    const fragment = `<div class="box"><div class="note"><h1 class="h2">${title}</h1><p>This link belongs to a different version of the repository.</p>
+      <p class="selection-actions">${retry}<a class="btn" href="${restart}">${tab === "code" ? "Browse latest files" : "Start at page one"}</a></p></div></div>`;
     return respond(request, page({ chrome, title, tab, fragment }), 409, htmlHeaders("no-store"));
   }
-  const route = parse(suffix.slice(1), url.searchParams, chrome, base);
   switch (route.kind) {
     case "redirect":
       return redirect(new URL(route.to + url.search, url).href, 308);
@@ -305,7 +313,11 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
         if (value) ids = JSON.parse(new TextDecoder().decode(value));
       }
       const hits = Array.isArray(ids) ? ids.filter((id) => fullOid(chrome, id) && id.startsWith(route.prefix)) : [];
-      if (hits.length === 1) return redirect(new URL(`${base}/commit/${hits[0]}`, url).href, 302);
+      if (hits.length === 1) {
+        const target = new URL(`${base}/commit/${hits[0]}`, url);
+        if (pins.length) target.searchParams.set("fg_source", chrome.source);
+        return redirect(target.href, 302);
+      }
       return missing(
         request,
         chrome,

@@ -19,7 +19,7 @@ registerHooks({
 const { viewer } = await import('../../web/src/viewer/route.ts');
 const { configuredRepository, readPublicRepositoryVisibility, repositoryUnavailable } = await import('../../web/src/visibility.ts');
 const { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } = await import('../../web/src/viewer/keys.ts');
-const { CSS_PATH } = await import('../../web/src/viewer/shell.ts');
+const { CSS_PATH, selectionHref } = await import('../../web/src/viewer/shell.ts');
 
 const ID = '1234567890abcdef1234567890abcdef';
 const ROUTE = `/${ID}.git`;
@@ -154,6 +154,74 @@ test('file searches and page continuations require the displayed source and curr
   assert.equal(state.visibility, 'private');
   assert.deepEqual(await result(await request(files + source)), denied);
   assert.equal(state.reads, reads);
+});
+
+test('one stored selection follows its serving frame while direct links and other repositories stay unchanged', async t => {
+  const { chrome, request, values } = await fixture(t);
+  const path = "/forge/demo/blob/main/O'Brien%20%23%3F";
+  const direct = '<a href="/forge/demo/issues/3">Bookmark</a>';
+  const foreign = '<a href="/forge/other/issues/1" data-fg-select>Other</a>';
+  const quoted = '&lt;a href=&quot;/forge/demo/issues/3&quot; data-fg-select&gt;';
+  const fragment = `<a ${selectionHref(path)}>File</a>${direct}${foreign}${quoted}`;
+  values.set(await pageKey(SCOPE, ''), { value: bytes(fragment), metadata: { t: 'Code', b: 'code' } });
+  for (const snapshot of ['initial', 'changed-discussion']) {
+    chrome.snapshot = snapshot;
+    const pin = await navigationSource(SCOPE, chrome);
+    const body = await (await request()).text();
+    assert.ok(body.includes(`href="/forge/demo/blob/main/O&#39;Brien%20%23%3F?fg_source=${pin}">File</a>`));
+    assert.ok(body.includes(direct + foreign + quoted));
+  }
+});
+
+test('short commit redirects preserve a validated source through the second request', async t => {
+  const { request, chrome, state } = await fixture(t);
+  const path = '/forge/demo/commit/';
+  const source = await navigationSource(SCOPE, chrome);
+  const pin = '?fg_source=' + source;
+  const short = path + 'aaaa' + pin;
+  for (const method of ['GET', 'HEAD']) {
+    const redirect = await request(short + '&unused=1', { method });
+    assert.equal(redirect.status, 302);
+    assert.equal(redirect.headers.get('location'), 'https://frankengit.com' + path + OID + pin);
+    assert.equal((await request(path + OID + pin, { method })).status, 200);
+  }
+  chrome.snapshot = 'later';
+  const { probes, reads } = state;
+  for (const url of [short, short + '&fg_source=' + source, path + OID + pin]) {
+    const conflict = await request(url);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.headers.get('location'), null);
+    assert.doesNotMatch(await conflict.text(), /Persisted commit content/);
+  }
+  assert.equal(state.probes - probes, 6);
+  assert.equal(state.reads - reads, 3);
+  assert.equal((await request(path + 'aaaa')).headers.get('location'), 'https://frankengit.com' + path + OID);
+});
+
+test('stale selections offer an explicit local retry, with no stale payload or forwarded query', async t => {
+  const { chrome, request, state } = await fixture(t);
+  const pin = '?fg_source=' + await navigationSource(SCOPE, chrome);
+  chrome.snapshot = 'different';
+  for (const [path, label] of [
+    ['issues/1', 'View issue #1'], ['pulls/1', 'View pull request #1'], ['tree/main/docs/', 'View latest directory'],
+    ['blob/main/a%23%26%22', 'View latest file'], ['commit/' + OID, 'View this commit'],
+  ]) {
+    const retry = '/forge/demo/' + path;
+    const { probes, reads } = state;
+    const conflict = await request(retry + pin + '&next=outside');
+    assert.equal(conflict.status, 409);
+    const html = await conflict.text();
+    assert.ok(html.includes(`href="${retry}">${label}</a>`), path);
+    assert.doesNotMatch(html, /next=outside/);
+    assert.equal(state.reads - reads, 1);
+    assert.equal(state.probes - probes, 2);
+  }
+  for (const path of ['issues/00', 'blob/old/file', 'pulls/1/extra', 'blob/main/a%2fb', 'commit/aaaa']) {
+    const html = await (await request('/forge/demo/' + path + pin)).text();
+    assert.doesNotMatch(html, /class="btn primary" href=/, path);
+  }
+  state.onFrameRead = () => { state.visibility = 'private'; };
+  assert.deepEqual(await result(await request('/forge/demo/issues/1' + pin)), await result(await request('/forge/absent/')));
 });
 
 test('public to private revocation blocks every old URL with KV intact, matching an absent repository', async t => {

@@ -225,6 +225,7 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .code tr:first-child td{padding-top:8px}.code tr:last-child td{padding-bottom:10px}
 .code tr.hl td{background:rgb(255 200 87/.09)}.code tr.hl .ln{color:var(--gold);box-shadow:inset 2px 0 var(--gold)}
 .note{padding:28px;color:var(--muted);text-align:center}
+.selection-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
 .raw-img{padding:24px;text-align:center;background:repeating-conic-gradient(#0d121b 0% 25%,#0a0e15 0% 50%) 50%/20px 20px}.raw-img img{max-width:100%;height:auto}
 /* commit list */
 .day{margin:0 0 18px}
@@ -482,6 +483,23 @@ function tabCount(tab: Tab, c: Chrome["counts"]) {
   }
 }
 
+// Keep selection links usable as ordinary URLs in a stored fragment. Bind only
+// these renderer-owned links when the Worker knows which frame selected it.
+// A discussion edit can then reuse every unchanged directory, even without JS.
+export function selectionHref(path: string) {
+  return `href="${esc(path)}" data-fg-select`;
+}
+
+function bindSelections(fragment: string, base: string, source: string) {
+  if (!fragment.includes(" data-fg-select")) return fragment;
+  // These links have no fragment. A # in the escaped attribute can be part
+  // of a character reference such as &#39; in a Git filename.
+  return fragment.replace(/ href="([^"?]+)(\?state=closed)?" data-fg-select(?=[ >])/g,
+    (match, path: string, filter?: string) => path.startsWith(base + "/")
+      ? ` href="${path}${filter ? "?state=closed&amp;" : "?"}fg_source=${source}"`
+      : match);
+}
+
 /** The complete page around one generated fragment. */
 export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragment: string; description?: string }) {
   const c = o.chrome;
@@ -503,7 +521,7 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><div class="wrap"><a class="brand" href="/"><img src="/icon.svg" alt="" width="24" height="24"><span>FrankenGit</span></a><nav class="crumbs" aria-label="Location"><span class="sep">/</span><a href="/forge/">Forge</a><span class="sep">/</span><b><a href="${base}/" style="color:inherit">${esc(c.name)}</a></b></nav><span class="grow"></span>${c.tip ? `<button type="button" class="finder-btn" data-finder aria-label="Go to file">${ICON.search}<span>Go to file</span><kbd>t</kbd></button>` : ""}</div></header>
 <div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
-<main id="main"><div class="wrap">${o.fragment}</div></main>
+<main id="main"><div class="wrap">${bindSelections(o.fragment, base, c.source)}</div></main>
 <footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${at}.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
 ${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" data-source="${c.source}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
 </body></html>`;

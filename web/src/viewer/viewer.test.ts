@@ -33,7 +33,7 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { completeKvReceipt } from "./kv";
-import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { commitList, commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, recordList, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
@@ -3495,6 +3495,29 @@ describe("native Forge Source API viewer client", () => {
         return { status: response!.status, text: await response!.text() };
       };
       const later = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      const selected = await navigationSource(scope, frame);
+      const updated = await navigationSource(scope, later);
+      expect(selected).not.toBe(updated);
+      for (const [held, pin] of [[frame, selected], [later, updated]] as const) {
+        const home = (await read(held, "")).text;
+        const targets = ["blob/main/README.md", receiptPath, "pulls/9"];
+        if (byteName) targets.push("blob-hex/main/" + byteName);
+        const rows = home + (await read(held, "pulls/")).text + (await read(held, "pulls/?state=closed")).text;
+        expect(rows).not.toContain("data-fg-select");
+        for (const path of targets) {
+          const href = path + "?fg_source=" + pin;
+          expect(rows).toContain(`href="/forge/demo/${href}"`);
+          expect((await read(held, href)).status).toBe(200);
+          expect((await read(held === frame ? later : frame, href)).status).toBe(409);
+        }
+        for (const kind of ["issues", "pulls"]) {
+          const list = (await read(held, kind + "/")).text;
+          expect(list).toContain(`href="/forge/demo/${kind}/?state=closed&amp;fg_source=${pin}"`);
+          expect(list).toContain(`href="/forge/demo/${kind}/?fg_source=${pin}"`);
+        }
+      }
+      expect((await read(later, "issues/")).text).toContain(`href="/forge/demo/issues/7?fg_source=${updated}"`);
+      expect((await read(frame, "issues/7?fg_source=" + updated)).status).toBe(409);
       expect((await read(later, "commit/" + tipOid)).status).toBe(200);
       expect((await read(later, "pulls/9")).text).toContain("patch.png");
       expect(comparisonForm?.get("expected_head")).toBe(snap);
@@ -4355,6 +4378,12 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       expect(await read("blob-hex/main/ff")).toEqual(denied);
       expect((await read("_files.json")).body).toBe('["a.txt"]');
       expect((await read("commit/aaaa")).location).toBe("https://example.invalid/forge/demo/commit/" + oid);
+      expect((await read("commit/aaaa?fg_source=" + source)).location).toBe("https://example.invalid/forge/demo/commit/" + oid + "?fg_source=" + source);
+      for (const path of ["tree-hex/main/80/", "blob-hex/main/ff", "blob/main/ff"]) {
+        const stale = await read(path + "?fg_source=" + "0".repeat(64));
+        expect(stale.status).toBe(409);
+        expect(stale.body).toContain(`href="/forge/demo/${path}">View latest `);
+      }
       for (const width of [39, 40, 41, 63]) {
         const abbreviated = await read("commit/" + oid.slice(0, width));
         expect(abbreviated.status, String(width)).toBe(302);

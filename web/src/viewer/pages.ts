@@ -22,7 +22,7 @@ import {
   markdown,
   plural,
 } from "./render";
-import { ICON, type Tab } from "./shell";
+import { ICON, selectionHref, type Tab } from "./shell";
 
 export interface Fragment {
   title: string;
@@ -239,16 +239,16 @@ function fileTable(r: Repo, dir: string) {
   const rows: string[] = [];
   if (dir) {
     const up = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
-    rows.push(`<tr class="up"><td class="n" colspan="3"><a href="${treeUrl(r, up)}" aria-label="Parent directory">${ICON.dir}<span>..</span></a></td></tr>`);
+    rows.push(`<tr class="up"><td class="n" colspan="3"><a ${selectionHref(treeUrl(r, up))} aria-label="Parent directory">${ICON.dir}<span>..</span></a></td></tr>`);
   }
   for (const e of r.children.get(dir) ?? []) {
     const name = componentHtml(e.path.slice(dir ? dir.length + 1 : 0));
     const oid = r.last.get(e.path);
     const c = oid ? r.commits.get(oid) : undefined;
     let link: string;
-    if (e.type === "tree") link = `<a href="${treeUrl(r, e.path)}">${ICON.dir.replace("<svg", '<svg class="d"')}<span>${name}</span></a>`;
+    if (e.type === "tree") link = `<a ${selectionHref(treeUrl(r, e.path))}>${ICON.dir.replace("<svg", '<svg class="d"')}<span>${name}</span></a>`;
     else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${name} @ ${short(e.oid)}</span></span>`;
-    else link = `<a href="${blobUrl(r, e.path)}">${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
+    else link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
     const msg = c ? `<a href="${r.base}/commit/${c.oid}" title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
@@ -265,7 +265,7 @@ function readmeOf(r: Repo, dir: string) {
 export function documentBox(r: Repo, entry: TreeEntry, text: string, heading: string) {
   const dir = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
   const body = /\.(md|markdown|mdown)$/i.test(entry.path) ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>` : `<div class="md"><pre>${escape(text)}</pre></div>`;
-  return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a href="${blobUrl(r, entry.path)}" class="who">${escape(heading)}</a></div>${body}</section>`;
+  return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a ${selectionHref(blobUrl(r, entry.path))} class="who">${escape(heading)}</a></div>${body}</section>`;
 }
 
 /* ---------------------------------------------------------------- languages */
@@ -708,7 +708,7 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
   const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
   const noun = kind === "issues" ? "issue" : "pull request";
-  const seg = `<div class="seg" role="tablist"><a href="${r.base}/${kind}/"${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a href="${r.base}/${kind}/?state=closed"${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
+  const seg = `<div class="seg" role="tablist"><a ${selectionHref(`${r.base}/${kind}/`)}${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a ${selectionHref(`${r.base}/${kind}/?state=closed`)}${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
   const rows = shown
     .map((it) => {
       const who = opener(it.principal, it.prov);
@@ -717,7 +717,7 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
       const comments = it.comments ? `<span class="side meta" title="${plural(it.comments, "comment")}">${ICON.comment}${grouped(it.comments)}</span>` : "";
       const attribution = it.mergeOnly ? "Merged without a pull request" :
         `#${it.number} opened${when ? ` ${date(when)}` : ""} by ${who.html}${it.prov ? ` · <span class="imported">imported from GitHub</span>` : ""}`;
-      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" href="${r.base}/${kind}/${it.number}">${escape(it.title)}</a> ${labels}<div class="sub">${attribution}</div></div>${comments}</li>`;
+      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" ${selectionHref(`${r.base}/${kind}/${it.number}`)}>${escape(it.title)}</a> ${labels}<div class="sub">${attribution}</div></div>${comments}</li>`;
     })
     .join("");
   const empty = `<div class="box"><p class="note">${state === "open" ? `No open ${noun}s.` : `No closed ${noun}s.`}${kind === "pulls" && !counts.open && !counts.closed ? " This repository has no pull requests on the forge yet." : ""}</p></div>`;
