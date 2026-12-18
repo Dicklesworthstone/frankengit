@@ -6,9 +6,11 @@ use fgit_agent::native_tasks::{
     NativeTaskRefusal, NativeTaskSituation, NativeTaskStore, SITUATION_PROFILE,
 };
 use fgit_agent::{EffectResolutionAction, RunReconciliationReadiness, RunReconciliationReport};
+use fgit_node::agent_situation::{AgentSituationCollectionRequest, AgentSituationDisclosurePolicy};
 use fgit_node::{NodeRequestContext, OneNode};
 use fgit_resource::ResourceVector;
 use fgit_schema::json::{Value, number, object, text};
+use fgit_types::RefName;
 
 pub(super) fn collect(
     node: &OneNode,
@@ -64,6 +66,47 @@ pub(super) fn collect(
     report.observe(observed.view(), false);
     report.put("situation", receipt(&observed));
     report.put("situation_readiness", text(observed.readiness().label()));
+    // Collect live 10-component generation-bound situation from real node
+    // product sources (`OneNode::collect_agent_situation_in`), without
+    // disturbing the locked task-store observation above.
+    if let Ok(target_ref) = RefName::try_new(b"refs/heads/main") {
+        let mut live_req = AgentSituationCollectionRequest::new(
+            &run,
+            observed.receipt().observed_at(),
+            target_ref,
+        );
+        live_req.principal = Some(options.sponsor);
+        live_req.disclosure = AgentSituationDisclosurePolicy::full_authorized();
+        if let Ok(live) = node
+            .runtime()
+            .block_on(node.collect_agent_situation_in(request, &live_req))
+        {
+            report.put(
+                "live_node_situation",
+                object([
+                    (
+                        "situation_id",
+                        text(hex(live.receipt.situation_id().as_bytes())),
+                    ),
+                    (
+                        "observed_component_count",
+                        number(live.receipt.observed_component_count() as u64),
+                    ),
+                    (
+                        "omitted_component_count",
+                        number(live.receipt.omitted_component_count() as u64),
+                    ),
+                    (
+                        "pinned_commit_oid",
+                        live.pinned_commit_oid
+                            .map(|oid| text(oid.to_string()))
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("log_line_json", text(live.to_json_log_line())),
+                ]),
+            );
+        }
+    }
     report.put("work_eligibility", text("not_observed"));
     report.put("control_pulse", Value::Null);
     report.put("fresh_claim_authorized", Value::Bool(false));

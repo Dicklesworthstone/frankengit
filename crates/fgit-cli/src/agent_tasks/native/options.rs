@@ -92,6 +92,15 @@ pub(super) enum Action {
         publication: PublicationRequest,
     },
     RecoverPublication(PublicationRequest),
+    ExecuteEcc {
+        spec: PathBuf,
+        patch: PathBuf,
+        journal_dir: PathBuf,
+    },
+    RecoverEcc {
+        journal_dir: PathBuf,
+        settle_ack: bool,
+    },
     Release {
         original: OriginalRequest,
         disposition: TaskReleaseDisposition,
@@ -122,6 +131,8 @@ impl Action {
             Self::RecoverCheck { .. } => "recover-check",
             Self::PublishPatch { .. } => "publish-patch",
             Self::RecoverPublication(_) => "recover-publication",
+            Self::ExecuteEcc { .. } => "execute-ecc",
+            Self::RecoverEcc { .. } => "recover-ecc",
             Self::Release { .. } => "release",
             Self::RecoverRelease { .. } => "recover-release",
         }
@@ -173,6 +184,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let specific = specific(operation)?;
     let mut flags = BTreeMap::new();
     let mut trusted = false;
+    let mut settle_ack = false;
     let mut at = 5;
     while let Some(flag) = args.get(at) {
         at += 1;
@@ -181,6 +193,18 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 return Err("duplicate --trusted-local".into());
             }
             trusted = true;
+            continue;
+        }
+        if flag == "--settle-ack" {
+            if operation != "recover-ecc" {
+                return Err(format!(
+                    "unsupported option for native task {operation}: {flag}"
+                ));
+            }
+            if settle_ack {
+                return Err("duplicate --settle-ack".into());
+            }
+            settle_ack = true;
             continue;
         }
         if ![
@@ -391,6 +415,15 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             publication: publication()?,
         },
         "recover-publication" => Action::RecoverPublication(publication()?),
+        "execute-ecc" => Action::ExecuteEcc {
+            spec: absolute(required("--execution-spec")?, "execution specification")?,
+            patch: absolute(required("--patch-file")?, "patch input")?,
+            journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
+        },
+        "recover-ecc" => Action::RecoverEcc {
+            journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
+            settle_ack,
+        },
         "release" | "recover-release" => {
             let original = original()?;
             let disposition = match required("--disposition")? {
@@ -557,6 +590,8 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-publication-spec",
             "--publication-approval-root",
         ]),
+        "execute-ecc" => Ok(&["--execution-spec", "--patch-file", "--journal-dir"]),
+        "recover-ecc" => Ok(&["--journal-dir"]),
         "release" | "recover-release" => Ok(&[
             "--request-file",
             "--expected-request",

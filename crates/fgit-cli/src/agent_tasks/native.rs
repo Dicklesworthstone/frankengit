@@ -1,5 +1,6 @@
 //! Durable native task custody, original recovery and separately approved checks.
 mod context;
+mod execution;
 pub(super) mod files;
 mod options;
 mod output;
@@ -75,6 +76,9 @@ Operations:
     --expected-publication-spec HEX --publication-approval-root HEX
   recover-publication --publication-spec <absolute-private-json-file>
     --expected-publication-spec HEX --publication-approval-root HEX
+  execute-ecc --execution-spec <absolute-private-json-file>
+    --patch-file <absolute-patch-file> --journal-dir <absolute-private-directory>
+  recover-ecc --journal-dir <absolute-private-directory> [--settle-ack]
 
 The existing task directory and the request-file parent must be private (0700).
 The definition contains exactly name, objective, acceptance, paths, and checks.
@@ -176,9 +180,12 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
             .with_expected_repository_incarnation(options.incarnation),
     )
     .map_err(|error| error.to_string())?;
-    // Only the explicitly submitting operation enables native receive intake.
+    // Only the explicitly submitting operations enable native receive intake.
     // Passive recovery opens the existing node without bringing it into service.
-    let publication_activation_error = if matches!(&options.action, Action::PublishPatch { .. }) {
+    let publication_activation_error = if matches!(
+        &options.action,
+        Action::PublishPatch { .. } | Action::ExecuteEcc { .. }
+    ) {
         node.bring_into_service_at_current_head()
             .map(|_| ())
             .err()
@@ -276,7 +283,7 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
 }
 
 fn command_lifetime(action: &Action, command_limit: Duration) -> Duration {
-    let ceiling = if matches!(action, Action::CheckPatch(_)) {
+    let ceiling = if matches!(action, Action::CheckPatch(_) | Action::ExecuteEcc { .. }) {
         Duration::from_secs(3600)
     } else {
         Duration::from_secs(30)
@@ -681,6 +688,36 @@ fn perform(
         }
         Action::RecoverPublication(publication) => {
             patch::recover_publication(node, request, clock, options, publication, report)?;
+        }
+        Action::ExecuteEcc {
+            spec,
+            patch,
+            journal_dir,
+        } => {
+            execution::execute(
+                node,
+                request,
+                clock,
+                options,
+                spec,
+                patch,
+                journal_dir,
+                report,
+            )?;
+        }
+        Action::RecoverEcc {
+            journal_dir,
+            settle_ack,
+        } => {
+            execution::recover(
+                node,
+                request,
+                clock,
+                options,
+                journal_dir,
+                *settle_ack,
+                report,
+            )?;
         }
         Action::Release {
             original,

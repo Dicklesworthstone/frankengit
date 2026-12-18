@@ -50,8 +50,19 @@ pub use principal_deprovision::{
 };
 mod admission_authentication;
 pub mod agent_credentials;
+pub mod agent_execution;
 pub mod agent_journal;
 pub mod agent_publication;
+pub use agent_execution::{
+    AGENT_EXECUTION_ENVELOPE_MAGIC, AGENT_EXECUTION_ENVELOPE_VERSION_MAJOR,
+    AGENT_EXECUTION_ENVELOPE_VERSION_MINOR, AGENT_EXECUTION_LOG_SCHEMA, AGENT_EXECUTION_PROFILE,
+    AgentCheckStrategy, AgentExecutionEnvelope, AgentExecutionLog, AgentExecutionReceipt,
+    AgentExecutionRefusal, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
+    EXECUTION_ENVELOPE_FILENAME, ExecutedCheckEvidence, MAX_EXECUTION_ENVELOPE_BYTES,
+    MAX_UNTRUSTED_INSTRUCTION_BYTES, ModelHarnessProvenance, PreparedAgentExecution,
+    RecoveredAgentExecution, decode_execution_envelope, encode_execution_envelope,
+    migrate_execution_envelope_to_current, validate_untrusted_instruction_text,
+};
 pub mod agent_situation;
 pub use agent_situation::{
     AGENT_SITUATION_COLLECTOR_PROFILE, AGENT_SITUATION_LOG_SCHEMA, ActivePeerRecord,

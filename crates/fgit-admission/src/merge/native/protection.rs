@@ -1659,10 +1659,10 @@ where
     if after.root_layout != before.root_layout
         || after.object_format != before.object_format
         || after.repository_incarnation_id != before.repository_incarnation_id
-        || after.policy_root == before.policy_root
     {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
     }
+    let hidden_policy_changed = after.policy_root != before.policy_root;
     if let Some(policy_root) = after.policy_root {
         let policy_body =
             fgit_authority::read_hidden_ref_policy_async(store, cx, &policy_root).await?;
@@ -1677,7 +1677,11 @@ where
         before.capability_revocation_root,
         after.capability_revocation_root,
     ) {
-        (None, None) => {}
+        (None, None) => {
+            if !hidden_policy_changed {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+        }
         (Some(before_gen_root), Some(after_gen_root)) => {
             let before_gen = fgit_authority::read_capability_revocation_generation_by_id_async(
                 store,
@@ -1693,13 +1697,26 @@ where
             )
             .await
             .map_err(AdmissionError::from)?;
+            let before_ids = before_gen.body().revoked_capability_ids();
+            let after_ids = after_gen.body().revoked_capability_ids();
+            let revocation_set_valid = if hidden_policy_changed {
+                after_ids == before_ids
+            } else {
+                // Pure capability-revocation epoch advance: strictly monotonic
+                // (never drops an earlier revocation) and adds at least one new
+                // revoked capability ID.
+                after_ids.len() > before_ids.len()
+                    && after_ids.windows(2).all(|pair| pair[0] < pair[1])
+                    && before_ids
+                        .iter()
+                        .all(|id| after_ids.binary_search(id).is_ok())
+            };
             if after_gen.body().tenant_id() != before_gen.body().tenant_id()
                 || after_gen.body().repository_id() != predecessor.body().repository_id
                 || after_gen.body().repository_incarnation_id() != before.repository_incarnation_id
                 || after_gen.body().policy_epoch() != successor.policy_epoch
                 || after_gen.body().predecessor_generation_id() != Some(before_gen.generation_id())
-                || after_gen.body().revoked_capability_ids()
-                    != before_gen.body().revoked_capability_ids()
+                || !revocation_set_valid
                 || after_gen.body().evidence_root() != record.forge_event_batch_root
             {
                 return Err(unavailable(RefusalCode::EvidenceInvalid));
