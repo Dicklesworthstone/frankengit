@@ -1419,13 +1419,20 @@ fn smart_http_graph_views_enforces_sponsored_agent_scope_and_private_repo_sponso
 }
 
 #[test]
-fn graph_views_enforce_explicit_private_access_without_ownership_record() {
+fn graph_views_enforce_private_access_ownership_precondition_and_collaborator_revocation() {
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
     use fgit_forge::event::repository_access::{
         CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand,
         RepositoryVisibility,
     };
+    use fgit_forge::event::repository_ownership::{
+        RepositoryOwnershipAction, RepositoryOwnershipCommand,
+    };
+    use fgit_types::RefusalCode;
 
-    let temp = TempDir::new("access-only-private");
+    let temp = TempDir::new("access-private-collab");
     let repo_root = temp.path().join("repo");
     let node = init_serving_node(
         &repo_root,
@@ -1445,14 +1452,81 @@ fn graph_views_enforce_explicit_private_access_without_ownership_record() {
         ))
         .expect("import git repo");
 
-    // Admit canonical `Private` RepositoryAccess + Read collaborator BOB WITHOUT
-    // any `RepositoryOwnership` record (`owner == None`, `access == Some(Private)`).
+    // 1. Canonical admission refuses `RepositoryAccess` when no `RepositoryOwnership` exists.
     let req = node.request_context();
+    let (_, t_no_owner) = node
+        .runtime()
+        .block_on(node.admit_repository_access_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-without-owner"),
+            &RepositoryAccessCommand {
+                repository_id: REPO_MAIN,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryAccessAction::SetVisibility {
+                    visibility: RepositoryVisibility::Private,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("access admission without ownership evaluates cleanly");
+    assert!(matches!(
+        t_no_owner.outcome,
+        DecisionOutcome::Refused {
+            code: RefusalCode::EvidenceInvalid,
+            ..
+        }
+    ));
+
+    // 2. Admit canonical owner account, ownership, Private visibility, and Read collaborator BOB.
+    let (_, t_acct) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-owner-acct"),
+            &AccountCommand {
+                number: AccountNumber::try_new(1).expect("acct 1"),
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: ADMIN,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "gv-private-owner".to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create owner account");
+    assert!(matches!(t_acct.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, t_own) = node
+        .runtime()
+        .block_on(
+            node.admit_repository_ownership_durable_in(
+                &req,
+                &op_session(ADMIN, "gv-access-own"),
+                &RepositoryOwnershipCommand {
+                    repository_id: REPO_MAIN,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: RepositoryOwnershipAction::Assign {
+                        owner_account: AccountNumber::try_new(1).expect("acct 1"),
+                        owner_principal: ADMIN,
+                        route: std::str::from_utf8(node.git_daemon_repository_path().as_bytes())
+                            .expect("utf8 route")
+                            .to_owned(),
+                    },
+                },
+                AdmissionLimits::default(),
+            ),
+        )
+        .expect("assign ownership");
+    assert!(matches!(t_own.outcome, DecisionOutcome::Committed { .. }));
+
     let (_, t_vis) = node
         .runtime()
         .block_on(node.admit_repository_access_durable_in(
             &req,
-            &op_session(ADMIN, "gv-access-only-private"),
+            &op_session(ADMIN, "gv-access-set-private"),
             &RepositoryAccessCommand {
                 repository_id: REPO_MAIN,
                 expected_version: ExpectedVersion::NewStream,
@@ -1469,7 +1543,7 @@ fn graph_views_enforce_explicit_private_access_without_ownership_record() {
         .runtime()
         .block_on(node.admit_repository_access_durable_in(
             &req,
-            &op_session(ADMIN, "gv-access-only-grant-bob"),
+            &op_session(ADMIN, "gv-access-grant-bob"),
             &RepositoryAccessCommand {
                 repository_id: REPO_MAIN,
                 expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
@@ -1484,8 +1558,8 @@ fn graph_views_enforce_explicit_private_access_without_ownership_record() {
         .expect("grant bob collaborator");
     assert!(matches!(t_bob.outcome, DecisionOutcome::Committed { .. }));
 
-    // Anonymous and outsider MUST fail closed with Unauthorized across all 8 views,
-    // while explicit Read collaborator BOB succeeds.
+    // 3. Anonymous and outsider fail closed with Unauthorized across all views,
+    // while owner ADMIN and explicit Read collaborator BOB succeed.
     for view in GraphViewKind::ALL {
         assert!(
             matches!(
@@ -1493,7 +1567,7 @@ fn graph_views_enforce_explicit_private_access_without_ownership_record() {
                     .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, None))),
                 Err(GraphViewRefusal::Unauthorized)
             ),
-            "{view:?} must refuse anonymous caller on access-only Private repo"
+            "{view:?} must refuse anonymous caller on Private repo"
         );
         assert!(
             matches!(
@@ -1502,13 +1576,56 @@ fn graph_views_enforce_explicit_private_access_without_ownership_record() {
                 ),
                 Err(GraphViewRefusal::Unauthorized)
             ),
-            "{view:?} must refuse outsider on access-only Private repo"
+            "{view:?} must refuse outsider on Private repo"
         );
+        let owner_ok = node
+            .runtime()
+            .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(ADMIN))))
+            .expect("owner permitted twin must succeed");
+        assert!(owner_ok.authority_grant_forbidden);
         let ok = node
             .runtime()
             .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(BOB))))
             .expect("explicit Read collaborator permitted twin must succeed");
         assert!(ok.authority_grant_forbidden);
+    }
+
+    // 4. Revoking BOB immediately restores Unauthorized across all views while ADMIN still reads.
+    let (_, t_rev) = node
+        .runtime()
+        .block_on(node.admit_repository_access_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-revoke-bob"),
+            &RepositoryAccessCommand {
+                repository_id: REPO_MAIN,
+                expected_version: ExpectedVersion::Exactly(
+                    AggregateVersion::try_new(2).expect("v2"),
+                ),
+                action: RepositoryAccessAction::RevokeCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: BOB,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("revoke bob collaborator");
+    assert!(matches!(t_rev.outcome, DecisionOutcome::Committed { .. }));
+
+    for view in GraphViewKind::ALL {
+        assert!(
+            matches!(
+                node.runtime().block_on(
+                    node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(BOB)))
+                ),
+                Err(GraphViewRefusal::Unauthorized)
+            ),
+            "{view:?} must refuse revoked collaborator BOB"
+        );
+        let owner_ok = node
+            .runtime()
+            .block_on(node.read_graph_view_in(&req, &GraphViewRequest::new(view, Some(ADMIN))))
+            .expect("owner must still succeed after collaborator revocation");
+        assert!(owner_ok.authority_grant_forbidden);
     }
 
     drop(req);
