@@ -190,6 +190,7 @@ pub use crate::adaptive_retry::{
     DEFAULT_MIN_SUPPORT_OBSERVATIONS, FALLBACK_BACKOFF_BASE_MS, FALLBACK_BACKOFF_CEILING_MS,
     FALLBACK_POLICY_SLUG, MAX_EPOCH_HISTORY, METRIC_SLUG, POPULATION_SLUG, SELECTION_SLUG,
     SharedAdaptiveRetryController, TOOLCHAIN_FINGERPRINT_PREIMAGE, forbidden_targets,
+    pinned_toolchain_channel, toolchain_fingerprint_preimage,
 };
 pub use crate::body_cache::BodyCacheStats;
 pub use crate::classify::{classify_franken_error, is_retryable_engine_error};

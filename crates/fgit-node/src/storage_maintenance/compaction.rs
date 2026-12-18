@@ -72,21 +72,36 @@ const BUILD_SOURCE_REV: &str = match option_env!("RCH_BUILD_SOURCE") {
     None => "workspace-local",
 };
 
+/// Returns the authoritative dated nightly toolchain channel pinned in
+/// `rust-toolchain.toml` (never a hardcoded date literal).
+#[must_use]
+pub fn pinned_toolchain_channel() -> &'static str {
+    RUST_TOOLCHAIN_TOML
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .find_map(|line| {
+            let rest = line.strip_prefix("channel")?.trim_start();
+            let rest = rest.strip_prefix('=')?.trim();
+            let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+            let date = inner.strip_prefix("nightly-")?;
+            let bytes = date.as_bytes();
+            let valid_shape = bytes.len() == 10
+                && bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[0..4].iter().all(u8::is_ascii_digit)
+                && bytes[5..7].iter().all(u8::is_ascii_digit)
+                && bytes[8..10].iter().all(u8::is_ascii_digit);
+            valid_shape.then_some(inner)
+        })
+        .unwrap_or("unpinned")
+}
+
 /// Derives the deterministic build/toolchain identity string for compaction
 /// provenance from the pinned `rust-toolchain.toml`, crate version, target
 /// architecture/OS, and build source revision (never a hardcoded date string).
 #[must_use]
 pub fn compaction_toolchain_identity() -> String {
-    let channel = RUST_TOOLCHAIN_TOML
-        .lines()
-        .map(str::trim)
-        .find_map(|line| {
-            let rest = line.strip_prefix("channel")?.trim();
-            let rest = rest.strip_prefix('=')?.trim();
-            let rest = rest.strip_prefix('"')?.strip_suffix('"')?;
-            (!rest.is_empty()).then_some(rest)
-        })
-        .unwrap_or("unpinned");
+    let channel = pinned_toolchain_channel();
     format!(
         "{}/{}|toolchain={channel}|target={}-{}|source={BUILD_SOURCE_REV}",
         env!("CARGO_PKG_NAME"),

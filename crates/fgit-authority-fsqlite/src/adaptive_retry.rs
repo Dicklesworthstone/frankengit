@@ -56,9 +56,54 @@ pub const FALLBACK_POLICY_SLUG: &str = "pinned-exponential-jitter-2ms-512ms-v1";
 pub const POPULATION_SLUG: &str = "authority-store-whole-txn-attempts";
 /// Canonical selection slug (binding 2).
 pub const SELECTION_SLUG: &str = "all-admitted-store-operations";
-/// Toolchain and integer-arithmetic profile preimage (binding 7).
+const RUST_TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain.toml");
+
+/// Toolchain and integer-arithmetic profile prefix (binding 7).
+///
+/// The dated nightly channel itself is never hardcoded here; see
+/// [`toolchain_fingerprint_preimage`], which combines this prefix with the
+/// authoritative pin in `rust-toolchain.toml` (`frankengit-root-doctrine-x2mv.4.84`).
 pub const TOOLCHAIN_FINGERPRINT_PREIMAGE: &[u8] =
-    b"frankengit/authority-cas-retry-toolchain/v1:nightly-2026-08-31:rustc-1.100.0-nightly-908501772-2026-08-30:integer-ppm-v1";
+    b"frankengit/authority-cas-retry-toolchain/v2:integer-ppm-v1";
+
+/// Parses the authoritative dated `nightly-YYYY-MM-DD` toolchain channel from
+/// `rust-toolchain.toml`.
+#[must_use]
+pub fn pinned_toolchain_channel() -> &'static str {
+    RUST_TOOLCHAIN_TOML
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .find_map(|line| {
+            let rest = line.strip_prefix("channel")?.trim_start();
+            let rest = rest.strip_prefix('=')?.trim();
+            let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+            let date = inner.strip_prefix("nightly-")?;
+            let bytes = date.as_bytes();
+            let valid_shape = bytes.len() == 10
+                && bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[0..4].iter().all(u8::is_ascii_digit)
+                && bytes[5..7].iter().all(u8::is_ascii_digit)
+                && bytes[8..10].iter().all(u8::is_ascii_digit);
+            valid_shape.then_some(inner)
+        })
+        .unwrap_or("unpinned-toolchain")
+}
+
+/// Derives the deterministic toolchain-fingerprint preimage (binding 7) from
+/// the repository's authoritative `rust-toolchain.toml` pin, crate version,
+/// target architecture/OS, and integer-arithmetic profile.
+#[must_use]
+pub fn toolchain_fingerprint_preimage() -> String {
+    let channel = pinned_toolchain_channel();
+    format!(
+        "frankengit/authority-cas-retry-toolchain/v2:{channel}:{}/{}:{}-{}:integer-ppm-v1",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    )
+}
 
 /// Maximum number of decision-epoch evidence records retained in memory.
 pub const MAX_EPOCH_HISTORY: usize = 64;
@@ -419,7 +464,7 @@ impl StaticEvidenceIdentity {
             population: slug(POPULATION_SLUG),
             selection: slug(SELECTION_SLUG),
             assumptions,
-            fingerprint: sha256_digest(TOOLCHAIN_FINGERPRINT_PREIMAGE),
+            fingerprint: sha256_digest(toolchain_fingerprint_preimage().as_bytes()),
         })
     }
 }
@@ -1433,5 +1478,17 @@ mod tests {
                 .contains("\"selected_policy_id\":\"pinned-exponential-jitter-2ms-512ms-v1\"")
         );
         assert!(epoch_json.contains("\"advisory_backoff_micros\":2000"));
+    }
+
+    #[test]
+    fn toolchain_fingerprint_derives_from_manifest_without_hardcoded_pin() {
+        let channel = pinned_toolchain_channel();
+        assert!(
+            channel.starts_with("nightly-") && channel.len() == "nightly-YYYY-MM-DD".len(),
+            "expected dated nightly pin from rust-toolchain.toml, got `{channel}`"
+        );
+        let preimage = toolchain_fingerprint_preimage();
+        assert!(preimage.contains(channel));
+        assert!(preimage.contains("integer-ppm-v1"));
     }
 }

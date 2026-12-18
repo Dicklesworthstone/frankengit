@@ -22,7 +22,11 @@ TARGETS_CSV="linux/amd64"
 PREBUILT_FG=""
 HOST_FG=""
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "0000000000000000000000000000000000000000")"
-TOOLCHAIN_PIN="$(awk -F'"' '/channel/ {print $2; exit}' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null || echo "nightly-2026-08-31")"
+TOOLCHAIN_PIN="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ {print $2; exit}' "${REPO_ROOT}/rust-toolchain.toml" 2>/dev/null || true)"
+if [[ ! "$TOOLCHAIN_PIN" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "build-single-node-rc: rust-toolchain.toml must pin a dated nightly-YYYY-MM-DD channel (got '${TOOLCHAIN_PIN}')" >&2
+  exit 2
+fi
 
 usage() {
   cat <<'EOF'

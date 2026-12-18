@@ -330,7 +330,8 @@ fn run_sign(args: &[String]) -> Result<u8, String> {
             std::env::consts::OS
         )
     });
-    let toolchain = toolchain.unwrap_or_else(|| "nightly-2026-08-31".to_owned());
+    let toolchain =
+        toolchain.unwrap_or_else(|| crate::pinned_toolchain::pinned_toolchain_channel().to_owned());
     let output = output.ok_or_else(|| format!("--output is required\n{USAGE}"))?;
     if assets.is_empty() {
         return Err(format!("at least one --asset is required\n{USAGE}"));

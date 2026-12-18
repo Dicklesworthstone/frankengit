@@ -14,6 +14,7 @@ pub mod entitlement;
 pub mod http_catalog;
 pub mod installation_doctor;
 pub mod mcp;
+pub mod pinned_toolchain;
 pub mod release_rc_commands;
 pub mod setup_commands;
 

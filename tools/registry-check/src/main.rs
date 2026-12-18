@@ -255,6 +255,7 @@ fn main() -> ExitCode {
             claims::check_readme(&root, &mut report);
             check_workflows(&root, &mut report);
             check_contract_phrases(&root, &mut report);
+            check_adr0010_standing_policy(&root, &mut report);
         }
         if invocation.check_set.includes_constitution() {
             check_rust_sources(&root, &mut report);
@@ -7411,6 +7412,133 @@ fn check_toolchain(root: &Path, report: &mut Report) {
             report.error(format!("rust-toolchain.toml lacks component `{component}`"));
         }
     }
+    check_no_hardcoded_production_nightly_pins(root, report);
+}
+
+fn check_adr0010_standing_policy(root: &Path, report: &mut Report) {
+    let adr_path = root.join("docs/ADR-0010-NIGHTLY-ADVANCEMENT-CADENCE.md");
+    let Ok(text) = fs::read_to_string(&adr_path) else {
+        report.error("docs/ADR-0010-NIGHTLY-ADVANCEMENT-CADENCE.md is missing");
+        return;
+    };
+    let lowered = text.to_ascii_lowercase();
+    for forbidden in [
+        "evaluated in a branch",
+        "evaluate in a branch",
+        "candidate in a branch",
+        "git worktree add",
+    ] {
+        if lowered.contains(forbidden) {
+            report.error(format!(
+                "docs/ADR-0010-NIGHTLY-ADVANCEMENT-CADENCE.md contradicts AGENTS.md Standing Policy via forbidden branch/worktree phrase `{forbidden}`"
+            ));
+        }
+    }
+    for required in [
+        "zero-branch",
+        "rustup_toolchain",
+        "standing policy",
+        "determinism",
+    ] {
+        if !lowered.contains(required) {
+            report.error(format!(
+                "docs/ADR-0010-NIGHTLY-ADVANCEMENT-CADENCE.md lacks required reconciliation marker `{required}`"
+            ));
+        }
+    }
+}
+
+fn contains_dated_nightly_literal(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = b"nightly-20";
+    if bytes.len() < needle.len() + 8 {
+        return false;
+    }
+    let mut index = 0;
+    while index + needle.len() + 8 <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle {
+            let tail = &bytes[index + needle.len()..index + needle.len() + 8];
+            if tail[0].is_ascii_digit()
+                && tail[1].is_ascii_digit()
+                && tail[2] == b'-'
+                && tail[3].is_ascii_digit()
+                && tail[4].is_ascii_digit()
+                && tail[5] == b'-'
+                && tail[6].is_ascii_digit()
+                && tail[7].is_ascii_digit()
+            {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn check_no_hardcoded_production_nightly_pins(root: &Path, report: &mut Report) {
+    let crates_dir = root.join("crates");
+    let Ok(entries) = fs::read_dir(&crates_dir) else {
+        return;
+    };
+    let mut crate_dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            crate_dirs.push(path);
+        }
+    }
+    crate_dirs.sort();
+    for crate_dir in crate_dirs {
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(children) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = children.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let prod = text
+                    .find("#[cfg(test)]")
+                    .map_or(text.as_str(), |pos| &text[..pos]);
+                let rel = path
+                    .strip_prefix(root)
+                    .map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
+                for (line_idx, raw_line) in prod.lines().enumerate() {
+                    let trimmed = raw_line.trim_start();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    if contains_dated_nightly_literal(trimmed) {
+                        report.error(format!(
+                            "{rel}:{} hardcodes a dated nightly toolchain literal in production code; derive it from rust-toolchain.toml instead",
+                            line_idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parse_semver_prefix(value: &str) -> Option<&str> {
@@ -11290,6 +11418,74 @@ impl CanonicalBody for EvidenceRecordBody {
         assert_error(
             &def_report,
             "docs/GIT_COMPATIBILITY_MATRIX.md row `forge_ecosystem` / `Pages / arbitrary site hosting` has no entry",
+        );
+    }
+
+    #[test]
+    fn adr0010_standing_policy_check_passes_reconciled_and_refuses_branch_mandate() {
+        let workspace = empty_fixture_workspace("adr0010-standing-policy");
+        let docs_dir = workspace.root.join("docs");
+        fs::create_dir_all(&docs_dir).expect("create docs dir");
+        let adr_path = docs_dir.join("ADR-0010-NIGHTLY-ADVANCEMENT-CADENCE.md");
+
+        fs::write(
+            &adr_path,
+            "# ADR-0010\nZero-branch isolated qualification via RUSTUP_TOOLCHAIN obeys AGENTS.md Standing Policy and preserves canonical-byte determinism.\n",
+        )
+        .expect("write clean ADR-0010");
+        let mut clean = Report::new();
+        check_adr0010_standing_policy(&workspace.root, &mut clean);
+        assert!(
+            clean.errors.is_empty(),
+            "clean ADR-0010 failed: {:?}",
+            clean.errors
+        );
+
+        fs::write(
+            &adr_path,
+            "# ADR-0010\nThe candidate is evaluated in a branch, never on the default branch.\n",
+        )
+        .expect("write contradicted ADR-0010");
+        let mut bad = Report::new();
+        check_adr0010_standing_policy(&workspace.root, &mut bad);
+        assert_error(
+            &bad,
+            "forbidden branch/worktree phrase `evaluated in a branch`",
+        );
+        assert_error(&bad, "lacks required reconciliation marker `zero-branch`");
+    }
+
+    #[test]
+    fn production_hardcoded_nightly_pin_check_passes_clean_and_refuses_planted_literal() {
+        let workspace = empty_fixture_workspace("prod-nightly-pin");
+        let src_dir = workspace.root.join("crates/fgit-sample/src");
+        fs::create_dir_all(&src_dir).expect("create sample crate src");
+
+        // Clean production code + dated nightly only inside #[cfg(test)] passes.
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub const PIN: &str = \"unpinned\";\n#[cfg(test)]\nmod tests {\n    const SAMPLE: &str = \"nightly-2026-08-31\";\n}\n",
+        )
+        .expect("write clean lib.rs");
+        let mut clean = Report::new();
+        check_no_hardcoded_production_nightly_pins(&workspace.root, &mut clean);
+        assert!(
+            clean.errors.is_empty(),
+            "clean crate failed: {:?}",
+            clean.errors
+        );
+
+        // Planted dated nightly in production code fails closed.
+        fs::write(
+            src_dir.join("bad.rs"),
+            "pub const HARDCODED: &str = \"nightly-2026-08-31\";\n",
+        )
+        .expect("write bad.rs");
+        let mut bad = Report::new();
+        check_no_hardcoded_production_nightly_pins(&workspace.root, &mut bad);
+        assert_error(
+            &bad,
+            "crates/fgit-sample/src/bad.rs:1 hardcodes a dated nightly toolchain literal in production code",
         );
     }
 }

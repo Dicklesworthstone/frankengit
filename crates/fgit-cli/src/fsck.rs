@@ -515,7 +515,10 @@ pub fn audit_evidence_receipt(
             "implementation",
             concat!("fgit-cli/", env!("CARGO_PKG_VERSION")),
         )?,
-        text("toolchain", "nightly-2026-08-31")?,
+        text(
+            "toolchain",
+            fgit_cli::pinned_toolchain::pinned_toolchain_channel(),
+        )?,
         text("selection_strata", input.selection_strata)?,
         text("exact_window", input.exact_window)?,
         text("policy_regime", "trusted-local-v1")?,

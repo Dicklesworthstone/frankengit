@@ -1460,8 +1460,8 @@ fge_phase teardown
             self.assertEqual(dual_rec["suites_passed"], 0)
 
     def test_single_node_profile_discovery_has_zero_unregistered_and_matches_doc_inventory(self) -> None:
-        """Live single-node discovery has zero unregistered suites, preserves the 1 still-absent
-        required obligation, and agrees exactly with docs/SINGLE_NODE_RELEASE_PROFILE.md."""
+        """Live single-node discovery has zero unregistered and zero absent
+        required obligations, and agrees exactly with docs/SINGLE_NODE_RELEASE_PROFILE.md."""
         e2e = REPO_ROOT / "scripts/e2e"
         manifest = parse_manifest(e2e / "manifests/single-node.tsv")
         required = [r for r in manifest if r.classification == "required"]
@@ -1476,18 +1476,18 @@ fge_phase teardown
             text=True,
             check=False,
         )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("unregistered:[]", proc.stderr)
-        self.assertNotIn("suites-raptorq-raptorq_failure_domain", proc.stderr)
-        self.assertNotIn("suites-release-fast_lane_baseline", proc.stderr)
-        self.assertNotIn("suites-workflow-merge_queue_races", proc.stderr)
-        self.assertNotIn("suites-policy-degradation_matrix", proc.stderr)
-        self.assertNotIn("suites-release-compat_ledger", proc.stderr)
-        self.assertNotIn("suites-recovery-doctor_evidence", proc.stderr)
-        for absent in (
-            "suites-adr-adr0010_reconciliation",
-        ):
-            self.assertIn(absent, proc.stderr)
+        self.assertEqual(proc.returncode, 0, f"expected 0 absent/unregistered suites, stderr={proc.stderr!r}")
+        listed_ids = {
+            line.split("\t", 1)[0].strip()
+            for line in proc.stdout.splitlines()
+            if line.strip()
+        }
+        self.assertEqual(listed_ids, {r.suite_id for r in required})
+        self.assertIn("suites-adr-adr0010_reconciliation", listed_ids)
+        self.assertIn("suites-recovery-doctor_evidence", listed_ids)
+        self.assertIn("suites-release-compat_ledger", listed_ids)
+        self.assertIn("suites-policy-degradation_matrix", listed_ids)
+        self.assertIn("suites-workflow-merge_queue_races", listed_ids)
 
         claimed = sorted({r.script_path.split("/")[3] for r in required})
         all_dirs = sorted(p.name for p in (e2e / "suites").iterdir() if p.is_dir())

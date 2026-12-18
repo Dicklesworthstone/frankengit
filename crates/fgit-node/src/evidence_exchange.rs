@@ -773,8 +773,14 @@ impl OneNode {
             ],
             EvidenceText::parse("implementation", "fgit-node@0.0.1")
                 .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
-            EvidenceText::parse("toolchain", "rust-nightly-2026-12-12")
-                .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+            EvidenceText::parse(
+                "toolchain",
+                &format!(
+                    "rust-{}",
+                    crate::storage_maintenance::compaction::pinned_toolchain_channel()
+                ),
+            )
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
             EvidenceText::parse("selection_strata", &selection_strata)
                 .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
             EvidenceText::parse(
