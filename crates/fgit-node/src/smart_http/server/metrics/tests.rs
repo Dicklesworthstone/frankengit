@@ -546,3 +546,86 @@ fn writer_gate_wait_histogram_records_real_contention_wait_time() {
         "expected >=10ms contention wait, got {sum_micros}us"
     );
 }
+
+#[test]
+fn sampler_refuses_symlink_storage_roots_and_parses_receipt_json_strictly() {
+    // 1. classify_import_receipt_text uses strict RFC 8259 parsing: refuses malformed JSON,
+    //    trailing garbage, and duplicate keys; ignores string-embedded fake tokens.
+    assert_eq!(
+        classify_import_receipt_text("{\"type\":\"git_bundle_import\",\"outcome\":\"ok\"}"),
+        ImportOutcome::Ok
+    );
+    assert_eq!(
+        classify_import_receipt_text("{\"type\":\"git_bundle_import\"}"),
+        ImportOutcome::Ok
+    );
+    assert_eq!(
+        classify_import_receipt_text(
+            "{\"outcome\":\"ok\",\"note\":\"ignored \\\"outcome\\\":\\\"failed\\\" inside string\"}"
+        ),
+        ImportOutcome::Ok
+    );
+    assert_eq!(
+        classify_import_receipt_text("{\"outcome\":\"ok\"} trailing-garbage"),
+        ImportOutcome::Failed
+    );
+    assert_eq!(
+        classify_import_receipt_text("not-json \"outcome\":\"ok\""),
+        ImportOutcome::Failed
+    );
+    assert_eq!(
+        classify_import_receipt_text("{\"type\":\"git_bundle_import\",\"outcome\":\"failed\"}"),
+        ImportOutcome::Failed
+    );
+    assert_eq!(
+        classify_import_receipt_text("{\"type\":\"git_bundle_import\",\"outcome\":123}"),
+        ImportOutcome::Failed
+    );
+    assert_eq!(
+        classify_import_receipt_text("{\"outcome\":\"failed\",\"outcome\":\"ok\"}"),
+        ImportOutcome::Failed
+    );
+
+    // 2. Backup receipt timestamp ignores spoofed string-embedded keys and reads real top-level
+    //    field.
+    let scratch = Scratch::new();
+    let real_root = scratch.0.join("real-root");
+    fs::create_dir_all(&real_root).unwrap();
+    fs::write(real_root.join("authority.fsqlite"), vec![7_u8; 256]).unwrap();
+
+    let now = 1_800_100_000_u64;
+    let backup_file = scratch.0.join("spoofed-backup.json");
+    fs::write(
+        &backup_file,
+        format!(
+            "{{\"note\":\"fake \\\"created_at_unix\\\": {}\",\"created_at_unix\":{}}}\n",
+            now - 1,
+            now - 50_000
+        ),
+    )
+    .unwrap();
+    let cfg = HttpMetricsConfig {
+        listen_address: None,
+        import_receipts_dir: None,
+        backup_receipt_path: Some(backup_file),
+        sample_interval: Duration::from_secs(30),
+        bound_address: None,
+    };
+    let ok_sample = collect_storage_sample(std::slice::from_ref(&real_root), &cfg, now);
+    assert!(!ok_sample.had_error);
+    assert_eq!(ok_sample.authority_bytes, 256);
+    assert!(ok_sample.backup_present);
+    assert_eq!(ok_sample.backup_latest_age_secs, 50_000);
+
+    // 3. Symlink storage root is refused (marks had_error, does not walk target or statvfs it).
+    #[cfg(unix)]
+    {
+        let symlink_root = scratch.0.join("symlink-root");
+        std::os::unix::fs::symlink(&real_root, &symlink_root).unwrap();
+        let sym_sample =
+            collect_storage_sample(&[symlink_root], &HttpMetricsConfig::default(), now);
+        assert!(sym_sample.had_error);
+        assert_eq!(sym_sample.authority_bytes, 0);
+        assert_eq!(sym_sample.volume_total_bytes, 0);
+    }
+}

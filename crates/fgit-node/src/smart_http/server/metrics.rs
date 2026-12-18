@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fgit_schema::json as bounded_json;
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, HttpVersion, head};
 
 use super::discovery;
@@ -1013,13 +1014,26 @@ pub(super) fn collect_storage_sample(
     let mut sample = StorageSample::default();
     let unique_roots: BTreeSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
     let mut visited_entries = 0_usize;
+    let mut first_valid_root: Option<&Path> = None;
     for root in &unique_roots {
-        if !root.exists() {
+        let meta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                sample.had_error = true;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            sample.had_error = true;
             continue;
+        }
+        if first_valid_root.is_none() {
+            first_valid_root = Some(root);
         }
         walk_storage_root(root, &mut visited_entries, &mut sample);
     }
-    if let Some(first_root) = unique_roots.iter().find(|path| path.exists()) {
+    if let Some(first_root) = first_valid_root {
         match sample_volume_space(first_root) {
             Ok((free, total)) => {
                 sample.volume_free_bytes = free;
@@ -1129,6 +1143,10 @@ fn classify_storage_component(inherited: StorageComponent, name: &str) -> Storag
 
 #[cfg(unix)]
 fn sample_volume_space(path: &Path) -> Result<(u64, u64), ()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(());
+    }
     let stat = rustix::fs::statvfs(path).map_err(|_| ())?;
     let unit = if stat.f_frsize > 0 {
         stat.f_frsize
@@ -1190,26 +1208,33 @@ fn sample_import_receipts(dir: &Path) -> Result<(u64, u64), ()> {
 }
 
 pub(super) fn classify_import_receipt_text(text: &str) -> ImportOutcome {
-    let compact: String = text
-        .chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .collect();
-    if compact.contains("\"outcome\":\"failed\"")
-        || compact.contains("\"outcome\":\"refused\"")
-        || compact.contains("\"outcome\":\"error\"")
-        || compact.contains("\"status\":\"failed\"")
-        || compact.contains("\"status\":\"refused\"")
-        || compact.contains("\"status\":\"error\"")
+    let limits = bounded_json::Limits {
+        input: MAX_RECEIPT_BYTES,
+        ..bounded_json::REQUEST_LIMITS
+    };
+    let Ok(value) = bounded_json::parse_with(text.as_bytes(), limits) else {
+        return ImportOutcome::Failed;
+    };
+    let Some(obj) = value.object() else {
+        return ImportOutcome::Failed;
+    };
+    let outcome = obj.get("outcome").and_then(bounded_json::Value::text);
+    let status = obj.get("status").and_then(bounded_json::Value::text);
+    if matches!(outcome, Some("failed" | "refused" | "error"))
+        || matches!(status, Some("failed" | "refused" | "error"))
     {
         return ImportOutcome::Failed;
     }
-    if compact.contains("\"outcome\":\"ok\"")
-        || compact.contains("\"outcome\":\"pass\"")
-        || compact.contains("\"outcome\":\"committed\"")
-        || compact.contains("\"status\":\"ok\"")
-        || compact.contains("\"status\":\"pass\"")
-        || compact.contains("\"type\":\"git_bundle_import\"")
-        || compact.contains("\"type\":\"import_receipt\"")
+    if matches!(outcome, Some("ok" | "pass" | "committed")) || matches!(status, Some("ok" | "pass"))
+    {
+        return ImportOutcome::Ok;
+    }
+    if obj.get("outcome").is_none()
+        && obj.get("status").is_none()
+        && matches!(
+            obj.get("type").and_then(bounded_json::Value::text),
+            Some("git_bundle_import" | "import_receipt")
+        )
     {
         return ImportOutcome::Ok;
     }
@@ -1258,9 +1283,7 @@ fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, 
 fn extract_backup_receipt_timestamp(path: &Path, meta: &fs::Metadata) -> Result<u64, ()> {
     if let Ok(bytes) =
         crate::bounded_file::read_regular_bytes(path, MAX_RECEIPT_BYTES, "backup receipt")
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Some(ts) = parse_json_u64_field(text, "created_at_unix")
-            .or_else(|| parse_json_u64_field(text, "timestamp_unix"))
+        && let Some(ts) = parse_backup_receipt_timestamp(&bytes)
     {
         return Ok(ts);
     }
@@ -1272,16 +1295,16 @@ fn extract_backup_receipt_timestamp(path: &Path, meta: &fs::Metadata) -> Result<
     Ok(secs)
 }
 
-fn parse_json_u64_field(text: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
+fn parse_backup_receipt_timestamp(bytes: &[u8]) -> Option<u64> {
+    let limits = bounded_json::Limits {
+        input: MAX_RECEIPT_BYTES,
+        ..bounded_json::REQUEST_LIMITS
+    };
+    let value = bounded_json::parse_with(bytes, limits).ok()?;
+    let obj = value.object()?;
+    obj.get("created_at_unix")
+        .or_else(|| obj.get("timestamp_unix"))
+        .and_then(bounded_json::Value::unsigned)
 }
 
 pub(super) fn is_route(target: &str) -> bool {
