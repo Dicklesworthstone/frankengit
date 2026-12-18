@@ -114,11 +114,11 @@ fn immutable_key(namespace: &[u8], repository: RepositoryId, root: Digest) -> Im
     .expect("bounded immutable key")
 }
 
-fn is_committed(out: &TerminalOutcome) -> bool {
+const fn is_committed(out: &TerminalOutcome) -> bool {
     matches!(out.outcome, DecisionOutcome::Committed { .. })
 }
 
-fn refusal_code(out: &TerminalOutcome) -> Option<RefusalCode> {
+const fn refusal_code(out: &TerminalOutcome) -> Option<RefusalCode> {
     match out.outcome {
         DecisionOutcome::Refused { code, .. } => Some(code),
         DecisionOutcome::Committed { .. } => None,
@@ -1614,11 +1614,7 @@ fn concurrent_enqueue_races_under_lab_schedules_preserve_named_tie_breaks_and_re
         );
         assert!(cursor.is_exhausted());
 
-        let b_winner = b_outcome_slot
-            .lock()
-            .expect("b_out")
-            .clone()
-            .expect("contender B ran");
+        let b_winner = (*b_outcome_slot.lock().expect("b_out")).expect("contender B ran");
         assert!(is_committed(&b_winner));
         assert_eq!(refusal_code(&a_raced), Some(RefusalCode::EvidenceStale));
 
