@@ -127,6 +127,7 @@ suites-security-auth_recovery_races	frankengit-fg042c-account-security-evidence-
 suites-security-plane_channel	frankengit-epic-zy8q.25	single-node	scripts/e2e/suites/security/plane_channel.sh	linux	optional	security	pass
 suites-security-principal_deprovision	frankengit-epic-zy8q.69	single-node	scripts/e2e/suites/security/principal_deprovision.sh	linux	optional	security	pass
 suites-security-principal_identity_binding	frankengit-root-doctrine-x2mv.4.13	single-node	scripts/e2e/suites/security/principal_identity_binding.sh	linux	optional	security	pass
+suites-security-private_edge_pages	frankengit-epic-zy8q.70	single-node	scripts/e2e/suites/security/private_edge_pages.sh	linux	optional	security	pass
 suites-security-private_read_surfaces	frankengit-epic-zy8q.28	single-node	scripts/e2e/suites/security/private_read_surfaces.sh	linux	optional	security	pass
 suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	scripts/e2e/suites/security/resource_ceilings.sh	linux	required	security	pass
 suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	scripts/e2e/suites/security/submodule_nondelegation.sh	linux	required	security	pass
