@@ -1460,7 +1460,7 @@ fge_phase teardown
             self.assertEqual(dual_rec["suites_passed"], 0)
 
     def test_single_node_profile_discovery_has_zero_unregistered_and_matches_doc_inventory(self) -> None:
-        """Live single-node discovery has zero unregistered suites, preserves the 3 still-absent
+        """Live single-node discovery has zero unregistered suites, preserves the 2 still-absent
         required obligations, and agrees exactly with docs/SINGLE_NODE_RELEASE_PROFILE.md."""
         e2e = REPO_ROOT / "scripts/e2e"
         manifest = parse_manifest(e2e / "manifests/single-node.tsv")
@@ -1482,10 +1482,10 @@ fge_phase teardown
         self.assertNotIn("suites-release-fast_lane_baseline", proc.stderr)
         self.assertNotIn("suites-workflow-merge_queue_races", proc.stderr)
         self.assertNotIn("suites-policy-degradation_matrix", proc.stderr)
+        self.assertNotIn("suites-release-compat_ledger", proc.stderr)
         for absent in (
             "suites-adr-adr0010_reconciliation",
             "suites-recovery-doctor_evidence",
-            "suites-release-compat_ledger",
         ):
             self.assertIn(absent, proc.stderr)
 

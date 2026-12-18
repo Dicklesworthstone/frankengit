@@ -48,3 +48,13 @@ profiles, owning subsystem/bead, and executable conformance suites. `fgit-regist
 enforces exact 12-row completeness against `ARCHITECTURE.md` section 20 and rejects
 over-permissive rules (such as permitting canonical mutation when authority is unavailable)
 or missing suite references.
+
+`compatibility_ledger.tsv` (`FG-090`) binds every one of the 57 rows in
+`docs/GIT_COMPATIBILITY_MATRIX.md` (`GCM-001`..`GCM-057`) to its stable row ID,
+section, target status, cohort, claiming release profiles, existing executable
+producer suites, Tier A binding, registered accepted divergences, and owning
+bead. It never stores compatibility verdicts, case IDs, seeds, or receipts:
+current compatibility status (`present`, `accepted_divergence`, `partial`,
+`unsupported`, `missing`) and FG-055 release claims are generated strictly from
+executable verdict artifacts bound to exact revision, toolchain, oracle/client
+identity, and release profile.

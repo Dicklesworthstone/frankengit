@@ -362,6 +362,7 @@ fn check_required_files(root: &Path, report: &mut Report) {
         "registries/calm_operations.tsv",
         "registries/claim_classes.tsv",
         "registries/claims.tsv",
+        "registries/compatibility_ledger.tsv",
         "registries/compatibility_tiers.tsv",
         "registries/crate_layers.tsv",
         "registries/degradation_modes.tsv",
@@ -458,6 +459,22 @@ fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "non_claims",
                 "revalidation",
                 "fallback_wording",
+            ][..],
+        ),
+        (
+            "compatibility_ledger.tsv",
+            &[
+                "id",
+                "section",
+                "surface",
+                "target_status",
+                "cohort",
+                "release_profiles",
+                "producer_suites",
+                "tier_a_binding",
+                "accepted_divergences",
+                "owning_bead",
+                "status",
             ][..],
         ),
         (
@@ -838,6 +855,7 @@ fn check_registries(root: &Path, report: &mut Report) {
     check_evidence_packs(root, report);
     check_attack_matrix(root, report);
     check_degradation_modes(root, report);
+    check_compatibility_ledger(root, report);
     check_compatibility_tiers(root, report);
     check_artifact_inventory(root, report);
     check_negative_evidence_ledger_parity(root, report);
@@ -1790,6 +1808,215 @@ fn check_compatibility_tiers(root: &Path, report: &mut Report) {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// Parses every `(section, surface) -> target_status` row across all three
+/// target tables of `docs/GIT_COMPATIBILITY_MATRIX.md` (`FG-090`).
+fn git_compatibility_matrix_rows(
+    root: &Path,
+    report: &mut Report,
+) -> BTreeMap<(String, String), String> {
+    let path = root.join("docs/GIT_COMPATIBILITY_MATRIX.md");
+    let display = relative(root, &path);
+    let mut rows = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(&path) else {
+        report.error(format!("cannot read {display}"));
+        return rows;
+    };
+    let mut section: Option<&'static str> = None;
+    let mut in_table = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            section = match heading.trim() {
+                "Git transport, object, and repository semantics" => Some("git_semantics"),
+                "Native ATP-Git transport" => Some("atp_git"),
+                "Forge and ecosystem surfaces" => Some("forge_ecosystem"),
+                _ => None,
+            };
+            in_table = false;
+            continue;
+        }
+        let Some(sec) = section else {
+            continue;
+        };
+        if trimmed.starts_with("| Surface |") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            in_table = false;
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cols.len() != 3 || cols[0].is_empty() || cols[0].starts_with("---") {
+            continue;
+        }
+        let key = (sec.to_owned(), cols[0].to_owned());
+        if rows.insert(key.clone(), cols[1].to_owned()).is_some() {
+            report.error(format!(
+                "duplicate compatibility matrix surface `{}` in section `{}` of {display}",
+                key.1, key.0
+            ));
+        }
+    }
+    if rows.is_empty() {
+        report.error(format!(
+            "{display} yielded zero target rows; compatibility_ledger completeness check would be vacuous"
+        ));
+    }
+    rows
+}
+
+/// Validates `registries/compatibility_ledger.tsv` (`frankengit-fg090-compat-ledger-u9y9`):
+/// - exact 1-to-1 row-set equality against all three tables of `docs/GIT_COMPATIBILITY_MATRIX.md`;
+/// - closed `section`, `cohort`, `release_profiles`, and `tier_a_binding` vocabularies;
+/// - non-v1 surfaces (`planned`, `experimental-*`, `explicitly-out-of-scope*`) cannot claim
+///   release profiles in the target registry;
+/// - every bound non-`none` producer suite file exists on disk.
+fn check_compatibility_ledger(root: &Path, report: &mut Report) {
+    const KNOWN_SECTIONS: &[&str] = &["git_semantics", "atp_git", "forge_ecosystem"];
+    const KNOWN_COHORTS: &[&str] = &[
+        "object",
+        "pack",
+        "upload",
+        "receive",
+        "diff",
+        "ssh",
+        "lfs",
+        "notes",
+        "submodules",
+        "workflows",
+        "tags",
+        "atp",
+        "forge",
+        "out_of_scope",
+        "planned_other",
+    ];
+    const KNOWN_BINDINGS: &[&str] = &["none", "tier_a", "e2e_ndjson", "both"];
+    const KNOWN_PROFILES: &[&str] = &["single-node", "v1-full"];
+
+    let expected_rows = git_compatibility_matrix_rows(root, report);
+    let path = root.join("registries/compatibility_ledger.tsv");
+    let display = relative(root, &path);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return; // The generic registry gate reports the missing file.
+    };
+
+    let mut matched_keys = BTreeSet::new();
+    let mut in_header = true;
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if in_header {
+            in_header = false;
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 11 {
+            continue; // Generic registry gate reports column count mismatches.
+        }
+        let id = fields[0].trim();
+        let section = fields[1].trim();
+        let surface = fields[2].trim();
+        let target_status = fields[3].trim();
+        let cohort = fields[4].trim();
+        let profiles = fields[5].trim();
+        let suites = fields[6].trim();
+        let binding = fields[7].trim();
+
+        let id_valid = id
+            .strip_prefix("GCM-")
+            .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+        if !id_valid {
+            report.error(format!(
+                "compatibility ledger row at {display}:{line_no} must use `GCM-NNN` identifier, observed `{id}`"
+            ));
+        }
+        if !KNOWN_SECTIONS.contains(&section) {
+            report.error(format!(
+                "compatibility ledger row `{id}` at {display}:{line_no} has unknown section `{section}`"
+            ));
+        }
+        if !KNOWN_COHORTS.contains(&cohort) {
+            report.error(format!(
+                "compatibility ledger row `{id}` at {display}:{line_no} has unknown cohort `{cohort}`"
+            ));
+        }
+        if !KNOWN_BINDINGS.contains(&binding) {
+            report.error(format!(
+                "compatibility ledger row `{id}` at {display}:{line_no} has unknown tier_a_binding `{binding}`"
+            ));
+        }
+
+        let key = (section.to_owned(), surface.to_owned());
+        match expected_rows.get(&key) {
+            Some(expected_target) => {
+                if !matched_keys.insert(key) {
+                    report.error(format!(
+                        "duplicate compatibility ledger binding for `{section}` / `{surface}` at {display}:{line_no}"
+                    ));
+                }
+                if expected_target != target_status {
+                    report.error(format!(
+                        "compatibility ledger row `{id}` at {display}:{line_no} target_status `{target_status}` disagrees with docs/GIT_COMPATIBILITY_MATRIX.md `{expected_target}`"
+                    ));
+                }
+            }
+            None => {
+                report.error(format!(
+                    "orphan compatibility ledger row `{id}` (`{section}` / `{surface}`) at {display}:{line_no} is not declared in docs/GIT_COMPATIBILITY_MATRIX.md"
+                ));
+            }
+        }
+
+        let is_required_v1 = target_status
+            .split_whitespace()
+            .next()
+            .is_some_and(|base| base == "required-v1");
+        if profiles != "none" {
+            if !is_required_v1 {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} has non-v1 target `{target_status}` but claims release_profiles `{profiles}`"
+                ));
+            }
+            for token in profiles.split(',') {
+                let p = token.trim();
+                if !KNOWN_PROFILES.contains(&p) {
+                    report.error(format!(
+                        "compatibility ledger row `{id}` at {display}:{line_no} names unknown release profile `{p}`"
+                    ));
+                }
+            }
+        }
+
+        if suites != "none" {
+            for suite in suites.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if !root.join(suite).is_file() {
+                    report.error(format!(
+                        "compatibility ledger row `{id}` at {display}:{line_no} references non-existent producer suite `{suite}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (sec, surf) in expected_rows.keys() {
+        if !matched_keys.contains(&(sec.clone(), surf.clone())) {
+            report.error(format!(
+                "docs/GIT_COMPATIBILITY_MATRIX.md row `{sec}` / `{surf}` has no entry in {display}; exact row-set equality required"
+            ));
         }
     }
 }
@@ -10963,6 +11190,106 @@ impl CanonicalBody for EvidenceRecordBody {
         assert_error(
             &def_report,
             "ARCHITECTURE.md §20 failure `Higher acknowledged root unresolved` has no mapped row",
+        );
+    }
+
+    #[test]
+    fn compatibility_ledger_parity_and_planted_negative_controls() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut live_report = Report::new();
+        check_compatibility_ledger(root, &mut live_report);
+        assert!(
+            live_report.errors.is_empty(),
+            "live registries/compatibility_ledger.tsv must match docs/GIT_COMPATIBILITY_MATRIX.md: {:?}",
+            live_report.errors
+        );
+
+        let workspace = empty_fixture_workspace("compatibility-ledger");
+        fs::create_dir_all(workspace.root.join("docs")).expect("create docs");
+        fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
+        fs::create_dir_all(workspace.root.join("scripts/e2e/suites/transport"))
+            .expect("create suites");
+        fs::write(
+            workspace
+                .root
+                .join("scripts/e2e/suites/transport/smart_http_smoke.sh"),
+            "#!/usr/bin/env bash\nfge_kind e2e-binary\n",
+        )
+        .expect("write fixture suite");
+        fs::write(
+            workspace.root.join("docs/GIT_COMPATIBILITY_MATRIX.md"),
+            "## Git transport, object, and repository semantics\n\n\
+             | Surface | V1 target | Required semantics / oracle |\n\
+             |---|---:|---|\n\
+             | Smart HTTP `git-upload-pack` | required-v1 | upload |\n\
+             | Signed push certificates | planned | certs |\n\n\
+             ## Native ATP-Git transport\n\n\
+             | Surface | Status | Boundary |\n\
+             |---|---:|---|\n\
+             | Ordinary Git fallback | required-v1 | fallback |\n\n\
+             ## Forge and ecosystem surfaces\n\n\
+             | Surface | V1 target | Required semantics / oracle |\n\
+             |---|---:|---|\n\
+             | Pages / arbitrary site hosting | explicitly-out-of-scope-v1 | out |\n",
+        )
+        .expect("write fixture matrix");
+        let clean_tsv = "# franken-registry-v1\n\
+            id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n\
+            GCM-001\tgit_semantics\tSmart HTTP `git-upload-pack`\trequired-v1\tupload\tsingle-node,v1-full\tscripts/e2e/suites/transport/smart_http_smoke.sh\te2e_ndjson\tnone\tfg090\tactive\n\
+            GCM-002\tgit_semantics\tSigned push certificates\tplanned\tplanned_other\tnone\tnone\tnone\tnone\tfg098\tactive\n\
+            GCM-003\tatp_git\tOrdinary Git fallback\trequired-v1\tatp\tsingle-node,v1-full\tscripts/e2e/suites/transport/smart_http_smoke.sh\te2e_ndjson\tnone\tfg088\tactive\n\
+            GCM-004\tforge_ecosystem\tPages / arbitrary site hosting\texplicitly-out-of-scope-v1\tout_of_scope\tnone\tnone\tnone\tnone\tfg090\tactive\n";
+        fs::write(
+            workspace.root.join("registries/compatibility_ledger.tsv"),
+            clean_tsv,
+        )
+        .expect("write clean compatibility_ledger.tsv");
+        let mut clean_report = Report::new();
+        check_compatibility_ledger(&workspace.root, &mut clean_report);
+        assert!(
+            clean_report.errors.is_empty(),
+            "clean fixture compatibility ledger must pass: {:?}",
+            clean_report.errors
+        );
+
+        // Planted negative: drop GCM-004, add orphan GCM-099, promote planned GCM-002 to single-node, reference missing suite.
+        let defective = clean_tsv
+            .lines()
+            .filter(|line| !line.starts_with("GCM-004\t"))
+            .map(|line| {
+                if line.starts_with("GCM-002\t") {
+                    line.replacen("\tnone\tnone\t", "\tsingle-node\tscripts/e2e/suites/transport/missing.sh\t", 1)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .chain(std::iter::once(
+                "GCM-099\tforge_ecosystem\tGhost Surface\tplanned\tforge\tnone\tnone\tnone\tnone\tfg090\tactive".to_owned(),
+            ))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            workspace.root.join("registries/compatibility_ledger.tsv"),
+            format!("{defective}\n"),
+        )
+        .expect("write defective compatibility_ledger.tsv");
+        let mut def_report = Report::new();
+        check_compatibility_ledger(&workspace.root, &mut def_report);
+        assert_error(&def_report, "orphan compatibility ledger row `GCM-099`");
+        assert_error(
+            &def_report,
+            "has non-v1 target `planned` but claims release_profiles `single-node`",
+        );
+        assert_error(
+            &def_report,
+            "references non-existent producer suite `scripts/e2e/suites/transport/missing.sh`",
+        );
+        assert_error(
+            &def_report,
+            "docs/GIT_COMPATIBILITY_MATRIX.md row `forge_ecosystem` / `Pages / arbitrary site hosting` has no entry",
         );
     }
 }

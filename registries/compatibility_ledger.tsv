@@ -1,0 +1,67 @@
+# franken-registry-v1
+# Compatibility-ledger target-and-producer binding registry (FG-090).
+# Every row maps 1-to-1 to a row of docs/GIT_COMPATIBILITY_MATRIX.md across its
+# three target tables (git_semantics, atp_git, forge_ecosystem).
+# This file NEVER stores compatibility verdicts, case IDs, seeds, or receipts:
+# current status (present/accepted_divergence/partial/unsupported/missing) and
+# FG-055 release claims are generated strictly at verification time from
+# executable verdict artifacts bound to exact source revision, toolchain,
+# oracle/client identity, and release profile.
+id	section	surface	target_status	cohort	release_profiles	producer_suites	tier_a_binding	accepted_divergences	owning_bead	status
+GCM-001	git_semantics	Smart HTTP `git-upload-pack`	required-v1	upload	single-node,v1-full	scripts/e2e/suites/transport/smart_http_smoke.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/transport/capability_parity.sh	e2e_ndjson	DIV-TA-001;DIV-TA-002;DIV-TA-005	frankengit-fg090-compat-ledger-u9y9	active
+GCM-002	git_semantics	SSH `git-upload-pack`	required-v1	ssh	single-node,v1-full	scripts/e2e/suites/transport/ssh_git_compat.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/transport/capability_parity.sh	e2e_ndjson	DIV-TA-001;DIV-TA-002;DIV-TA-005	frankengit-fg090-compat-ledger-u9y9	active
+GCM-003	git_semantics	Smart HTTP `git-receive-pack`	required-v1	receive	single-node,v1-full	scripts/e2e/suites/node/stock_http_receive.sh;scripts/e2e/suites/transport/stock_http_push_faults.sh;scripts/e2e/suites/transport/stock_push_verdicts.sh	e2e_ndjson	DIV-TA-003;DIV-TA-004;DIV-TA-006	frankengit-fg090-compat-ledger-u9y9	active
+GCM-004	git_semantics	SSH `git-receive-pack`	required-v1	ssh	single-node,v1-full	scripts/e2e/suites/transport/ssh_git_compat.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh	e2e_ndjson	DIV-TA-003;DIV-TA-004;DIV-TA-006	frankengit-fg090-compat-ledger-u9y9	active
+GCM-005	git_semantics	Git protocol v0/v1 fetch	required-v1	upload	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/wire/uploadpack_differential.sh	both	DIV-TA-001;DIV-TA-005	frankengit-fg090-compat-ledger-u9y9	active
+GCM-006	git_semantics	Git protocol v2 `ls-refs`/`fetch`	required-v1	upload	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/wire/uploadpack_differential.sh	both	DIV-TA-001;DIV-TA-005	frankengit-fg090-compat-ledger-u9y9	active
+GCM-007	git_semantics	“Protocol v2 push”	explicitly-out-of-scope	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-008	git_semantics	SHA-1 repositories	required-v1	object	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/node/first_clone.sh;scripts/e2e/suites/node/first_push.sh	both	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-009	git_semantics	SHA-256 repositories	required-v1	object	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/node/sha256_repo_roundtrip.sh	both	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-010	git_semantics	Blob/tree/commit/annotated-tag parsing	required-v1	object	single-node,v1-full	scripts/e2e/suites/git-object/object_differential.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-011	git_semantics	Pack v2 parsing/writing	required-v1	pack	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/pack/pack_differential.sh;scripts/e2e/suites/pack/pack_writer_roundtrip.sh	both	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-012	git_semantics	Commit-graph V1 materialization	planned compatibility surface	planned_other	none	scripts/e2e/suites/pack/materializers_equivalence.sh	e2e_ndjson	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-013	git_semantics	Reachability bitmap materialization	planned compatibility surface	planned_other	none	scripts/e2e/suites/pack/materializers_equivalence.sh	e2e_ndjson	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-014	git_semantics	Multi-pack index (MIDX) materialization	planned compatibility surface	planned_other	none	scripts/e2e/suites/pack/materializers_equivalence.sh	e2e_ndjson	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-015	git_semantics	Atomic push	required-v1	receive	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/wire/receivepack_push_differential.sh	both	DIV-TA-003;DIV-TA-004	frankengit-fg090-compat-ledger-u9y9	active
+GCM-016	git_semantics	Non-atomic push	required-v1	receive	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/wire/receivepack_push_differential.sh	both	DIV-TA-003;DIV-TA-004	frankengit-fg090-compat-ledger-u9y9	active
+GCM-017	git_semantics	Push options	required-v1	receive	single-node,v1-full	scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/wire/receivepack_differential.sh	e2e_ndjson	DIV-TA-006	frankengit-fg090-compat-ledger-u9y9	active
+GCM-018	git_semantics	Signed push certificates	planned	planned_other	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-019	git_semantics	Shallow clone/fetch	required-v1	upload	single-node,v1-full	scripts/e2e/suites/wire/shallow_partial_corpus.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-020	git_semantics	Partial clone / filters	required-v1	upload	single-node,v1-full	scripts/e2e/suites/transport/stock_transport_capabilities.sh;scripts/e2e/suites/wire/shallow_partial_corpus.sh	e2e_ndjson	DIV-TA-002	frankengit-fg090-compat-ledger-u9y9	active
+GCM-021	git_semantics	Pack delta chains	required-v1	pack	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/pack/pack_differential.sh	both	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-022	git_semantics	Receive session envelope	required-v1 profile	receive	single-node,v1-full	scripts/e2e/suites/transport/stock_http_push_faults.sh;scripts/e2e/suites/wire/receivepack_differential.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-023	git_semantics	Hidden refs	required-v1	upload	single-node,v1-full	scripts/e2e/suites/wire/uploadpack_differential.sh;scripts/e2e/suites/wire/receivepack_differential.sh	e2e_ndjson	DIV-TA-005	frankengit-fg090-compat-ledger-u9y9	active
+GCM-024	git_semantics	Selected-pack write envelope	required-v1 profile	pack	single-node,v1-full	scripts/e2e/suites/pack/pack_writer_roundtrip.sh;scripts/e2e/suites/wire/uploadpack_differential.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-025	git_semantics	Namespaces	planned	planned_other	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-026	git_semantics	Annotated and lightweight tags	required-v1	tags	single-node,v1-full	scripts/e2e/suites/tier-a/git_daemon_differential.sh;scripts/e2e/suites/node/tag_lifecycle.sh	both	none	frankengit-fg097-tags-differential-2l9k	active
+GCM-027	git_semantics	Git notes	required-v1	notes	single-node,v1-full	scripts/e2e/suites/git-object/notes_differential.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh	e2e_ndjson	FG084-DIV-001	frankengit-fg084-notes-policy-4r1x	active
+GCM-028	git_semantics	Submodules	required-v1	submodules	single-node,v1-full	scripts/e2e/suites/wire/submodule_gitlink.sh;scripts/e2e/suites/security/submodule_nondelegation.sh;scripts/e2e/suites/transport/stock_transport_capabilities.sh	e2e_ndjson	none	frankengit-fg085-submodules-8m2q	active
+GCM-029	git_semantics	Replace refs / graft-like local behavior	explicitly-out-of-scope server truth	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-030	git_semantics	Reflogs	planned compatibility view	planned_other	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-031	git_semantics	Alternates	explicitly-out-of-scope production authority	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-032	git_semantics	Git bundles / bundle URI	planned	planned_other	none	scripts/e2e/suites/recovery/bundle_verify_differential.sh	e2e_ndjson	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-033	git_semantics	Server-side hooks	planned typed subset	planned_other	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-034	git_semantics	Arbitrary user wire hooks	explicitly-out-of-scope	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-035	git_semantics	Archive generation	required-v1 subset	object	single-node,v1-full	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-036	git_semantics	Diff/merge	required-v1 core	diff	single-node,v1-full	scripts/e2e/suites/diff/merge_differential.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-037	atp_git	ATP-Git capability negotiation	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
+GCM-038	atp_git	Have-summary delta planning	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
+GCM-039	atp_git	Unique-piece swarm transfer	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_swarm_campaign.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
+GCM-040	atp_git	Path graph and racing	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_swarm_campaign.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
+GCM-041	atp_git	RaptorQ transfer blocks	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
+GCM-042	atp_git	Ordinary Git fallback	required-v1	atp	single-node,v1-full	scripts/e2e/suites/policy/degradation_matrix.sh;scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-fg088-degradation-matrix-3rvu	active
+GCM-043	forge_ecosystem	Git LFS batch API	required-v1	lfs	v1-full	scripts/e2e/suites/git-lfs/basic_transfer.sh	e2e_ndjson	none	frankengit-fg053-lfs-i3h	active
+GCM-044	forge_ecosystem	Git LFS locks	planned	lfs	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-045	forge_ecosystem	GitHub REST compatibility	planned subset	forge	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
+GCM-046	forge_ecosystem	GitHub GraphQL compatibility	planned subset	forge	none	none	none	none	frankengit-fg099-graphql-jaxv	active
+GCM-047	forge_ecosystem	GitHub Actions workflow syntax	planned local-execution subset	workflows	none	scripts/e2e/suites/workflow/workflow_lowering.sh;scripts/e2e/suites/workflow/workflow_execution.sh	e2e_ndjson	none	frankengit-fg095-workflow-subset-6k3p	active
+GCM-048	forge_ecosystem	GitHub webhooks	required-v1 subset	forge	single-node,v1-full	scripts/e2e/suites/forge/webhook_delivery.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-049	forge_ecosystem	Issues and pull requests	required-v1	forge	single-node,v1-full	scripts/e2e/suites/forge/issues_notifications.sh;scripts/e2e/suites/forge/pr_workflow_gaps.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-050	forge_ecosystem	Review comments / suggestions	required-v1	forge	single-node,v1-full	scripts/e2e/suites/smokes/candidate_review.sh;scripts/e2e/suites/smokes/source_review.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-051	forge_ecosystem	Branch protection	required-v1	forge	single-node,v1-full	scripts/e2e/suites/policy/protected_refs_breakglass.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-052	forge_ecosystem	Merge queue	required-v1	forge	single-node,v1-full	scripts/e2e/suites/workflow/merge_queue_races.sh	e2e_ndjson	none	frankengit-fg083b-merge-queue-races-ipfh	active
+GCM-053	forge_ecosystem	Releases and assets	required-v1	forge	single-node,v1-full	scripts/e2e/suites/forge/release_attachment_records.sh;scripts/e2e/suites/release/dsr_release_contract.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-054	forge_ecosystem	Package registry	planned	forge	none	scripts/e2e/suites/packages/artifact_provenance.sh	e2e_ndjson	none	frankengit-fg100-package-registries-sbn3	active
+GCM-055	forge_ecosystem	Pages / arbitrary site hosting	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-056	forge_ecosystem	Codespaces-like hosted IDE	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-057	forge_ecosystem	Federation	experimental-later	forge	none	scripts/e2e/suites/federation/federation_bundles.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active

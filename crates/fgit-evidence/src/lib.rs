@@ -15,6 +15,8 @@
 
 use core::fmt;
 
+pub mod compat_ledger;
+
 use fgit_claim::{ClaimRank, ClaimRefusal, ClaimText};
 use fgit_codec::{
     CODEC_VERSION, CanonicalBody, CodecRefusal, CryptoBodyIdentity, DecodeLimits, Decoder, Encoder,
