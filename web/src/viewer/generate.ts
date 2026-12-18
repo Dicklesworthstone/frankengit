@@ -296,10 +296,17 @@ let chrome: Chrome;
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
   const numbers = new Map<number, "issues" | "pulls">();
-  for (const h of issueData.issues) numbers.set(h.issue.number, "issues");
+  // Explicit references name a kind, so retain both destinations for a
+  // shared number. A merge-only receipt is not a native PR target.
+  const issueTargets = new Set<string>();
+  for (const { issue } of issueData.issues) {
+    numbers.set(issue.number, "issues");
+    issueTargets.add(`issues/${issue.number}`);
+  }
   // Each listing is strictly increasing, but the two namespaces can overlap.
   // A bare #number has no unique destination in that case.
   for (const { pull } of pullData.pulls) {
+    if (!pull.merge_only) issueTargets.add(`pulls/${pull.number}`);
     if (numbers.has(pull.number)) numbers.delete(pull.number);
     else numbers.set(pull.number, "pulls");
   }
@@ -582,7 +589,7 @@ let chrome: Chrome;
     }),
     issueCounts,
   );
-  for (const h of issueData.issues) await putPage(`issues/${h.issue.number}`, issuePage(repo, h));
+  for (const h of issueData.issues) await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets));
   step(`${issueData.issues.length} issue pages`);
 
   await lists(

@@ -298,7 +298,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .state.open{background:var(--ok)}.state.closed,.state.merged{background:var(--agent)}.state.declined{background:var(--refuse);color:#1a0506}
 .ihead h1{margin:0 0 10px;font-size:26px;line-height:1.3;font-weight:650;letter-spacing:-.015em;overflow-wrap:anywhere}.ihead h1 span{color:var(--faint);font-weight:400}
 .ihead .sub{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--muted);padding-bottom:18px;border-bottom:1px solid var(--line-2);margin-bottom:22px}
-.timeline{position:relative;display:grid;gap:18px}
+.timeline{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
+.timeline .event,.cols>aside{overflow-wrap:anywhere}
+.timeline .who{white-space:normal;overflow-wrap:anywhere}
 .timeline::before{content:"";position:absolute;left:19px;top:8px;bottom:8px;width:2px;background:var(--line)}
 .post{position:relative;display:grid;grid-template-columns:40px minmax(0,1fr);gap:14px}
 .post .avatar{width:40px;height:40px;font-size:15px;box-shadow:0 0 0 4px var(--ink)}

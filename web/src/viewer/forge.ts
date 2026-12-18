@@ -342,6 +342,33 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
   return { format, refs, head, peeled, byteRefs };
 }
 
+function recordText(value: string, limit: number, singleLine = false) {
+  return typeof value === "string" && value.length <= limit && Buffer.byteLength(value) <= limit &&
+    value.isWellFormed() && !value.includes("\0") && (!singleLine || (/\P{White_Space}/u.test(value) && !/\p{Cc}/u.test(value)));
+}
+
+const validPrincipal = (id: string | null) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+
+function validLabels(labels: string[]) {
+  return Array.isArray(labels) && labels.length <= 32 && labels.every((label, i) =>
+    recordText(label, 64, true) && (!i || Buffer.compare(Buffer.from(labels[i - 1]!), Buffer.from(label)) < 0));
+}
+
+function validAssignees(ids: string[]) {
+  return Array.isArray(ids) && ids.length <= 16 && ids.every((id, i) => validPrincipal(id) && (!i || ids[i - 1]! < id));
+}
+
+// Native CrossReferenceTarget order. Numeric IDs are decimal strings on the wire,
+// so keep them exact even when a target is outside the viewer's number range.
+const targetKinds = ["pull_request", "issue", "discussion", "commit"] as const;
+export interface IssueReference {
+  target_kind: typeof targetKinds[number];
+  target_id: string;
+  note: string;
+  added_by: string;
+  added_at_version: number;
+}
+
 export interface IssueRecord {
   number: number;
   version: number;
@@ -355,6 +382,15 @@ export interface IssueRecord {
   assignees: string[];
   locked: boolean;
   milestone: number | null;
+  cross_references: IssueReference[];
+}
+
+interface IssueAnchor {
+  target_version: number;
+  byte_start: number;
+  byte_end: number;
+  anchor_id: string;
+  parse_profile_sha256: string;
 }
 
 export interface IssueEvent {
@@ -362,13 +398,16 @@ export interface IssueEvent {
   actor: string;
   action: {
     name: string; title?: string; body?: string; labels?: string[]; assignees?: string[];
-    milestone?: number; anchor?: { target_version: number }; [k: string]: unknown;
+    target_kind?: IssueReference["target_kind"]; target_id?: string; note?: string;
+    milestone?: number; anchor?: IssueAnchor; [k: string]: unknown;
   };
 }
 
 export interface IssueHistory {
   issue: IssueRecord;
   events: IssueEvent[];
+  /** Keyed by reply version. Derived locally from the original target event. */
+  excerpts?: ReadonlyMap<number, { text: string; truncated: boolean }>;
 }
 
 // Native issue v1 omits the incarnation. Compare every coordinate it does return,
@@ -385,13 +424,45 @@ function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue
   }
 }
 
-function checkIssue(issue: IssueRecord) {
-  if (typeof issue.title !== "string" || typeof issue.body !== "string" || typeof issue.locked !== "boolean" ||
+function targetKey(target: Pick<IssueReference, "target_kind" | "target_id">, issue: number, format: ObjectFormat) {
+  const kind = targetKinds.indexOf(target?.target_kind);
+  const id = target?.target_id;
+  if (kind < 0 || typeof id !== "string" || (target.target_kind === "commit"
+      ? !validOid(format, id)
+      : !/^[1-9][0-9]{0,19}$/.test(id) || BigInt(id) > 0xffff_ffff_ffff_ffffn ||
+        (target.target_kind === "issue" && id === String(issue)))) {
+    throw new ForgePageError("invalid issue reference target");
+  }
+  return kind + ":" + id.padStart(20, "0");
+}
+
+function validNote(note: string) {
+  return recordText(note, 256) && !/\p{Cc}/u.test(note.replaceAll("\t", ""));
+}
+
+function sameReference(a: IssueReference, b: IssueReference | undefined) {
+  return a.target_kind === b?.target_kind && a.target_id === b.target_id && a.note === b.note &&
+    a.added_by === b.added_by && a.added_at_version === b.added_at_version;
+}
+
+function checkIssue(issue: IssueRecord, format: ObjectFormat) {
+  if (!recordText(issue.title, 256, true) || !recordText(issue.body, 65536) || typeof issue.locked !== "boolean" ||
+      !validPrincipal(issue.opened_by) || !validPrincipal(issue.last_actor) ||
       (issue.state !== "open" && issue.state !== "closed") ||
       !Number.isSafeInteger(issue.comments) || issue.comments < 0 || issue.comments >= issue.version ||
       (issue.milestone !== null && (!Number.isSafeInteger(issue.milestone) || issue.milestone <= 0)) ||
-      [issue.labels, issue.assignees].some(list => !Array.isArray(list) || list.some(value => typeof value !== "string"))) {
+      !validLabels(issue.labels) || !validAssignees(issue.assignees) ||
+      !Array.isArray(issue.cross_references) || issue.cross_references.length > 64) {
     throw new ForgePageError("invalid issue snapshot");
+  }
+  let previous = "";
+  for (const edge of issue.cross_references) {
+    const key = targetKey(edge, issue.number, format);
+    if (key <= previous || !validNote(edge.note) || !validPrincipal(edge.added_by) ||
+        !Number.isSafeInteger(edge.added_at_version) || edge.added_at_version < 2 || edge.added_at_version > issue.version) {
+      throw new ForgePageError("invalid issue reference");
+    }
+    previous = key;
   }
 }
 
@@ -399,31 +470,68 @@ function sameIssue(a: IssueRecord, b: IssueRecord) {
   const same = (x: string[], y: string[]) => Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
   return a.number === b?.number && a.version === b.version && a.title === b.title && a.body === b.body &&
     a.state === b.state && a.locked === b.locked && a.milestone === b.milestone && a.comments === b.comments &&
-    a.opened_by === b.opened_by && a.last_actor === b.last_actor && same(a.labels, b.labels) && same(a.assignees, b.assignees);
+    a.opened_by === b.opened_by && a.last_actor === b.last_actor && same(a.labels, b.labels) && same(a.assignees, b.assignees) &&
+    Array.isArray(b.cross_references) && a.cross_references.length === b.cross_references.length &&
+    a.cross_references.every((edge, i) => sameReference(edge, b.cross_references[i]));
+}
+
+// Admission anchors a reply to the body supplied by a particular event. A
+// title-only edit has no body, even if the issue still has a description.
+// Verify the UTF-8 span here. The forge supplies both document digests.
+function issueExcerpt(events: IssueEvent[], version: number, anchor: IssueAnchor | undefined, bodies: Map<number, Buffer>) {
+  if (!anchor || !Number.isSafeInteger(anchor.target_version) || anchor.target_version < 1 || anchor.target_version >= version ||
+      !validOid("sha256", anchor.anchor_id) || !validOid("sha256", anchor.parse_profile_sha256)) {
+    throw new ForgePageError("invalid issue anchor");
+  }
+  const { target_version: target, byte_start: start, byte_end: end } = anchor;
+  let bytes = bodies.get(target);
+  if (!bytes) {
+    const action = events[target - 1]!.action;
+    if (!["open", "edit", "comment", "comment-anchored"].includes(action.name) || action.body === undefined) {
+      throw new ForgePageError("missing issue anchor body");
+    }
+    bytes = Buffer.from(action.body);
+    bodies.set(target, bytes);
+  }
+  const boundary = (offset: number) => offset === bytes.length || (bytes[offset]! & 0xc0) !== 0x80;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start ||
+      end > bytes.length || !boundary(start) || !boundary(end)) {
+    throw new ForgePageError("invalid issue anchor range");
+  }
+  // Many replies can select the same long paragraph.
+  let cut = Math.min(start + 512, end);
+  while (!boundary(cut)) cut--;
+  return { text: bytes.toString("utf8", start, cut), truncated: cut < end };
 }
 
 // Reconcile the discussion with the selected snapshot before rendering it.
 // A title-only edit preserves the description, while an explicit empty body clears it.
-function checkIssueHistory(issue: IssueRecord, events: IssueEvent[]) {
+function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: ObjectFormat) {
   let title: string | undefined;
   let body: string | undefined;
+  let labels = new Set<string>();
+  const assignees = new Set<string>();
+  const references = new Map<string, IssueReference>();
+  const bodies = new Map<number, Buffer>();
+  const excerpts = new Map<number, { text: string; truncated: boolean }>();
   let comments = 0, closed = false, locked = false;
   let milestone: number | null = null;
   for (const { actor, version, action } of events) {
-    if (typeof actor !== "string" || !actor || typeof action?.name !== "string" ||
+    if (!validPrincipal(actor) || typeof action?.name !== "string" ||
         (version === 1) !== (action.name === "open") ||
-        (action.title !== undefined && typeof action.title !== "string") ||
-        (action.body !== undefined && typeof action.body !== "string") ||
-        (action.labels !== undefined && (!Array.isArray(action.labels) || action.labels.some(label => typeof label !== "string")))) {
+        (action.title !== undefined && !recordText(action.title, 256, true)) ||
+        (action.body !== undefined && !recordText(action.body, 65536)) ||
+        (action.labels !== undefined && !validLabels(action.labels))) {
       throw new ForgePageError("invalid issue event");
     }
     switch (action.name) {
       case "open":
-        if (actor !== issue.opened_by || action.title === undefined || action.body === undefined) {
+        if (actor !== issue.opened_by || action.title === undefined || action.body === undefined || !action.labels) {
           throw new ForgePageError("invalid issue opening");
         }
         title = action.title;
         body = action.body;
+        labels = new Set(action.labels);
         break;
       case "edit":
         if (action.title === undefined && action.body === undefined && action.labels === undefined) {
@@ -431,21 +539,56 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[]) {
         }
         title = action.title ?? title;
         body = action.body ?? body;
+        if (action.labels) labels = new Set(action.labels);
         break;
+      case "add-labels":
+        if (!action.labels?.length) throw new ForgePageError("missing issue labels");
+        for (const label of action.labels) labels.add(label);
+        if (labels.size > 32) throw new ForgePageError("too many issue labels");
+        break;
+      case "assign":
+      case "unassign":
+        if (!action.assignees?.length || !validAssignees(action.assignees)) throw new ForgePageError("invalid issue assignees");
+        for (const id of action.assignees) {
+          if (action.name === "assign") assignees.add(id);
+          else assignees.delete(id);
+        }
+        if (assignees.size > 16) throw new ForgePageError("too many issue assignees");
+        break;
+      case "add-cross-reference":
+      case "remove-cross-reference": {
+        const { target_kind, target_id, note } = action;
+        if (!target_kind || !target_id) throw new ForgePageError("missing issue reference target");
+        const key = targetKey({ target_kind, target_id }, issue.number, format);
+        if (action.name === "remove-cross-reference") {
+          if (!references.delete(key)) throw new ForgePageError("missing issue reference");
+        } else {
+          if (references.has(key) || references.size >= 64 || note === undefined || !validNote(note)) {
+            throw new ForgePageError("invalid issue reference addition");
+          }
+          references.set(key, { target_kind, target_id, note, added_by: actor, added_at_version: version });
+        }
+        break;
+      }
       case "comment":
       case "comment-anchored": {
-        const target = action.anchor?.target_version;
-        if (locked || !action.body?.trim() || (action.name === "comment-anchored" &&
-            (target === undefined || !Number.isSafeInteger(target) || target < 1 || target >= version))) {
+        if (locked || !action.body || !/\P{White_Space}/u.test(action.body)) {
           throw new ForgePageError("invalid issue comment");
         }
+        if (action.name === "comment-anchored") excerpts.set(version, issueExcerpt(events, version, action.anchor, bodies));
         comments++;
         break;
       }
-      case "close": closed = true; break;
-      case "reopen": closed = false; break;
-      case "lock": locked = true; break;
-      case "unlock": locked = false; break;
+      case "close":
+      case "reopen":
+        if (closed === (action.name === "close")) throw new ForgePageError("invalid issue state transition");
+        closed = !closed;
+        break;
+      case "lock":
+      case "unlock":
+        if (locked === (action.name === "lock")) throw new ForgePageError("invalid issue lock transition");
+        locked = !locked;
+        break;
       case "set-milestone":
         if (!action.milestone || !Number.isSafeInteger(action.milestone) || action.milestone < 1) {
           throw new ForgePageError("invalid issue milestone");
@@ -453,13 +596,19 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[]) {
         milestone = action.milestone;
         break;
       case "clear-milestone": milestone = null; break;
+      default: throw new ForgePageError("unknown issue action");
     }
   }
   if (issue.title !== title || issue.body !== body || issue.comments !== comments ||
+      labels.size !== issue.labels.length || issue.labels.some(label => !labels.has(label)) ||
+      assignees.size !== issue.assignees.length || issue.assignees.some(id => !assignees.has(id)) ||
+      references.size !== issue.cross_references.length ||
+      issue.cross_references.some(edge => !sameReference(edge, references.get(targetKey(edge, issue.number, format)))) ||
       issue.last_actor !== events.at(-1)?.actor || closed !== (issue.state === "closed") ||
       issue.locked !== locked || issue.milestone !== milestone) {
     throw new ForgePageError("inconsistent issue history");
   }
+  return excerpts;
 }
 
 /** Every issue at one forge snapshot, ascending by number, with its full event history. */
@@ -468,7 +617,7 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
   await numberedPages<IssuePage & { issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
     checkIssuePage(page, expected, "issue_page");
     checkList(page.issues, window);
-    for (const row of page.issues) checkIssue(row);
+    for (const row of page.issues) checkIssue(row, expected.object_format);
     all.push(...page.issues);
   });
   const out: IssueHistory[] = [];
@@ -484,8 +633,8 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
         events.push(...page.events);
       }, "after_version",
     );
-    checkIssueHistory(issue, events);
-    out.push({ issue, events });
+    const excerpts = checkIssueHistory(issue, events, expected.object_format);
+    out.push({ issue, events, excerpts });
   }
   return { snapshot, issues: out };
 }
@@ -557,21 +706,13 @@ function pullRef(hex: string) {
   return strToHex(name) === hex ? name : null;
 }
 
-function pullText(value: string, limit: number, singleLine = false) {
-  return typeof value === "string" && value.length <= limit && Buffer.byteLength(value) <= limit &&
-    value.isWellFormed() && !value.includes("\0") && (!singleLine || (/\P{White_Space}/u.test(value) && !/\p{Cc}/u.test(value)));
-}
-
-const pullActor = (id: string | null) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
-
 function checkPull(p: PullRecord, format: ObjectFormat) {
   const { data, merge } = p;
   if (!["open", "closed", "merged"].includes(p.state) || p.merge_only !== (data === null) ||
       (p.merge_only && (p.state !== "merged" || p.opened_by !== null || p.last_metadata_actor !== null)) ||
-      (!p.merge_only && (!data || !validOid(format, data.target_tip) || !pullText(data.title, 256, true) ||
-        !pullText(data.body, 65536) || !pullActor(p.opened_by) || !pullActor(p.last_metadata_actor))) ||
-      !Array.isArray(p.labels) || p.labels.length > 32 || p.labels.some((label, i) =>
-        !pullText(label, 64, true) || (i > 0 && Buffer.compare(Buffer.from(p.labels[i - 1]!), Buffer.from(label)) >= 0)) ||
+      (!p.merge_only && (!data || !validOid(format, data.target_tip) || !recordText(data.title, 256, true) ||
+        !recordText(data.body, 65536) || !validPrincipal(p.opened_by) || !validPrincipal(p.last_metadata_actor))) ||
+      !validLabels(p.labels) ||
       (p.state === "merged" ? !merge : merge !== null)) {
     throw new ForgePageError("inconsistent pull metadata");
   }
@@ -594,7 +735,7 @@ function checkPull(p: PullRecord, format: ObjectFormat) {
 // Mirror the native source-comment profile's structural checks. Only native admission
 // verifies membership and complete lines in the original pair of Git trees.
 function checkPullComment(c: PullComment, pull: PullRecord) {
-  if (!pullActor(c.actor) || !pullText(c.body, 65536) || !/\P{White_Space}/u.test(c.body)) {
+  if (!validPrincipal(c.actor) || !recordText(c.body, 65536) || !/\P{White_Space}/u.test(c.body)) {
     throw new ForgePageError("invalid pull comment");
   }
   const a = c.anchor;

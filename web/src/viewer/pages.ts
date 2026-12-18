@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { Commit, Person, TreeEntry } from "./git";
 import { hasBytePath, pathHex, pathKey, pathLabel, pathUrl } from "./paths";
 import {
-  githubLink, type Imported, imported, type IssueHistory, type Observation, observations,
+  githubLink, type Imported, imported, type IssueHistory, type IssueReference, type Observation, observations,
   type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith,
 } from "./forge";
 import {
@@ -817,8 +817,21 @@ function eventLine(icon: string, cls: string, html: string) {
   return `<div class="event"><span class="dot ${cls}">${icon}</span><span>${html}</span></div>`;
 }
 
-export function issuePage(r: Repo, h: IssueHistory): Fragment {
+export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>): Fragment {
   const is = h.issue;
+  function reference(kind: IssueReference["target_kind"], id: string) {
+    // Link only to a page selected for this run. Never resolve a typed target
+    // through the bare #number lookup or turn the note into Markdown.
+    if (kind === "commit") {
+      return r.commits.has(id)
+        ? `<a ${selectionHref(`${r.base}/commit/${id}`)}>Commit <code>${short(id)}</code></a>`
+        : `Commit <code>${escape(id)}</code>`;
+    }
+    if (kind === "discussion") return `Discussion #${escape(id)}`;
+    const page = `${kind === "issue" ? "issues" : "pulls"}/${id}`;
+    const label = `${kind === "issue" ? "Issue" : "Pull request"} #${escape(id)}`;
+    return targets?.has(page) ? `<a ${selectionHref(`${r.base}/${page}`)}>${label}</a>` : label;
+  }
   const openEvent = h.events.find((e) => e.action.name === "open");
   const openProv = openEvent ? provenance(r, openEvent.actor, openEvent.action.body) : provenance(r, is.opened_by, is.body);
   const who = opener(openEvent?.actor ?? is.opened_by, openProv);
@@ -826,10 +839,16 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
   // Only the opening event can attribute the original import. A replacement
   // description belongs to its editor, even if it contains an attribution block.
   const edit = h.events.findLast(e => e.action.name === "edit" && e.action.body !== undefined);
-  // The import records one closing time, the last; only the last close event can carry it.
-  const lastClose = h.events.findLastIndex((e) => e.action.name === "close");
+  // The importer emits one close for an already closed source issue. Later
+  // reopen/close cycles belong to the native history.
+  const originalClose = h.events.find(e => e.action.name === "close");
   const timeline: string[] = [];
-  for (const [i, e] of h.events.entries()) {
+  // A historical span must never bring back a cleared description or
+  // expose an import's attribution envelope as quoted discussion text.
+  const visibleBodies = new Set<number>();
+  if (edit) visibleBodies.add(edit.version);
+  else if (!openProv && openEvent) visibleBodies.add(openEvent.version);
+  for (const e of h.events) {
     const a = e.action;
     if (a.name === "open") {
       timeline.push(edit
@@ -841,26 +860,52 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
       const sameAuthor = e.actor === is.opened_by &&
         ((!openProv && !prov) || (openProv?.login && openProv.login === prov?.login));
       const author = sameAuthor ? ` <span class="badge">author</span>` : "";
-      const anchor = a.name === "comment-anchored" ? ` <span class="badge">on version ${a.anchor!.target_version}</span>` : "";
-      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov?.body ?? a.body!, prov?.url, author + anchor));
+      let location = "";
+      if (a.name === "comment-anchored") {
+        const anchor = a.anchor!;
+        const excerpt = h.excerpts?.get(e.version);
+        const target = h.events[anchor.target_version - 1]!;
+        const description = target.action.name === "open" || target.action.name === "edit";
+        const quote = excerpt && visibleBodies.has(target.version)
+          ? `<code>${escape(excerpt.text)}</code>${excerpt.truncated ? "…" : ""}`
+          : description && edit ? "Previous description" : "Imported text";
+        location = `<div class="review-location">Reply on version ${target.version} · bytes [${anchor.byte_start}, ${anchor.byte_end})<br>${quote}
+          <details><summary>Recorded anchor</summary>Anchor ID <code>${escape(anchor.anchor_id)}</code><br>Parse profile SHA-256 <code>${escape(anchor.parse_profile_sha256)}</code></details></div>`;
+      }
+      if (!prov) visibleBodies.add(e.version);
+      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov?.body ?? a.body!, prov?.url, author, location));
     } else if (a.name === "close") {
-      const when = i === lastClose && is.state !== "open" ? isoSeconds(openProv?.closedAt) : undefined;
+      const when = e === originalClose && e.actor === is.opened_by ? isoSeconds(openProv?.closedAt) : undefined;
       const reason = openProv?.stateReason === "not_planned" ? " as not planned" : openProv?.stateReason === "completed" ? " as completed" : "";
-      timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${reason}${when ? ` ${date(when)}` : ""}`));
+      timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${when !== undefined ? `${reason} ${date(when)}` : ""}`));
     } else if (a.name === "reopen") {
       timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
+    } else if (a.name === "assign" || a.name === "unassign") {
+      const ids = a.assignees!.map(id => `<code>${escape(id)}</code>`).join(", ");
+      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
+    } else if (a.name === "add-cross-reference" || a.name === "remove-cross-reference") {
+      const add = a.name === "add-cross-reference";
+      const target = reference(a.target_kind!, a.target_id!);
+      const note = add && a.note ? ` — ${escape(a.note)}` : "";
+      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${add ? "linked" : "unlinked"} ${target}${note}`));
     } else {
       const changes = [];
       if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
-      if (a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
-      if (Array.isArray(a.labels)) changes.push(a.labels.length ? a.labels.map(l => labelPill(String(l))).join(" ") : "cleared labels");
-      const action = a.name === "set-milestone" ? `set milestone #${a.milestone}` : escape(a.name.replace(/[-_]/g, " "));
+      if (a.name === "edit" && a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
+      if ((a.name === "edit" || a.name === "add-labels") && a.labels) changes.push(a.labels.length ? a.labels.map(labelPill).join(" ") : "cleared labels");
+      const action = a.name === "set-milestone" ? `set milestone #${a.milestone}`
+        : a.name === "clear-milestone" ? "cleared the milestone"
+        : a.name === "add-labels" ? "added labels"
+        : a.name === "lock" ? "locked the discussion"
+        : a.name === "unlock" ? "unlocked the discussion" : "";
       const summary = a.name === "edit" ? changes.join(" · ") : [action, ...changes].join(" ");
       timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${summary}`));
     }
   }
   const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
-  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>#${is.milestone}</p></section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
+  const related = is.cross_references.map(edge =>
+    `<p>${reference(edge.target_kind, edge.target_id)}${edge.note ? `<br>${escape(edge.note)}` : ""}</p>`).join("");
+  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>#${is.milestone}</p></section>` : ""}${related ? `<section><h2>Cross-references</h2>${related}</section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
   return {
     title: `${is.title} · Issue #${is.number}`,
     tab: "issues",

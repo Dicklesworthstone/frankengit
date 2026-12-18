@@ -148,6 +148,37 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Reading an issue across edits
+
+The generator replays the [issue history](../docs/HTTP_ISSUE_API.md#read-state-and-exact-commentaction-history)
+in version order across page boundaries. An edit can replace the entire label
+set, including clearing it. An [addition](../docs/NATIVE_ISSUE_LABELS.md)
+keeps existing labels. Assign and unassign events name the affected principals,
+including when membership stays the same. The timeline shows each operation.
+The sidebar shows the result at the selected head.
+
+**Cross-references** lists active links recorded by the forge. A reference to
+issue 12 and one to pull request 12 have distinct destinations even when a
+bare `#12` has no link. Removing a reference leaves its events in the timeline.
+Notes appear as literal text. The generator links only to issues, native pull
+requests and commits in this publication. Discussions and unavailable targets
+remain readable by kind and ID. A merge receipt alone cannot supply a PR page
+for a reference. Resolving the links needs no extra forge requests.
+
+An anchored reply identifies a prior event and a half-open range in its UTF-8
+body. For example, in `café` the range `[3, 5)` selects `é`. The viewer checks
+both byte boundaries against that event, even if the description has since
+changed. For text still displayed, the reply quotes up to 512 bytes and marks
+a longer selection with an ellipsis. It omits quotes from superseded
+descriptions and imported attribution blocks. **Recorded anchor** shows the
+anchor ID and parse profile digest supplied by the forge. The viewer does
+not recompute the native document parse.
+
+Use a native server that returns `cross_references` on issue snapshots,
+including an empty array when there are none, and `labels` on opening events.
+Missing fields, unknown actions, inconsistent history or a cut through a
+UTF-8 character stop generation before the new frame is published.
+
 ### Inspect a local preview across two runs
 
 Run this from `web/` with the site built and the local proxy configured for
