@@ -594,6 +594,20 @@ SHA-256 digest, so the reader can choose a single index shard directly.
 Only the current run's selections enter the new index. Retained copies of
 a deleted path do not bring it back into the listing.
 
+**Restarting a preview.** Suppose a rebuild stops halfway through writing a
+README page. The running viewer still needs the copy its frame selected.
+Even a rebuild from scratch can choose that same address if the README
+and its rendering inputs stayed the same. The generator writes each file
+to a separate sibling first, then renames it into place. An open reader
+can finish reading the previous file. A new reader checks the page and
+its metadata together against the digest in the frame.
+
+The generator keeps its own list of reusable results in a manifest.
+Losing that list costs work on the next run. It leaves the published
+frame in place. A damaged row loses its shortcut, while intact rows
+can still save work. See [recovering a preview](web/README.md#recovering-a-preview)
+for the difference between a missing cache entry and a failed write.
+
 A source-bound link carries `fg_source`, derived from the repository scope,
 branch, tip and forge snapshot. Regenerating the same source preserves
 that link. If the selection has changed, the viewer returns HTTP 409 and

@@ -1,8 +1,8 @@
 // Where generated pages go: Workers KV through the bulk API, or a local directory for
 // previews. A manifest beside the generator's state records what each key last held, so a run
 // can skip rendering and uploading entries with a known matching value.
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { VisibilityPermitStage } from "../visibility";
 import { INLINE_ENTRIES, type PageIndex, payloadIdentity, payloadKey, SHARD_BYTES, shardKey } from "./keys";
@@ -33,6 +33,8 @@ const BATCH_KEYS = 5000;
 const BATCH_BYTES = 60 * 1024 * 1024;
 const VALUE_BYTES = 25 * 1024 * 1024;
 const METADATA_BYTES = 1024;
+// A 512-byte KV key can expand to six bytes per character when JSON-escaped.
+const SIDECAR_BYTES = 6 * 512 + METADATA_BYTES + 32;
 const metadataBytes = (metadata: object) => Buffer.byteLength(JSON.stringify(metadata));
 const localFile = (dir: string, key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
 
@@ -56,10 +58,55 @@ export function pageMetadata(title: string, tab: Tab, description?: string) {
   return clipped(low);
 }
 
-function replaceFile(path: string, value: string | Uint8Array) {
-  const tmp = path + ".next";
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+// The manifest only saves work. Lost or malformed hints require regeneration.
+// I/O failures must still stop publication, including before a KV upload.
+function loadEntries(path: string, version: number, remote: boolean): Manifest["entries"] {
+  const entries: Manifest["entries"] = Object.create(null);
+  let loaded: unknown;
   try {
-    writeFileSync(tmp, value);
+    const stat = lstatSync(path);
+    if (!stat.isFile()) throw new Error("Expected a regular file for the generator manifest");
+    loaded = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return entries;
+    throw error;
+  }
+  if (!isRecord(loaded) || !Number.isSafeInteger(loaded.version) || !isRecord(loaded.entries)) return entries;
+  // Legacy bulk CLI success did not establish that every key was stored.
+  if (remote && loaded.kvReceipt !== 1) return entries;
+  for (const key of Object.keys(loaded.entries)) {
+    const row = loaded.entries[key];
+    if (!isRecord(row) || typeof row.h !== "string" || !/^[0-9a-f]{64}$/.test(row.h)) continue;
+    if (row.physical !== undefined && typeof row.physical !== "string") continue;
+    // A renderer change can keep a verified payload digest, but must render again.
+    const s = loaded.version === version && typeof row.s === "string" ? row.s : undefined;
+    entries[key] = { h: row.h, s, physical: row.physical };
+  }
+  return entries;
+}
+
+function replaceFile(path: string, value: string | Uint8Array) {
+  // Never truncate a file reachable through a previous frame or a leftover
+  // staging name. Only clean up a file we successfully created ourselves.
+  let tmp = path + ".next";
+  let fd: number;
+  try {
+    fd = openSync(tmp, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (lstatSync(tmp).isDirectory()) throw new Error("Cannot stage generator output over a directory");
+    tmp = `${path}.${randomUUID()}.next`;
+    fd = openSync(tmp, "wx");
+  }
+  try {
+    try {
+      writeFileSync(fd, value);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, path);
   } catch (error) {
     rmSync(tmp, { force: true });
@@ -94,13 +141,8 @@ export class Store {
     }
     mkdirSync(stateDir, { recursive: true });
     this.manifestPath = join(stateDir, target.kind === "kv" ? `manifest-${target.namespaceId}.json` : "manifest-local.json");
-    const loaded: Manifest | undefined = existsSync(this.manifestPath) ? JSON.parse(readFileSync(this.manifestPath, "utf8")) : undefined;
-    // A renderer change can keep verified payload digests. Legacy remote digests
-    // cannot justify either a render skip or an upload skip, even at the same version.
-    const usable = target.kind === "dir" || loaded?.kvReceipt === 1;
-    this.manifest = { version, entries: usable ? loaded?.entries ?? {} : {} };
+    this.manifest = { version, entries: loadEntries(this.manifestPath, version, target.kind === "kv") };
     if (target.kind === "kv") this.manifest.kvReceipt = 1;
-    if (loaded && loaded.version !== version) for (const e of Object.values(this.manifest.entries)) delete e.s;
     if (target.kind === "dir") mkdirSync(target.dir, { recursive: true });
   }
 
@@ -110,10 +152,9 @@ export class Store {
     if (this.target.kind === "kv") return true;
     const file = localFile(this.target.dir, key);
     try {
-      for (const path of [file, file + ".json"]) {
-        const stat = statSync(path);
-        if (!stat.isFile() || stat.size > BATCH_BYTES) return false;
-      }
+      const payload = lstatSync(file);
+      const metadata = lstatSync(file + ".json");
+      if (!payload.isFile() || payload.size > VALUE_BYTES || !metadata.isFile() || metadata.size > SIDECAR_BYTES) return false;
       const sidecar = JSON.parse(readFileSync(file + ".json", "utf8"));
       return sidecar?.key === key && Object.hasOwn(sidecar, "metadata") &&
         digest({ key, value: readFileSync(file), metadata: sidecar.metadata }) === hash;
@@ -168,7 +209,7 @@ export class Store {
   /** True when `key` was last written from exactly `source`, so rendering it again can be skipped. */
   current(key: string, source: string) {
     const known = this.manifest.entries[key];
-    if (known?.s !== source || !/^[0-9a-f]{64}$/.test(known.h)) return false;
+    if (known?.s !== source) return false;
     const id = hash(key);
     const physical = this.pages ? payloadKey(this.pages.scope, id, known.h) : key;
     if ((known.physical ?? key) !== physical || !this.matches(physical, known.h)) return false;
@@ -238,11 +279,10 @@ export class Store {
       await this.beforeWrite?.("batch_write");
       for (const e of batch) {
         const file = localFile(this.target.dir, e.key);
-        // The frame is the only mutable publication pointer. A concurrent preview must read
-        // either the complete old JSON or the complete new JSON, even on a short write.
-        writeFileSync(file + ".json", JSON.stringify({ key: e.key, metadata: e.metadata ?? null }));
-        if (e.key.startsWith("c:")) replaceFile(file, e.value);
-        else writeFileSync(file, e.value);
+        // Even a cold rebuild can rewrite immutable addresses selected by the
+        // live frame. Readers must never see a partially written file.
+        replaceFile(file + ".json", JSON.stringify({ key: e.key, metadata: e.metadata ?? null }));
+        replaceFile(file, e.value);
       }
       return;
     }

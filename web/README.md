@@ -250,6 +250,31 @@ bytes produces a binary notice. The heading still opens the file page,
 where you can download the original bytes. An empty text file keeps its
 empty preview.
 
+### Recovering a preview
+
+Rerun the [local generation command](#inspect-a-local-preview-across-two-runs)
+with the same config and output directory. Keep one writer per target.
+The generator checks current forge visibility again, even when it can
+reuse every file page.
+
+| What happened | What to expect on retry |
+| --- | --- |
+| A page or its metadata file is missing, damaged or a symlink | The generator writes a fresh local copy. Until the selected bytes and metadata agree, a request can return 404. |
+| The state directory contains a truncated `manifest-local.json` | The generator rebuilds from the forge. A later run can reuse the repaired entries. |
+| An interrupted write left a file with the suffix `.next` | The next attempt stages the replacement under a fresh name and leaves the earlier file alone. |
+| The manifest path is a directory or symlink, or the filesystem refuses a write | Generation stops. Check the configured paths, permissions and available space before retrying. |
+
+The generator replaces each local file by rename. It publishes the frame
+after writing its selected content. A failed command can still leave new
+files on disk, including a new frame if the failure came after the rename.
+Check the served page after a retry. The manifest only tracks reusable
+work and cannot tell you which frame a reader saw.
+
+For Workers KV, a missing manifest or malformed JSON can require uploading
+the entire selection again. The generator requires an acknowledged batch
+before recording those keys as reusable. A filesystem error reading the
+manifest stops the run.
+
 ## Copy rules
 
 The site follows the same claim rules as the rest of the repository ([`AGENTS.md`](../AGENTS.md) §10). Numbers come from `src/data.ts` or link to the document that records them. Open work is described as open; [the reality check](../docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) is the reference. The licence is `LicenseRef-MIT-OpenAI-Anthropic-Rider` ([decision record](../docs/LICENSING_DECISION.md)), so the site says "source-available" and never "open source".

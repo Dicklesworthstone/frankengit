@@ -3,7 +3,9 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -3136,11 +3138,135 @@ describe("native Forge Source API viewer client", () => {
       await restore();
       writeFileSync(file + ".json", JSON.stringify({ key: "different", metadata: entry.metadata }));
       await restore();
+      writeFileSync(file + ".json", readFileSync(file + ".json", "utf8") + " ".repeat(8192));
+      await restore();
       const same = new Store(state, target, 1);
       await same.put({ key, value: entry.value, metadata: entry.metadata });
       await same.close();
       expect(same.unchanged).toBe(1);
       expect(new Store(state, target, 1).current(key, entry.source)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("preview restart treats a damaged manifest as a cache miss and still requires a fresh permit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-restart-"));
+    try {
+      const target = { kind: "dir", dir: join(root, "preview") } as const;
+      const path = join(root, "manifest-local.json");
+      const entry = { key: "p:demo:home", value: bytes("old"), source: "old" };
+      const initial = new Store(root, target, 1);
+      await initial.put(entry);
+      await initial.close();
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      for (const damage of ['{"version":1,', '{"version":1,"entries":[]}', '{"version":0,"entries":{"p:demo:home":null}}']) {
+        writeFileSync(path, damage);
+        const refused = new Store(root, target, 1, async stage => {
+          if (stage === "batch_write") throw new Error("revoked on restart");
+        });
+        await refused.put({ ...entry, value: bytes("new") });
+        await expect(refused.close()).rejects.toThrow("revoked on restart");
+        expect(readFileSync(path, "utf8")).toBe(damage);
+        expect(readFileSync(join(target.dir, hash(entry.key)), "utf8")).toBe("old");
+
+        const retry = new Store(root, target, 1);
+        expect(retry.current(entry.key, entry.source)).toBe(false);
+        await retry.put(entry);
+        await retry.close();
+        expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(saved);
+        expect(new Store(root, target, 1).current(entry.key, entry.source)).toBe(true);
+      }
+      // The other entries in a damaged cache can still avoid a render and a write.
+      const broken = { h: [saved.entries[entry.key].h], s: entry.source };
+      writeFileSync(path, JSON.stringify({ ...saved, entries: { ...saved.entries, broken, missing: null } }));
+      const partial = new Store(root, target, 1);
+      expect(partial.keys()).toEqual([entry.key]);
+      expect(partial.current(entry.key, entry.source)).toBe(true);
+      const namespaceId = "a".repeat(32);
+      const remote = { kind: "kv", namespaceId, cwd: root } as const;
+      const kvPath = join(root, `manifest-${namespaceId}.json`);
+      writeFileSync(kvPath, JSON.stringify({ version: 1, kvReceipt: 1, entries: { ...saved.entries, broken } }));
+      const kv = new Store(root, remote, 1);
+      expect(kv.current("broken", entry.source)).toBe(false);
+      expect(kv.current(entry.key, entry.source)).toBe(true);
+      writeFileSync(kvPath, '{"kvReceipt":1,');
+      const cold = new Store(root, remote, 1);
+      expect(cold.current(entry.key, entry.source)).toBe(false);
+      await cold.put(entry);
+      expect(cold.unchanged).toBe(0);
+      rmSync(kvPath);
+      symlinkSync(path, kvPath);
+      expect(() => new Store(root, remote, 1)).toThrow("regular file");
+      rmSync(path);
+      mkdirSync(path);
+      expect(() => new Store(root, target, 1)).toThrow(/directory|regular file/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("preview replacement leaves prior file links and interrupted staging files intact", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-links-"));
+    try {
+      const target = { kind: "dir", dir: join(root, "preview") } as const;
+      const store = new Store(root, target, 1);
+      const entry = { key: "p:demo:home", value: bytes("new page"), source: "new" };
+      const frame = { key: chromeKey("demo"), value: bytes("{}") };
+      const page = join(target.dir, hash(entry.key));
+      const pointer = join(target.dir, hash(frame.key));
+      const manifest = join(root, "manifest-local.json");
+      const sentinel = join(root, "existing");
+      writeFileSync(sentinel, "existing bytes");
+      linkSync(sentinel, page);
+      symlinkSync(sentinel, page + ".json");
+      linkSync(sentinel, pointer + ".next");
+      symlinkSync(sentinel, manifest + ".next");
+      await store.put(entry);
+      await store.flush();
+      await store.put(frame);
+      await store.close();
+      expect(readFileSync(sentinel, "utf8")).toBe("existing bytes");
+      for (const path of [pointer, manifest]) expect(readFileSync(path + ".next", "utf8")).toBe("existing bytes");
+      expect(readFileSync(pointer, "utf8")).toBe("{}");
+      expect(readFileSync(page, "utf8")).toBe("new page");
+      expect(new Store(root, target, 1).current(entry.key, entry.source)).toBe(true);
+      // Matching bytes through a symlink can change independently of the preview.
+      const copy = join(root, "copy");
+      writeFileSync(copy, entry.value);
+      rmSync(page);
+      symlinkSync(copy, page);
+      const repair = new Store(root, target, 1);
+      expect(repair.current(entry.key, entry.source)).toBe(false);
+      await repair.put(entry);
+      await repair.close();
+      writeFileSync(copy, "different");
+      expect(readFileSync(page, "utf8")).toBe("new page");
+      expect(new Store(root, target, 1).current(entry.key, entry.source)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("preview replacement cleans up only its own staging file when rename fails and retries the batch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-rename-"));
+    try {
+      const target = { kind: "dir", dir: join(root, "preview") } as const;
+      const store = new Store(root, target, 1);
+      const entry = { key: "p:demo:home", value: bytes("page"), source: "source" };
+      const path = join(target.dir, hash(entry.key));
+      mkdirSync(path);
+      writeFileSync(path + ".next", "leftover");
+      await store.put(entry);
+      await expect(store.flush()).rejects.toThrow(/directory|EISDIR/i);
+      expect(store.written).toEqual([]);
+      expect(existsSync(join(root, "manifest-local.json"))).toBe(false);
+      expect(readdirSync(target.dir).filter(name => name.endsWith(".next"))).toEqual([hash(entry.key) + ".next"]);
+      expect(readFileSync(path + ".next", "utf8")).toBe("leftover");
+      rmSync(path, { recursive: true });
+      await store.close();
+      expect(store.written).toEqual([entry.key]);
+      expect(new Store(root, target, 1).current(entry.key, entry.source)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
