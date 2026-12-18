@@ -133,9 +133,12 @@ pub(super) enum CredentialSource {
         grant: Grant,
     },
     /// Already-authenticated file/static grant attenuated strictly to read-only
-    /// scopes (for `Read` collaborators or authenticated strangers on a
-    /// canonically `Public` repository).
+    /// scopes (for `Read` collaborators, `ReadOnly`/`Closing` owners, or
+    /// authenticated callers on a canonically `Public` repository). Carries the
+    /// verified token SHA-256 digest so downstream `bearer_only()` checks still
+    /// fail closed on `Authorization: Basic` headers.
     AttenuatedGrant {
+        digest: [u8; 32],
         grant: Grant,
     },
     /// Accepts only live canonical principal tokens (`fg_pat_...`) and agent
@@ -921,11 +924,24 @@ impl CredentialSource {
                 Err(CredentialFailure::UnknownCredential)
             };
         }
-        if let Self::PublicAnonymousRead { grant } | Self::AttenuatedGrant { grant } = self {
+        if let Self::PublicAnonymousRead { grant } = self {
             if mfa_proof.is_some() {
                 return Err(CredentialFailure::UnknownCredential);
             }
             return Ok(grant.clone());
+        }
+        if let Self::AttenuatedGrant { digest, grant } = self {
+            if mfa_proof.is_some()
+                && grant.authentication != AdmissionAuthentication::HttpMultiFactor
+            {
+                return Err(CredentialFailure::UnknownCredential);
+            }
+            let candidate = credential_digest(authorization)?;
+            return if verify_mac(digest, &candidate) {
+                Ok(grant.clone())
+            } else {
+                Err(CredentialFailure::UnknownCredential)
+            };
         }
         if matches!(self, Self::CanonicalOnly) {
             return Err(CredentialFailure::UnknownCredential);
@@ -1118,7 +1134,9 @@ pub(super) fn extract_canonical_pat(authorization: Option<&str>) -> Option<Vec<u
     Some(user_pass[separator + 1..].to_vec())
 }
 
-fn credential_digest(authorization: Option<&str>) -> Result<[u8; 32], CredentialFailure> {
+pub(super) fn credential_digest(
+    authorization: Option<&str>,
+) -> Result<[u8; 32], CredentialFailure> {
     let (scheme, value) = authorization
         .and_then(|value| value.split_once(' '))
         .ok_or(CredentialFailure::UnknownCredential)?;
@@ -2924,5 +2942,92 @@ mod tests {
         }
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn attenuated_grant_enforces_token_digest_bearer_only_and_mfa_binding() {
+        let token = "b".repeat(64);
+        let other = "c".repeat(64);
+        let digest = sha256_digest(token.as_bytes());
+        let principal = PrincipalId::from_bytes([0x42; 16]);
+        let mut base_grant = grant(principal, "read,issues-read").unwrap();
+        base_grant.attenuate_to_read_only();
+
+        let attenuated = CredentialSource::AttenuatedGrant {
+            digest,
+            grant: base_grant.clone(),
+        };
+        let bearer_ok = format!("Bearer {token}");
+        let bearer_wrong = format!("Bearer {other}");
+        let basic_ok = basic(format!("git:{token}").as_bytes());
+        let basic_wrong = basic(format!("git:{other}").as_bytes());
+
+        // Native API routes pass `bearer_only(Some("Basic ...")) == None`:
+        // `AttenuatedGrant` MUST fail closed with UnknownCredential (never
+        // fall through like `PublicAnonymousRead`).
+        assert_eq!(
+            attenuated
+                .authenticate(super::super::bearer_only(Some(&basic_ok)))
+                .err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
+        assert_eq!(
+            attenuated.authenticate(None).err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
+        // Wrong tokens fail closed for both Bearer and Basic.
+        assert_eq!(
+            attenuated.authenticate(Some(&bearer_wrong)).err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
+        assert_eq!(
+            attenuated.authenticate(Some(&basic_wrong)).err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
+        // Matching Bearer (native API + Git) and matching Basic (Git/LFS) succeed.
+        assert_eq!(
+            attenuated
+                .authenticate(super::super::bearer_only(Some(&bearer_ok)))
+                .unwrap()
+                .principal,
+            principal,
+        );
+        assert_eq!(
+            attenuated.authenticate(Some(&basic_ok)).unwrap().principal,
+            principal,
+        );
+        // Unverified MFA proof on a non-MFA attenuated grant fails closed.
+        assert_eq!(
+            attenuated
+                .authenticate_with_mfa(Some(&bearer_ok), Some("1:2:00"))
+                .err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
+        // Already-verified MFA attenuated grant preserves its MFA proof path.
+        let mut mfa_grant = base_grant;
+        mfa_grant.authentication = AdmissionAuthentication::HttpMultiFactor;
+        let mfa_attenuated = CredentialSource::AttenuatedGrant {
+            digest,
+            grant: mfa_grant,
+        };
+        assert_eq!(
+            mfa_attenuated
+                .authenticate_with_mfa(Some(&bearer_ok), Some("1:2:00"))
+                .unwrap()
+                .authentication,
+            AdmissionAuthentication::HttpMultiFactor,
+        );
+        // `PublicAnonymousRead` still permits `None` while refusing MFA proofs.
+        let anon = CredentialSource::PublicAnonymousRead {
+            grant: Grant::public_anonymous_read(),
+        };
+        assert_eq!(
+            anon.authenticate(None).unwrap().principal,
+            Grant::PUBLIC_ANONYMOUS_PRINCIPAL,
+        );
+        assert_eq!(
+            anon.authenticate_with_mfa(None, Some("1:2:00")).err(),
+            Some(CredentialFailure::UnknownCredential),
+        );
     }
 }

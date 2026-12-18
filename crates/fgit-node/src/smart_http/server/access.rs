@@ -550,7 +550,7 @@ pub(super) fn enforce_route_access(
     let policy = classify_route_policy(envelope, &profile.route);
 
     // Resolve acting principal without disclosing existence on failure.
-    let mut file_grant: Option<Grant> = None;
+    let mut file_grant: Option<([u8; 32], Grant)> = None;
     let actor: Option<PrincipalId> = if canonical_authenticated {
         match &profile.credentials {
             CredentialSource::CanonicalToken { grant, .. } => Some(grant.principal),
@@ -573,8 +573,10 @@ pub(super) fn enforce_route_access(
                 if is_principal_deprovisioned(profile, grant.principal, transport_deadline)? {
                     return Err(Status::Unauthorized);
                 }
+                let digest =
+                    super::credentials::credential_digest(Some(auth)).map_err(Status::from)?;
                 let principal = grant.principal;
-                file_grant = Some(grant);
+                file_grant = Some((digest, grant));
                 Some(principal)
             }
             Err(CredentialFailure::UnknownCredential) => return Err(Status::Unauthorized),
@@ -643,32 +645,36 @@ pub(super) fn enforce_route_access(
         .as_ref()
         .is_some_and(|acc| !acc.lifecycle.permits_writes())
         || caller_read_only;
-    let attenuate_profile_to_read_only = |mut p: Profile, fg: Option<Grant>| -> Profile {
-        match &mut p.credentials {
-            CredentialSource::CanonicalToken { grant, .. }
-            | CredentialSource::AttenuatedGrant { grant } => grant.attenuate_to_read_only(),
-            _ => {
-                if let Some(mut g) = fg {
-                    g.attenuate_to_read_only();
-                    p.credentials = CredentialSource::AttenuatedGrant { grant: g };
+    let attenuate_profile_to_read_only =
+        |mut p: Profile, fg: Option<([u8; 32], Grant)>| -> Profile {
+            match &mut p.credentials {
+                CredentialSource::CanonicalToken { grant, .. }
+                | CredentialSource::AttenuatedGrant { grant, .. } => grant.attenuate_to_read_only(),
+                _ => {
+                    if let Some((digest, mut g)) = fg {
+                        g.attenuate_to_read_only();
+                        p.credentials = CredentialSource::AttenuatedGrant { digest, grant: g };
+                    }
                 }
             }
-        }
-        p
-    };
-    let attenuate_profile_to_public_read_only = |mut p: Profile, fg: Option<Grant>| -> Profile {
-        match &mut p.credentials {
-            CredentialSource::CanonicalToken { grant, .. }
-            | CredentialSource::AttenuatedGrant { grant } => grant.attenuate_to_public_read_only(),
-            _ => {
-                if let Some(mut g) = fg {
-                    g.attenuate_to_public_read_only();
-                    p.credentials = CredentialSource::AttenuatedGrant { grant: g };
+            p
+        };
+    let attenuate_profile_to_public_read_only =
+        |mut p: Profile, fg: Option<([u8; 32], Grant)>| -> Profile {
+            match &mut p.credentials {
+                CredentialSource::CanonicalToken { grant, .. }
+                | CredentialSource::AttenuatedGrant { grant, .. } => {
+                    grant.attenuate_to_public_read_only();
+                }
+                _ => {
+                    if let Some((digest, mut g)) = fg {
+                        g.attenuate_to_public_read_only();
+                        p.credentials = CredentialSource::AttenuatedGrant { digest, grant: g };
+                    }
                 }
             }
-        }
-        p
-    };
+            p
+        };
 
     match decision {
         AccessDecision::Uncontrolled => Ok(RouteAccessOutcome::Continue(
@@ -1019,7 +1025,8 @@ pub(super) fn serve(
         return Err(Status::BadRequest);
     }
 
-    // Require an authenticated caller (never PublicAnonymousRead).
+    // Require an authenticated caller (never PublicAnonymousRead, even when
+    // wrapped in `WithCapacityAccount`).
     if matches!(
         profile.credentials,
         CredentialSource::PublicAnonymousRead { .. }
@@ -1030,6 +1037,9 @@ pub(super) fn serve(
         .credentials
         .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(Status::from)?;
+    if grant.principal == Grant::PUBLIC_ANONYMOUS_PRINCIPAL {
+        return Err(Status::Unauthorized);
+    }
     if is_mutation && !(grant.permits(Service::ReceivePack) || grant.permits_protection(true)) {
         return Err(Status::Forbidden);
     }

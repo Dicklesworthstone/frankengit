@@ -965,6 +965,51 @@ fn mixed_workload_usage_views_warning_hysteresis_daily_log_and_metrics_privacy()
     assert!(body_ui.contains(&current_total.to_string()));
     assert!(!body_ui.contains("<script"));
 
+    // 3b. Native usage endpoints must enforce `bearer_only`: browser-cached
+    //     `Authorization: Basic` carrying the active owner's valid PAT MUST be
+    //     refused `401 Unauthorized` across all three usage routes (paired with
+    //     the `200 OK` Bearer assertions directly above).
+    let encode_basic = |user_pass: &str| -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = user_pass.as_bytes();
+        let mut out = String::from("Basic ");
+        for chunk in bytes.chunks(3) {
+            let first = chunk[0];
+            let second = chunk.get(1).copied().unwrap_or(0);
+            let third = chunk.get(2).copied().unwrap_or(0);
+            out.push(char::from(ALPHABET[usize::from(first >> 2)]));
+            out.push(char::from(
+                ALPHABET[usize::from(((first & 3) << 4) | (second >> 4))],
+            ));
+            out.push(if chunk.len() > 1 {
+                char::from(ALPHABET[usize::from(((second & 15) << 2) | (third >> 6))])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(ALPHABET[usize::from(third & 63)])
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let alice_basic = encode_basic(&format!("git:{alice_pat}"));
+    for suffix in ["/api/v1/account/usage", "/api/v1/usage", "/ui/usage"] {
+        let (st_basic, _, body_basic) = http_raw(
+            addr,
+            "GET",
+            &format!("{ROUTE_A}{suffix}"),
+            &[("Authorization", &alice_basic)],
+            &[],
+        );
+        assert_eq!(
+            st_basic, 401,
+            "owner Basic auth must be refused 401 on {suffix}, got {st_basic}: {body_basic}"
+        );
+    }
+
     // 4. Privacy non-disclosure: BOB (unauthorized stranger) & anonymous on private Repo A -> 401!
     let (st_bob, _, _) = http_raw(
         addr,

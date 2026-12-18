@@ -129,6 +129,33 @@ fn test_pubkey(seed: u8) -> [u8; 32] {
         .as_bytes()
 }
 
+fn encode_basic_header(user_pass: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = user_pass.as_bytes();
+    let mut encoded = String::from("Authorization: Basic ");
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(char::from(ALPHABET[usize::from(first >> 2)]));
+        encoded.push(char::from(
+            ALPHABET[usize::from(((first & 3) << 4) | (second >> 4))],
+        ));
+        encoded.push(if chunk.len() > 1 {
+            char::from(ALPHABET[usize::from(((second & 15) << 2) | (third >> 6))])
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            char::from(ALPHABET[usize::from(third & 63)])
+        } else {
+            '='
+        });
+    }
+    encoded.push_str("\r\n");
+    encoded
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2227,7 +2254,7 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
     let file_hex_token = "a".repeat(64);
     let file_creds_path = dir.path().join("file_auth.creds");
     let file_creds_body = format!(
-        "frankengit-http-credentials-v1 {} {} {}\n{} {} read\n",
+        "frankengit-http-credentials-v1 {} {} {}\n{} {} read,issues-read\n",
         hex_bytes(TENANT.as_bytes()),
         hex_bytes(FILE_AUTH_REPO.as_bytes()),
         hex_bytes(file_auth_node.repository_incarnation_id().as_bytes()),
@@ -2607,6 +2634,59 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
         ))
         .unwrap();
     assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // While Alice's account is `Closing` (`owner_read_only == true`), her file
+    // credential is attenuated to `CredentialSource::AttenuatedGrant`. Verify
+    // that `Authorization: Basic` STILL fails closed (`401`) on native APIs
+    // (`/api/v1/issues` and `/api/v1/usage`), while the EXACT SAME `Basic`
+    // header succeeds (`200`) on Git transport (`git-upload-pack`), and the
+    // EXACT SAME token as `Bearer` succeeds (`200`) on both native APIs.
+    let file_basic = encode_basic_header(&format!("git:{file_hex_token}"));
+    for native_suffix in ["/api/v1/issues", "/api/v1/usage"] {
+        let basic_resp = http_raw(
+            addr,
+            "GET",
+            &format!("{FILE_AUTH_ROUTE}{native_suffix}"),
+            None,
+            None,
+            &file_basic,
+            None,
+        );
+        assert_eq!(
+            basic_resp.status, 401,
+            "attenuated file token via Basic auth must be refused 401 on {native_suffix}: {}",
+            basic_resp.body
+        );
+        let bearer_resp = http_raw(
+            addr,
+            "GET",
+            &format!("{FILE_AUTH_ROUTE}{native_suffix}"),
+            Some(&file_hex_token),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            bearer_resp.status, 200,
+            "attenuated file token via Bearer auth permitted twin on {native_suffix}: {}",
+            bearer_resp.body
+        );
+    }
+    let git_basic_resp = http_raw(
+        addr,
+        "GET",
+        &format!("{FILE_AUTH_ROUTE}/info/refs?service=git-upload-pack"),
+        None,
+        None,
+        &file_basic,
+        None,
+    );
+    assert_eq!(
+        git_basic_resp.status, 200,
+        "attenuated file token via Basic auth permitted twin on Git upload-pack: {}",
+        git_basic_resp.body
+    );
+
     let (_, out) = id_node
         .runtime()
         .block_on(id_node.commit_account_deletion_in(

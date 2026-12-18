@@ -4,8 +4,9 @@
 //!
 //! Every route here runs AFTER [`super::access::enforce_route_access`], so
 //! unauthorized callers on a private repository receive the exact same
-//! `401 Unauthorized` response as an absent repository route, and anonymous
-//! requests are never granted usage access.
+//! `401 Unauthorized` response as an absent repository route, anonymous
+//! requests are never granted usage access, and authentication requires an
+//! explicit `Authorization: Bearer` credential (never browser-cached `Basic`).
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -102,7 +103,7 @@ pub(super) fn serve(
     let endpoint = parse_endpoint(envelope.method, envelope.target, &profile.route)?;
     let grant = profile
         .credentials
-        .authenticate_head(envelope.authorization(), raw_head)
+        .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|err| match err {
             CredentialFailure::UnknownCredential => Status::Unauthorized,
             other => Status::from(other),
