@@ -28,6 +28,7 @@ import {
   forgeLastChanges,
   ForgePageError,
   issues as forgeIssues,
+  MAX_BATCH_BLOBS,
   pullDiff,
   pulls as forgePulls,
   readBlobs,
@@ -72,6 +73,7 @@ import { PublicRepositoryPermitError, requirePublicRepository } from "../visibil
 const RENDER_VERSION = 8;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
+const BATCH_TARGET_BYTES = 4 * 1024 * 1024;
 
 interface Config {
   slug: string;
@@ -349,134 +351,116 @@ let chrome: Chrome;
 
   /* ---------------------------------------------------------------- files */
 
-  const decodeText = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  const prefetchedBlobs = new Map<string, Uint8Array | null>();
-
-  {
-    const rootReadme = readmeOf(repo, "");
-    const dirReadmes: { dir: TreeEntry; readme: TreeEntry | undefined }[] = [];
-    const uniqueReadmeEntries = new Map<string, TreeEntry>();
-    if (rootReadme) uniqueReadmeEntries.set(rootReadme.path, rootReadme);
-    for (const e of entries) {
-      if (e.type !== "tree") continue;
-      const r = readmeOf(repo, e.path);
-      dirReadmes.push({ dir: e, readme: r });
-      if (r) uniqueReadmeEntries.set(r.path, r);
+  // A directory needs its README even when the file page is already current.
+  // Keep only the destinations here. Render them as the verified bytes arrive.
+  type Directory = { path: string; source?: string };
+  const documents = new Map<string, Directory>();
+  const writeDirectory = async (dir: Directory, readme?: { entry: TreeEntry; text: string }) => {
+    if (dir.path === "") {
+      await putPage("", home(repo, { readme, issues: issueCounts, pulls: pullCounts, generatedAt }));
+    } else {
+      await putPage(pathPage("tree", dir.path), treePage(repo, dir.path, readme), dir.source);
     }
+  };
 
-    if (tipRef && uniqueReadmeEntries.size > 0) {
-      const fetched = await readBlobs(forge, {
-        ref: defaultRef,
-        selection,
-        paths: [...uniqueReadmeEntries.keys()],
-        expectedEntries: byPath,
-        format,
-        expectedHead: snapshotHead,
-        expectedCommit: tipRef.commit,
-        maxTotalBytes: 6 * 1024 * 1024,
-        maxBlobBytes: RAW_MAX,
-      });
-      for (const [p, bytes] of fetched) prefetchedBlobs.set(p, bytes);
+  for (const path of children.keys()) {
+    const readme = readmeOf(repo, path);
+    if (!readme) {
+      await writeDirectory({ path });
+      continue;
     }
-
-    const readmePayload = (r: TreeEntry | undefined) => {
-      if (!r) return undefined;
-      const bytes = prefetchedBlobs.get(r.path);
-      return bytes ? { entry: r, text: decodeText(bytes) } : undefined;
-    };
-
-    await putPage("", home(repo, { readme: readmePayload(rootReadme), issues: issueCounts, pulls: pullCounts, generatedAt }));
-    for (const { dir, readme } of dirReadmes) {
-      await putPage(pathPage("tree", dir.path), treePage(repo, dir.path, readmePayload(readme)));
-    }
-    step(`home and ${dirReadmes.length} directories`);
+    // Home includes the publication time and live discussion counts.
+    const source = path ? sources.directory(byPath.get(path)!, readme) : undefined;
+    if (source && store.current(await pageKey(scope, pathPage("tree", path)), source)) continue;
+    documents.set(readme.path, { path, source });
   }
 
   if (tipRef) {
     let pages = 0;
     let raws = 0;
-    interface PendingBlob {
-      entry: TreeEntry;
-      source: string;
-      needPage: boolean;
-      needRaw: boolean;
-    }
-    const pending: PendingBlob[] = [];
-    for (const e of entries) {
-      if (e.type !== "blob") continue;
-      const source = sources.blob(e);
-      const key = await pageKey(scope, pathPage("blob", e.path));
-      const needPage = !store.current(key, source);
-      const needRaw = raw.has(e.oid) && !store.current(rawKey(scope, e.oid), "raw");
-      if (!needPage && !needRaw) continue;
-      // Blobs exceeding both RAW_MAX (10 MiB) and MAX_INLINE_TEXT (1.5 MiB) never publish a raw
-      // copy or inline text and may exceed source/blob's per-object read ceiling.
-      const skipBlobFetch = !needRaw && e.size > RAW_MAX && e.size > MAX_INLINE_TEXT;
-      if (skipBlobFetch) {
+    type Use = { entry: TreeEntry; pageSource?: string; directory?: Directory };
+    type PendingBlob = { entry: TreeEntry; needRaw: boolean; uses: Use[] };
+    const pending = new Map<string, PendingBlob>();
+    const uncheckedRaw = new Set(raw);
+    for (const entry of entries) {
+      if (entry.type !== "blob") continue;
+      const source = sources.blob(entry);
+      const page = pathPage("blob", entry.path);
+      const needPage = !store.current(await pageKey(scope, page), source);
+      // No payload is published above both limits. These objects can also
+      // exceed the native source reader's per-object ceiling.
+      if (entry.size > RAW_MAX && entry.size > MAX_INLINE_TEXT) {
         if (needPage) {
-          await putPage(pathPage("blob", e.path), blob(repo, e, null), source);
+          await putPage(page, blob(repo, entry, null), source);
           pages++;
         }
         continue;
       }
-      pending.push({ entry: e, source, needPage, needRaw });
+      const needRaw = uncheckedRaw.delete(entry.oid) && !store.current(rawKey(scope, entry.oid), "raw");
+      const directory = documents.get(entry.path);
+      if (!needPage && !needRaw && !directory) continue;
+
+      // verifyTree checked all paths, modes, IDs and size agreement. Use one
+      // visible path from this tip for the read, retaining each rendering context.
+      let item = pending.get(entry.oid);
+      if (!item) {
+        item = { entry, needRaw, uses: [] };
+        pending.set(entry.oid, item);
+      }
+      if (needPage || directory) item.uses.push({ entry, pageSource: needPage ? source : undefined, directory });
     }
 
-    const writeBlobItem = async (item: PendingBlob, data: Uint8Array | null) => {
-      if (item.needRaw && data !== null) {
-        await store.put({ key: rawKey(scope, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
-        raws++;
-      }
-      if (item.needPage) {
-        await putPage(pathPage("blob", item.entry.path), blob(repo, item.entry, data), item.source);
-        pages++;
-        if (pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
+    const writeBatch = async (batch: PendingBlob[]) => {
+      const fetched = await readBlobs(forge, {
+        ref: defaultRef,
+        selection,
+        paths: batch.map(item => item.entry.path),
+        expectedEntries: byPath,
+        format,
+        expectedHead: snapshotHead,
+        expectedCommit: tipRef.commit,
+        maxTotalBytes: BATCH_TARGET_BYTES,
+        maxBlobBytes: RAW_MAX,
+      });
+      for (const item of batch) {
+        const data = fetched.get(item.entry.path);
+        if (!data) throw new ForgePageError("missing selected blob");
+        if (item.needRaw) {
+          await store.put({ key: rawKey(scope, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
+          raws++;
+        }
+        let text: string | undefined;
+        for (const { entry, pageSource, directory } of item.uses) {
+          if (directory) {
+            text ??= new TextDecoder().decode(data);
+            await writeDirectory(directory, { entry, text });
+          }
+          if (pageSource) {
+            await putPage(pathPage("blob", entry.path), blob(repo, entry, data), pageSource);
+            pages++;
+            if (pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
+          }
+        }
       }
     };
 
-    {
-      const BATCH_MAX_PATHS = 256;
-      const BATCH_TARGET_BYTES = 4 * 1024 * 1024;
-      let idx = 0;
-      while (idx < pending.length) {
-        const batch: PendingBlob[] = [];
-        const toFetch: string[] = [];
-        let batchBytes = 0;
-        while (idx < pending.length && batch.length < BATCH_MAX_PATHS) {
-          const item = pending[idx]!;
-          const est = Math.max(0, item.entry.size);
-          if (toFetch.length > 0 && batchBytes + est > BATCH_TARGET_BYTES) break;
-          batch.push(item);
-          if (!prefetchedBlobs.has(item.entry.path)) {
-            toFetch.push(item.entry.path);
-            batchBytes += est;
-          }
-          idx++;
-        }
-        const fetched =
-          toFetch.length > 0
-            ? await readBlobs(forge, {
-                ref: defaultRef,
-                selection,
-                paths: toFetch,
-                expectedEntries: byPath,
-                format,
-                expectedHead: snapshotHead,
-                expectedCommit: tipRef.commit,
-                maxTotalBytes: 6 * 1024 * 1024,
-                maxBlobBytes: RAW_MAX,
-              })
-            : new Map<string, Uint8Array | null>();
-        for (const item of batch) {
-          const data = prefetchedBlobs.has(item.entry.path)
-            ? prefetchedBlobs.get(item.entry.path)!
-            : (fetched.get(item.entry.path) ?? null);
-          await writeBlobItem(item, data);
-        }
+    // Bound decoded source data across all files, including directory READMEs.
+    // A single larger eligible object occupies a batch by itself.
+    let batch: PendingBlob[] = [];
+    let batchBytes = 0;
+    for (const item of pending.values()) {
+      if (batch.length && (batch.length >= MAX_BATCH_BLOBS || batchBytes + item.entry.size > BATCH_TARGET_BYTES)) {
+        await writeBatch(batch);
+        batch = [];
+        batchBytes = 0;
       }
+      batch.push(item);
+      batchBytes += item.entry.size;
     }
+    if (batch.length) await writeBatch(batch);
     step(`files: ${pages} pages and ${raws} raw copies rendered (others unchanged)`);
   }
+  step(`home and ${children.size - 1} directories`);
 
   await store.put({
     key: filesKey(scope),

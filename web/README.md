@@ -94,6 +94,10 @@ The closed pull request list also shows merges recorded without a pull request. 
 
 The generator checks first-parent commit bodies against their Git IDs, reconstructs the default branch's directory hashes from the listing, and verifies each downloaded blob against its tree entry. These checks use the repository's SHA-1 or SHA-256 format. They catch inconsistent responses within a selected snapshot. The forge still supplies the advertised tip and visibility decision. Files over the raw-copy limit remain metadata-only.
 
+When several paths share a Git blob, the generator reads it through one path at the selected tip. It rejects conflicting sizes for the same object. Each file and directory keeps its own name, mode, history and relative links. The generator groups up to 256 distinct blobs or 4 MiB of source bytes at a time, including directory READMEs. A larger eligible blob gets its own batch up to the 10 MiB raw-copy limit.
+
+The first run after upgrading rechecks Markdown pages and directory READMEs. Later runs can reuse unchanged directory pages, including their README sections. Local previews check the stored page and its metadata before reuse. The home page always refreshes its publication time and discussion counts.
+
 Directory listings mark symbolic links with a **symlink** badge. Open one to inspect its stored target. The viewer shows up to 4,096 bytes, using hex for non-UTF-8 targets and control characters. **Raw** and **Download** return the link bytes with a `.symlink` filename when a raw copy is available. Links are excluded from README selection, language totals and image previews.
 
 **View matching file** or **View matching directory** opens a separate entry in the displayed tree. The viewer compares relative path components using their literal Git bytes. It never follows a second link, crosses a submodule or reads the host filesystem. If the source has changed, you can explicitly open the latest page.

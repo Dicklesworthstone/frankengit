@@ -161,22 +161,37 @@ function messageHtml(r: Repo, body: string) {
 const MARKDOWN = /\.(md|markdown|mdown)$/i;
 const isSymlink = (entry: TreeEntry) => entry.mode === "120000";
 
+function lastChange(r: Repo, path: string) {
+  if (!r.tip) throw new Error("Cannot render file history without a default tip");
+  return r.commits.get(r.last.get(path) ?? r.tip.oid) ?? r.tip;
+}
+
 /** The key already names the file path or commit. Include the inputs that can change
  * its rendered links while the underlying Git object stays exactly the same. */
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
-  const markdownLinks = digest("record-links-v4", r.tip?.oid, [...r.numbers]);
+  const images = createHash("sha256");
+  for (const oid of r.raw) images.update(oid);
+  const markdownLinks = digest("record-links-v5", r.tip?.oid, [...r.numbers], images.digest("hex"));
+  const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
   return {
+    directory(dir: TreeEntry, readme: TreeEntry) {
+      // The tree commits to the child names, modes and IDs. The last-change
+      // window supplies the history displayed on the directory and each row.
+      const last = lastChange(r, dir.path);
+      return digest("directory-v1", r.name, r.branch, dir.oid, readme.path, readme.size,
+        MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
+        last.oid, r.children.get(dir.path)?.map(e => r.last.get(e.path)));
+    },
     blob(entry: TreeEntry) {
-      if (!r.tip) throw new Error("Cannot render a file without a default tip");
-      const last = r.commits.get(r.last.get(entry.path) ?? r.tip.oid) ?? r.tip;
+      const last = lastChange(r, entry.path);
       return digest(
         "source-breadcrumbs-v1", entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
-        last.subject.includes("#") ? subjectHtml(r, last.subject, `${r.base}/commit/${last.oid}`) : null,
+        subjectLinks(last),
         // The same bytes can be a file or a link. A match can appear or disappear
         // in a later tree without changing the link or its last-change commit.
-        isSymlink(entry) ? ["symlink-v1", r.tip.tree] : MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
+        isSymlink(entry) ? ["symlink-v1", r.tip?.tree] : MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
       );
     },
     commit(c: Commit) {
@@ -216,9 +231,7 @@ function pathHtml(key: string) {
 
 /** The newest commit touching `path`, as the bar above a file list or file. */
 function lastCommitBar(r: Repo, path: string, extra = "") {
-  if (!r.tip) throw new Error("Cannot render file history without a default tip");
-  const oid = r.last.get(path) ?? r.tip.oid;
-  const c = r.commits.get(oid) ?? r.tip;
+  const c = lastChange(r, path);
   return `<div class="boxhead"><div class="headline">${avatar(c.author.name)}<span class="who">${escape(c.author.name)}</span><span class="msg">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)}</span></div><div class="right"><span class="meta">${shaLink(r, c.oid)} · ${date(c.committer.time)}</span>${extra}</div></div>`;
 }
 

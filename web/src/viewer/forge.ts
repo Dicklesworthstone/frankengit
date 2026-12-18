@@ -1255,10 +1255,18 @@ export function verifyTree(
   children: ReadonlyMap<string, readonly TreeEntry[]>,
 ) {
   const oidBytes = format === "sha1" ? 20 : 32;
+  // Git trees commit to mode, name and OID. Size comes from the listing.
+  // One blob can have many names and modes, but only one byte length.
+  const sizes = new Map<string, number>();
   for (const [dir, entries] of children) {
     // Git compares raw basenames with a virtual slash for trees. The stored mode has no leading zero.
     let length = 0;
     const rows = entries.map(entry => {
+      if (entry.type === "blob") {
+        const size = sizes.get(entry.oid);
+        if (size !== undefined && size !== entry.size) throw new ForgePageError("conflicting blob sizes");
+        sizes.set(entry.oid, entry.size);
+      }
       const name = entry.path.slice(dir ? dir.length + 1 : 0);
       const raw = componentBytes(name);
       const mode = entry.type === "tree" ? "40000 " : entry.mode + " ";
@@ -1673,7 +1681,7 @@ export async function readBlob(
   return out;
 }
 
-const MAX_BATCH_BLOBS = 256;
+export const MAX_BATCH_BLOBS = 256;
 
 // Native byte budgets can split a batch only between items. A missing suffix without a
 // continuation would silently turn an omitted blob into a placeholder or leave an old diff.
