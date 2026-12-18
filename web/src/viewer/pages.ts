@@ -101,7 +101,8 @@ function hsl(h: number, s: number, l: number): [number, number, number] {
 }
 
 const short = (oid: string) => oid.slice(0, 7);
-const shaLink = (r: Repo, oid: string) => `<a class="sha" href="${r.base}/commit/${oid}">${short(oid)}</a>`;
+const commitHref = (r: Repo, oid: string) => selectionHref(`${r.base}/commit/${oid}`);
+const shaLink = (r: Repo, oid: string) => `<a class="sha" ${commitHref(r, oid)}>${short(oid)}</a>`;
 const commitReference = (r: Repo, id: string) => r.commits.has(id) ? shaLink(r, id) : `<code>${escape(id)}</code>`;
 const copyButton = (text: string, label: string) =>
   `<button type="button" class="btn small" data-copy="${escape(text)}" aria-label="${escape(label)}">${ICON.copy}</button>`;
@@ -128,7 +129,7 @@ const HEX_WORD = /\b(?=[0-9]*[a-f])[0-9a-f]{7,64}\b/g;
 function linkIds(r: Repo, escaped: string) {
   return escaped.replace(HEX_WORD, (word) => {
     const id = resolveCommit(r, word);
-    return id ? `<a class="cid" href="${r.base}/commit/${id}">${word}</a>` : word;
+    return id ? `<a class="cid" ${commitHref(r, id)}>${word}</a>` : word;
   });
 }
 
@@ -137,7 +138,7 @@ function linkIds(r: Repo, escaped: string) {
  * With `href` the rest of the subject links there (lists); without it, commit ids in the subject
  * link to their commits (the commit page).
  */
-function subjectHtml(r: Repo, subject: string, href?: string, pin = false) {
+function subjectHtml(r: Repo, subject: string, href?: string) {
   const parts = subject.split(/(#[1-9]\d{0,15}\b)/);
   return parts
     .map((part) => {
@@ -146,8 +147,7 @@ function subjectHtml(r: Repo, subject: string, href?: string, pin = false) {
       if (kind) return `<a ${selectionHref(`${r.base}/${kind}/${m![1]}`)}>${escape(part)}</a>`;
       if (!part) return "";
       if (!href) return linkIds(r, escape(part));
-      const link = pin ? selectionHref(href) : `href="${escape(href)}"`;
-      return `<a ${link}>${escape(part)}</a>`;
+      return `<a ${selectionHref(href)}>${escape(part)}</a>`;
     })
     .join("");
 }
@@ -176,6 +176,18 @@ export function pageSources(r: Repo) {
   const images = createHash("sha256");
   for (const oid of r.raw) images.update(oid);
   const markdownLinks = digest("record-links-v5", r.tip?.oid, [...r.numbers], images.digest("hex"));
+  // Only the last change to a live path can link back from a commit diff.
+  // Group once in native tree order so a push elsewhere leaves the commit
+  // reusable without downloading its diff to discover the link targets.
+  const byCommit = new Map<string, TreeEntry[]>();
+  for (const entry of r.entries.values()) {
+    if (entry.type !== "blob") continue;
+    const id = r.last.get(entry.path);
+    if (!id) continue;
+    const files = byCommit.get(id);
+    if (files) files.push(entry);
+    else byCommit.set(id, [entry]);
+  }
   const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
   return {
     directory(dir: TreeEntry, readme: TreeEntry) {
@@ -198,7 +210,12 @@ export function pageSources(r: Repo) {
     },
     commit(c: Commit) {
       // Reuse the renderer's own resolution of potentially ambiguous abbreviated IDs.
-      return digest("native-diff-v3", subjectHtml(r, c.subject), messageHtml(r, c.body), c.parents.map(id => r.commits.has(id)));
+      const files = byCommit.get(c.oid);
+      const hash = createHash("sha256").update(JSON.stringify(["native-diff-v4", subjectHtml(r, c.subject),
+        messageHtml(r, c.body), c.parents.map(id => r.commits.has(id)), files ? r.branch : null]));
+      // A single import can account for the entire live tree.
+      if (files) for (const { path, mode, oid } of files) hash.update(JSON.stringify([path, mode, oid]));
+      return hash.digest("hex");
     },
   };
 }
@@ -272,7 +289,7 @@ function fileTable(r: Repo, dir: string) {
     else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${name} @ ${short(e.oid)}</span></span>`;
     else if (isSymlink(e)) link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.link}<span>${name}</span><span class="badge">symlink</span></a>`;
     else link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
-    const msg = c ? `<a href="${r.base}/commit/${c.oid}" title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
+    const msg = c ? `<a ${commitHref(r, c.oid)} title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
   return `<table class="files" aria-label="Files in ${escape(pathLabel(dir) || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
@@ -364,7 +381,7 @@ export interface HomeExtras {
 export function home(r: Repo, x: HomeExtras): Fragment {
   const langs = languages(r.entries.values());
   const files = [...r.entries.values()].filter((e) => e.type === "blob").length;
-  const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" ${selectionHref(`${r.base}/branches/`)}>${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" ${selectionHref(`${r.base}/tags/`)}>${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" href="${r.base}/commits/">${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
+  const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" ${selectionHref(`${r.base}/branches/`)}>${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" ${selectionHref(`${r.base}/tags/`)}>${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" ${selectionHref(r.base + "/commits/")}>${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
   const list = r.tip
     ? `<div class="box">${lastCommitBar(r, "")}${fileTable(r, "")}</div>`
     : `<div class="box"><p class="note">The default branch <code>${escape(r.branch)}</code> has no commits yet. Files will appear here after its first commit.</p></div>`;
@@ -372,13 +389,13 @@ export function home(r: Repo, x: HomeExtras): Fragment {
   // The description already stands under the repository name, so About lists facts only.
   const about = `<section class="about"><h2>About</h2><ul class="facts">
 ${r.upstream ? `<li>${ICON.link}<a href="${escape(r.upstream)}" rel="nofollow noopener">${escape(r.upstream.replace(/^https:\/\//, ""))}</a></li>` : ""}
-<li>${ICON.history}<a href="${r.base}/commits/"><b>${grouped(r.counts.commits)}</b> commits on ${escape(r.branch)}</a></li>
+<li>${ICON.history}<a ${selectionHref(r.base + "/commits/")}><b>${grouped(r.counts.commits)}</b> commits on ${escape(r.branch)}</a></li>
 ${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span></li>` : ""}
 <li>${ICON.issue}<a ${selectionHref(r.base + "/issues/")}><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
 <li>${ICON.milestone}<a ${selectionHref(r.base + "/milestones/")}><b>${grouped(x.milestones)}</b> ${x.milestones === 1 ? "milestone" : "milestones"}</a></li>
-<li>${ICON.pull}<a href="${r.base}/pulls/"><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
+<li>${ICON.pull}<a ${selectionHref(r.base + "/pulls/")}><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
 </ul></section>`;
-  const tip = r.tip ? ` ${escape(r.branch)} is <a href="${r.base}/commit/${r.tip.oid}"><code>${short(r.tip.oid)}</code></a>.` : "";
+  const tip = r.tip ? ` ${escape(r.branch)} is <a ${commitHref(r, r.tip.oid)}><code>${short(r.tip.oid)}</code></a>.` : "";
   const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated directly from FrankenGit's <code>fg serve-http</code> native source and forge APIs at ${date(Date.parse(x.generatedAt) / 1000, false)}, with no Git mirror.${tip} Issues and pull requests come from the forge's own API.</p></section>`;
   return {
     title: r.description ? `${r.owner}/${r.name}: ${r.description}` : `${r.owner}/${r.name}`,
@@ -524,7 +541,7 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number,
         `<section class="day"><h3>${ICON.commit}Commits on ${dayLabel(key)}</h3><ul class="rows box">${cs
           .map(
             (c) =>
-              `<li><div class="main"><a class="title" href="${r.base}/commit/${c.oid}">${escape(c.subject) || "<i>(no message)</i>"}</a><div class="sub">${personLine(c.author, "committed")}${c.parents.length > 1 ? ` · <span class="badge">merge</span>` : ""}</div></div><div class="side">${shaLink(r, c.oid)}${copyButton(c.oid, "Copy full commit id")}</div></li>`,
+              `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${escape(c.subject) || "<i>(no message)</i>"}</a><div class="sub">${personLine(c.author, "committed")}${c.parents.length > 1 ? ` · <span class="badge">merge</span>` : ""}</div></div><div class="side">${shaLink(r, c.oid)}${copyButton(c.oid, "Copy full commit id")}</div></li>`,
           )
           .join("")}</ul></section>`,
     )
@@ -586,7 +603,25 @@ const STATUS: Record<FileDiff["status"], string> = { added: "added", deleted: "d
 /** Changed files a page lists by name; past this the list ends with a count. */
 const MAX_LISTED_FILES = 3000;
 
-export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<string>) {
+interface DiffContext {
+  repo: Repo;
+  /** Commit pages are cached. Pull comparisons use the recorded result directly. */
+  commit?: string;
+}
+
+// A path alone can point at different bytes or a symlink in the displayed tree.
+// Pull comparisons are rendered on every run. Cached commits must also obey the
+// last-change condition used by pageSources.
+function diffFileHref(file: FileDiff, context?: DiffContext) {
+  if (!context || !file.newBlob) return "";
+  const r = context.repo;
+  if (context.commit !== undefined && r.last.get(file.newPath) !== context.commit) return "";
+  const entry = r.entries.get(file.newPath);
+  if (entry?.type !== "blob" || entry.oid !== file.newBlob || entry.mode !== file.newMode) return "";
+  return ` ${selectionHref(blobUrl(r, file.newPath))} title="View matching file on ${escape(r.branch)}"`;
+}
+
+export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<string>, context?: DiffContext) {
   const adds = files.reduce((n, f) => n + f.additions, 0);
   const dels = files.reduce((n, f) => n + f.deletions, 0);
   // A patch that was not read (too large) has paths but no counts or hunks: the page lists the
@@ -600,8 +635,8 @@ export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<
     ? `<details class="filetoc box"${files.length <= 30 || unread ? " open" : ""}><summary class="boxhead">${plural(files.length, "changed file")}</summary><ul>${listed
         .map((f, i) => {
           const mark = f.status === "added" ? '<span class="plus">+</span>' : f.status === "deleted" ? '<span class="minus">−</span>' : "<span>·</span>";
-          // Only drawn files have a section to jump to.
-          const href = !unread && i < MAX_DRAWN_FILES ? ` href="#diff-${i}"` : "";
+          // Prefer the patch. If only the path is listed, offer an exact file match.
+          const href = !unread && i < MAX_DRAWN_FILES ? ` href="#diff-${i}"` : diffFileHref(f, context);
           return `<li><a${href}>${mark}<span>${pathHtml(pathOf(f))}</span>${counts(f)}</a></li>`;
         })
         .join("")}${unlisted ? `<li class="more">and ${plural(unlisted, "more file")}</li>` : ""}</ul></details>`
@@ -614,7 +649,9 @@ export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<
     .slice(0, MAX_DRAWN_FILES)
     .map((f, i) => {
       const path = pathOf(f);
-      const label = f.status === "renamed" || f.status === "copied" ? `${pathHtml(f.oldPath)} → ${pathHtml(f.newPath)}` : pathHtml(path);
+      const href = diffFileHref(f, context);
+      const result = href ? `<a${href}>${pathHtml(path)}</a>` : pathHtml(path);
+      const label = f.status === "renamed" || f.status === "copied" ? `${pathHtml(f.oldPath)} → ${result}` : result;
       const copy = hasBytePath(path) ? copyButton(pathHex(path), "Copy path as hex") : "";
       const badge = STATUS[f.status] ? `<span class="badge ${f.status}">${STATUS[f.status]}</span>` : "";
       const mode = f.oldMode && f.newMode && f.oldMode !== f.newMode ? `<span class="badge">${f.oldMode} → ${f.newMode}</span>` : "";
@@ -649,7 +686,8 @@ export function commitPage(r: Repo, c: Commit, files: FileDiff[] | null): Fragme
     ? `<span>${c.parents.length === 1 ? "parent" : `${c.parents.length} parents`} ${c.parents.map((p) => commitReference(r, p)).join(" ")}</span>`
     : `<span>root commit</span>`;
   const note = c.parents.length > 1 ? "Merge commit: the changes below are against its first parent. " : "";
-  const changes = files === null ? `<p class="note">${note}This commit has too many changed paths to list.</p>` : diffSection(files, note);
+  const changes = files === null ? `<p class="note">${note}This commit has too many changed paths to list.</p>`
+    : diffSection(files, note, undefined, { repo: r, commit: c.oid });
   return {
     title: `${c.subject || "(no message)"} · ${short(c.oid)}`,
     tab: "commits",
@@ -715,13 +753,13 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): F
         : `<span class="badge">ref hex</span> ${escape(ref.name.hex)}`;
       const dflt = isBranch && ref.name === `refs/heads/${r.branch}` ? ` <span class="default">default</span>` : "";
       const url = c ? `${r.base}/commit/${c.oid}` : location?.(ref.tag);
-      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, url, true)} · ${personLine(c.committer, "")}</div>` : "";
+      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, url)} · ${personLine(c.committer, "")}</div>` : "";
       const label = `${isBranch ? ICON.branch : ICON.tag} ${name}`;
       const title = url ? `<a class="title" ${selectionHref(url)}>${label}</a>` : `<span class="title">${label}</span>`;
       const details = ref.tag ? tagDetails(ref.oid, ref.tag) : "";
       let side = "";
       if (isBranch) {
-        const id = c && url ? `<a class="sha" ${selectionHref(url)}>${short(c.oid)}</a>` : `<code>${escape(ref.oid)}</code>`;
+        const id = c && url ? shaLink(r, c.oid) : `<code>${escape(ref.oid)}</code>`;
         side = `<div class="side">${id}</div>`;
       }
       return `<li class="refrow"><div class="main">${title}${dflt}${details}${sub}</div>${side}</li>`;
@@ -921,7 +959,7 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
     // through the bare #number lookup or turn the note into Markdown.
     if (kind === "commit") {
       return r.commits.has(id)
-        ? `<a ${selectionHref(`${r.base}/commit/${id}`)}>Commit <code>${short(id)}</code></a>`
+        ? `<a ${commitHref(r, id)}>Commit <code>${short(id)}</code></a>`
         : `Commit <code>${escape(id)}</code>`;
     }
     if (kind === "discussion") return `Discussion #${escape(id)}`;
@@ -1118,7 +1156,7 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const partial = range && !range.complete;
   const commitRows = commits.length
     ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
-        .map((c) => `<li><div class="main"><a class="title" href="${r.base}/commit/${c.oid}">${escape(c.subject)}</a><div class="sub">${personLine(c.author, "committed")}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
+        .map((c) => `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${escape(c.subject)}</a><div class="sub">${personLine(c.author, "committed")}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
         .join("")}</ul></section>`
     : "";
   let filesHtml = "";
@@ -1126,7 +1164,7 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
     const tips = `Recorded target ${oid(d.target_tip)} · Recorded source ${oid(d.source_tip)}`;
     const detail = "omitted" in comparison
       ? `<p class="note">${comparisonOmission[comparison.omitted]}</p>`
-      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files, "", targets)}`;
+      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files, "", targets, { repo: r })}`;
     const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
     filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
   }

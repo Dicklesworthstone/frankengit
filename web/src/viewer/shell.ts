@@ -271,7 +271,7 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .diff{margin:0 0 16px;scroll-margin-top:68px}
 .diffhead{position:sticky;top:56px;z-index:2;display:flex;align-items:center;gap:10px;padding:9px 14px;background:rgb(17 24 36/.96);backdrop-filter:blur(10px);border-bottom:1px solid var(--line-2);font:12.5px var(--mono);color:var(--soft);font-variant-ligatures:none}
 .diffhead .p{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.diffhead .p a{color:var(--text)}
+.diffhead .p a{color:var(--sky)}
 .gitlink{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:9px 14px;font-size:13px;color:var(--soft)}
 .gitlink.old{background:var(--del)}.gitlink.new{background:var(--add)}
 .gitlink code{display:inline-block;max-width:100%;vertical-align:middle;overflow-wrap:anywhere;font:12px/18px var(--mono)}
@@ -353,6 +353,9 @@ footer .grow{flex:1}
 .repohead{padding-top:16px}.repotitle h1{font-size:18px}.repoactions{margin-left:0;width:100%}
 .tabs{flex-wrap:wrap}.tabs a{gap:5px;padding:8px 7px}
 .plans .main{grid-template-columns:minmax(0,1fr)}
+.diffhead{flex-wrap:wrap;gap:8px}
+.diffhead .p{order:-1;flex:1 0 100%;overflow-x:auto;text-overflow:clip;line-height:22px}
+.diffhead .blocks{margin-left:auto}
 .boxhead{padding:10px 12px}.rows>li{padding:11px 12px}.rows .side .sha{display:none}
 .commit-hero{padding:16px}.commit-meta{padding:12px 16px}.md table{font-size:.86em}
 .commit-meta .right{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:8px}
@@ -536,9 +539,9 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
   const repo = `${c.owner}/${c.name}`;
   const title = o.title.startsWith(repo) ? o.title : `${o.title} · ${repo}`;
   const desc = o.description ?? c.description;
+  const pin = `?fg_source=${c.source}`;
   const tabs = TABS.map(([tab, label, icon, href]) => {
     const count = tabCount(tab, c.counts);
-    const pin = tab === "branches" || tab === "tags" || tab === "issues" ? `?fg_source=${c.source}` : "";
     return `<a href="${base}/${href}${pin}"${tab === o.tab ? ' aria-current="page"' : ""}>${ICON[icon]}${label}${count !== undefined ? ` <span class="count">${n(count)}</span>` : ""}</a>`;
   }).join("");
   const clone = c.cloneUrl && c.tip
@@ -546,11 +549,11 @@ export function page(o: { chrome: DisplayFrame; title: string; tab: Tab; fragmen
     : "";
   const live = c.liveUi ? `<a class="btn" href="${esc(c.liveUi)}">${ICON.shield}fg serve-http UI</a>` : "";
   const at = c.tip === null ? `${esc(c.branch)} has no commits yet`
-    : `${esc(c.branch)} at <a href="${base}/commit/${c.tip}"><code>${c.tip.slice(0, 10)}</code></a>`;
+    : `${esc(c.branch)} at <a href="${base}/commit/${c.tip}${pin}"><code>${c.tip.slice(0, 10)}</code></a>`;
   return `<!doctype html><html lang="en" class="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>${esc(title)}</title><meta name="description" content="${esc(desc)}"><meta name="theme-color" content="#05070b"><meta property="og:title" content="${esc(title)}"><meta property="og:description" content="${esc(desc)}"><meta property="og:site_name" content="FrankenGit"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="${CSS_PATH}"><script src="${JS_PATH}" defer></script></head><body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="top"><div class="wrap"><a class="brand" href="/"><img src="/icon.svg" alt="" width="24" height="24"><span>FrankenGit</span></a><nav class="crumbs" aria-label="Location"><span class="sep">/</span><a href="/forge/">Forge</a><span class="sep">/</span><b><a href="${base}/" style="color:inherit">${esc(c.name)}</a></b></nav><span class="grow"></span>${c.tip ? `<button type="button" class="finder-btn" data-finder aria-label="Go to file">${ICON.search}<span>Go to file</span><kbd>t</kbd></button>` : ""}</div></header>
-<div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
+<header class="top"><div class="wrap"><a class="brand" href="/"><img src="/icon.svg" alt="" width="24" height="24"><span>FrankenGit</span></a><nav class="crumbs" aria-label="Location"><span class="sep">/</span><a href="/forge/">Forge</a><span class="sep">/</span><b><a href="${base}/" title="Open the latest repository view" style="color:inherit">${esc(c.name)}</a></b></nav><span class="grow"></span>${c.tip ? `<button type="button" class="finder-btn" data-finder aria-label="Go to file">${ICON.search}<span>Go to file</span><kbd>t</kbd></button>` : ""}</div></header>
+<div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/${pin}">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/${pin}">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
 <main id="main"><div class="wrap">${bindSelections(o.fragment, base, c.source)}</div></main>
 <footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${at}.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
 ${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" data-source="${c.source}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}

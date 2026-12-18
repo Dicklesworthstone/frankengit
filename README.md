@@ -616,6 +616,25 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### From a changed line to the file
+
+Open a commit or a pull request and select a linked filename above the
+patch. The [viewer](web/README.md#open-a-matching-file-from-a-diff) opens
+the file on the displayed default branch. This is useful when a patch
+shows a small change and you need the surrounding code to understand it.
+
+Suppose a commit edits `docs/start.md` and the next push changes only
+`src/lib.rs`. The first commit still links to the guide. If someone later
+replaces the guide, the old patch keeps its original text and loses the
+link. The generator checks the path bytes, Git blob ID and mode against
+the selected tree. It groups live files by their last change so it can
+tell which commit pages need new links without rereading every patch.
+
+The Git ID alone cannot tell a reader which forge links were visible.
+For example, opening issue `#17` can turn plain text in an old commit
+message into a link. Following the commit from an older history page
+now checks the same repository snapshot as following the issue itself.
+
 ### Reading a tag without guessing what it names
 
 Suppose a release has a tag on the release commit and a separate tag on

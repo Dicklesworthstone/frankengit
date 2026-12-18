@@ -154,6 +154,32 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Open a matching file from a diff
+
+In **Commits** or **Pull requests**, select a filename in a patch header
+to open the matching file. The changed-file list jumps to the patch when
+one is drawn. Where only paths are listed, an eligible filename links
+directly to the file. On narrow screens, scroll long paths horizontally.
+
+The file view comes from the displayed default branch. The result side of
+the comparison must match that tree at the same byte path, with the same
+blob ID and Git mode. A symlink opens its link-target view. Deleted files,
+submodule commits and directories have no result blob to open. A matching
+name alone is insufficient, even if a different path has identical bytes.
+
+Commit pages also require the commit to be that path's last change on
+the default branch. A later revert can restore identical bytes while
+leaving the older commit unlinked. Pull request comparisons are rendered
+each run and use the recorded result directly. Neither operation requests
+a historical checkout or fetches a file from another branch.
+
+Every repository tab, commit parent, linked commit ID and pull request
+history row carries the displayed source selection. Use the repository
+name in the top location bar to open the latest published view explicitly.
+The first regeneration with [renderer version 9](src/viewer/generate.ts)
+refreshes old fragments. Later runs reuse unchanged fragments and bind
+the links when the Worker serves them.
+
 ### Reading an issue across edits
 
 The generator replays the [issue history](../docs/HTTP_ISSUE_API.md#read-state-and-exact-commentaction-history)

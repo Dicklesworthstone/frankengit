@@ -75,8 +75,8 @@ import { generationRepository, publicPageStore } from "./publication";
 import { pageMetadata } from "./store";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
-/** Re-render cached sources whose page metadata could exceed KV limits or split a surrogate pair. */
-const RENDER_VERSION = 8;
+/** Regenerate cached fragments that still contain unbound history links. */
+const RENDER_VERSION = 9;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
 const BATCH_TARGET_BYTES = 4 * 1024 * 1024;

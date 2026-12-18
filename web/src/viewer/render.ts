@@ -427,6 +427,8 @@ export interface FileDiff {
   notDrawn?: string;
   oldMode?: string;
   newMode?: string;
+  /** Result blob in a native comparison. Trees and submodules never supply it. */
+  newBlob?: string;
   /** Gitlinks name commits in a separate repository, never a local commit link. */
   oldGitlink?: string;
   newGitlink?: string;

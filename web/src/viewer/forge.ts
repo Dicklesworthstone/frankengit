@@ -2296,6 +2296,7 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
             : "modified";
     const file: FileDiff = {
       oldPath: path, newPath: path, status, oldMode: e.before?.mode, newMode: e.after?.mode,
+      newBlob: reviewBlob(e.after) ? e.after?.object_id : undefined,
       oldGitlink: e.before?.mode === "160000" ? e.before.object_id : undefined,
       newGitlink: e.after?.mode === "160000" ? e.after.object_id : undefined,
       binary: e.content.kind === "binary", additions: 0, deletions: 0, hunks: [], omitted: 0,

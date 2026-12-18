@@ -864,8 +864,8 @@ describe("commit message links", () => {
   });
   test("ids that resolve to one commit and known issue numbers become links", () => {
     const html = commitPage(r, commit(C, "Reverts abc12340 and def5678; fixes #7, not #8 or 1234567."), []).html;
-    expect(html).toContain(`<a class="cid" href="/forge/demo/commit/${A}">abc12340</a>`);
-    expect(html).toContain(`href="/forge/demo/commit/${C}">def5678</a>`);
+    expect(html).toContain(`<a class="cid" href="/forge/demo/commit/${A}" data-fg-select>abc12340</a>`);
+    expect(html).toContain(`href="/forge/demo/commit/${C}" data-fg-select>def5678</a>`);
     expect(html).toContain(`href="/forge/demo/issues/7"`);
     expect(html).not.toContain(`/issues/8"`);
     // All digits: a number, not an id.
@@ -1143,6 +1143,68 @@ const file = (path: string, over: Partial<FileDiff> = {}): FileDiff => ({
 });
 
 describe("diffSection", () => {
+  test("changed paths link only to the same bytes and mode at the selected path", () => {
+    const r = repo([A, B]);
+    const path = pathKey(Buffer.from([0x64, 0x2f, 0xff]));
+    const node: TreeEntry = { path, oid: C, mode: "100644", type: "blob", size: 5 };
+    const entry: NativeReviewEntry = { path_hex: pathHex(path), kind: "added", before: null,
+      after: { mode: node.mode, object_id: C }, content: { kind: "binary", before_bytes: 0, after_bytes: 5 } };
+    const files = reviewEntriesToFileDiffs([entry]);
+    const changes = () => commitPage(r, commit(B), files).html;
+    const review = () => pullPage(r, pull([]), { base: A, files }).html;
+    const link = 'href="/forge/demo/blob-hex/main/642fff" data-fg-select';
+    const source = (id = B) => pageSources(r).commit(commit(id));
+    const original = source();
+    r.last.set(path, B);
+    r.entries.set("d/%FF", { ...node, path: "d/%FF" });
+    expect(changes()).not.toContain("/blob");
+    expect(review()).not.toContain("/blob");
+    r.entries.set(path, node);
+    expect(changes()).toContain(link);
+    expect(review()).toContain(link);
+    expect(changes()).toContain('data-copy="642fff"');
+    const matched = source();
+    expect(matched).not.toBe(original);
+    for (const wrong of [{ oid: A }, { mode: "100755" }, { type: "commit" as const, mode: "160000" }]) {
+      r.entries.set(path, { ...node, ...wrong });
+      expect(source()).not.toBe(matched);
+      expect(changes()).not.toContain(link);
+      expect(review()).not.toContain(link);
+    }
+    r.entries.set(path, node);
+    r.last.set("d/%FF", A);
+    expect(source()).toBe(matched);
+    r.branch = "v2/stable";
+    expect(source()).not.toBe(matched);
+    expect(changes()).toContain("/blob-hex/v2%2Fstable/642fff");
+    r.branch = "main";
+    r.last.set(path, A);
+    expect(source()).toBe(original);
+    expect(changes()).not.toContain(link);
+    expect(review()).toContain(link);
+  });
+
+  test("only the result of a change can link from its diff to a file", () => {
+    const r = repo([A]);
+    const current = { mode: "100644", object_id: B };
+    const change = (after: NativeReviewEntry["after"], kind: NativeReviewEntry["kind"]) => {
+      const entries = reviewEntriesToFileDiffs([{ path_hex: strToHex("a&b.txt"), kind,
+        before: current, after, content: { kind: "object_only" } }], "Paths only");
+      return commitPage(r, commit(A), entries).html;
+    };
+    r.entries.set("a&b.txt", { type: "blob", oid: B, mode: "100644", path: "a&b.txt", size: 5 });
+    r.last.set("a&b.txt", A);
+    expect(change(null, "deleted")).not.toContain("/blob/");
+    expect(change({ mode: "160000", object_id: B }, "type_changed")).not.toContain("/blob/");
+    expect(change({ mode: "040000", object_id: B }, "type_changed")).not.toContain("/blob/");
+    expect(change({ mode: "100755", object_id: B }, "mode_changed")).not.toContain("/blob/");
+    r.entries.get("a&b.txt")!.mode = "100755";
+    const listing = change({ mode: "100755", object_id: B }, "mode_changed");
+    expect(listing).toContain('href="/forge/demo/blob/main/a%26b.txt" data-fg-select');
+    expect(listing).toContain("a&amp;b.txt");
+    expect(listing).not.toContain("#diff-");
+  });
+
   test("gitlinks keep their own commit IDs and byte paths cannot impersonate text paths", () => {
     const link = (object_id: string) => ({ object_id, mode: "160000" });
     const changed: NativeReviewEntry = { path_hex: strToHex("vendor"), kind: "modified",
@@ -4010,11 +4072,14 @@ describe("native Forge Source API viewer client", () => {
 
         const manifest = join(dir, "state-native", "manifest-local.json");
         const stored = JSON.parse(readFileSync(manifest, "utf8"));
-        writeFileSync(manifest, JSON.stringify({ ...stored, version: 7 }));
         const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
-        const upgrade = await run();
-        expect(upgrade.exitCode, upgrade.stderr).toBe(0);
-        expect(upgrade.stdout).toContain("1 commit pages to render (0 unchanged)");
+        for (const version of [7, 8]) {
+          // v7 predates bounded metadata. v8 lacks the history link markers.
+          writeFileSync(manifest, JSON.stringify({ ...stored, version }));
+          const upgrade = await run();
+          expect(upgrade.exitCode, upgrade.stderr).toBe(0);
+          expect(upgrade.stdout).toContain("1 commit pages to render (0 unchanged)");
+        }
         const repeat = await run();
         expect(repeat.exitCode, repeat.stderr).toBe(0);
         expect(repeat.stdout).toContain("0 commit pages to render (1 unchanged)");
@@ -4037,11 +4102,13 @@ describe("native Forge Source API viewer client", () => {
           return response!;
         };
         const history = await (await read("commits/")).text();
+        const pin = await navigationSource(scope, initial);
+        expect(history).toContain(`href="/forge/demo/commit/${tipOid}?fg_source=${pin}"`);
         expect(history).toContain("Three parents");
         expect(history).not.toContain("Shared work");
         for (const [id, edges] of parents) {
           const html = await (await read("commit/" + id)).text();
-          for (const edge of edges) expect(html).toContain(`href="/forge/demo/commit/${edge}"`);
+          for (const edge of edges) expect(html).toContain(`href="/forge/demo/commit/${edge}?fg_source=${pin}"`);
         }
         expect((await read("commit/" + shared.slice(0, 12), 302)).headers.get("location")).toBe(
           "https://example.invalid/forge/demo/commit/" + shared);
@@ -4224,6 +4291,8 @@ describe("native Forge Source API viewer client", () => {
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
       if (byteName) {
         expect(html(nativeOut, homeName)).toContain(`href="/forge/demo/blob-hex/main/${byteName}"`);
+        const diff = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "commit/" + tipOid)))));
+        expect(diff).toContain(`href="/forge/demo/blob-hex/main/${byteName}" data-fg-select`);
         const file = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "blob-hex/" + byteName)))));
         expect(file).toContain("z-%FF.md");
         expect(file).toContain(`data-copy="${byteName}"`);
@@ -4337,6 +4406,22 @@ describe("native Forge Source API viewer client", () => {
       expect(selected).not.toBe(updated);
       for (const [held, pin] of [[frame, selected], [later, updated]] as const) {
         const home = (await read(held, "")).text;
+        const tabs = home.split('<nav class="tabs"')[1]!.split("</nav>")[0]!;
+        for (const path of ["", "commits/", "issues/", "pulls/", "branches/", "tags/"]) {
+          expect(tabs).toContain(`href="/forge/demo/${path}?fg_source=${pin}"`);
+        }
+        const heldCommit = "commit/" + tipOid;
+        for (const path of ["", "commits/", heldCommit, "blob/main/README.md", receiptPath]) {
+          const page = (await read(held, path)).text;
+          expect(page).not.toContain("data-fg-select");
+          expect(page).not.toContain(`href="/forge/demo/${heldCommit}"`);
+          expect(page).toContain(`href="/forge/demo/${heldCommit}?fg_source=${pin}"`);
+          expect(page).not.toContain('href="/forge/demo/commits/"');
+          expect(page).not.toContain('href="/forge/demo/pulls/"');
+        }
+        const currentCommit = (await read(held, heldCommit)).text;
+        expect(currentCommit).toContain(`href="/forge/demo/blob/main/README.md?fg_source=${pin}"`);
+        expect(currentCommit.includes(`href="/forge/demo/issues/7?fg_source=${pin}"`)).toBe(held === later);
         expect(held.counts.tags).toBe(3);
         for (const kind of ["branches", "tags"]) {
           const href = `${kind}/?fg_source=${pin}`;
@@ -4359,7 +4444,7 @@ describe("native Forge Source API viewer client", () => {
           expect(stale.text).toContain(`href="/forge/demo/${kind}/">View latest ${kind}</a>`);
           expect(stale.text).not.toContain("discard-me");
         }
-        const targets = ["blob/main/README.md", receiptPath, "pulls/9"];
+        const targets = ["blob/main/README.md", receiptPath, "pulls/9", heldCommit, "commits/", "pulls/"];
         if (byteName) targets.push("blob-hex/main/" + byteName);
         const rows = home + (await read(held, "pulls/")).text + (await read(held, "pulls/?state=closed")).text;
         expect(rows).not.toContain("data-fg-select");
@@ -4387,7 +4472,8 @@ describe("native Forge Source API viewer client", () => {
       const merged = await read(later, receiptPath);
       expect(merged.status).toBe(200);
       expect(merged.text).toContain(`Merge receipt #${Number.MAX_SAFE_INTEGER}`);
-      expect((await read(frame, receiptPath)).text).toContain(receiptHtml);
+      const boundReceipt = receiptHtml.replaceAll('" data-fg-select', `?fg_source=${selected}"`);
+      expect((await read(frame, receiptPath)).text).toContain(boundReceipt);
       for (const path of ["pulls/09007199254740991", "pulls/9007199254740992", "issues/07"]) {
         expect((await read(later, path)).status).toBe(404);
       }
