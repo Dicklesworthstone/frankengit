@@ -850,6 +850,8 @@ export interface PullRecord {
     source_ref: string | null; source_ref_hex: string; target_ref: string | null; target_ref_hex: string;
   };
   labels: string[];
+  labels_version: number;
+  labels_actor: string | null;
 }
 
 interface SourceAnchor {
@@ -895,13 +897,22 @@ function pullRef(hex: string) {
 
 function checkPull(p: PullRecord, format: ObjectFormat) {
   const { data, merge } = p;
+  // A native merge adds a terminal event after the last metadata event.
+  // The first metadata event is always the opener's, even after a merge.
+  const metadataVersion = p.version - (p.state === "merged" ? 1 : 0);
   if (!["open", "closed", "merged"].includes(p.state) || p.merge_only !== (data === null) ||
       (p.merge_only && (p.state !== "merged" || p.opened_by !== null || p.last_metadata_actor !== null)) ||
-      (!p.merge_only && (!data || !validOid(format, data.target_tip) || !recordText(data.title, 256, true) ||
+      (!p.merge_only && (metadataVersion < 1 ||
+        (metadataVersion === 1 && (p.state === "closed" || p.last_metadata_actor !== p.opened_by)) ||
+        !data || !validOid(format, data.target_tip) || !recordText(data.title, 256, true) ||
         !recordText(data.body, 65536) || !validPrincipal(p.opened_by) || !validPrincipal(p.last_metadata_actor))) ||
-      !validLabels(p.labels) ||
       (p.state === "merged" ? !merge : merge !== null)) {
     throw new ForgePageError("inconsistent pull metadata");
+  }
+  // Labels advance independently, including an explicit clear or a repeated set.
+  if (!validLabels(p.labels) || !Number.isSafeInteger(p.labels_version) || p.labels_version < 0 ||
+      (p.labels_version === 0 ? p.labels.length !== 0 || p.labels_actor !== null : p.merge_only || !validPrincipal(p.labels_actor))) {
+    throw new ForgePageError("inconsistent pull labels");
   }
   for (const row of [data, merge]) {
     if (!row) continue;
@@ -1072,13 +1083,32 @@ export interface Observation {
 
 const OBSERVATION = /^Imported GitHub ([a-z-]+)\. Historical attribution only; not native approval, authority or audit history\.\n([^\n]*)\n\n/;
 
+// github-pull-source.mjs caps the whole capture. The planner moves each
+// nonfinal cut back by at most three bytes to finish a UTF-8 code point.
+const captureBytes = 1024 * 1024;
+const partBytes = 32 * 1024;
+
 interface Part {
   kind: ObservationKind;
+  capture: string;
+  repository: string;
+  repositoryId: string;
+  number: number;
   id: string;
   sha256: string;
   part: number;
   parts: number;
   payload: string;
+}
+
+// github-source-http.mjs emits canonical decimal strings, including IDs
+// larger than Number.MAX_SAFE_INTEGER.
+function githubId(id: unknown): id is string {
+  return typeof id === "string" && /^[1-9][0-9]{0,19}$/.test(id) && BigInt(id) <= 0xffff_ffff_ffff_ffffn;
+}
+
+function sameImport(a: Part, b: Part) {
+  return a.capture === b.capture && a.repository === b.repository && a.repositoryId === b.repositoryId && a.number === b.number;
 }
 
 function observationPart(body: string): Part | undefined {
@@ -1095,14 +1125,25 @@ function observationPart(body: string): Part | undefined {
   if (schema !== "frankengit-imported-github-observation-v1" || kind !== m[1] || encoding !== "utf8-json-fragment") return undefined;
   if (typeof part !== "number" || typeof parts !== "number" || !Number.isSafeInteger(part) || !Number.isSafeInteger(parts) || part < 1 || part > parts) return undefined;
   if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return undefined;
-  return { kind: kind as ObservationKind, id: String(source_id), sha256, part, parts, payload: body.slice(m[0].length) };
+  const { capture_sha256: capture, repository, source_number: number } = h;
+  const payload = body.slice(m[0].length);
+  const size = Buffer.byteLength(payload);
+  if (parts > Math.ceil(captureBytes / (partBytes - 3)) || !size || size > partBytes || (part < parts && size < partBytes - 3)) return undefined;
+  if (typeof capture !== "string" || !/^[0-9a-f]{64}$/.test(capture) || !githubId(source_id) ||
+      typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 ||
+      !repository || typeof repository !== "object" || !("id" in repository) || !githubId(repository.id) ||
+      !("full_name" in repository) || typeof repository.full_name !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(repository.full_name) ||
+      /\/\.{1,2}$/.test(repository.full_name)) return undefined;
+  return { kind: kind as ObservationKind, capture, repository: repository.full_name, repositoryId: repository.id,
+    number, id: source_id, sha256, part, parts, payload };
 }
 
 /**
  * The import's records among one pull request's comments, by comment position: a record at the
  * position of its first part, `null` at each later part, `undefined` at every other comment.
- * Only comments by the importing principal count, and only a whole record whose JSON matches its
- * SHA-256; a lone, partial or altered part stays an ordinary comment.
+ * Only complete records from the importing principal matching the metadata's capture
+ * and original PR count. Partial, altered and unrelated parts stay ordinary comments.
  */
 export function observations(comments: readonly Pick<PullComment, "actor" | "body" | "anchor">[], importer: string | undefined): (Observation | null | undefined)[] {
   const out: (Observation | null | undefined)[] = comments.map(() => undefined);
@@ -1111,18 +1152,23 @@ export function observations(comments: readonly Pick<PullComment, "actor" | "bod
     const c = comments[i]!;
     return !c.anchor && c.actor === importer ? observationPart(c.body) : undefined;
   };
+  // The importer emits pull-metadata before any replies. Its original PR
+  // number can differ from the destination number after a migration.
+  let origin: Part | undefined;
   for (let i = 0; i < comments.length; i++) {
     const first = partAt(i);
     if (!first || first.part !== 1 || first.parts > comments.length - i) continue;
+    if (first.kind === "pull-metadata" ? origin !== undefined : !origin || !sameImport(first, origin)) continue;
     const payloads = [first.payload];
     for (let k = 2; k <= first.parts; k++) {
       const p = partAt(i + k - 1);
-      if (!p || p.part !== k || p.parts !== first.parts || p.kind !== first.kind || p.id !== first.id || p.sha256 !== first.sha256) break;
+      if (!p || p.part !== k || p.parts !== first.parts || p.kind !== first.kind || p.id !== first.id ||
+          p.sha256 !== first.sha256 || !sameImport(p, first)) break;
       payloads.push(p.payload);
     }
     if (payloads.length !== first.parts) continue;
     const json = payloads.join("");
-    if (createHash("sha256").update(json, "utf8").digest("hex") !== first.sha256) continue;
+    if (Buffer.byteLength(json) > captureBytes || createHash("sha256").update(json, "utf8").digest("hex") !== first.sha256) continue;
     let record: unknown;
     try {
       record = JSON.parse(json);
@@ -1130,7 +1176,18 @@ export function observations(comments: readonly Pick<PullComment, "actor" | "bod
       continue;
     }
     if (record === null || typeof record !== "object" || Array.isArray(record)) continue;
-    out[i] = { kind: first.kind, record: record as Record<string, unknown> };
+    const row = record as Record<string, unknown>;
+    const url = `https://github.com/${first.repository}/pull/${first.number}`;
+    if (row.id !== first.id || !githubLink(row.html_url)) continue;
+    const user = row.user;
+    if (user !== null && (!user || typeof user !== "object" || !("id" in user) || !githubId(user.id) ||
+        !("login" in user) || typeof user.login !== "string" || !recordText(user.login, 100, true))) continue;
+    if (first.kind === "pull-metadata") {
+      if (row.number !== first.number || row.html_url !== url) continue;
+      origin = first;
+    } else if (!row.html_url.startsWith(url + "#") ||
+               (first.kind === "discussion-comment" && row.html_url !== `${url}#issuecomment-${first.id}`)) continue;
+    out[i] = { kind: first.kind, record: row };
     for (let k = 1; k < first.parts; k++) out[i + k] = null;
     i += first.parts - 1;
   }

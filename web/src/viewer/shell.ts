@@ -301,14 +301,15 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .seg a{display:flex;align-items:center;gap:7px;padding:7px 13px;color:var(--muted);font-weight:600;font-size:13px}
 .seg a+a{border-left:1px solid var(--line-2)}.seg a[aria-current]{color:var(--text);background:var(--panel-3)}.seg a:hover{text-decoration:none;color:var(--text)}
 .st-open{color:var(--ok)}.st-closed{color:var(--agent)}.st-merged{color:var(--agent)}.st-declined{color:var(--refuse)}
-.label{display:inline-block;padding:0 8px;border-radius:999px;font-size:11.5px;font-weight:600;line-height:19px;border:1px solid rgb(var(--lc,148 163 184)/.45);color:rgb(var(--lc,148 163 184));background:rgb(var(--lc,148 163 184)/.12)}
+.label{display:inline-block;max-width:100%;white-space:break-spaces;overflow-wrap:anywhere;unicode-bidi:isolate;padding:0 8px;border-radius:12px;font-size:11.5px;font-weight:600;line-height:19px;border:1px solid rgb(var(--lc,148 163 184)/.45);color:rgb(var(--lc,148 163 184));background:rgb(var(--lc,148 163 184)/.12)}
+.label+.prov{margin-top:8px}
 .state{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 13px;border-radius:999px;font-weight:650;font-size:13.5px;color:#06110d}
 .state.open{background:var(--ok)}.state.closed,.state.merged{background:var(--agent)}.state.declined{background:var(--refuse);color:#1a0506}
 .ihead h1{margin:0 0 10px;font-size:26px;line-height:1.3;font-weight:650;letter-spacing:-.015em;overflow-wrap:anywhere}.ihead h1 span{color:var(--faint);font-weight:400}
 .ihead .sub{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--muted);padding-bottom:18px;border-bottom:1px solid var(--line-2);margin-bottom:22px}
 .timeline{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
 .timeline .event,.cols>aside{overflow-wrap:anywhere}
-.timeline .who{white-space:normal;overflow-wrap:anywhere}
+.timeline .who,.ihead .sub>span,.ihead .who,aside .who,.rows .who{white-space:normal;overflow-wrap:anywhere}
 .timeline::before{content:"";position:absolute;left:19px;top:8px;bottom:8px;width:2px;background:var(--line)}
 .post{position:relative;display:grid;grid-template-columns:40px minmax(0,1fr);gap:14px}
 .post .avatar{width:40px;height:40px;font-size:15px;box-shadow:0 0 0 4px var(--ink)}

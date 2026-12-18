@@ -211,6 +211,37 @@ including an empty array when there are none, and `labels` on opening events.
 Missing fields, unknown actions, inconsistent history or a cut through a
 UTF-8 character stop generation before the new frame is published.
 
+### Reading a pull request after a migration
+
+Suppose GitHub PR 9 lands on the forge as PR 100. Open `/forge/demo/pulls/100`
+to see the current title, description and recorded target and source
+branches. **GitHub snapshot** links back to PR 9 and shows the branch
+names captured during import. A later retarget, edit or explicit body
+clear changes the forge view. The historical close date stays with the
+original PR.
+
+The [import planner](../scripts/lib/github-pull-import-plan.mjs) writes the
+original PR metadata first, followed by discussion comments, reviews and
+inline comments. It splits each JSON record into parts of at most 32 KiB
+at UTF-8 boundaries. A long reply can occupy two native comments. With
+one metadata record, that reply, one review and one inline comment, the
+sidebar can show **Discussion version 5** while the list shows three
+comments.
+
+The [reader](src/viewer/forge.ts) checks the configured importing account,
+the capture identifier, repository ID and name, original PR number, record
+ID, part order, whole-record SHA-256 and destination of the GitHub link.
+It matches author badges by GitHub account ID. Incomplete or mismatched
+parts remain ordinary comments. This checks consistency within the import.
+It cannot establish who controlled a GitHub account or grant a forge approval.
+
+Use a server that returns `labels`, `labels_version` and `labels_actor`
+together on every PR list row. A never-written set has version zero, an
+empty list and a null actor. A written set retains its positive version
+and actor after a clear. A merge-only receipt has no label history. If
+these fields disagree, generation stops before publishing a new frame.
+See [PR label commands and retry semantics](../docs/NATIVE_PULL_REQUEST_LABELS.md).
+
 ### Follow a milestone from an issue
 
 Open **Issues** and select the milestone beside an issue, or follow it from

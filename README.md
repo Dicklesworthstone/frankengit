@@ -616,6 +616,37 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Why a pull request can change without a new commit
+
+Suppose a maintainer edits a pull request's description, a reviewer adds
+the label `needs tests`, and a contributor replies. All three changes
+can happen while both Git tips stay fixed. The generated page reads
+[PR metadata](docs/HTTP_PULL_REQUEST_API.md), [labels](docs/NATIVE_PULL_REQUEST_LABELS.md)
+and [comments](docs/PR_CONVERSATION_COMMENTS.md) at one repository
+snapshot. Each has its own version. Here's one possible sequence.
+
+| Action | PR version | Label version | Discussion version |
+| --- | ---: | ---: | ---: |
+| Open the PR | 1 | 0 | 0 |
+| Edit the description | 2 | 0 | 0 |
+| Set `needs tests` | 2 | 1 | 0 |
+| Post a reply | 2 | 1 | 1 |
+| Clear the labels | 2 | 2 | 1 |
+
+The last row explains why **Cleared** matters. The next label replacement
+must name label version 2 even though the visible set is empty. A reader
+following a link from before the clear gets a chance to reopen the latest
+page when the published snapshot changes. The Git comparison can still
+use exactly the same commits.
+
+**Opened by** identifies the original contributor. **Last metadata
+action** identifies the person or account responsible for the latest PR
+metadata event. Closing or retargeting a PR can change that field while
+leaving the description intact. The [viewer](web/README.md#reading-a-pull-request-after-a-migration)
+therefore shows the current description separately. Its header names the
+current forge branches, even when the PR arrived from GitHub with different
+branch names and a different number.
+
 ### From a changed line to the file
 
 Open a commit or a pull request and select a linked filename above the

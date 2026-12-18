@@ -787,9 +787,10 @@ export function provenance(r: Repo, actor: string | null | undefined, body: unkn
 }
 
 /** Who opened a record, for display: the imported GitHub login, or the forge principal. */
-function opener(principal: string | null, prov: Imported | undefined) {
+function opener(principal: string | null, prov: Imported | undefined, width = 8) {
   if (prov?.login) return { name: prov.login, html: `<span class="who">${escape(prov.login)}</span>` };
-  const p = principal ? `principal ${principal.slice(0, 8)}` : "unknown";
+  if (prov) return { name: "unknown", html: `<span class="who">unknown GitHub user</span>` };
+  const p = principal ? `principal ${principal.slice(0, width)}` : "unknown";
   return { name: p, html: `<span class="who" title="${escape(principal ?? "")}">${escape(p)}</span>` };
 }
 
@@ -811,6 +812,8 @@ const pullRecords = (r: Repo, h: PullHistory) => observations(h.comments, r.impo
 /** An imported pull request's GitHub side, from the import's own record of the pull request. */
 export interface PullImport {
   prov: Imported;
+  authorId?: string;
+  mergedAt?: string;
   /** The GitHub branch it was to merge into, and the branch ("owner:name") it came from. */
   base?: string;
   head?: string;
@@ -821,7 +824,9 @@ export function pullImport(r: Repo, h: PullHistory, seen = pullRecords(r, h)): P
   const meta = seen.find((o) => o?.kind === "pull-metadata")?.record;
   if (!meta || !githubLink(meta.html_url)) return undefined;
   return {
-    prov: { url: meta.html_url, login: field(meta.user, "login"), createdAt: text(meta.created_at), closedAt: text(meta.closed_at), body: h.pull.data?.body ?? "" },
+    prov: { url: meta.html_url, login: field(meta.user, "login"), createdAt: text(meta.created_at), closedAt: text(meta.closed_at), body: text(meta.body) ?? "" },
+    authorId: field(meta.user, "id"),
+    mergedAt: text(meta.merged_at),
     base: field(meta.base, "ref"),
     head: field(meta.head, "label") ?? field(meta.head, "ref"),
     merged: meta.merged === true,
@@ -834,12 +839,12 @@ export function pullCommentCount(r: Repo, h: PullHistory): number {
 }
 
 /** One imported discussion comment, review or inline review comment, under its GitHub author. */
-function importedPost(r: Repo, o: Observation, author: string | undefined): { when?: number; html: string } {
+function importedPost(r: Repo, o: Observation, authorId: string | undefined): { when?: number; html: string } {
   const x = o.record;
   const name = field(x.user, "login");
   const by = name ? { name, html: `<span class="who">${escape(name)}</span>` } : { name: "unknown", html: `<span class="who">unknown GitHub user</span>` };
   const url = githubLink(x.html_url) ? x.html_url : undefined;
-  const badge = name && name === author ? ` <span class="badge">author</span>` : "";
+  const badge = name && authorId && field(x.user, "id") === authorId ? ` <span class="badge">author</span>` : "";
   const body = text(x.body) ?? "";
   if (o.kind === "review") {
     const when = isoSeconds(text(x.submitted_at));
@@ -942,10 +947,13 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   };
 }
 
+function postBody(r: Repo, body: string) {
+  return body.trim() ? markdown(body, linkContext(r, "")) : `<p class="meta"><i>No description provided.</i></p>`;
+}
+
 function post(r: Repo, who: { name: string; html: string }, when: number | undefined, body: string, url: string | undefined, tag = "", location = "") {
-  const text = body.trim() ? markdown(body, linkContext(r, "")) : `<p class="meta"><i>No description provided.</i></p>`;
   const source = url ? ` · <a class="imported" href="${escape(url)}" rel="nofollow noopener">imported from GitHub</a>` : "";
-  return `<div class="post">${avatar(who.name)}<div class="box"><div class="boxhead">${who.html}${tag}<span class="meta">${when ? `commented ${date(when)}` : ""}${source}</span></div>${location}<div class="md">${text}</div></div></div>`;
+  return `<div class="post">${avatar(who.name)}<div class="box"><div class="boxhead">${who.html}${tag}<span class="meta">${when ? `commented ${date(when)}` : ""}${source}</span></div>${location}<div class="md">${postBody(r, body)}</div></div></div>`;
 }
 
 function eventLine(icon: string, cls: string, html: string) {
@@ -1097,6 +1105,20 @@ function reviewLocation(c: PullComment, comparison: PullDiff | undefined, target
     <div>Path <code>hex ${a.path_hex}</code></div></details></div>`;
 }
 
+// Adjacent distinct IDs in lexical order give the longest shared prefix.
+// Include native replies as well as the three principals named on the PR.
+function principalWidth(h: PullHistory) {
+  const p = h.pull;
+  const actors = new Set([p.opened_by, p.last_metadata_actor, p.labels_actor]);
+  for (const comment of h.comments) actors.add(comment.actor);
+  const ids = [...actors].filter((id): id is string => id !== null).sort();
+  let width = 8;
+  for (let i = 1; i < ids.length; i++) {
+    while (width < 32 && ids[i]!.slice(0, width) === ids[i - 1]!.slice(0, width)) width++;
+  }
+  return width;
+}
+
 export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined): Fragment {
   const p = h.pull;
   const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
@@ -1118,7 +1140,11 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const seen = pullRecords(r, h);
   const imp = pullImport(r, h, seen);
   const prov = imp?.prov;
-  const who = opener(p.opened_by, prov);
+  const width = principalWidth(h);
+  const who = opener(p.opened_by, prov, width);
+  const actor = (id: string | null) => prov && id && id === r.importer
+    ? `<span class="who" title="${escape(id)}">importing account</span>`
+    : opener(id, undefined, width).html;
   const title = d?.title ?? `Pull request ${p.number}`;
   const targets = new Set<string>();
   const entries: { when?: number; html: string; imported: boolean }[] = [];
@@ -1127,32 +1153,34 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
     // A later part of a record, or the record of the pull request itself, which the header shows.
     if (o === null || o?.kind === "pull-metadata") continue;
     if (o) {
-      entries.push({ ...importedPost(r, o, prov?.login), imported: true });
+      entries.push({ ...importedPost(r, o, imp?.authorId), imported: true });
       continue;
     }
-    const cp = c.anchor ? undefined : provenance(r, c.actor, c.body);
+    // Issue import blocks have no attribution semantics in a PR discussion.
     const location = reviewLocation(c, comparison, targets);
-    entries.push({ html: post(r, opener(c.actor, cp), isoSeconds(cp?.createdAt), cp ? cp.body : c.body, cp?.url, "", location), imported: false });
+    entries.push({ html: post(r, opener(c.actor, undefined, width), undefined, c.body, undefined, "", location), imported: false });
   }
   // The import wrote discussion comments, reviews and inline comments one kind after another; in
   // their own slots they read in GitHub's order, by time. The forge's own comments stay put.
   const slots = entries.flatMap((e, i) => (e.imported ? [i] : []));
   const byTime = slots.map((i) => entries[i]!).sort((a, b) => (a.when ?? Number.MAX_SAFE_INTEGER) - (b.when ?? Number.MAX_SAFE_INTEGER));
   for (const [k, slot] of slots.entries()) entries[slot] = byTime[k]!;
-  const timeline = [post(r, who, isoSeconds(prov?.createdAt), d?.body ?? "", prov?.url, ` <span class="badge">author</span>`), ...entries.map((e) => e.html)];
-  const closed = isoSeconds(prov?.closedAt);
-  const closedAt = closed ? ` ${date(closed)}` : "";
-  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${oid(p.merge.merge_commit)}${closedAt}`));
-  else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", `<b>Closed</b>${imp?.merged ? " (merged on GitHub)" : ""}${closedAt}`));
+  // A close or retarget can be the last metadata action. The selected PR
+  // row doesn't identify the writer of a replacement description.
+  const description = `<div class="post"><span class="avatar" aria-hidden="true">${ICON.pull}</span><div class="box">
+    <div class="boxhead"><b>Current description</b></div><div class="md">${postBody(r, d?.body ?? "")}</div></div></div>`;
+  const timeline = [description, ...entries.map((e) => e.html)];
+  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${oid(p.merge.merge_commit)}`));
+  else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", "<b>Closed</b>"));
   const state = p.state === "open" ? `<span class="state open">${ICON.pull}Open</span>` : p.state === "merged" ? `<span class="state merged">${ICON.merged}Merged</span>` : `<span class="state declined">${ICON.pullClosed}Closed</span>`;
-  // An imported pull request names its GitHub branches, as GitHub did; the forge's are in the sidebar.
-  const refs =
-    imp?.base && imp.head
-      ? `${range?.complete && commits.length ? `${plural(commits.length, "commit")} ` : ""}into <code>${escape(imp.base)}</code> from <code>${escape(imp.head)}</code>`
-      : d
-        ? `${ref(d.target_ref, d.target_ref_hex)} ← ${ref(d.source_ref, d.source_ref_hex)}`
-        : "";
-  const forgeBranches = prov && d?.source_ref && d.target_ref ? ` Its commits are on the forge branch <code>${escape(branchName(d.source_ref))}</code>, based on <code>${escape(branchName(d.target_ref))}</code>.` : "";
+  const refs = d ? `${ref(d.target_ref, d.target_ref_hex)} ← ${ref(d.source_ref, d.source_ref_hex)}` : "";
+  const branches = imp?.base && imp.head ? `<p class="prov">Originally into <code>${escape(imp.base)}</code> from <code>${escape(imp.head)}</code>.</p>` : "";
+  const opened = isoSeconds(prov?.createdAt);
+  const closed = isoSeconds(imp?.merged ? imp.mergedAt : prov?.closedAt);
+  const outcome = imp?.merged ? "Merged" : closed !== undefined ? "Closed" : "";
+  const original = prov ? `<section><h2>GitHub snapshot</h2>
+    <p class="prov"><a href="${escape(prov.url)}" rel="nofollow noopener">Imported from GitHub</a>${opened !== undefined ? ` · Opened ${date(opened)}` : ""}${outcome ? ` · ${outcome}` : ""}${closed !== undefined ? ` ${date(closed)}` : ""}</p>
+    ${branches}<p class="prov">Names and dates in the import are historical attribution.</p></section>` : "";
   const partial = range && !range.complete;
   const commitRows = commits.length
     ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
@@ -1168,11 +1196,15 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
     const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
     filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
   }
-  const side = `<aside><section><h2>Labels</h2>${p.labels.length ? p.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>On the forge</h2><p class="prov">Forge record version ${p.version}. ${prov ? `Imported from <a href="${escape(prov.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.${forgeBranches}` : ""}</p></section></aside>`;
+  const labels = p.labels.length ? p.labels.map(labelPill).join(" ") : `<p class="meta">${p.labels_version ? "Cleared" : "No labels set"}</p>`;
+  const side = `<aside><section><h2>Labels</h2>${labels}
+    ${p.labels_actor ? `<p class="prov">Label version ${p.labels_version} by ${actor(p.labels_actor)}</p>` : ""}</section>
+    <section><h2>On the forge</h2><p class="prov">Forge record version ${p.version}. Discussion version ${h.comments.at(-1)?.version ?? 0}.</p>
+    <p class="prov">Last metadata action by ${actor(p.last_metadata_actor)}</p></section>${original}</aside>`;
   return {
     title: `${title} · Pull request #${p.number}`,
     tab: "pulls",
     description: `Pull request #${p.number}: ${title}`,
-    html: `<div class="ihead"><h1>${escape(title)} <span>#${p.number}</span></h1><div class="sub">${state}<span>${who.html} wants to merge ${refs}</span></div></div><div class="cols"><div class="stack"><div class="timeline">${timeline.join("")}</div>${commitRows}${filesHtml}</div>${side}</div>`,
+    html: `<div class="ihead"><h1>${escape(title)} <span>#${p.number}</span></h1><div class="sub">${state}<span>Opened by ${who.html}${prov ? " on GitHub" : ""}</span><span>${refs}</span></div></div><div class="cols"><div class="stack"><div class="timeline">${timeline.join("")}</div>${commitRows}${filesHtml}</div>${side}</div>`,
   };
 }

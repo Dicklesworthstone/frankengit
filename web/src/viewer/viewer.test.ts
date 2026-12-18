@@ -215,6 +215,7 @@ function reviewAnchor() {
 }
 const receipt = {
   number: 14, version: 1, state: "merged", data: null, merge_only: true, labels: [],
+  labels_version: 0, labels_actor: null,
   opened_by: null, last_metadata_actor: null,
   merge: {
     object_format: "sha1", source_tip: A, target_tip_before: B, base_tip: "d".repeat(40), merge_commit: C,
@@ -1002,6 +1003,7 @@ function recordComments(kind: string, record: Record<string, unknown>, actor = "
 const META = {
   id: "900",
   number: 9,
+  body: "Original description",
   html_url: "https://github.com/o/demo/pull/9",
   user: { id: "1", login: "octo" },
   created_at: "2026-03-04T05:06:07Z",
@@ -1016,7 +1018,7 @@ function pull(comments: PullComment[], openedBy = "importer"): PullHistory {
   return {
     pull: {
       number: 9,
-      version: comments.length + 2,
+      version: 2,
       state: "closed",
       merge_only: false,
       last_metadata_actor: openedBy,
@@ -1029,8 +1031,10 @@ function pull(comments: PullComment[], openedBy = "importer"): PullHistory {
       opened_by: openedBy,
       merge: null,
       labels: [],
+      labels_version: 0,
+      labels_actor: null,
     },
-    comments: comments.map((c, i) => ({ ...c, version: i })),
+    comments: comments.map((c, i) => ({ ...c, version: i + 1 })),
   };
 }
 
@@ -1056,6 +1060,72 @@ describe("imported pull request records", () => {
     expect(observations([split[0]!, split[2]!], "importer")).toEqual([undefined, undefined]);
     expect(observations(split.slice(0, 2), "importer")).toEqual([undefined, undefined]);
     expect(observations(recordComments("issue-event", META), "importer")).toEqual([undefined]);
+  });
+  test("import attribution requires the same capture, repository, original pull and record across every part", () => {
+    const root = recordComments("pull-metadata", META);
+    const split = recordComments("discussion-comment", remark("5", "other", META.created_at, "x".repeat(40_000)));
+    const rewrite = (c: PullComment, fields: object) => {
+      const [lead, header, ...payload] = c.body.split("\n");
+      return { ...c, body: [lead, JSON.stringify({ ...JSON.parse(header!), ...fields }), ...payload].join("\n") };
+    };
+    for (const change of [
+      { capture_sha256: "a".repeat(64) }, { repository: { id: "2", full_name: "o/demo" } },
+      { repository: { id: "1", full_name: "o/fork" } }, { source_number: 10 },
+      { source_id: "6" }, { source_id: 5 }, { source_number: undefined },
+    ]) {
+      for (const parts of [[split[0]!, rewrite(split[1]!, change)], split.map(c => rewrite(c, change))]) {
+        const seen = observations([...root, ...parts], "importer");
+        expect(seen).toEqual([{ kind: "pull-metadata", record: META }, undefined, undefined]);
+      }
+    }
+    for (const meta of [{ ...META, number: 10 }, { ...META, html_url: "https://github.com/o/demo/pull/10" },
+      { ...META, user: { id: "18446744073709551616", login: "octo" } }]) {
+      const items = [...recordComments("pull-metadata", meta), ...split];
+      expect(observations(items, "importer")).toEqual([undefined, undefined, undefined]);
+    }
+    const wrongUrl = recordComments("discussion-comment", { ...remark("5", "other", META.created_at, "text"),
+      html_url: "https://github.com/o/demo/pull/99#issuecomment-5" });
+    expect(observations([...root, ...wrongUrl], "importer")[1]).toBeUndefined();
+    expect(observations([...root, ...root], "importer")[1]).toBeUndefined();
+    const oversized = recordComments("pull-metadata", { ...META, body: "雪".repeat(350_000) });
+    expect(observations(oversized, "importer").every(o => o === undefined)).toBe(true);
+  });
+  test("the viewer reconstructs the production importer's remapped PR and multipart discussion", async () => {
+    const base = resolve(import.meta.dir, "../../..");
+    const { compileGithubPullImport } = await import(resolve(base, "scripts/lib/github-pull-import-plan.mjs"));
+    const { GITHUB_PULL_SCHEMA } = await import(resolve(base, "scripts/lib/github-pull-source.mjs"));
+    const { SOURCE, rawPull, rawDiscussion, rawReview, rawInline } = await import(resolve(base, "tests/operator/github-pull-fixture.mjs"));
+    // REST numeric aliases are decimal strings in a canonical capture.
+    const large = { ...rawDiscussion(), body: "雪".repeat(12_000) };
+    const capture = JSON.parse(JSON.stringify({
+      schema: GITHUB_PULL_SCHEMA, consistency: "two-equal-observations-not-atomic", source: SOURCE,
+      pulls: [{ pull: rawPull(), discussion: [large], reviews: [rawReview()], inline: [rawInline()] }],
+    }, (key, value) => typeof value === "number" && /(?:^|_)id$/.test(key) ? String(value) : value));
+    const { tenant_id, repository_id, repository_incarnation, object_format } = pullScope;
+    const plan = compileGithubPullImport(capture, {
+      endpoint: "https://destination.test/repo", namespace: "refs/heads/import/github/", number_start: "100",
+      scope: { tenant_id, repository_id, repository_incarnation, object_format, principal_id: reviewer },
+    });
+    const comments: PullComment[] = [];
+    for (const step of plan.steps) {
+      expect(step.number).toBe("100");
+      if (step.action === "comment") comments.push({ actor: reviewer, body: step.fields.body, version: comments.length + 1 });
+    }
+    expect(comments).toHaveLength(5);
+    const seen = observations(comments, reviewer);
+    const [source] = capture.pulls;
+    expect(seen.map(o => o?.record ?? o)).toEqual([source.pull, source.discussion[0], null, source.reviews[0], source.inline[0]]);
+    const h = pull(comments, reviewer);
+    h.pull.number = 100;
+    const r = repo([A, B], reviewer);
+    expect(pullCommentCount(r, h)).toBe(3);
+    const html = pullPage(r, h, undefined).html;
+    expect(html).toContain("https://github.com/acme/project/pull/9");
+    expect(html).toContain("Discussion version 5");
+    expect(html).toContain("reviewed on GitHub: approved");
+    expect(html).toContain("src/main.rs");
+    expect(html.match(/class="badge">author/g)).toHaveLength(3);
+    expect(html).not.toContain("frankengit-imported-github-observation-v1");
   });
   test("the viewer reads what the importer writes", () => {
     const source = readFileSync(resolve(import.meta.dir, "../../../scripts/lib/github-pull-import-plan.mjs"), "utf8");
@@ -1104,21 +1174,87 @@ describe("pullPage", () => {
     ...recordComments("pull-metadata", META),
     ...recordComments("discussion-comment", remark("6", "reviewer", "2026-03-04T08:00:00Z", "Second remark")),
     ...recordComments("discussion-comment", remark("5", "octo", "2026-03-04T07:00:00Z", "First remark")),
-    ...recordComments("review", { id: "7", html_url: "https://github.com/o/demo/pull/9#pullrequestreview-7", user: { login: "maintainer" }, state: "CHANGES_REQUESTED", submitted_at: "2026-03-04T07:30:00Z", body: "" }),
+    ...recordComments("review", { id: "7", html_url: "https://github.com/o/demo/pull/9#pullrequestreview-7", user: { id: "3", login: "maintainer" }, state: "CHANGES_REQUESTED", submitted_at: "2026-03-04T07:30:00Z", body: "" }),
     { version: 0, actor: "forge-user", body: "A note written on the forge after the import" },
   ];
   test("an imported pull request shows its GitHub authors, branches and comments in order, and no import JSON", () => {
     const html = pullPage(r, pull(comments), undefined).html;
-    expect(html).toContain(`<span class="who">octo</span> wants to merge into <code>main</code> from <code>octo:fix/thing</code>`);
+    expect(html).toContain(`Opened by <span class="who">octo</span> on GitHub`);
+    expect(html.slice(html.indexOf("<h2>GitHub snapshot"))).toContain("Originally into <code>main</code> from <code>octo:fix/thing</code>");
     expect(html).not.toContain("principal importe");
+    expect(html).toContain('Last metadata action by <span class="who" title="importer">importing account</span>');
     expect(html).not.toContain("frankengit-imported-github-observation-v1");
     const order = ["Original description", "First remark", "reviewed on GitHub: changes requested", "Second remark", "A note written on the forge"].map((s) => html.indexOf(s));
     expect(order.every((at) => at >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(html).toContain(`href="https://github.com/o/demo/pull/9#issuecomment-5"`);
-    expect(html).toContain("the forge branch <code>import/github/pr-9/head</code>, based on <code>import/github/pr-9/base</code>");
+    expect(html.slice(0, html.indexOf("Current description"))).toContain("<code>import/github/pr-9/base</code> ← <code>import/github/pr-9/head</code>");
     expect(pullCommentCount(r, pull(comments))).toBe(4);
     expect(pullImport(r, pull(comments))?.prov).toMatchObject({ login: "octo", createdAt: META.created_at, closedAt: META.closed_at, body: "Original description" });
+  });
+  test("PR snapshot separates the opener, current description, last metadata actor and label writer", () => {
+    const samePrefix = reviewer.slice(0, 8) + "ee".repeat(12);
+    const h = pull([], reviewer);
+    Object.assign(h.pull, { last_metadata_actor: samePrefix, labels: [" bug ", "bug", "two  words"],
+      labels_version: 7, labels_actor: issueAuthor });
+    const page = () => pullPage(r, h, undefined).html;
+    const html = page();
+    expect(html).toContain(`Opened by <span class="who" title="${reviewer}"`);
+    expect(html).toContain("Current description");
+    expect(html).not.toContain('class="badge">author');
+    expect(html).toContain(`Last metadata action by <span class="who" title="${samePrefix}"`);
+    expect(html).toContain(">principal ababababa</span>");
+    expect(html).toContain(">principal ababababe</span>");
+    expect(html).toContain(`Label version 7 by <span class="who" title="${issueAuthor}"`);
+    expect(html).toContain("> bug </");
+    expect(html).toContain(">two  words</");
+    h.pull.labels = [];
+    expect(page()).toContain("Cleared");
+    expect(page()).toContain("Label version 7");
+    h.pull.labels_version = 0;
+    h.pull.labels_actor = null;
+    expect(page()).toContain("No labels set");
+    expect(page()).not.toContain("Label version");
+    const commenter = reviewer.slice(0, -1) + "0";
+    h.comments.push({ actor: commenter, body: "Same prefix", version: 1 });
+    expect(page()).toContain(`>principal ${commenter}</span>`);
+    expect(page()).toContain(`>principal ${reviewer}</span>`);
+  });
+  test("PR snapshot keeps the original GitHub merge time off the native close event", () => {
+    const meta = { ...META, merged: true, merged_at: "2026-03-04T18:00:00Z" };
+    const html = pullPage(r, pull(recordComments("pull-metadata", meta)), undefined).html;
+    expect(html).toContain("<b>Closed</b></span>");
+    expect(html).toContain('Merged <time datetime="2026-03-04T18:00:00.000Z"');
+    expect(html).not.toContain("2026-03-05");
+  });
+  test("PR snapshot keeps the imported opener separate after a remap, edit and retarget", () => {
+    const h = pull(comments);
+    Object.assign(h.pull, { number: 42, version: 5, last_metadata_actor: reviewer });
+    Object.assign(h.pull.data!, { body: "Revised here", target_ref: "refs/heads/stable", target_ref_hex: strToHex("refs/heads/stable") });
+    const html = pullPage(r, h, undefined).html;
+    expect(html).toContain("#42");
+    expect(html).toContain("Opened by <span class=\"who\">octo");
+    expect(html).toContain(`href="${META.html_url}"`);
+    expect(html).toContain("Revised here");
+    expect(html).toContain("Current description");
+    expect(html).toContain("<code>stable</code>");
+    expect(html).not.toContain('class="badge">author');
+    expect(html).not.toContain("wants to merge into <code>main");
+    expect(html).not.toContain("<b>Closed</b> <time");
+    expect(pullImport(r, h)?.prov.body).toBe("Original description");
+    h.pull.data!.body = "";
+    const cleared = pullPage(r, h, undefined).html;
+    expect(cleared).toContain("No description provided.");
+    expect(cleared).not.toContain("Original description");
+  });
+  test("PR snapshot never reinterprets an issue import as a PR reply and preserves absent GitHub users", () => {
+    const body = 'Imported GitHub snapshot: https://github.com/o/demo/issues/5\nnote\n\n~~~json\n{"source_author":{"login":"other"}}\n~~~\nReply';
+    const h = pull([...recordComments("pull-metadata", { ...META, user: null }), { version: 2, actor: "importer", body }]);
+    const html = pullPage(r, h, undefined).html;
+    expect(html).toContain('Opened by <span class="who">unknown GitHub user</span> on GitHub');
+    expect(html).toContain("Imported GitHub snapshot");
+    expect(html).not.toContain('class="who">other</span>');
+    expect(pullCommentCount(r, h)).toBe(1);
   });
   test("on a pull request someone else opened, the importer's records are not attribution", () => {
     const h = pull(comments, "someone-else");
@@ -1126,7 +1262,8 @@ describe("pullPage", () => {
     expect(pullCommentCount(r, h)).toBe(comments.length);
     const html = pullPage(r, h, undefined).html;
     expect(html).toContain("principal someone-");
-    expect(html).not.toContain("wants to merge into <code>main</code>");
+    expect(html).not.toContain("<h2>GitHub snapshot");
+    expect(html).not.toContain("Originally into <code>main</code>");
   });
 });
 
@@ -2605,11 +2742,14 @@ describe("native Forge Source API viewer client", () => {
           const bytes = { ...receipt.merge, source_ref: null, source_ref_hex: strToHex("refs/heads/") + "ff" };
           const last = { ...receipt, number: 203, merge: bytes };
           if (fault === "splice") merged.data.target_tip = A;
+          if (fault === "no-opening") merged.version = 1;
+          if (fault === "changed-opener") merged.opened_by = issueAuthor;
           const changes: Record<string, object> = {
             marker: { merge_only: false }, missing: { merge_only: undefined }, opener: { opened_by: "Ada" },
             state: { state: "open" }, absent: { merge: null }, metadata: { data }, invalid: { merge: { ...bytes, merge_commit: "bad" } },
             cross: { merge: { ...bytes, object_format: "sha256" } }, ref: { merge: { ...bytes, target_ref: "spliced" } },
             unsafe: { number: 2 ** 53 }, rewind: { number: 200 },
+            cleared: { labels_version: 1, labels_actor: reviewer },
           };
           return Response.json({ ...page, pull_requests: [merged, closed, { ...last, ...changes[fault] }],
             ...(fault === "tenant" ? { tenant_id: "9".repeat(32) } : {}) });
@@ -2633,7 +2773,8 @@ describe("native Forge Source API viewer client", () => {
       expect(html).toContain(receipt.merge.merge_commit);
       expect(html).not.toContain(`href="/forge/demo/commit/${C}"`);
       expect(html).toContain(strToHex("refs/heads/") + "ff");
-      for (fault of ["duplicate", "skip", "marker", "missing", "opener", "state", "absent", "metadata", "invalid", "cross", "ref", "unsafe", "rewind", "splice"]) {
+      for (fault of ["duplicate", "skip", "marker", "missing", "opener", "state", "absent", "metadata", "invalid", "cross", "ref",
+        "unsafe", "rewind", "splice", "cleared", "no-opening", "changed-opener"]) {
         paths.length = 0;
         await expect(pulls(forge, snapshot_token)).rejects.toThrow("Invalid forge page");
         expect(paths.length).toBeLessThanOrEqual(2);
@@ -2645,6 +2786,40 @@ describe("native Forge Source API viewer client", () => {
       paths.length = 0;
       fault = "hidden";
       await expect(pulls(forge, snapshot_token)).rejects.toThrow(/201\/comments: 404/);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("PR snapshot requires coherent lifecycle and independent label coordinates before reading comments", async () => {
+    const snapshot_token = "alg:1:" + "c".repeat(64);
+    const window = { snapshot_token, after: 0, limit: 100, next_after: null };
+    const first = { ...pull([], reviewer).pull, version: 1, state: "open" as const };
+    const labeled = { labels_version: 3, labels_actor: issueAuthor, labels: [" bug ", "bug"] };
+    let change = {};
+    let details = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname.endsWith("/pulls")) {
+          return Response.json({ ...pullList, ...window, pull_requests: [{ ...first, ...change }] });
+        }
+        details++;
+        return Response.json({ ...conversation, ...window, found: true, number: 9, discussion_version: 0, complete: true, comments: [] });
+      },
+    });
+    try {
+      const read = () => pulls({ url: server.url.origin, token: "" }, snapshot_token);
+      for (change of [{}, labeled, { ...labeled, labels: [] }, { ...labeled, version: 2, last_metadata_actor: issueAuthor }]) {
+        expect((await read()).pulls[0]!.pull).toEqual({ ...first, ...change });
+      }
+      for (change of [
+        { state: "closed" }, { last_metadata_actor: issueAuthor }, { labels_actor: undefined }, { labels_version: undefined },
+        { labels_actor: reviewer }, { labels: ["new"] }, { ...labeled, labels_actor: null }, { ...labeled, labels_actor: "who" },
+        { ...labeled, labels: ["bug", " bug "] }, { ...labeled, labels: ["x", "x"] },
+        ...[-1, 1.5, 2 ** 53, "3", null].map(labels_version => ({ ...labeled, labels_version })),
+      ]) await expect(read()).rejects.toThrow(/pull/);
+      expect(details).toBe(4);
     } finally {
       server.stop(true);
     }
@@ -3708,7 +3883,7 @@ describe("native Forge Source API viewer client", () => {
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
     runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
 
-    const ordinary = { ...pull([], reviewer).pull, state: "open" as const };
+    const ordinary = { ...pull([], reviewer).pull, state: "open" as const, labels: ["triage"], labels_version: 7, labels_actor: issueAuthor };
     let comparisonForm: URLSearchParams | undefined;
     let snap = "alg:1:" + "0".repeat(64);
     const server = Bun.serve({
@@ -3767,7 +3942,8 @@ describe("native Forge Source API viewer client", () => {
           const rows = p.endsWith("issues") ? { type: "issue_page", ...issueScope, issues: issueVisible ? [issue] : [] }
             : { ...pullList, pull_requests: [
               ...(fault === "shared-number" ? [{ ...receipt, number: 7, merge }] : []),
-              ordinary, { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" },
+              fault === "label-actor" ? { ...ordinary, labels_actor: null } : ordinary,
+              { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" },
             ] };
           return Response.json({ ...pullScope, snapshot_token: p === moved ? "changed" : snap, after: 0, limit: 100, next_after: null, ...rows,
             ...(fault === "repository" && p.endsWith("pulls") ? { repository_id: "f".repeat(32) } : {}),
@@ -4278,13 +4454,15 @@ describe("native Forge Source API viewer client", () => {
       expect(selectedPull).toContain("patch.png");
       expect(selectedPull).toContain("prior.txt");
       expect(selectedPull).toContain("Original line");
+      expect(selectedPull).toContain("Label version 7");
+      expect(selectedPull).toContain(issueAuthor);
       expect(selectedPull).not.toContain('href="#review:');
       const receiptPath = `pulls/${Number.MAX_SAFE_INTEGER}`;
       const receiptHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, receiptPath)))));
       const closedHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/closed/1")))));
       for (const fragment of [receiptHtml, closedHtml]) {
         expect(fragment).toContain("Merge receipt");
-        expect(fragment).not.toMatch(/opened by|wants to merge|No description provided|badge">author/);
+        expect(fragment).not.toMatch(/opened by|wants to merge|No description provided|badge">author|Current description|metadata action|Label version/i);
       }
       expect(receiptHtml).toContain("feat&amp;fix");
       expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
@@ -4302,7 +4480,7 @@ describe("native Forge Source API viewer client", () => {
       }
       const faults = {
         snapshot: ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "receipt",
-          "crossed", "repository", "issue-source", "anchor-status"],
+          "crossed", "repository", "issue-source", "anchor-status", "label-actor"],
         objects: ["history-missing", "history-start", "history-commit", "bytes", "replacement", "commit", "tree", "raw-alias", "alias-size"],
         publication: [],
       }[scenario];
