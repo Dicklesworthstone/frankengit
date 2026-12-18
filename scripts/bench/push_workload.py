@@ -30,7 +30,6 @@ import os
 import platform
 import re
 import select
-import socket
 import subprocess
 import sys
 import tempfile
@@ -420,6 +419,15 @@ def classify_push_outcome(
             outcome="throttled",
             refusal_cause="http_503_retry_after",
             http_status=503,
+            retry_after_secs=retry_after,
+            wire_bytes_out=wire_bytes,
+        )
+    if retry_after is not None and (http_status is None or http_status >= 400):
+        cause = f"http_{http_status}_retry_after" if http_status is not None else "retry_after_header"
+        return ClassifiedOutcome(
+            outcome="throttled",
+            refusal_cause=cause,
+            http_status=http_status,
             retry_after_secs=retry_after,
             wire_bytes_out=wire_bytes,
         )
@@ -1313,6 +1321,8 @@ def run_pass(
                 tip, ledger_line = _apply_agent_edit(
                     clone_dir, agent_id, seq, step_idx, payload_bytes, git_bin
                 )
+                if stop_on_throttle and limiter.stopped():
+                    break
 
                 retries = 0
                 while True:
@@ -1406,9 +1416,21 @@ def run_pass(
             if log_sink is not None:
                 log_sink(rec)
 
-    oracle = verify_target_oracle(
-        target_url, token, expected_branch_tips, work_dir, git_bin
-    )
+    if throttled_stop:
+        oracle: dict[str, object] = {
+            "oracle_ok": len(expected_branch_tips) == 0,
+            "refs_verified": 0,
+            "expected_branches_checked": 0,
+            "expected_branches_unverified_due_to_throttle": len(expected_branch_tips),
+            "fsck_strict": "skipped_after_throttle_stop",
+            "receipt": (
+                f"throttle-stop:no-post-throttle-requests:accepted={len(expected_branch_tips)}"
+            ),
+        }
+    else:
+        oracle = verify_target_oracle(
+            target_url, token, expected_branch_tips, work_dir, git_bin
+        )
 
     sustained_steps = [s for s in step_summaries if s["steady_state_flat"]]
     sustained_rate = (
@@ -1478,6 +1500,7 @@ def run_pass(
         "sustained_accepted_per_min": round(sustained_rate, 3),
         "refusal_onset_offered_per_min": refusal_onset,
         "throttle_onset_offered_per_min": throttle_onset,
+        "throttled_stop": throttled_stop,
         "oracle": oracle,
         "negative_results": negative_results,
     }
