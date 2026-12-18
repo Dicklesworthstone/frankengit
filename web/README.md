@@ -94,6 +94,10 @@ The closed pull request list also shows merges recorded without a pull request. 
 
 The generator checks first-parent commit bodies against their Git IDs, reconstructs the default branch's directory hashes from the listing, and verifies each downloaded blob against its tree entry. These checks use the repository's SHA-1 or SHA-256 format. They catch inconsistent responses within a selected snapshot. The forge still supplies the advertised tip and visibility decision. Files over the raw-copy limit remain metadata-only.
 
+Directory listings mark symbolic links with a **symlink** badge. Open one to inspect its stored target. The viewer shows up to 4,096 bytes, using hex for non-UTF-8 targets and control characters. **Raw** and **Download** return the link bytes with a `.symlink` filename when a raw copy is available. Links are excluded from README selection, language totals and image previews.
+
+**View matching file** or **View matching directory** opens a separate entry in the displayed tree. The viewer compares relative path components using their literal Git bytes. It never follows a second link, crosses a submodule or reads the host filesystem. If the source has changed, you can explicitly open the latest page.
+
 Names without a UTF-8 spelling appear with a **bytes** badge and percent escapes in directory listings and **Go to file**. Use **Copy path as hex** on a file page to get its exact repository-relative bytes. A Markdown link to `same-%FF.txt` selects the filename containing byte `ff`. Use `same-%25FF.txt` for the literal percent sign. Raw downloads preserve the file contents and suggest a printable filename.
 
 Deploy the updated Worker before generating these pages. Paths containing non-UTF-8 components use `tree-hex/<branch>/<path_hex>/` and `blob-hex/<branch>/<path_hex>` under the repository URL. These routes require membership in the current page index. In `_files.json`, text paths remain strings and byte paths carry a display `label` and the full lowercase `hex` path. Existing text URLs still work.

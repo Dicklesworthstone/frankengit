@@ -31,11 +31,11 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { type Commit, splitOn } from "./git";
+import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { commitList, commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, recordList, refList, type Repo, resolveCommit } from "./pages";
+import { blob, commitList, commitPage, diffSection, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
 import { pageMetadata, Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
@@ -521,6 +521,81 @@ test("ordinary Git names cannot select inherited highlighting or language entrie
   expect(language("lib.RS")).toBe("rust");
   const entries = [...names, "lib.RS"].map(path => ({ path, type: "blob" as const, oid: A, size: 10, mode: "100644" }));
   expect(languages(entries)).toEqual([{ name: "Rust", color: "#dea584", share: 1 }]);
+});
+
+describe("Git symlinks in generated pages", () => {
+  const file = (path: string, mode = "120000"): TreeEntry => ({ path, type: "blob", mode, oid: C, size: 8 });
+  const dir: TreeEntry = { path: "docs", type: "tree", mode: "040000", size: -1, oid: B };
+
+  test("symlink names cannot displace a readable README or contribute language bytes", () => {
+    const r = repo([A]);
+    const link = file("docs/README.md");
+    const text = file("docs/README.txt", "100644");
+    const md = file("docs/README.markdown", "100755");
+    r.children.set("docs", [link, text, { ...md, size: MAX_INLINE_TEXT + 1 }]);
+    expect(readmeOf(r, "docs")).toBe(text);
+    expect(tree(r, "docs").html).toContain('class="badge">symlink</span>');
+    r.children.set("docs", [link, text, md]);
+    expect(readmeOf(r, "docs")).toBe(md);
+    r.children.set("", [file("README.md")]);
+    expect(readmeOf(r, "")).toBeUndefined();
+    expect(languages([file("lib.rs", "100755"), file("fake.ts")])).toEqual([{ name: "Rust", color: "#dea584", share: 1 }]);
+  });
+
+  test("symlinks stay data even when an ordinary image has the same blob ID", () => {
+    const r = repo([A]);
+    const link = file("docs/icon.svg");
+    const image = file("docs/real.svg", "100644");
+    r.raw.add(C);
+    for (const e of [link, image]) r.entries.set(e.path, e);
+    const html = blob(r, link, bytes("../a&<b>")).html;
+    expect(html).toContain("Symbolic link");
+    expect(html).toContain("../a&amp;&lt;b&gt;");
+    expect(html).toContain('/icon.svg.symlink"');
+    expect(html).not.toContain("<img");
+    expect(blob(r, image, bytes("../a&<b>")).html).toContain('<img src="/forge/demo/raw/' + C + '/real.svg"');
+    const preview = blob(r, file("docs/guide.md", "100644"), bytes("![skip](icon.svg) [inspect](icon.svg) ![keep](real.svg)")).html;
+    expect(preview).not.toContain("/raw/" + C + "/icon.svg");
+    expect(preview).toContain("/blob/main/docs/icon.svg");
+    expect(preview).toContain("/raw/" + C + "/real.svg");
+    const doc = blob(r, file("README.md"), bytes("[go](https://example.invalid)")).html;
+    expect(doc).not.toContain('href="https:');
+    expect(doc).not.toContain("data-pane");
+  });
+
+  test("a symlink offers only a source-bound match in this tree, with literal Git bytes", () => {
+    const r = repo([A]);
+    const link = file("docs/alias");
+    const raw = pathKey(Buffer.of(255));
+    const sub: TreeEntry = { ...dir, path: "module", type: "commit", mode: "160000" };
+    for (const e of [dir, link, sub, file(raw, "100644"), file("%FF", "100644"), file("bin", "100755")]) r.entries.set(e.path, e);
+    const render = (value: Uint8Array) => blob(r, link, value).html;
+    const target = (s: string) => render(bytes(s));
+    expect(target("../bin")).toContain('href="/forge/demo/blob/main/bin" data-fg-select');
+    expect(target("../docs/")).toContain('href="/forge/demo/tree/main/docs/" data-fg-select');
+    expect(target("../%FF")).toContain('/blob/main/%25FF" data-fg-select');
+    const binary = render(Buffer.of(46, 46, 47, 255));
+    expect(binary).toContain('/blob-hex/main/ff" data-fg-select');
+    expect(binary).toContain('data-copy="2e2e2fff"');
+    for (const path of ["", "/bin", "//bin", "../../bin", "alias", "alias/../../bin", "../module", "../bin/", "../bin/.", "../missing/../bin", "..\\bin", "https://example.invalid", "../\0ff"]) {
+      expect(target(path)).not.toContain("View matching");
+    }
+    expect(target("a\nb")).toContain('data-copy="610a62"');
+    expect(target("a".repeat(4097))).not.toContain("a".repeat(100));
+    expect(blob(r, link, null).html).toContain("Symbolic link");
+  });
+
+  test("symlink cache distinguishes modes and tree movement even with identical link and last change", () => {
+    const r = repo([A]);
+    const newer = repo([B, A]);
+    const link = file("alias");
+    newer.last.set(link.path, A);
+    const source = pageSources(r).blob(link);
+    expect(source).not.toBe(pageSources(r).blob({ ...link, mode: "100644" }));
+    expect(source).toBe(pageSources(newer).blob(link));
+    newer.tip!.tree = C;
+    expect(source).not.toBe(pageSources(newer).blob(link));
+  });
 });
 
 test("Older and Newer retain the source and discussion filter, including the return to page one", () => {

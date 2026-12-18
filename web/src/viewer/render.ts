@@ -135,7 +135,7 @@ export interface LinkContext {
   /** The directory the document is in, "" for the root. */
   dir: string;
   /** Path at the tip -> blob id and kind, to resolve images to raw URLs and directories to trees. */
-  lookup: (path: string) => { oid: string; type: "blob" | "tree" | "commit" } | undefined;
+  lookup: (path: string) => { oid: string; type: "blob" | "tree" | "commit" | "symlink" } | undefined;
   /** Issue/PR numbers that exist, for #123 references in issue text. */
   numbers?: (n: number) => "issues" | "pulls" | undefined;
   /** Whether a raw copy of this blob is published. */

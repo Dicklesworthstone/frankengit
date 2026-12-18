@@ -159,13 +159,14 @@ function messageHtml(r: Repo, body: string) {
 }
 
 const MARKDOWN = /\.(md|markdown|mdown)$/i;
+const isSymlink = (entry: TreeEntry) => entry.mode === "120000";
 
 /** The key already names the file path or commit. Include the inputs that can change
  * its rendered links while the underlying Git object stays exactly the same. */
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
-  const markdownLinks = digest("record-links-v3", r.tip?.oid, [...r.numbers]);
+  const markdownLinks = digest("record-links-v4", r.tip?.oid, [...r.numbers]);
   return {
     blob(entry: TreeEntry) {
       if (!r.tip) throw new Error("Cannot render a file without a default tip");
@@ -173,7 +174,9 @@ export function pageSources(r: Repo) {
       return digest(
         entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
         last.subject.includes("#") ? subjectHtml(r, last.subject, `${r.base}/commit/${last.oid}`) : null,
-        MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
+        // The same bytes can be a file or a link. A match can appear or disappear
+        // in a later tree without changing the link or its last-change commit.
+        isSymlink(entry) ? ["symlink-v1", r.tip.tree] : MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
       );
     },
     commit(c: Commit) {
@@ -190,7 +193,7 @@ function linkContext(r: Repo, dir: string): LinkContext {
     dir,
     lookup: (path) => {
       const e = r.entries.get(path);
-      return e ? { oid: e.oid, type: e.type } : undefined;
+      return e ? { oid: e.oid, type: isSymlink(e) ? "symlink" : e.type } : undefined;
     },
     numbers: (n) => r.numbers.get(n),
     hasRaw: (oid) => r.raw.has(oid),
@@ -235,11 +238,15 @@ function crumbs(r: Repo, path: string, isFile: boolean) {
   return `<h1 class="path"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span>${out.join("")}${isFile ? copy : ""}</h1>`;
 }
 
+const parentDir = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
 function fileTable(r: Repo, dir: string) {
   const rows: string[] = [];
   if (dir) {
-    const up = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
-    rows.push(`<tr class="up"><td class="n" colspan="3"><a ${selectionHref(treeUrl(r, up))} aria-label="Parent directory">${ICON.dir}<span>..</span></a></td></tr>`);
+    // Fixed layout uses the first row. Keep its cells aligned even when the
+    // commit column is hidden on narrow screens.
+    const up = parentDir(dir);
+    rows.push(`<tr class="up"><td class="n"><a ${selectionHref(treeUrl(r, up))} aria-label="Parent directory">${ICON.dir}<span>..</span></a></td><td class="m"></td><td class="t"></td></tr>`);
   }
   for (const e of r.children.get(dir) ?? []) {
     const name = componentHtml(e.path.slice(dir ? dir.length + 1 : 0));
@@ -248,6 +255,7 @@ function fileTable(r: Repo, dir: string) {
     let link: string;
     if (e.type === "tree") link = `<a ${selectionHref(treeUrl(r, e.path))}>${ICON.dir.replace("<svg", '<svg class="d"')}<span>${name}</span></a>`;
     else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${name} @ ${short(e.oid)}</span></span>`;
+    else if (isSymlink(e)) link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.link}<span>${name}</span><span class="badge">symlink</span></a>`;
     else link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
     const msg = c ? `<a href="${r.base}/commit/${c.oid}" title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
@@ -256,15 +264,17 @@ function fileTable(r: Repo, dir: string) {
 }
 
 const README = /^readme(\.(md|markdown|mdown|txt|rst))?$/i;
-function readmeOf(r: Repo, dir: string) {
-  const kids = (r.children.get(dir) ?? []).filter((e) => e.type === "blob" && README.test(e.path.slice(dir ? dir.length + 1 : 0)));
-  return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
+export function readmeOf(r: Repo, dir: string) {
+  const kids = (r.children.get(dir) ?? []).filter((e) =>
+    e.type === "blob" && !isSymlink(e) && e.size >= 0 && e.size <= MAX_INLINE_TEXT &&
+    README.test(e.path.slice(dir ? dir.length + 1 : 0)));
+  return kids.find((e) => MARKDOWN.test(e.path)) ?? kids[0];
 }
 
 /** The README (or any Markdown) document as a box. */
 export function documentBox(r: Repo, entry: TreeEntry, text: string, heading: string) {
-  const dir = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
-  const body = /\.(md|markdown|mdown)$/i.test(entry.path) ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>` : `<div class="md"><pre>${escape(text)}</pre></div>`;
+  const dir = parentDir(entry.path);
+  const body = MARKDOWN.test(entry.path) ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>` : `<div class="md"><pre>${escape(text)}</pre></div>`;
   return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a ${selectionHref(blobUrl(r, entry.path))} class="who">${escape(heading)}</a></div>${body}</section>`;
 }
 
@@ -285,7 +295,7 @@ export function languages(entries: Iterable<TreeEntry>) {
   const totals = new Map<string, [number, string]>();
   let all = 0;
   for (const e of entries) {
-    if (e.type !== "blob" || e.size <= 0) continue;
+    if (e.type !== "blob" || isSymlink(e) || e.size <= 0) continue;
     const name = pathLabel(e.path.slice(e.path.lastIndexOf("/") + 1));
     const ext = name === "Makefile" ? "mk" : name === "Dockerfile" ? "dockerfile" : name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
     const lang = Object.hasOwn(LANGS, ext) ? LANGS[ext] : undefined;
@@ -367,16 +377,61 @@ export function isBinary(data: Uint8Array) {
   return false;
 }
 
+/** Cross-reference an entry already in this verified tree. Never ask the forge
+ * or the host to follow a link, and never interpret its bytes as a URL. */
+function matchingEntry(r: Repo, path: string, target: string): string {
+  if (!target || target.startsWith("/") || target.includes("\\") || /^[a-z][a-z0-9+.-]*:/i.test(target)) return "";
+  let dir = parentDir(path);
+  const parts = target.split("/");
+  for (const [i, part] of parts.entries()) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (!dir) return "";
+      dir = parentDir(dir);
+      continue;
+    }
+    const key = dir ? dir + "/" + part : part;
+    const entry = r.entries.get(key);
+    // Check each prefix before reducing any later "..". Even a trailing
+    // slash requires a real directory, and a second link is never a match.
+    if (!entry || isSymlink(entry) || entry.type === "commit") return "";
+    if (entry.type === "blob") {
+      return i === parts.length - 1 ? `<a ${selectionHref(blobUrl(r, key))}>View matching file</a>` : "";
+    }
+    dir = key;
+  }
+  return `<a ${selectionHref(treeUrl(r, dir))}>View matching directory</a>`;
+}
+
+function symlinkBody(r: Repo, path: string, data: Uint8Array | null) {
+  if (data === null || data.length > 4096) return '<p class="note">Link target too large to display.</p>';
+  if (!data.length) return '<p class="note">Empty link target.</p>';
+  const raw = Buffer.from(data);
+  const text = raw.toString("utf8");
+  // HTML or the clipboard can silently alter control characters. Preserve
+  // those and non-UTF-8 targets as exact hex, distinct from literal escapes.
+  const controls = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(text);
+  const hex = controls || !Buffer.from(text).equals(raw);
+  const value = hex ? raw.toString("hex") : text;
+  const match = controls ? "" : matchingEntry(r, path, pathKey(raw));
+  return `<div class="symlink"><span class="meta">Target${hex ? " (hex)" : ""}</span><code>${escape(value)}</code>${copyButton(value, hex ? "Copy target as hex" : "Copy target")}${match}</div>`;
+}
+
 export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragment {
   const path = entry.path;
   const name = pathLabel(path.slice(path.lastIndexOf("/") + 1));
-  const raw = r.raw.has(entry.oid) ? rawUrl(r, entry.oid, path) : undefined;
-  const actions = raw ? `<a class="btn small" href="${raw}">Raw</a><a class="btn small" href="${raw}" download="${escape(name)}">Download</a>` : "";
+  // Raw content is shared by OID. The suggested name determines its media type.
+  const download = isSymlink(entry) ? name + ".symlink" : name;
+  const raw = r.raw.has(entry.oid) ? rawUrl(r, entry.oid, download) : undefined;
+  const actions = raw ? `<a class="btn small" href="${raw}">Raw</a><a class="btn small" href="${raw}" download="${escape(download)}">Download</a>` : "";
   const size = data ? data.length : Math.max(0, entry.size);
   let meta = bytes(size);
   let body: string;
   let toggle = "";
-  if (IMAGE.test(name) && raw) {
+  if (isSymlink(entry)) {
+    meta = `Symbolic link · ${bytes(size)}`;
+    body = symlinkBody(r, path, data);
+  } else if (IMAGE.test(name) && raw) {
     body = `<div class="raw-img"><img src="${raw}" alt="${escape(name)}" decoding="async"></div>`;
   } else if (data !== null && isBinary(data)) {
     body = `<p class="note">Binary file, ${bytes(size)}. ${raw ? `<a href="${raw}" download="${escape(name)}">Download it</a>.` : "It is not shown."}</p>`;
@@ -392,7 +447,7 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
       .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
       .join("")}</tbody></table></div>`;
     if (MARKDOWN.test(name)) {
-      const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      const dir = parentDir(path);
       toggle = `<div class="seg" role="tablist"><a href="#preview" data-view="preview" aria-current="true">Preview</a><a href="#code" data-view="code">Code</a></div>`;
       body = `<div data-pane="preview"><div class="md">${markdown(text, linkContext(r, dir))}</div></div><div data-pane="code" hidden>${table}</div>`;
     } else body = count ? table : `<p class="note">This file is empty.</p>`;

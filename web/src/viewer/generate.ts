@@ -57,6 +57,7 @@ import {
   pullCommentCount,
   pullImport,
   pullPage,
+  readmeOf,
   recordList,
   refList,
   type Repo,
@@ -351,25 +352,14 @@ let chrome: Chrome;
   const decodeText = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: false }).decode(bytes);
   const prefetchedBlobs = new Map<string, Uint8Array | null>();
 
-  const readmeFor = (dir: string) => {
-    const kids = (children.get(dir) ?? []).filter(
-      (e) =>
-        e.type === "blob" &&
-        e.size >= 0 &&
-        e.size <= MAX_INLINE_TEXT &&
-        /^readme(\.(md|markdown|mdown|txt|rst))?$/i.test(e.path.slice(dir ? dir.length + 1 : 0)),
-    );
-    return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
-  };
-
   {
-    const rootReadme = readmeFor("");
+    const rootReadme = readmeOf(repo, "");
     const dirReadmes: { dir: TreeEntry; readme: TreeEntry | undefined }[] = [];
     const uniqueReadmeEntries = new Map<string, TreeEntry>();
     if (rootReadme) uniqueReadmeEntries.set(rootReadme.path, rootReadme);
     for (const e of entries) {
       if (e.type !== "tree") continue;
-      const r = readmeFor(e.path);
+      const r = readmeOf(repo, e.path);
       dirReadmes.push({ dir: e, readme: r });
       if (r) uniqueReadmeEntries.set(r.path, r);
     }

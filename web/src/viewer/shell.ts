@@ -165,6 +165,7 @@ a.sha:hover{color:var(--sky);text-decoration:none;border-color:var(--line-3)}
 .files tr:hover td{background:rgb(255 255 255/.022)}
 .files .n{width:36%}.files .n a{color:var(--text);display:flex;align-items:center;gap:10px}.files .n a span{overflow:hidden;text-overflow:ellipsis}
 .files .n svg.d{color:#7aa7ff}.files .n svg.f{color:var(--faint)}
+.files .n .badge{flex-shrink:0}
 .files .m a{color:var(--muted)}.files .m a:hover{color:var(--sky)}
 .files .t{width:120px;text-align:right;color:var(--faint);font-size:12.5px}
 .files tr.up td{height:36px}.files tr.up a{color:var(--muted)}
@@ -225,6 +226,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .code tr:first-child td{padding-top:8px}.code tr:last-child td{padding-bottom:10px}
 .code tr.hl td{background:rgb(255 200 87/.09)}.code tr.hl .ln{color:var(--gold);box-shadow:inset 2px 0 var(--gold)}
 .note{padding:28px;color:var(--muted);text-align:center}
+.symlink{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:16px;font-size:13px}
+.symlink code{font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate}
+.symlink a{margin-left:auto}
 .selection-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
 .raw-img{padding:24px;text-align:center;background:repeating-conic-gradient(#0d121b 0% 25%,#0a0e15 0% 50%) 50%/20px 20px}.raw-img img{max-width:100%;height:auto}
 /* commit list */
