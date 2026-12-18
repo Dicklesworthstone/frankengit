@@ -328,6 +328,77 @@ compatibility matrix. The non-empty clone campaign is pinned by
 `first_push.sh`, including the disabled-by-default refusal twin, initial and
 incremental pushes, retry behavior, and clone-back identity.
 
+### Check a local import from three angles
+
+Suppose you are moving a repository and want to answer three questions.
+Did FrankenGit commit the import? Did the right names end up pointing at the
+right Git objects? Can the node still read the history behind those names?
+Each question has a different answer in the CLI.
+
+| Command | What to inspect | What it tells you |
+| --- | --- | --- |
+| `fg import --json` | `state`, `terminal`, `tx_id`, `command_count` | The decision for this request and how many ref commands it covered |
+| `fg refs` | `reference_hex`, `tip`, `snapshot_token` | The actual names and native object IDs visible at one authority head |
+| `fg fsck` | `references_checked`, `objects_verified`, `payload_bytes_verified` | How much of the selected object graph the node checked |
+
+Try this in Bash with `fg` and `jq` on your path. Set `SOURCE` to a small,
+stable local Git repository with a commit on its default branch. The example
+uses SHA-1 and `main`. Adjust `format` and `branch` to match your source
+before running it. Initialization chooses the destination's default branch.
+Importing refs preserves that choice.
+
+```bash
+(
+  set -eu
+  : "${SOURCE:?Set SOURCE to a local Git repository}"
+  format=sha1
+  branch=main
+  tenant=11111111111111111111111111111111
+  repo=22222222222222222222222222222222
+  principal=33333333333333333333333333333333
+  trial=$(mktemp -d)
+  echo "Import receipts and node data in $trial"
+  node="$trial/node"
+
+  env fg init "$node" "$tenant" "$repo" "$format" --initial-branch "$branch"
+  env fg import "$node" "$tenant" "$repo" "$principal" trial-import "$SOURCE" \
+    --json >"$trial/import.json"
+  jq -e '.terminal and .atomic and .state == "committed" and .node_closed' "$trial/import.json"
+
+  env fg refs "$node" "$tenant" "$repo" --trusted-local --object-format "$format" \
+    >"$trial/refs.json"
+  snapshot=$(jq -er '.snapshot_token' "$trial/refs.json")
+  env fg fsck "$node" "$tenant" "$repo" --trusted-local --object-format "$format" \
+    --expected-head "$snapshot" >"$trial/fsck.json"
+  jq -e --arg head "$snapshot" \
+    'select(.complete and .head_revalidated and .snapshot_token == $head)
+     | {references_checked, objects_verified, payload_bytes_verified}' "$trial/fsck.json"
+)
+```
+
+Compare the ref names and tips in `refs.json` with your source inventory.
+Hex encoding preserves names that cannot be represented as UTF-8. If
+`has_more` is true, request the next page with `--after-hex` set to
+`next_after_hex` and `--expected-head` set to the original `snapshot_token`.
+If the head changes, restart the inventory and integrity check together.
+The snapshot pins those two reads. The import receipt continues to describe
+the original write even if another writer has since moved a ref.
+
+A branch and a lightweight tag can name the same commit. If that commit has
+no parents and its tree contains just one ordinary file, two refs reach three
+objects — the commit, tree and blob. The payload count measures those object
+bodies. Pack compression and deltas can make the transferred bytes quite
+different. A full check follows the selected graph and leaves unrelated
+physical objects outside its scope.
+
+Keep the printed trial directory if the import is interrupted. Recover the
+original decision with `fg outcome` using the same tenant, repository,
+principal and idempotency key (`trial-import` here). Running the entire block
+again creates a different destination. The [local import guide](docs/LOCAL_SOURCE_IMPORT_PROFILES.md)
+covers retry semantics, size profiles and alternate object stores. This
+workflow reads an existing Git directory. A hosted migration archive also
+needs separate handling for its container, issues, reviews and attachments.
+
 ### Native workflow shells and monorepo defaults
 
 Trusted-local workflows accept explicit `shell: bash` and `shell: sh`, plus
@@ -459,6 +530,77 @@ byte encoder as TreeFS, with exact UTF-8 names, executable modes and safe relati
 symlink data. Its complete-output budget includes the central directory. Tar
 remains the default; filenames do not select the encoding, and existing files
 are never replaced.
+
+### How generated repository pages stay consistent
+
+A reader can open a README, follow a relative link into another directory,
+and select an issue mentioned in the file. A push might land between those
+clicks. An issue can also open or close while the Git tip stays exactly the
+same. The [page generator](web/src/viewer/generate.ts) and the
+[viewer](web/src/viewer/route.ts) keep track of both kinds of change.
+
+```text
+Native source and forge reads at one selected head
+    ├── Git commit → root tree → directory entries → verified blob bytes
+    └── Issues and pull requests → record numbers and link destinations
+                            ↓
+         Render each path in its own directory and history
+                            ↓
+         Store immutable page bodies, metadata and raw files
+                            ↓
+         Publish a frame selecting this run's entries
+```
+
+**Sharing bytes while preserving context.** Imagine that
+`client/README.md` and `server/README.md` both contain the same link,
+`[Setup](setup.md)`. Git stores identical content under one blob ID.
+The generator can fetch those bytes once, yet the two links need to land
+on `client/setup.md` and `server/setup.md` respectively. Each page also
+needs its own breadcrumbs and last-change commit. A symbolic link with
+the same bytes has a different mode and gets a link-target view.
+
+The generator reconstructs each directory's Git hash from the original
+name bytes, modes and object IDs. Git's comparison treats a directory name
+as if it ended with a slash when ordering entries. The display can group
+directories first without changing the verification order. File size is
+absent from the Git tree encoding, so the generator separately checks that
+paths sharing a blob agree on its length. It verifies downloaded content
+against the Git object ID in the repository's own hash format.
+
+**Planning the reads.** The generator collects the missing raw copies,
+file pages and directory previews by blob ID. Each pending ID names one
+path from the selected tree and a list of places that need the result.
+It fetches bounded groups through the [batch source API](docs/HTTP_SOURCE_API.md),
+renders those destinations and moves on to the next group. This avoids
+holding every directory README in memory at once. The tree, history,
+rendering work and queued writes still consume memory. A repository with
+many identical files can save substantial source traffic while still
+needing a distinct page for each path.
+
+**Deciding what to reuse.** A file's bytes can stay fixed while its links
+change. For example, opening issue `#7` can turn plain text into a link.
+If a pull request also uses number 7, the viewer leaves the reference as
+text. The [rendering code](web/src/viewer/pages.ts) includes these link
+destinations in the inputs for Markdown pages. A plain-text README has no
+inline record links, but its directory's last-change subject can still
+mention an issue. The home page refreshes its publication time and counts
+on every run.
+
+**Publishing and reading.** The [page store](web/src/viewer/store.ts)
+writes content before publishing the frame that selects it. Each selected
+address binds the stored bytes and their metadata. Small page indexes fit
+inside the frame. Larger ones split by the first byte of a logical key's
+SHA-256 digest, so the reader can choose a single index shard directly.
+Only the current run's selections enter the new index. Retained copies of
+a deleted path do not bring it back into the listing.
+
+A source-bound link carries `fg_source`, derived from the repository scope,
+branch, tip and forge snapshot. Regenerating the same source preserves
+that link. If the selection has changed, the viewer returns HTTP 409 and
+offers an explicit way to open the latest view. The Worker separately
+checks current public visibility before reading stored content and again
+before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
+for local previews, deployment order and retry behavior.
 
 ### Native milestone planning
 

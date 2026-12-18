@@ -180,7 +180,7 @@ export function pageSources(r: Repo) {
       // The tree commits to the child names, modes and IDs. The last-change
       // window supplies the history displayed on the directory and each row.
       const last = lastChange(r, dir.path);
-      return digest("directory-v1", r.name, r.branch, dir.oid, readme.path, readme.size,
+      return digest("directory-v2", r.name, r.branch, dir.oid, readme.path, readme.size,
         MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
         last.oid, r.children.get(dir.path)?.map(e => r.last.get(e.path)));
     },
@@ -284,10 +284,21 @@ export function readmeOf(r: Repo, dir: string) {
   return kids.find((e) => MARKDOWN.test(e.path)) ?? kids[0];
 }
 
+/** Match the file view before decoding. Empty text is a valid preview. */
+export function readmeText(data: Uint8Array): string | null {
+  return isBinary(data) ? null : new TextDecoder().decode(data);
+}
+
+export type ReadmePreview = { entry: TreeEntry; text: string | null };
+
 /** The README (or any Markdown) document as a box. */
-export function documentBox(r: Repo, entry: TreeEntry, text: string, heading: string) {
+export function documentBox(r: Repo, entry: TreeEntry, text: string | null, heading: string) {
   const dir = parentDir(entry.path);
-  const body = MARKDOWN.test(entry.path) ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>` : `<div class="md"><pre>${escape(text)}</pre></div>`;
+  const body = text === null
+    ? `<p class="note">Binary file, ${bytes(entry.size)}. Open the file to download it.</p>`
+    : MARKDOWN.test(entry.path)
+      ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>`
+      : `<div class="md"><pre>${escape(text)}</pre></div>`;
   return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a ${selectionHref(blobUrl(r, entry.path))} class="who">${escape(heading)}</a></div>${body}</section>`;
 }
 
@@ -341,7 +352,7 @@ function languageSection(langs: ReturnType<typeof languages>) {
 /* ---------------------------------------------------------------- code pages */
 
 export interface HomeExtras {
-  readme?: { entry: TreeEntry; text: string };
+  readme?: ReadmePreview;
   issues: { open: number; closed: number };
   pulls: { open: number; closed: number };
   generatedAt: string;
@@ -372,7 +383,7 @@ ${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span
   };
 }
 
-export function tree(r: Repo, dir: string, readme?: { entry: TreeEntry; text: string }): Fragment {
+export function tree(r: Repo, dir: string, readme?: ReadmePreview): Fragment {
   return {
     title: `${pathLabel(dir)} at ${r.branch}`,
     tab: "code",

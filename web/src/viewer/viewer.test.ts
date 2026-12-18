@@ -35,7 +35,7 @@ import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { blob, commitList, commitPage, diffSection, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
+import { blob, commitList, commitPage, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
 import {
   createRecoveryCounters,
@@ -601,6 +601,62 @@ describe("Git symlinks in generated pages", () => {
     newer.tip!.tree = C;
     expect(source).not.toBe(pageSources(newer).blob(link));
   });
+});
+
+test("generator refuses ambiguous preview arguments before loading a publication config", async () => {
+  const script = resolve(import.meta.dir, "generate.ts");
+  const cfg = ["--config", join(tmpdir(), "absent-viewer-config-" + crypto.randomUUID())];
+  const run = async (args: string[]) => {
+    const p = Bun.spawn(["bun", script, ...args], { stdout: "ignore", stderr: "pipe" });
+    return Promise.all([p.exited, new Response(p.stderr).text()]);
+  };
+  for (const args of [
+    [...cfg, "--loca", "out"],
+    [...cfg, "--local=out"],
+    [...cfg, "--local", "one", "--local", "two"],
+    [...cfg, "--local", "--no-mirror-fallback"],
+    [...cfg, ...cfg],
+    [...cfg, "out"],
+  ]) {
+    const [code, message] = await run(args);
+    expect(code, message).toBe(2);
+    expect(message).toContain("usage:");
+    expect(message).not.toContain("ENOENT");
+  }
+  // Both valid modes reach the config read. Neither can publish with this path.
+  for (const args of [cfg, ["--local", "out", ...cfg, "--no-mirror-fallback"]]) {
+    const [code, message] = await run(args);
+    expect(code).not.toBe(0);
+    expect(message).toContain("ENOENT");
+  }
+});
+
+test("binary README previews retain the file link and never render the body as text", () => {
+  const r = repo([A]);
+  const data = bytes("# binary-marker\n\0tail");
+  const counts = { open: 0, closed: 0 };
+  const text = readmeText(data);
+  expect(text).toBeNull();
+  expect(readmeText(bytes(""))).toBe("");
+  for (const path of ["README.md", "docs/README.txt", "docs/README.md"]) {
+    const entry = { path, type: "blob", mode: "100644", oid: B, size: data.length } as const;
+    const preview = (text: string | null) => {
+      const readme = { entry, text };
+      return path === "README.md"
+        ? home(r, { readme, issues: counts, pulls: counts, generatedAt: "2026-01-01T00:00:00Z" }).html
+        : tree(r, "docs", readme).html;
+    };
+    expect(blob(r, entry, data).html).toContain("Binary file");
+    const html = preview(text);
+    expect(html).toContain("Binary file");
+    expect(html).toContain(pathUrl(r, "blob", path));
+    expect(html).not.toContain("binary-marker");
+    expect(html).not.toContain("\0");
+    const normal = preview(readmeText(bytes("# ordinary-text\n")));
+    expect(normal).toContain("ordinary-text");
+    expect(normal).not.toContain("Binary file");
+    expect(normal).toContain(path.endsWith(".md") ? 'id="ordinary-text"' : "<pre># ordinary-text");
+  }
 });
 
 test("cached directory READMEs depend on the displayed tree, history and link destinations", () => {

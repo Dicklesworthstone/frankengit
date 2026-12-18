@@ -148,6 +148,46 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Inspect a local preview across two runs
+
+Run this from `web/` with the site built and the local proxy configured for
+the same repository. Set `CONFIG` to the absolute path of your private
+[generator config](src/viewer/generate.ts) and `PREVIEW` to a dedicated
+absolute output directory. Keep the config, token file and state directory
+outside the served files. The forge must be reachable during generation
+and while browsing the preview.
+
+```bash
+bun src/viewer/generate.ts --config "${CONFIG:?Set CONFIG}" --local "${PREVIEW:?Set PREVIEW}" &&
+  VIEWER_DIR="$PREVIEW" bash scripts/site.sh serve
+```
+
+Keep `--local` and its directory as separate arguments. Omitting the option
+selects KV publication. A typo such as `--loca`, a repeated option or a
+missing directory stops the command before it reads the config.
+
+Open `/forge/<slug>/` on the local server. Stop the server and repeat the
+command with the same state and output directories. The generator's final
+line counts keys, so a file page and its raw copy can count separately.
+
+| Counter | What happened |
+| --- | --- |
+| `skipped as current` | The rendering inputs still matched and the saved value and metadata checked out. The generator reused the result without rendering it again. |
+| `unchanged` | The generator produced a value and found that its digest still matched the saved copy. It avoided a write. |
+| `keys written` | The store wrote new or changed content, or repaired a missing or damaged local copy. |
+
+The home page still needs the current counts, publication time and any
+eligible root README. A run can report zero file pages rendered and still
+read a blob. The separate `forge requests` line counts those source calls.
+
+For a missing README preview, check the directory entry first. The viewer
+considers ordinary blobs up to 1,500,000 bytes named `README`, optionally
+ending in `.md`, `.markdown`, `.mdown`, `.txt` or `.rst`, ignoring case.
+Markdown wins when several names qualify. A NUL byte in the first 8,000
+bytes produces a binary notice. The heading still opens the file page,
+where you can download the original bytes. An empty text file keeps its
+empty preview.
+
 ## Copy rules
 
 The site follows the same claim rules as the rest of the repository ([`AGENTS.md`](../AGENTS.md) §10). Numbers come from `src/data.ts` or link to the document that records them. Open work is described as open; [the reality check](../docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) is the reference. The licence is `LicenseRef-MIT-OpenAI-Anthropic-Rider` ([decision record](../docs/LICENSING_DECISION.md)), so the site says "source-available" and never "open source".

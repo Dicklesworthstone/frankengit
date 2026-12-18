@@ -59,6 +59,8 @@ import {
   pullImport,
   pullPage,
   readmeOf,
+  type ReadmePreview,
+  readmeText,
   recordList,
   refList,
   type Repo,
@@ -99,25 +101,34 @@ interface Config {
   importer?: string;
 }
 
-const args = process.argv.slice(2);
-const flag = (name: string) => {
-  const i = args.indexOf(name);
-  if (i < 0) return undefined;
-  const value = args[i + 1];
-  if (!value || value.startsWith("--")) {
-    console.error(`missing value for ${name}`);
-    console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]");
-    process.exit(2);
-  }
-  return value;
-};
-const configPath = flag("--config");
-if (!configPath) {
+function usage(message: string): never {
+  console.error(message);
   console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]");
   process.exit(2);
 }
+
+// Omitting --local selects a real upload. Never ignore a misspelled preview option.
+function parseArgs(args: string[]) {
+  let configPath: string | undefined;
+  let local: string | undefined;
+  const seen = new Set<string>();
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i]!;
+    if (seen.has(name)) usage(`duplicate option ${name}`);
+    seen.add(name);
+    if (name === "--no-mirror-fallback") continue;
+    if (name !== "--config" && name !== "--local") usage(`unexpected argument at position ${i + 1}`);
+    const value = args[++i];
+    if (!value || value.startsWith("--")) usage(`missing value for ${name}`);
+    if (name === "--config") configPath = value;
+    else local = value;
+  }
+  if (!configPath) usage("missing --config");
+  return { configPath, local };
+}
+
+const { configPath, local } = parseArgs(process.argv.slice(2));
 const cfg: Config = JSON.parse(readFileSync(configPath, "utf8"));
-const local = flag("--local");
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
@@ -355,7 +366,7 @@ let chrome: Chrome;
   // Keep only the destinations here. Render them as the verified bytes arrive.
   type Directory = { path: string; source?: string };
   const documents = new Map<string, Directory>();
-  const writeDirectory = async (dir: Directory, readme?: { entry: TreeEntry; text: string }) => {
+  const writeDirectory = async (dir: Directory, readme?: ReadmePreview) => {
     if (dir.path === "") {
       await putPage("", home(repo, { readme, issues: issueCounts, pulls: pullCounts, generatedAt }));
     } else {
@@ -429,10 +440,10 @@ let chrome: Chrome;
           await store.put({ key: rawKey(scope, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
           raws++;
         }
-        let text: string | undefined;
+        let text: string | null | undefined;
         for (const { entry, pageSource, directory } of item.uses) {
           if (directory) {
-            text ??= new TextDecoder().decode(data);
+            if (text === undefined) text = readmeText(data);
             await writeDirectory(directory, { entry, text });
           }
           if (pageSource) {
