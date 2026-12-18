@@ -221,6 +221,100 @@ fn v1_advertisement_accepts_git_nul_capability_suffix_and_reemits_exactly() {
 }
 
 #[test]
+fn v1_advertisement_accepts_non_ascii_symref_targets_while_preserving_other_capability_bounds() {
+    let limits = WireLimits::default();
+    for target in [
+        b"refs/heads/review-\xef\xbf\xbd".as_slice(),
+        b"refs/heads/review-\xff".as_slice(),
+    ] {
+        let mut cap_tokens = b"object-format=sha1 symref=HEAD:".to_vec();
+        cap_tokens.extend_from_slice(target);
+        cap_tokens.extend_from_slice(b" side-band-64k agent=frankengit-node");
+        let parsed = Capabilities::parse_v1(&cap_tokens, &limits)
+            .expect("v0/v1 symref capability must accept valid non-ASCII RefName target");
+        let symref = parsed
+            .entries()
+            .iter()
+            .find(|cap| cap.name == b"symref")
+            .expect("symref entry present");
+        let mut expected_val = b"HEAD:".to_vec();
+        expected_val.extend_from_slice(target);
+        assert_eq!(symref.value.as_deref(), Some(expected_val.as_slice()));
+
+        let mut head_line = format!("{WANT} HEAD\0").into_bytes();
+        head_line.extend_from_slice(&cap_tokens);
+        head_line.push(b'\n');
+        let mut branch_line = format!("{WANT} ").into_bytes();
+        branch_line.extend_from_slice(target);
+        branch_line.push(b'\n');
+        let packets = vec![
+            Packet::Data(head_line),
+            Packet::Data(branch_line),
+            Packet::Flush,
+        ];
+        let advertisement = V1Advertisement::parse(&packets, GitObjectFormat::Sha1, &limits)
+            .expect("v1 advertisement with non-ASCII symref target parses");
+        assert_eq!(
+            advertisement
+                .encode(&limits)
+                .expect("v1 advertisement re-encodes byte-identically"),
+            packets
+        );
+    }
+
+    // Non-symref capabilities MUST keep the strict printable ASCII token bound.
+    for non_symref in [
+        b"agent=git/\xff".as_slice(),
+        b"object-format=sha1\xff".as_slice(),
+        b"filter=blob:\xef\xbf\xbd".as_slice(),
+    ] {
+        assert!(
+            matches!(
+                Capabilities::parse_v1(non_symref, &limits),
+                Err(WireError::InvalidToken {
+                    field: "capability value",
+                    ..
+                })
+            ),
+            "non-symref non-ASCII capability must fail closed: {non_symref:?}"
+        );
+    }
+
+    // Control/DEL bytes in symref values still fail closed as InvalidToken.
+    for ctrl in [
+        b"symref=HEAD:refs/heads/bad\x01".as_slice(),
+        b"symref=HEAD:refs/heads/bad\x7f".as_slice(),
+    ] {
+        assert!(
+            matches!(
+                Capabilities::parse_v1(ctrl, &limits),
+                Err(WireError::InvalidToken {
+                    field: "capability value",
+                    ..
+                })
+            ),
+            "control/DEL byte in symref value must fail closed: {ctrl:?}"
+        );
+    }
+
+    // Malformed symref grammar or invalid Git ref names fail closed as InvalidRefName.
+    for malformed in [
+        b"symref=HEAD".as_slice(),
+        b"symref=:refs/heads/main".as_slice(),
+        b"symref=HEAD:".as_slice(),
+        b"symref=HEAD:refs/heads/a:b".as_slice(),
+        b"symref=HEAD:refs/heads/../escape".as_slice(),
+        b"symref=HEAD:refs/heads/bad.lock".as_slice(),
+    ] {
+        assert_eq!(
+            Capabilities::parse_v1(malformed, &limits),
+            Err(WireError::InvalidRefName),
+            "malformed symref must fail closed: {malformed:?}"
+        );
+    }
+}
+
+#[test]
 fn v1_version_prelude_is_preserved_with_the_ref_advertisement() {
     let packets = vec![
         Packet::Data(b"version 1\n".to_vec()),

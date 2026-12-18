@@ -749,18 +749,22 @@ impl Capability {
             }
         }
         if let Some(value) = value {
-            for (offset, byte) in value.iter().copied().enumerate() {
-                let permitted = if allow_value_spaces {
-                    (0x20..=0x7e).contains(&byte)
-                } else {
-                    (0x21..=0x7e).contains(&byte)
-                };
-                if !permitted {
-                    return Err(WireError::InvalidToken {
-                        field: "capability value",
-                        offset,
-                        byte,
-                    });
+            if !allow_value_spaces && name == b"symref" {
+                validate_symref_capability_value(value, limits)?;
+            } else {
+                for (offset, byte) in value.iter().copied().enumerate() {
+                    let permitted = if allow_value_spaces {
+                        (0x20..=0x7e).contains(&byte)
+                    } else {
+                        (0x21..=0x7e).contains(&byte)
+                    };
+                    if !permitted {
+                        return Err(WireError::InvalidToken {
+                            field: "capability value",
+                            offset,
+                            byte,
+                        });
+                    }
                 }
             }
         }
@@ -790,6 +794,25 @@ impl Capability {
         }
         Ok(output)
     }
+}
+
+fn validate_symref_capability_value(value: &[u8], limits: &WireLimits) -> Result<(), WireError> {
+    for (offset, byte) in value.iter().copied().enumerate() {
+        if byte <= 0x20 || byte == 0x7f {
+            return Err(WireError::InvalidToken {
+                field: "capability value",
+                offset,
+                byte,
+            });
+        }
+    }
+    let Some(colon) = value.iter().position(|byte| *byte == b':') else {
+        return Err(WireError::InvalidRefName);
+    };
+    let (sym, target) = (&value[..colon], &value[colon + 1..]);
+    parse_ref_name(sym, limits)?;
+    parse_ref_name(target, limits)?;
+    Ok(())
 }
 
 /// Order-preserving, duplicate-free capability set.
