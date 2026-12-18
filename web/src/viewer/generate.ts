@@ -41,13 +41,15 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, filesKey, idsKey, milestonePage, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
   COMMITS_PER_PAGE,
   commitList,
   commitPage,
+  containingPages,
+  directoryPages,
   type Fragment,
   home,
   ISSUES_PER_PAGE,
@@ -331,6 +333,7 @@ let chrome: Chrome;
     tip: tipRef ? commits.get(tipRef.oid)! : null,
     entries: byPath,
     children,
+    containingPages: containingPages(children),
     last,
     commits,
     ids: [...commits.keys()].sort(),
@@ -392,13 +395,25 @@ let chrome: Chrome;
 
   for (const path of children.keys()) {
     const readme = readmeOf(repo, path);
+    const pages = directoryPages(repo, path);
+    const first = path ? pathPage("tree", path) : "";
+    const cacheable = pages > 1 || (path !== "" && readme !== undefined);
+    const source = cacheable ? sources.directory(byPath.get(path), readme) : undefined;
+    // A reusable first page says nothing about a missing continuation.
+    // Select or rebuild every page before deferring the README blob read.
+    if (source) {
+      for (let n = 2; n <= pages; n++) {
+        const key = directoryPage(first, n);
+        if (store.current(await pageKey(scope, key), source)) continue;
+        await putPage(key, treePage(repo, path, undefined, n), source);
+      }
+      // Home includes the publication time and live discussion counts.
+      if (path && store.current(await pageKey(scope, first), source)) continue;
+    }
     if (!readme) {
-      await writeDirectory({ path });
+      await writeDirectory({ path, source });
       continue;
     }
-    // Home includes the publication time and live discussion counts.
-    const source = path ? sources.directory(byPath.get(path)!, readme) : undefined;
-    if (source && store.current(await pageKey(scope, pathPage("tree", path)), source)) continue;
     documents.set(readme.path, { path, source });
   }
 

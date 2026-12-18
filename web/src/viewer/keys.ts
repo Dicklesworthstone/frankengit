@@ -62,6 +62,10 @@ export async function pageKey(slug: string, page: string): Promise<string> {
 }
 
 export const chromeKey = (slug: string) => `c:${slug}`;
+// Leave the first page at its original name. Never append a page number to
+// a Git path, where any suffix could also name a real directory.
+export const directoryPage = (first: string, page: number) =>
+  page === 1 ? first : `directory/${page}/${first}`;
 export const milestonePage = (number: number | null, state: "open" | "closed", page: number) =>
   number === null ? `milestones/${state}/${page}` : `milestones/${number}/${state}/${page}`;
 export const filesKey = (slug: string) => `j:${slug}:files`;

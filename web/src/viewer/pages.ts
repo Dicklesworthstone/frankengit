@@ -47,6 +47,8 @@ export interface Repo {
   entries: Map<string, TreeEntry>;
   /** Directory ("" for the root) -> its direct children, directories first. */
   children: Map<string, TreeEntry[]>;
+  /** Only entries beyond the first page need a page number for the return link. */
+  containingPages: Map<string, number>;
   /** Path -> the newest commit that changed it ("" for the root). */
   last: Map<string, string>;
   /** Metadata of every commit a page names. */
@@ -172,6 +174,18 @@ function lastChange(r: Repo, path: string) {
  * its rendered links while the underlying Git object stays exactly the same. */
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+  // A sibling outside a cached subtree can move any ancestor onto another
+  // page. Keep legacy cache keys when every breadcrumb still uses page one.
+  function breadcrumbPages(path: string) {
+    const pages: [number, number][] = [];
+    if (r.containingPages.size) {
+      for (let at = path; at; at = parentDir(at)) {
+        const n = r.containingPages.get(at);
+        if (n) pages.push([at.length, n]);
+      }
+    }
+    return pages;
+  }
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
   const images = createHash("sha256");
   for (const oid of r.raw) images.update(oid);
@@ -190,15 +204,18 @@ export function pageSources(r: Repo) {
   }
   const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
   return {
-    directory(dir: TreeEntry, readme: TreeEntry) {
+    directory(dir: TreeEntry | undefined, readme?: TreeEntry) {
       // The tree commits to the child names, modes and IDs. The last-change
       // window supplies the history displayed on the directory and each row.
-      const last = lastChange(r, dir.path);
-      // At most one LF per byte. Smaller entries cannot need windows and
-      // their existing pages are still reusable after the renderer upgrade.
-      return digest(readme.size > INLINE_LINES ? "directory-v3" : "directory-v2", r.name, r.branch, dir.oid, readme.path, readme.size,
-        MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
-        last.oid, r.children.get(dir.path)?.map(e => r.last.get(e.path)));
+      const path = dir?.path ?? "";
+      const last = lastChange(r, path);
+      // Only multi-page listings need a new layout. All pages share the
+      // tree and last-change inputs, while each has its own storage key.
+      const layout = directoryPages(r, path) > 1 ? `directory-paged-v1-${FILES_PER_PAGE}`
+        : readme && readme.size > INLINE_LINES ? "directory-v3" : "directory-v2";
+      return digest(layout, r.name, r.branch, dir?.oid ?? r.tip?.tree, readme?.path, readme?.size,
+        readme && MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
+        last.oid, r.children.get(path)?.map(e => r.last.get(e.path)), ...breadcrumbPages(path));
     },
     blob(entry: TreeEntry) {
       const last = lastChange(r, entry.path);
@@ -209,6 +226,7 @@ export function pageSources(r: Repo) {
         // The same bytes can be a file or a link. A match can appear or disappear
         // in a later tree without changing the link or its last-change commit.
         isSymlink(entry) ? ["symlink-v1", r.tip?.tree] : MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
+        ...breadcrumbPages(entry.path),
       );
     },
     commit(c: Commit) {
@@ -258,14 +276,14 @@ function lastCommitBar(r: Repo, path: string, extra = "") {
 }
 
 function crumbs(r: Repo, path: string, isFile: boolean) {
-  const parts = path.split("/");
+  const parts = path ? path.split("/") : [];
   let at = "";
-  const out = [`<a ${selectionHref(treeUrl(r, ""))}>${escape(r.name)}</a>`];
+  const out = [`<a ${selectionHref(parentUrl(r, parts[0] ?? ""))}>${escape(r.name)}</a>`];
   parts.forEach((part, i) => {
     at = at ? `${at}/${part}` : part;
     const lastPart = i === parts.length - 1;
     out.push(`<span class="sep">/</span>`);
-    out.push(lastPart ? `<b>${componentHtml(part)}</b>` : `<a ${selectionHref(treeUrl(r, at))}>${componentHtml(part)}</a>`);
+    out.push(lastPart ? `<b>${componentHtml(part)}</b>` : `<a ${selectionHref(parentUrl(r, at + "/" + parts[i + 1]))}>${componentHtml(part)}</a>`);
   });
   const copy = hasBytePath(path)
     ? `<button type="button" class="btn small" data-copy="${pathHex(path)}" aria-label="Copy path as hex">${ICON.copy} Copy path as hex</button>`
@@ -275,15 +293,36 @@ function crumbs(r: Repo, path: string, isFile: boolean) {
 
 const parentDir = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 
-function fileTable(r: Repo, dir: string) {
+const FILES_PER_PAGE = 250;
+
+export function containingPages(children: Repo["children"]) {
+  const pages = new Map<string, number>();
+  for (const entries of children.values()) {
+    for (let i = FILES_PER_PAGE; i < entries.length; i++) {
+      pages.set(entries[i]!.path, Math.floor(i / FILES_PER_PAGE) + 1);
+    }
+  }
+  return pages;
+}
+
+function parentUrl(r: Repo, path: string) {
+  const page = r.containingPages.get(path);
+  return treeUrl(r, parentDir(path)) + (page ? "?page=" + page : "");
+}
+
+export function directoryPages(r: Repo, dir: string) {
+  return Math.max(1, Math.ceil((r.children.get(dir)?.length ?? 0) / FILES_PER_PAGE));
+}
+
+function fileTable(r: Repo, dir: string, page = 1) {
   const rows: string[] = [];
   if (dir) {
     // Fixed layout uses the first row. Keep its cells aligned even when the
     // commit column is hidden on narrow screens.
-    const up = parentDir(dir);
-    rows.push(`<tr class="up"><td class="n"><a ${selectionHref(treeUrl(r, up))} aria-label="Parent directory">${ICON.dir}<span>..</span></a></td><td class="m"></td><td class="t"></td></tr>`);
+    rows.push(`<tr class="up"><td class="n"><a ${selectionHref(parentUrl(r, dir))} aria-label="Parent directory">${ICON.dir}<span>..</span></a></td><td class="m"></td><td class="t"></td></tr>`);
   }
-  for (const e of r.children.get(dir) ?? []) {
+  const start = (page - 1) * FILES_PER_PAGE;
+  for (const e of r.children.get(dir)?.slice(start, start + FILES_PER_PAGE) ?? []) {
     const name = componentHtml(e.path.slice(dir ? dir.length + 1 : 0));
     const oid = r.last.get(e.path);
     const c = oid ? r.commits.get(oid) : undefined;
@@ -295,7 +334,8 @@ function fileTable(r: Repo, dir: string) {
     const msg = c ? `<a ${commitHref(r, c.oid)} title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
-  return `<table class="files" aria-label="Files in ${escape(pathLabel(dir) || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
+  const nav = pager(treeUrl(r, dir), page, directoryPages(r, dir), null, undefined, ["Previous", "Next"]);
+  return `${nav}<table class="files" aria-label="Files in ${escape(pathLabel(dir) || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
 }
 
 const README = /^readme(\.(md|markdown|mdown|txt|rst))?$/i;
@@ -409,11 +449,11 @@ ${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span
   };
 }
 
-export function tree(r: Repo, dir: string, readme?: ReadmePreview): Fragment {
+export function tree(r: Repo, dir: string, readme?: ReadmePreview, page = 1): Fragment {
   return {
-    title: `${pathLabel(dir)} at ${r.branch}`,
+    title: `${pathLabel(dir) || r.name} at ${r.branch}${page > 1 ? `, page ${page}` : ""}`,
     tab: "code",
-    html: `${crumbs(r, dir, false)}<div class="stack"><div class="box">${lastCommitBar(r, dir)}${fileTable(r, dir)}</div>${readme ? documentBox(r, readme.entry, readme.text, readme.entry.path.slice(dir.length + 1)) : ""}</div>`,
+    html: `${crumbs(r, dir, false)}<div class="stack"><div class="box">${lastCommitBar(r, dir)}${fileTable(r, dir, page)}</div>${page === 1 && readme ? documentBox(r, readme.entry, readme.text, readme.entry.path.slice(dir.length + 1)) : ""}</div>`,
   };
 }
 
@@ -572,18 +612,20 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
 
 export const COMMITS_PER_PAGE = 50;
 
-function pager(base: string, page: number, pages: number, source: string, state?: "open" | "closed",
+function pager(base: string, page: number, pages: number, source: string | null, state?: "open" | "closed",
   [previous, following]: ["Newer", "Older"] | ["Previous", "Next"] = ["Newer", "Older"]) {
   if (pages <= 1) return "";
   const href = (p: number) => {
     const query = new URLSearchParams();
     if (state === "closed") query.set("state", state);
     if (p > 1) query.set("page", String(p));
+    // Cached directory pages follow the frame that serves them.
+    if (source === null) return selectionHref(base + (query.size ? "?" + query : ""));
     query.set("fg_source", source);
-    return escape(base + "?" + query);
+    return `href="${escape(base + "?" + query)}"`;
   };
-  const prev = page > 1 ? `<a class="btn" href="${href(page - 1)}" rel="prev">${previous}</a>` : `<span class="btn" aria-disabled="true">${previous}</span>`;
-  const next = page < pages ? `<a class="btn" href="${href(page + 1)}" rel="next">${following}</a>` : `<span class="btn" aria-disabled="true">${following}</span>`;
+  const prev = page > 1 ? `<a class="btn" ${href(page - 1)} rel="prev">${previous}</a>` : `<span class="btn" aria-disabled="true">${previous}</span>`;
+  const next = page < pages ? `<a class="btn" ${href(page + 1)} rel="next">${following}</a>` : `<span class="btn" aria-disabled="true">${following}</span>`;
   return `<nav class="pager" aria-label="Pages">${prev}<span>Page ${grouped(page)} of ${grouped(pages)}</span>${next}</nav>`;
 }
 

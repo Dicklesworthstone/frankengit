@@ -154,6 +154,30 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Browsing a large directory
+
+The repository root and nested directories show up to 250 entries at a
+time. Use **Next** or **Previous** above the file table. The controls
+stay in view as you scroll. The parent row does not count toward the
+limit. The README preview stays on the first page, even when its filename
+appears later. **Go to file** searches across the entire tree.
+
+For example, `/forge/demo/tree/main/samples/?page=2` opens the second
+page of the latest published listing. The links in the viewer also carry
+`fg_source`. If that selection has changed, the Worker returns HTTP 409
+before loading the requested rows. **View latest directory** starts
+again on page one of the same directory. At the root, use **Browse
+latest files**. A page outside the listing, a repeated page parameter
+or a malformed page number returns HTTP 404.
+
+Deploy the Worker before running the updated generator. The first page
+keeps its existing key. The [generator](src/viewer/generate.ts) gives
+later pages their own [keys](src/viewer/keys.ts) outside the filename
+namespace, including for byte paths. Every run selects or rebuilds each
+page before publishing the frame. A cached first page cannot hide a
+missing later one. A discussion edit can reuse the same listing bytes
+while the Worker binds outgoing links to the new snapshot.
+
 ### Open a matching file from a diff
 
 In **Commits** or **Pull requests**, select a filename in a patch header

@@ -257,6 +257,7 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .pager{display:flex;justify-content:center;align-items:center;gap:8px;margin:22px 0 0}
 .pager .btn[aria-disabled]{opacity:.4;pointer-events:none}
 .pager span{color:var(--muted);font-size:13px;padding:0 6px}
+.boxhead+.pager{position:sticky;top:56px;z-index:2;flex-wrap:wrap;margin:0;padding:9px 6px;background:var(--panel);border-bottom:1px solid var(--line-2)}
 /* commit page */
 .commit-hero{padding:18px 20px}
 .commit-hero h1{margin:0;font-size:20px;line-height:1.35;font-weight:700;letter-spacing:-.01em;overflow-wrap:anywhere}
@@ -661,7 +662,10 @@ function bindSelections(fragment: string, base: string, source: string) {
     const path = hash < 0 ? href : href.slice(0, hash);
     const anchor = hash < 0 ? "" : href.slice(hash);
     const query = path.indexOf("?");
-    if (query >= 0 && path.slice(query) !== "?state=closed") return match;
+    if (query >= 0) {
+      const search = path.slice(query);
+      if (search !== "?state=closed" && !/^\?page=[1-9][0-9]{0,5}$/.test(search)) return match;
+    }
     return ` href="${path}${query < 0 ? "?" : "&amp;"}fg_source=${source}${anchor}"`;
   });
 }

@@ -39,7 +39,7 @@ import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { blob, commitList, commitPage, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
+import { blob, commitList, commitPage, containingPages, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
 import {
   createRecoveryCounters,
@@ -136,6 +136,7 @@ function repo(ids: string[], importer?: string): Repo {
     tip: commit(ids[0]!),
     entries: new Map(),
     children: new Map(),
+    containingPages: new Map(),
     last: new Map(),
     commits,
     ids: [...ids].sort(),
@@ -804,6 +805,75 @@ test("binary README previews retain the file link and never render the body as t
     expect(normal).not.toContain("Binary file");
     expect(normal).toContain(path.endsWith(".md") ? 'id="ordinary-text"' : "<pre># ordinary-text");
   }
+});
+
+test("directory pages preserve tree order, special entries and one README across the boundary", () => {
+  const r = repo([A]);
+  const dir = { path: "docs", type: "tree", mode: "040000", size: -1, oid: C } as const;
+  const readme = { path: "docs/README.txt", type: "blob", mode: "100644", size: 8, oid: B } as const;
+  const files = Array.from({ length: 247 }, (_, i) => ({ ...readme, path: "docs/f" + i }));
+  const children: TreeEntry[] = [
+    { ...dir, path: "docs/child" },
+    { ...dir, path: "docs/module", type: "commit", mode: "160000" },
+    readme, ...files,
+  ];
+  r.children.set(dir.path, children);
+  const guide = { entry: readme, text: "Overview" };
+  const first = () => tree(r, dir.path, guide).html;
+  expect(first()).not.toContain('rel="next"');
+  const smallKey = pageSources(r).directory(dir, readme);
+  children.push({ ...readme, path: "docs/link", mode: "120000" });
+  const firstPage = first();
+  expect(firstPage.match(/<td class="n">/g)).toHaveLength(251); // Parent and 250 entries.
+  expect(firstPage).toContain("Overview");
+  expect(firstPage).toContain("Submodule at");
+  expect(firstPage).toContain(">f246</span>");
+  expect(firstPage).not.toContain(">link</span>");
+  expect(firstPage).toContain('href="/forge/demo/tree/main/docs/?page=2" data-fg-select rel="next"');
+  const second = tree(r, dir.path, guide, 2).html;
+  expect(second.match(/<td class="n">/g)).toHaveLength(2);
+  expect(second).toContain("Parent directory");
+  expect(second).toContain('href="/forge/demo/tree/main/docs/" data-fg-select rel="prev"');
+  expect(second).not.toContain('rel="next"');
+  expect(second).toContain(">link</span>");
+  expect(second).toContain(">symlink</span>");
+  expect(second).not.toContain("Overview");
+  expect(second).not.toContain(">f246</span>");
+  const key = pageSources(r).directory(dir, readme);
+  expect(key).not.toBe(smallKey);
+  const legacy = createHash("sha256").update(JSON.stringify([
+    "directory-v2", r.name, r.branch, C, readme.path, readme.size, null, A, children.map(() => null),
+  ])).digest("hex");
+  expect(key).not.toBe(legacy);
+  r.last.set("docs/link", A);
+  expect(pageSources(r).directory(dir, readme)).not.toBe(key);
+});
+
+test("a sibling insertion moves parent links and invalidates descendant breadcrumbs even at identical blob IDs", () => {
+  const r = repo([A]);
+  const dir = { path: "docs", type: "tree", mode: "040000", size: -1, oid: C } as const;
+  const file = { path: "docs/z", type: "blob", mode: "100644", size: 1, oid: B } as const;
+  const siblings = Array.from({ length: 249 }, (_, i) => ({ ...dir, path: "d" + i }));
+  const root = [...siblings, dir];
+  r.children.set("", root);
+  r.children.set("docs", [...siblings.map(e => ({ ...e, path: "docs/" + e.path })), file]);
+  r.containingPages = containingPages(r.children);
+  const initial = pageSources(r);
+  const before = initial.blob(file);
+  const folder = initial.directory(dir);
+  const render = () => blob(r, file, bytes("x")).html;
+  expect(render()).not.toContain("?page=");
+  root.unshift({ ...dir, path: "a" });
+  r.containingPages = containingPages(r.children);
+  expect(pageSources(r).directory(dir)).not.toBe(folder);
+  const moved = pageSources(r).blob(file);
+  expect(moved).not.toBe(before);
+  expect(tree(r, "docs").html).toContain('href="/forge/demo/?page=2" data-fg-select aria-label="Parent directory"');
+  expect(render()).toContain('href="/forge/demo/?page=2" data-fg-select>demo</a>');
+  r.children.get("docs")!.unshift({ ...dir, path: "docs/a" });
+  r.containingPages = containingPages(r.children);
+  expect(pageSources(r).blob(file)).not.toBe(moved);
+  expect(render()).toContain('href="/forge/demo/tree/main/docs/?page=2" data-fg-select>docs</a>');
 });
 
 test("cached directory READMEs depend on the displayed tree, history and link destinations", () => {
@@ -3865,7 +3935,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("coordinates"));
   test("generate.ts end-to-end: Unicode commit metadata fits KV without shortening the commit page",
     () => exerciseGenerator("metadata"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata") {
+  test("generate.ts end-to-end: cached directory pages survive source movement and repair independently",
+    () => exerciseGenerator("directories"));
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -3917,10 +3989,19 @@ describe("native Forge Source API viewer client", () => {
     const byteName = scenario === "objects" ? "7a2dff2e6d64" : undefined;
     const docPath = strToHex("docs/README.md");
     const doc = "Doc #7\n";
-    if (byteName) {
+    const extra = scenario === "directories"
+      ? Array.from({ length: 250 }, (_, i) => `docs/n${String(i).padStart(3, "0")}`) : [];
+    if (byteName || extra.length) {
       mkdirSync(join(workRepo, "docs"));
       writeFileSync(join(workRepo, "docs/README.md"), doc);
       runGit(workRepo, ["add", "docs/README.md"]);
+    }
+    if (extra.length) {
+      const oid = runGit(workRepo, ["rev-parse", ":README.md"]);
+      runGit(workRepo, ["update-index", "-z", "--index-info"],
+        Buffer.from(extra.map(path => `100644 ${oid}\t${path}\0`).join("")));
+    }
+    if (byteName) {
       const oid = runGit(workRepo, ["rev-parse", ":README.md"]);
       runGit(workRepo, ["update-index", "-z", "--index-info"], Buffer.concat([
         Buffer.from(`100644 ${oid}\t`), Buffer.from(byteName, "hex"), Buffer.of(0),
@@ -3952,9 +4033,10 @@ describe("native Forge Source API viewer client", () => {
     const tagRefs = scenario === "publication"
       ? [refRow("refs/tags/docs", blobOid), refRow("refs/tags/source", treeOid), refRow("refs/tags/v1", tipOid)]
       : [];
-    const docs = byteName ? [
+    const docs = byteName || extra.length ? [
       { path_hex: strToHex("docs"), mode: "040000", kind: "directory", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs"]), size: null },
       { path_hex: docPath, mode: "100644", kind: "file", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs/README.md"]), size: 7 },
+      ...extra.map(path => ({ path_hex: strToHex(path), mode: "100644", kind: "file", object_id: blobOid, size: 7 })),
     ] : [];
     const hugeOid = runGit(workRepo, ["rev-parse", "HEAD:huge.jsonl"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
@@ -4301,6 +4383,51 @@ describe("native Forge Source API viewer client", () => {
       );
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
       expect(r1.exitCode, r1.stderr).toBe(0);
+      if (scenario === "directories") {
+        const path = "/forge/demo/tree/main/docs/";
+        const frame = () => JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
+        const read = async (query: string, status = 200, resource = path) => {
+          const url = new URL("https://example.invalid" + resource + query);
+          const response = await viewer(new Request(url), {
+            FORGE_TOKEN: "test-read-token", FORGE_ORIGIN: frame().repository.origin,
+            FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } }, PAGES: dirKv(nativeOut),
+          }, url);
+          expect(response?.status).toBe(status);
+          return response!.text();
+        };
+        const initial = await navigationSource(scope, frame());
+        const next = "?page=2&fg_source=" + initial;
+        const first = await read("");
+        expect(first).toContain(`href="${path}?page=2&amp;fg_source=${initial}" rel="next"`);
+        expect(first).toContain(">n248</span>");
+        expect(first).not.toContain(">n249</span>");
+        expect(await read(next)).toContain(">n249</span>");
+        const opened = await read("?fg_source=" + initial, 200, "/forge/demo/blob/main/docs/n249");
+        expect(opened).toContain(`href="${path}?page=2&amp;fg_source=${initial}">docs</a>`);
+        const manifest = JSON.parse(readFileSync(join(dir, "state-native", "manifest-local.json"), "utf8"));
+        const key = await pageKey(scope, "directory/2/tree/docs");
+        const file = join(nativeOut, hash(manifest.entries[key].physical));
+        const saved = readFileSync(file);
+        truncateSync(file, 1);
+        expect(await read(next, 404)).not.toContain(">n249</span>");
+        blobPaths.length = 0;
+        const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+        const repair = await run();
+        expect(repair.exitCode, repair.stderr).toBe(0);
+        expect(readFileSync(file)).toEqual(saved);
+        expect(blobPaths).not.toContain(docPath);
+        expect(await read(next)).toContain(">n249</span>");
+        snap = "alg:1:" + "1".repeat(64);
+        const moved = await run();
+        expect(moved.exitCode, moved.stderr).toBe(0);
+        const pin = await navigationSource(scope, frame());
+        expect(pin).not.toBe(initial);
+        expect(await read(next, 409)).not.toContain(">n249</span>");
+        expect(await read("")).toContain(`href="${path}?page=2&amp;fg_source=${pin}" rel="next"`);
+        expect(await read("?page=2&fg_source=" + pin)).toContain(`href="${path}?fg_source=${pin}" rel="prev"`);
+        expect(blobPaths).not.toContain(docPath);
+        return;
+      }
       if (scenario === "metadata") {
         const frame = JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
         const path = "commit/" + tipOid;

@@ -616,6 +616,27 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Finding your way back in a large directory
+
+Directory listings follow the same snapshot as the file you open. If a
+file appears on page three, its parent breadcrumb returns to page three.
+The same rule works for a directory nested inside another long listing.
+The **Previous** and **Next** links work without JavaScript.
+
+The generator groups directories, submodules and files, preserving Git
+name order within each group. It cuts the result into [pages of 250
+entries](web/src/viewer/pages.ts) and records which entries need a link
+back to a later page. This limits the number of rows the browser builds
+and lets the generator repair one damaged listing independently.
+
+There is a subtle reason a cached file page depends on its surroundings.
+Inserting a sibling can move an unchanged file across a page boundary.
+The blob ID stays the same, but the correct breadcrumb changes. The
+generator includes the page numbers of the relevant ancestors when it
+checks whether a stored page is still reusable. See [browsing a large
+directory](web/README.md#browsing-a-large-directory) for how this fits
+with publication and retries.
+
 ### Jumping to a line in a large file
 
 A file full of short lines can cost more to display than to download.

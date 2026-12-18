@@ -18,7 +18,7 @@ registerHooks({
 });
 const { viewer } = await import('../../web/src/viewer/route.ts');
 const { configuredRepository, readPublicRepositoryVisibility, repositoryUnavailable } = await import('../../web/src/visibility.ts');
-const { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } = await import('../../web/src/viewer/keys.ts');
+const { chromeKey, filesKey, idsKey, navigationSource, pageKey, payloadIdentity, payloadKey, rawKey, repositoryScope, sha256 } = await import('../../web/src/viewer/keys.ts');
 const { CSS_PATH, selectionHref } = await import('../../web/src/viewer/shell.ts');
 
 const ID = '1234567890abcdef1234567890abcdef';
@@ -198,6 +198,60 @@ test('file searches and page continuations require the displayed source and curr
   assert.equal(state.visibility, 'private');
   assert.deepEqual(await result(await request(files + source)), denied);
   assert.equal(state.reads, reads);
+});
+
+test('directory continuations select distinct indexed pages and bind links to the serving frame', async t => {
+  const { chrome, request, values, state } = await fixture(t);
+  const entries = {};
+  const routes = [['', ''], ['tree/main/d%3Fpage%3D2/', 'tree/d?page=2'], ['tree-hex/main/ff/', 'tree-hex/ff']];
+  for (const [suffix, name] of routes) {
+    const path = '/forge/demo/' + suffix;
+    for (const n of [1, 2]) {
+      const id = await sha256(await pageKey(SCOPE, n === 1 ? name : 'directory/2/' + name));
+      const fragment = `<a ${selectionHref(n === 1 ? path + '?page=2' : path)}>Listing ${name} ${n}</a>`;
+      const value = bytes(fragment), metadata = { t: 'Files', b: 'code' };
+      entries[id] = await sha256(payloadIdentity(await sha256(value), metadata));
+      values.set(payloadKey(SCOPE, id, entries[id]), { value, metadata });
+    }
+  }
+  // Pre-index frames have no continuation keys. Never alias page two to one.
+  assert.equal((await request('/forge/demo/?page=2')).status, 404);
+  chrome.pageIndex = { version: 1, entries };
+  for (const [suffix, name] of routes) {
+    const path = '/forge/demo/' + suffix;
+    chrome.snapshot = 'before';
+    let pin = await navigationSource(SCOPE, chrome);
+    for (const n of ['', '?page=1']) {
+      const first = await request(path + n);
+      assert.equal(first.status, 200);
+      assert.ok((await first.text()).includes(`href="${path}?page=2&amp;fg_source=${pin}">Listing ${name} 1</a>`));
+    }
+    const second = path + '?page=2&fg_source=' + pin;
+    const next = await request(second);
+    assert.equal(next.status, 200);
+    assert.ok((await next.text()).includes(`href="${path}?fg_source=${pin}">Listing ${name} 2</a>`));
+    for (const q of ['page=0', 'page=', 'page=01', 'page=3', 'page=2&page=1', 'page=1&page=2', 'page=1000000']) {
+      assert.equal((await request(path + '?' + q)).status, 404, path + q);
+    }
+    chrome.snapshot = 'after';
+    const reads = state.reads;
+    const stale = await request(second);
+    assert.equal(stale.status, 409);
+    assert.equal(state.reads, reads + 1);
+    assert.ok((await stale.text()).includes(`href="${path}"`));
+    pin = await navigationSource(SCOPE, chrome);
+    assert.ok((await (await request(path + '?page=2')).text()).includes(`href="${path}?fg_source=${pin}">Listing ${name} 2</a>`));
+  }
+  // An old physical payload can outlive a directory that shrank to one page.
+  const old = await navigationSource(SCOPE, chrome);
+  chrome.snapshot = 'smaller';
+  delete entries[await sha256(await pageKey(SCOPE, 'directory/2/tree-hex/ff'))];
+  const shrunk = '/forge/demo/tree-hex/main/ff/?page=2';
+  assert.equal((await request(shrunk + '&fg_source=' + old)).status, 409);
+  assert.equal((await request(shrunk)).status, 404);
+  const denied = await result(await request('/forge/absent/'));
+  state.onContentRead = () => { state.visibility = 'private'; };
+  assert.deepEqual(await result(await request('/forge/demo/?page=2')), denied);
 });
 
 test('one stored selection follows its serving frame while direct links and other repositories stay unchanged', async t => {

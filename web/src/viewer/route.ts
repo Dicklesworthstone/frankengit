@@ -3,7 +3,7 @@
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
 import {
-  chromeKey, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
+  chromeKey, directoryPage, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
   rawKey, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
 } from "./keys";
 import { type Chrome, CSS_PATH, type DisplayFrame, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
@@ -65,7 +65,15 @@ function pageNumber(query: URLSearchParams) {
 }
 
 function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: string): Route {
-  if (rest === "") return { kind: "page", page: "", immutable: false };
+  const directory = (first: string): Route => {
+    const n = pageNumber(query);
+    if (!n || query.getAll("page").length > 1 || (n > 1 && !chrome.pageIndex)) {
+      return { kind: "missing", why: "That directory page is not available." };
+    }
+    return { kind: "page", page: directoryPage(first, n), immutable: false,
+      retryLabel: first ? "View latest directory" : undefined };
+  };
+  if (rest === "") return directory("");
   const segs = rest.split("/");
   const head = segs[0]!;
   const slashed = (to: string): Route => ({ kind: "redirect", to: `${base}/${to}` });
@@ -91,8 +99,8 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
           !hex || hex.length > 8192 || hex.length % 2 || /[^0-9a-f]/.test(hex)) break;
       if (head === "tree-hex" && segs.length === 3) return slashed(rest + "/");
       if (head === "tree-hex" ? segs.length !== 4 || segs[3] !== "" : segs.length !== 3) break;
-      return { kind: "page", page: head + "/" + hex, immutable: false,
-        retryLabel: head === "tree-hex" ? "View latest directory" : "View latest file" };
+      if (head === "tree-hex") return directory("tree-hex/" + hex);
+      return { kind: "page", page: "blob-hex/" + hex, immutable: false, retryLabel: "View latest file" };
     }
     case "tree":
     case "blob": {
@@ -108,7 +116,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       if (head === "tree") {
         if (!path) return slashed("");
         if (!trailing) return slashed(`${rest}/`);
-        return { kind: "page", page: `tree/${path}`, immutable: false, retryLabel: "View latest directory" };
+        return directory(`tree/${path}`);
       }
       if (!path) break;
       if (trailing) return slashed(`tree/${segs[1]}/${parts.join("/")}/`);
