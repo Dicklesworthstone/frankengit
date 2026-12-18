@@ -250,6 +250,29 @@ bytes produces a binary notice. The heading still opens the file page,
 where you can download the original bytes. An empty text file keeps its
 empty preview.
 
+### Retrying an interrupted forge read
+
+An HTTP 200 can arrive before the last byte of an issue history. If the
+connection resets halfway through that page, the generator discards the
+partial response and repeats the same request. It keeps the snapshot token,
+cursor and page size. The same rule applies to Git ref discovery and the
+read-only source requests that send form data. Only a complete, validated
+page can advance a cursor.
+
+The [forge reader](src/viewer/forge.ts) allows six retries per request.
+Connection resets, HTTP 429 and retryable HTTP 503 responses share that
+budget. The generator counts a reset during the response body once in
+`transport_resets`. For a server-directed wait it accepts `Retry-After` in
+whole seconds from zero through 180. A longer or malformed delay surfaces
+the refusal. Without the header, it waits 60 seconds for a 429 and 10
+seconds for a retryable 503. Pull request comparisons handle unavailable
+history separately.
+
+An explicit snapshot conflict or invalid page stops generation. If a read
+exhausts its retries, the previous frame still selects the published pages.
+Run the generator again to select a fresh snapshot. This retry budget
+applies only to reads and leaves the separate KV upload checks in place.
+
 ### Recovering a preview
 
 Rerun the [local generation command](#inspect-a-local-preview-across-two-runs)

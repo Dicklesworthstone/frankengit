@@ -66,47 +66,95 @@ function transportBackoffMs(forge: Forge, attempt: number): number {
   return Math.min(10_000, base * 2 ** attempt);
 }
 
-async function get(forge: Forge, path: string, accept = "application/json"): Promise<Response> {
+interface ReadOptions {
+  form?: string;
+  retry503?: boolean;
+  advertisement?: boolean;
+}
+
+const ADVERTISEMENT = "application/x-git-upload-pack-advertisement";
+const READ_TIMEOUT_MS = 180_000;
+
+function retryDelay(response: Response, retry503: boolean) {
+  if (response.status !== 429 && !(response.status === 503 && retry503)) return;
+  const delay = response.headers.get("retry-after");
+  if (delay === null) return response.status === 429 ? 60_000 : 10_000;
+  // Native replies give seconds. Surface an unsupported or excessive delay
+  // instead of overflowing a timer or retrying before the requested window.
+  if (!/^[0-9]+$/.test(delay)) return;
+  const ms = Number(delay) * 1000;
+  if (ms <= READ_TIMEOUT_MS) return ms;
+}
+
+// Only idempotent reads use this path, including the source API's form POSTs.
+// Reuse the exact URL and encoded body. Each attempt owns its response buffer,
+// and a reset after headers consumes the same budget as one during connection.
+async function readForge(forge: Forge, path: string, limit: number, options: ReadOptions = {}) {
   const endpoint = path.split("?")[0]!;
+  const { form, retry503 = true, advertisement } = options;
   for (let attempt = 0; ; attempt++) {
-    let r: Response;
+    let response: Response | undefined;
+    let bytes: Buffer;
     try {
-      r = await fetch(forge.url + path, {
+      response = await fetch(forge.url + path, {
+        method: form === undefined ? "GET" : "POST",
         headers: {
           ...(forge.token ? { authorization: `Bearer ${forge.token}` } : {}),
-          accept,
+          accept: advertisement ? ADVERTISEMENT : "application/json",
+          ...(form === undefined ? {} : { "content-type": "application/x-www-form-urlencoded" }),
           connection: "close",
           "user-agent": UA,
         },
-        signal: AbortSignal.timeout(180_000),
+        body: form,
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
         redirect: "manual",
       });
-    } catch (err) {
-      if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {
-        forge.onRequest?.(endpoint, "reset", true);
-        await Bun.sleep(transportBackoffMs(forge, attempt));
+      const delay = attempt < MAX_READ_RETRIES ? retryDelay(response, retry503) : undefined;
+      if (delay !== undefined) {
+        await response.body?.cancel();
+        forge.onRequest?.(endpoint, response.status, true);
+        await Bun.sleep(delay);
         continue;
       }
-      throw err;
-    }
-    const willRetry = (r.status === 429 || r.status === 503) && attempt < MAX_READ_RETRIES;
-    forge.onRequest?.(endpoint, r.status, willRetry);
-    // A quota refusal names its window; a read that is briefly unavailable says so too.
-    if (willRetry) {
-      const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
-      await r.body?.cancel();
-      await Bun.sleep(wait * 1000);
+      if (advertisement) {
+        const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+        if (!response.ok || type !== ADVERTISEMENT) {
+          await refuseRead(response.body, `forge ref advertisement: ${response.status}`);
+        }
+      }
+      bytes = await boundedBytes(response, limit);
+    } catch (error) {
+      // A broken error body cannot turn an explicit refusal into a new attempt.
+      if ((response && !response.ok) || error instanceof ForgePageError || !isRetryableTransportError(error)) {
+        if (response) forge.onRequest?.(endpoint, response.status, false);
+        throw error;
+      }
+      const retry = attempt < MAX_READ_RETRIES;
+      forge.onRequest?.(endpoint, "reset", retry);
+      if (!retry) throw error;
+      await Bun.sleep(transportBackoffMs(forge, attempt));
       continue;
     }
-    return r;
+    forge.onRequest?.(endpoint, response.status, false);
+    return { response, bytes };
   }
 }
 
 export class ForgePageError extends Error {
-  constructor(reason: string) {
-    super(`Invalid forge page: ${reason}`);
+  constructor(reason: string, options?: ErrorOptions) {
+    super(`Invalid forge page: ${reason}`, options);
     this.name = "ForgePageError";
   }
+}
+
+// A reset during cleanup must not make a known invalid reply retryable.
+async function refuseRead(stream: { cancel(): Promise<void> } | null, reason: string): Promise<never> {
+  try {
+    await stream?.cancel();
+  } catch (cause) {
+    throw new ForgePageError(reason, { cause });
+  }
+  throw new ForgePageError(reason);
 }
 
 // A successful HTTP response still has to describe the requested immutable selection.
@@ -148,8 +196,7 @@ async function numberedPages<T>(
   for (;;) {
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
-    const r = await get(forge, `${path}?${query}`);
-    const body = await boundedJsonText(r, MAX_DISCUSSION_REPLY);
+    const { response: r, body } = await readJsonText(forge, `${path}?${query}`, MAX_DISCUSSION_REPLY);
     if (!r.ok) {
       const error = new ForgeHttpError(path, r.status, body);
       // Retry a bounded JSON reply at the same head and cursor with fewer rows.
@@ -229,10 +276,7 @@ async function boundedBytes(response: Response, limit: number) {
       const { done, value } = await reader.read();
       if (done) return Buffer.concat(chunks, length);
       length += value.byteLength;
-      if (length > limit) {
-        await reader.cancel();
-        throw new ForgePageError("oversized response body");
-      }
+      if (length > limit) await refuseRead(reader, "oversized response body");
       chunks.push(value);
     }
   } finally {
@@ -242,10 +286,10 @@ async function boundedBytes(response: Response, limit: number) {
 
 // Only the Git wire format can carry arbitrary name bytes. Replacement decoding
 // in a JSON response could turn an invalid name into a different, valid ref.
-async function boundedJsonText(response: Response, limit: number) {
-  const bytes = await boundedBytes(response, limit);
+async function readJsonText(forge: Forge, path: string, limit: number, options?: ReadOptions) {
+  const { response, bytes } = await readForge(forge, path, limit, options);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { response, body: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
   } catch {
     throw new ForgePageError("invalid UTF-8 in JSON response");
   }
@@ -253,14 +297,8 @@ async function boundedJsonText(response: Response, limit: number) {
 
 /** The refs the forge advertises to a reader, from its protocol v0 ref advertisement. */
 export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
-  const r = await get(forge, "/info/refs?service=git-upload-pack", "application/x-git-upload-pack-advertisement");
-  const type = r.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-  if (!r.ok || type !== "application/x-git-upload-pack-advertisement") {
-    await r.body?.cancel();
-    throw new Error(`forge ref advertisement: ${r.status}`);
-  }
   const prefix = "001e# service=git-upload-pack\n0000";
-  const bytes = await boundedBytes(r, prefix.length + 64 * 1024 * 1024);
+  const { bytes } = await readForge(forge, "/info/refs?service=git-upload-pack", prefix.length + 64 * 1024 * 1024, { advertisement: true });
   const refs = new Map<string, string>();
   const peeled = new Map<string, string>();
   const byteRefs = new Map<string, { oid: string; peeled?: string }>();
@@ -1105,61 +1143,17 @@ export function hexToStr(hex: string): string {
   return utf8Text.decode(hexToBytes(hex));
 }
 
-async function postFormBody(
-  forge: Forge,
-  path: string,
-  body: string,
-  opts?: { retry503?: boolean },
-): Promise<Response> {
-  const endpoint = path.split("?")[0]!;
-  const retry503 = opts?.retry503 ?? true;
-  for (let attempt = 0; ; attempt++) {
-    let r: Response;
-    try {
-      r = await fetch(forge.url + path, {
-        method: "POST",
-        headers: {
-          ...(forge.token ? { authorization: `Bearer ${forge.token}` } : {}),
-          accept: "application/json",
-          "content-type": "application/x-www-form-urlencoded",
-          connection: "close",
-          "user-agent": UA,
-        },
-        body,
-        signal: AbortSignal.timeout(180_000),
-        redirect: "manual",
-      });
-    } catch (err) {
-      if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {
-        forge.onRequest?.(endpoint, "reset", true);
-        await Bun.sleep(transportBackoffMs(forge, attempt));
-        continue;
-      }
-      throw err;
-    }
-    const willRetry = (r.status === 429 || (r.status === 503 && retry503)) && attempt < MAX_READ_RETRIES;
-    forge.onRequest?.(endpoint, r.status, willRetry);
-    if (willRetry) {
-      const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
-      await r.body?.cancel();
-      await Bun.sleep(wait * 1000);
-      continue;
-    }
-    return r;
-  }
-}
-
-async function postForm(
+function postForm(
   forge: Forge,
   path: string,
   fields: Record<string, string | undefined>,
-  opts?: { retry503?: boolean },
-): Promise<Response> {
+  { byteLimit = MAX_BROWSE_REPLY, retry503 = true }: { byteLimit?: number; retry503?: boolean } = {},
+) {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(fields)) {
     if (v !== undefined) params.set(k, v);
   }
-  return postFormBody(forge, path, params.toString(), opts);
+  return readJsonText(forge, path, byteLimit, { form: params.toString(), retry503 });
 }
 
 export class ForgeHttpError extends Error {
@@ -1187,8 +1181,7 @@ export class ForgeHttpError extends Error {
 }
 
 async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>, byteLimit?: number): Promise<T> {
-  const r = await postForm(forge, path, fields);
-  const body = await boundedJsonText(r, byteLimit ?? MAX_BROWSE_REPLY);
+  const { response: r, body } = await postForm(forge, path, fields, { byteLimit });
   if (!r.ok) throw new ForgeHttpError(path, r.status, body);
   return snapshotJson(body, fields.expected_head, fields.expected_ref_tip);
 }
@@ -1230,8 +1223,7 @@ async function browseBatch<T>(
   const { page, count } = await browsePage(fit, async n => {
     const form = new URLSearchParams(fields);
     for (let i = 0; i < n; i++) form.append(key, values[i]!);
-    const response = await postFormBody(forge, path, form.toString());
-    const body = await boundedJsonText(response, MAX_BROWSE_REPLY);
+    const { response, body } = await readJsonText(forge, path, MAX_BROWSE_REPLY, { form: form.toString() });
     if (!response.ok) throw new ForgeHttpError(path, response.status, body);
     const tip = params.get("expected_ref_tip") ?? params.get("expected_commit");
     return snapshotJson<T>(body, params.get("expected_head") ?? undefined, tip ?? undefined);
@@ -1451,8 +1443,8 @@ export async function resolveForgeRefs(
   const { format } = ad;
   const expectedHead = expected?.snapshot_token;
   const path = "/api/v1/default-branch";
-  const response = await get(forge, expectedHead === undefined ? path : `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
-  const body = await boundedJsonText(response, 32 * 1024);
+  const query = expectedHead === undefined ? path : `${path}?${new URLSearchParams({ expected_head: expectedHead })}`;
+  const { response, body } = await readJsonText(forge, query, 32 * 1024);
   if (!response.ok) throw new ForgeHttpError(path, response.status, body);
   const branch = snapshotJson<RefRead & { default_reference_hex: string | null; tip: string | null; unborn: boolean }>(body, expectedHead);
   const selection = refSelection(branch, "default_branch", expected);
@@ -2299,8 +2291,7 @@ export async function commitDiff(
     max_file_lines: String(params.maxFileLines ?? 2000),
     max_total_lines: String(params.maxTotalLines ?? 12000),
   };
-  const r = await postForm(forge, "/api/v1/source/commit-diff", fields);
-  const text = await r.text();
+  const { response: r, body: text } = await postForm(forge, "/api/v1/source/commit-diff", fields);
   if (r.ok) {
     const parsed = snapshotJson<{ commit: string; paths_only: boolean; entries: NativeReviewEntry[] }>(text, params.expectedHead, params.expectedRefTip);
     if (parsed.commit !== params.atCommit || parsed.paths_only !== false) throw new ForgePageError("mismatched commit comparison");
@@ -2308,12 +2299,11 @@ export async function commitDiff(
   }
   if (r.status === 413) {
     const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
-    const listedRes = await postForm(forge, "/api/v1/source/commit-diff", {
+    const { response: listedRes, body: listedText } = await postForm(forge, "/api/v1/source/commit-diff", {
       ...fields,
       paths_only: "true",
       max_changes: "20000",
     });
-    const listedText = await listedRes.text();
     if (listedRes.ok) {
       const listed = snapshotJson<{ commit: string; paths_only: boolean; entries: NativeReviewEntry[] }>(listedText, params.expectedHead, params.expectedRefTip);
       if (listed.commit !== params.atCommit || listed.paths_only !== true) throw new ForgePageError("mismatched commit comparison");
@@ -2528,15 +2518,14 @@ export async function pullDiff(
   const data = pull.data;
   if (!data || pull.merge_only) throw new ForgePageError("missing pull comparison coordinates");
   const path = `/api/v1/pulls/${pull.number}/diff`;
-  const r = await postForm(forge, path, {
+  const { response: r, body: text } = await postForm(forge, path, {
     object_format: selection.object_format,
     mode: "merge-base",
     expected_head: selection.snapshot_token,
     expected_version: String(pull.version),
     expected_before: data.target_tip,
     expected_after: data.source_tip,
-  }, { retry503: false });
-  const text = await boundedJsonText(r, 8 * 1024 * 1024);
+  }, { byteLimit: 8 * 1024 * 1024, retry503: false });
   if (!r.ok) {
     // A missing fork history, ambiguous base or bounded refusal has no file count.
     const error = new ForgeHttpError(path, r.status, text);

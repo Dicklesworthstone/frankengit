@@ -4326,13 +4326,139 @@ describe("native Forge Source API viewer client", () => {
     }
   }
 
+  test("interrupted issue bodies replay only the same pinned window and share the HTTP retry budget", async () => {
+    const snapshot_token = "alg:2:" + "8".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    const requests: string[] = [];
+    const outcomes: [number | "reset", boolean | undefined][] = [];
+    let scenario = "recover";
+    const listener = Bun.listen({
+      hostname: "127.0.0.1", port: 0,
+      socket: {
+        data(socket, data) {
+          const first = Buffer.from(data).toString().split("\r\n")[0]!;
+          if (!first.startsWith("GET ")) return;
+          requests.push(first);
+          const n = requests.length;
+          const quota = scenario === "mixed" && n % 2 === 1;
+          const refusal = scenario === "conflict";
+          const status = quota ? "429 Too Many Requests" : refusal ? "409 Conflict" : "200 OK";
+          const page = JSON.stringify({
+            ...issueScope, type: "issue_page", snapshot_token: scenario === "changed" && n > 1 ? "different" : snapshot_token,
+            limit: 100, after: 0, next_after: null, issues: [],
+          });
+          socket.write(`HTTP/1.1 ${status}\r\nRetry-After: 0\r\nContent-Length: ${page.length}\r\nConnection: close\r\n\r\n`);
+          if (quota || (!refusal && n > 1 && scenario !== "mixed")) {
+            socket.end(page);
+            return;
+          }
+          // Let fetch resolve before breaking a declared-length response.
+          socket.write(page.slice(0, -10));
+          setTimeout(() => socket.terminate(), 25);
+        },
+      },
+    });
+    const forge: Forge = {
+      url: `http://127.0.0.1:${listener.port}`, token: "", transportRetryBaseMs: 1,
+      onRequest: (_, result, retry) => outcomes.push([result, retry]),
+    };
+    const read = () => issues(forge, snapshot_token, selection);
+    try {
+      expect((await read()).issues).toEqual([]);
+      expect(outcomes).toEqual([["reset", true], [200, false]]);
+      expect(requests).toEqual(Array(2).fill(`GET /api/v1/issues?expected_head=${encodeURIComponent(snapshot_token)}&limit=100 HTTP/1.1`));
+      scenario = "changed";
+      requests.length = outcomes.length = 0;
+      await expect(read()).rejects.toThrow("snapshot token");
+      expect(requests).toHaveLength(2);
+      expect(requests[0]).toBe(requests[1]);
+      scenario = "conflict";
+      requests.length = outcomes.length = 0;
+      await expect(read()).rejects.toThrow();
+      expect(requests).toHaveLength(1);
+      expect(outcomes).toEqual([[409, false]]);
+      scenario = "mixed";
+      requests.length = outcomes.length = 0;
+      await expect(read()).rejects.toThrow("429");
+      expect(outcomes).toEqual([[429, true], ["reset", true], [429, true], ["reset", true],
+        [429, true], ["reset", true], [429, false]]);
+      expect(requests).toHaveLength(7);
+      expect(new Set(requests).size).toBe(1);
+    } finally {
+      listener.stop(true);
+    }
+  });
+
+  test("native read retries respect zero seconds and surface delays outside the supported window", async () => {
+    const snapshot_token = "alg:2:" + "8".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    let delay = "0";
+    let attempts = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch() {
+        if (++attempts === 1) return Response.json({ code: "busy" }, { status: 503, headers: { "retry-after": delay } });
+        return Response.json({ ...issueScope, type: "issue_page", snapshot_token, limit: 100, after: 0, next_after: null, issues: [] });
+      },
+    });
+    const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, selection);
+    try {
+      expect((await read()).issues).toEqual([]);
+      expect(attempts).toBe(2);
+      for (delay of ["-1", "1.5", "181", "9999999999999999999999"]) {
+        attempts = 0;
+        await expect(read()).rejects.toThrow("503");
+        expect(attempts).toBe(1);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("single commit and paths-only reads apply the browse reply ceiling and strict UTF-8", async () => {
+    const head = "alg:2:" + "8".repeat(64);
+    let fallback = false;
+    let fault = "none";
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        requests++;
+        const fields = new URLSearchParams(await req.text());
+        if (fallback && !fields.has("paths_only")) return Response.json({ code: "diff_file_lines_limit_exceeded" }, { status: 413 });
+        const body = JSON.stringify({ ...browseHeaders("source_commit_diff"), snapshot_token: head, source_ref_tip: C,
+          commit: C, paths_only: fallback, entries: [] });
+        if (fault === "encoding") {
+          return new Response(Buffer.concat([Buffer.from(body.slice(0, -1) + ',"extra":"'), Buffer.of(255), Buffer.from('"}')]));
+        }
+        const reply = Buffer.alloc(16 * 1024 * 1024 + Number(fault === "oversize"), 32);
+        reply.write(body);
+        return new Response(reply);
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const read = () => commitDiff(forge, { ref: "refs/heads/main", format: "sha1", expectedHead: head,
+        expectedRefTip: C, atCommit: C });
+      for (fallback of [false, true]) {
+        for (fault of ["none", "oversize", "encoding"]) {
+          requests = 0;
+          if (fault === "none") expect(await read()).toEqual({ files: [], listedOnly: fallback });
+          else await expect(read()).rejects.toThrow(fault === "encoding" ? "invalid UTF-8" : "oversized response");
+          expect(requests).toBe(fallback ? 2 : 1);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("idempotent GET and POST reads retry transient transport resets with bounded backoff and fail closed after ceiling", async () => {
     expect(isRetryableTransportError({ code: "ECONNRESET", message: "read ECONNRESET" })).toBe(true);
     expect(isRetryableTransportError(new Error("The socket connection was closed unexpectedly."))).toBe(true);
     expect(isRetryableTransportError(new TypeError("Invalid URL"))).toBe(false);
 
-    // Real loopback TCP server that abruptly closes the socket on attempts 1 & 2,
-    // then replies HTTP 200 on attempt 3 for BOTH GET (/info/refs) and POST (/api/v1/source/blobs).
+    // Both methods lose the first two connections before headers and the third mid-body.
     let getAttempts = 0;
     let postAttempts = 0;
     const pkt = (s: string) => (s.length + 4).toString(16).padStart(4, "0") + s;
@@ -4360,9 +4486,13 @@ describe("native Forge Source API viewer client", () => {
               socket.terminate();
               return;
             }
-            socket.write(
-              `HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: ${Buffer.byteLength(adBody)}\r\nConnection: close\r\n\r\n${adBody}`,
-            );
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: ${Buffer.byteLength(adBody)}\r\nConnection: close\r\n\r\n`);
+            if (getAttempts === 3) {
+              socket.write(adBody.slice(0, -4));
+              setTimeout(() => socket.terminate(), 25);
+              return;
+            }
+            socket.write(adBody);
             socket.end();
           } else if (text.startsWith("POST ")) {
             postAttempts++;
@@ -4370,9 +4500,13 @@ describe("native Forge Source API viewer client", () => {
               socket.terminate();
               return;
             }
-            socket.write(
-              `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(blobsJson)}\r\nConnection: close\r\n\r\n${blobsJson}`,
-            );
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(blobsJson)}\r\nConnection: close\r\n\r\n`);
+            if (postAttempts === 3) {
+              socket.write(blobsJson.slice(0, -4));
+              setTimeout(() => socket.terminate(), 25);
+              return;
+            }
+            socket.write(blobsJson);
             socket.end();
           }
         },
@@ -4405,7 +4539,7 @@ describe("native Forge Source API viewer client", () => {
 
       const ad = await advertisedRefs(forge);
       expect(ad.refs.get("refs/heads/main")).toBe(tipOid);
-      expect(getAttempts).toBe(3);
+      expect(getAttempts).toBe(4);
 
       const blobs = await readBlobs(forge, {
         ref: "refs/heads/main",
@@ -4415,8 +4549,8 @@ describe("native Forge Source API viewer client", () => {
         expectedCommit: tipOid,
       });
       expect(new TextDecoder().decode(blobs.get("a.txt")!)).toBe("hello-after-reset");
-      expect(postAttempts).toBe(3);
-      expect(outcomes.filter((o) => o === "reset").length).toBe(4);
+      expect(postAttempts).toBe(4);
+      expect(outcomes).toEqual(["reset", "reset", "reset", 200, "reset", "reset", "reset", 200]);
 
       const brokenForge: Forge = {
         url: `http://127.0.0.1:${broken.port}/repo.git`,
