@@ -616,6 +616,28 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Jumping to a line in a large file
+
+A file full of short lines can cost more to display than to download.
+Each line gets an anchor, a line number and a pair of table cells. A log
+with hundreds of thousands of small records would make the browser build
+millions of elements just to show the last few records.
+
+For long text files the generator walks the blob once to index line
+boundaries. It records the line number and byte offset at the start of
+each section, plus the position just past the end of the file. The first
+section comes with the page. Given a link ending in `#L220005`, the viewer
+finds the section by binary search. Two adjacent offsets give it the
+exact byte range to request. Counting bytes in the original blob keeps
+the offsets correct across multibyte characters and Windows line endings.
+
+The request carries the source of the page you opened. If the selection
+has moved, your current lines stay on screen and **Open latest file**
+takes you to the same line number in the new selection. That number can
+now refer to different text. For a copy of the original bytes, use
+**Raw** or **Download**. See [reading a file in sections](web/README.md#reading-a-file-in-sections)
+for the limits and the work the Worker still does on every read.
+
 ### Why a pull request can change without a new commit
 
 Suppose a maintainer edits a pull request's description, a reviewer adds

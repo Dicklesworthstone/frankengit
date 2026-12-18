@@ -179,6 +179,29 @@ function respond(request: Request, body: string | ArrayBuffer | null, status: nu
   return new Response(request.method === "HEAD" ? null : body, { status, headers });
 }
 
+// Slice only after the complete selected payload has been checked. There is
+// no validator for If-Range and we do not produce multipart responses.
+function rawResponse(request: Request, value: ArrayBuffer, headers: Record<string, string>) {
+  headers["accept-ranges"] = "bytes";
+  const range = request.method === "GET" && !request.headers.has("if-range")
+    ? /^bytes=(\d*)-(\d*)$/i.exec(request.headers.get("range") ?? "") : null;
+  if (range && (range[1] || range[2])) {
+    const size = value.byteLength;
+    const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    const last = range[1] && range[2] ? Number(range[2]) : Infinity;
+    if (last >= start) {
+      if (start >= size) {
+        headers["content-range"] = `bytes */${size}`;
+        return respond(request, null, 416, headers);
+      }
+      const end = Math.min(size - 1, last);
+      headers["content-range"] = `bytes ${start}-${end}/${size}`;
+      return respond(request, value.slice(start, end + 1), 206, headers);
+    }
+  }
+  return respond(request, value, 200, headers);
+}
+
 function missing(request: Request, chrome: DisplayFrame, why: string) {
   const fragment = `<div class="box"><div class="note"><h1 class="h2">Not found</h1><p>${esc(why)}</p><p><a href="/forge/${chrome.slug}/">Back to ${esc(chrome.name)}</a></p></div></div>`;
   return respond(request, page({ chrome, title: "Not found", tab: "code", fragment }), 404, htmlHeaders("no-store"));
@@ -350,7 +373,8 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
       const binary = (metadata as { b?: number } | null)?.b === 1;
       const image = Object.hasOwn(IMAGE_TYPES, ext) ? IMAGE_TYPES[ext] : undefined;
       const type = image ?? (binary ? "application/octet-stream" : "text/plain; charset=utf-8");
-      return respond(request, value, 200, {
+      return rawResponse(request, value, {
+        "x-frankengit-source": chrome.source,
         "content-type": type,
         "cache-control": "no-store",
         "content-security-policy": "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",

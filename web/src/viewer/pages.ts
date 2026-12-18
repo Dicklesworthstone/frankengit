@@ -194,14 +194,17 @@ export function pageSources(r: Repo) {
       // The tree commits to the child names, modes and IDs. The last-change
       // window supplies the history displayed on the directory and each row.
       const last = lastChange(r, dir.path);
-      return digest("directory-v2", r.name, r.branch, dir.oid, readme.path, readme.size,
+      // At most one LF per byte. Smaller entries cannot need windows and
+      // their existing pages are still reusable after the renderer upgrade.
+      return digest(readme.size > INLINE_LINES ? "directory-v3" : "directory-v2", r.name, r.branch, dir.oid, readme.path, readme.size,
         MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
         last.oid, r.children.get(dir.path)?.map(e => r.last.get(e.path)));
     },
     blob(entry: TreeEntry) {
       const last = lastChange(r, entry.path);
       return digest(
-        "source-breadcrumbs-v1", entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
+        entry.size > INLINE_LINES ? "source-windows-v1" : "source-breadcrumbs-v1",
+        entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
         subjectLinks(last),
         // The same bytes can be a file or a link. A match can appear or disappear
         // in a later tree without changing the link or its last-change commit.
@@ -315,9 +318,11 @@ export function documentBox(r: Repo, entry: TreeEntry, text: string | null, head
   const dir = parentDir(entry.path);
   const body = text === null
     ? `<p class="note">Binary file, ${bytes(entry.size)}. Open the file to download it.</p>`
-    : MARKDOWN.test(entry.path)
-      ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>`
-      : `<div class="md"><pre>${escape(text)}</pre></div>`;
+    : manyLines(text)
+      ? `<p class="note">This document has over ${grouped(INLINE_LINES)} lines. <a ${selectionHref(blobUrl(r, entry.path))}>Open the file</a> to read it in sections.</p>`
+      : MARKDOWN.test(entry.path)
+        ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>`
+        : `<div class="md"><pre>${escape(text)}</pre></div>`;
   return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a ${selectionHref(blobUrl(r, entry.path))} class="who">${escape(heading)}</a></div>${body}</section>`;
 }
 
@@ -412,8 +417,62 @@ export function tree(r: Repo, dir: string, readme?: ReadmePreview): Fragment {
   };
 }
 
-/** Text files above this many bytes are not shown inline; their raw copy is linked instead. */
+/** Full previews and individual lines both respect the inline byte limit. */
 export const MAX_INLINE_TEXT = 1_500_000;
+const INLINE_LINES = 4000;
+const WINDOW_LINES = 500;
+const WINDOW_BYTES = 128 * 1024;
+
+function manyLines(text: string) {
+  let next = 0;
+  for (let i = 0; i < INLINE_LINES; i++) {
+    next = text.indexOf("\n", next) + 1;
+    if (!next) return false;
+  }
+  return next < text.length;
+}
+
+// Each pair points at the beginning of a complete line in the raw blob.
+// Include an exclusive sentinel. Never count a trailing LF as a new row.
+function codeWindows(data: Uint8Array) {
+  const windows: [number, number][] = [[1, 0]];
+  let first = 1, offset = 0, line = 1;
+  for (let at = 0; at < data.length; line++) {
+    const end = data.indexOf(10, at) + 1 || data.length;
+    if (line > first && (line - first >= WINDOW_LINES || end - offset > WINDOW_BYTES)) {
+      windows.push([line, at]);
+      first = line;
+      offset = at;
+    }
+    at = end;
+  }
+  windows.push([line, data.length]);
+  return windows;
+}
+
+function codeTable(lines: string[]) {
+  return `<div class="codewrap"><table class="code"><tbody>${lines
+    .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
+    .join("")}</tbody></table></div>`;
+}
+
+function windowedCode(data: Uint8Array, raw: string) {
+  const windows = codeWindows(data);
+  const [next, end] = windows[1]!;
+  const count = windows.at(-1)![0] - 1;
+  const lines = end > MAX_INLINE_TEXT ? ["Line too long to display. Open Raw to read it."]
+    : codeLines(new TextDecoder().decode(data.subarray(0, end)).replaceAll("\r\n", "\n"), "", false);
+  const html = `<div data-windows="${JSON.stringify(windows)}" data-raw="${escape(raw)}" data-limit="${MAX_INLINE_TEXT}">
+    <div class="code-nav" role="group" aria-label="Browse lines">
+      <button class="btn small" type="button" data-prev disabled>Previous</button>
+      <span class="meta" data-range>Lines 1–${grouped(next - 1)} of ${grouped(count)}</span>
+      <button class="btn small" type="button" data-next disabled>Next</button>
+      <label>Line <input required type="number" min="1" max="${count}" inputmode="numeric" data-line></label>
+      <button class="btn small" type="button" data-go>Go</button>
+      <span role="status" data-notice></span></div>
+    <noscript><p class="note">Open Raw to read the entire file.</p></noscript>${codeTable(lines)}</div>`;
+  return { count, html };
+}
 const IMAGE = /\.(png|jpe?g|gif|webp|ico|bmp|avif|svg)$/i;
 
 export function isBinary(data: Uint8Array) {
@@ -480,22 +539,27 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
     body = `<div class="raw-img"><img src="${raw}" alt="${escape(name)}" decoding="async"></div>`;
   } else if (data !== null && isBinary(data)) {
     body = `<p class="note">Binary file, ${bytes(size)}. ${raw ? `<a href="${raw}" download="${escape(name)}">Download it</a>.` : "It is not shown."}</p>`;
-  } else if (data === null || data.length > MAX_INLINE_TEXT) {
+  } else if (data === null || (!raw && data.length > MAX_INLINE_TEXT)) {
     body = `<p class="note">This file is ${bytes(size)}, too large to show here. ${raw ? `<a href="${raw}">View it raw</a>.` : ""}</p>`;
   } else {
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
-    const lines = codeLines(text, name);
-    const count = text === "" ? 0 : lines.length;
-    const lang = languageName(name);
-    meta = `${plural(count, "line")} · ${bytes(data.length)}${lang ? ` · ${escape(lang)}` : ""}`;
-    const table = `<div class="codewrap"><table class="code"><tbody>${lines
-      .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
-      .join("")}</tbody></table></div>`;
-    if (MARKDOWN.test(name)) {
-      const dir = parentDir(path);
-      toggle = `<div class="seg" role="tablist"><a href="#preview" data-view="preview" aria-current="true">Preview</a><a href="#code" data-view="code">Code</a></div>`;
-      body = `<div data-pane="preview"><div class="md">${markdown(text, linkContext(r, dir))}</div></div><div data-pane="code" hidden>${table}</div>`;
-    } else body = count ? table : `<p class="note">This file is empty.</p>`;
+    const oversized = data.length > MAX_INLINE_TEXT;
+    const text = oversized ? "" : new TextDecoder().decode(data);
+    if (raw && (oversized || manyLines(text))) {
+      const preview = windowedCode(data, raw);
+      meta = `${plural(preview.count, "line")} · ${bytes(data.length)} · Plain text`;
+      body = preview.html;
+    } else {
+      const lines = codeLines(text, name);
+      const count = text === "" ? 0 : lines.length;
+      const lang = languageName(name);
+      meta = `${plural(count, "line")} · ${bytes(data.length)}${lang ? ` · ${escape(lang)}` : ""}`;
+      const table = codeTable(lines);
+      if (MARKDOWN.test(name)) {
+        const dir = parentDir(path);
+        toggle = `<div class="seg" role="tablist"><a href="#preview" data-view="preview" aria-current="true">Preview</a><a href="#code" data-view="code">Code</a></div>`;
+        body = `<div data-pane="preview"><div class="md">${markdown(text, linkContext(r, dir))}</div></div><div data-pane="code" hidden>${table}</div>`;
+      } else body = count ? table : `<p class="note">This file is empty.</p>`;
+    }
   }
   return {
     title: `${pathLabel(path)} at ${r.branch}`,

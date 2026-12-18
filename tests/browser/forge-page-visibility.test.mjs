@@ -101,6 +101,50 @@ test('every generated repository response rechecks visibility and forbids browse
   assert.equal(await head.text(), '');
 });
 
+test('single raw byte ranges respect the selected source, exact bytes and both visibility checks', async t => {
+  const { state, values, chrome, request } = await fixture(t);
+  const source = await navigationSource(SCOPE, chrome);
+  const path = `/forge/demo/raw/${BLOB}/note.txt?fg_source=${source}`;
+  const raw = Buffer.from('a雪\r\nb\0z');
+  values.set(rawKey(SCOPE, BLOB), { value: Uint8Array.from(raw).buffer, metadata: { b: 1 } });
+  const read = range => request(path, { headers: { range } });
+  for (const [range, start, end] of [['bytes=1-3', 1, 3], ['bytes=2-2', 2, 2], ['bytes=5-', 5, 8],
+    ['bytes=-2', 7, 8], ['bytes=7-999', 7, 8], ['bytes=-99', 0, 8]]) {
+    const probes = state.probes;
+    const res = await read(range);
+    assert.equal(res.status, 206, range);
+    assert.equal(res.headers.get('content-range'), `bytes ${start}-${end}/9`);
+    assert.equal(res.headers.get('x-frankengit-source'), source);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.match(res.headers.get('content-security-policy'), /sandbox/);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), raw.subarray(start, end + 1));
+    assert.equal(state.probes - probes, 2);
+  }
+  for (const range of ['bytes=9-', 'bytes=-0', 'bytes=99999999999999999999-']) {
+    const res = await read(range);
+    assert.equal(res.status, 416);
+    assert.equal(res.headers.get('content-range'), 'bytes */9');
+    assert.equal(await res.text(), '');
+  }
+  for (const range of ['bytes=5-3', 'bytes=0-1,4-5', 'items=1-2', 'bytes=-']) {
+    const res = await read(range);
+    assert.equal(res.status, 200);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), raw);
+  }
+  assert.equal((await request(path, { headers: { range: 'bytes=1-3', 'if-range': '"other"' } })).status, 200);
+  const head = await request(path, { method: 'HEAD', headers: { range: 'bytes=1-3' } });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  chrome.snapshot = 'moved';
+  const reads = state.reads;
+  assert.equal((await read('bytes=0-1')).status, 409);
+  assert.equal(state.reads - reads, 1);
+  delete chrome.snapshot;
+  const denied = await result(await request('/forge/absent/'));
+  state.onContentRead = () => { state.visibility = 'private'; };
+  assert.deepEqual(await result(await read('bytes=0-1')), denied);
+});
+
 test('file searches and page continuations require the displayed source and current visibility', async t => {
   const { chrome, request, state, values } = await fixture(t);
   chrome.snapshot = 'first-snapshot';

@@ -598,6 +598,83 @@ test("ordinary Git names cannot select inherited highlighting or language entrie
   expect(languages(entries)).toEqual([{ name: "Rust", color: "#dea584", share: 1 }]);
 });
 
+describe("windowed file previews", () => {
+  function render(text: string, path = "doc.txt", mode = "100644") {
+    const r = repo([A]);
+    const data = bytes(text);
+    const entry = { path, mode, type: "blob" as const, oid: B, size: data.length };
+    r.raw.add(B);
+    return { r, entry, data, html: blob(r, entry, data).html };
+  }
+
+  test("LF windows cover the exact bytes and do not turn a terminal newline into another row", () => {
+    const part = "雪\r\n\n".repeat(250);
+    for (const tail of ["last", "last\n", "\n"]) {
+      const { html, data } = render(part.repeat(9) + tail);
+      const spans = JSON.parse(html.match(/data-windows="([^"]+)"/)![1]!) as [number, number][];
+      const starts = Array.from({ length: 10 }, (_, i): [number, number] => [1 + 500 * i, bytes(part).length * i]);
+      expect(spans).toEqual([...starts, [4502, data.length]]);
+      expect(html.match(/<tr id="L/g)).toHaveLength(500);
+      expect(html).toContain('id="L500"');
+      expect(html).not.toContain('id="L501"');
+      expect(html).toContain("雪");
+      expect(html).toContain(`data-raw="/forge/demo/raw/${B}/doc.txt"`);
+      expect(html).toContain("4,501 lines");
+    }
+  });
+
+  test("byte budget isolates very long lines and permits the next line without splitting a code point", () => {
+    const boundary = "a".repeat(128 * 1024 - 1) + "\n";
+    const rest = "b\n".repeat(4000);
+    const exact = render(boundary + rest);
+    expect(exact.html).toContain('data-windows="[[1,0],[2,131072],[502,132072]');
+    expect(exact.html).toContain('id="L1"');
+    expect(exact.html).not.toContain('id="L2"');
+    const together = render(boundary.slice(2) + rest);
+    expect(together.html).toContain('data-windows="[[1,0],[3,131072],[503,132072]');
+    expect(together.html).toContain('id="L2"');
+    const long = "雪".repeat(500_001) + "\n";
+    const { html, data } = render("first\n" + long + "end");
+    expect(html).toContain(`data-windows="[[1,0],[2,6],[3,${data.length - 3}],[4,${data.length}]]"`);
+    expect(html).toContain("first");
+    expect(html).not.toContain("雪");
+    expect(render(long).html).toContain("Line too long");
+    expect(render(long).html).toContain(">Raw</a>");
+  });
+
+  test("upgrading reuses small pages and drops old file and directory previews that could need windows", () => {
+    const legacy = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+    const dir = { path: "docs", type: "tree", mode: "040000", size: -1, oid: C } as const;
+    for (const size of [4000, 4001]) {
+      const { r, entry } = render("\n".repeat(size), "docs/README.txt");
+      r.children.set(dir.path, [entry]);
+      r.last.set(entry.path, A);
+      const sources = pageSources(r);
+      const file = legacy("source-breadcrumbs-v1", B, size, r.name, r.branch, true, A, null, null);
+      const directory = legacy("directory-v2", r.name, r.branch, C, entry.path, size, null, A, [A]);
+      expect(sources.blob(entry) === file).toBe(size === 4000);
+      expect(sources.directory(dir, entry) === directory).toBe(size === 4000);
+    }
+  });
+
+  test("dense Markdown and README previews stay bounded while ordinary text and special file types retain their views", () => {
+    const many = "<tag>&\n".repeat(5000);
+    const { html, r, entry } = render(many, "README.md");
+    expect(html).toContain("&lt;tag&gt;&amp;");
+    expect(html).not.toContain('data-view="preview"');
+    const preview = home(r, { readme: { entry, text: many }, issues: { open: 0, closed: 0 },
+      milestones: 0, pulls: { open: 0, closed: 0 }, generatedAt: "2026-01-01T00:00:00Z" }).html;
+    expect(preview).not.toContain("&lt;tag&gt;");
+    expect(preview).toContain("Open the file");
+    expect(render("# Hello\n", "README.md").html).toContain('data-view="preview"');
+    expect(render("\n".repeat(4000)).html.match(/<tr id="L/g)).toHaveLength(4000);
+    expect(render("\n".repeat(4001)).html.match(/<tr id="L/g)).toHaveLength(500);
+    expect(render("\0" + many).html).toContain("Binary file");
+    expect(render(many, "picture.png").html).toContain('class="raw-img"');
+    expect(render(many, "link", "120000").html).toContain("Symbolic link");
+  });
+});
+
 describe("Git symlinks in generated pages", () => {
   const file = (path: string, mode = "120000"): TreeEntry => ({ path, type: "blob", mode, oid: C, size: 8 });
   const dir: TreeEntry = { path: "docs", type: "tree", mode: "040000", size: -1, oid: B };

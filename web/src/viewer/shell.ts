@@ -220,6 +220,16 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .path a{color:var(--sky)}.path b{color:var(--text)}.path .sep{color:var(--faint);padding:0 2px}
 .code{width:100%;border-collapse:collapse;font:12.5px/20px var(--mono);tab-size:4;font-variant-ligatures:none}
 .codewrap{overflow-x:auto}
+.blobhead:has(+ [data-windows]){position:static}
+.code-nav{position:sticky;top:56px;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);background:var(--panel)}
+.code-nav label{margin-left:auto}.code-nav input{width:7.5em;padding:4px 6px;margin-left:4px;border:1px solid var(--line-2);border-radius:6px;color:var(--text);background:var(--ink)}
+.code-nav button:disabled{opacity:.5;cursor:default}.code-nav [role=status]:not(:empty){flex-basis:100%}
+.code-nav [role=status]:empty{display:none}
+@media(max-width:540px){
+  .code-nav{display:grid;grid-template-columns:auto 1fr auto}
+  .code-nav [data-range]{text-align:center}.code-nav label{grid-column:1/3}
+  .code-nav [role=status]{grid-column:1/-1}
+}
 .code td{padding:0;vertical-align:top}
 .code .ln{width:1%;min-width:56px;padding:0 12px 0 16px;text-align:right;color:var(--faint);user-select:none;-webkit-user-select:none;white-space:nowrap}
 .code .ln a{color:inherit;display:block}.code .ln a:hover{color:var(--soft);text-decoration:none}
@@ -407,9 +417,132 @@ const rel=t=>{const s=(now-t)/1e3;if(s<0)return null;const u=[[60,'second'],[60,
 for(const e of $$('time[data-rel]')){const r=rel(Date.parse(e.dateTime));if(r)e.textContent=r}
 for(const b of $$('[data-copy]'))b.addEventListener('click',async()=>{const t=b.dataset.copy||b.parentElement.querySelector('code,input')?.[b.parentElement.querySelector('input')?'value':'innerText']||'';try{await navigator.clipboard.writeText(t);if(b.dataset.done)return;b.dataset.done='1';const o=b.innerHTML;b.textContent='Copied';setTimeout(()=>{b.innerHTML=o;delete b.dataset.done},1200)}catch{}});
 for(const v of $$('[data-view]'))v.addEventListener('click',e=>{e.preventDefault();const box=v.closest('.box');for(const a of $$('[data-view]',box))a.toggleAttribute('aria-current',a===v);for(const p of $$('[data-pane]',box))p.hidden=p.dataset.pane!==v.dataset.view});
-if(/^#L\\d/.test(location.hash))$('[data-view=code]')?.click();
 const code=$('table.code');
-if(code){const rows=$$('tr',code);const mark=scroll=>{for(const r of rows)r.classList.remove('hl');const m=location.hash.match(/^#L(\\d+)(?:-L?(\\d+))?$/);if(!m)return;let a=+m[1],b=+(m[2]||m[1]);if(a>b)[a,b]=[b,a];for(let i=a;i<=b&&i<=rows.length;i++)rows[i-1]?.classList.add('hl');if(scroll!==false)rows[a-1]?.scrollIntoView({block:'center'})};let anchor=0;code.addEventListener('click',e=>{const a=e.target.closest('.ln a');if(!a)return;e.preventDefault();const n=+a.dataset.n;if(e.shiftKey&&anchor){history.replaceState(null,'','#L'+Math.min(anchor,n)+'-L'+Math.max(anchor,n))}else{anchor=n;history.replaceState(null,'','#L'+n)}mark(false)});addEventListener('hashchange',()=>mark());mark()}
+if(code){
+  const reader=code.closest('[data-windows]');
+  const spans=reader?JSON.parse(reader.dataset.windows):null;
+  const source=$('dialog.finder')?.dataset.source;
+  const total=spans?spans.at(-1)[0]-1:code.rows.length;
+  const notice=reader&&$('[data-notice]',reader);
+  let current=0,anchor=0,active;
+  const number=n=>n.toLocaleString('en-US');
+  const update=()=>{
+    if(!reader)return;
+    $('[data-prev]',reader).disabled=current===0;
+    $('[data-next]',reader).disabled=current+2===spans.length;
+    $('[data-range]',reader).textContent='Lines '+number(spans[current][0])+'–'+number(spans[current+1][0]-1)+' of '+number(total);
+  };
+  // The generator cut these byte ranges on line boundaries. Decode no more
+  // than one window and never interpret file contents as HTML.
+  const load=async(index,signal)=>{
+    const [first,start]=spans[index], [next,end]=spans[index+1];
+    const limit=Number(reader.dataset.limit);
+    if(end-start>limit&&next===first+1)return ['Line too long to display. Open Raw to read it.'];
+    if(!source||end<=start||end-start>limit)throw Error();
+    const res=await fetch(reader.dataset.raw+'?fg_source='+encodeURIComponent(source),{
+      headers:{Range:'bytes='+start+'-'+(end-1)},signal,cache:'no-store',redirect:'error',mode:'same-origin'
+    });
+    if(res.status!==206||res.headers.get('x-frankengit-source')!==source||
+       res.headers.get('content-range')!=='bytes '+start+'-'+(end-1)+'/'+spans.at(-1)[1]){
+      await res.body?.cancel();
+      if(res.status===409)return null;
+      throw Error();
+    }
+    const bytes=await res.arrayBuffer();
+    if(bytes.byteLength!==end-start)throw Error();
+    // Only a BOM at byte zero is the file signature.
+    const text=new TextDecoder('utf-8',{ignoreBOM:start!==0}).decode(bytes).replaceAll('\\r\\n','\\n');
+    const lines=(text.endsWith('\\n')?text.slice(0,-1):text).split('\\n');
+    if(lines.length!==next-first)throw Error();
+    return lines;
+  };
+  const selection=()=>{
+    const m=location.hash.match(/^#L([1-9]\\d*)(?:-L?([1-9]\\d*))?$/);
+    if(!m)return [0,0];
+    const a=+m[1],b=+(m[2]||a);
+    return a>b?[b,a]:[a,b];
+  };
+  const show=async(scroll=true,focus)=>{
+    active?.abort();
+    if(notice)notice.replaceChildren();
+    const [a,b]=selection();
+    if(a)$('[data-view=code]')?.click();
+    const target=focus??a;
+    if(reader&&a>total){notice.textContent='This file ends at line '+number(total)+'.';return}
+    if(reader){
+      let lo=0,hi=spans.length-1;
+      while(lo+1<hi){const mid=(lo+hi)>>1;if(spans[mid][0]<=target)lo=mid;else hi=mid}
+      if(lo!==current){
+        active=new AbortController();
+        const {signal}=active;
+        notice.textContent='Loading lines…';
+        try{
+          const lines=await load(lo,signal);
+          if(signal.aborted)return;
+          if(!lines){
+            const latest=new URL(location.href);latest.search='';
+            const link=document.createElement('a');
+            link.href=latest.href;link.textContent='Open latest file';
+            // A direct, unpinned fragment can already have this exact URL.
+            if(!location.search)link.addEventListener('click',e=>{e.preventDefault();location.reload()});
+            notice.textContent='The repository changed. ';notice.append(link);return;
+          }
+          const body=document.createElement('tbody');
+          lines.forEach((text,i)=>{
+            const n=spans[lo][0]+i;
+            const row=body.insertRow();row.id='L'+n;
+            const link=document.createElement('a');
+            link.href='#L'+n;link.dataset.n=n;link.textContent=n;
+            const label=row.insertCell();label.className='ln';label.append(link);
+            const cell=row.insertCell();cell.className='lc';cell.textContent=text||' ';
+          });
+          code.tBodies[0].replaceWith(body);
+          code.parentElement.scrollLeft=0;
+          current=lo;update();notice.replaceChildren();
+        }catch{
+          if(signal.aborted)return;
+          const retry=document.createElement('button');
+          retry.type='button';retry.className='btn small';retry.textContent='Retry';
+          retry.addEventListener('click',()=>show(scroll,focus));
+          notice.textContent='Could not load those lines. ';notice.append(retry);return;
+        }
+      }
+    }
+    const start=spans?spans[current][0]:1;
+    for(let i=0;i<code.rows.length;i++)code.rows[i].classList.toggle('hl',start+i>=a&&start+i<=b);
+    if(scroll&&target)code.rows[target-start]?.scrollIntoView({block:'center'});
+  };
+  const select=(a,b,scroll,focus)=>{
+    const url=new URL(location.href);
+    if(reader&&source)url.searchParams.set('fg_source',source);
+    url.hash='L'+a+(b>a?'-L'+b:'');
+    history.replaceState(null,'',url);show(scroll,focus);
+  };
+  code.addEventListener('click',e=>{
+    const link=e.target.closest('.ln a');if(!link)return;
+    e.preventDefault();
+    const n=+link.dataset.n;
+    if(e.shiftKey&&anchor)select(Math.min(anchor,n),Math.max(anchor,n),false,n);
+    else{anchor=n;select(n,n,false)}
+  });
+  if(reader){
+    const input=$('[data-line]',reader);
+    const go=()=>{if(input.reportValidity()){const n=input.valueAsNumber;select(n,n,true)}};
+    const step=index=>{
+      const n=spans[index][0], [a,b]=selection();
+      if(b>a&&b>=n&&a<spans[index+1][0])select(a,b,true,Math.max(a,n));
+      else select(n,n,true);
+    };
+    $('[data-prev]',reader).addEventListener('click',()=>step(current-1));
+    $('[data-next]',reader).addEventListener('click',()=>step(current+1));
+    $('[data-go]',reader).addEventListener('click',go);
+    input.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+    addEventListener('pagehide',()=>active?.abort());
+    addEventListener('pageshow',e=>{if(e.persisted)show()});
+    update();
+  }
+  addEventListener('hashchange',()=>show());show();
+}
 const dlg=$('dialog.finder');
 if(dlg){const input=$('input',dlg),list=$('ol',dlg),{base,branch,source}=dlg.dataset;
 const pin='?fg_source='+encodeURIComponent(source);

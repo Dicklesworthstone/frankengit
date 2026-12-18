@@ -180,6 +180,37 @@ The first regeneration with [renderer version 9](src/viewer/generate.ts)
 refreshes old fragments. Later runs reuse unchanged fragments and bind
 the links when the Worker serves them.
 
+### Reading a file in sections
+
+Open a long file and enter a line number, then press **Enter** or **Go**.
+**Previous** and **Next** move a section at a time. Click a line number
+and Shift-click another to select a range. Copy the resulting URL to
+share it. A link ending in `#L499-L503` opens at the first line of the
+selection and highlights the part in view. **Next** keeps the selection
+while you read the remaining lines. Without JavaScript you can
+read the first section and use **Raw** or **Download** for the whole file.
+
+The [file renderer](src/viewer/pages.ts) switches to plain text sections
+when a text blob exceeds 4,000 lines or 1,500,000 bytes and has a raw copy.
+The generator stores raw copies up to 10 MiB. A dense README links to its
+file page instead of expanding the entire document in a directory listing.
+
+- Each section holds up to 500 lines and normally fits in 128 KiB. A longer
+  line gets a section of its own. Above 1,500,000 bytes for that one line,
+  the viewer directs you to **Raw** and lets you continue to the next line.
+- An LF ends a line. An empty line counts, and a final LF adds no extra
+  row. The viewer displays CRLF as one line ending and keeps the original
+  byte offsets for later requests.
+- The [Worker](src/viewer/route.ts) still reads and checks the entire stored
+  blob before returning a single byte range. This saves browser transfer
+  and rendering work. Storage reads can still cost a full blob per jump.
+  A normal download gets the complete payload.
+- The [browser](src/viewer/shell.ts) checks the source, byte interval,
+  total size, response length and line count before replacing the rows.
+  A new jump cancels the previous request. **Retry** keeps the selected
+  source. **Open latest file** after a source change explicitly switches
+  to the current version and carries the requested line number forward.
+
 ### Reading an issue across edits
 
 The generator replays the [issue history](../docs/HTTP_ISSUE_API.md#read-state-and-exact-commentaction-history)
