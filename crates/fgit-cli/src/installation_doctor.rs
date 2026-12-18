@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fgit_identity::entitlement::json_quote;
+use fgit_schema::json as bounded_json;
 
 use crate::bounded_file::{read_private_regular_bytes, read_regular_bytes};
 use crate::http_catalog::{HttpCatalogRecord, MAX_HTTP_CATALOG_BYTES, parse_http_catalog};
@@ -505,12 +506,12 @@ fn check_storage_root_permissions(cfg: &InstallationConfig) -> OperationalDoctor
     {
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode() & 0o7777;
-        if (mode & 0o027) != 0 {
+        if (mode & 0o7027) != 0 {
             return fail_check(
                 "storage_root_permissions",
                 "storage_root_unsafe_mode",
                 format!(
-                    "data_dir {} has unsafe mode {:04o} (expected 0700 or 0750, no group-write or world access)",
+                    "data_dir {} has unsafe mode {:04o} (expected 0700 or 0750, no special bits, group-write, or world access)",
                     data_dir.display(),
                     mode
                 ),
@@ -731,12 +732,12 @@ fn check_credential_file_modes(
         {
             use std::os::unix::fs::MetadataExt;
             let mode = meta.mode() & 0o7777;
-            if (mode & 0o177) != 0 {
+            if (mode & 0o7177) != 0 {
                 return fail_check(
                     "credential_file_modes",
                     "credential_file_unsafe_mode",
                     format!(
-                        "{label} {} has mode {:04o} (expected 0600 or stricter, no execute/group/world bits)",
+                        "{label} {} has mode {:04o} (expected 0600 or stricter, no special/execute/group/world bits)",
                         path.display(),
                         mode
                     ),
@@ -892,6 +893,33 @@ fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCh
             started,
         );
     };
+    let meta = match fs::symlink_metadata(data_dir) {
+        Ok(m) => m,
+        Err(error) => {
+            return fail_check(
+                "data_volume_free_space",
+                "storage_root_missing",
+                format!("cannot inspect data_dir {}: {error}", data_dir.display()),
+                started,
+            );
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return fail_check(
+            "data_volume_free_space",
+            "storage_root_symlink",
+            format!("data_dir {} must not be a symlink", data_dir.display()),
+            started,
+        );
+    }
+    if !meta.is_dir() {
+        return fail_check(
+            "data_volume_free_space",
+            "storage_root_not_directory",
+            format!("data_dir {} must be a directory", data_dir.display()),
+            started,
+        );
+    }
     #[cfg(unix)]
     {
         let stat = match rustix::fs::statvfs(data_dir) {
@@ -987,29 +1015,19 @@ fn check_latest_backup_receipt_age(
             return fail_check("latest_backup_receipt_age", cause, detail, started);
         }
     };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return fail_check(
-            "latest_backup_receipt_age",
-            "backup_receipt_malformed",
-            format!(
-                "backup receipt {} is not valid UTF-8",
-                receipt_path.display()
-            ),
-            started,
-        );
-    };
-    let Some(ts) = parse_json_u64_field(text, "created_at_unix")
-        .or_else(|| parse_json_u64_field(text, "timestamp_unix"))
-    else {
-        return fail_check(
-            "latest_backup_receipt_age",
-            "backup_receipt_malformed",
-            format!(
-                "backup receipt {} is missing integer created_at_unix or timestamp_unix",
-                receipt_path.display()
-            ),
-            started,
-        );
+    let ts = match parse_backup_receipt_timestamp(&bytes) {
+        Ok(ts) => ts,
+        Err(reason) => {
+            return fail_check(
+                "latest_backup_receipt_age",
+                "backup_receipt_malformed",
+                format!(
+                    "backup receipt {} failed strict JSON timestamp validation ({reason})",
+                    receipt_path.display()
+                ),
+                started,
+            );
+        }
     };
     if ts > now_unix_secs.saturating_add(MAX_BACKUP_FUTURE_SKEW_SECS) {
         return fail_check(
@@ -1059,16 +1077,18 @@ fn check_latest_backup_receipt_age(
     }
 }
 
-fn parse_json_u64_field(text: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
+fn parse_backup_receipt_timestamp(bytes: &[u8]) -> Result<u64, &'static str> {
+    let limits = bounded_json::Limits {
+        input: MAX_BACKUP_RECEIPT_BYTES,
+        ..bounded_json::REQUEST_LIMITS
+    };
+    let value = bounded_json::parse_with(bytes, limits)?;
+    let obj = value.object().ok_or("expected_json_object")?;
+    let field = obj
+        .get("created_at_unix")
+        .or_else(|| obj.get("timestamp_unix"))
+        .ok_or("missing_timestamp_field")?;
+    field.unsigned().ok_or("invalid_timestamp_integer")
 }
 
 fn fail_check(

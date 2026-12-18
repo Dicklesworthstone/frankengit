@@ -30,6 +30,7 @@ use fgit_forge::{ExpectedVersion, PrincipalTokenNumber};
 use fgit_identity::entitlement::json_quote;
 use fgit_node::smart_http::server::HttpRepositoryRoute;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, generate_principal_token};
+use fgit_schema::json as bounded_json;
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId,
 };
@@ -453,10 +454,37 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
         &options.backup_receipt_file.to_string_lossy(),
         "backup-receipt-file",
     )?;
+    if let Some(manifest) = &options.artifact_manifest_file {
+        reject_control_or_quote(&manifest.to_string_lossy(), "artifact-manifest")?;
+    }
+    if let Some(pubkey) = &options.artifact_manifest_pubkey {
+        reject_control_or_quote(&pubkey.to_string_lossy(), "artifact-pubkey")?;
+    }
+    if let Some(bin) = &options.binary_path {
+        reject_control_or_quote(&bin.to_string_lossy(), "binary-path")?;
+    }
 
+    if let Ok(meta) = fs::symlink_metadata(&options.storage_root)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "refusing non-directory or symlink storage_root {}",
+            options.storage_root.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&options.config_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "refusing non-directory or symlink config_dir {}",
+            options.config_dir.display()
+        ));
+    }
     let setup_token_file = options.config_dir.join("setup-token.json");
     let setup_key_file = options.config_dir.join(".setup-token.key");
-    if setup_token_file.exists() || setup_key_file.exists() {
+    if fs::symlink_metadata(&setup_token_file).is_ok()
+        || fs::symlink_metadata(&setup_key_file).is_ok()
+    {
         return Err(format!(
             "setup token state already exists in {}; refusing to overwrite an initialized installation",
             options.config_dir.display()
@@ -926,36 +954,61 @@ impl SetupTokenRecord {
     }
 
     fn decode(text: &str) -> Result<(Self, [u8; 32]), String> {
-        let schema = json_string_field(text, "schema")?;
-        if schema != "frankengit-setup-token-v1" {
+        const ALLOWED_KEYS: [&str; 14] = [
+            "schema",
+            "state",
+            "tenant_id",
+            "repository_id",
+            "incarnation_id",
+            "object_format",
+            "route",
+            "repo_root",
+            "token_sha256",
+            "issued_at_unix",
+            "expires_at_unix",
+            "claimed_at_unix",
+            "claimed_principal",
+            "integrity_mac",
+        ];
+        let parsed = bounded_json::parse(text.as_bytes())
+            .map_err(|reason| format!("invalid setup token JSON ({reason})"))?;
+        let obj = parsed
+            .object()
+            .ok_or_else(|| "setup token record must be a JSON object".to_owned())?;
+        for key in obj.keys() {
+            if !ALLOWED_KEYS.contains(&key.as_str()) {
+                return Err(format!("unexpected field {key:?} in setup token record"));
+            }
+        }
+        if json_req_str(obj, "schema")? != "frankengit-setup-token-v1" {
             return Err("unexpected setup token schema".to_owned());
         }
-        let state = SetupTokenState::parse(&json_string_field(text, "state")?)?;
-        let tenant_id = TenantId::from_hex(&json_string_field(text, "tenant_id")?)
+        let state = SetupTokenState::parse(json_req_str(obj, "state")?)?;
+        let tenant_id = TenantId::from_hex(json_req_str(obj, "tenant_id")?)
             .map_err(|_| "invalid tenant_id in setup token".to_owned())?;
-        let repository_id = RepositoryId::from_hex(&json_string_field(text, "repository_id")?)
+        let repository_id = RepositoryId::from_hex(json_req_str(obj, "repository_id")?)
             .map_err(|_| "invalid repository_id in setup token".to_owned())?;
         let incarnation_id =
-            RepositoryIncarnationId::from_hex(&json_string_field(text, "incarnation_id")?)
+            RepositoryIncarnationId::from_hex(json_req_str(obj, "incarnation_id")?)
                 .map_err(|_| "invalid incarnation_id in setup token".to_owned())?;
-        let object_format = match json_string_field(text, "object_format")?.as_str() {
+        let object_format = match json_req_str(obj, "object_format")? {
             "sha1" => GitHashAlgorithm::Sha1,
             "sha256" => GitHashAlgorithm::Sha256,
             _ => return Err("invalid object_format in setup token".to_owned()),
         };
-        let route = json_string_field(text, "route")?;
-        let repo_root = PathBuf::from(json_string_field(text, "repo_root")?);
-        let token_sha256 = parse_hex_32(&json_string_field(text, "token_sha256")?)?;
-        let issued_at_unix = json_u64_field(text, "issued_at_unix")?;
-        let expires_at_unix = json_u64_field(text, "expires_at_unix")?;
-        let claimed_at_unix = json_opt_u64_field(text, "claimed_at_unix")?;
-        let claimed_principal = json_opt_string_field(text, "claimed_principal")?
+        let route = json_req_str(obj, "route")?.to_owned();
+        let repo_root = PathBuf::from(json_req_str(obj, "repo_root")?);
+        let token_sha256 = parse_hex_32(json_req_str(obj, "token_sha256")?)?;
+        let issued_at_unix = json_req_u64(obj, "issued_at_unix")?;
+        let expires_at_unix = json_req_u64(obj, "expires_at_unix")?;
+        let claimed_at_unix = json_opt_u64(obj, "claimed_at_unix")?;
+        let claimed_principal = json_opt_str(obj, "claimed_principal")?
             .map(|hex| {
-                PrincipalId::from_hex(&hex)
+                PrincipalId::from_hex(hex)
                     .map_err(|_| "invalid claimed_principal in setup token".to_owned())
             })
             .transpose()?;
-        let integrity_mac = parse_hex_32(&json_string_field(text, "integrity_mac")?)?;
+        let integrity_mac = parse_hex_32(json_req_str(obj, "integrity_mac")?)?;
         Ok((
             Self {
                 state,
@@ -973,6 +1026,46 @@ impl SetupTokenRecord {
             },
             integrity_mac,
         ))
+    }
+}
+
+fn json_req_str<'a>(obj: &'a bounded_json::Object, key: &str) -> Result<&'a str, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("missing field {key:?} in setup token record"))?
+        .text()
+        .ok_or_else(|| format!("expected string for {key:?}"))
+}
+
+fn json_req_u64(obj: &bounded_json::Object, key: &str) -> Result<u64, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("missing field {key:?} in setup token record"))?
+        .unsigned()
+        .ok_or_else(|| format!("expected unsigned integer for {key:?}"))
+}
+
+fn json_opt_u64(obj: &bounded_json::Object, key: &str) -> Result<Option<u64>, String> {
+    match obj
+        .get(key)
+        .ok_or_else(|| format!("missing field {key:?} in setup token record"))?
+    {
+        bounded_json::Value::Null => Ok(None),
+        other => other
+            .unsigned()
+            .map(Some)
+            .ok_or_else(|| format!("expected null or unsigned integer for {key:?}")),
+    }
+}
+
+fn json_opt_str<'a>(obj: &'a bounded_json::Object, key: &str) -> Result<Option<&'a str>, String> {
+    match obj
+        .get(key)
+        .ok_or_else(|| format!("missing field {key:?} in setup token record"))?
+    {
+        bounded_json::Value::Null => Ok(None),
+        other => other
+            .text()
+            .map(Some)
+            .ok_or_else(|| format!("expected null or string for {key:?}")),
     }
 }
 
@@ -1009,8 +1102,34 @@ impl Drop for ClaimLockGuard {
 }
 
 fn ensure_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
-    fs::create_dir_all(path)
-        .map_err(|error| format!("cannot create directory {}: {error}", path.display()))?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink directory {}", path.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("expected directory at {}", path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)
+                .map_err(|err| format!("cannot create directory {}: {err}", path.display()))?;
+            let created = fs::symlink_metadata(path)
+                .map_err(|err| format!("cannot inspect directory {}: {err}", path.display()))?;
+            if created.file_type().is_symlink() || !created.is_dir() {
+                return Err(format!(
+                    "refusing non-directory or symlink at {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect directory {}: {error}",
+                path.display()
+            ));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1064,75 +1183,6 @@ fn abs_path_from_arg(raw: &str, name: &str) -> Result<PathBuf, String> {
             .map(|cwd| cwd.join(path))
             .map_err(|error| format!("cannot resolve {name}: {error}"))
     }
-}
-
-fn json_field_value<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
-    let needle = format!("\"{key}\"");
-    let pos = text
-        .find(&needle)
-        .ok_or_else(|| format!("missing field {key:?} in setup token record"))?;
-    let after_key = text[pos + needle.len()..].trim_start();
-    let after_colon = after_key
-        .strip_prefix(':')
-        .ok_or_else(|| format!("malformed field {key:?}"))?
-        .trim_start();
-    Ok(after_colon)
-}
-
-fn json_string_field(text: &str, key: &str) -> Result<String, String> {
-    let rest = json_field_value(text, key)?;
-    let rest = rest
-        .strip_prefix('"')
-        .ok_or_else(|| format!("expected string for {key:?}"))?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Ok(out),
-            '\\' => {
-                let escaped = chars
-                    .next()
-                    .ok_or_else(|| format!("unterminated escape in {key:?}"))?;
-                match escaped {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    _ => return Err(format!("unsupported escape in {key:?}")),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    Err(format!("unterminated string for {key:?}"))
-}
-
-fn json_opt_string_field(text: &str, key: &str) -> Result<Option<String>, String> {
-    let rest = json_field_value(text, key)?;
-    if rest.starts_with("null") {
-        return Ok(None);
-    }
-    json_string_field(text, key).map(Some)
-}
-
-fn json_u64_field(text: &str, key: &str) -> Result<u64, String> {
-    let rest = json_field_value(text, key)?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return Err(format!("expected integer for {key:?}"));
-    }
-    digits
-        .parse::<u64>()
-        .map_err(|_| format!("invalid integer for {key:?}"))
-}
-
-fn json_opt_u64_field(text: &str, key: &str) -> Result<Option<u64>, String> {
-    let rest = json_field_value(text, key)?;
-    if rest.starts_with("null") {
-        return Ok(None);
-    }
-    json_u64_field(text, key).map(Some)
 }
 
 fn current_unix_seconds() -> u64 {

@@ -565,3 +565,234 @@ fn shipping_single_node_catalog_template_parses_through_real_validator() {
     assert_eq!(records[0].route, "/default/initial.git");
     assert!(records[0].services.receive());
 }
+
+#[test]
+fn doctor_and_setup_reject_malformed_json_special_mode_bits_symlinks_and_conf_injection() {
+    let verifier = SupportEntitlementVerifier::pinned();
+    let scratch = Scratch::new("hardening");
+    let (config_dir, data_dir, _bin_file, creds_file, backup_receipt) =
+        build_healthy_installation(&scratch);
+
+    // 1. Trailing JSON garbage on backup receipt must refuse as backup_receipt_malformed.
+    fs::write(
+        &backup_receipt,
+        format!(
+            "{{\"created_at_unix\":{}}} trailing-garbage\n",
+            BASE_NOW - 10
+        ),
+    )
+    .unwrap();
+    let malformed = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let malformed_check = malformed
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(malformed_check.status, DoctorCheckStatus::Fail);
+    assert_eq!(
+        malformed_check.refusal_cause,
+        Some("backup_receipt_malformed")
+    );
+
+    // 2. Spoofed embedded JSON key inside a string value must NOT mask a stale real timestamp.
+    fs::write(
+        &backup_receipt,
+        format!(
+            "{{\"note\":\"fake \\\"created_at_unix\\\": {}\",\"created_at_unix\":{}}}\n",
+            BASE_NOW - 5,
+            BASE_NOW - 100_000
+        ),
+    )
+    .unwrap();
+    let spoofed = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let spoofed_check = spoofed
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(spoofed_check.status, DoctorCheckStatus::Fail);
+    assert_eq!(spoofed_check.refusal_cause, Some("backup_receipt_stale"));
+    assert_eq!(spoofed_check.backup_age_secs, Some(100_000));
+
+    // Permitted twin: valid RFC 8259 JSON with timestamp_unix passes.
+    fs::write(
+        &backup_receipt,
+        format!("{{\"timestamp_unix\":{}}}\n", BASE_NOW - 30),
+    )
+    .unwrap();
+    let ok_receipt = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let ok_check = ok_receipt
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(ok_check.status, DoctorCheckStatus::Pass);
+    assert_eq!(ok_check.backup_age_secs, Some(30));
+
+    // 3. Special permission bits (sticky 0o1600 / 0o1700) must refuse on credential files and data_dir.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o1600)).unwrap();
+        let sticky_cred = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+        let cred_check = sticky_cred
+            .operational_check("credential_file_modes")
+            .unwrap();
+        assert_eq!(cred_check.status, DoctorCheckStatus::Fail);
+        assert_eq!(
+            cred_check.refusal_cause,
+            Some("credential_file_unsafe_mode")
+        );
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o1700)).unwrap();
+        let sticky_dir = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+        let dir_check = sticky_dir
+            .operational_check("storage_root_permissions")
+            .unwrap();
+        assert_eq!(dir_check.status, DoctorCheckStatus::Fail);
+        assert_eq!(dir_check.refusal_cause, Some("storage_root_unsafe_mode"));
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 4. Symlink data_dir must fail BOTH storage_root_permissions AND data_volume_free_space.
+        let real_moved = scratch.0.join("var-lib-real-moved");
+        fs::rename(&data_dir, &real_moved).unwrap();
+        std::os::unix::fs::symlink(&real_moved, &data_dir).unwrap();
+        let sym_report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+        assert_eq!(
+            sym_report
+                .operational_check("storage_root_permissions")
+                .unwrap()
+                .refusal_cause,
+            Some("storage_root_symlink")
+        );
+        assert_eq!(
+            sym_report
+                .operational_check("data_volume_free_space")
+                .unwrap()
+                .refusal_cause,
+            Some("storage_root_symlink")
+        );
+        fs::remove_file(&data_dir).unwrap();
+        fs::rename(&real_moved, &data_dir).unwrap();
+    }
+
+    // 5. setup_claim refuses trailing garbage appended to an otherwise MAC-valid setup-token.json.
+    {
+        let token_scratch = Scratch::new("setup-json-strict");
+        let init = setup_init(&SetupInitOptions {
+            storage_root: token_scratch.0.join("data"),
+            config_dir: token_scratch.0.join("etc"),
+            tenant: None,
+            repository: None,
+            route: "/org/strict.git".into(),
+            object_format: GitHashAlgorithm::Sha1,
+            ttl_secs: 600,
+            listen_address: "127.0.0.1:8080".parse().unwrap(),
+            stop_file: token_scratch.0.join("run/stop"),
+            backup_receipt_file: token_scratch.0.join("backups/latest.json"),
+            min_free_bytes: 1024,
+            max_backup_age_secs: 90_000,
+            artifact_manifest_file: None,
+            artifact_manifest_pubkey: None,
+            binary_path: None,
+            now_unix: BASE_NOW,
+        })
+        .unwrap();
+        let raw = fs::read_to_string(&init.setup_token_file).unwrap();
+        fs::write(&init.setup_token_file, format!("{raw} trailing\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&init.setup_token_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = setup_claim(
+            &init.config_dir,
+            &init.setup_token,
+            "claim-trailing",
+            None,
+            "op",
+            BASE_NOW + 10,
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, "setup_token_tampered");
+    }
+
+    // 6. setup_init refuses newline injection in optional installation.conf paths, dangling
+    //    setup-token.json symlink, and symlink storage_root BEFORE mutating anything.
+    {
+        let inj_scratch = Scratch::new("setup-init-guards");
+        let err = setup_init(&SetupInitOptions {
+            storage_root: inj_scratch.0.join("data"),
+            config_dir: inj_scratch.0.join("etc"),
+            tenant: None,
+            repository: None,
+            route: "/org/inj.git".into(),
+            object_format: GitHashAlgorithm::Sha1,
+            ttl_secs: 600,
+            listen_address: "127.0.0.1:8080".parse().unwrap(),
+            stop_file: inj_scratch.0.join("run/stop"),
+            backup_receipt_file: inj_scratch.0.join("backups/latest.json"),
+            min_free_bytes: 1024,
+            max_backup_age_secs: 90_000,
+            artifact_manifest_file: None,
+            artifact_manifest_pubkey: None,
+            binary_path: Some(PathBuf::from("/usr/local/bin/fg\nexpected_uid = 0")),
+            now_unix: BASE_NOW,
+        })
+        .unwrap_err();
+        assert!(err.contains("binary-path"), "unexpected err: {err}");
+        assert!(!inj_scratch.0.join("etc").exists());
+
+        #[cfg(unix)]
+        {
+            let dangling_cfg = inj_scratch.0.join("dangling-etc");
+            fs::create_dir_all(&dangling_cfg).unwrap();
+            std::os::unix::fs::symlink(
+                inj_scratch.0.join("nonexistent-token"),
+                dangling_cfg.join("setup-token.json"),
+            )
+            .unwrap();
+            let err = setup_init(&SetupInitOptions {
+                storage_root: inj_scratch.0.join("dangling-data"),
+                config_dir: dangling_cfg,
+                tenant: None,
+                repository: None,
+                route: "/org/dangling.git".into(),
+                object_format: GitHashAlgorithm::Sha1,
+                ttl_secs: 600,
+                listen_address: "127.0.0.1:8080".parse().unwrap(),
+                stop_file: inj_scratch.0.join("run/stop"),
+                backup_receipt_file: inj_scratch.0.join("backups/latest.json"),
+                min_free_bytes: 1024,
+                max_backup_age_secs: 90_000,
+                artifact_manifest_file: None,
+                artifact_manifest_pubkey: None,
+                binary_path: None,
+                now_unix: BASE_NOW,
+            })
+            .unwrap_err();
+            assert!(err.contains("already exists"), "unexpected err: {err}");
+            assert!(!inj_scratch.0.join("dangling-data").exists());
+
+            let sym_target = inj_scratch.0.join("sym-target");
+            fs::create_dir_all(&sym_target).unwrap();
+            let sym_storage = inj_scratch.0.join("sym-storage");
+            std::os::unix::fs::symlink(&sym_target, &sym_storage).unwrap();
+            let err = setup_init(&SetupInitOptions {
+                storage_root: sym_storage,
+                config_dir: inj_scratch.0.join("sym-etc"),
+                tenant: None,
+                repository: None,
+                route: "/org/sym.git".into(),
+                object_format: GitHashAlgorithm::Sha1,
+                ttl_secs: 600,
+                listen_address: "127.0.0.1:8080".parse().unwrap(),
+                stop_file: inj_scratch.0.join("run/stop"),
+                backup_receipt_file: inj_scratch.0.join("backups/latest.json"),
+                min_free_bytes: 1024,
+                max_backup_age_secs: 90_000,
+                artifact_manifest_file: None,
+                artifact_manifest_pubkey: None,
+                binary_path: None,
+                now_unix: BASE_NOW,
+            })
+            .unwrap_err();
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+        }
+    }
+}
