@@ -1539,6 +1539,30 @@ fn graph_views_enforce_private_access_ownership_precondition_and_collaborator_re
         .expect("admit private access");
     assert!(matches!(t_vis.outcome, DecisionOutcome::Committed { .. }));
 
+    let (_, t_bob_acct) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "gv-access-bob-acct"),
+            &AccountCommand {
+                number: AccountNumber::try_new(2).expect("acct 2"),
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: BOB,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "gv-private-bob".to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create collaborator account");
+    assert!(matches!(
+        t_bob_acct.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
     let (_, t_bob) = node
         .runtime()
         .block_on(node.admit_repository_access_durable_in(
