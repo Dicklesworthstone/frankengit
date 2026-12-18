@@ -99,6 +99,8 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
         "security_program.sh",
         "search_generation_campaign.sh",
         "distributed_fault_matrix.sh",
+        "cross_tenant_structural.sh",
+        "cross_tenant_timing.sh",
     ):
         shutil.copy2(REPO_ROOT / "scripts" / "e2e" / name, e2e_dir / name)
     os.chmod(e2e_dir / "run_all.sh", 0o755)
@@ -629,7 +631,14 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             subprocess.run([runner, "--profile", "single-node", "--out", out],
                            check=True, capture_output=True, text=True)
             terminal = json.loads((out / "receipt.ndjson").read_text().splitlines()[-1])
-            for sid in ("build_reuse_campaign", "security_program", campaign, "distributed_fault_matrix"):
+            for sid in (
+                "build_reuse_campaign",
+                "security_program",
+                campaign,
+                "distributed_fault_matrix",
+                "cross_tenant_structural",
+                "cross_tenant_timing",
+            ):
                 self.assertEqual(terminal["discovered"].count(sid), 1)
                 self.assertIn(sid, terminal["filtered"])
                 self.assertNotIn(sid, terminal["started"])
@@ -656,6 +665,34 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             missing = subprocess.run([runner, "--list"], capture_output=True, text=True)
             self.assertEqual(missing.returncode, 2)
             self.assertIn(f"{campaign}.sh", missing.stderr)
+
+    def test_cross_tenant_campaigns_are_discovered_once_and_excluded_from_single_node(self) -> None:
+        e2e = REPO_ROOT / "scripts/e2e"
+        default = subprocess.run([e2e / "run_all.sh", "--list"], check=True,
+                                 capture_output=True, text=True)
+        cross_profile = subprocess.run(
+            [e2e / "run_all.sh", "--list", "--profile", "cross_tenant"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        for campaign in ("cross_tenant_structural", "cross_tenant_timing"):
+            expected_line = f"{campaign}\t{e2e}/{campaign}.sh"
+            self.assertEqual(default.stdout.splitlines().count(expected_line), 1)
+            self.assertEqual(cross_profile.stdout.splitlines().count(expected_line), 1)
+        with tempfile.TemporaryDirectory(prefix="fg-ct-discovery-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            fixture = root / "scripts/e2e"
+            runner = fixture / "run_all.sh"
+            selected = subprocess.run([runner, "--list", "--profile", "single-node"],
+                                      check=True, capture_output=True, text=True)
+            self.assertNotIn("cross_tenant_structural", selected.stdout)
+            self.assertNotIn("cross_tenant_timing", selected.stdout)
+            (fixture / "cross_tenant_structural.sh").chmod(0o644)
+            missing = subprocess.run([runner, "--list"], capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("cross_tenant_structural.sh", missing.stderr)
 
     def test_closed_owner_campaigns_are_discovered_once(self) -> None:
         e2e = REPO_ROOT / "scripts/e2e"

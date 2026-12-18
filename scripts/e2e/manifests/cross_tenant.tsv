@@ -1,0 +1,27 @@
+# FG-071 expected-suite manifest -- profile: cross_tenant
+#
+# Columns and semantics match manifests/harness.tsv (FG-091): declares the two
+# cross-tenant isolation and existence-oracle campaign scripts required by
+# frankengit-fg071-cross-tenant-oracle-nrpg (normative invariant 17). Sibling
+# root campaigns in the `outside-suites` area are listed as `optional` so
+# `run_all.sh --profile cross_tenant` enforces exact set equality with zero
+# missing and zero unregistered entries while running only the two required
+# FG-071 campaigns. Both remain explicitly excluded from the single-node,
+# single-tenant profile (`registries/release_profiles.tsv`).
+#
+# columns, tab-separated:
+#   suite_id           the id run_all derives from the script path
+#   owning_bead        the capability bead that owns the suite
+#   gate               the gate/profile this entry belongs to
+#   script_path        repository-relative path
+#   targets            supported target classes, or "any"
+#   classification     required | optional
+#   proof_class        what a pass establishes, in claim-lattice terms
+#   expected_terminal  the terminal status a pass must carry
+#
+build_reuse_campaign	frankengit-fg040b-reuse-campaign-ox7	g2	scripts/e2e/build_reuse_campaign.sh	linux	optional	mechanism	pass
+cross_tenant_structural	frankengit-fg071-cross-tenant-oracle-nrpg	g6	scripts/e2e/cross_tenant_structural.sh	linux	required	security	pass
+cross_tenant_timing	frankengit-fg071-cross-tenant-oracle-nrpg	g6	scripts/e2e/cross_tenant_timing.sh	linux	required	security	pass
+distributed_fault_matrix	frankengit-fg036b-distributed-faults-3ab	g4	scripts/e2e/distributed_fault_matrix.sh	linux	optional	fault	pass
+search_generation_campaign	frankengit-fg032b-search-evidence-9gd	g3	scripts/e2e/search_generation_campaign.sh	linux	optional	mechanism	pass
+security_program	frankengit-fg066a-attack-matrix-ob21	g5	scripts/e2e/security_program.sh	linux	optional	security	pass

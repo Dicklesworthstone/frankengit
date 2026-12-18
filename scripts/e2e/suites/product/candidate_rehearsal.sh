@@ -177,6 +177,8 @@ for explicit_name in (
     "security_program.sh",
     "search_generation_campaign.sh",
     "distributed_fault_matrix.sh",
+    "cross_tenant_structural.sh",
+    "cross_tenant_timing.sh",
 ):
     dst = iso / "scripts/e2e" / explicit_name
     shutil.copy2(repo_root / "scripts/e2e" / explicit_name, dst)

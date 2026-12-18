@@ -3094,6 +3094,26 @@ fn serve_connection_with_routes_and_metrics(
             }
         }
     }
+    // FG-071 (normative invariant 17): quantize unauthorized refusals in
+    // multi-repository catalog mode to a fixed, stateless timing floor so an
+    // absent route failing in memory (~1 ms) is not trivially distinguishable
+    // from an existing private repository failing after canonical token/access
+    // authority checks (~3-6 ms). Strictly bounded by `admission_deadline`,
+    // carries zero cross-tenant mutable state, never wakes dormant routes, and
+    // adds zero latency to authorized responses.
+    const CATALOG_UNAUTHORIZED_TIMING_FLOOR: Duration = Duration::from_millis(10);
+    if routes.is_some()
+        && matches!(served, Err(Status::Unauthorized))
+        && !writer.started
+        && let Some(remaining_floor) =
+            CATALOG_UNAUTHORIZED_TIMING_FLOOR.checked_sub(req_started.elapsed())
+        && let Ok(budget) = admission_deadline.remaining()
+    {
+        let pad = remaining_floor.min(budget);
+        if !pad.is_zero() {
+            std::thread::sleep(pad);
+        }
+    }
     if let Err(status) = served {
         // Never append a second response after any final response has started.
         // In particular, disconnect/cleanup never proves a mutation rolled back.
