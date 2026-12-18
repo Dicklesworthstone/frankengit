@@ -119,11 +119,16 @@ pub fn load_verifying_key_file(path: &Path) -> Result<(VerifyingKey, String), St
     let bytes = read_regular_bytes(path, MAX_PUBKEY_FILE_BYTES, "release verifying key")?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| "release verifying key file must be valid UTF-8".to_owned())?;
-    let hex_line = text
+    let mut non_comment_lines = text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let hex_line = non_comment_lines
+        .next()
         .ok_or_else(|| "release verifying key file contains no key".to_owned())?;
+    if non_comment_lines.next().is_some() {
+        return Err("release verifying key file must contain exactly one key line".to_owned());
+    }
     let raw = parse_hex_32(hex_line)?;
     Ok((VerifyingKey::from_bytes(raw), hex_lower(&raw)))
 }
@@ -215,7 +220,7 @@ pub fn verify_binary_against_signed_manifest(
             .iter()
             .find(|asset| {
                 let p = asset.path();
-                (p == "fg" || p.ends_with("/fg") || p.starts_with("fg-"))
+                is_binary_asset_candidate(p)
                     && (p.contains(arch_hint)
                         || (arch_hint == "x86_64" && p.contains("amd64"))
                         || (arch_hint == "aarch64" && p.contains("arm64"))
@@ -580,6 +585,18 @@ fn run_verify(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+fn is_binary_asset_candidate(path: &str) -> bool {
+    const NON_BINARY_SUFFIXES: [&str; 14] = [
+        ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".zip", ".sha256", ".sha512", ".sig", ".asc",
+        ".json", ".txt", ".deb", ".rpm", ".msi",
+    ];
+    let name_matches = path == "fg" || path.ends_with("/fg") || path.starts_with("fg-");
+    name_matches
+        && !NON_BINARY_SUFFIXES
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+}
+
 fn parse_commit_oid(raw: &str) -> Result<GitOid, String> {
     let alg = match raw.len() {
         40 => GitHashAlgorithm::Sha1,
@@ -626,9 +643,11 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
     let mut file = opts
         .open(&tmp)
         .map_err(|error| format!("cannot create temp file {}: {error}", tmp.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {error}", tmp.display()));
+    }
     drop(file);
     fs::rename(&tmp, path).map_err(|error| {
         let _ = fs::remove_file(&tmp);

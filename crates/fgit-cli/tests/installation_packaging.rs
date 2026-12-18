@@ -481,13 +481,65 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
             check.refusal_cause,
             Some("listener_non_loopback_without_trusted_proxy")
         );
-        // Passing sub-twin: pairing with a mode-0600 trusted proxy profile passes.
-        let proxy_file = scratch.write_file("etc-frankengit/trusted-proxy.conf", b"v1\n", 0o600);
+        // Failing twin 5b: pairing with malformed trusted proxy profile (`v1`) must fail via real
+        // HttpTrustedProxyProfile::load rather than accepting arbitrary mode-0600 bytes.
+        let bad_proxy_file =
+            scratch.write_file("etc-frankengit/bad-trusted-proxy.conf", b"v1\n", 0o600);
         fs::write(
             &env_path,
             format!(
                 "{}\nFG_TRUSTED_PROXY_PROFILE={}\n",
-                original.replace("127.0.0.1:8080", "0.0.0.0:8080"),
+                original.replace("127.0.0.1:8080", "10.1.2.3:8080"),
+                bad_proxy_file.display()
+            ),
+        )
+        .unwrap();
+        let bad_proxy_report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+        let bad_proxy_check = bad_proxy_report
+            .operational_check("listener_bind_profile")
+            .unwrap();
+        assert_eq!(bad_proxy_check.status, DoctorCheckStatus::Fail);
+        assert_eq!(
+            bad_proxy_check.refusal_cause,
+            Some("trusted_proxy_profile_invalid")
+        );
+
+        // Failing twin 5c: valid trusted proxy profile whose `bind=` differs from listen address
+        // must fail with trusted_proxy_bind_mismatch (same check as fg serve-http).
+        let proxy_file = scratch.write_file(
+            "etc-frankengit/trusted-proxy.conf",
+            b"frankengit-trusted-proxy-profile-v1\n\
+              mode=isolation_only\n\
+              bind=10.1.2.3:8080\n\
+              allow_cidr=10.1.0.0/16\n\
+              forwarded_headers=proto_and_host\n",
+            0o600,
+        );
+        fs::write(
+            &env_path,
+            format!(
+                "{}\nFG_TRUSTED_PROXY_PROFILE={}\n",
+                original.replace("127.0.0.1:8080", "10.1.2.4:8080"),
+                proxy_file.display()
+            ),
+        )
+        .unwrap();
+        let mismatch_report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+        let mismatch_check = mismatch_report
+            .operational_check("listener_bind_profile")
+            .unwrap();
+        assert_eq!(mismatch_check.status, DoctorCheckStatus::Fail);
+        assert_eq!(
+            mismatch_check.refusal_cause,
+            Some("trusted_proxy_bind_mismatch")
+        );
+
+        // Passing sub-twin: private bind matching a real validated mode-0600 trusted proxy profile passes.
+        fs::write(
+            &env_path,
+            format!(
+                "{}\nFG_TRUSTED_PROXY_PROFILE={}\n",
+                original.replace("127.0.0.1:8080", "10.1.2.3:8080"),
                 proxy_file.display()
             ),
         )
@@ -795,4 +847,61 @@ fn doctor_and_setup_reject_malformed_json_special_mode_bits_symlinks_and_conf_in
             assert!(err.contains("symlink"), "unexpected err: {err}");
         }
     }
+}
+
+#[test]
+fn release_rc_manifest_rejects_multi_line_pubkey_and_skips_archive_assets() {
+    let scratch = Scratch::new("rc-manifest-hardening");
+    let key_file = write_test_release_key(&scratch, "rc.key", &"55".repeat(32));
+    let arch = std::env::consts::ARCH;
+    let bin_file = scratch.write_file("dist/fg", b"real-fg-binary-payload", 0o755);
+    let tarball_file = scratch.write_file("dist/tarball", b"not-the-binary-tarball", 0o644);
+    let checksum_file = scratch.write_file("dist/checksum", b"deadbeef  fg\n", 0o644);
+    let manifest_file = scratch.0.join("release/manifest.signed");
+    let pubkey_file = scratch.0.join("release/rc.pub");
+
+    // Sign a manifest where non-binary archive/checksum assets sort BEFORE the real `fg` binary.
+    let code = run_release(&[
+        "rc-manifest".into(),
+        "sign".into(),
+        "--key-file".into(),
+        key_file.display().to_string(),
+        "--source-commit".into(),
+        TEST_COMMIT_SHA1.into(),
+        "--target".into(),
+        format!("{arch}-unknown-linux-gnu"),
+        "--toolchain".into(),
+        "nightly-2026-08-31".into(),
+        "--output".into(),
+        manifest_file.display().to_string(),
+        "--pubkey-output".into(),
+        pubkey_file.display().to_string(),
+        "--asset".into(),
+        format!("fg-0.1.0-linux-{arch}.tar.gz={}", tarball_file.display()),
+        "--asset".into(),
+        format!("fg-0.1.0-linux-{arch}.sha256={}", checksum_file.display()),
+        "--asset".into(),
+        format!("fg-linux-{arch}={}", bin_file.display()),
+    ])
+    .unwrap();
+    assert_eq!(code, 0);
+
+    // Auto-selection (expected_asset_path = None) must skip .tar.gz/.sha256 and verify fg-linux-<arch>.
+    let verified =
+        verify_binary_against_signed_manifest(&manifest_file, &pubkey_file, &bin_file, None)
+            .expect("must select binary asset over lexicographically earlier tarball/checksum");
+    assert_eq!(verified.manifest_asset_path, format!("fg-linux-{arch}"));
+    assert_eq!(verified.asset_count, 3);
+
+    // Multi-line verifying key file must refuse as release_pubkey_invalid (not silently ignore line 2).
+    let valid_pub = fs::read_to_string(&pubkey_file).unwrap();
+    let extra_key_file = scratch.write_file(
+        "release/rc-multi.pub",
+        format!("{valid_pub}{}\n", "ab".repeat(32)).as_bytes(),
+        0o644,
+    );
+    let err =
+        verify_binary_against_signed_manifest(&manifest_file, &extra_key_file, &bin_file, None)
+            .unwrap_err();
+    assert_eq!(err.cause, "release_pubkey_invalid");
 }

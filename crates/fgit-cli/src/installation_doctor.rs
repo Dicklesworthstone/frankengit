@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fgit_identity::entitlement::json_quote;
+use fgit_node::HttpTrustedProxyProfile;
 use fgit_schema::json as bounded_json;
 
 use crate::bounded_file::{read_private_regular_bytes, read_regular_bytes};
@@ -833,6 +834,44 @@ fn check_listener_bind_profile(
             );
         }
     };
+    if let Some(profile_path) = proxy_path {
+        let profile = match HttpTrustedProxyProfile::load(&profile_path) {
+            Ok(profile) => profile,
+            Err(error) => {
+                return fail_check(
+                    "listener_bind_profile",
+                    "trusted_proxy_profile_invalid",
+                    format!("{}: {error}", profile_path.display()),
+                    started,
+                );
+            }
+        };
+        if let Err(error) = profile.check_requested_bind(addr) {
+            return fail_check(
+                "listener_bind_profile",
+                "trusted_proxy_bind_mismatch",
+                format!("{}: {error}", profile_path.display()),
+                started,
+            );
+        }
+        return OperationalDoctorCheck {
+            id: "listener_bind_profile",
+            status: DoctorCheckStatus::Pass,
+            refusal_cause: None,
+            elapsed_ms: elapsed_ms(started),
+            detail: format!(
+                "listener {addr} verified against trusted proxy profile {} ({})",
+                profile_path.display(),
+                profile.mode().as_str()
+            ),
+            artifact_sha256: None,
+            backup_age_secs: None,
+            available_free_bytes: None,
+            total_volume_bytes: None,
+            binary_version: None,
+        };
+    }
+
     if addr.ip().is_loopback() {
         return OperationalDoctorCheck {
             id: "listener_bind_profile",
@@ -848,39 +887,12 @@ fn check_listener_bind_profile(
         };
     }
 
-    let Some(profile_path) = proxy_path else {
-        return fail_check(
-            "listener_bind_profile",
-            "listener_non_loopback_without_trusted_proxy",
-            format!(
-                "non-loopback bind {addr} is refused without a mode-0600 trusted_proxy_profile"
-            ),
-            started,
-        );
-    };
-    match read_private_regular_bytes(&profile_path, MAX_ENV_FILE_BYTES, "trusted_proxy_profile") {
-        Ok(_) => OperationalDoctorCheck {
-            id: "listener_bind_profile",
-            status: DoctorCheckStatus::Pass,
-            refusal_cause: None,
-            elapsed_ms: elapsed_ms(started),
-            detail: format!(
-                "non-loopback listener {addr} paired with mode-0600 trusted proxy profile {}",
-                profile_path.display()
-            ),
-            artifact_sha256: None,
-            backup_age_secs: None,
-            available_free_bytes: None,
-            total_volume_bytes: None,
-            binary_version: None,
-        },
-        Err(detail) => fail_check(
-            "listener_bind_profile",
-            "trusted_proxy_profile_invalid",
-            detail,
-            started,
-        ),
-    }
+    fail_check(
+        "listener_bind_profile",
+        "listener_non_loopback_without_trusted_proxy",
+        format!("non-loopback bind {addr} is refused without a mode-0600 trusted_proxy_profile"),
+        started,
+    )
 }
 
 fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCheck {
