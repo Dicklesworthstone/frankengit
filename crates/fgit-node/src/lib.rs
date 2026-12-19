@@ -366,10 +366,13 @@ pub use upload_visibility::{
 };
 pub mod graph_views;
 pub use graph_views::{
-    DEFAULT_GRAPH_VIEW_MAX_EDGES, DEFAULT_GRAPH_VIEW_MAX_NODES, GRAPH_VIEW_SCHEMA, GraphRankEntry,
-    GraphRationalEntry, GraphViewAnalysis, GraphViewEdge, GraphViewKind, GraphViewNode,
-    GraphViewRefusal, GraphViewReport, GraphViewRequest, GraphWitnessSummary,
-    HARD_GRAPH_VIEW_MAX_EDGES, HARD_GRAPH_VIEW_MAX_NODES, MIN_RISK_SUPPORT_COMMITS,
+    CoordinationJoinMatch, CoordinationJoinReport, DEFAULT_GRAPH_VIEW_MAX_EDGES,
+    DEFAULT_GRAPH_VIEW_MAX_NODES, GRAPH_VIEW_SCHEMA, GraphRankEntry, GraphRationalEntry,
+    GraphViewAnalysis, GraphViewEdge, GraphViewKind, GraphViewNode, GraphViewRefusal,
+    GraphViewReport, GraphViewRequest, GraphWitnessSummary, HARD_GRAPH_VIEW_MAX_EDGES,
+    HARD_GRAPH_VIEW_MAX_NODES, JoinBudgets, JoinEngineMode, JoinTelemetryReceipt,
+    MIN_RISK_SUPPORT_COMMITS, ProvenancePolynomial, ProvenanceWitnessId, TriePredicateFilter,
+    evaluate_graph_007_coordination_joins,
 };
 pub mod notification_delivery;
 pub mod org_impact;

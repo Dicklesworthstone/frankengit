@@ -62,12 +62,16 @@ use fgit_forge::event::workflow_check::{WorkflowCheckConclusion, WorkflowCheckId
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, parse_annotated_tag, parse_commit, parse_tree,
 };
-pub use fgit_graph::GraphLimits;
+pub use fgit_graph::{
+    GraphLimits, JoinBudgets, JoinEngineMode, JoinTelemetryReceipt, LeapfrogRefusal,
+    ProvenancePolynomial, ProvenanceWitnessId, TriePredicateFilter,
+};
 use fgit_graph::{
-    BuilderProfileId, ComplexityTerm, GraphAlgorithm, GraphAuthorityClass, GraphBuilder,
-    GraphDecision, GraphDecisionWitness, GraphEdge, GraphGenerationBody, GraphGenerationId,
-    GraphNodeId, GraphRefusal, GraphSchemaId, GraphSnapshot, GraphSourceStamp, GraphViewId,
-    GraphViewPolicy, HitsConfig, PageRankConfig, RationalScore,
+    AllowAllPredicate, AnnotatedRow, BuilderProfileId, ComplexityTerm, ConjunctiveQuery,
+    GraphAlgorithm, GraphAuthorityClass, GraphBuilder, GraphDecision, GraphDecisionWitness,
+    GraphEdge, GraphGenerationBody, GraphGenerationId, GraphNodeId, GraphRefusal, GraphSchemaId,
+    GraphSnapshot, GraphSourceStamp, GraphViewId, GraphViewPolicy, HitsConfig, PageRankConfig,
+    QueryRelation, RationalScore, execute_conjunctive_join,
 };
 use fgit_object_fabric::fabric::ManifestLimits;
 use fgit_raptorq::{MAX_PROTECTED_WIRE_BYTES, ProtectedMicrosegment};
@@ -385,6 +389,12 @@ pub struct GraphViewRequest {
     /// into `GRAPH-007` (`agent-coordination`). Inspected strictly read-only
     /// under pre-traversal principal authorization and finite budgets.
     pub agent_journal_dirs: Vec<PathBuf>,
+    /// Multi-way conjunctive join engine (`Leapfrog` default vs explicit
+    /// `PairwiseReference` comparison/rollback oracle, `frankengit-ltnen`).
+    pub join_engine: JoinEngineMode,
+    /// Pre-allocation seek, output-tuple, and wall-ms budgets for `GRAPH-007`
+    /// cyclic coordination joins (`frankengit-ltnen`).
+    pub join_budgets: JoinBudgets,
 }
 
 impl GraphViewRequest {
@@ -403,6 +413,8 @@ impl GraphViewRequest {
             changed_paths: Vec::new(),
             agent_task_dirs: Vec::new(),
             agent_journal_dirs: Vec::new(),
+            join_engine: JoinEngineMode::Leapfrog,
+            join_budgets: JoinBudgets::default_budgets(),
         }
     }
 
@@ -415,6 +427,18 @@ impl GraphViewRequest {
     #[must_use]
     pub fn with_agent_journal_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.agent_journal_dirs = dirs;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_join_engine(mut self, join_engine: JoinEngineMode) -> Self {
+        self.join_engine = join_engine;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_join_budgets(mut self, join_budgets: JoinBudgets) -> Self {
+        self.join_budgets = join_budgets;
         self
     }
 
@@ -658,7 +682,9 @@ pub enum GraphViewAnalysis {
         strongly_connected_components: usize,
     },
     /// `GRAPH-007`: agent coordination, intent runs, task leases, effect records,
-    /// deadlock cycles, and bottleneck centrality.
+    /// deadlock cycles, worst-case optimal Leapfrog cyclic coordination joins
+    /// with why-provenance semiring witnesses (`frankengit-ltnen`), and
+    /// bottleneck centrality.
     AgentCoordination {
         active_credentials: usize,
         revoked_credentials: usize,
@@ -673,6 +699,7 @@ pub enum GraphViewAnalysis {
         topological_order: Vec<GraphNodeId>,
         bottleneck_betweenness: Vec<GraphRationalEntry>,
         authority_ranks: Vec<GraphRankEntry>,
+        coordination_joins: CoordinationJoinReport,
     },
     /// `GRAPH-008`: segment placement failure domains, SPOFs, and redundancy min-cut.
     PlacementRepair {
@@ -1094,6 +1121,7 @@ impl OneNode {
                     &selected,
                     basis,
                     query,
+                    head_generation,
                     &ref_visible,
                     stamp_rcr_id,
                     forge_root,
@@ -1679,6 +1707,7 @@ impl OneNode {
         selected: &crate::MaterializedAdmission,
         basis: &PublicationBasis,
         query: &GraphViewRequest,
+        head_generation: u64,
         ref_visible: &(impl Fn(&RefName) -> bool + Sync),
         stamp_rcr_id: RepositoryCommitId,
         forge_root: Digest,
@@ -2031,6 +2060,17 @@ impl OneNode {
                 .collect()
         };
 
+        let coordination_joins = evaluate_graph_007_coordination_joins(
+            &nodes,
+            &edges,
+            head_generation,
+            snapshot.generation_id(),
+            query.join_engine,
+            query.join_budgets,
+            &AllowAllPredicate,
+            &cancelled,
+        )?;
+
         Ok((
             snapshot,
             nodes,
@@ -2049,6 +2089,7 @@ impl OneNode {
                 topological_order,
                 bottleneck_betweenness,
                 authority_ranks,
+                coordination_joins,
             },
             witnesses,
         ))
@@ -3384,6 +3425,7 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
             topological_order,
             bottleneck_betweenness,
             authority_ranks,
+            coordination_joins,
         } => {
             let _ = write!(
                 out,
@@ -3411,6 +3453,8 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
             write_rational_list(out, bottleneck_betweenness);
             out.push_str(",\"authority_ranks\":");
             write_rank_list(out, authority_ranks);
+            out.push_str(",\"coordination_joins\":");
+            write_coordination_joins_json(out, coordination_joins);
             out.push('}');
         }
         GraphViewAnalysis::PlacementRepair {
@@ -3466,4 +3510,357 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
             out.push('}');
         }
     }
+}
+
+/// One matched cyclic coordination or deadlock witness emitted by the
+/// Leapfrog Triejoin / Provenance Semiring engine on `GRAPH-007` (`frankengit-ltnen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoordinationJoinMatch {
+    /// Pattern identifier (`"coordination_cycle_6way"` or `"deadlock_triangle_3way"`).
+    pub pattern: &'static str,
+    /// Ordered node IDs participating in this cycle.
+    pub nodes: Vec<GraphNodeId>,
+    /// Human-readable canonical labels corresponding 1:1 with `nodes`.
+    pub labels: Vec<String>,
+    /// Commutative why-provenance polynomial witnessing the contributing edges,
+    /// effective `min_auth_epoch`, and `GraphGenerationId`.
+    pub provenance: ProvenancePolynomial,
+}
+
+/// Result of running AGM-optimal Leapfrog Triejoin (or explicit
+/// `PairwiseReference` oracle) over `GRAPH-007` pre-authorized coordination entities.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoordinationJoinReport {
+    pub join_engine: JoinEngineMode,
+    pub matches: Vec<CoordinationJoinMatch>,
+    pub telemetry: JoinTelemetryReceipt,
+}
+
+fn graph_generation_tag_u64(gen_id: GraphGenerationId) -> u64 {
+    let bytes = gen_id.as_internal_object_id().digest().as_bytes();
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+fn edge_witness_id(domain: &[u8], from: u32, to: u32, relation: &str) -> ProvenanceWitnessId {
+    let mut hasher = Sha256Hasher::new();
+    DigestHasher::update(&mut hasher, domain);
+    DigestHasher::update(&mut hasher, &from.to_be_bytes());
+    DigestHasher::update(&mut hasher, &to.to_be_bytes());
+    DigestHasher::update(&mut hasher, relation.as_bytes());
+    let b = hasher.finish();
+    ProvenanceWitnessId::new(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn map_leapfrog_refusal(err: LeapfrogRefusal) -> GraphViewRefusal {
+    match err {
+        LeapfrogRefusal::InvalidQuery(msg) => GraphViewRefusal::InvalidRequest(msg),
+        LeapfrogRefusal::GraphQueryBudgetExceeded {
+            metric,
+            observed,
+            limit,
+        } => GraphViewRefusal::ResourceLimit {
+            resource: metric,
+            observed,
+            limit,
+        },
+        LeapfrogRefusal::Cancelled => GraphViewRefusal::Cancelled,
+    }
+}
+
+/// Evaluates `GRAPH-007` cyclic agent coordination patterns (6-way
+/// `Principal -> Task -> Lease <- IntentRun -> Effect -> Ref <- PR <- Principal`
+/// cycle and 3-way directed deadlock triangles `a -> b -> c -> a`) using
+/// Leapfrog Triejoin (or `PairwiseReference` oracle) with commutative
+/// why-provenance semiring tags (`frankengit-ltnen`).
+///
+/// Precondition: `nodes` and `edges` are ALREADY pre-traversal filtered by
+/// canonical repository/principal authorization and hidden-ref visibility.
+pub fn evaluate_graph_007_coordination_joins(
+    nodes: &[GraphViewNode],
+    edges: &[GraphViewEdge],
+    auth_epoch: u64,
+    generation_id: GraphGenerationId,
+    mode: JoinEngineMode,
+    budgets: JoinBudgets,
+    residual_filter: &dyn TriePredicateFilter,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<CoordinationJoinReport, GraphViewRefusal> {
+    let gen_tag = graph_generation_tag_u64(generation_id);
+    let node_by_u32: BTreeMap<u32, (&str, &str)> = nodes
+        .iter()
+        .filter_map(|n| u32::try_from(n.id.get()).ok().map(|id| (id, (n.kind.as_str(), n.label.as_str()))))
+        .collect();
+
+    let mut all_edges_rows: Vec<AnnotatedRow> = Vec::with_capacity(edges.len());
+    let mut sponsors_task_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut active_lease_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut holds_lease_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut binds_effect_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut effect_ref_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut pr_ref_rows: Vec<AnnotatedRow> = Vec::new();
+    let mut opened_pr_rows: Vec<AnnotatedRow> = Vec::new();
+
+    for e in edges {
+        let (Ok(u), Ok(v)) = (u32::try_from(e.from.get()), u32::try_from(e.to.get())) else {
+            continue;
+        };
+        let wid = edge_witness_id(b"fgit-graph007-edge-v1\0", u, v, &e.relation);
+        let prov = ProvenancePolynomial::singleton(wid, auth_epoch, gen_tag);
+        all_edges_rows.push(AnnotatedRow::new(vec![u, v], prov.clone()));
+
+        let from_kind = node_by_u32.get(&u).map(|(k, _)| *k).unwrap_or("");
+        match e.relation.as_str() {
+            "sponsors_task" => sponsors_task_rows.push(AnnotatedRow::new(vec![u, v], prov)),
+            "active_lease" => active_lease_rows.push(AnnotatedRow::new(vec![u, v], prov)),
+            "holds_lease" => holds_lease_rows.push(AnnotatedRow::new(vec![u, v], prov)),
+            "binds_effect" => binds_effect_rows.push(AnnotatedRow::new(vec![u, v], prov)),
+            "targets_ref" if from_kind == "effect" => {
+                effect_ref_rows.push(AnnotatedRow::new(vec![u, v], prov));
+            }
+            "targets_ref" if from_kind == "pull_request" => {
+                pr_ref_rows.push(AnnotatedRow::new(vec![u, v], prov));
+            }
+            "opened_pr" => opened_pr_rows.push(AnnotatedRow::new(vec![u, v], prov)),
+            _ => {}
+        }
+    }
+
+    // Query 1: 6-entity cyclic coordination loop closing through shared Ref:
+    //   var 0 = Principal, 1 = Task, 2 = Lease, 3 = IntentRun, 4 = Effect, 5 = Ref, 6 = PR
+    let cycle6_query = ConjunctiveQuery {
+        num_variables: 7,
+        output_variables: vec![0, 1, 2, 3, 4, 5, 6],
+        relations: vec![
+            QueryRelation {
+                name: "sponsors_task".to_owned(),
+                var_columns: vec![0, 1],
+                rows: sponsors_task_rows,
+            },
+            QueryRelation {
+                name: "active_lease".to_owned(),
+                var_columns: vec![1, 2],
+                rows: active_lease_rows,
+            },
+            QueryRelation {
+                name: "holds_lease".to_owned(),
+                var_columns: vec![3, 2],
+                rows: holds_lease_rows,
+            },
+            QueryRelation {
+                name: "binds_effect".to_owned(),
+                var_columns: vec![3, 4],
+                rows: binds_effect_rows,
+            },
+            QueryRelation {
+                name: "effect_targets_ref".to_owned(),
+                var_columns: vec![4, 5],
+                rows: effect_ref_rows,
+            },
+            QueryRelation {
+                name: "pr_targets_ref".to_owned(),
+                var_columns: vec![6, 5],
+                rows: pr_ref_rows,
+            },
+            QueryRelation {
+                name: "opened_pr".to_owned(),
+                var_columns: vec![0, 6],
+                rows: opened_pr_rows,
+            },
+        ],
+    };
+
+    let res_cycle6 = execute_conjunctive_join(
+        &cycle6_query,
+        mode,
+        budgets,
+        &AllowAllPredicate,
+        residual_filter,
+        is_cancelled,
+    )
+    .map_err(map_leapfrog_refusal)?;
+
+    // Deduct seeks consumed by Query 1 from remaining budget for Query 2.
+    let remaining_seeks = budgets.max_seeks.saturating_sub(res_cycle6.telemetry.seeks);
+    let budgets_tri = JoinBudgets {
+        max_seeks: remaining_seeks,
+        ..budgets
+    };
+
+    // Query 2: Canonical 3-way directed deadlock triangles `E(a,b) ⋈ E(b,c) ⋈ E(c,a)`.
+    let tri_query = ConjunctiveQuery {
+        num_variables: 3,
+        output_variables: vec![0, 1, 2],
+        relations: vec![
+            QueryRelation {
+                name: "edge_ab".to_owned(),
+                var_columns: vec![0, 1],
+                rows: all_edges_rows.clone(),
+            },
+            QueryRelation {
+                name: "edge_bc".to_owned(),
+                var_columns: vec![1, 2],
+                rows: all_edges_rows.clone(),
+            },
+            QueryRelation {
+                name: "edge_ca".to_owned(),
+                var_columns: vec![2, 0],
+                rows: all_edges_rows,
+            },
+        ],
+    };
+
+    struct CanonicalTriangleFilter<'a> {
+        inner: &'a dyn TriePredicateFilter,
+    }
+    impl TriePredicateFilter for CanonicalTriangleFilter<'_> {
+        fn permits_tuple(&self, values: &[u32], provenance: &ProvenancePolynomial) -> bool {
+            values.len() == 3
+                && values[0] < values[1]
+                && values[0] < values[2]
+                && values[1] != values[2]
+                && self.inner.permits_tuple(values, provenance)
+        }
+    }
+
+    let tri_filter = CanonicalTriangleFilter {
+        inner: residual_filter,
+    };
+    let res_tri = execute_conjunctive_join(
+        &tri_query,
+        mode,
+        budgets_tri,
+        &AllowAllPredicate,
+        &tri_filter,
+        is_cancelled,
+    )
+    .map_err(map_leapfrog_refusal)?;
+
+    let resolve_labels = |tuple: &[u32]| -> (Vec<GraphNodeId>, Vec<String>) {
+        let mut ids = Vec::with_capacity(tuple.len());
+        let mut labels = Vec::with_capacity(tuple.len());
+        for &raw in tuple {
+            ids.push(GraphNodeId::new(u64::from(raw)));
+            let label = node_by_u32
+                .get(&raw)
+                .map(|(_, l)| (*l).to_owned())
+                .unwrap_or_else(|| format!("node:{raw}"));
+            labels.push(label);
+        }
+        (ids, labels)
+    };
+
+    let mut matches: Vec<CoordinationJoinMatch> =
+        Vec::with_capacity(res_cycle6.tuples.len() + res_tri.tuples.len());
+    for (tuple, prov) in res_cycle6.tuples {
+        let (ids, labels) = resolve_labels(&tuple);
+        matches.push(CoordinationJoinMatch {
+            pattern: "coordination_cycle_6way",
+            nodes: ids,
+            labels,
+            provenance: prov,
+        });
+    }
+    for (tuple, prov) in res_tri.tuples {
+        let (ids, labels) = resolve_labels(&tuple);
+        matches.push(CoordinationJoinMatch {
+            pattern: "deadlock_triangle_3way",
+            nodes: ids,
+            labels,
+            provenance: prov,
+        });
+    }
+
+    let why_witness_count = matches
+        .iter()
+        .map(|m| m.provenance.distinct_witness_count())
+        .sum();
+    let telemetry = JoinTelemetryReceipt {
+        join_engine: mode,
+        seeks: res_cycle6
+            .telemetry
+            .seeks
+            .saturating_add(res_tri.telemetry.seeks),
+        output_tuples: matches.len(),
+        why_witness_count,
+        elapsed_us: res_cycle6
+            .telemetry
+            .elapsed_us
+            .saturating_add(res_tri.telemetry.elapsed_us),
+        variable_order: res_cycle6.telemetry.variable_order,
+        fallback_activated: res_cycle6.telemetry.fallback_activated
+            || res_tri.telemetry.fallback_activated,
+    };
+
+    Ok(CoordinationJoinReport {
+        join_engine: mode,
+        matches,
+        telemetry,
+    })
+}
+
+impl OneNode {
+    /// Executes `GRAPH-007` with an explicit caller-provided residual
+    /// [`TriePredicateFilter`] (e.g., certified `fgit-policy` predicates from
+    /// `A13` at layer `L4`, keeping `fgit-graph` strictly acyclic at `L2`).
+    pub async fn query_graph_007_coordination_joins_with_filter_in(
+        &self,
+        request: &NodeRequestContext,
+        query: &GraphViewRequest,
+        residual_filter: &dyn TriePredicateFilter,
+    ) -> Result<CoordinationJoinReport, GraphViewRefusal> {
+        if query.view != GraphViewKind::AgentCoordination {
+            return Err(GraphViewRefusal::InvalidRequest(
+                "query_graph_007_coordination_joins_with_filter_in requires GraphViewKind::AgentCoordination",
+            ));
+        }
+        let report = self.read_graph_view_in(request, query).await?;
+        let cancelled = || check_live(request).is_err();
+        evaluate_graph_007_coordination_joins(
+            &report.nodes,
+            &report.edges,
+            report.head_generation,
+            report.graph_generation_id,
+            query.join_engine,
+            query.join_budgets,
+            residual_filter,
+            &cancelled,
+        )
+    }
+}
+
+fn write_coordination_joins_json(out: &mut String, report: &CoordinationJoinReport) {
+    let _ = write!(
+        out,
+        "{{\"join_engine\":{},\"match_count\":{},\"seeks\":{},\"why_witness_count\":{},\"fallback_activated\":{},\"matches\":[",
+        json_quote(report.join_engine.as_str()),
+        report.matches.len(),
+        report.telemetry.seeks,
+        report.telemetry.why_witness_count,
+        report.telemetry.fallback_activated,
+    );
+    for (idx, m) in report.matches.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"pattern\":{},\"nodes\":", json_quote(m.pattern));
+        write_node_id_list(out, &m.nodes);
+        out.push_str(",\"labels\":[");
+        for (lidx, lbl) in m.labels.iter().enumerate() {
+            if lidx > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_quote(lbl));
+        }
+        let _ = write!(
+            out,
+            "],\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            m.provenance.effective_min_auth_epoch(),
+            m.provenance.distinct_witness_count(),
+        );
+    }
+    out.push_str("]}");
 }

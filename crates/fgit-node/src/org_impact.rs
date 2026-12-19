@@ -59,6 +59,11 @@ pub use fgit_graph::org_impact::{
 };
 pub use fgit_graph::{
     ArchitectureAdvisoryFence, BuilderProfileId, GraphAuthorityClass, GraphGenerationId,
+    JoinBudgets, JoinEngineMode, JoinTelemetryReceipt, LeapfrogRefusal, ProvenancePolynomial,
+    ProvenanceWitnessId, TriePredicateFilter,
+};
+use fgit_graph::{
+    AllowAllPredicate, AnnotatedRow, ConjunctiveQuery, QueryRelation, execute_conjunctive_join,
 };
 use fgit_object_fabric::ArtifactPayloadKind;
 use fgit_object_fabric::provenance::{EvidenceClass, ProvenanceGraph, ProvenanceNode};
@@ -162,6 +167,8 @@ pub enum NodeOrgImpactRefusal {
     InvalidCheckpointBundle(String),
     /// Underlying [`OrgImpactEngine`] refusal (including fail-closed invalidations).
     Engine(OrgImpactRefusal),
+    /// Multi-way cyclic dependency join refused (budget exhaustion or cancellation).
+    JoinRefused(LeapfrogRefusal),
 }
 
 impl fmt::Display for NodeOrgImpactRefusal {
@@ -183,6 +190,7 @@ impl fmt::Display for NodeOrgImpactRefusal {
                 write!(f, "invalid org-impact checkpoint bundle: {msg}")
             }
             Self::Engine(err) => write!(f, "{err}"),
+            Self::JoinRefused(err) => write!(f, "org-impact cyclic join refused: {err}"),
         }
     }
 }
@@ -2251,4 +2259,382 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 
 fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// One directed 3-way cyclic dependency triangle witnessed across authorized
+/// repositories in an [`OrgImpactSnapshot`] (`frankengit-ltnen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrgImpactCycleMatch {
+    /// Canonical ordered nodes `[a, b, c]` forming `a -> b -> c -> a`.
+    pub nodes: Vec<ImpactNodeKey>,
+    /// Commutative why-provenance polynomial binding contributing edge digests,
+    /// effective `policy_epoch`, and source graph generation tag.
+    pub provenance: ProvenancePolynomial,
+}
+
+/// One 4-way diamond fan-out / fan-in dependency hub (`root -> left -> sink`
+/// AND `root -> right -> sink` with `left < right`) witnessed across
+/// authorized repositories (`frankengit-ltnen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrgImpactDiamondMatch {
+    pub root: ImpactNodeKey,
+    pub left: ImpactNodeKey,
+    pub right: ImpactNodeKey,
+    pub sink: ImpactNodeKey,
+    pub provenance: ProvenancePolynomial,
+}
+
+/// Cyclic dependency & diamond fan-in/fan-out join analysis over a
+/// pre-authorized [`OrgImpactSnapshot`] (`frankengit-ltnen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrgImpactCycleReport {
+    pub join_engine: JoinEngineMode,
+    pub cycles_3way: Vec<OrgImpactCycleMatch>,
+    pub diamonds_4way: Vec<OrgImpactDiamondMatch>,
+    pub telemetry: JoinTelemetryReceipt,
+}
+
+fn org_generation_tag_u64(gen_id: GraphGenerationId) -> u64 {
+    let b = gen_id.as_internal_object_id().digest().as_bytes();
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn org_edge_witness_id(from_id: u32, to_id: u32, edge: &ImpactEdge) -> ProvenanceWitnessId {
+    let mut hasher = Sha256Hasher::new();
+    DigestHasher::update(&mut hasher, b"fgit-org-impact-edge-v1\0");
+    DigestHasher::update(&mut hasher, &from_id.to_be_bytes());
+    DigestHasher::update(&mut hasher, &to_id.to_be_bytes());
+    DigestHasher::update(&mut hasher, edge.provenance_digest.bytes().as_bytes());
+    DigestHasher::update(
+        &mut hasher,
+        edge.source_generation
+            .as_internal_object_id()
+            .digest()
+            .as_bytes(),
+    );
+    DigestHasher::update(
+        &mut hasher,
+        edge.target_generation
+            .as_internal_object_id()
+            .digest()
+            .as_bytes(),
+    );
+    let b = hasher.finish();
+    ProvenanceWitnessId::new(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+/// Runs AGM-optimal Leapfrog Triejoin (or explicit `PairwiseReference` oracle)
+/// over an already-assembled [`OrgImpactSnapshot`], strictly enforcing
+/// pre-traversal authorization (`auth.authorized_repos`) BEFORE constructing
+/// any trie slice so unauthorized repositories NEVER enter a trie iterator,
+/// NEVER affect seek counts, and NEVER appear in provenance witnesses.
+pub fn analyze_org_impact_cycles_on_snapshot(
+    snapshot: &OrgImpactSnapshot,
+    auth: &OrgAuthorizationView,
+    join_engine: JoinEngineMode,
+    budgets: JoinBudgets,
+    residual_filter: &dyn TriePredicateFilter,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<OrgImpactCycleReport, NodeOrgImpactRefusal> {
+    // Pre-traversal authorization filter: collect ONLY nodes in `auth.authorized_repos`
+    // in deterministic sorted order into dense `u32` IDs.
+    let mut authorized_nodes: BTreeSet<ImpactNodeKey> = BTreeSet::new();
+    for node in &snapshot.nodes {
+        if auth.authorized_repos.contains(&node.repository_id()) {
+            authorized_nodes.insert(node.clone());
+        }
+    }
+    for edge in &snapshot.edges {
+        if auth.authorized_repos.contains(&edge.from.repository_id())
+            && auth.authorized_repos.contains(&edge.to.repository_id())
+        {
+            authorized_nodes.insert(edge.from.clone());
+            authorized_nodes.insert(edge.to.clone());
+        }
+    }
+
+    let id_to_node: Vec<ImpactNodeKey> = authorized_nodes.into_iter().collect();
+    let mut node_to_id: BTreeMap<&ImpactNodeKey, u32> = BTreeMap::new();
+    for (idx, key) in id_to_node.iter().enumerate() {
+        let dense = u32::try_from(idx).map_err(|_| {
+            NodeOrgImpactRefusal::InvalidInput("org-impact node count exceeds u32".to_owned())
+        })?;
+        node_to_id.insert(key, dense);
+    }
+
+    let policy_epoch = auth.policy_epoch.get();
+    let mut edge_rows: Vec<AnnotatedRow> = Vec::new();
+    for edge in &snapshot.edges {
+        if !auth.authorized_repos.contains(&edge.from.repository_id())
+            || !auth.authorized_repos.contains(&edge.to.repository_id())
+        {
+            continue;
+        }
+        let (Some(&u), Some(&v)) = (node_to_id.get(&edge.from), node_to_id.get(&edge.to)) else {
+            continue;
+        };
+        let wid = org_edge_witness_id(u, v, edge);
+        let gen_tag = org_generation_tag_u64(edge.source_generation);
+        let prov = ProvenancePolynomial::singleton(wid, policy_epoch, gen_tag);
+        edge_rows.push(AnnotatedRow::new(vec![u, v], prov));
+    }
+
+    // 1. Canonical 3-way cyclic dependency triangles: E(a, b) ⋈ E(b, c) ⋈ E(c, a)
+    let tri_query = ConjunctiveQuery {
+        num_variables: 3,
+        output_variables: vec![0, 1, 2],
+        relations: vec![
+            QueryRelation {
+                name: "dep_ab".to_owned(),
+                var_columns: vec![0, 1],
+                rows: edge_rows.clone(),
+            },
+            QueryRelation {
+                name: "dep_bc".to_owned(),
+                var_columns: vec![1, 2],
+                rows: edge_rows.clone(),
+            },
+            QueryRelation {
+                name: "dep_ca".to_owned(),
+                var_columns: vec![2, 0],
+                rows: edge_rows.clone(),
+            },
+        ],
+    };
+
+    struct CanonicalOrgTriangleFilter<'a> {
+        inner: &'a dyn TriePredicateFilter,
+    }
+    impl TriePredicateFilter for CanonicalOrgTriangleFilter<'_> {
+        fn permits_tuple(&self, values: &[u32], provenance: &ProvenancePolynomial) -> bool {
+            values.len() == 3
+                && values[0] < values[1]
+                && values[0] < values[2]
+                && values[1] != values[2]
+                && self.inner.permits_tuple(values, provenance)
+        }
+    }
+
+    let tri_filter = CanonicalOrgTriangleFilter {
+        inner: residual_filter,
+    };
+    let tri_res = execute_conjunctive_join(
+        &tri_query,
+        join_engine,
+        budgets,
+        &AllowAllPredicate,
+        &tri_filter,
+        is_cancelled,
+    )
+    .map_err(NodeOrgImpactRefusal::JoinRefused)?;
+
+    // 2. Canonical 4-way diamond fan-out / fan-in hubs:
+    //    E(root, left) ⋈ E(root, right) ⋈ E(left, sink) ⋈ E(right, sink) with left < right.
+    let remaining_seeks = budgets.max_seeks.saturating_sub(tri_res.telemetry.seeks);
+    let diamond_budgets = JoinBudgets {
+        max_seeks: remaining_seeks,
+        ..budgets
+    };
+    let diamond_query = ConjunctiveQuery {
+        num_variables: 4,
+        output_variables: vec![0, 1, 2, 3],
+        relations: vec![
+            QueryRelation {
+                name: "fanout_left".to_owned(),
+                var_columns: vec![0, 1],
+                rows: edge_rows.clone(),
+            },
+            QueryRelation {
+                name: "fanout_right".to_owned(),
+                var_columns: vec![0, 2],
+                rows: edge_rows.clone(),
+            },
+            QueryRelation {
+                name: "fanin_left".to_owned(),
+                var_columns: vec![1, 3],
+                rows: edge_rows.clone(),
+            },
+            QueryRelation {
+                name: "fanin_right".to_owned(),
+                var_columns: vec![2, 3],
+                rows: edge_rows,
+            },
+        ],
+    };
+
+    struct CanonicalDiamondFilter<'a> {
+        inner: &'a dyn TriePredicateFilter,
+    }
+    impl TriePredicateFilter for CanonicalDiamondFilter<'_> {
+        fn permits_tuple(&self, values: &[u32], provenance: &ProvenancePolynomial) -> bool {
+            values.len() == 4
+                && values[1] < values[2]
+                && values[0] != values[1]
+                && values[0] != values[2]
+                && values[0] != values[3]
+                && values[1] != values[3]
+                && values[2] != values[3]
+                && self.inner.permits_tuple(values, provenance)
+        }
+    }
+
+    let diamond_filter = CanonicalDiamondFilter {
+        inner: residual_filter,
+    };
+    let diamond_res = execute_conjunctive_join(
+        &diamond_query,
+        join_engine,
+        diamond_budgets,
+        &AllowAllPredicate,
+        &diamond_filter,
+        is_cancelled,
+    )
+    .map_err(NodeOrgImpactRefusal::JoinRefused)?;
+
+    let cycles_3way: Vec<OrgImpactCycleMatch> = tri_res
+        .tuples
+        .into_iter()
+        .map(|(vals, provenance)| OrgImpactCycleMatch {
+            nodes: vals
+                .into_iter()
+                .map(|id| id_to_node[id as usize].clone())
+                .collect(),
+            provenance,
+        })
+        .collect();
+
+    let diamonds_4way: Vec<OrgImpactDiamondMatch> = diamond_res
+        .tuples
+        .into_iter()
+        .map(|(vals, provenance)| OrgImpactDiamondMatch {
+            root: id_to_node[vals[0] as usize].clone(),
+            left: id_to_node[vals[1] as usize].clone(),
+            right: id_to_node[vals[2] as usize].clone(),
+            sink: id_to_node[vals[3] as usize].clone(),
+            provenance,
+        })
+        .collect();
+
+    let output_tuples = cycles_3way.len().saturating_add(diamonds_4way.len());
+    let why_witness_count = cycles_3way
+        .iter()
+        .map(|c| c.provenance.distinct_witness_count())
+        .sum::<usize>()
+        .saturating_add(
+            diamonds_4way
+                .iter()
+                .map(|d| d.provenance.distinct_witness_count())
+                .sum::<usize>(),
+        );
+    let telemetry = JoinTelemetryReceipt {
+        join_engine,
+        seeks: tri_res
+            .telemetry
+            .seeks
+            .saturating_add(diamond_res.telemetry.seeks),
+        output_tuples,
+        why_witness_count,
+        elapsed_us: tri_res
+            .telemetry
+            .elapsed_us
+            .saturating_add(diamond_res.telemetry.elapsed_us),
+        variable_order: diamond_res.telemetry.variable_order,
+        fallback_activated: tri_res.telemetry.fallback_activated
+            || diamond_res.telemetry.fallback_activated,
+    };
+
+    Ok(OrgImpactCycleReport {
+        join_engine,
+        cycles_3way,
+        diamonds_4way,
+        telemetry,
+    })
+}
+
+/// Assembles the authenticated live organization snapshot from storage and
+/// executes AGM-optimal Leapfrog (or `PairwiseReference`) cyclic dependency &
+/// diamond impact analysis (`frankengit-ltnen`).
+pub fn analyze_org_impact_cycles_from_storage(
+    config: &NodeOrgImpactConfig,
+    join_engine: JoinEngineMode,
+    budgets: JoinBudgets,
+    residual_filter: &dyn TriePredicateFilter,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<OrgImpactCycleReport, NodeOrgImpactRefusal> {
+    let assembled = assemble_live_org_view(config, None)?;
+    analyze_org_impact_cycles_on_snapshot(
+        &assembled.snapshot,
+        &assembled.auth,
+        join_engine,
+        budgets,
+        residual_filter,
+        is_cancelled,
+    )
+}
+
+/// Executes both the standard [`OrgImpactEngine`] traversal and the
+/// Leapfrog / PairwiseReference cyclic dependency & diamond join analysis over
+/// the exact same authenticated live snapshot in one pass (`frankengit-ltnen`).
+pub fn execute_org_impact_from_storage_with_join_engine(
+    config: &NodeOrgImpactConfig,
+    query: &NodeOrgImpactQuery,
+    join_engine: JoinEngineMode,
+    budgets: JoinBudgets,
+) -> Result<(NodeOrgImpactOutcome, OrgImpactCycleReport), NodeOrgImpactRefusal> {
+    let started = Instant::now();
+    let assembled = assemble_live_org_view(config, None)?;
+    let cycle_report = analyze_org_impact_cycles_on_snapshot(
+        &assembled.snapshot,
+        &assembled.auth,
+        join_engine,
+        budgets,
+        &AllowAllPredicate,
+        &|| false,
+    )?;
+    let bound_repositories: Vec<RepoSnapshotBinding> =
+        assembled.snapshot.repositories.values().cloned().collect();
+    let request = OrgImpactRequest {
+        seed: query.seed.clone(),
+        budget: query.budget,
+    };
+
+    let outcome = if let Some(step_limit) = query.max_edges_per_step {
+        let mut session = OrgImpactEngine::begin_query(
+            &assembled.snapshot,
+            &assembled.auth,
+            &assembled.live,
+            &request,
+        )?;
+        match session.step(&assembled.live, step_limit)? {
+            OrgImpactStepOutcome::Completed(outcome) => NodeOrgImpactOutcome::Completed {
+                outcome,
+                bound_repositories,
+                elapsed_us: elapsed_us(started),
+            },
+            OrgImpactStepOutcome::Suspended(checkpoint) => NodeOrgImpactOutcome::Paused {
+                bundle: NodeOrgImpactCheckpointBundle {
+                    pinned_snapshot: assembled.snapshot,
+                    checkpoint: *checkpoint,
+                },
+                bound_repositories,
+                elapsed_us: elapsed_us(started),
+            },
+        }
+    } else {
+        let outcome = OrgImpactEngine::run_query(
+            &assembled.snapshot,
+            &assembled.auth,
+            &assembled.live,
+            &request,
+        )?;
+        NodeOrgImpactOutcome::Completed {
+            outcome,
+            bound_repositories,
+            elapsed_us: elapsed_us(started),
+        }
+    };
+
+    Ok((outcome, cycle_report))
 }

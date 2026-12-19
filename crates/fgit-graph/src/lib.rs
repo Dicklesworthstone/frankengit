@@ -13,12 +13,29 @@ mod architecture;
 mod generation;
 mod temporal;
 
+/// Worst-case optimal Leapfrog Triejoin (Veldhuizen / AGM bound) over dense
+/// sorted integer tries with pre-traversal authorization filters (`frankengit-ltnen`, `A10`).
+pub mod leapfrog;
 /// Persistent lexical document/term graph primitives.
 pub mod lexical;
 /// Pinned cross-repository dependency and artifact impact explanations (`frankengit-9zbb`).
 pub mod org_impact;
+/// Commutative why-provenance semiring tags (`frankengit-ltnen`, `A10`).
+pub mod provenance_semiring;
 /// Progressive semantic and graph search refinement pipeline (`FG-032c`).
 pub mod refinement;
+
+pub use crate::leapfrog::{
+    AllowAllPredicate, AnnotatedRow, ConjunctiveQuery, DEFAULT_MAX_JOIN_TUPLES,
+    DEFAULT_MAX_LEAPFROG_SEEKS, DEFAULT_MAX_QUERY_WALL_MS, DenseTrie, EntityAllowlistPredicate,
+    JoinBudgets, JoinEngineMode, JoinQueryResult, JoinTelemetryReceipt,
+    LEAPFROG_CANCEL_POLL_STRIDE, LeapfrogRefusal, MAX_QUERY_RELATIONS, MAX_QUERY_VARIABLES,
+    MAX_RELATION_ARITY, QueryRelation, TrieIter, TriePredicateFilter, execute_conjunctive_join,
+};
+pub use crate::provenance_semiring::{
+    MAX_PROVENANCE_MONOMIALS_PER_TUPLE, MAX_PROVENANCE_WITNESSES_PER_MONOMIAL,
+    ProvenanceMonomial, ProvenancePolynomial, ProvenanceWitnessId,
+};
 
 pub use crate::algorithms::{
     AdvisoryRank, ArticulationBridgeReport, BetweennessCentrality, BipartiteMatching,

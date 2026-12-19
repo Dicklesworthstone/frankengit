@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use fgit_node::graph_views::{
     DEFAULT_GRAPH_VIEW_MAX_EDGES, DEFAULT_GRAPH_VIEW_MAX_NODES, GraphLimits, GraphViewKind,
     GraphViewRefusal, GraphViewRequest, HARD_GRAPH_VIEW_MAX_EDGES, HARD_GRAPH_VIEW_MAX_NODES,
-    parse_graph_head_id,
+    JoinEngineMode, parse_graph_head_id,
 };
 use fgit_node::{IdentityAuthorityConfig, NodeConfig, OneNode};
 use fgit_types::{
@@ -29,6 +29,7 @@ const USAGE: &str = "usage:
       [--expected-head <head-id|alg:2:<64hex>|<64hex>>]
       [--changed-path <relative-path>]...
       [--agent-task-dir <dir>]... [--agent-journal-dir <dir>]...
+      [--join-engine leapfrog|pairwise_reference]
       [--max-nodes <1..4096>] [--max-edges <1..65536>]
       [--object-format sha1|sha256]
       [--identity-storage-root <dir> --identity-tenant <32hex> --identity-repository <32hex>
@@ -51,6 +52,7 @@ struct ParsedArgs {
     changed_paths: Vec<String>,
     agent_task_dirs: Vec<PathBuf>,
     agent_journal_dirs: Vec<PathBuf>,
+    join_engine: JoinEngineMode,
     limits: GraphLimits,
     identity: Option<IdentityAuthorityConfig>,
 }
@@ -84,6 +86,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut changed_paths: Vec<String> = Vec::new();
     let mut agent_task_dirs: Vec<PathBuf> = Vec::new();
     let mut agent_journal_dirs: Vec<PathBuf> = Vec::new();
+    let mut join_engine: Option<JoinEngineMode> = None;
     let mut max_nodes: Option<u32> = None;
     let mut max_edges: Option<u32> = None;
     let mut id_root: Option<PathBuf> = None;
@@ -154,6 +157,16 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     );
                 }
                 agent_journal_dirs.push(PathBuf::from(value));
+            }
+            "--join-engine" => {
+                let value = args.get(idx).ok_or("missing value for --join-engine")?;
+                idx += 1;
+                let parsed = JoinEngineMode::parse(value).ok_or_else(|| {
+                    format!(
+                        "invalid --join-engine `{value}`; expected leapfrog or pairwise_reference"
+                    )
+                })?;
+                set_once(&mut join_engine, parsed, flag)?;
             }
             "--max-nodes" => {
                 let value = args.get(idx).ok_or("missing value for --max-nodes")?;
@@ -254,6 +267,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         changed_paths,
         agent_task_dirs,
         agent_journal_dirs,
+        join_engine: join_engine.unwrap_or(JoinEngineMode::Leapfrog),
         limits: GraphLimits {
             nodes: max_nodes.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_NODES),
             edges: max_edges.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_EDGES),
@@ -287,7 +301,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         .with_limits(parsed.limits)
         .with_changed_paths(parsed.changed_paths)
         .with_agent_task_dirs(parsed.agent_task_dirs)
-        .with_agent_journal_dirs(parsed.agent_journal_dirs);
+        .with_agent_journal_dirs(parsed.agent_journal_dirs)
+        .with_join_engine(parsed.join_engine);
     if let Some(expected) = parsed.expected_head {
         query = query.with_expected_head(expected);
     }

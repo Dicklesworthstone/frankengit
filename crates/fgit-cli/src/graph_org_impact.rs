@@ -17,10 +17,11 @@ use std::time::Instant;
 use fgit_forge::aggregate::OrganisationNumber;
 use fgit_node::org_impact::{
     ArchitectureGraphShape, ImpactEdge, ImpactEvidencePath, ImpactNodeKey, ImpactOmission,
-    ImpactTieGroup, InvalidationReason, NodeOrgImpactConfig, NodeOrgImpactOutcome,
-    NodeOrgImpactQuery, NodeOrgImpactRefusal, OrgImpactExecutionOutcome, OrgImpactRefusal,
-    OrgImpactReport, OrgImpactWorkBudget, OrgRepoSpec, RepoSnapshotBinding,
-    execute_org_impact_from_storage, resume_org_impact_from_storage,
+    ImpactTieGroup, InvalidationReason, JoinBudgets, JoinEngineMode, NodeOrgImpactConfig,
+    NodeOrgImpactOutcome, NodeOrgImpactQuery, NodeOrgImpactRefusal, OrgImpactCycleReport,
+    OrgImpactExecutionOutcome, OrgImpactRefusal, OrgImpactReport, OrgImpactWorkBudget,
+    OrgRepoSpec, RepoSnapshotBinding, execute_org_impact_from_storage_with_join_engine,
+    resume_org_impact_from_storage,
 };
 use fgit_types::{
     Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, PrincipalId, RepositoryId,
@@ -39,6 +40,7 @@ const USAGE: &str = "usage:
       (--seed <node-spec> | --checkpoint-in <path>)
       [--max-depth <n>] [--max-paths <n>] [--max-visited-edges <n>] [--max-output-bytes <n>]
       [--max-edges-per-step <n>] [--checkpoint-out <path>] [--repeat <1..200>]
+      [--join-engine leapfrog|pairwise_reference]
       [--allow-unindexed]
 
 Node specs for --seed:
@@ -83,6 +85,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let mut max_output_bytes: Option<u64> = None;
     let mut max_edges_per_step: Option<u64> = None;
     let mut repeat: Option<usize> = None;
+    let mut join_engine: Option<JoinEngineMode> = None;
     let mut allow_unindexed = false;
 
     let mut idx = 3;
@@ -210,6 +213,16 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 }
                 set_once(&mut repeat, parsed, flag)?;
             }
+            "--join-engine" => {
+                let value = args.get(idx).ok_or("missing value for --join-engine")?;
+                idx += 1;
+                let parsed = JoinEngineMode::parse(value).ok_or_else(|| {
+                    format!(
+                        "invalid --join-engine '{value}'; expected leapfrog or pairwise_reference"
+                    )
+                })?;
+                set_once(&mut join_engine, parsed, flag)?;
+            }
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
@@ -264,7 +277,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             Ok(out) => out,
             Err(err) => return emit_refusal(&err),
         };
-        return emit_outcome(outcome, checkpoint_out.as_deref(), None);
+        return emit_outcome(outcome, checkpoint_out.as_deref(), None, None);
     }
 
     if let Some(v) = max_depth {
@@ -292,11 +305,18 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Err("--repeat > 1 cannot be combined with --checkpoint-out".to_owned());
     }
 
+    let selected_join_engine = join_engine.unwrap_or(JoinEngineMode::Leapfrog);
     let mut latency_samples = Vec::with_capacity(runs);
     let mut last_outcome = None;
+    let mut last_cycle_report = None;
     for _ in 0..runs {
-        let out = match execute_org_impact_from_storage(&config, &query) {
-            Ok(out) => out,
+        let (out, cycle_report) = match execute_org_impact_from_storage_with_join_engine(
+            &config,
+            &query,
+            selected_join_engine,
+            JoinBudgets::default(),
+        ) {
+            Ok(pair) => pair,
             Err(err) => return emit_refusal(&err),
         };
         let elapsed = match &out {
@@ -305,11 +325,17 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         };
         latency_samples.push(elapsed);
         last_outcome = Some(out);
+        last_cycle_report = Some(cycle_report);
     }
 
     let outcome = last_outcome.ok_or("no query executions completed")?;
     let emitted_samples = repeat.map(|_| latency_samples.as_slice());
-    emit_outcome(outcome, checkpoint_out.as_deref(), emitted_samples)
+    emit_outcome(
+        outcome,
+        checkpoint_out.as_deref(),
+        emitted_samples,
+        last_cycle_report.as_ref(),
+    )
 }
 
 fn emit_refusal(err: &NodeOrgImpactRefusal) -> Result<u8, String> {
@@ -360,6 +386,7 @@ fn emit_outcome(
     outcome: NodeOrgImpactOutcome,
     checkpoint_out: Option<&Path>,
     latency_samples: Option<&[u64]>,
+    cycle_report: Option<&OrgImpactCycleReport>,
 ) -> Result<u8, String> {
     let line = match outcome {
         NodeOrgImpactOutcome::Completed {
@@ -372,7 +399,7 @@ fn emit_outcome(
             };
             match exec_outcome {
                 OrgImpactExecutionOutcome::Explained(report) => {
-                    render_completed_json(&report, fence_str, latency_samples)
+                    render_completed_json(&report, fence_str, latency_samples, cycle_report)
                 }
                 OrgImpactExecutionOutcome::SeedNotDisclosable { counters, witness } => {
                     let mut out = String::new();
@@ -384,6 +411,10 @@ fn emit_outcome(
                     push_witness_json(&mut out, &witness);
                     out.push_str(",\"counters\":");
                     push_counters_json(&mut out, &counters, 0, 0);
+                    if let Some(cycles) = cycle_report {
+                        out.push_str(",\"cycle_analysis\":");
+                        push_cycle_report_json(&mut out, cycles);
+                    }
                     if let Some(samples) = latency_samples {
                         out.push_str(",\"latency_us\":");
                         push_latency_json(&mut out, samples);
@@ -425,6 +456,7 @@ fn render_completed_json(
     report: &OrgImpactReport,
     fence_str: &str,
     latency_samples: Option<&[u64]>,
+    cycle_report: Option<&OrgImpactCycleReport>,
 ) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("{\"type\":\"graph_org_impact\",\"schema_version\":1,\"status\":\"completed\",\"seed_not_disclosable\":false,\"advisory_fence\":");
@@ -465,12 +497,64 @@ fn render_completed_json(
         report.ordered_paths.len(),
         report.ties.len(),
     );
+    if let Some(cycles) = cycle_report {
+        out.push_str(",\"cycle_analysis\":");
+        push_cycle_report_json(&mut out, cycles);
+    }
     if let Some(samples) = latency_samples {
         out.push_str(",\"latency_us\":");
         push_latency_json(&mut out, samples);
     }
     out.push('}');
     out
+}
+
+fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport) {
+    let _ = write!(
+        out,
+        "{{\"join_engine\":{},\"cycles_3way_count\":{},\"diamonds_4way_count\":{},\"seeks\":{},\"why_witness_count\":{},\"fallback_activated\":{},\"cycles_3way\":[",
+        quote(cycles.join_engine.as_str()),
+        cycles.cycles_3way.len(),
+        cycles.diamonds_4way.len(),
+        cycles.telemetry.seeks,
+        cycles.telemetry.why_witness_count,
+        cycles.telemetry.fallback_activated,
+    );
+    for (idx, c) in cycles.cycles_3way.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"nodes\":[");
+        for (nidx, n) in c.nodes.iter().enumerate() {
+            if nidx > 0 {
+                out.push(',');
+            }
+            out.push_str(&quote(&format_node_key(n)));
+        }
+        let _ = write!(
+            out,
+            "],\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            c.provenance.effective_min_auth_epoch(),
+            c.provenance.distinct_witness_count(),
+        );
+    }
+    out.push_str("],\"diamonds_4way\":[");
+    for (idx, d) in cycles.diamonds_4way.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"root\":{},\"left\":{},\"right\":{},\"sink\":{},\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            quote(&format_node_key(&d.root)),
+            quote(&format_node_key(&d.left)),
+            quote(&format_node_key(&d.right)),
+            quote(&format_node_key(&d.sink)),
+            d.provenance.effective_min_auth_epoch(),
+            d.provenance.distinct_witness_count(),
+        );
+    }
+    out.push_str("]}");
 }
 
 fn push_bound_repos_json(out: &mut String, repos: &[RepoSnapshotBinding]) {
