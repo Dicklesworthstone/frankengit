@@ -216,8 +216,9 @@ wf_hosted_exit=$DWP_EXIT
 wf_hosted_output=$DWP_OUTPUT
 
 # (f) Hardcoded `rustup toolchain install`.
+DWP_PINNED_TC="$(sed -n 's/^channel *= *"\(nightly-20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)".*/\1/p' "$DWP_REPO/rust-toolchain.toml" | head -n 1)"
 wf_rustup=$(dwp_copy_tree workflow-hardcoded-rustup)
-cat >"$wf_rustup/.github/workflows/planted-rustup.yml" <<'EOF'
+cat >"$wf_rustup/.github/workflows/planted-rustup.yml" <<EOF
 name: Planted hardcoded rustup
 on:
   workflow_dispatch:
@@ -226,7 +227,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: rustup toolchain install nightly-2026-08-31 --profile minimal
+      - run: rustup toolchain install ${DWP_PINNED_TC} --profile minimal
       - run: ./scripts/verify.sh docs
 EOF
 dwp_run "$wf_rustup" workflow-hardcoded-rustup docs

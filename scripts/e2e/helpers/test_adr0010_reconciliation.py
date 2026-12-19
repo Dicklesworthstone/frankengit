@@ -10,6 +10,7 @@ import unittest
 from scripts.e2e.helpers.adr0010_reconciliation import (
     check_adr0010_text,
     parse_pinned_toolchain,
+    run_reconciliation_campaign,
     scan_production_nightly_literals,
 )
 
@@ -54,6 +55,41 @@ class TestAdr0010Reconciliation(unittest.TestCase):
             hits = scan_production_nightly_literals(root)
             self.assertEqual(len(hits), 1)
             self.assertIn("crates/fgit-demo/src/bad.rs:1", hits[0])
+
+            # Scripts scan catches stale dated-nightly literals while ignoring comments
+            # and explicitly allowlisted synthetic fixture tests.
+            scripts_dir = root / "scripts" / "e2e" / "helpers"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "comment_only.py").write_text(
+                "# historical reference to nightly-2026-08-31\n",
+                encoding="utf-8",
+            )
+            (scripts_dir / "test_adr0010_reconciliation.py").write_text(
+                'SYNTHETIC_FIXTURE = "nightly-2026-08-31"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(len(scan_production_nightly_literals(root)), 1)
+            (scripts_dir / "stale_script.py").write_text(
+                'FALLBACK = "nightly-2026-08-31"\n',
+                encoding="utf-8",
+            )
+            hits_with_script = scan_production_nightly_literals(root)
+            self.assertEqual(len(hits_with_script), 2)
+            self.assertTrue(any("scripts/e2e/helpers/stale_script.py:1" in h for h in hits_with_script))
+
+    def test_absent_candidate_nightly_emits_typed_refusal(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        pinned = parse_pinned_toolchain(repo_root)
+        with tempfile.TemporaryDirectory(prefix="fg-test-absent-cand-") as td:
+            report = run_reconciliation_campaign(
+                repo_root,
+                Path(td) / "out",
+                installed_override=[pinned],
+            )
+            self.assertEqual(report["disposition"], "candidate_toolchain_unavailable_refused")
+            self.assertEqual(report["refusal_code"], "candidate_dated_nightly_absent")
+            self.assertIsNone(report["candidate_toolchain"])
+            self.assertTrue(report["planted_production_hit_detected"])
 
     def test_parse_pinned_toolchain_refuses_floating_nightly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fg-test-tc-") as td:

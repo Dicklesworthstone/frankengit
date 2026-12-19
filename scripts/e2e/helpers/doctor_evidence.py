@@ -37,6 +37,17 @@ import time
 import urllib.parse
 from typing import Any
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+def pinned_toolchain(repo_root: pathlib.Path = REPO_ROOT) -> str:
+    tc_path = repo_root / "rust-toolchain.toml"
+    m = re.search(r'channel\s*=\s*"(nightly-20\d{2}-\d{2}-\d{2})"', tc_path.read_text(encoding="utf-8"))
+    if not m:
+        raise RuntimeError(f"rust-toolchain.toml missing dated nightly-YYYY-MM-DD channel at {tc_path}")
+    return m.group(1)
+
+
 TENANT_HEX = "11111111111111111111111111111111"
 REPO_HEX = "22222222222222222222222222222222"
 PRINCIPAL_HEX = "44444444444444444444444444444444"
@@ -879,7 +890,7 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
             "--target",
             "x86_64-unknown-linux-gnu",
             "--toolchain",
-            "nightly-2026-08-31",
+            pinned_toolchain(),
             "--output",
             str(manifest_file),
             "--pubkey-output",

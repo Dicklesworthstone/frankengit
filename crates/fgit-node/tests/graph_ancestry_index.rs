@@ -735,7 +735,8 @@ fn legacy_parent_indexes_require_rebuild_and_self_ancestry_requires_a_commit() {
         assert_eq!(&frame[..8], b"FGGRAPH1");
         assert_eq!(&frame[8..10], &2_u16.to_be_bytes());
         frame[8..10].copy_from_slice(&1_u16.to_be_bytes());
-        let (payload, trailer) = frame.split_at_mut(frame.len() - 32);
+        let payload_len = frame.len() - 32;
+        let (payload, trailer) = frame.split_at_mut(payload_len);
         trailer.copy_from_slice(&sha256_digest(payload));
         fs::write(&status.index_path, frame).expect("store legacy frame");
 

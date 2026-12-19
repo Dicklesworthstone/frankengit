@@ -224,7 +224,7 @@ impl RankSelectBitVec {
         None
     }
 
-    fn encoded_bytes_len(&self) -> usize {
+    const fn encoded_bytes_len(&self) -> usize {
         4 + self.words.len() * 8
     }
 
@@ -905,12 +905,13 @@ fn build_subtree(keys: &[&[u8]], depth: usize, nodes: &mut Vec<BuildNode>) -> us
         edges: Vec::new(),
     });
 
-    let mut idx = 0usize;
-    if keys[0].len() == depth {
+    let mut idx = if keys[0].len() == depth {
         nodes[node_id].is_prefix_key = true;
         nodes[node_id].prefix_hash_nibble = hash_nibble(keys[0]);
-        idx = 1;
-    }
+        1
+    } else {
+        0
+    };
 
     let mut edges = Vec::new();
     while idx < keys.len() {
@@ -950,7 +951,7 @@ fn hash_nibble(key: &[u8]) -> u8 {
     sha256_digest(key)[0] & 0x0F
 }
 
-fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, SurfRefusal> {
+const fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, SurfRefusal> {
     if *cur + 1 > buf.len() {
         return Err(SurfRefusal::TruncatedInput);
     }
@@ -959,7 +960,7 @@ fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, SurfRefusal> {
     Ok(val)
 }
 
-fn read_u16(buf: &[u8], cur: &mut usize) -> Result<u16, SurfRefusal> {
+const fn read_u16(buf: &[u8], cur: &mut usize) -> Result<u16, SurfRefusal> {
     if *cur + 2 > buf.len() {
         return Err(SurfRefusal::TruncatedInput);
     }
@@ -968,7 +969,7 @@ fn read_u16(buf: &[u8], cur: &mut usize) -> Result<u16, SurfRefusal> {
     Ok(val)
 }
 
-fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32, SurfRefusal> {
+const fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32, SurfRefusal> {
     if *cur + 4 > buf.len() {
         return Err(SurfRefusal::TruncatedInput);
     }
@@ -1011,7 +1012,7 @@ mod tests {
             assert_eq!(decoded, filter);
 
             // Bit-flip corruption MUST fail closed with ChecksumMismatch!
-            let mut corrupted = encoded.clone();
+            let mut corrupted = encoded;
             let mid = corrupted.len() / 2;
             corrupted[mid] ^= 0x01;
             assert_eq!(
@@ -1029,7 +1030,7 @@ mod tests {
                     decoded.range_may_contain(key, key),
                     "FALSE NEGATIVE on singleton range [k, k] #{idx} (oid_len={oid_len})"
                 );
-                if idx % 2000 == 0 {
+                if idx.is_multiple_of(2000) {
                     assert_eq!(
                         point_lookup_with_exact_fallback(Some(&decoded), &keys, key),
                         Some(idx)
@@ -1072,9 +1073,7 @@ mod tests {
                     low[oid_len - 1] -= 1;
                 }
                 let mut high = keys[i].clone();
-                if high[oid_len - 1] < 0xFF {
-                    high[oid_len - 1] += 1;
-                }
+                high[oid_len - 1] = high[oid_len - 1].saturating_add(1);
                 assert!(
                     decoded.range_may_contain(&low, &high),
                     "FALSE NEGATIVE on bracketing range at {i}"

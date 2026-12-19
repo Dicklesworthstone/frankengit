@@ -31,16 +31,17 @@ REPO_ROOT=$(cd "$SUITE_DIR/../../../.." && pwd)
 
 fge_init adr-adr0010-reconciliation
 fge_context helper_runtime python3
-fge_kind static-check
-fge_context bead frankengit-root-doctrine-x2mv.4.84
+fge_kind cargo-test-wrapper
+fge_context bead frankengit-root-doctrine-x2mv.4.84,frankengit-nightly-advancement-50crate-fallout-pgej
 fge_context evidence_class adr0010_reconciliation
-fge_context non_claim "Isolated zero-branch qualification over ADR-0010 reconciliation, production literal audit, bootstrap-link coupling, CLM-007 8/8 domain replay, fgit-types/fgit-deflate canonical-byte determinism, exact [workspace.lints] Clippy, rustfmt parity, and pinned rollback; moving rust-toolchain.toml on main still requires a separate lint-fallout commit, full-workspace test/clippy, RCH worker rollout, and CLM-007 re-binding."
+fge_context non_claim "Isolated zero-branch multi-toolchain qualification over ADR-0010 reconciliation, production+scripts hardcoded-pin audit, bootstrap-link coupling, CLM-007 8/8 domain replay, fgit-types/fgit-deflate canonical-byte determinism, exact [workspace.lints] Clippy, rustfmt parity, and pinned rollback; moving rust-toolchain.toml on main still requires the separate pin-bump + CLM-007 re-binding commit in x2mv.4.84."
 
 fge_phase setup
 WORK_DIR=$(fge_tempdir adr0010-reconciliation)
 OUT_DIR="$WORK_DIR/out"
 HELPER="$REPO_ROOT/scripts/e2e/helpers/adr0010_reconciliation.py"
 UNIT_TEST="$REPO_ROOT/scripts/e2e/helpers/test_adr0010_reconciliation.py"
+MAX_PROBE_WALL_SECONDS="${MAX_PROBE_WALL_SECONDS:-600}"
 
 fge_phase assert
 fge_assert_file ADR0010-HELPER "$HELPER"
@@ -54,10 +55,16 @@ else
 fi
 
 fge_step isolated-qualification
-if python3 -B "$HELPER" --repo-root "$REPO_ROOT" --out-dir "$OUT_DIR" >"$WORK_DIR/driver.json" 2>"$WORK_DIR/driver.err"; then
+DRIVER_RC=0
+python3 -B "$HELPER" --repo-root "$REPO_ROOT" --out-dir "$OUT_DIR" --max-wall-seconds "$MAX_PROBE_WALL_SECONDS" >"$WORK_DIR/driver.json" 2>"$WORK_DIR/driver.err" || DRIVER_RC=$?
+if [ "$DRIVER_RC" -eq 0 ]; then
   fge_pass ADR0010-DRIVER-EXIT "isolated zero-branch qualification driver exited 0"
+elif [ "$DRIVER_RC" -eq 3 ]; then
+  fge_unsupported ADR0010-DRIVER-EXIT "candidate dated nightly not installed on host (typed refusal exit 3)"
+  fge_phase teardown
+  exit 0
 else
-  fge_fail ADR0010-DRIVER-EXIT "qualification driver failed: $(cat "$WORK_DIR/driver.err")"
+  fge_fail ADR0010-DRIVER-EXIT "qualification driver failed (rc=$DRIVER_RC): $(cat "$WORK_DIR/driver.err")"
 fi
 
 fge_assert_file ADR0010-REPORT "$OUT_DIR/report.json"

@@ -12,10 +12,19 @@ import sys
 import tempfile
 import unittest
 
+import re
+
 ROOT = pathlib.Path(sys.argv.pop())
 SUBJECT = ROOT / "scripts/check_toolchain_bootstrap_links.sh"
-PIN = "nightly-2026-08-31"
-ARCHIVE = "https://static.rust-lang.org/dist/2026-08-31/rust-nightly-x86_64-unknown-linux-gnu.tar.xz"
+_TC_MATCH = re.search(
+    r'channel\s*=\s*"(nightly-(20\d{2}-\d{2}-\d{2}))"',
+    (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"),
+)
+if not _TC_MATCH:
+    raise RuntimeError("rust-toolchain.toml missing dated nightly-YYYY-MM-DD channel")
+PIN = _TC_MATCH.group(1)
+PIN_DATE = _TC_MATCH.group(2)
+ARCHIVE = f"https://static.rust-lang.org/dist/{PIN_DATE}/rust-nightly-x86_64-unknown-linux-gnu.tar.xz"
 NOTE = f"# Bootstrap\n\nPinned `{PIN}`.\n\n- [Archive]({ARCHIVE})\n- [Checksum]({ARCHIVE}.sha256)\n"
 MANIFEST = f'[toolchain]\nchannel = "{PIN}"\nprofile = "minimal"\ncomponents = ["rustfmt", "clippy"]\n'
 

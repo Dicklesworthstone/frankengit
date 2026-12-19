@@ -946,7 +946,7 @@ pub fn compute_kingman_ggc_wait_ns(
     wait.min(u128::from(u64::MAX)) as u64
 }
 
-fn integer_sqrt_u64(n: u64) -> u64 {
+const fn integer_sqrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
@@ -954,7 +954,7 @@ fn integer_sqrt_u64(n: u64) -> u64 {
     let mut y = x.div_ceil(2);
     while y < x {
         x = y;
-        y = (x + n / x) / 2;
+        y = x.midpoint(n / x);
     }
     x
 }

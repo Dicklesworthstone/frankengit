@@ -42,7 +42,7 @@ fn append_ndjson(out_dir: Option<&Path>, line: &str) {
 fn steady_clone_obs(idx: usize) -> QueueObservation {
     // Interarrival = 100 ms (lambda = 10 req/s), service = 80 ms, 4 workers => rho = 0.20 < 0.70.
     // Little's Law: L = lambda * W = 10 * 0.08 = 0.8 -> observed_in_flight alternates 0/1 (mean ~0.8).
-    let in_flight = if idx % 5 == 0 { 0 } else { 1 };
+    let in_flight = u64::from(!idx.is_multiple_of(5));
     QueueObservation {
         interarrival_ns: 100_000_000,
         service_time_ns: 80_000_000,
@@ -60,7 +60,7 @@ fn steady_clone_obs(idx: usize) -> QueueObservation {
 fn steady_push_obs(idx: usize) -> QueueObservation {
     // Interarrival = 100 ms (lambda = 10 req/s), service = 40 ms (mu = 25 req/s), c = 1 => rho = 0.40 < 0.70.
     // Little's Law: L = lambda * W = 10 * 0.04 = 0.4 -> observed_in_flight = 1 on 2/5 samples (mean = 0.4).
-    let in_flight = if idx % 5 < 2 { 1 } else { 0 };
+    let in_flight = u64::from(idx % 5 < 2);
     QueueObservation {
         interarrival_ns: 100_000_000,
         service_time_ns: 40_000_000,
@@ -173,7 +173,11 @@ fn steady_bursty_compliance_aa_stability_offline_replay_mg1_control_and_rollback
         let mut mg1_cert = None;
         for i in 0..24usize {
             // Heavy-tailed bimodal fsync times: 22 fast (5 ms) + 2 slow spikes (200 ms) -> C_s^2 >> 1!
-            let svc = if i % 12 == 0 { 200_000_000 } else { 5_000_000 };
+            let svc = if i.is_multiple_of(12) {
+                200_000_000
+            } else {
+                5_000_000
+            };
             mg1_cert = Some(mg1_mon.record(
                 QueueObservation {
                     interarrival_ns: 60_000_000,
@@ -413,7 +417,7 @@ fn adversarial_overload_shedding_malformed_samples_and_preallocation_caps() {
         "sliding window must remain strictly capped at MAX_WINDOW_SAMPLES (512)"
     );
     let cert_cap = cap_mon.certify(&clone_curve, clone_arr);
-    assert!(cert_cap.metrics.sample_count == MAX_WINDOW_SAMPLES);
+    assert_eq!(cert_cap.metrics.sample_count, MAX_WINDOW_SAMPLES);
     assert!(
         cert_cap
             .to_json()

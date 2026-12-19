@@ -181,7 +181,7 @@ pub fn log2_milli(n: u64) -> u64 {
     if n <= 1 {
         return 0;
     }
-    let msb = 63 - n.leading_zeros();
+    let msb = n.ilog2();
     let integer_part = u64::from(msb) * 1_000;
     if msb <= 6 {
         let scaled = (n << (6 - msb)) as usize;
@@ -251,8 +251,7 @@ pub fn evaluate_entropy_floor(
             pair_counts[p * 256 + c] += 1;
         }
         let mut num: u128 = 0;
-        for p in 0..256 {
-            let pc = prev_counts[p];
+        for (p, &pc) in prev_counts.iter().enumerate() {
             if pc == 0 {
                 continue;
             }
@@ -424,9 +423,9 @@ mod tests {
         // 2. Repetitive agent JSONL event stream: H_1 and LZ77 drop sharply below 1500 milli-bpb!
         let mut jsonl_text = String::new();
         for i in 0u32..200 {
-            let _ = write!(
+            let _ = writeln!(
                 jsonl_text,
-                "{{\"schema\":\"frankengit.e2e.v1\",\"event\":\"step\",\"seq\":{i},\"status\":\"ok\",\"tenant\":\"1111111111111111\"}}\n"
+                "{{\"schema\":\"frankengit.e2e.v1\",\"event\":\"step\",\"seq\":{i},\"status\":\"ok\",\"tenant\":\"1111111111111111\"}}"
             );
         }
         let jsonl = jsonl_text.as_bytes();

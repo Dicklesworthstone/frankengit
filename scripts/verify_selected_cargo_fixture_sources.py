@@ -161,7 +161,9 @@ class Run:
         for relative, original in ORIGINALS.items():
             require((self.source / relative).read_bytes() == original, f"original fixture bytes changed: {relative}")
         self.toolchain = (self.source / "rust-toolchain.toml").read_bytes()
-        require(b'channel = "nightly-2026-08-31"' in self.toolchain, "source must retain the dated 2026-08-31 toolchain")
+        toolchain_match = re.search(rb'channel\s*=\s*"(nightly-20\d{2}-\d{2}-\d{2})"', self.toolchain)
+        require(toolchain_match is not None, "source must retain a dated nightly-YYYY-MM-DD toolchain pin in rust-toolchain.toml")
+        self.toolchain_channel = toolchain_match.group(1).decode("ascii")
         checker = (self.source / "tools/registry-check/src/main.rs").read_text()
         for name in CHECKER_TESTS:
             require(re.search(r"#\[test\]\s+fn " + re.escape(name.removeprefix("tests::")) + r"\(", checker), f"exact current checker test is missing: {name}")

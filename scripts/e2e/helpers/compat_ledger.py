@@ -42,11 +42,12 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def read_toolchain(repo_root: pathlib.Path) -> str:
     tc_path = repo_root / "rust-toolchain.toml"
-    if tc_path.is_file():
-        m = re.search(r'channel\s*=\s*"([^"]+)"', tc_path.read_text(encoding="utf-8"))
-        if m:
-            return m.group(1)
-    return "nightly-2026-08-31"
+    if not tc_path.is_file():
+        raise RuntimeError(f"rust-toolchain.toml missing at {tc_path}")
+    m = re.search(r'channel\s*=\s*"(nightly-20\d{2}-\d{2}-\d{2})"', tc_path.read_text(encoding="utf-8"))
+    if not m:
+        raise RuntimeError(f"rust-toolchain.toml missing dated nightly-YYYY-MM-DD channel at {tc_path}")
+    return m.group(1)
 
 
 def run_live_suite_to_ndjson(

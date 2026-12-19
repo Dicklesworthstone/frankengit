@@ -622,7 +622,7 @@ pub fn beta_push_default(hash_domain: HashDomainTag) -> ComposedServiceCurve {
 }
 
 /// Checked exact integer ceiling division `ceil(num / den)`.
-pub(crate) fn ceil_div_u128(num: u128, den: u128) -> Result<u128, NetworkCalculusRefusal> {
+pub(crate) const fn ceil_div_u128(num: u128, den: u128) -> Result<u128, NetworkCalculusRefusal> {
     if den == 0 {
         return Err(NetworkCalculusRefusal::ArithmeticOverflow);
     }

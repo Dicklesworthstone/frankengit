@@ -178,21 +178,33 @@ impl fmt::Display for DecisionFallbackReason {
         match self {
             Self::EmptyPosterior => f.write_str("empty_posterior"),
             Self::StateCountMismatch { expected, observed } => {
-                write!(f, "state_count_mismatch(expected={expected},observed={observed})")
+                write!(
+                    f,
+                    "state_count_mismatch(expected={expected},observed={observed})"
+                )
             }
             Self::UnnormalizedPosterior { sum_ppm } => {
-                write!(f, "unnormalized_posterior(sum_ppm={sum_ppm},expected={PPM_SCALE})")
+                write!(
+                    f,
+                    "unnormalized_posterior(sum_ppm={sum_ppm},expected={PPM_SCALE})"
+                )
             }
             Self::LossEvaluationOverflow => f.write_str("loss_evaluation_overflow"),
             Self::CalibrationTooSmall { observed, required } => {
-                write!(f, "calibration_too_small(observed={observed},required={required})")
+                write!(
+                    f,
+                    "calibration_too_small(observed={observed},required={required})"
+                )
             }
             Self::PolicyGateFallback(trigger) => write!(f, "policy_gate_fallback({trigger:?})"),
             Self::BoundsExceeded {
                 field,
                 limit,
                 observed,
-            } => write!(f, "bounds_exceeded({field}:observed={observed}>limit={limit})"),
+            } => write!(
+                f,
+                "bounds_exceeded({field}:observed={observed}>limit={limit})"
+            ),
         }
     }
 }
@@ -368,7 +380,8 @@ impl DecisionOutcome {
         if self.expected_losses_ppm.is_empty() {
             return format!(
                 "fallback={} -> action={}",
-                self.fallback_reason.map_or("none", DecisionFallbackReason::code),
+                self.fallback_reason
+                    .map_or("none", DecisionFallbackReason::code),
                 self.action_name
             );
         }
@@ -382,7 +395,11 @@ impl DecisionOutcome {
         if let Some(reason) = self.fallback_reason {
             let _ = write!(out, "; fallback({}) -> {}", reason.code(), self.action_name);
         } else {
-            let _ = write!(out, " -> a*={} (margin={} ppm)", self.action_name, self.margin_ppm);
+            let _ = write!(
+                out,
+                " -> a*={} (margin={} ppm)",
+                self.action_name, self.margin_ppm
+            );
         }
         out
     }
@@ -634,7 +651,7 @@ impl CompiledLossMatrix {
 
     /// Returns `true` iff action `lhs` strictly beats `rhs` under the closed
     /// expected-loss + conservative tie-break order.
-    fn is_strictly_preferred(&self, lhs: usize, rhs: usize, losses: &[u128]) -> bool {
+    const fn is_strictly_preferred(&self, lhs: usize, rhs: usize, losses: &[u128]) -> bool {
         if losses[lhs] != losses[rhs] {
             return losses[lhs] < losses[rhs];
         }
@@ -688,11 +705,7 @@ impl CompiledLossMatrix {
                             && alt_a < chosen_idx);
 
                     let needed_u128 = if alt_wins_tie {
-                        if gap == 0 {
-                            1
-                        } else {
-                            gap.div_ceil(gain_u)
-                        }
+                        if gap == 0 { 1 } else { gap.div_ceil(gain_u) }
                     } else {
                         (gap / gain_u) + 1
                     };
@@ -885,9 +898,9 @@ pub const COMBINER_BATCHING_MATRIX: CompiledLossMatrix = CompiledLossMatrix {
     conservative_action_index: 2,
     conservatism_rank: &[0, 1, 2],
     losses: &[
-        &[0, 8, 45],  // batch_large
-        &[4, 1, 14],  // batch_small
-        &[16, 7, 2],  // conservative_single_tx_shed
+        &[0, 8, 45], // batch_large
+        &[4, 1, 14], // batch_small
+        &[16, 7, 2], // conservative_single_tx_shed
     ],
     effect_class: EffectClass::AnswerAffectingExecution,
     intuition: "Large microbatches during an I/O stall amplify p99 tail latency 45x vs 2x for conservative single-tx shedding, while steady load rewards batching.",
@@ -1025,7 +1038,10 @@ mod tests {
                 post[state_idx] = PPM_SCALE;
                 let out = m.evaluate(DecisionInput::calibrated(&post, 32, 10));
                 assert!(!out.fallback_triggered, "{domain} state {state_idx}");
-                assert_eq!(out.action_name, *expected_action, "{domain} state {state_idx}");
+                assert_eq!(
+                    out.action_name, *expected_action,
+                    "{domain} state {state_idx}"
+                );
                 assert!(out.action_index < m.action_count());
                 assert_ne!(out.effect_class, EffectClass::CanonicalStateAffecting);
 
@@ -1114,7 +1130,10 @@ mod tests {
             let e = m.evaluate(DecisionInput::calibrated(&[], 50, 10));
             assert!(e.fallback_triggered);
             assert_eq!(e.action_name, conservative);
-            assert_eq!(e.fallback_reason, Some(DecisionFallbackReason::EmptyPosterior));
+            assert_eq!(
+                e.fallback_reason,
+                Some(DecisionFallbackReason::EmptyPosterior)
+            );
 
             // 2. Dimension mismatch
             let mm = m.evaluate(DecisionInput::calibrated(&[PPM_SCALE], 50, 10));
@@ -1207,8 +1226,8 @@ mod tests {
         );
 
         const TOO_MANY_STATES: [&str; MAX_LOSS_MATRIX_STATES + 1] = [
-            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12",
-            "s13", "s14", "s15", "s16",
+            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13",
+            "s14", "s15", "s16",
         ];
         const OVERSIZED_MATRIX: CompiledLossMatrix = CompiledLossMatrix {
             domain: DecisionDomain::PolicyDelivery,
@@ -1218,7 +1237,10 @@ mod tests {
             action_names: &["promote", "rollback"],
             conservative_action_index: 1,
             conservatism_rank: &[0, 1],
-            losses: &[&[0; MAX_LOSS_MATRIX_STATES + 1], &[1; MAX_LOSS_MATRIX_STATES + 1]],
+            losses: &[
+                &[0; MAX_LOSS_MATRIX_STATES + 1],
+                &[1; MAX_LOSS_MATRIX_STATES + 1],
+            ],
             effect_class: EffectClass::AnswerAffectingExecution,
             intuition: "Test state bound cap.",
         };

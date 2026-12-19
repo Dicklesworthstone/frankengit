@@ -31,6 +31,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def pinned_toolchain(repo_root: Path = REPO_ROOT) -> str:
+    tc_path = repo_root / "rust-toolchain.toml"
+    m = re.search(r'channel\s*=\s*"(nightly-20\d{2}-\d{2}-\d{2})"', tc_path.read_text(encoding="utf-8"))
+    if not m:
+        raise RuntimeError(f"rust-toolchain.toml missing dated nightly-YYYY-MM-DD channel at {tc_path}")
+    return m.group(1)
+
+
 NORMATIVE_ROWS: tuple[tuple[str, str, str, str, str], ...] = (
     (
         "DEG-001",
@@ -1276,7 +1287,7 @@ def run_live_domain(
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "--toolchain",
-                "nightly-2026-08-31",
+                pinned_toolchain(),
                 "--output",
                 str(manifest_bin),
                 "--pubkey-output",

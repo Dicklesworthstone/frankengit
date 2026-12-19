@@ -38,6 +38,8 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,39 @@ from typing import Any
 
 DATED_NIGHTLY_RE = re.compile(r"nightly-20\d{2}-\d{2}-\d{2}")
 CHANNEL_RE = re.compile(r"^nightly-(\d{4})-(\d{2})-(\d{2})$")
+MAX_PROBE_WALL_SECONDS = 600
+SYNTHETIC_PLANTED_NIGHTLY = "nightly-2026-08-31"
+
+# Explicit allowlist limited strictly to synthetic negative/unit test fixture files
+# whose assertions intentionally synthesize invalid or planted dated-nightly literals.
+SCRIPTS_NIGHTLY_FIXTURE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "scripts/tests/check_toolchain_bootstrap_links.sh",
+        "scripts/e2e/suites/toolchain/toolchain_refresh.sh",
+        "scripts/e2e/helpers/adr0010_reconciliation.py",
+        "scripts/e2e/helpers/test_adr0010_reconciliation.py",
+    }
+)
+
+_ACTIVE_TEMP_DIRS: list[Path] = []
+
+
+def _cleanup_active_temp_dirs(*_args: Any) -> None:
+    while _ACTIVE_TEMP_DIRS:
+        path = _ACTIVE_TEMP_DIRS.pop()
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _install_signal_cleanup() -> None:
+    def _handle(signum: int, _frame: Any) -> None:
+        _cleanup_active_temp_dirs()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle)
+        except (OSError, ValueError):
+            pass
 
 FORBIDDEN_BRANCH_PHRASES: tuple[str, ...] = (
     "evaluated in a branch",
@@ -161,6 +196,21 @@ def scan_production_nightly_literals(repo_root: Path) -> list[str]:
                 continue
             if DATED_NIGHTLY_RE.search(stripped):
                 hits.append(f"ops/dsr/build-single-node-rc.sh:{idx}: {stripped}")
+    scripts_dir = repo_root / "scripts"
+    if scripts_dir.is_dir():
+        for pattern in ("**/*.py", "**/*.sh"):
+            for script_path in sorted(scripts_dir.glob(pattern)):
+                if not script_path.is_file():
+                    continue
+                rel = script_path.relative_to(repo_root).as_posix()
+                if rel in SCRIPTS_NIGHTLY_FIXTURE_ALLOWLIST:
+                    continue
+                for idx, line in enumerate(script_path.read_text(encoding="utf-8").splitlines(), 1):
+                    stripped = line.lstrip()
+                    if stripped.startswith("#"):
+                        continue
+                    if DATED_NIGHTLY_RE.search(stripped):
+                        hits.append(f"{rel}:{idx}: {stripped}")
     return hits
 
 
@@ -518,7 +568,16 @@ def check_negative_evidence_recorded(repo_root: Path, neg_id: str) -> dict[str, 
     }
 
 
-def run_reconciliation_campaign(repo_root: Path, out_dir: Path, candidate_override: str | None = None) -> dict[str, Any]:
+def run_reconciliation_campaign(
+    repo_root: Path,
+    out_dir: Path,
+    candidate_override: str | None = None,
+    max_wall_seconds: int = MAX_PROBE_WALL_SECONDS,
+    installed_override: list[str] | None = None,
+) -> dict[str, Any]:
+    _install_signal_cleanup()
+    wall_budget = max(1, min(max_wall_seconds, MAX_PROBE_WALL_SECONDS * 3))
+    started_monotonic = time.monotonic()
     out_dir.mkdir(parents=True, exist_ok=True)
     ndjson_events: list[dict[str, Any]] = []
 
@@ -532,19 +591,31 @@ def run_reconciliation_campaign(repo_root: Path, out_dir: Path, candidate_overri
         "# ADR-0010\nThe candidate is evaluated in a branch, never on the default branch.\n"
     )
 
-    # 2. Production hardcoded dated-nightly scan + planted negative.
+    # 2. Production & script hardcoded dated-nightly scan + planted negatives.
     prod_hits = scan_production_nightly_literals(repo_root)
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/data/tmp"), prefix="fg-adr0010-plant-") as ptd:
         ptd_path = Path(ptd)
-        sample_src = ptd_path / "crates" / "fgit-planted" / "src"
-        sample_src.mkdir(parents=True)
-        (sample_src / "lib.rs").write_text('pub const PIN: &str = "nightly-2026-08-31";\n', encoding="utf-8")
-        planted_prod_hits = scan_production_nightly_literals(ptd_path)
+        _ACTIVE_TEMP_DIRS.append(ptd_path)
+        try:
+            sample_src = ptd_path / "crates" / "fgit-planted" / "src"
+            sample_src.mkdir(parents=True)
+            (sample_src / "lib.rs").write_text(
+                f'pub const PIN: &str = "{SYNTHETIC_PLANTED_NIGHTLY}";\n', encoding="utf-8"
+            )
+            sample_script = ptd_path / "scripts" / "planted_pin.py"
+            sample_script.parent.mkdir(parents=True)
+            sample_script.write_text(
+                f'DEFAULT_TOOLCHAIN = "{SYNTHETIC_PLANTED_NIGHTLY}"\n', encoding="utf-8"
+            )
+            planted_prod_hits = scan_production_nightly_literals(ptd_path)
+        finally:
+            if ptd_path in _ACTIVE_TEMP_DIRS:
+                _ACTIVE_TEMP_DIRS.remove(ptd_path)
 
-    # 3. Candidate discovery.
-    installed = discover_installed_dated_nightlies()
+    # 3. Candidate discovery (typed refusal instead of raw exception if absent).
+    installed = discover_installed_dated_nightlies() if installed_override is None else list(installed_override)
     if candidate_override:
-        candidate = candidate_override
+        candidate = candidate_override if candidate_override in installed else None
     else:
         newer = [tc for tc in installed if tc > pinned]
         other = [tc for tc in installed if tc != pinned]
@@ -553,7 +624,46 @@ def run_reconciliation_campaign(repo_root: Path, out_dir: Path, candidate_overri
         elif other:
             candidate = other[-1]
         else:
-            raise RuntimeError(f"no secondary dated nightly installed besides pinned {pinned}; installed={installed}")
+            candidate = None
+
+    if candidate is None:
+        git_after = git_branch_and_worktree_snapshot(repo_root)
+        zero_branch_invariant = git_before == git_after and git_after["worktree_count"] == 1
+        refusal_report = {
+            "schema": "frankengit.adr0010.reconciliation.v1",
+            "bead": "frankengit-root-doctrine-x2mv.4.84",
+            "pinned_toolchain": pinned,
+            "candidate_toolchain": None,
+            "installed_dated_nightlies": installed,
+            "zero_branch_invariant": zero_branch_invariant,
+            "git_before": git_before,
+            "git_after": git_after,
+            "adr0010_errors": adr_errors,
+            "planted_adr0010_errors_detected": len(planted_adr_errors) > 0,
+            "production_hardcoded_nightly_hits": prod_hits,
+            "planted_production_hit_detected": len(planted_prod_hits) == 2,
+            "disposition": "candidate_toolchain_unavailable_refused",
+            "refusal_code": "candidate_dated_nightly_absent",
+            "max_probe_wall_seconds": wall_budget,
+            "elapsed_wall_seconds": round(time.monotonic() - started_monotonic, 3),
+        }
+        (out_dir / "qualification.ndjson").write_text(
+            json.dumps(
+                {
+                    "event": "reconciliation_refused",
+                    "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "pinned_toolchain": pinned,
+                    "candidate_toolchain": None,
+                    "refusal_code": "candidate_dated_nightly_absent",
+                    "disposition": "candidate_toolchain_unavailable_refused",
+                },
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "report.json").write_text(json.dumps(refusal_report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return refusal_report
 
     # 4. Bootstrap link mechanical coupling (live + clean candidate + planted mismatch).
     bootstrap = run_bootstrap_coupling_checks(repo_root, candidate)
@@ -598,7 +708,9 @@ def run_reconciliation_campaign(repo_root: Path, out_dir: Path, candidate_overri
         "adr0010_errors": adr_errors,
         "planted_adr0010_errors_detected": len(planted_adr_errors) > 0,
         "production_hardcoded_nightly_hits": prod_hits,
-        "planted_production_hit_detected": len(planted_prod_hits) == 1,
+        "planted_production_hit_detected": len(planted_prod_hits) == 2,
+        "max_probe_wall_seconds": wall_budget,
+        "elapsed_wall_seconds": round(time.monotonic() - started_monotonic, 3),
         "bootstrap": bootstrap,
         "passes": {
             "pinned_aa_1": pass_a1,
@@ -652,10 +764,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--candidate", type=str, default=None)
+    parser.add_argument("--max-wall-seconds", type=int, default=MAX_PROBE_WALL_SECONDS)
     args = parser.parse_args(argv)
 
-    report = run_reconciliation_campaign(args.repo_root.resolve(), args.out_dir.resolve(), args.candidate)
+    report = run_reconciliation_campaign(
+        args.repo_root.resolve(),
+        args.out_dir.resolve(),
+        args.candidate,
+        max_wall_seconds=args.max_wall_seconds,
+    )
     print(json.dumps(report, sort_keys=True))
+    if report.get("disposition") == "candidate_toolchain_unavailable_refused":
+        return 3
     return 0
 
 
