@@ -61,6 +61,7 @@ fgit-runner.workspace = true
 [dev-dependencies]
 fgit-identity = { workspace = true, features = ["test-root"] }
 fgit-lab.workspace = true
+fgit-release.workspace = true
 fgit-runner.workspace = true
 
 [lints]

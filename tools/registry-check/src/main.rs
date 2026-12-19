@@ -1703,10 +1703,26 @@ fn check_degradation_modes(root: &Path, report: &mut Report) {
             ));
         }
         for suite in suite_list {
-            if !root.join(suite).is_file() {
+            let suite_path = root.join(suite);
+            if !suite_path.is_file() {
                 report.error(format!(
                     "degradation row {id} at {display}:{line_no} references non-existent owning suite `{suite}`"
                 ));
+            } else if Path::new(suite).extension().is_some_and(|ext| ext == "rs") {
+                if sheaf_overlap::count_rust_tests_in_file(&suite_path) == 0 {
+                    report.error(format!(
+                        "degradation row {id} at {display}:{line_no} cites Rust file `{suite}` with 0 #[test] functions [DEGRADATION_RS_ZERO_TESTS]"
+                    ));
+                }
+                if let Ok(source) = fs::read_to_string(&suite_path)
+                    && source.contains("fs::read_to_string")
+                    && source.contains("release_attempt_runner.rs")
+                    && source.contains(".contains(\"UnavailableTargetStep\")")
+                {
+                    report.error(format!(
+                        "degradation row {id} at {display}:{line_no} suite `{suite}` substitutes a source-text grep for executable DEG-011 runner verification [DEGRADATION_SOURCE_GREP_THEATER]"
+                    ));
+                }
             }
         }
     }
@@ -3618,9 +3634,8 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
 }
 
 /// Comment- and string-literal-aware scan for raw FFI ABI blocks/functions
-/// (`extern "C"`, `extern "C-unwind"`, `extern "system"`, `extern "cdecl"`,
-/// `extern "system-unwind"`, `extern "cdecl-unwind"`) and `#[link(...)]`
-/// native-link attributes.
+/// (C, C-unwind, system, cdecl, system-unwind, cdecl-unwind) and native-link
+/// attributes.
 fn find_forbidden_ffi_construct(text: &str) -> Option<String> {
     let code = strip_rust_comments(text);
     let bytes = code.as_bytes();
@@ -11745,6 +11760,49 @@ impl CanonicalBody for EvidenceRecordBody {
         assert_error(
             &def_report,
             "ARCHITECTURE.md §20 failure `Higher acknowledged root unresolved` has no mapped row",
+        );
+
+        // Planted negative 3: Rust owning_suite pointing to a 0-test production .rs file fails closed.
+        fs::create_dir_all(workspace.root.join("crates/fgit-sample/src"))
+            .expect("create sample src");
+        fs::write(
+            workspace.root.join("crates/fgit-sample/src/no_tests.rs"),
+            "// #[test] inside comment does not count\npub fn helper() -> u64 { 1 }\n",
+        )
+        .expect("write 0-test rs");
+        fs::write(
+            workspace.root.join("crates/fgit-sample/src/has_test.rs"),
+            "#[test]\nfn real_degradation_test() {}\n",
+        )
+        .expect("write test-bearing rs");
+        let zero_test_tsv = clean_tsv.replace(
+            "scripts/e2e/suites/policy/degradation_matrix.sh",
+            "crates/fgit-sample/src/no_tests.rs",
+        );
+        fs::write(
+            workspace.root.join("registries/degradation_modes.tsv"),
+            &zero_test_tsv,
+        )
+        .expect("write zero-test degradation_modes.tsv");
+        let mut zero_report = Report::new();
+        check_degradation_modes(&workspace.root, &mut zero_report);
+        assert_error(&zero_report, "DEGRADATION_RS_ZERO_TESTS");
+
+        let real_test_tsv = clean_tsv.replace(
+            "scripts/e2e/suites/policy/degradation_matrix.sh",
+            "crates/fgit-sample/src/has_test.rs",
+        );
+        fs::write(
+            workspace.root.join("registries/degradation_modes.tsv"),
+            &real_test_tsv,
+        )
+        .expect("write test-bearing degradation_modes.tsv");
+        let mut real_report = Report::new();
+        check_degradation_modes(&workspace.root, &mut real_report);
+        assert!(
+            real_report.errors.is_empty(),
+            "test-bearing .rs degradation suite must pass: {:?}",
+            real_report.errors
         );
     }
 

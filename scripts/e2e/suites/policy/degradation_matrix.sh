@@ -75,14 +75,14 @@ if [[ -f "$REPORT" ]]; then
 fi
 
 fge_assert_cmd FG-088-NEG-OVERPERMISSIVE \
-    'seeded over-permissive rule (canonical_mutation under authority_unavailable) caught' \
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); nc=d["negative_controls"]; assert nc["over_permissive_caught"] and nc["hosted_only_caught"] and nc["missing_row_caught"] and nc["missing_suite_caught"], nc' \
+    'seeded over-permissive, hosted-only, missing-row, missing-suite, and 0-test-rs negative controls caught' \
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); nc=d["negative_controls"]; assert nc["over_permissive_caught"] and nc["hosted_only_caught"] and nc["missing_row_caught"] and nc["missing_suite_caught"] and nc["zero_test_rs_caught"], nc' \
     "$REPORT"
 
 for row_id in DEG-001 DEG-002 DEG-003 DEG-004 DEG-005 DEG-006 DEG-007 DEG-008 DEG-009 DEG-010 DEG-011 DEG-012; do
     fge_assert_cmd "FG-088-$row_id" \
-        "degradation row $row_id passed across embedded & hosted profiles in SHA-1 and SHA-256" \
-        python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); rid=sys.argv[2]; assert all(d["domains"][f]["rows"][rid][p]=="pass" for f in ("sha1","sha256") for p in ("embedded","hosted")), (rid, d["domains"]["sha1"]["rows"].get(rid), d["domains"]["sha256"]["rows"].get(rid))' \
+        "degradation row $row_id verified honestly across single-node embedded & hosted profiles in SHA-1 and SHA-256" \
+        python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); rid=sys.argv[2]; ok={"pass","not_applicable_single_node"}; assert all(d["domains"][f]["rows"][rid][p] in ok for f in ("sha1","sha256") for p in ("embedded","hosted")) and all(d["domains"][f]["rows"][rid]["embedded"]=="pass" or d["domains"][f]["rows"][rid]["hosted"]=="pass" for f in ("sha1","sha256")) and all(d["domains"][f]["rows"][rid]["fault_induced"] is True for f in ("sha1","sha256")), (rid, d["domains"]["sha1"]["rows"].get(rid), d["domains"]["sha256"]["rows"].get(rid))' \
         "$REPORT" "$row_id"
 done
 

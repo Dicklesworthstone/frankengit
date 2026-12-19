@@ -604,7 +604,7 @@ fn extract_bead_ids(text: &str) -> BTreeSet<String> {
     ids
 }
 
-fn count_rust_tests_in_file(path: &Path) -> usize {
+pub(crate) fn count_rust_tests_in_file(path: &Path) -> usize {
     let Ok(text) = fs::read_to_string(path) else {
         return 0;
     };

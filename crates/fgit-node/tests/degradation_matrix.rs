@@ -379,12 +379,15 @@ fn deg_002_cas_loss_no_visibility_and_same_seal_retry_embedded_and_hosted() {
                 loser_cand.candidate_commit,
                 loser_cand.bundle_bytes(),
             ));
-        let loser_refused = match loser_term {
-            Err(_) => true,
-            Ok(resp) => matches!(
-                resp.commands[0].terminal.outcome,
-                DecisionOutcome::Refused { .. }
-            ),
+        let (loser_refused, recorded_durable_refusal) = match loser_term {
+            Err(_) => (true, false),
+            Ok(resp) => {
+                let refused = matches!(
+                    resp.commands[0].terminal.outcome,
+                    DecisionOutcome::Refused { .. }
+                );
+                (refused, refused)
+            }
         };
         assert!(loser_refused, "{profile:?}: CAS loser must be refused");
         let mat = observer
@@ -396,7 +399,16 @@ fn deg_002_cas_loss_no_visibility_and_same_seal_retry_embedded_and_hosted() {
             Some(&winner_cand.candidate_commit),
             "{profile:?}: CAS loser must never become visible on refs/heads/main"
         );
-        assert_eq!(generation(observer), gen_after_win);
+        let gen_after_loser = generation(observer);
+        let expected_gen_after_loser = if recorded_durable_refusal {
+            gen_after_win + 1
+        } else {
+            gen_after_win
+        };
+        assert_eq!(
+            gen_after_loser, expected_gen_after_loser,
+            "{profile:?}: refused CAS loser must either leave generation unchanged or record exactly one durable RefusalRecord without mutating refs"
+        );
 
         let retried = add_patch_commit(
             observer,
@@ -406,7 +418,7 @@ fn deg_002_cas_loss_no_visibility_and_same_seal_retry_embedded_and_hosted() {
             b"deg-002-loser-revalidated",
         )
         .expect("revalidated retry commits");
-        assert!(generation(observer) > gen_after_win);
+        assert!(generation(observer) > gen_after_loser);
         assert_ne!(retried, winner_cand.candidate_commit);
 
         if let Some(n2) = loser_node {
@@ -482,14 +494,31 @@ fn deg_003_cell_local_disk_lost_rebuilds_from_fabric_embedded_and_hosted() {
             commit_bytes_before.as_slice(),
             "{profile:?}: canonical Git commit bytes must survive local disk loss"
         );
+        // Incremental reconcile against a wiped derived disk must fail closed (MissingPayload),
+        // and explicit full rebuild from canonical authority + object fabric must succeed cleanly.
+        let incremental_after_wipe =
+            recovered
+                .runtime()
+                .block_on(recovered.reconcile_source_index_local_in(
+                    &recovered.outbox_delivery_context(),
+                    &main_ref(),
+                    None,
+                    None,
+                    Default::default(),
+                    Default::default(),
+                ));
+        assert!(
+            incremental_after_wipe.is_err(),
+            "{profile:?}: incremental reconcile must refuse when derived disk bodies are missing"
+        );
         let (src_after, gen_after) = recovered
             .runtime()
-            .block_on(recovered.reconcile_source_index_local_in(
+            .block_on(recovered.build_source_index_local_in(
                 &recovered.outbox_delivery_context(),
                 &main_ref(),
                 None,
                 None,
-                Default::default(),
+                Some(gen_before.generation_id),
                 Default::default(),
             ))
             .expect("rebuild derived index from canonical fabric");
@@ -745,12 +774,12 @@ fn deg_006_projection_generation_lost_rebuilds_with_degraded_freshness_embedded_
 
         let (rebuilt_src, rebuilt_gen) = node
             .runtime()
-            .block_on(node.reconcile_source_index_local_in(
+            .block_on(node.build_source_index_local_in(
                 &node.outbox_delivery_context(),
                 &main_ref(),
                 None,
-                Some(&first_gen),
-                Default::default(),
+                None,
+                Some(first_gen.generation_id),
                 Default::default(),
             ))
             .expect("rebuild projection from canonical sources");
@@ -1150,6 +1179,23 @@ fn deg_010_runner_compromised_contains_revokes_and_preserves_authority_embedded_
 
 #[test]
 fn deg_011_release_host_unavailable_contract_and_suite_binding_embedded_and_hosted() {
+    use fgit_crypto::{KeyEpoch, KeyScope, PackageRelease, RootSecret, SecretKey};
+    use fgit_release::{
+        AttemptInputs, AttemptJournal, AttemptRunnerRefusal, EntryState, HostFingerprint,
+        MatrixOutcome, SourceEntry, TargetAsset, TargetMatrix, TargetSpec, TargetStep,
+        TargetStepResult, ToolchainIdentity, TreeSnapshot, UnavailableTargetStep, attempt_identity,
+    };
+    use fgit_types::native::{GitOid as ReleaseGitOid, GitOidSha1};
+
+    struct PassingStep;
+    impl TargetStep for PassingStep {
+        fn execute(&mut self, _target: &TargetSpec) -> TargetStepResult {
+            TargetStepResult::Passed {
+                runner_receipt: [0x22; 32],
+            }
+        }
+    }
+
     let rows = load_registry_rows();
     for profile in DeploymentProfile::ALL {
         assert_registry_row(
@@ -1159,14 +1205,85 @@ fn deg_011_release_host_unavailable_contract_and_suite_binding_embedded_and_host
             "emit_partial_or_unsigned_release_manifest",
             profile,
         );
+
+        let scratch = Scratch::new();
+        let stage = scratch.0.join("stage");
+        fs::create_dir_all(&stage).expect("create release stage dir");
+        fs::write(stage.join("fg"), b"deg-011-release-binary").expect("write staged fg asset");
+
+        let seed = match profile {
+            DeploymentProfile::Embedded => 0x11_u8,
+            DeploymentProfile::Hosted => 0x22_u8,
+        };
+        let tree = TreeSnapshot::new().with(SourceEntry::new(
+            "src/lib.rs",
+            [seed; 32],
+            EntryState::Clean,
+        ));
+        let attempt = attempt_identity(&AttemptInputs {
+            source_commit: ReleaseGitOid::Sha1(GitOidSha1::from_bytes([seed; 20])),
+            tree,
+            toolchain: ToolchainIdentity {
+                rustc: "nightly-test".to_owned(),
+                cargo: "nightly-test".to_owned(),
+                pinned_channel: "nightly-2026-08-31".to_owned(),
+            },
+            host: HostFingerprint {
+                target: "x86_64-unknown-linux-gnu".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+            },
+            command: vec!["cargo".to_owned(), "build".to_owned()],
+            env: BTreeMap::new(),
+        })
+        .expect("valid attempt identity");
+        let spec = TargetSpec::new(
+            "x86_64-unknown-linux-gnu",
+            &stage,
+            vec![TargetAsset::new("fg")],
+        )
+        .expect("valid target spec");
+        let matrix = TargetMatrix::new(attempt, vec![spec]).expect("valid target matrix");
+        let key = SecretKey::<PackageRelease>::derive(
+            &RootSecret::from_bytes([0x5a; 32]),
+            KeyEpoch::FIRST,
+            KeyScope::OPERATOR,
+        );
+
+        // Unavailable release host refuses fail-closed and emits ZERO release manifests.
+        let unavail_dir = scratch.0.join("unavail-journal");
+        let mut unavail_journal =
+            AttemptJournal::create(&unavail_dir, matrix.clone()).expect("create unavail journal");
+        let refusal = unavail_journal.run_matrix(&mut UnavailableTargetStep, &key);
+        assert!(
+            matches!(
+                refusal,
+                Err(AttemptRunnerRefusal::TargetRunnerUnavailable { ref target, .. })
+                    if target == "x86_64-unknown-linux-gnu"
+            ),
+            "{profile:?}: expected TargetRunnerUnavailable refusal, got {refusal:?}"
+        );
+        assert!(
+            !unavail_journal.manifest_path().exists(),
+            "{profile:?}: unavailable release host must emit zero release manifests"
+        );
+
+        // Near-identical permitted twin: available runner completes matrix and signs manifest.
+        let clean_dir = scratch.0.join("clean-journal");
+        let mut clean_journal =
+            AttemptJournal::create(&clean_dir, matrix).expect("create clean journal");
+        let outcome = clean_journal
+            .run_matrix(&mut PassingStep, &key)
+            .expect("passing step should complete matrix");
+        assert!(
+            matches!(outcome, MatrixOutcome::Completed { .. }),
+            "{profile:?}: expected Completed matrix outcome, got {outcome:?}"
+        );
+        assert!(
+            clean_journal.manifest_path().is_file(),
+            "{profile:?}: complete target matrix must publish signed manifest"
+        );
     }
-    let release_suite =
-        workspace_root().join("crates/fgit-release/tests/release_attempt_runner.rs");
-    let text = fs::read_to_string(&release_suite).expect("read release_attempt_runner.rs");
-    assert!(
-        text.contains("UnavailableTargetStep") && text.contains("TargetRunnerUnavailable"),
-        "DEG-011 owning suite must exercise UnavailableTargetStep refusal"
-    );
 }
 
 #[test]
