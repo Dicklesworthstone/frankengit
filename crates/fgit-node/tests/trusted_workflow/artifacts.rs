@@ -116,8 +116,15 @@ fn real_outputs_survive_workspace_cleanup_and_provenance_binds_exact_producing_r
             identity.payload_len() as usize,
             produced.outputs[0].payload_bytes
         );
-        assert!(identity.build_capsule_id().is_none());
-        assert!(identity.check_receipt_id().is_none());
+        assert_eq!(
+            identity.build_capsule_id(),
+            Some(&produced.build_input_capsule_id)
+        );
+        assert_eq!(
+            identity.check_receipt_id(),
+            Some(&produced.check_receipt_id)
+        );
+        assert!(produced.output_store_pin.is_some());
         if let Some(source) = identity.source_rcr() {
             assert_eq!(
                 source.algorithm(),
@@ -142,7 +149,14 @@ fn real_outputs_survive_workspace_cleanup_and_provenance_binds_exact_producing_r
             "\"job_id_hex\":\"61\"".into(),
             "\"cache_reuse_authorized\":false".into(),
             "\"job_success_asserted\":false".into(),
-            "\"build_input_capsule_id\":null".into(),
+            format!(
+                "\"build_input_capsule_id\":\"{}\"",
+                hex(produced.build_input_capsule_id.bytes().as_bytes())
+            ),
+            format!(
+                "\"check_receipt_id\":\"{}\"",
+                hex(produced.check_receipt_id.bytes().as_bytes())
+            ),
         ] {
             assert!(manifest.contains(&field), "{field}");
         }

@@ -114,7 +114,8 @@ fn retrieve(
     let provenance = fs::read_to_string(root.join("runs/provenance")).unwrap();
     assert!(provenance.contains("\"input_kind\":\"unpublished_candidate\""));
     assert!(provenance.contains("\"cache_reuse_authorized\":false"));
-    assert!(provenance.contains("\"check_receipt_id\":null"));
+    assert!(!provenance.contains("\"build_input_capsule_id\":null"));
+    assert!(!provenance.contains("\"check_receipt_id\":null"));
     provenance
 }
 

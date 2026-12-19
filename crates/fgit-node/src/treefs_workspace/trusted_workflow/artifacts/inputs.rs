@@ -344,7 +344,12 @@ impl Collector<'_> {
                         "producer output is not in its exact custody receipt".to_owned()
                     })?;
                 if manifests.insert(input.producer.clone()) {
-                    let manifest = self.manifest(&producer.job_id, &producer.outputs);
+                    let manifest = self.manifest(
+                        &producer.job_id,
+                        producer.build_input_capsule_id,
+                        producer.check_receipt_id,
+                        &producer.outputs,
+                    );
                     if manifest.len() > MAX_MANIFEST_BYTES {
                         return Err("producing provenance exceeds its envelope".into());
                     }
@@ -352,6 +357,8 @@ impl Collector<'_> {
                         manifest.as_bytes(),
                         ArtifactPayloadKind::Provenance,
                         "application/json",
+                        Some(producer.build_input_capsule_id),
+                        Some(producer.check_receipt_id),
                     );
                     if *expected.artifact_id() != producer.manifest_id {
                         return Err(
@@ -394,8 +401,8 @@ impl Collector<'_> {
                     output.payload_bytes as u64,
                     MediaType::parse("application/octet-stream").expect("static media type"),
                     ArtifactPayloadKind::CiArtifact,
-                    None,
-                    None,
+                    Some(producer.build_input_capsule_id),
+                    Some(producer.check_receipt_id),
                     self.source_rcr,
                     RetentionProfile::HotEphemeral { ttl_seconds: 86400 },
                 );
@@ -463,6 +470,8 @@ impl Collector<'_> {
                 let expected = super::retained::payload_identity(
                     output.payload_sha256,
                     output.payload_bytes,
+                    Some(provenance.build_input_capsule_id),
+                    Some(provenance.check_receipt_id),
                     super::retained::source_identity(&provenance.source_rcr)?,
                 );
                 if actual != expected || *actual.artifact_id() != input.artifact_id() {

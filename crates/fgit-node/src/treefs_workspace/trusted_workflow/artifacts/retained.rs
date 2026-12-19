@@ -210,6 +210,8 @@ pub struct TrustedWorkflowRetainedArtifactProvenance {
     pub workflow_path: Vec<u8>,
     pub source_rcr: String,
     pub executed_commit: GitOid,
+    pub build_input_capsule_id: Digest,
+    pub check_receipt_id: Digest,
 }
 impl TrustedWorkflowRetainedArtifactProvenance {
     pub(super) fn to_json(&self) -> String {
@@ -254,13 +256,13 @@ impl Collector<'_> {
             .ok_or("retained manifest must be an object")?;
         equal(fields, "type", "trusted_workflow_artifact_provenance")?;
         if fields.get("schema_version").and_then(Value::unsigned) != Some(1)
-            || fields.get("build_input_capsule_id") != Some(&Value::Null)
-            || fields.get("check_receipt_id") != Some(&Value::Null)
             || fields.get("cache_reuse_authorized") != Some(&Value::Bool(false))
             || fields.get("job_success_asserted") != Some(&Value::Bool(false))
         {
             return Err("unsupported retained manifest profile".into());
         }
+        let build_input_capsule_id = parse_digest(text(fields, "build_input_capsule_id")?)?;
+        let check_receipt_id = parse_digest(text(fields, "check_receipt_id")?)?;
         let producer = fields
             .get("producer")
             .and_then(Value::object)
@@ -285,8 +287,8 @@ impl Collector<'_> {
             bytes.len() as u64,
             MediaType::parse("application/json").expect("static media"),
             ArtifactPayloadKind::Provenance,
-            None,
-            None,
+            Some(build_input_capsule_id),
+            Some(check_receipt_id),
             source,
             RetentionProfile::HotEphemeral { ttl_seconds: 86400 },
         );
@@ -318,6 +320,8 @@ impl Collector<'_> {
             source_rcr: source_rcr.to_owned(),
             executed_commit: GitOid::from_hex(format, text(producer, "executed_commit")?)
                 .map_err(|_| "invalid retained executed commit")?,
+            build_input_capsule_id,
+            check_receipt_id,
         };
         if provenance.run_id == [0; 16] || provenance.executed_commit.is_zero() {
             return Err("retained producer has a null run or commit identity".into());
@@ -372,7 +376,13 @@ impl Collector<'_> {
             let Some(Value::Bool(executable)) = output.get("executable") else {
                 return Err("retained output mode missing".into());
             };
-            let expected = payload_identity(payload_sha256, payload_bytes, source);
+            let expected = payload_identity(
+                payload_sha256,
+                payload_bytes,
+                Some(build_input_capsule_id),
+                Some(check_receipt_id),
+                source,
+            );
             if *expected.artifact_id() != artifact_id {
                 return Err("retained output identity differs from its metadata".into());
             }
@@ -408,6 +418,8 @@ impl Collector<'_> {
 pub(super) fn payload_identity(
     payload: Digest,
     bytes: usize,
+    build_capsule_id: Option<Digest>,
+    check_receipt_id: Option<Digest>,
     source_rcr: Option<Digest>,
 ) -> ArtifactIdentity {
     ArtifactIdentity::new(
@@ -415,8 +427,8 @@ pub(super) fn payload_identity(
         bytes as u64,
         MediaType::parse("application/octet-stream").expect("static media"),
         ArtifactPayloadKind::CiArtifact,
-        None,
-        None,
+        build_capsule_id,
+        check_receipt_id,
         source_rcr,
         RetentionProfile::HotEphemeral { ttl_seconds: 86400 },
     )

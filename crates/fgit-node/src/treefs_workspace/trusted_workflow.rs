@@ -1098,8 +1098,11 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
         ) {
             Ok(workspace) => {
                 self.current = Some((workspace, ledger));
-                if let (Some(collector), Some(receipt)) = (&mut self.artifacts, input_receipt) {
-                    collector.inputs.push(receipt);
+                if let Some(collector) = &mut self.artifacts {
+                    collector.prepare_job_capsule(job, input_receipt.as_ref())?;
+                    if let Some(receipt) = input_receipt {
+                        collector.inputs.push(receipt);
+                    }
                 }
                 Ok(())
             }

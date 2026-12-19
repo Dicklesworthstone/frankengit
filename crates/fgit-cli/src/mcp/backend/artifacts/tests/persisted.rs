@@ -545,8 +545,14 @@ fn actual_failed_workflow_binary_logs_are_readable_by_exact_ids_after_mcp_reopen
                 metadata["canonical_repository_published"],
                 Value::Bool(false)
             );
-            assert_eq!(metadata["build_capsule_sha256"], Value::Null);
-            assert_eq!(metadata["check_receipt_sha256"], Value::Null);
+            assert_eq!(
+                metadata["build_capsule_sha256"].text(),
+                Some(hex(captured.build_input_capsule_id.bytes().as_bytes()).as_str())
+            );
+            assert_eq!(
+                metadata["check_receipt_sha256"].text(),
+                Some(hex(captured.check_receipt_id.bytes().as_bytes()).as_str())
+            );
             let downloaded = invoke(
                 &mut server,
                 &mut backend,

@@ -211,6 +211,8 @@ pub use treefs_workspace::{
     TrustedWorkflowRetainedArtifactProvenance, TrustedWorkflowRun, TrustedWorkflowStepLog,
     WorkspaceBatchJob, WorkspaceBatchResult, WorkspaceHostTelemetry, WorkspaceInputSharing,
     WorkspaceSymlinkInputs, WorkspaceToolFailure, WorkspaceToolResult,
+    active_trusted_shell_reuse_policy, open_output_store_custody, output_store_directory,
+    output_store_scope, read_output_store_pin,
 };
 pub use treefs_workspace::{ForgeEventDisclosureProfile, ForgeEventReadGrants};
 pub use treefs_workspace::{

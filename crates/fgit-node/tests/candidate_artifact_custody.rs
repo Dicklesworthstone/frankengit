@@ -84,8 +84,14 @@ fn export(config: &Config, report: &TrustedWorkflowRun, root: &Path) -> (Vec<u8>
     let identity = store(config, report)
         .export(&selected.outputs[0].artifact_id, &payload, &op)
         .unwrap();
-    assert!(identity.build_capsule_id().is_none());
-    assert!(identity.check_receipt_id().is_none());
+    assert_eq!(
+        identity.build_capsule_id(),
+        Some(&selected.build_input_capsule_id)
+    );
+    assert_eq!(
+        identity.check_receipt_id(),
+        Some(&selected.check_receipt_id)
+    );
     store(config, report)
         .export(&selected.manifest_id, &provenance, &op)
         .unwrap();
@@ -94,6 +100,10 @@ fn export(config: &Config, report: &TrustedWorkflowRun, root: &Path) -> (Vec<u8>
         fs::read_to_string(provenance).unwrap(),
     )
 }
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn assert_provenance(report: &TrustedWorkflowRun, manifest: &str) {
     for field in [
         format!("\"source_commit\":\"{}\"", report.source_commit),
@@ -102,7 +112,14 @@ fn assert_provenance(report: &TrustedWorkflowRun, manifest: &str) {
         "\"input_kind\":\"unpublished_candidate\"".into(),
         "\"cache_reuse_authorized\":false".into(),
         "\"job_success_asserted\":false".into(),
-        "\"check_receipt_id\":null".into(),
+        format!(
+            "\"build_input_capsule_id\":\"{}\"",
+            hex(report.artifacts[0].build_input_capsule_id.bytes().as_bytes())
+        ),
+        format!(
+            "\"check_receipt_id\":\"{}\"",
+            hex(report.artifacts[0].check_receipt_id.bytes().as_bytes())
+        ),
     ] {
         assert!(manifest.contains(&field), "missing provenance: {field}");
     }

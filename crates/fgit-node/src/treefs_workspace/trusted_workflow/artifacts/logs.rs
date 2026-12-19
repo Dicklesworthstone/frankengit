@@ -73,6 +73,8 @@ impl TrustedWorkflowStepLog {
 pub struct TrustedWorkflowJobLogs {
     pub job_id: String,
     pub manifest_id: Digest,
+    pub build_input_capsule_id: Digest,
+    pub check_receipt_id: Digest,
     pub observed_outcome: JobOutcome,
     pub logs: Vec<TrustedWorkflowStepLog>,
 }
@@ -153,6 +155,44 @@ impl Collector<'_> {
             }
         }
         self.session.charge(total)?;
+        let capsule = self.capsule_for_job(&report.id, Some(report))?;
+        let mut stream_tags = Vec::with_capacity(report.steps.len() * 2);
+        let mut log_root_bytes = Vec::new();
+        let mut elapsed_millis: u64 = 0;
+        for step in &report.steps {
+            elapsed_millis = elapsed_millis.saturating_add(step.observation.elapsed_millis);
+            for (stream, bytes) in [
+                (TrustedWorkflowLogStream::Stdout, &step.observation.stdout),
+                (TrustedWorkflowLogStream::Stderr, &step.observation.stderr),
+            ] {
+                let tag = format!("log:{:03}:{}", step.index, stream.token()).into_bytes();
+                let payload_digest = super::digest(bytes);
+                log_root_bytes.extend_from_slice(&tag);
+                log_root_bytes.push(0);
+                log_root_bytes.extend_from_slice(payload_digest.bytes().as_bytes());
+                stream_tags.push((tag, payload_digest));
+            }
+        }
+        let bindings: Vec<(&[u8], Digest)> = stream_tags
+            .iter()
+            .map(|(tag, payload_digest)| (tag.as_slice(), *payload_digest))
+            .collect();
+        let check_receipt = super::output_custody::emit_check_receipt(
+            &capsule,
+            self.session.config.trust_domain(),
+            &super::output_custody::JobReceiptObservation {
+                job_index: index,
+                outcome: report.outcome,
+                output_bindings: &bindings,
+                total_payload_bytes: total as u64,
+                elapsed_millis,
+                step_count: u32::try_from(report.steps.len()).unwrap_or(u32::MAX),
+                log_root_bytes: &log_root_bytes,
+            },
+        )?;
+        let build_input_capsule_id = capsule.id().commitment().digest();
+        let check_receipt_id = super::output_custody::check_receipt_digest(&check_receipt);
+
         let op = ArtifactOperation::new(
             self.session.config.maximum_bytes.max(MAX_MANIFEST_BYTES) as u64,
             Duration::from_secs(3600),
@@ -172,6 +212,8 @@ impl Collector<'_> {
                     bytes,
                     ArtifactPayloadKind::BuildLog,
                     "application/octet-stream",
+                    Some(build_input_capsule_id),
+                    Some(check_receipt_id),
                 );
                 self.store_payload(
                     directory,
@@ -200,7 +242,8 @@ impl Collector<'_> {
                 });
             }
         }
-        let manifest = self.log_manifest(report, &logs);
+        let manifest =
+            self.log_manifest(report, build_input_capsule_id, check_receipt_id, &logs);
         if manifest.len() > MAX_MANIFEST_BYTES {
             return Err("log provenance manifest exceeds 1 MiB".into());
         }
@@ -208,6 +251,8 @@ impl Collector<'_> {
             manifest.as_bytes(),
             ArtifactPayloadKind::Provenance,
             "application/json",
+            Some(build_input_capsule_id),
+            Some(check_receipt_id),
         );
         self.store_payload(
             directory,
@@ -218,9 +263,25 @@ impl Collector<'_> {
             &op,
             live,
         )?;
+        // Persist successful logs-only jobs into FileOutputStore root-last
+        // (jobs that also captured selected outputs already recorded their
+        // canonical capsule receipt in capture_inner).
+        if report.outcome == JobOutcome::Succeeded
+            && !self.jobs.iter().any(|saved| saved.job_id == report.id)
+        {
+            let _ = self.record_output_store_receipt(
+                index,
+                &report.id,
+                &capsule,
+                &check_receipt,
+                live,
+            )?;
+        }
         let saved = TrustedWorkflowJobLogs {
             job_id: report.id.clone(),
             manifest_id: *identity.artifact_id(),
+            build_input_capsule_id,
+            check_receipt_id,
             observed_outcome: report.outcome,
             logs,
         };
@@ -247,15 +308,23 @@ impl Collector<'_> {
         Ok(())
     }
 
-    fn log_manifest(&self, report: &JobReport, logs: &[TrustedWorkflowStepLog]) -> String {
+    fn log_manifest(
+        &self,
+        report: &JobReport,
+        build_input_capsule_id: Digest,
+        check_receipt_id: Digest,
+        logs: &[TrustedWorkflowStepLog],
+    ) -> String {
         let mut manifest = format!(
-            "{{\"type\":\"trusted_workflow_log_provenance\",\"schema_version\":1,\"producer\":{{{}}},\"attempt_sha256\":\"{}\",\"workflow_source_sha256\":\"{}\",\"workflow_graph_sha256\":\"{}\",\"job_id_hex\":\"{}\",\"observed_job_outcome\":\"{}\",\"build_input_capsule_id\":null,\"check_receipt_id\":null,\"cache_reuse_authorized\":false,\"job_success_asserted\":false,\"logs\":[{}]}}",
+            "{{\"type\":\"trusted_workflow_log_provenance\",\"schema_version\":1,\"producer\":{{{}}},\"attempt_sha256\":\"{}\",\"workflow_source_sha256\":\"{}\",\"workflow_graph_sha256\":\"{}\",\"job_id_hex\":\"{}\",\"observed_job_outcome\":\"{}\",\"build_input_capsule_id\":\"{}\",\"check_receipt_id\":\"{}\",\"cache_reuse_authorized\":false,\"job_success_asserted\":false,\"logs\":[{}]}}",
             self.producer,
             hex(&self.attempt_sha256),
             self.workflow_source,
             self.workflow_graph,
             hex(report.id.as_bytes()),
             report.outcome.token(),
+            digest_hex(build_input_capsule_id),
+            digest_hex(check_receipt_id),
             logs_json(logs),
         );
         if let Some(inputs) = self.inputs.iter().find(|inputs| inputs.job_id == report.id) {

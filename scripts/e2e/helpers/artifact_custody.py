@@ -569,7 +569,8 @@ def retrieve_workflow_logs(fmt, label, node, inc, report, directory, expected):
         assert manifest['attempt_sha256'] == hashlib.sha256((directory / 'attempt.json').read_bytes()).hexdigest()
         assert manifest['producer']['source_commit'] == report['source_commit']
         assert not manifest['job_success_asserted'] and not manifest['cache_reuse_authorized']
-        assert manifest['build_input_capsule_id'] is None and manifest['check_receipt_id'] is None
+        assert isinstance(manifest['build_input_capsule_id'], str) and len(manifest['build_input_capsule_id']) == 64
+        assert isinstance(manifest['check_receipt_id'], str) and len(manifest['check_receipt_id']) == 64
         for log in captured['logs']:
             operator_logs.append((captured['job_id_hex'], directory / f'job-{index:03d}-logs.json',
                                   log, expected[(job_id, log['step_index'], log['stream'])],
@@ -589,8 +590,8 @@ def retrieve_workflow_logs(fmt, label, node, inc, report, directory, expected):
             route = '/api/v1/artifacts/' + artifact_id
             _, metadata = artifact_http(url, route, tokens['artifact'])
             metadata_before[artifact_id] = verify_artifact_metadata(metadata, artifact_id, payload, inc, kind)
-            assert metadata_before[artifact_id]['build_capsule_sha256'] is None
-            assert metadata_before[artifact_id]['check_receipt_sha256'] is None
+            assert isinstance(metadata_before[artifact_id]['build_capsule_sha256'], str) and len(metadata_before[artifact_id]['build_capsule_sha256']) == 64
+            assert isinstance(metadata_before[artifact_id]['check_receipt_sha256'], str) and len(metadata_before[artifact_id]['check_receipt_sha256']) == 64
             fields, downloaded = artifact_http(url, route + '/content', tokens['artifact'])
             assert downloaded == payload and fields['content-type'] == 'application/octet-stream'
             (root / (fmt + '-' + label + '-log-' + artifact_id + '.payload')).write_bytes(downloaded)

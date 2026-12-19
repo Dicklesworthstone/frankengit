@@ -136,8 +136,14 @@ fn verify_logs(contract: &Config, run: &TrustedWorkflowRun) {
                 assert_eq!(identity.payload_kind(), ArtifactPayloadKind::BuildLog);
                 assert_eq!(identity.payload_digest(), &log.payload_sha256);
                 assert_eq!(identity.payload_len(), bytes.len() as u64);
-                assert!(identity.build_capsule_id().is_none());
-                assert!(identity.check_receipt_id().is_none());
+                assert_eq!(
+                    identity.build_capsule_id(),
+                    Some(&captured.build_input_capsule_id)
+                );
+                assert_eq!(
+                    identity.check_receipt_id(),
+                    Some(&captured.check_receipt_id)
+                );
             }
         }
         let (identity, manifest) = artifacts.read_payload(&captured.manifest_id, &op).unwrap();

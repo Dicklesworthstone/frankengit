@@ -63,6 +63,10 @@ pub(super) fn identity(
             part(&mut hash, input.destination());
         }
     }
+    if artifacts.trust_domain() != crate::TRUSTED_WORKFLOW_ARTIFACT_TRUST {
+        part(&mut hash, b"frankengit/artifact-trust-domain/v1");
+        part(&mut hash, artifacts.trust_domain().as_bytes());
+    }
     hash.finish()
 }
 

@@ -655,8 +655,11 @@ fn failed_binary_log_custody_binds_observations_and_exports_after_capture_cleanu
             .export(&log.artifact_id, &output, &operation)
             .unwrap();
         assert_eq!(identity.payload_kind(), ArtifactPayloadKind::BuildLog);
-        assert!(identity.build_capsule_id().is_none());
-        assert!(identity.check_receipt_id().is_none());
+        assert_eq!(
+            identity.build_capsule_id(),
+            Some(&saved.build_input_capsule_id)
+        );
+        assert_eq!(identity.check_receipt_id(), Some(&saved.check_receipt_id));
         assert_eq!(fs::read(output).unwrap(), bytes);
     }
     let receipt = fs::read_to_string(fixture.directory.join("job-004-logs.json")).unwrap();
@@ -668,6 +671,14 @@ fn failed_binary_log_custody_binds_observations_and_exports_after_capture_cleanu
         "\"exit_code\":7".to_owned(),
         "\"job_success_asserted\":false".to_owned(),
         "\"cache_reuse_authorized\":false".to_owned(),
+        format!(
+            "\"build_input_capsule_id\":\"{}\"",
+            digest_hex(saved.build_input_capsule_id)
+        ),
+        format!(
+            "\"check_receipt_id\":\"{}\"",
+            digest_hex(saved.check_receipt_id)
+        ),
         format!("\"attempt_sha256\":\"{}\"", hex(&collector.attempt_sha256)),
         format!(
             "\"manifest_id_sha256\":\"{}\"",

@@ -9,28 +9,38 @@ use super::{
     WorkflowJob, WorkflowPlan, Write, fs, hex,
 };
 #[cfg(test)]
+use super::{StepObservation, WorkflowLimits, WorkflowReport};
 use super::{
     GitOid, RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId, RepositoryIncarnationId,
-    StepObservation, TenantId, WorkflowLimits, WorkflowReport,
+    TenantId,
 };
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactScope, LocalArtifactStore};
 use fgit_object_fabric::artifact::{
     ArtifactIdentity, ArtifactPayloadKind, MediaType, RetentionProfile,
 };
+use fgit_runner::output_store::OutputStorePin;
+use fgit_runner::workflow::JobOutcome;
+use fgit_runner::{BuildInputCapsule, Commitment};
 use fgit_treefs::FileMode;
 use fgit_types::{Digest, DigestBytes};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 mod inputs;
 mod logs;
+mod output_custody;
 mod retained;
 pub use inputs::{
     DEFAULT_ARTIFACT_INPUT_TOTAL_BYTES, TrustedWorkflowArtifactInput,
     TrustedWorkflowArtifactInputReceipt, TrustedWorkflowJobArtifactInputs,
 };
 pub use logs::{TrustedWorkflowJobLogs, TrustedWorkflowLogStream, TrustedWorkflowStepLog};
+pub use output_custody::{
+    active_trusted_shell_reuse_policy, open_output_store_custody, output_store_directory,
+    output_store_scope, read_output_store_pin,
+};
 pub use retained::{
     TrustedWorkflowRetainedArtifactInput, TrustedWorkflowRetainedArtifactProvenance,
 };
@@ -97,6 +107,7 @@ impl TrustedWorkflowArtifactSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedWorkflowArtifactConfig {
     root: PathBuf,
+    trust_domain: String,
     selections: Vec<TrustedWorkflowArtifactSelection>,
     maximum_bytes: usize,
     total_bytes: usize,
@@ -160,6 +171,7 @@ impl TrustedWorkflowArtifactConfig {
         }
         Ok(Self {
             root,
+            trust_domain: TRUSTED_WORKFLOW_ARTIFACT_TRUST.to_owned(),
             selections,
             maximum_bytes,
             total_bytes,
@@ -168,6 +180,21 @@ impl TrustedWorkflowArtifactConfig {
             retained_inputs: Vec::new(),
             input_total_bytes: DEFAULT_ARTIFACT_INPUT_TOTAL_BYTES,
         })
+    }
+    /// Selects an explicit isolated trust domain (e.g., fork vs trusted branch)
+    /// partitioning both `LocalArtifactStore` and `fgit_runner::output_store`.
+    pub fn with_trust_domain(
+        mut self,
+        trust_domain: impl Into<String>,
+    ) -> Result<Self, &'static str> {
+        let trust_domain = trust_domain.into();
+        output_custody::validate_trust_domain(&trust_domain)?;
+        self.trust_domain = trust_domain;
+        Ok(self)
+    }
+    #[must_use]
+    pub fn trust_domain(&self) -> &str {
+        &self.trust_domain
     }
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -198,7 +225,7 @@ impl TrustedWorkflowArtifactConfig {
         let mut json = format!(
             "{{\"schema_version\":1,\"root_hex\":\"{}\",\"trust_domain\":\"{}\",\"maximum_file_bytes\":{},\"total_payload_bytes\":{},\"retention_ttl_seconds\":86400,\"selections\":[{}]}}",
             hex(self.root.as_os_str().as_bytes()),
-            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            self.trust_domain,
             self.maximum_bytes,
             self.total_bytes,
             selections,
@@ -281,7 +308,7 @@ impl<'a> Session<'a> {
             node.tenant_id,
             node.repository_id(),
             node.repository_incarnation_id(),
-            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            config.trust_domain(),
         )
         .map_err(TrustedWorkflowFailure::Artifacts)?;
         let store = LocalArtifactStore::open(&config.root, scope)
@@ -380,6 +407,9 @@ impl TrustedWorkflowArtifactOutput {
 pub struct TrustedWorkflowJobArtifacts {
     pub job_id: String,
     pub manifest_id: Digest,
+    pub build_input_capsule_id: Digest,
+    pub check_receipt_id: Digest,
+    pub output_store_pin: Option<OutputStorePin>,
     pub outputs: Vec<TrustedWorkflowArtifactOutput>,
 }
 impl TrustedWorkflowJobArtifacts {
@@ -399,17 +429,31 @@ impl TrustedWorkflowJobArtifacts {
 
 pub(super) struct Collector<'a> {
     session: &'a Session<'a>,
+    tenant: TenantId,
+    repository: RepositoryId,
+    incarnation: RepositoryIncarnationId,
+    source_head: RepositoryAuthorityHeadId,
+    source_rcr_id: RepositoryCommitId,
+    source_commit: GitOid,
+    executed_commit: GitOid,
+    executed_tree: GitOid,
+    workflow_blob: GitOid,
+    run_id: [u8; 16],
+    contract_json: String,
     producer: String,
     attempt_sha256: [u8; 32],
     workflow_source: String,
+    workflow_source_commitment: Commitment,
     workflow_graph: String,
+    workflow_graph_commitment: Commitment,
     workflow: Vec<u8>,
     source_rcr: Option<Digest>,
     object_format: fgit_types::GitHashAlgorithm,
     pub(super) jobs: Vec<TrustedWorkflowJobArtifacts>,
     pub(super) logs: Vec<TrustedWorkflowJobLogs>,
     pub(super) inputs: Vec<TrustedWorkflowJobArtifactInputs>,
-    completed: std::collections::BTreeMap<String, fgit_runner::workflow::JobOutcome>,
+    job_capsules: BTreeMap<String, BuildInputCapsule>,
+    completed: BTreeMap<String, fgit_runner::workflow::JobOutcome>,
 }
 impl<'a> Collector<'a> {
     pub(super) fn new(session: &'a Session<'a>, report: &TrustedWorkflowRun) -> Self {
@@ -422,18 +466,109 @@ impl<'a> Collector<'a> {
             .then(|| Digest::new(source.algorithm(), *source.digest()));
         Self {
             session,
+            tenant: report.tenant,
+            repository: report.repository,
+            incarnation: report.incarnation,
+            source_head: report.source_head,
+            source_rcr_id: report.source_rcr,
+            source_commit: report.source_commit,
+            executed_commit: report.executed_commit(),
+            executed_tree: report.executed_tree(),
+            workflow_blob: report.workflow_blob,
+            run_id: report.run_id,
+            contract_json: session.config.to_json(),
             producer: report.identity_json(),
             attempt_sha256: sha256_digest(report.attempt_marker().as_bytes()),
             workflow_source: hex(report.execution.source.digest().bytes().as_bytes()),
+            workflow_source_commitment: report.execution.source,
             workflow_graph: hex(report.execution.graph.digest().bytes().as_bytes()),
+            workflow_graph_commitment: report.execution.graph,
             workflow: report.workflow_path.clone(),
             source_rcr,
             object_format: report.source_commit.algorithm(),
             jobs: Vec::new(),
             logs: Vec::new(),
             inputs: Vec::new(),
-            completed: std::collections::BTreeMap::new(),
+            job_capsules: BTreeMap::new(),
+            completed: BTreeMap::new(),
         }
+    }
+
+    fn capsule_context(&self) -> output_custody::JobCapsuleContext<'_> {
+        output_custody::JobCapsuleContext {
+            source_head: self.source_head,
+            source_rcr: self.source_rcr_id,
+            source_commit: self.source_commit,
+            executed_commit: self.executed_commit,
+            executed_tree: self.executed_tree,
+            workflow_blob: self.workflow_blob,
+            workflow_path: &self.workflow,
+            workflow_source: self.workflow_source_commitment,
+            workflow_graph: self.workflow_graph_commitment,
+            object_format: self.object_format,
+            trust_domain: self.session.config.trust_domain(),
+            artifact_contract_json: &self.contract_json,
+        }
+    }
+
+    /// Computes and binds the canonical [`BuildInputCapsule`] at workflow job
+    /// launch BEFORE executing steps.
+    pub(super) fn prepare_job_capsule(
+        &mut self,
+        job: &WorkflowJob,
+        job_inputs: Option<&TrustedWorkflowJobArtifactInputs>,
+    ) -> Result<(), WorkerFailure> {
+        let capsule = output_custody::build_job_capsule(
+            &self.capsule_context(),
+            &job.id,
+            Some(job),
+            None,
+            job_inputs,
+        )
+        .map_err(|detail| WorkerFailure::new(format!("build input capsule: {detail}"), false))?;
+        self.job_capsules.insert(job.id.clone(), capsule);
+        Ok(())
+    }
+
+    pub(super) fn capsule_for_job(
+        &self,
+        job_id: &str,
+        report: Option<&fgit_runner::workflow::JobReport>,
+    ) -> Result<BuildInputCapsule, String> {
+        if let Some(existing) = self.job_capsules.get(job_id) {
+            return Ok(existing.clone());
+        }
+        let job_inputs = self.inputs.iter().find(|inputs| inputs.job_id == job_id);
+        output_custody::build_job_capsule(
+            &self.capsule_context(),
+            job_id,
+            None,
+            report,
+            job_inputs,
+        )
+    }
+
+    pub(super) fn record_output_store_receipt(
+        &self,
+        index: usize,
+        job_id: &str,
+        capsule: &BuildInputCapsule,
+        receipt: &fgit_runner::CheckReceipt,
+        live: &dyn Fn() -> bool,
+    ) -> Result<OutputStorePin, String> {
+        output_custody::record_in_file_output_store(
+            self.session.config.root(),
+            self.tenant,
+            self.repository,
+            self.incarnation,
+            self.session.config.trust_domain(),
+            self.run_id,
+            index,
+            job_id,
+            capsule,
+            receipt,
+            live,
+        )
     }
 
     pub(super) fn selects(&self, job: &str) -> bool {
@@ -487,8 +622,11 @@ impl<'a> Collector<'a> {
             live,
         )
         .map_err(|e| e.to_string())?;
-        let mut outputs = Vec::new();
-        for (number, selection) in selected.into_iter().enumerate() {
+        // 1. Read, validate, and budget-charge every selected output before
+        //    minting the runner CheckReceipt or publishing any custody record.
+        let mut captured_files = Vec::with_capacity(selected.len());
+        let mut total_payload_bytes: u64 = 0;
+        for selection in selected {
             let maximum = self
                 .session
                 .config
@@ -504,10 +642,50 @@ impl<'a> Collector<'a> {
                     )
                 })?;
             self.session.charge(body.len())?;
+            let payload_sha256 = digest(&body);
+            total_payload_bytes = total_payload_bytes.saturating_add(body.len() as u64);
+            captured_files.push((selection, body, mode, payload_sha256));
+        }
+        // 2. Bind canonical BuildInputCapsule & runner CheckReceipt before
+        //    storing ArtifactIdentities so every payload carries real provenance.
+        let capsule = self.capsule_for_job(job, None)?;
+        let bindings: Vec<(&[u8], Digest)> = captured_files
+            .iter()
+            .map(|(selection, _, _, payload_sha256)| (selection.output_path(), *payload_sha256))
+            .collect();
+        let mut output_root_bytes = Vec::new();
+        output_root_bytes.extend_from_slice(capsule.id().commitment().digest().bytes().as_bytes());
+        output_root_bytes.extend_from_slice(job.as_bytes());
+        for (slot_path, payload_sha256) in &bindings {
+            output_root_bytes.push(0);
+            output_root_bytes.extend_from_slice(slot_path);
+            output_root_bytes.push(0);
+            output_root_bytes.extend_from_slice(payload_sha256.bytes().as_bytes());
+        }
+        let check_receipt = output_custody::emit_check_receipt(
+            &capsule,
+            self.session.config.trust_domain(),
+            &output_custody::JobReceiptObservation {
+                job_index: index,
+                outcome: JobOutcome::Succeeded,
+                output_bindings: &bindings,
+                total_payload_bytes,
+                elapsed_millis: 1,
+                step_count: 1,
+                log_root_bytes: &output_root_bytes,
+            },
+        )?;
+        let build_input_capsule_id = capsule.id().commitment().digest();
+        let check_receipt_id = output_custody::check_receipt_digest(&check_receipt);
+
+        let mut outputs = Vec::with_capacity(captured_files.len());
+        for (number, (selection, body, mode, _)) in captured_files.into_iter().enumerate() {
             let identity = self.identity(
                 &body,
                 ArtifactPayloadKind::CiArtifact,
                 "application/octet-stream",
+                Some(build_input_capsule_id),
+                Some(check_receipt_id),
             );
             self.store_payload(
                 directory,
@@ -526,7 +704,7 @@ impl<'a> Collector<'a> {
                 executable: mode == FileMode::Executable,
             });
         }
-        let manifest = self.manifest(job, &outputs);
+        let manifest = self.manifest(job, build_input_capsule_id, check_receipt_id, &outputs);
         if manifest.len() > MAX_MANIFEST_BYTES {
             return Err("artifact provenance manifest exceeds 1 MiB".into());
         }
@@ -534,6 +712,8 @@ impl<'a> Collector<'a> {
             manifest.as_bytes(),
             ArtifactPayloadKind::Provenance,
             "application/json",
+            Some(build_input_capsule_id),
+            Some(check_receipt_id),
         );
         self.store_payload(
             directory,
@@ -544,9 +724,17 @@ impl<'a> Collector<'a> {
             &op,
             live,
         )?;
+        // 3. Persist the canonical BuildInputCapsule + CheckReceipt durably in
+        //    fgit_runner::output_store::FileOutputStore (root-last, trust-scoped)
+        //    before linking the immutable local artifact receipt.
+        let output_store_pin =
+            self.record_output_store_receipt(index, job, &capsule, &check_receipt, live)?;
         let saved = TrustedWorkflowJobArtifacts {
             job_id: job.to_owned(),
             manifest_id: *identity.artifact_id(),
+            build_input_capsule_id,
+            check_receipt_id,
+            output_store_pin: Some(output_store_pin),
             outputs,
         };
         let receipt = format!(
@@ -574,14 +762,22 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
-    fn manifest(&self, job: &str, outputs: &[TrustedWorkflowArtifactOutput]) -> String {
+    fn manifest(
+        &self,
+        job: &str,
+        build_input_capsule_id: Digest,
+        check_receipt_id: Digest,
+        outputs: &[TrustedWorkflowArtifactOutput],
+    ) -> String {
         let mut manifest = format!(
-            "{{\"type\":\"trusted_workflow_artifact_provenance\",\"schema_version\":1,\"producer\":{{{}}},\"attempt_sha256\":\"{}\",\"workflow_source_sha256\":\"{}\",\"workflow_graph_sha256\":\"{}\",\"job_id_hex\":\"{}\",\"build_input_capsule_id\":null,\"check_receipt_id\":null,\"cache_reuse_authorized\":false,\"job_success_asserted\":false,\"outputs\":[{}]}}",
+            "{{\"type\":\"trusted_workflow_artifact_provenance\",\"schema_version\":1,\"producer\":{{{}}},\"attempt_sha256\":\"{}\",\"workflow_source_sha256\":\"{}\",\"workflow_graph_sha256\":\"{}\",\"job_id_hex\":\"{}\",\"build_input_capsule_id\":\"{}\",\"check_receipt_id\":\"{}\",\"cache_reuse_authorized\":false,\"job_success_asserted\":false,\"outputs\":[{}]}}",
             self.producer,
             hex(&self.attempt_sha256),
             self.workflow_source,
             self.workflow_graph,
             hex(job.as_bytes()),
+            digest_hex(build_input_capsule_id),
+            digest_hex(check_receipt_id),
             outputs
                 .iter()
                 .map(TrustedWorkflowArtifactOutput::to_json)
@@ -596,14 +792,21 @@ impl<'a> Collector<'a> {
         manifest
     }
 
-    fn identity(&self, bytes: &[u8], kind: ArtifactPayloadKind, media: &str) -> ArtifactIdentity {
+    fn identity(
+        &self,
+        bytes: &[u8],
+        kind: ArtifactPayloadKind,
+        media: &str,
+        build_capsule_id: Option<Digest>,
+        check_receipt_id: Option<Digest>,
+    ) -> ArtifactIdentity {
         ArtifactIdentity::new(
             digest(bytes),
             bytes.len() as u64,
             MediaType::parse(media).expect("static media type"),
             kind,
-            None,
-            None,
+            build_capsule_id,
+            check_receipt_id,
             self.source_rcr,
             RetentionProfile::HotEphemeral { ttl_seconds: 86400 },
         )

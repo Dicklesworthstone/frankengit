@@ -92,7 +92,8 @@ pub use trusted_workflow::artifacts::{
     TrustedWorkflowArtifactSelection, TrustedWorkflowJobArtifactInputs,
     TrustedWorkflowJobArtifacts, TrustedWorkflowJobLogs, TrustedWorkflowLogStream,
     TrustedWorkflowRetainedArtifactInput, TrustedWorkflowRetainedArtifactProvenance,
-    TrustedWorkflowStepLog,
+    TrustedWorkflowStepLog, active_trusted_shell_reuse_policy, open_output_store_custody,
+    output_store_directory, output_store_scope, read_output_store_pin,
 };
 #[cfg(target_os = "linux")]
 pub use trusted_workflow::workflow_watch;
