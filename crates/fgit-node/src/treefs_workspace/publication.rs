@@ -230,6 +230,10 @@ impl OneNode {
         expected_candidate: GitOid,
         input: &[u8],
     ) -> Result<AdmissionResult, NodeWorkspaceRefusal> {
+        let _stage_guard = self.pipeline_budget.begin_stage(
+            crate::pipeline_budget::PipelineKind::ReceivePackPush,
+            "fsqlite",
+        );
         self.apply_workspace_bundle_with_authentication_in(
             request,
             principal_id,

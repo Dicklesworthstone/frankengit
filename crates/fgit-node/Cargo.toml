@@ -48,6 +48,7 @@ fgit-types.workspace = true
 fgit-treefs.workspace = true
 fgit-verified-read.workspace = true
 fgit-wire.workspace = true
+fgit-witness.workspace = true
 # This names the FrankenSQLite context held for the authority store lifetime.
 # It is already in the admitted fsqlite authority closure (DEP-202), so this
 # direct edge adds no new dependency surface.

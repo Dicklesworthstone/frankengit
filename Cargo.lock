@@ -938,6 +938,7 @@ dependencies = [
  "fgit-pack",
  "fgit-policy",
  "fgit-projection",
+ "fgit-proof-bridge",
  "fgit-raptorq",
  "fgit-reference",
  "fgit-release",
@@ -953,6 +954,7 @@ dependencies = [
  "fgit-types",
  "fgit-verified-read",
  "fgit-wire",
+ "fgit-witness",
  "fsqlite-types",
  "rustix",
 ]

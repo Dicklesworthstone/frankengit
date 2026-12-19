@@ -82,6 +82,7 @@ pub use degradation_runtime::{
     ServiceAction, run_runtime_degradation_conformance_probe,
 };
 pub mod evidence_exchange;
+pub mod pipeline_budget;
 pub use account_records::{
     AccountOperationRefusal, AuthenticatedAccountSession, CreateAccountAgentCredentialRequest,
     CreateAccountTokenRequest, IdentityAuthorityConfig, IssuedAccountAgentCredential,
@@ -93,6 +94,12 @@ pub use evidence_exchange::{
     ImportForeignEvidenceRequest, ImportedForeignEvidenceReceipt, LocalDirectoryArtifactResolver,
     PortableEvidencePack, UpstreamEvidenceSource, derive_origin_signing_key,
     generate_origin_root_secret_bytes,
+};
+pub use pipeline_budget::{
+    ArrivalCurve, BreachReason, BudgetEnvelopeBreached, CertificateStatus, ComposedServiceCurve,
+    HashDomainTag, NodePipelineBudgetTracker, PipelineBudgetCertificate, PipelineKind,
+    QueueDiscipline, QueueMetricsSnapshot, QueueMonitorConfig, QueueObservation, SheddingAction,
+    StageBudgetShare, StageServiceCurve, beta_clone_default, beta_push_default,
 };
 mod identity_records;
 pub use identity_records::{
@@ -108,17 +115,17 @@ pub use plane_channel::{
 };
 pub mod releases_attachments;
 pub mod s3_fifo;
-pub use s3_fifo::{
-    A11LossMatrix, AdmissionAction, CacheDomainKey, CacheKeyBytes, CacheKeyKind,
-    DEFAULT_S3_FIFO_SHARDS, EvictionPolicy, InsertOutcome, PosteriorCoreCard,
-    RouteResidencyEvictionTracker, S3FifoCache, S3FifoConfig, S3FifoStats, ShardedS3FifoCache,
-};
 pub use releases_attachments::{
     ATTACHMENT_TRUST_DOMAIN, AttachReleaseAssetInput, CreateAttachmentInput, CreateReleaseInput,
     CustodyByteTotals, CustodyDomain, DEFAULT_MAX_CUSTODY_BYTES, FORGE_CUSTODY_SUBDIR,
     HARD_MAX_CUSTODY_BYTES, MAX_BUFFERED_CUSTODY_BYTES, RECORDS_SIDECAR_SCHEMA,
     RELEASE_ASSET_TRUST_DOMAIN, ReleaseAttachmentRefusal, SidecarExportReceipt,
     SidecarImportReceipt, compute_custody_totals,
+};
+pub use s3_fifo::{
+    A11LossMatrix, AdmissionAction, CacheDomainKey, CacheKeyBytes, CacheKeyKind,
+    DEFAULT_S3_FIFO_SHARDS, EvictionPolicy, InsertOutcome, PosteriorCoreCard,
+    RouteResidencyEvictionTracker, S3FifoCache, S3FifoConfig, S3FifoStats, ShardedS3FifoCache,
 };
 
 /// Guarded, checkpointed lexical and symbol maintenance on an explicitly owned
@@ -286,8 +293,8 @@ use fgit_pack::{
     CanonicalBlobReader, CanonicalBlobStream, CanonicalObjectSource, CanonicalPackObject,
     MAX_THIN_BASES_PER_TARGET, MemoizedPackEncoder, PackBoundaryScanner, PackCacheStats,
     PackComputationCache, PackError, PackEvictionPolicy, PackLimits, PackOrderKey,
-    PackOrderingSource, PackPlanner,
-    PackWriteError, PackWriteProfile, PackWriteReceipt, PackWriter, ScanStatus, ThinBase,
+    PackOrderingSource, PackPlanner, PackWriteError, PackWriteProfile, PackWriteReceipt,
+    PackWriter, ScanStatus, ThinBase,
 };
 use fgit_reference::intent::TransactionRequest;
 use fgit_resource::{
@@ -4654,8 +4661,7 @@ impl VerifiedFabricPackSource<'_> {
             } else {
                 match self.fabric.inner.read_whole_bounded(*id, maximum as u64) {
                     Ok(read) => {
-                        let object_type =
-                            native_object_type(read.object.envelope().object_kind())?;
+                        let object_type = native_object_type(read.object.envelope().object_kind())?;
                         let payload: Arc<[u8]> = Arc::from(read.object.payload());
                         if let Some(backing_stamp) = self.fabric.inner.backing_file_stamp(*id) {
                             let weight = payload.len().saturating_add(128);
@@ -10839,6 +10845,7 @@ pub struct OneNode {
     workspaces: treefs_workspace::NodeWorkspaceSessions,
     atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
     index_pins: Arc<storage_maintenance::ActiveIndexPins>,
+    pipeline_budget: Arc<pipeline_budget::NodePipelineBudgetTracker>,
 }
 
 impl OneNode {
@@ -11213,6 +11220,11 @@ impl OneNode {
                 }
                 node.object_format = object_format;
                 node.repository_incarnation_id = repository_incarnation_id;
+                node.pipeline_budget =
+                    Arc::new(pipeline_budget::NodePipelineBudgetTracker::for_format(
+                        object_format,
+                        u32::try_from(node.service_config.worker_threads.max(1)).unwrap_or(4),
+                    ));
                 Ok(node)
             }
             Err(opening) => Err(close_after_existing_open_failure(node, opening)),
@@ -11294,6 +11306,10 @@ impl OneNode {
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
         let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
+        let pipeline_budget = Arc::new(pipeline_budget::NodePipelineBudgetTracker::for_format(
+            config.object_format.unwrap_or(GitHashAlgorithm::Sha1),
+            u32::try_from(config.worker_threads.max(1)).unwrap_or(4),
+        ));
         let joint_budget = joint_budget::NodeJointBudget::new(&config.joint_budget_profile);
         let service_config = config.clone();
         Ok(Self {
@@ -11302,6 +11318,7 @@ impl OneNode {
             workspaces: treefs_workspace::NodeWorkspaceSessions::default(),
             atp_transfer_cache: atp_transfer::NodeAtpTransferCache::default(),
             index_pins,
+            pipeline_budget,
             authority,
             pending_object_publication: Mutex::new(None),
             admission_materializer: DurableAdmissionMaterializer::with_closure_cache(
@@ -14301,6 +14318,9 @@ impl OneNode {
         request: &NodeRequestContext,
         limits: &WireLimits,
     ) -> Result<AdmissionUploadPackRepository, NodeAdmissionViewRefusal> {
+        let _stage_guard = self
+            .pipeline_budget
+            .begin_stage(pipeline_budget::PipelineKind::UploadPackClone, "closure");
         let materialized = self
             .materialize_admission_in(request)
             .await
@@ -15247,6 +15267,7 @@ impl OneNode {
         self,
         request: NodeRequestContext,
     ) -> Result<(), NodeRefusal> {
+        self.pipeline_budget.reset_all();
         if let Err(cause) = self
             .runtime
             .block_on(self.drain_merge_workspaces_in(&request))

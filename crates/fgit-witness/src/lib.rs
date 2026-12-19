@@ -55,6 +55,8 @@
 
 pub mod footprint;
 pub mod ladder;
+pub mod network_calculus;
+pub mod queue_monitor;
 pub mod retry;
 pub mod sketch;
 pub mod voi;
@@ -64,6 +66,18 @@ pub use footprint::{Footprint, Scope};
 pub use ladder::{
     Climb, ClimbFailure, ConflictCertificate, Observations, Reused, Revalidation, Rung, climb,
     exact_revalidation,
+};
+pub use network_calculus::{
+    ArrivalCurve, ComposedServiceCurve, DEFAULT_CLONE_BUDGET_NS, DEFAULT_PUSH_SLO_NS,
+    HashDomainTag, MAX_STAGES, NS_PER_SEC, NetworkCalculusRefusal, PPM_SCALE, PipelineKind,
+    StageBudgetShare, StageServiceCurve, beta_clone_default, beta_push_default,
+};
+pub use queue_monitor::{
+    BreachReason, BudgetEnvelopeBreached, COLD_START_MIN_SAMPLES, CertificateStatus,
+    DEFAULT_CONSECUTIVE_BREACH_K, DEFAULT_RHO_MAX_PPM, MAX_WINDOW_SAMPLES,
+    PipelineBudgetCertificate, QueueDiscipline, QueueMetricsSnapshot, QueueMonitorConfig,
+    QueueObservation, QueueSaturationMonitor, SheddingAction, compute_kingman_ggc_wait_ns,
+    compute_mm1_wait_ns, compute_pollaczek_khinchine_wait_ns,
 };
 pub use retry::{
     Action, Attempt, EscalationTrigger, PriorityClass, RetryController, RetryDecision,
