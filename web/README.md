@@ -167,6 +167,41 @@ The generator reads issues, pull requests and milestones in number order. It sta
 
 For example, an issue with 101 versions can return versions 1 through 25 after two size refusals. The next request uses `after_version=25` and a limit of 50. If it succeeds, only 26 versions remain. The generator keeps the limit at 50 and asks for everything after version 75. A persistent size limit costs occasional extra probes. The generator never skips a record to make a page fit.
 
+### Reusing discussion details
+
+The generator reports how many issue and pull request pages it rendered
+and how many it reused. These counts measure rendering work. Even when
+all pages are unchanged, the request summary still includes the native
+history, comment and comparison reads. A missing or inconsistent history
+stops publication before the generator selects a new frame.
+
+The [page renderer](src/viewer/pages.ts) hashes the validated inputs
+one event or file at a time. Each discussion has its own source digest.
+Both kinds include the branch, Markdown link context and configured import
+principal. A change to the tip or the set of issue and pull request
+numbers can therefore cause several pages to render again.
+
+| Detail page | Other inputs that affect reuse |
+| --- | --- |
+| Issue | Current fields, ordered events, anchored excerpts, links in the timeline and current milestone progress |
+| Pull request | Metadata and labels, ordered comments, reachable commits, comparison files, review links and any reason for omitting the comparison |
+| Merge receipt | Recorded merge fields and the available commit links |
+
+A reference removed from an issue still appears in its timeline. Its
+destination can change when a commit becomes reachable. A pull request
+can regain its diff after a temporary omission. The generator checks the
+current comparison even when the recorded tips have stayed fixed.
+For migrated pull requests it reconstructs multipart records once and
+uses them for both the list row and the conversation.
+
+Keep the existing state directory. Pages without saved inputs render
+once. Run the generator twice with the same local output and unchanged
+source to see the reuse counts. A missing or damaged payload or metadata
+file makes that page render again on the next run. To compare against
+a clean rebuild, use a second state directory and a separate preview
+directory. Compare the selected discussion payloads and their metadata.
+The frame includes a new generation time.
+
 ### Reusing lists across publications
 
 The [generator](src/viewer/generate.ts) still reads and checks the
@@ -268,7 +303,7 @@ name alone is insufficient, even if a different path has identical bytes.
 
 Commit pages also require the commit to be that path's last change on
 the default branch. A later revert can restore identical bytes while
-leaving the older commit unlinked. Pull request comparisons are rendered
+leaving the older commit unlinked. Pull request comparisons are read
 each run and use the recorded result directly. Neither operation requests
 a historical checkout or fetches a file from another branch.
 

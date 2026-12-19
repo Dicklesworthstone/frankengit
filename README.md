@@ -743,6 +743,27 @@ therefore shows the current description separately. Its header names the
 current forge branches, even when the PR arrived from GitHub with different
 branch names and a different number.
 
+### What an unchanged discussion can reuse
+
+Suppose a reviewer replies to one pull request. The next publication
+needs a new comment count and a new conversation. Most other discussion
+pages can keep their existing HTML. The generator reads the native
+histories and comparisons again, then checks which pages still have
+the same rendering inputs. For a match it selects the stored page into
+the new publication and skips Markdown rendering and compression.
+
+A version number alone would miss several changes. Closing a different
+issue can move the progress bar in this issue's sidebar. A newly visible
+commit can turn a plain ID into a link. A comparison that exceeded the
+forge's limits on the last run might now be available. The
+[discussion reuse rules](web/README.md#reusing-discussion-details)
+cover those cases and explain how to check a local rebuild.
+
+The same care applies to the people in the conversation. If two native
+accounts share the first eight characters of their IDs, the timeline
+shows enough characters to distinguish them. Author badges still use
+the full account IDs and the original import attribution where applicable.
+
 ### From a changed line to the file
 
 Open a commit or a pull request and select a linked filename above the

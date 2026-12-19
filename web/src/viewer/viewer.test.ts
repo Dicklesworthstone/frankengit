@@ -18,6 +18,7 @@ import {
   ForgeHttpError,
   forgeLastChanges,
   isRetryableTransportError,
+  type IssueHistory,
   issues,
   milestoneCatalog,
   type Milestone,
@@ -25,6 +26,7 @@ import {
   observations,
   parseCommitBody,
   type PullComment,
+  type PullDiff,
   pullDiff,
   type PullHistory,
   type PullRecord,
@@ -40,7 +42,7 @@ import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { blob, commitList, commitPage, containingPages, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
+import { blob, commitList, commitPage, containingPages, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, pullRecords, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
 import {
   createRecoveryCounters,
@@ -998,6 +1000,74 @@ test("list reuse follows history order, displayed rows, group headings and count
   expect(sources.milestones([{ ...group, closed_issues: 2 }], 1, counts)).not.toBe(plans);
 });
 
+test("issue reuse follows the timeline, quoted replies, typed targets, Markdown destinations and selected milestone", () => {
+  const r = repo([A]);
+  const milestone = { ...milestoneHistory("head").milestone, state: "open" as const };
+  const plans = new Map([[23, milestone]]);
+  const targets = new Set(["pulls/9"]);
+  const h: IssueHistory = {
+    issue: { ...openedIssue, version: 6, comments: 1, milestone: 23, body: "#7", locked: true },
+    events: [
+      { version: 1, actor: issueAuthor, action: { name: "open", title: openedIssue.title, body: "#7", labels: [] } },
+      { version: 2, actor: reviewer, action: { name: "add-cross-reference", target_kind: "pull_request", target_id: "9", note: "" } },
+      { version: 3, actor: reviewer, action: { name: "remove-cross-reference", target_kind: "pull_request", target_id: "9" } },
+      { version: 4, actor: issueAuthor, action: { name: "set-milestone", milestone: 23, expected_milestone_version: 1 } },
+      { version: 5, actor: reviewer, action: { name: "comment-anchored", body: "reply", anchor: {
+        target_version: 1, byte_start: 0, byte_end: 2, anchor_id: "a".repeat(64), parse_profile_sha256: "b".repeat(64),
+      } } },
+      { version: 6, actor: issueAuthor, action: { name: "lock" } },
+    ],
+    excerpts: new Map([[5, { text: "#7", truncated: false }]]),
+  };
+  const source = () => pageSources(r).issue(h, targets, plans);
+  const original = source();
+  expect(pageSources(r).issue(structuredClone(h), targets, plans)).toBe(original);
+  plans.set(23, { ...milestone, body: "Only shown on the plan itself" });
+  expect(source()).toBe(original);
+  plans.set(23, { ...milestone, closed_issues: 1 });
+  expect(source()).not.toBe(original);
+  plans.set(23, milestone);
+  targets.clear();
+  expect(source()).not.toBe(original);
+  targets.add("pulls/9");
+  r.numbers.delete(7);
+  expect(source()).not.toBe(original);
+  r.numbers.set(7, "issues");
+  expect(source()).toBe(original);
+  expect(pageSources({ ...r, importer: reviewer }).issue(h, targets, plans)).not.toBe(original);
+  expect(pageSources({ ...r, branch: "other" }).issue(h, targets, plans)).not.toBe(original);
+  expect(pageSources(r).issue({ ...h, excerpts: new Map() }, targets, plans)).not.toBe(original);
+  h.events[4]!.action.body = "another reply";
+  expect(source()).not.toBe(original);
+});
+
+test("pull reuse covers reachable tips, labels, comments, review locations and omitted comparisons", () => {
+  const r = repo([A, B, C]);
+  const h = pull([{ version: 1, actor: reviewer, body: "Please check", anchor: reviewAnchor(), anchor_status: "exact" }]);
+  const comparison: PullDiff = { base: C, files: [] };
+  const key = () => pageSources(r).pull(h, comparison);
+  const original = key();
+  expect(pageSources(r).pull(structuredClone(h), structuredClone(comparison))).toBe(original);
+  expect(pageSources(repo([A, C])).pull(h, comparison)).not.toBe(original);
+  expect(pageSources(r).pull(h, { omitted: "resource_limit" })).not.toBe(original);
+  expect(pageSources(r).pull(h, { omitted: "no_common_ancestor" })).not.toBe(pageSources(r).pull(h, { omitted: "repository_unavailable" }));
+  const file: FileDiff = { oldPath: "a.txt", newPath: "a.txt", newBlob: B, newMode: "100644",
+    status: "added", additions: 1, deletions: 0, hunks: [], omitted: 0, binary: false };
+  comparison.files.push(file);
+  const unlinked = key();
+  expect(unlinked).not.toBe(original);
+  r.entries.set(file.newPath, { path: file.newPath, type: "blob", mode: "100644", size: 1, oid: B });
+  expect(key()).not.toBe(unlinked);
+  comparison.files.pop();
+  h.comments[0]!.body = "A different comment";
+  expect(key()).not.toBe(original);
+  h.comments[0]!.body = "Please check";
+  h.pull.labels = ["documentation"];
+  expect(key()).not.toBe(original);
+  const merge = { pull: receipt, comments: [] };
+  expect(pageSources(repo([A])).pull(merge, undefined)).not.toBe(pageSources(repo([A, B])).pull(merge, undefined));
+});
+
 test("Older and Newer retain the source and discussion filter, including the return to page one", () => {
   const r = repo([A]);
   const links = (fragment: string, path: string, closed = false) => {
@@ -1160,6 +1230,9 @@ describe("provenance", () => {
     }).html;
     expect(html.match(/badge">author</g)).toHaveLength(2);
     expect(html.slice(html.indexOf("Author reply"))).not.toContain('badge">author<');
+    expect(html).toContain(">principal aaaaaaaaa</span>");
+    expect(html).toContain(">principal aaaaaaaab</span>");
+    expect(html).not.toContain(">principal aaaaaaaa</span>");
   });
   test("a source that is not a GitHub issue or pull request URL is refused", () => {
     expect(provenance(repo([A], "importer"), "importer", block("javascript:alert(1)"))).toBeUndefined();
@@ -1320,6 +1393,12 @@ describe("imported pull request records", () => {
     const r = repo([A, B], reviewer);
     expect(pullCommentCount(r, h)).toBe(3);
     const html = pullPage(r, h, undefined).html;
+    const records = pullRecords(r, h);
+    expect(records).toEqual(seen);
+    expect(pullCommentCount(r, h, records)).toBe(3);
+    expect(pullImport(r, h, records)).toEqual(pullImport(r, h));
+    expect(pullPage(r, h, undefined, records).html).toBe(html);
+    expect(pullRecords(repo([A, B], issueAuthor), h)).toEqual(comments.map(() => undefined));
     expect(html).toContain("https://github.com/acme/project/pull/9");
     expect(html).toContain("Discussion version 5");
     expect(html).toContain("reviewed on GitHub: approved");
@@ -3143,6 +3222,12 @@ describe("native Forge Source API viewer client", () => {
       expect(html.match(/href="#review:/g)?.length).toBe(2);
       expect(await render()).toBe(html);
       const result = await read();
+      const h = result.pulls[0]!;
+      const r = repo([A, B, C], reviewer);
+      const linked = await pullDiff(forge, h.pull, result.selection, undefined, h.comments);
+      const unlinked = await pullDiff(forge, h.pull, result.selection);
+      expect(pullPage(r, h, unlinked).html).not.toContain('href="#review:');
+      expect(pageSources(r).pull(h, linked)).not.toBe(pageSources(r).pull(h, unlinked));
       const omitted = pullPage(repo([]), result.pulls[0]!, { omitted: "resource_limit" }).html;
       expect(omitted).toContain(anchor.blob);
       expect(omitted).not.toContain('href="#review:');
@@ -4049,7 +4134,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("metadata"));
   test("generate.ts end-to-end: cached directory pages survive source movement and repair independently",
     () => exerciseGenerator("directories"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories") {
+  test("generate.ts end-to-end: reused discussion details still check the source, retry omissions and repair damaged copies",
+    () => exerciseGenerator("details"));
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories" | "details") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -4068,7 +4155,7 @@ describe("native Forge Source API viewer client", () => {
     };
     let unborn = scenario === "unborn";
     let archivedTitle = "Archived plan";
-    let issueVisible = unborn;
+    let issueVisible = unborn || scenario === "details";
     const readme = "See #7\n";
     const blobPaths: string[] = [];
     let fault = "";
@@ -4235,6 +4322,7 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/pulls/9/diff") {
           comparisonForm = new URLSearchParams(await req.text());
+          if (fault === "omit") return Response.json({ code: "resource_limit" }, { status: 413 });
           const entry: NativeReviewEntry = {
             path_hex: strToHex("patch.png"), kind: "added", before: null, after: { mode: "100644", object_id: blobOid },
             content: { kind: "binary", before_bytes: 0, after_bytes: 7 },
@@ -4501,6 +4589,51 @@ describe("native Forge Source API viewer client", () => {
       );
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
       expect(r1.exitCode, r1.stderr).toBe(0);
+      const html = (out: string, file: string) => new TextDecoder().decode(Bun.gunzipSync(readFileSync(join(out, file))));
+      if (scenario === "details") {
+        const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+        const current = () => readFileSync(join(nativeOut, hash(chromeKey("demo"))));
+        const payload = (path: string) => {
+          const manifest = JSON.parse(readFileSync(join(dir, "state-native", "manifest-local.json"), "utf8"));
+          const row = manifest.entries[`p:${scope}:${path}`];
+          expect(row.s).toMatch(/^[0-9a-f]{64}$/);
+          return hash(row.physical);
+        };
+        const check = async (issues: number, pulls: number) => {
+          const result = await run();
+          expect(result.exitCode, result.stderr).toBe(0);
+          expect(result.stdout).toContain(`${issues} issue pages rendered`);
+          expect(result.stdout).toContain(`${pulls} pull request pages rendered`);
+          expect(result.stdout).toContain("/api/v1/issues/:n=1");
+          expect(result.stdout).toContain("/api/v1/pulls/:n/comments=1");
+          expect(result.stdout).toContain("/api/v1/pulls/:n/diff=1");
+        };
+        const initial = [payload("issues/7"), payload("pulls/9")];
+        snap = "alg:1:" + "5".repeat(64);
+        await check(0, 0);
+        expect([payload("issues/7"), payload("pulls/9")]).toEqual(initial);
+        const before = current();
+        for (fault of ["issue-link", "crossed"]) {
+          const refused = await run();
+          expect(refused.exitCode).not.toBe(0);
+          expect(refused.stderr).toContain(fault === "crossed" ? "pull comparison" : "issue history");
+          expect(current()).toEqual(before);
+        }
+        fault = "omit";
+        await check(0, 1);
+        expect(html(nativeOut, payload("pulls/9"))).toContain("exceeded the forge’s review limit");
+        fault = "";
+        await check(0, 1);
+        expect(payload("pulls/9")).toBe(initial[1]!);
+        truncateSync(join(nativeOut, initial[0]!), 1);
+        writeFileSync(join(nativeOut, initial[1]! + ".json"), "{}");
+        await check(1, 1);
+        expect(html(nativeOut, payload("issues/7"))).toContain("Updated text.");
+        expect(html(nativeOut, payload("pulls/9"))).toContain("patch.png");
+        await check(0, 0);
+        expect(credentialOnDataRequest).toBe(false);
+        return;
+      }
       if (scenario === "directories") {
         const path = "/forge/demo/tree/main/docs/";
         const frame = () => JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
@@ -4800,7 +4933,6 @@ describe("native Forge Source API viewer client", () => {
       expect(readdirSync(secondOut).sort()).toEqual(readdirSync(nativeOut).map(name => name.replace(homeName, secondHome)).sort());
       const sidecar = (out: string, file: string) => JSON.parse(readFileSync(join(out, file + ".json"), "utf8"));
       expect(sidecar(secondOut, secondHome)).toEqual({ ...sidecar(nativeOut, homeName), key: address(secondFrame, homeId) });
-      const html = (out: string, file: string) => new TextDecoder().decode(Bun.gunzipSync(readFileSync(join(out, file))));
       const time = (iso: string) => date(Date.parse(iso) / 1000, false);
       expect(html(nativeOut, homeName)).toContain(time(frame.generatedAt));
       expect(html(secondOut, secondHome)).toEqual(html(nativeOut, homeName).replace(time(frame.generatedAt), time(secondFrame.generatedAt)));

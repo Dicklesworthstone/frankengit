@@ -170,7 +170,7 @@ function lastChange(r: Repo, path: string) {
   return r.commits.get(r.last.get(path) ?? r.tip.oid) ?? r.tip;
 }
 
-/** The key names the file, commit or list (including filter and page number).
+/** The key names the page (including any filter and page number).
  * Include the inputs that can change the fragment behind that key. */
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
@@ -204,7 +204,45 @@ export function pageSources(r: Repo) {
   }
   const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
   const plan = (m: MilestoneListItem) => [m.number, m.title, m.state, m.due_at, m.open_issues, m.closed_issues];
+  // Hash one validated record at a time. A long thread can span many native
+  // replies. Its version alone cannot establish the links or attribution.
+  const discussion = (kind: string, record: unknown) => createHash("sha256")
+    .update(JSON.stringify([kind, r.base, r.branch, r.importer, markdownLinks, record]));
   return {
+    issue(h: IssueHistory, targets: ReadonlySet<string>, milestones: ReadonlyMap<number, Milestone>) {
+      const hash = discussion("issue-v1", h.issue);
+      const current = h.issue.milestone === null ? undefined : milestones.get(h.issue.milestone);
+      if (current) hash.update(JSON.stringify(plan(current)));
+      for (const event of h.events) {
+        const a = event.action;
+        // Removed references and earlier assignments still appear in the timeline.
+        const link = a.name === "set-milestone" ? milestones.has(a.milestone!) :
+          a.name === "add-cross-reference" || a.name === "remove-cross-reference"
+            ? issueReference(r, targets, a.target_kind!, a.target_id!) : null;
+        hash.update(JSON.stringify([event, h.excerpts?.get(event.version), link]));
+      }
+      return hash.digest("hex");
+    },
+    pull(h: PullHistory, comparison: PullDiff | undefined) {
+      const { data, merge } = h.pull;
+      const hash = discussion("pull-v1", h.pull);
+      const diff = comparison && "base" in comparison ? comparison : undefined;
+      const ids = merge ? [merge.source_tip, merge.target_tip_before, merge.base_tip, merge.merge_commit] : [];
+      if (data) ids.push(data.source_tip, data.target_tip);
+      if (diff) ids.push(diff.base);
+      hash.update(JSON.stringify(ids.map(id => r.commits.has(id))));
+      for (const comment of h.comments) {
+        hash.update(JSON.stringify([comment, diff?.fileByComment?.get(comment.version)]));
+      }
+      if (diff && data) {
+        const range = pullCommits(r, data.source_tip, diff.base);
+        hash.update(JSON.stringify([diff.base, range.complete, range.commits.map(c => c.oid)]));
+        for (const file of diff.files) hash.update(JSON.stringify([file, diffFileHref(file, { repo: r })]));
+      } else if (comparison && "omitted" in comparison) {
+        hash.update(JSON.stringify(comparison.omitted));
+      }
+      return hash.digest("hex");
+    },
     history(ids: string[]) {
       // Verified Git IDs commit to the subjects, author dates and parents.
       return digest("history-v1", COMMITS_PER_PAGE, r.branch, r.tip !== null, r.counts.commits, ids);
@@ -734,7 +772,7 @@ interface DiffContext {
 }
 
 // A path alone can point at different bytes or a symlink in the displayed tree.
-// Pull comparisons are rendered on every run. Cached commits must also obey the
+// Pull comparisons are read on every run. Cached commits must also obey the
 // last-change condition used by pageSources.
 function diffFileHref(file: FileDiff, context?: DiffContext) {
   if (!context || !file.newBlob) return "";
@@ -936,7 +974,7 @@ const branchName = (ref: string | null | undefined) => (ref ?? "").replace(/^ref
  * The import's records among a pull request's comments (forge.ts observations()). Only a pull
  * request the importing principal opened has any: on anyone else's, every comment is ordinary.
  */
-const pullRecords = (r: Repo, h: PullHistory) => observations(h.comments, r.importer && h.pull.opened_by === r.importer ? r.importer : undefined);
+export const pullRecords = (r: Repo, h: PullHistory) => observations(h.comments, r.importer && h.pull.opened_by === r.importer ? r.importer : undefined);
 
 /** An imported pull request's GitHub side, from the import's own record of the pull request. */
 export interface PullImport {
@@ -963,8 +1001,10 @@ export function pullImport(r: Repo, h: PullHistory, seen = pullRecords(r, h)): P
 }
 
 /** How many comments a pull request's page shows: the import's record of the pull request itself is not one. */
-export function pullCommentCount(r: Repo, h: PullHistory): number {
-  return pullRecords(r, h).filter((o) => o !== null && o?.kind !== "pull-metadata").length;
+export function pullCommentCount(r: Repo, h: PullHistory, seen = pullRecords(r, h)): number {
+  let count = 0;
+  for (const record of seen) if (record !== null && record?.kind !== "pull-metadata") count++;
+  return count;
 }
 
 /** One imported discussion comment, review or inline review comment, under its GitHub author. */
@@ -1089,24 +1129,27 @@ function eventLine(icon: string, cls: string, html: string) {
   return `<div class="event"><span class="dot ${cls}">${icon}</span><span>${html}</span></div>`;
 }
 
+// Link only to a page selected for this run. Never resolve a typed target
+// through the bare #number lookup or turn the note into Markdown.
+function issueReference(r: Repo, targets: ReadonlySet<string> | undefined, kind: IssueReference["target_kind"], id: string) {
+  if (kind === "commit") {
+    return r.commits.has(id)
+      ? `<a ${commitHref(r, id)}>Commit <code>${short(id)}</code></a>`
+      : `Commit <code>${escape(id)}</code>`;
+  }
+  if (kind === "discussion") return `Discussion #${escape(id)}`;
+  const page = `${kind === "issue" ? "issues" : "pulls"}/${id}`;
+  const label = `${kind === "issue" ? "Issue" : "Pull request"} #${escape(id)}`;
+  return targets?.has(page) ? `<a ${selectionHref(`${r.base}/${page}`)}>${label}</a>` : label;
+}
+
 export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>, milestones?: ReadonlyMap<number, Milestone>): Fragment {
   const is = h.issue;
-  function reference(kind: IssueReference["target_kind"], id: string) {
-    // Link only to a page selected for this run. Never resolve a typed target
-    // through the bare #number lookup or turn the note into Markdown.
-    if (kind === "commit") {
-      return r.commits.has(id)
-        ? `<a ${commitHref(r, id)}>Commit <code>${short(id)}</code></a>`
-        : `Commit <code>${escape(id)}</code>`;
-    }
-    if (kind === "discussion") return `Discussion #${escape(id)}`;
-    const page = `${kind === "issue" ? "issues" : "pulls"}/${id}`;
-    const label = `${kind === "issue" ? "Issue" : "Pull request"} #${escape(id)}`;
-    return targets?.has(page) ? `<a ${selectionHref(`${r.base}/${page}`)}>${label}</a>` : label;
-  }
+  const width = principalWidth(h.events, is.opened_by);
+  const actor = (id: string, prov?: Imported) => opener(id, prov, width);
   const openEvent = h.events.find((e) => e.action.name === "open");
   const openProv = openEvent ? provenance(r, openEvent.actor, openEvent.action.body) : provenance(r, is.opened_by, is.body);
-  const who = opener(openEvent?.actor ?? is.opened_by, openProv);
+  const who = actor(openEvent?.actor ?? is.opened_by, openProv);
   const openedAt = isoSeconds(openProv?.createdAt);
   // Only the opening event can attribute the original import. A replacement
   // description belongs to its editor, even if it contains an attribution block.
@@ -1124,11 +1167,11 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
     const a = e.action;
     if (a.name === "open") {
       timeline.push(edit
-        ? post(r, opener(edit.actor, undefined), undefined, is.body, undefined, ` <span class="badge">edited description</span>`)
+        ? post(r, actor(edit.actor), undefined, is.body, undefined, ` <span class="badge">edited description</span>`)
         : post(r, who, openedAt, openProv?.body ?? is.body, openProv?.url, ` <span class="badge">author</span>`));
     } else if (a.name === "comment" || a.name === "comment-anchored") {
       const prov = provenance(r, e.actor, a.body);
-      const by = opener(e.actor, prov);
+      const by = actor(e.actor, prov);
       const sameAuthor = e.actor === is.opened_by &&
         ((!openProv && !prov) || (openProv?.login && openProv.login === prov?.login));
       const author = sameAuthor ? ` <span class="badge">author</span>` : "";
@@ -1156,15 +1199,15 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
       const number = a.milestone!;
       const target = milestones?.has(number)
         ? `<a ${selectionHref(`${r.base}/milestones/${number}`)}>#${number}</a>` : `#${number}`;
-      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} set milestone ${target} at version ${a.expected_milestone_version}`));
+      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} set milestone ${target} at version ${a.expected_milestone_version}`));
     } else if (a.name === "assign" || a.name === "unassign") {
       const ids = a.assignees!.map(id => `<code>${escape(id)}</code>`).join(", ");
-      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
+      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
     } else if (a.name === "add-cross-reference" || a.name === "remove-cross-reference") {
       const add = a.name === "add-cross-reference";
-      const target = reference(a.target_kind!, a.target_id!);
+      const target = issueReference(r, targets, a.target_kind!, a.target_id!);
       const note = add && a.note ? ` — ${escape(a.note)}` : "";
-      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${add ? "linked" : "unlinked"} ${target}${note}`));
+      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${add ? "linked" : "unlinked"} ${target}${note}`));
     } else {
       const changes = [];
       if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
@@ -1175,12 +1218,12 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
         : a.name === "lock" ? "locked the discussion"
         : a.name === "unlock" ? "unlocked the discussion" : "";
       const summary = a.name === "edit" ? changes.join(" · ") : [action, ...changes].join(" ");
-      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${summary}`));
+      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${summary}`));
     }
   }
   const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
   const related = is.cross_references.map(edge =>
-    `<p>${reference(edge.target_kind, edge.target_id)}${edge.note ? `<br>${escape(edge.note)}` : ""}</p>`).join("");
+    `<p>${issueReference(r, targets, edge.target_kind, edge.target_id)}${edge.note ? `<br>${escape(edge.note)}` : ""}</p>`).join("");
   const milestone = is.milestone === null ? undefined : milestones?.get(is.milestone);
   const plan = milestone ? `<p>${milestoneLink(r, milestone)}</p>${milestoneProgress(milestone)}` : is.milestone ? `<p>#${is.milestone}</p>` : "";
   const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>
@@ -1235,11 +1278,9 @@ function reviewLocation(c: PullComment, comparison: PullDiff | undefined, target
 }
 
 // Adjacent distinct IDs in lexical order give the longest shared prefix.
-// Include native replies as well as the three principals named on the PR.
-function principalWidth(h: PullHistory) {
-  const p = h.pull;
-  const actors = new Set([p.opened_by, p.last_metadata_actor, p.labels_actor]);
-  for (const comment of h.comments) actors.add(comment.actor);
+function principalWidth(events: readonly { actor: string }[], ...principals: (string | null)[]) {
+  const actors = new Set(principals);
+  for (const event of events) actors.add(event.actor);
   const ids = [...actors].filter((id): id is string => id !== null).sort();
   let width = 8;
   for (let i = 1; i < ids.length; i++) {
@@ -1248,7 +1289,7 @@ function principalWidth(h: PullHistory) {
   return width;
 }
 
-export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined): Fragment {
+export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined, seen = pullRecords(r, h)): Fragment {
   const p = h.pull;
   const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
   const oid = (id: string) => commitReference(r, id);
@@ -1266,10 +1307,9 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const d = p.data;
   const range = d && comparison && "base" in comparison ? pullCommits(r, d.source_tip, comparison.base) : undefined;
   const commits = range?.commits ?? [];
-  const seen = pullRecords(r, h);
   const imp = pullImport(r, h, seen);
   const prov = imp?.prov;
-  const width = principalWidth(h);
+  const width = principalWidth(h.comments, p.opened_by, p.last_metadata_actor, p.labels_actor);
   const who = opener(p.opened_by, prov, width);
   const actor = (id: string | null) => prov && id && id === r.importer
     ? `<span class="who" title="${escape(id)}">importing account</span>`

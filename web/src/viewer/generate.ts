@@ -13,9 +13,8 @@
  * The credential is used only to verify current public visibility, before any output and before
  * each publication batch. Source reads are anonymous so a privacy change cannot be bypassed by
  * the generator's credential. The native Forge Source API is required; missing endpoints never
- * fall back to a Git mirror. File and commit pages are reused when their rendering inputs
- * still match. Nothing is deleted: a page whose source disappeared is reported, not
- * removed.
+ * fall back to a Git mirror. File, commit and discussion pages are reused when their
+ * rendering inputs still match. Old payloads remain available to their original frames.
  */
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -64,6 +63,7 @@ import {
   pullCommentCount,
   pullImport,
   pullPage,
+  pullRecords,
   readmeOf,
   type ReadmePreview,
   readmeText,
@@ -182,10 +182,11 @@ async function putPage(page: string, f: Fragment, source?: string) {
   await store.put({ key: await pageKey(scope, page), value: Bun.gzipSync(f.html, { level: 9 }), metadata, source });
 }
 
-async function putList(page: string, source: string, render: () => Fragment) {
-  // Check each continuation independently. A missing local payload must
-  // still be rebuilt even if its neighbors and source digest are current.
-  if (!store.current(await pageKey(scope, page), source)) await putPage(page, render(), source);
+async function renderIfChanged(page: string, source: string, render: () => Fragment) {
+  // Every page must still be selected into this frame, including on a hit.
+  if (store.current(await pageKey(scope, page), source)) return false;
+  await putPage(page, render(), source);
+  return true;
 }
 
 /* ---------------------------------------------------------------- read everything */
@@ -535,7 +536,7 @@ let chrome: Chrome;
     const pages = Math.max(1, Math.ceil(order.length / COMMITS_PER_PAGE));
     for (let p = 1; p <= pages; p++) {
       const ids = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE);
-      await putList(`commits/${p}`, sources.history(ids),
+      await renderIfChanged(`commits/${p}`, sources.history(ids),
         () => commitList(repo, ids.map(oid => commits.get(oid)!), p, pages));
     }
     step(`${pages} commit list pages`);
@@ -596,7 +597,7 @@ let chrome: Chrome;
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
       for (let p = 1; p <= pages; p++) {
         const path = milestone ? milestonePage(milestone.number, state, p) : `${kind}/${state}/${p}`;
-        await putList(path, sources.records(subset, p, counts, milestone),
+        await renderIfChanged(path, sources.records(subset, p, counts, milestone),
           () => recordList(repo, kind, subset, state, p, counts, milestone));
       }
     }
@@ -636,38 +637,45 @@ let chrome: Chrome;
       const subset = plans[state].reverse();
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
       for (let p = 1; p <= pages; p++) {
-        await putList(milestonePage(null, state, p), sources.milestones(subset, p, totals),
+        await renderIfChanged(milestonePage(null, state, p), sources.milestones(subset, p, totals),
           () => milestoneList(repo, subset, state, p, totals));
       }
     }
 
     await lists("issues", issueItems, issueCounts);
+    let rendered = 0;
     for (const h of issueData.issues) {
-      await putPage(`issues/${h.issue.number}`, issuePage(repo, h, issueTargets, issueData.milestones));
+      const source = sources.issue(h, issueTargets, issueData.milestones);
+      if (await renderIfChanged(`issues/${h.issue.number}`, source,
+        () => issuePage(repo, h, issueTargets, issueData.milestones))) rendered++;
     }
-    step(`${issueData.issues.length} issue pages`);
+    step(`${rendered} issue pages rendered (${issueData.issues.length - rendered} unchanged)`);
     return totals.open + totals.closed;
   }
 
-  await lists(
-    "pulls",
-    pullData.pulls.map((h) => ({
+  const pullItems: ListItem[] = [];
+  let renderedPulls = 0;
+  for (const h of pullData.pulls) {
+    // Reassemble imported records once per PR. Keep only the list item
+    // after rendering so decoded multipart replies can be released.
+    const seen = pullRecords(repo, h);
+    pullItems.push({
       number: h.pull.number,
       title: h.pull.data?.title ?? `Merge receipt #${h.pull.number}`,
       mergeOnly: h.pull.merge_only,
       state: h.pull.state,
       labels: h.pull.labels,
-      comments: pullCommentCount(repo, h),
+      comments: pullCommentCount(repo, h, seen),
       principal: h.pull.opened_by,
-      prov: pullImport(repo, h)?.prov,
-    })),
-    pullCounts,
-  );
-  for (const h of pullData.pulls) {
+      prov: pullImport(repo, h, seen)?.prov,
+    });
+    // A previously unavailable comparison can become readable at the same PR version.
     const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits, h.comments) : undefined;
-    await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, comparison));
+    if (await renderIfChanged(`pulls/${h.pull.number}`, sources.pull(h, comparison),
+      () => pullPage(repo, h, comparison, seen))) renderedPulls++;
   }
-  step(`${pullData.pulls.length} pull request pages`);
+  await lists("pulls", pullItems, pullCounts);
+  step(`${renderedPulls} pull request pages rendered (${pullData.pulls.length - renderedPulls} unchanged)`);
 }
 
 // Publish the frame/provenance last, after every content batch and a fresh visibility decision.
