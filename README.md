@@ -800,6 +800,27 @@ For example, opening issue `#17` can turn plain text in an old commit
 message into a link. Following the commit from an older history page
 now checks the same repository snapshot as following the issue itself.
 
+### Why the file and its folder can show different commits
+
+Suppose you edit `docs/start.md` on Monday, add `docs/faq.md` on
+Tuesday and merge a branch on Wednesday. The merge keeps exactly
+the tree that was already on the default branch. The guide should
+still point to Monday, the folder to Tuesday and the branch history
+to Wednesday.
+
+The [native history walker](crates/fgit-forge/src/history/last_changes.rs)
+compares each commit with its first parent. When two directory IDs
+match, it can skip everything below that directory. When a file changes,
+the enclosing directories change with it. Walking backwards means the
+first change found for each path wins.
+
+The [page generator](web/README.md#checking-which-commit-changed-a-path)
+uses the verified commit history to catch inconsistent answers, even
+when a folder and its files arrive on separate pages. In the example,
+it would reject Wednesday for the guide. It would also reject Monday
+for the folder if the FAQ still points to Tuesday. Readers keep the
+previous publication until a consistent refresh succeeds.
+
 ### Reading past a large commit message
 
 Imagine two commits with large generated change logs followed by years

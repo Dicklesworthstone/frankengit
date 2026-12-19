@@ -223,6 +223,30 @@ commit must be the first parent of the last one returned. For a tree
 the cursor must name the last path returned. A change of source head
 or an inconsistent continuation stops publication.
 
+### Checking which commit changed a path
+
+The [last-change reader](src/viewer/forge.ts) follows two cursors. One
+selects a window of first-parent history. The other pages through paths
+inside that window. The generator checks each reported commit against
+the window and compares its tree ID with its first parent's tree ID.
+Equal trees rule out a change, even when the parent belongs to the
+next window. A root commit has no parent and can introduce files.
+
+The forge orders paths by their original byte components, putting a
+directory before its children. By the time `src/lib.rs` first appears,
+the generator must already have seen `src` change at that commit or a
+newer one. It remembers the directory across page boundaries and keeps
+the newest answer across windows. These checks catch contradictions.
+The forge still determines which files changed between different trees.
+
+A reply that exceeds the byte budget costs another scan of the window.
+The reader retries at the same two cursors with fewer rows. Once short
+paths resume, it uses the [page size rules above](#recovering-the-page-size-after-a-large-reply)
+to fetch more rows per scan. A tree traversal budget refusal works
+differently. The generator discards the partial window and restarts it
+with a smaller commit count when possible. It keeps the source head,
+branch and tip fixed throughout.
+
 ### How commit pages handle a short comparison reply
 
 The generator asks for up to 256 missing comparisons at a time under

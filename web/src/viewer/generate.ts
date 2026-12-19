@@ -262,7 +262,7 @@ let chrome: Chrome;
       maxCommits: 128,
       maxTreeEntries: 500_000,
       limit: 5000,
-      firstParents: order,
+      firstParents: defaultRange.commits,
       selection,
       stopWhenResolved: byPath,
       onProgress: ({ windows, commitsScanned, resolved, remainingTipPaths, windowCommits }) => {

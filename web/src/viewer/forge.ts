@@ -1860,8 +1860,8 @@ export async function forgeLastChanges(
     maxCommits?: number;
     maxTreeEntries?: number;
     limit?: number;
-    /** The generator already verified this default branch history through commitRange. */
-    firstParents?: readonly string[];
+    /** Pass the verified commitRange rows to also check tree changes at window boundaries. */
+    firstParents?: readonly string[] | readonly Pick<Commit, "oid" | "tree">[];
     selection?: SourceSelection;
     stopWhenResolved?: ReadonlyMap<string, unknown> | ReadonlySet<string>;
     onProgress?: (stats: {
@@ -1875,6 +1875,10 @@ export async function forgeLastChanges(
 ): Promise<Map<string, string>> {
   const last = new Map<string, string>();
   const { firstParents, stopWhenResolved: tipPaths } = params;
+  const idAt = (i: number) => {
+    const row = firstParents?.[i];
+    return typeof row === "string" ? row : row?.oid;
+  };
   const refHex = strToHex(params.ref);
   const cursors = new Set<string>();
   const starts = new Set([params.expectedRefTip]);
@@ -1889,6 +1893,7 @@ export async function forgeLastChanges(
   );
   let maxResolved = 100_000;
   let limit = params.limit ?? 5000;
+  const growth = new PageGrowth(limit);
   let windows = 0;
   let total = 0;
 
@@ -1897,7 +1902,8 @@ export async function forgeLastChanges(
     const staged = new Map<string, string>();
     let after: string | undefined;
     let previous: Buffer | undefined;
-    let allowed: Set<string> | undefined;
+    // Lower positions are newer. Null marks a commit that changed no path.
+    let positions: Map<string, number | null> | undefined;
     let scanned = 0;
     let visited = 0;
     let root = false;
@@ -1905,7 +1911,7 @@ export async function forgeLastChanges(
     let page: LastChangesPage;
     for (;;) {
       try {
-        page = await postFormJson<LastChangesPage>(forge, "/api/v1/source/last-changes", {
+        const reply = await browsePage(limit, n => postFormJson<LastChangesPage>(forge, "/api/v1/source/last-changes", {
           object_format: params.format,
           ref_hex: refHex,
           expected_head: params.expectedHead,
@@ -1915,14 +1921,12 @@ export async function forgeLastChanges(
           max_commits: String(windowCommits),
           max_tree_entries: String(maxTreeEntries),
           max_resolved_entries: String(maxResolved),
-          limit: String(limit),
-        }, MAX_BROWSE_REPLY);
+          limit: String(n),
+        }, MAX_BROWSE_REPLY), growth);
+        page = reply.page;
+        limit = reply.count;
       } catch (err) {
         if (!(err instanceof ForgeHttpError) || err.status !== 413) throw err;
-        if (err.code === "resource_limit" && limit > 1) {
-          limit = Math.floor(limit / 2);
-          continue; // Only the serialized response was too large. Keep the exact path cursor.
-        }
         if (err.code !== "tree_entries_limit_exceeded" && err.code !== "last_changes_entries_limit_exceeded") throw err;
         if (windowCommits > 1) {
           windowCommits = Math.floor(windowCommits / 2);
@@ -1949,21 +1953,46 @@ export async function forgeLastChanges(
         const end = total + scanned;
         if (!Number.isSafeInteger(scanned) || scanned < 1 || scanned > windowCommits ||
             !Number.isSafeInteger(visited) || visited < 0 || visited > maxTreeEntries || typeof root !== "boolean" ||
-            (firstParents && (firstParents[total] !== start || end > firstParents.length || root !== (end === firstParents.length)))) {
+            (firstParents && (idAt(total) !== start || end > firstParents.length || root !== (end === firstParents.length)))) {
           throw new ForgePageError("invalid last-change window");
         }
-        if (firstParents) allowed = new Set(firstParents.slice(total, end));
+        if (firstParents) {
+          positions = new Map();
+          for (let i = total; i < end; i++) {
+            // The first parent can be just beyond this scan, even for a merge.
+            const commit = firstParents[i]!;
+            const parent = firstParents[i + 1];
+            const unchanged = typeof commit !== "string" && typeof parent === "object" && commit.tree === parent.tree;
+            positions.set(idAt(i)!, unchanged ? null : i);
+          }
+        }
       } else if (page.commits_scanned !== scanned || page.tree_entries_visited !== visited || page.root_reached !== root ||
                  !page.entries.length) {
         throw new ForgePageError("inconsistent last-change window");
       }
+      let pathBytes = 0;
       for (const e of page.entries) {
-        if (!validOid(params.format, e?.commit_id) || (allowed && !allowed.has(e.commit_id))) {
+        const position = positions?.get(e?.commit_id);
+        if (!validOid(params.format, e?.commit_id) || (positions && position === undefined)) {
           throw new ForgePageError("commit outside last-change window");
         }
+        if (position === null) throw new ForgePageError("last-change commit has unchanged tree");
         const { key, path } = browsePath(e.path_hex, previous);
+        pathBytes += e.path_hex.length;
         previous = key;
-        if ((tipPaths ? tipPaths.has(path) : !hasBytePath(path)) && !last.has(path)) staged.set(path, e.commit_id);
+        if ((tipPaths ? !tipPaths.has(path) : hasBytePath(path)) || last.has(path)) continue;
+        // Native component order puts the directory before its children.
+        // It changed with this child or more recently, possibly in a newer window.
+        const slash = path.lastIndexOf("/");
+        if (slash >= 0 && tipPaths && positions && position !== undefined) {
+          const parent = path.slice(0, slash);
+          if (tipPaths.has(parent) && !last.has(parent)) {
+            const id = staged.get(parent);
+            const parentPosition = id === undefined ? undefined : positions.get(id);
+            if (parentPosition == null || parentPosition > position) throw new ForgePageError("inconsistent last-change parent");
+          }
+        }
+        staged.set(path, e.commit_id);
       }
       if (page.next_after_path_hex === null) break;
       if (page.entries.length !== limit || page.next_after_path_hex !== page.entries.at(-1)?.path_hex ||
@@ -1971,13 +2000,14 @@ export async function forgeLastChanges(
         throw new ForgePageError("invalid last-change path continuation");
       }
       after = page.next_after_path_hex;
+      limit = growth.next(limit, pathBytes < MAX_BROWSE_REPLY / 2);
     }
 
     if (root) {
       if (page.next_commit !== null || page.next_cursor !== null) throw new ForgePageError("last-change continuation past root");
     } else {
       const next = page.next_commit;
-      if (!next || !validOid(params.format, next) || (firstParents && next !== firstParents[total + scanned]) ||
+      if (!next || !validOid(params.format, next) || (firstParents && next !== idAt(total + scanned)) ||
           typeof page.next_cursor !== "string" || page.next_cursor.length > 256) {
         throw new ForgePageError("invalid last-change history continuation");
       }
@@ -1996,7 +2026,7 @@ export async function forgeLastChanges(
     }
 
     // Grow the window back gradually on sparse segments.
-    if (windowCommits < maxWindowCommits && scanned >= windowCommits && visited > 0 && visited * 4 < maxTreeEntries) {
+    if (windowCommits < maxWindowCommits && scanned >= windowCommits && visited * 4 < maxTreeEntries) {
       windowCommits = Math.min(maxWindowCommits, windowCommits * 2);
     }
   }

@@ -2445,6 +2445,111 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("forgeLastChanges checks the newest live parent across path pages and commit windows", async () => {
+    const snap = "alg:1:" + "0".repeat(64);
+    const dir = pathKey(Buffer.of(255));
+    const child = dir + "/x";
+    let parent: string | null = C;
+    let file = B;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const form = new URLSearchParams(await req.text());
+      const older = form.has("cursor");
+      const first = !older && !form.has("after_path_hex") && parent;
+      const entries = older ? [{ path_hex: "ff", commit_id: A }, { path_hex: "ff2f78", commit_id: A }] :
+        first ? [{ path_hex: "ff", commit_id: parent }] : file ? [{ path_hex: "ff2f78", commit_id: file }] : [];
+      return Response.json({
+        ...lastHeaders(older ? A : C), snapshot_token: snap, source_ref_tip: C, entries,
+        commits_scanned: older ? 1 : 2, tree_entries_visited: 5, root_reached: older,
+        next_after_path_hex: first && file ? "ff" : null, next_commit: older || (first && file) ? null : A,
+        next_cursor: older || (first && file) ? null : "older",
+      });
+    } });
+    const read = (paths = [dir, child]) => forgeLastChanges({ url: server.url.origin, token: "" }, {
+      ref: "refs/heads/main", format: "sha1", expectedHead: snap, expectedRefTip: C,
+      firstParents: [C, B, A], stopWhenResolved: new Set(paths), limit: parent && file ? 1 : 2,
+    });
+    try {
+      // A sibling can change more recently than this particular child.
+      expect([...(await read())]).toEqual([[dir, C], [child, B]]);
+      parent = B;
+      expect([...(await read())]).toEqual([[dir, B], [child, B]]);
+      file = C;
+      await expect(read()).rejects.toThrow("last-change parent");
+      parent = null;
+      await expect(read()).rejects.toThrow("last-change parent");
+      expect([...(await read([child]))]).toEqual([[child, C]]);
+      parent = B;
+      file = "";
+      expect([...(await read())]).toEqual([[dir, B], [child, A]]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("forgeLastChanges regrows path pages independently of sparse commit windows and backs off repeated probes", async () => {
+    const snap = "alg:1:" + "0".repeat(64);
+    const paths = Array.from({ length: 32 }, (_, i) => "f" + String(i).padStart(2, "0"));
+    const trace: [number, number, number][] = [];
+    let mode = "recover";
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const form = new URLSearchParams(await req.text());
+      const after = form.get("after_path_hex");
+      const offset = after === null ? 0 : paths.findIndex(p => strToHex(p) === after) + 1;
+      const count = Number(form.get("limit"));
+      const window = Number(form.get("max_commits"));
+      const cursor = form.get("cursor");
+      trace.push([window, offset, count]);
+      if (trace.length > 48 || (after && !offset) || form.get("expected_head") !== snap ||
+          form.get("expected_ref_tip") !== C || form.get("ref_hex") !== strToHex("refs/heads/main") ||
+          (cursor !== null && cursor !== "older")) return new Response(null, { status: 400 });
+      if (!cursor) return Response.json({
+        ...lastHeaders(C), snapshot_token: snap, source_ref_tip: C,
+        entries: mode === "unchanged" ? [{ path_hex: strToHex("deleted"), commit_id: C }] : [],
+        commits_scanned: 1, tree_entries_visited: 0, root_reached: false,
+        next_cursor: "older", next_commit: B, next_after_path_hex: null,
+      });
+      if ((!offset || mode === "persistent") && count > 1) {
+        return Response.json({ code: "resource_limit" }, { status: 413 });
+      }
+      const entries = paths.slice(offset, offset + count).map(p => ({ path_hex: strToHex(p), commit_id: B }));
+      return Response.json({
+        ...lastHeaders(B), snapshot_token: mode === "moved" && offset && count > 1 ? "moved" : snap,
+        source_ref_tip: C, entries, commits_scanned: 1, tree_entries_visited: paths.length, root_reached: true,
+        next_cursor: null, next_commit: null, next_after_path_hex: offset + count < paths.length ? entries.at(-1)!.path_hex : null,
+      });
+    } });
+    const read = (limit = 8) => forgeLastChanges({ url: server.url.origin, token: "" }, {
+      ref: "refs/heads/main", format: "sha1", expectedHead: snap, expectedRefTip: C, maxCommits: 1,
+      firstParents: [{ oid: C, tree: A }, { oid: B, tree: A }], stopWhenResolved: new Set(paths), limit,
+    });
+    try {
+      const reference = [...(await read(1))];
+      expect(reference).toEqual(paths.map(p => [p, B]));
+      trace.length = 0;
+      expect([...(await read())]).toEqual(reference);
+      expect(trace).toEqual([[1, 0, 8], [2, 0, 8], [2, 0, 4], [2, 0, 1],
+        [2, 1, 2], [2, 3, 4], [2, 7, 8], [2, 15, 8], [2, 23, 8], [2, 31, 8]]);
+      trace.length = 0;
+      mode = "persistent";
+      expect([...(await read())]).toEqual(reference);
+      expect(trace.filter(([, , n]) => n === 2).map(([, i]) => i)).toEqual([1, 3, 7, 15, 31]);
+      trace.length = 0;
+      mode = "moved";
+      await expect(read()).rejects.toThrow("Invalid forge page");
+      expect(trace.at(-1)).toEqual([2, 1, 2]);
+      trace.length = 0;
+      // Check the next window's parent before filtering historical rows.
+      mode = "unchanged";
+      await expect(read()).rejects.toThrow("unchanged tree");
+      expect(trace).toEqual([[1, 0, 8]]);
+      trace.length = 0;
+      for (const bad of [0, -1, 1.5, NaN]) await expect(read(bad)).rejects.toThrow("invalid browse page size");
+      expect(trace).toHaveLength(0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("forgeLastChanges discards partial windows and only retries the exhausted budget", async () => {
     const snap = "alg:1:" + "0".repeat(64);
     const trace: [number, number, string | null][] = [];
@@ -4833,7 +4938,8 @@ describe("native Forge Source API viewer client", () => {
             snapshot_token: snap,
             source_ref_tip: tipOid,
             entries: [
-              { path_hex: strToHex("README.md"), commit_id: fault === "history-commit" ? A : rootOid },
+              { path_hex: strToHex("README.md"), commit_id: fault === "history-commit" ? A :
+                fault === "unchanged-merge" ? tipOid : rootOid },
               ...docs.map(({ path_hex }) => ({ path_hex, commit_id: rootOid })),
               ...(fault === "history-missing" ? [] : [{ path_hex: strToHex("huge.jsonl"), commit_id: rootOid }]),
               ...(byteName ? [{ path_hex: byteName, commit_id: tipOid }] : []),
@@ -5232,6 +5338,16 @@ describe("native Forge Source API viewer client", () => {
         expect((await read("commit/" + shared.slice(0, 12), 302)).headers.get("location")).toBe(
           "https://example.invalid/forge/demo/commit/" + shared);
         const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+        // The merge and its first parent have identical trees. Both are
+        // in the window, but only the root can have introduced README.md.
+        const file = "blob/main/README.md?fg_source=" + pin;
+        expect(await (await read(file)).text()).toContain(`href="/forge/demo/commit/${rootOid}?fg_source=${pin}"`);
+        fault = "unchanged-merge";
+        const mislabeled = await run();
+        expect(mislabeled.exitCode).not.toBe(0);
+        expect(mislabeled.stderr).toContain("unchanged tree");
+        expect(frame()).toEqual(before);
+        expect(await (await read(file)).text()).toContain(`href="/forge/demo/commit/${rootOid}?fg_source=${pin}"`);
         fault = "wrong-start";
         const refused = await run();
         expect(refused.exitCode).not.toBe(0);
