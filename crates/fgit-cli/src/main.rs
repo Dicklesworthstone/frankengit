@@ -1042,13 +1042,38 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .first()
         .is_some_and(|argument| argument == "compat-ledger")
     {
-        return match compat_ledger::run(&arguments[1..]) {
-            Ok(code) => ExitCode::from(code),
+        let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
+        let as_json = cleaned_args[1..]
+            .iter()
+            .any(|argument| argument == "--json");
+        let exit_u8 = match compat_ledger::run(&cleaned_args[1..]) {
+            Ok(code) => code,
             Err(error) => {
                 eprintln!("fg: compat_ledger_refused: {error}");
-                ExitCode::from(2)
+                2
             }
         };
+        if explain {
+            let (passed_rows, failed_rows) = match exit_u8 {
+                0 => (1, 0),
+                1 => (0, 1),
+                _ => (0, 0),
+            };
+            if let Ok(card) = fgit_cli::witness_cli::build_compat_ledger_explain_card(
+                passed_rows,
+                failed_rows,
+                "sha1",
+                "",
+                "fg-compat-ledger-cli",
+            ) {
+                if as_json {
+                    eprintln!("{}", card.to_canonical_json());
+                } else {
+                    println!("{}", card.render_unicode_box());
+                }
+            }
+        }
+        return ExitCode::from(exit_u8);
     }
     if arguments
         .first()
