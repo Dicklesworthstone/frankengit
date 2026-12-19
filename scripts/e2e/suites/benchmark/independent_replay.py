@@ -49,7 +49,26 @@ REQUIRED_MUTATIONS = (
 
 
 def sha256_file(path: Path) -> str:
-    return hashlib.file_digest(path.open("rb"), "sha256").hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_sample_rows(report: dict, samples: list[dict]) -> None:
+    """A digest binds bytes. Also check which measurements those bytes describe."""
+    rows = report["rows"]
+    if len(rows) != len(pt.WORKLOADS) or {row["id"] for row in rows} != pt.WORKLOADS.keys():
+        raise AssertionError("missing or duplicate benchmark target")
+    for row, sample in zip(rows, samples, strict=True):
+        if (sample["schema"] != "frankengit.perf_target_sample.v1" or sample["row_id"] != row["id"]
+                or sample["sha"] != report["sha"] or sample["fg_sha256"] != report["fg_sha256"]):
+            raise AssertionError("sample identity differs from report")
+        for field in ("raw_samples_a1", "raw_samples_a2", "verdict", "stats", "timing_credit_allowed",
+                      "measured_corpus", "object_format", "evidence_class", "oracle_ok", "threshold_ok"):
+            # JSON distinguishes booleans from integer 0 and 1, unlike Python equality.
+            if json.dumps(sample[field], sort_keys=True) != json.dumps(row[field], sort_keys=True):
+                raise AssertionError(f"{row['id']} {field} differs between samples and report")
+        if json.dumps(sample.get("extra", {}), sort_keys=True) != json.dumps(row["extra"], sort_keys=True):
+            raise AssertionError(f"{row['id']} observations differ between samples and report")
 
 
 def run_benchmark_consumer(
@@ -88,6 +107,7 @@ def run_benchmark_consumer(
             or report.get("samples_sha256") != sha256_file(out_ndjson)):
         raise RuntimeError(f"unqualified benchmark consumer output: {proc.stderr[-600:]!r}")
     samples = [json.loads(line) for line in out_ndjson.read_text(encoding="utf-8").splitlines() if line.strip()]
+    check_sample_rows(report, samples)
     return proc.returncode, report, samples, proc.stdout.decode()
 
 
@@ -128,7 +148,9 @@ def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[
                     raise AssertionError("cold clone latency differs from direct listener samples")
 
         if row_id == "PERF-007":
-            key = lambda x: (x["pass"], x["object_format"])
+            def key(entry):
+                return entry["pass"], entry["object_format"]
+
             pages = row["extra"]["paginated"]
             restored = by_id["PERF-009"]["extra"]["paginated_restores"]
             snapshots = {(x["pass"], x["forge"]["object_format"]): x["forge"] for x in restored}
@@ -152,7 +174,8 @@ def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[
             for pair in pairs:
                 for stage in ("genesis", "refresh"):
                     op = pair[stage]
-                    if op["lag_ms"] != op["index"]["elapsed_ms"] + op["symbol-index"]["elapsed_ms"]:
+                    metrics = op["measurements"]
+                    if op["lag_ms"] != metrics["index"]["elapsed_ms"] + metrics["symbol-index"]["elapsed_ms"]:
                         raise AssertionError("index lag includes work outside activation")
 
         # Independently recalculate PERF-002 raw HTTP egress ratio from recorded byte totals.
@@ -620,6 +643,8 @@ def test_interrupted_run_gives_no_credit(fg_bin: Path, work: Path, sig: signal.S
 
 
 def main() -> int:
+    if not __debug__:
+        raise SystemExit("independent replay requires Python assertions enabled")
     parser = argparse.ArgumentParser(description="Independent semantic & cost replay consumer (frankengit-gzlq)")
     parser.add_argument("--fg", type=Path, required=True)
     parser.add_argument("--out-json", type=Path, required=True)

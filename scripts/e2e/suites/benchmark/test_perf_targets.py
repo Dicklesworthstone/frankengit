@@ -22,6 +22,7 @@ from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
+import independent_replay as replay
 import perf_targets as pt
 import perf_transport as transport
 
@@ -117,6 +118,19 @@ class PerfTargetsUnitTests(unittest.TestCase):
             self.assertTrue(git.run.call_args.kwargs["authenticated"])
             verify.assert_called_once_with(git, client, "tip", {"oid"}, tags={})
 
+    def test_genesis_pins_match_context_packet_identity_without_measurement_fields(self):
+        replies = []
+        for kind in ("index", "symbol_index"):
+            doc = dict(type=kind + "_activation", source_commit="tip", root_tree="tree",
+                       index_number=1, index_token=kind, snapshot_token="head",
+                       repository_transaction_created=False)
+            replies.append((0, json.dumps(doc), "", 3))
+        with patch.object(pt, "run_cmd", side_effect=replies):
+            result = pt.activate_indexes(Path("fg"), Path("store"), "repo", "tip", "tree")
+        self.assertEqual(result["index"], {"index_number": 1, "index_token": "index"})
+        self.assertEqual(result["symbol-index"], {"index_number": 1, "index_token": "symbol_index"})
+        self.assertEqual(result["lag_ms"], 6)
+
     def test_refresh_uses_both_pins_and_refuses_stale_or_full_rebuild_receipts(self):
         def receipt(name, token, **fields):
             doc = dict(type=name, source_commit="new", root_tree="tree", index_number=2,
@@ -131,6 +145,9 @@ class PerfTargetsUnitTests(unittest.TestCase):
         with patch.object(pt, "run_cmd", side_effect=docs) as run:
             warm = pt.activate_indexes(Path("fg"), Path("store"), "repo", "new", "tree", cold)
         self.assertEqual(warm["lag_ms"], 10)
+        self.assertEqual(warm["index"], {"index_number": 2, "index_token": "lex"})
+        self.assertEqual(warm["measurements"]["index"]["reused_documents"], 3)
+        self.assertEqual(warm["measurements"]["symbol-index"]["elapsed_ms"], 5)
         self.assertEqual([c.args[0][-2:] for c in run.call_args_list],
                          [["refresh", "old-lex"], ["refresh", "old-sym"]])
         for i, key, value in ((0, "index_number", 1), (0, "index_token", "old-lex"),
@@ -987,6 +1004,31 @@ class PerfTargetsUnitTests(unittest.TestCase):
         for name, percentile in (("PERF-006", "p99"), ("PERF-008", "p95")):
             with self.assertRaises(transport.Incomplete):
                 pt.evaluate_threshold(replace(rows[name], threshold="<= 15000 ms"), {percentile: 1}, {})
+
+    def test_replay_rejects_duplicate_targets_swapped_samples_and_altered_observations(self):
+        rows = pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)
+        observations = [
+            pt.RowMeasurement(row, pt.WORKLOADS[row.row_id].unit, [i], [i + 1], False, "no credit",
+                              {"iteration": i})
+            for i, row in enumerate(rows, 1)
+        ]
+        args = Namespace(smoke=True, strict_thresholds=False, fg="fg")
+        report, raw = pt.prepare_report(args, observations, "control", False, "0" * 64, {}, "", {},
+                                        {"os": "linux", "arch": "x86_64", "nvme_observed": False})
+        samples = [json.loads(line) for line in raw.splitlines()]
+        replay.check_sample_rows(report, samples)
+        duplicate = deepcopy(report)
+        duplicate["rows"][1] = duplicate["rows"][0]
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            replay.check_sample_rows(duplicate, samples)
+        with self.assertRaisesRegex(AssertionError, "identity"):
+            replay.check_sample_rows(report, samples[::-1])
+        for field, value in (("raw_samples_a1", [True]), ("raw_samples_a2", [0]),
+                             ("extra", {}), ("timing_credit_allowed", True), ("oracle_ok", 0)):
+            mutated = deepcopy(samples)
+            mutated[0][field] = value
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                replay.check_sample_rows(report, mutated)
 
     def test_smoke_samples_identify_the_measured_hash_and_population(self):
         rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)}

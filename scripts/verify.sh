@@ -347,7 +347,6 @@ json_array() {
 sha256_stdin() {
   local output=""
   local digest=""
-  local remainder=""
 
   if command -v sha256sum >/dev/null 2>&1; then
     output="$(sha256sum)" || return
@@ -358,7 +357,7 @@ sha256_stdin() {
   fi
   # Reading a process substitution observes read's status, not the checksum
   # process's status. Wait for a successful producer before accepting its text.
-  read -r digest remainder <<< "${output}" || return
+  read -r digest _ <<< "${output}" || return
   [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "${digest}"
 }

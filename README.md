@@ -2135,6 +2135,56 @@ child records. The isolated Git client receives the driver's build labels.
 A null dirty flag means the caller did not establish the source tree's
 state. It takes a fresh measurement to claim a clean checkout.
 
+### What the performance lane measures
+
+Suppose a clone gets slower after a change to pack selection. The server
+could be sending more bytes, spending longer choosing objects, or waiting
+on a slower client. The [performance driver](scripts/e2e/suites/benchmark/perf_targets.py)
+uses separate requests to answer the first two questions a maintainer can
+check locally. How long did the stock client wait, and how many HTTP bytes
+did the server return for the same negotiation?
+
+With the prebuilt `FG_BIN` and pinned client above, the shorter run is
+
+```bash
+PERF_TARGETS_SMOKE=1 ./scripts/verify.sh perf
+```
+
+Omit the smoke flag for the registered workloads. The command also runs
+the [replay suite](scripts/e2e/suites/benchmark/independent_replay.py).
+It repeats the measurement, recomputes byte counts and checks deliberately
+altered observations against the same consumer. Both suites print artifact
+paths. Open `perf_targets_report.json` next to `perf_targets_samples.ndjson`
+in the first suite's work directory. The report binds the sample file by
+SHA-256. Compare the two runs of the same candidate in `raw_samples_a1` and
+`raw_samples_a2` to see how much the measurement moves without a code change.
+Keep the revision and binary fixed throughout the run.
+
+| Question | Where to look |
+| --- | --- |
+| Did clone latency move? | `PERF-001` times a direct clone with an empty destination and fresh server process. The OS page cache can still be warm. The client checks its refs, object set and strict fsck outside the timer. |
+| Did wire cost move? | `PERF-002` meters a separate clone. It replays the same requests against pinned Git and compares HTTP bytes, including headers and transfer framing. A different client negotiation has its own control. |
+| Which forge view got slower? | `PERF-007` takes the slower of each pair of issue and PR reads. Its separate `extra.paginated` observations retain `issue_page_ms` and `pr_page_ms` for each hash format. |
+| Why did search fall behind? | `PERF-008` records lexical and symbol durations separately. Each pair starts at genesis, pushes one source commit and refreshes with the preceding tokens. The higher of the two lag p95s determines freshness. Query latency has a separate budget. |
+| Did the backup restore what users see? | `PERF-009` times export, verification and restore. Afterward it checks a fresh clone and reads both forge collections at the original snapshot. A missing issue invalidates the sample even when every Git object survived. |
+
+The [registered forge workload](registries/performance_targets.tsv) and the
+larger pagination check have different purposes. The latter opens 128 issues
+and 26 PRs in each object format. At 25 rows per page the last issue page
+has three rows and the last PR page has one. This exercises a real continuation
+on both surfaces. The driver checks each cursor against the seeded numbers
+and compares ordered row digests before and after recovery. These checks
+leave the maximum repository size untested.
+
+Read `gzl_smoke_mode` and `threshold_enforcement_state` before interpreting a
+zero exit code. In `advisory_specified` mode, `specified_threshold_exceeded`
+counts misses against proposed budgets. Set `PERF_TARGETS_STRICT=1` to make
+those misses fail the command. Active budgets and failed equivalence checks
+already fail the lane. A smoke run remains diagnostic under either policy.
+The [storage amplification result in NEG-058](docs/NEGATIVE_EVIDENCE_LEDGER.md)
+is an example of why correct readback and acceptable cost need separate
+verdicts.
+
 ### Single-node release profile (`single-node`)
 
 Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv).

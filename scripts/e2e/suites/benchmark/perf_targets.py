@@ -1109,7 +1109,7 @@ def parse_index_activation(
 def activate_indexes(fg_bin: Path, store: Path, repo_id: str, tip: str, tree: str,
                      previous: dict | None = None) -> dict:
     """Time only the two CLI operations. Check the source and reuse outside each timer."""
-    result = {"lag_ms": 0, "source_commit": tip, "root_tree": tree}
+    result = {"lag_ms": 0, "source_commit": tip, "root_tree": tree, "measurements": {}}
     for kind, counters in (("index", ("reused_documents", "rebuilt_documents")),
                            ("symbol-index", ("reused_files", "source_blobs_read"))):
         action = ["refresh", previous[kind]["index_token"]] if previous else ["build", "genesis"]
@@ -1125,6 +1125,10 @@ def activate_indexes(fg_bin: Path, store: Path, repo_id: str, tip: str, tree: st
         if (not isinstance(token, str) or not token or token != result.setdefault("snapshot_token", token)
                 or doc.get("repository_transaction_created") is not False):
             raise transport.Incomplete(f"{kind} changed the source head or used another snapshot")
+        # The context packet compares the complete pin. Keep timing and reuse
+        # counters out of both generation identities.
+        result[kind] = pin
+        measurement = {"elapsed_ms": elapsed}
         if previous:
             old = previous[kind]
             if (token == previous["snapshot_token"] or pin["index_token"] == old["index_token"]
@@ -1133,8 +1137,8 @@ def activate_indexes(fg_bin: Path, store: Path, repo_id: str, tip: str, tree: st
             for field in counters:
                 if type(doc.get(field)) is not int or doc[field] <= 0:
                     raise transport.Incomplete(f"{kind} refresh lacks positive {field}")
-                pin[field] = doc[field]
-        result[kind] = dict(pin, elapsed_ms=elapsed)
+                measurement[field] = doc[field]
+        result["measurements"][kind] = measurement
         result["lag_ms"] += elapsed
     return result
 
