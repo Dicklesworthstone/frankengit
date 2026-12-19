@@ -214,6 +214,10 @@ fn passing_suites_must_agree_on_one_binary_and_failed_controls_do_not_earn_credi
             "\"fg_sha256\"",
             &format!("\"fg_digest\":\"{}\",\"fg_sha256\"", digest(b"conflict")),
         ),
+        baseline.replace(
+            "\"fg_sha256\"",
+            &format!("\"binary_sha256\":\"{}\",\"fg_sha256\"", digest(b"other")),
+        ),
     ] {
         assert!(evaluate(&invalid).is_err());
     }
@@ -231,6 +235,145 @@ fn passing_suites_must_agree_on_one_binary_and_failed_controls_do_not_earn_credi
         CompatStatus::Present
     );
     assert!(render(&regressed).unwrap().blocked);
+}
+
+#[test]
+fn runner_receipt_binds_first_attempt_child_and_exact_terminal_sets() {
+    use fgit_evidence::compat_ledger::VerdictKind;
+    use std::fmt::Write as _;
+    let target = TargetMatrix::parse_tsv_and_verify_matrix(REGISTRY, MATRIX).unwrap();
+    let root = std::env::temp_dir().join(format!("fg-runner-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let receipt = root.join("receipt.ndjson");
+    let dir = root.join("scripts/stock_http_receive/attempt-1");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("e2e.ndjson");
+    let log = log();
+    fs::write(&file, &log).unwrap();
+    let quote = |path: &Path| json::text(path.to_str().unwrap()).encode(4096).unwrap();
+    let id = "stock_http_receive";
+    let header = format!(
+        r#""schema":"frankengit.e2e.suite.v1","schema_version":1,"run_id":"run-1","env":{{"revision":"{REV}","toolchain":"nightly-test","profile":"debug"}}"#
+    );
+    let mut terminal = format!(
+        r#"{{{header},"kind":"suite_terminal","seq":3,"status":"pass","receipt_path":{},"artifact_dir":{},"cross_script_duplicate_ids":[],"acceptance_ids":["A"],"acceptance_id_count":1"#,
+        quote(&receipt),
+        quote(&root),
+    );
+    for key in ["discovered", "selected", "started", "passed"] {
+        write!(terminal, r#","{key}":["{id}"],"{key}_count":1"#).unwrap();
+    }
+    for key in receipts::NON_PASS_SETS.iter().copied().chain([
+        "filtered",
+        "manifest_required",
+        "manifest_optional",
+        "manifest_uncovered_areas",
+    ]) {
+        write!(terminal, r#","{key}":[],"{key}_count":0"#).unwrap();
+    }
+    let raw = format!(
+        r#"{{{header},"kind":"suite_begin","seq":1,"out_dir":{},"suite_profile":"","discovered":["{id}"],"discovered_count":1}}
+{{{header},"kind":"suite_script","seq":2,"script":"{SUITE}","script_id":"{id}","evidence_kind":"e2e-binary","first_attempt_disposition":"ok","attempts_run":1,"exit_code":0,"disposition":"ok","records":3,"artifact_dir":{},"log_path":{},"log_digest":"sha256:{}","assertion_ids":["A"],"passed_ids":["A"],"failed_ids":[],"skipped_ids":[],"unsupported_ids":[],"error_ids":[],"duplicate_ids":[]}}
+{terminal}}}
+"#,
+        quote(&root),
+        quote(&dir),
+        quote(&file),
+        digest(log.as_bytes())
+    );
+    let load = |raw: &str| {
+        fs::write(&receipt, raw).unwrap();
+        receipts::load(
+            &receipt,
+            &target,
+            Instant::now() + std::time::Duration::from_secs(15),
+            &|| Ok(()),
+        )
+    };
+    let verdicts = load(&raw).unwrap();
+    let row = verdicts.iter().find(|v| v.row_id == "GCM-003").unwrap();
+    assert_eq!(row.verdict_kind, VerdictKind::Pass);
+    assert_eq!(row.artifact_path, receipt.to_str().unwrap());
+    assert_eq!(row.artifact_sha256, digest(raw.as_bytes()));
+    let scoped = raw
+        .replace(r#""suite_profile":"""#, r#""suite_profile":"single-node""#)
+        .replace(
+            r#""manifest_required":[],"manifest_required_count":0"#,
+            r#""manifest_required":["stock_http_receive"],"manifest_required_count":1"#,
+        )
+        .replace(
+            r#""manifest_uncovered_areas":[],"manifest_uncovered_areas_count":0"#,
+            r#""manifest_uncovered_areas":["browser"],"manifest_uncovered_areas_count":1"#,
+        );
+    assert!(load(&scoped).is_ok());
+    assert!(load(&scoped.replace("single-node", "v1-full")).is_err());
+    assert!(
+        load(&scoped.replace(
+            "\"manifest_required_count\":1",
+            "\"manifest_required_count\":0"
+        ))
+        .is_err()
+    );
+    for invalid in [
+        raw.replace(
+            r#""first_attempt_disposition":"ok""#,
+            r#""first_attempt_disposition":"failed""#,
+        ),
+        raw.replace(r#""passed_count":1"#, r#""passed_count":2"#),
+        raw.replace(r#""passed_ids":["A"]"#, r#""passed_ids":["B"]"#),
+        raw.replace(r#""acceptance_ids":["A"]"#, r#""acceptance_ids":["B"]"#),
+        raw.replace(r#""status":"pass""#, r#""status":"fail""#),
+        raw.replace(r#""flaky":[]"#, r#""flaky":["stock_http_receive"]"#),
+        raw.replace(
+            r#""script_id":"stock_http_receive""#,
+            r#""script_id":"other""#,
+        ),
+        raw.replace("attempt-1", "attempt-2"),
+        raw.replace("stock_http_receive", "../stock_http_receive"),
+        raw.replacen("run-1", "run-2", 1),
+        raw.replace("nightly-test", "other"),
+        raw.replace("e2e-binary", "static-check"),
+        raw.trim_end().to_owned(),
+        raw.clone() + "{}\n",
+    ] {
+        assert_ne!(raw, invalid);
+        assert!(load(&invalid).is_err());
+    }
+    fs::write(&file, log.replace("example", "changed")).unwrap();
+    assert!(matches!(load(&raw), Err(e) if e.contains("child log digest")));
+    fs::write(&file, &log).unwrap();
+    let full_id = "suites-node-stock_http_receive";
+    let full_dir = root.join("scripts").join(full_id).join("attempt-1");
+    fs::create_dir_all(&full_dir).unwrap();
+    let full_path = full_dir.join("e2e.ndjson");
+    fs::copy(&file, &full_path).unwrap();
+    let absolute = scoped
+        .replace(
+            "\"out_dir\":",
+            "\"suite_dir\":\"/checkout/scripts/e2e/suites\",\"out_dir\":",
+        )
+        .replace(&quote(&file), &quote(&full_path))
+        .replace(&quote(&dir), &quote(&full_dir))
+        .replace(&format!("\"{id}\""), &format!("\"{full_id}\""))
+        .replace(SUITE, &format!("/checkout/{SUITE}"));
+    assert!(load(&absolute).is_ok());
+    assert!(
+        load(&absolute.replace(
+            "/checkout/scripts/e2e/suites/node",
+            "/other/scripts/e2e/suites/node"
+        ))
+        .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let link = root.join("scripts/aliased");
+        std::os::unix::fs::symlink(&dir, link).unwrap();
+        let aliased = raw
+            .replace("stock_http_receive/attempt-1", "aliased/attempt-1")
+            .replace("\"stock_http_receive\"", "\"aliased\"");
+        assert!(matches!(load(&aliased), Err(e) if e.contains("child directory")));
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

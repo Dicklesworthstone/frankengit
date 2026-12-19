@@ -2030,6 +2030,47 @@ the partial, failed and withdrawn cases with an existing executable. It also
 checks that a stale revision, a wrong release profile and an optimistic edit to
 a generated file cannot turn a blocked release into an approved one.
 
+### Replaying a suite runner receipt
+
+The native reader also accepts the `receipt.ndjson` produced by
+[`run_all.sh`](scripts/e2e/run_all.sh). This is useful for claims that
+depend on several producers. For example, the issues and pull requests row
+needs both the issue lifecycle run and the PR workflow run. Supplying only
+one of those logs leaves the row partial. The review row has a separate
+pair of producers.
+
+With the same `FG_BIN` and `CANDIDATE` as above, this example runs both pairs
+against one candidate. Use a fresh directory and keep the runner receipt
+beside its original `scripts/` directory.
+
+```bash
+work=$(mktemp -d)
+FGE_RELEASE_PROFILE=single-node FG_BIN="$FG_BIN" scripts/e2e/run_all.sh \
+  --out "$work/run" \
+  scripts/e2e/suites/forge/issues_notifications.sh \
+  scripts/e2e/suites/forge/pr_workflow_gaps.sh \
+  scripts/e2e/suites/smokes/candidate_review.sh \
+  scripts/e2e/suites/smokes/source_review.sh
+args=(--profile single-node --revision "$CANDIDATE"
+      --registry registries/compatibility_ledger.tsv
+      --receipts "$work/run/receipt.ndjson" --out "$work/ledger")
+"$FG_BIN" compat-ledger generate "${args[@]}"
+"$FG_BIN" compat-ledger verify "${args[@]}"
+```
+
+The reader checks the aggregate's run identity and sequence, resolves each
+first-attempt log under the supplied directory, and compares its digest,
+build labels and assertion IDs with the runner's record. The selected,
+started and successful script sets must agree. Each credited row references
+the aggregate digest, which binds the individual log digests. Editing a
+child alone breaks that link.
+
+This input form requires a complete, successful runner invocation. An
+incomplete or inconsistent aggregate returns `2`. Use the individual log
+form above to diagnose failed producers or to pair a Tier A summary with
+its child log. A successful four-suite run still leaves other required
+rows without evidence and returns `1` from the ledger commands.
+
 ---
 
 ## Agent-native collaboration

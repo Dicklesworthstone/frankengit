@@ -19,7 +19,8 @@ use crate::verify_read::{hex, read_regular};
 
 const USAGE:&str="fg compat-ledger generate|verify --profile single-node|v1-full --revision <candidate SHA> --receipts <file-or-directory> --registry <compatibility_ledger.tsv> --out <directory>
 Generate writes a fresh directory. Verify recomputes and compares every output byte.
-Supply the independent candidate revision. Record FGE_RELEASE_PROFILE on the producer run. Use one retained .ndjson file per suite and tier_a_receipt.json for the Tier A run.
+Supply the independent candidate revision. Record FGE_RELEASE_PROFILE on the producer run.
+Use a complete run_all.sh receipt.ndjson with its original scripts directory, or individual .ndjson logs with tier_a_receipt.json for a Tier A run.
 Exit 0 for admissible claims, 1 for blocked rows, 2 for invalid input or a mismatched projection.";
 const MATRIX: &str = include_str!("../../../docs/GIT_COMPATIBILITY_MATRIX.md");
 const REGISTRY: &str = include_str!("../../../registries/compatibility_ledger.tsv");

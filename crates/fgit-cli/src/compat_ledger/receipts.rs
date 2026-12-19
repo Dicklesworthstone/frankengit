@@ -78,6 +78,15 @@ pub(super) struct Run {
 }
 
 pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<Run, String> {
+    parse_events(bytes, path, check, None)
+}
+
+fn parse_events(
+    bytes: &[u8],
+    path: &str,
+    check: &Check<'_>,
+    parent: Option<&Object>,
+) -> Result<Run, String> {
     let Some(content) = bytes.strip_suffix(b"\n") else {
         return Err("truncated NDJSON".into());
     };
@@ -106,6 +115,29 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
         }
         let env = object(&row, "env")?;
         let fields = object(&row, "fields")?;
+        if let Some(script) = parent {
+            let expected = object(script, "env")?;
+            if [
+                "revision",
+                "toolchain",
+                "profile",
+                "target",
+                "features",
+                "revision_dirty",
+            ]
+            .iter()
+            .any(|key| env.get(*key) != expected.get(*key))
+                || number(&row, "attempt")? != 1
+            {
+                return Err("child build or attempt differs from runner".into());
+            }
+            if kind == "terminal"
+                && (number(script, "records")? != seq
+                    || text(script, "evidence_kind")? != text(fields, "kind")?)
+            {
+                return Err("child terminal differs from runner".into());
+            }
+        }
         let current = (
             text(&row, "run_id")?.to_owned(),
             text(&row, "script")?.to_owned(),
@@ -129,10 +161,10 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
                 }
             }
         }
-        // The pinned launcher and the older suite helpers use different names
-        // for the same executable. Check both on every event, including terminal.
+        // The launcher and older suite helpers use different names for the
+        // same executable. Check all supplied labels, including the terminal.
         binary_suite |= fields.get("kind").and_then(Value::text) == Some("e2e-binary");
-        for key in ["fg_sha256", "fg_digest"] {
+        for key in ["fg_sha256", "fg_digest", "binary_sha256"] {
             if fields.contains_key(key) {
                 let value = text(fields, key)?;
                 if !is_digest(value)
@@ -232,7 +264,7 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
             VerdictKind::PassWithAcceptedDivergence
         };
         let (id, producer_id, revision, toolchain) = current;
-        if binary_suite && binary.is_none() && declared.is_some() {
+        if binary_suite && binary.is_none() && (declared.is_some() || parent.is_some()) {
             return Err("release binary receipt lacks executable digest".into());
         }
         return Ok(Run {
@@ -413,6 +445,242 @@ pub(super) fn bind(
     Ok(verdicts)
 }
 
+// run_all.sh returns a successful aggregate only for an uninterrupted first
+// attempt with complete assertion inventories. Never follow a log path named
+// by a receipt. Resolve the known layout below the caller's directory instead.
+pub(super) const NON_PASS_SETS: &[&str] = &[
+    "failed",
+    "skipped",
+    "unsupported",
+    "timed_out",
+    "malformed_log",
+    "truncated_log",
+    "missing_terminal",
+    "zero_assertion",
+    "duplicate_id",
+    "containment_failed",
+    "exit_mismatch",
+    "cleanup_failed",
+    "not_run",
+    "flaky",
+    "manifest_missing",
+    "manifest_unregistered",
+    "manifest_required_not_passed",
+    "manifest_wrong_terminal",
+];
+
+fn inventory(row: &Object, key: &str) -> Result<BTreeSet<String>, String> {
+    let values = unique_strings(row, key)?;
+    if number(row, &format!("{key}_count"))? != values.len() as u64 {
+        return Err(format!("inconsistent runner {key} count"));
+    }
+    Ok(values)
+}
+
+fn runner_child(
+    root: &Path,
+    begin: &Object,
+    script: &Object,
+    budget: &mut usize,
+    deadline: Instant,
+    check: &Check<'_>,
+) -> Result<Run, String> {
+    let id = text(script, "script_id")?;
+    if matches!(id, "." | "..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || number(script, "attempts_run")? != 1
+        || number(script, "exit_code")? != 0
+        || text(script, "disposition")? != "ok"
+        || text(script, "first_attempt_disposition")? != "ok"
+    {
+        return Err("invalid or unsuccessful runner attempt".into());
+    }
+    for key in [
+        "failed_ids",
+        "skipped_ids",
+        "unsupported_ids",
+        "error_ids",
+        "duplicate_ids",
+    ] {
+        if !array(script, key)?.is_empty() {
+            return Err(format!("nonempty runner {key}"));
+        }
+    }
+    let mut dir = root.to_owned();
+    for segment in ["scripts", id, "attempt-1"] {
+        dir.push(segment);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err("invalid runner child directory".into());
+        }
+    }
+    let log = dir.join("e2e.ndjson");
+    let path = text(script, "log_path")?;
+    if Path::new(path) != log || Path::new(text(script, "artifact_dir")?) != dir {
+        return Err("runner child location mismatch".into());
+    }
+    let bytes = read(&log, *budget, deadline)?;
+    *budget -= bytes.len();
+    let run = parse_events(&bytes, path, check, Some(script))?;
+    if text(script, "log_digest")?.strip_prefix("sha256:")
+        != Some(run.verdict.artifact_sha256.as_str())
+    {
+        return Err("runner child log digest mismatch".into());
+    }
+    let producer = Path::new(&run.verdict.producer_id);
+    let declared = Path::new(text(script, "script")?);
+    // Explicit relative scripts get their basename from ra_script_id. The
+    // repository discovery path uses a flattened, repo-relative script ID.
+    let expected_id = if declared.is_absolute() {
+        let suites = Path::new(text(begin, "suite_dir")?);
+        let repository = suites.ancestors().nth(3).ok_or("invalid suite directory")?;
+        if !suites.ends_with("scripts/e2e/suites")
+            || declared.strip_prefix(repository).ok() != Some(producer)
+        {
+            return Err("runner producer location mismatch".into());
+        }
+        run.verdict
+            .producer_id
+            .strip_prefix("scripts/e2e/")
+            .and_then(|p| p.strip_suffix(".sh"))
+            .map(|p| p.replace('/', "-"))
+    } else {
+        if declared != producer {
+            return Err("runner producer location mismatch".into());
+        }
+        producer
+            .file_stem()
+            .and_then(|p| p.to_str())
+            .map(str::to_owned)
+    };
+    if expected_id.as_deref() != Some(id)
+        || !matches!(
+            run.verdict.verdict_kind,
+            VerdictKind::Pass | VerdictKind::PassWithAcceptedDivergence
+        )
+        || run.passed != unique_strings(script, "passed_ids")?
+        || run.passed != unique_strings(script, "assertion_ids")?
+    {
+        return Err("runner script disagrees with child".into());
+    }
+    Ok(run)
+}
+
+fn runner(
+    bytes: &[u8],
+    name: &str,
+    deadline: Instant,
+    check: &Check<'_>,
+) -> Result<Vec<Run>, String> {
+    let path = Path::new(name);
+    let root = path.parent().ok_or("missing runner root")?;
+    let mut lines = bytes
+        .strip_suffix(b"\n")
+        .ok_or("truncated runner receipt")?
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .peekable();
+    let mut budget = MAX_INPUT
+        .checked_sub(bytes.len())
+        .ok_or("runner byte limit")?;
+    let mut runs = Vec::new();
+    let mut scripts = BTreeSet::new();
+    let mut assertions = BTreeSet::new();
+    let mut begin = None;
+    while let Some((index, line)) = lines.next() {
+        check()?;
+        let row = parse(line)?;
+        let kind = text(&row, "kind")?;
+        if text(&row, "schema")? != "frankengit.e2e.suite.v1"
+            || number(&row, "schema_version")? != 1
+            || number(&row, "seq")? != index as u64 + 1
+        {
+            return Err("invalid runner sequence".into());
+        }
+        let Some(first) = &begin else {
+            if kind != "suite_begin" || Path::new(text(&row, "out_dir")?) != root {
+                return Err("invalid runner root".into());
+            }
+            begin = Some(row);
+            continue;
+        };
+        if text(&row, "run_id")? != text(first, "run_id")?
+            || object(&row, "env")? != object(first, "env")?
+        {
+            return Err("mixed runner identities".into());
+        }
+        if kind == "suite_script" {
+            if runs.len() >= MAX_RUNS || !scripts.insert(text(&row, "script_id")?.to_owned()) {
+                return Err("too many or duplicate runner scripts".into());
+            }
+            let run = runner_child(root, first, &row, &mut budget, deadline, check)?;
+            if !assertions.is_disjoint(&run.passed) {
+                return Err("duplicate cross-script assertion".into());
+            }
+            assertions.extend(run.passed.iter().cloned());
+            runs.push(run);
+            continue;
+        }
+        if kind != "suite_terminal"
+            || lines.peek().is_some()
+            || runs.is_empty()
+            || text(&row, "status")? != "pass"
+            || Path::new(text(&row, "receipt_path")?) != path
+            || Path::new(text(&row, "artifact_dir")?) != root
+            || !array(&row, "cross_script_duplicate_ids")?.is_empty()
+            || number(&row, "acceptance_id_count")? != assertions.len() as u64
+            || unique_strings(&row, "acceptance_ids")? != assertions
+        {
+            return Err("incomplete runner terminal".into());
+        }
+        for key in NON_PASS_SETS {
+            if !inventory(&row, key)?.is_empty() {
+                return Err(format!("nonempty runner {key}"));
+            }
+        }
+        for key in ["selected", "started", "passed"] {
+            if inventory(&row, key)? != scripts {
+                return Err(format!("runner {key} set mismatch"));
+            }
+        }
+        let filtered = inventory(&row, "filtered")?;
+        let discovered = inventory(first, "discovered")?;
+        let required = inventory(&row, "manifest_required")?;
+        let profile = first
+            .get("suite_profile")
+            .and_then(Value::text)
+            .ok_or("missing suite_profile")?;
+        // Uncovered areas are informational for a scoped profile. The
+        // evaluator still requires every producer on each claimed row.
+        inventory(&row, "manifest_uncovered_areas")?;
+        let optional = inventory(&row, "manifest_optional")?;
+        let profile_matches = if profile.is_empty() {
+            required.is_empty() && optional.is_empty() && filtered.is_empty()
+        } else {
+            required == scripts
+                && optional.is_disjoint(&scripts)
+                && (ReleaseProfile::parse(profile).is_none()
+                    || runs.iter().all(|run| run.verdict.profile == profile))
+        };
+        if !profile_matches
+            || !filtered.is_disjoint(&scripts)
+            || (&filtered | &scripts) != discovered
+            || inventory(&row, "discovered")? != discovered
+        {
+            return Err("inconsistent runner selection".into());
+        }
+        // Commit to the original envelope, which itself names every child digest.
+        let hash = digest(bytes);
+        for run in &mut runs {
+            run.verdict.artifact_path = name.to_owned();
+            run.verdict.artifact_sha256.clone_from(&hash);
+        }
+        return Ok(runs);
+    }
+    Err("missing runner terminal".into())
+}
+
 pub(super) fn load(
     path: &Path,
     target: &TargetMatrix,
@@ -458,6 +726,17 @@ pub(super) fn load(
             .ok_or("invalid artifact path")?;
         let bytes = read(&file, budget, deadline)?;
         budget -= bytes.len();
+        if file == path
+            && bytes
+                .split(|b| *b == b'\n')
+                .next()
+                .and_then(|line| parse(line).ok())
+                .is_some_and(|row| {
+                    row.get("schema").and_then(Value::text) == Some("frankengit.e2e.suite.v1")
+                })
+        {
+            return bind(target, runner(&bytes, name, deadline, check)?, None);
+        }
         if name.ends_with(".json") {
             if summary.is_some() {
                 return Err("duplicate Tier A receipt".into());
