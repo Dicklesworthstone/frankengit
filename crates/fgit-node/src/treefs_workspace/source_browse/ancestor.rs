@@ -149,14 +149,6 @@ fn invalid_source() -> NodeWorkspaceRefusal {
 fn budget(name: &'static str) -> NodeWorkspaceRefusal {
     error(SourceBrowseError::Budget(name))
 }
-fn parse_oid(bytes: &[u8], format: Format) -> Result<Oid, NodeWorkspaceRefusal> {
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid_source())?;
-    let id = Oid::from_hex(format, &text.to_ascii_lowercase()).map_err(|_| invalid_source())?;
-    if id.is_zero() {
-        return Err(invalid_source());
-    }
-    Ok(id)
-}
 
 /// Share the source reader's bounded parent-path proof with canonical workflow
 /// publication. The caller supplies verified selected-closure reads and its
@@ -235,31 +227,31 @@ fn walk(
         else {
             return Err(invalid_source());
         };
-        // Native identity alone does not disambiguate imported unusual headers.
-        // Never choose one tree header or drop continuation bytes on graph edges.
-        if parsed
-            .headers()
-            .iter()
-            .filter(|header| header.name == b"tree")
-            .count()
-            != 1
-            || parsed.headers().iter().any(|header| {
-                (header.name == b"tree" || header.name == b"parent")
-                    && !header.continuations.is_empty()
-            })
-        {
-            return Err(invalid_source());
-        }
-        parse_oid(parsed.tree_reference().ok_or_else(invalid_source)?, format)?;
         let mut parents = Vec::new();
-        for parent in parsed.parent_references() {
-            checkpoint()?;
-            edges = edges
-                .checked_add(1)
-                .filter(|count| *count <= limits.edges)
-                .ok_or_else(|| budget("historical parent edges"))?;
-            parents.push(parse_oid(parent, format)?);
-        }
+        crate::loose_import::graph::visit_commit_edges(
+            format,
+            &parsed,
+            |edge| {
+                checkpoint()?;
+                if edge == Some(ObjectType::Commit) {
+                    edges = edges
+                        .checked_add(1)
+                        .filter(|count| *count <= limits.edges)
+                        .ok_or_else(|| budget("historical parent edges"))?;
+                }
+                Ok(())
+            },
+            |oid, kind| {
+                if kind == ObjectType::Commit {
+                    parents
+                        .try_reserve(1)
+                        .map_err(|_| budget("historical parent edges"))?;
+                    parents.push(oid);
+                }
+                Ok(())
+            },
+            |_| invalid_source(),
+        )?;
         checkpoint()?;
         if id == wanted {
             return Ok(Receipt {

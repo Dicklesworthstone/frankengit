@@ -424,6 +424,36 @@ also sends malformed commits directly to the receiver because a Git client
 can reject one before it sends anything. The test checks that the refs stay
 unchanged, then sends a valid commit through the same request path.
 
+### How the same merge can have two useful history orders
+
+Imagine a merge `M` whose first parent is `B` and whose second parent is
+`A`. Both parents are roots, and `A` sorts before `B` by object ID.
+The [native history commands](docs/SOURCE_HISTORY_COMMANDS.md) answer two
+different questions about that merge.
+
+| Read | Commits returned | Parents recorded on `M` |
+| --- | --- | --- |
+| `fg log` | `M`, `A`, `B` | `B`, `A` |
+| `fg log --first-parent` | `M`, `B` | `B`, `A` |
+
+The full walk emits a parent only after all its reachable children. Once
+`M` has been emitted, both roots are ready and their IDs break the tie.
+The first-parent walk follows the first recorded edge, which is useful for
+reading the sequence of merges on a branch. Both results retain the exact
+merge body, so a caller can inspect the other parent even on a short page.
+
+Header position matters. Git reads the leading `tree` and the consecutive
+`parent` lines that follow it. Moving `parent A` below the committer would
+leave Git with just one parent. FrankenGit refuses that ambiguous input at
+[import](docs/SOURCE_IMPORT_GRAPH_INTEGRITY.md) and
+[receive](docs/RECEIVE_QUARANTINE_GRAPH_INTEGRITY.md). Text that looks like
+a parent in the commit message is ordinary message data.
+
+To check ancestry, start from the branch tip. Counting entries in a local
+`fg export` pack answers a different question. The pack preserves the
+authority-selected set, which can include earlier admitted objects that
+current refs no longer reach.
+
 ### Native workflow shells and monorepo defaults
 
 Trusted-local workflows accept explicit `shell: bash` and `shell: sh`, plus

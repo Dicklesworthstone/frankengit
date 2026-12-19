@@ -109,6 +109,43 @@ fn an_unrelated_admitted_commit_is_never_read_by_its_supplied_id() {
 }
 
 #[test]
+fn only_the_leading_parent_block_can_authorize_historical_reads() {
+    for format in [Format::Sha1, Format::Sha256] {
+        let mut f = Fixture::new(format);
+        let root = f.commit(&[], "root");
+        let tree = fgit_crypto::git_object_id(format, GitObjectKind::Tree, &[]);
+        let edge = format!("parent {}\n", root.to_string().to_ascii_uppercase());
+        let metadata = "author A <a@invalid> 1 +0000\ncommitter A <a@invalid> 1 +0000\n";
+        let good = f.body(format!("tree {tree}\n{edge}{metadata}\nmessage").into_bytes());
+        assert_eq!(
+            f.run(good, root, Limits::default()).unwrap().body,
+            f.objects[&root].1
+        );
+        for headers in [
+            format!("{edge}tree {tree}\n{metadata}"),
+            format!("tree {tree}\n{metadata}{edge}"),
+            format!("tree {tree}\n{edge}{metadata}{edge}"),
+        ] {
+            let tip = f.body(format!("{headers}\nmessage").into_bytes());
+            let mut reads = Vec::new();
+            let result = walk(
+                format,
+                tip,
+                root,
+                Limits::default(),
+                &mut |id, _| {
+                    reads.push(id);
+                    f.objects.get(&id).cloned().ok_or_else(invalid_source)
+                },
+                &mut || Ok(()),
+            );
+            assert!(matches!(result, Err(NodeWorkspaceRefusal::Object(_))));
+            assert_eq!(reads, [tip]);
+        }
+    }
+}
+
+#[test]
 fn missing_corrupt_wrong_kind_and_ambiguous_metadata_are_not_not_found() {
     let mut f = Fixture::new(Format::Sha1);
     let root = f.commit(&[], "root");

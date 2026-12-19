@@ -97,7 +97,7 @@ def mixed_hex(oid: str) -> str:
 
 
 def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
-                          initial: str, fmt: str, token: str, url: str) -> dict[str, object]:
+                          initial: str, fmt: str, token: str, url: str) -> tuple[dict[str, str], list[str]]:
     """Compare loose import and authorized receive on identical raw commits."""
     def git(repo: Path, *args: str, data: bytes = b"") -> bytes:
         result = subprocess.run([commands.git, "-C", repo, *args], input=data,
@@ -237,7 +237,36 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
                 f"{fmt} clone changed {ref}")
     commands.local_git("-C", str(clone), "fsck", "--strict")
     compare(clone, "push/clone")
-    return {"tips": expected, "refusals": list(invalid)}
+    return expected, list(invalid)
+
+
+def check_merge_history(fg: str, commands: Commands, root: Path, source: Path,
+                        fmt: str, tips: dict[str, str]) -> None:
+    """Read both stores after server drain. Each merge joins two unrelated roots."""
+    for ref, tip in tips.items():
+        lines = commands.local_git("-C", str(source), "rev-list", "--parents", "-1", tip)
+        commit, first, second = lines.split()
+        require(commit == tip and first != second, f"{fmt} {ref} expected a two-parent merge")
+        tree = commands.local_git("-C", str(source), "rev-parse", tip + "^{tree}")
+        for store in ("import", "state"):
+            args = [fg, "log", str(root / store), TENANT, REPOSITORY, ref,
+                    "--trusted-local", "--object-format", fmt]
+            dag = json.loads(commands.run(args))
+            chain = json.loads(commands.run([*args, "--first-parent", "--expected-head",
+                                             dag["snapshot_token"]]))
+            context = f"{fmt} {store} {ref}"
+            require(dag["complete"] and dag["total_commits"] == 3 and
+                    [row["commit"] for row in dag["commits"]] == [tip, *sorted((first, second))],
+                    context + " changed topological history")
+            require(chain["complete"] and chain["root_reached"] and
+                    [row["commit"] for row in chain["commits"]] == [tip, first],
+                    context + " changed first-parent history")
+            for page in (dag, chain):
+                head = page["commits"][0]
+                body = bytes.fromhex(head["body_hex"])
+                identity = hashlib.new(fmt, f"commit {len(body)}\0".encode() + body).hexdigest()
+                require(identity == tip and head["tree"] == tree and head["parents"] == [first, second],
+                        context + " changed the original merge or its ordered edges")
 
 
 def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str, object]:
@@ -293,19 +322,21 @@ def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str,
         require(commands.local_git("-C", str(clone), "rev-parse", "HEAD") == initial, "clone-back identity differs")
         require((clone / "README").read_bytes() == (source / "README").read_bytes(), "clone-back content differs")
         commands.local_git("-C", str(clone), "fsck", "--strict")
-        edges = exercise_commit_edges(fg, commands, root, source, initial, fmt, token, url)
+        tips, refusals = exercise_commit_edges(fg, commands, root, source, initial, fmt, token, url)
 
+    check_merge_history(fg, commands, root, source, fmt, tips)
     with server(fg, commands, root, token_file, receive=False) as url:
         route = urllib.parse.urlsplit(url).path
         require(exchange(url, route + DISCOVERY, token)[0] == 403, "readonly service issued a write attempt")
         require(exchange(url, rpc, token, body=body)[0] == 403, "old attempt bypassed readonly policy")
         require(has_ref(commands, token, url, "refs/heads/topic", initial), "readonly refusal changed refs")
     return {"type": "stock_http_receive_passed", "format": fmt, "tip": initial,
-            "commit_edges": edges,
+            "commit_edges": {"tips": tips, "refusals": refusals},
             "checks": ["stock-create-delete-recreate", "independent-discoveries",
                        "per-request-auth", "conflicting-key-refusal", "native-delete",
                        "restart-replay-preserves-newer-state", "atomic-multiref",
-                       "clone-back-fsck", "readonly-refusal", "all-listeners-drained"]}
+                       "clone-back-fsck", "native-dag-and-first-parent", "readonly-refusal",
+                       "all-listeners-drained"]}
 
 
 def main() -> int:

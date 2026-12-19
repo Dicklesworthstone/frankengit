@@ -135,36 +135,26 @@ fn commit_metadata(
         },
     )
     .map_err(|_| NodeWorkspaceRefusal::CommitRequired)?;
-    // Import parsing preserves bytes, including non-UTF-8 messages and opaque
-    // signature headers. It does not itself require unambiguous native edges.
-    let mut trees = parsed
-        .headers()
-        .iter()
-        .filter(|header| header.name == b"tree");
-    let tree = trees.next().ok_or(NodeWorkspaceRefusal::CommitRequired)?;
-    if trees.next().is_some() || !tree.continuations.is_empty() {
-        return Err(NodeWorkspaceRefusal::CommitRequired);
-    }
-    let oid = |raw: &[u8]| {
-        std::str::from_utf8(raw)
-            .ok()
-            .and_then(|text| GitOid::from_hex(format, &text.to_ascii_lowercase()).ok())
-            .filter(|id| !id.is_zero())
-            .ok_or(NodeWorkspaceRefusal::CommitRequired)
-    };
-    let tree = oid(&tree.value)?;
+    let mut tree = None;
     let mut parents = Vec::new();
-    for header in parsed
-        .headers()
-        .iter()
-        .filter(|header| header.name == b"parent")
-    {
-        if !header.continuations.is_empty() {
-            return Err(NodeWorkspaceRefusal::CommitRequired);
-        }
-        parents.push(oid(&header.value)?);
-    }
-    Ok((tree, parents))
+    crate::loose_import::graph::visit_commit_edges(
+        format,
+        &parsed,
+        |_| Ok(()),
+        |oid, kind| {
+            if kind == ObjectType::Tree {
+                tree = Some(oid);
+            } else {
+                parents
+                    .try_reserve(1)
+                    .map_err(|_| error(SourceBrowseError::Budget("current commit bytes")))?;
+                parents.push(oid);
+            }
+            Ok(())
+        },
+        |_| NodeWorkspaceRefusal::CommitRequired,
+    )?;
+    Ok((tree.ok_or(NodeWorkspaceRefusal::CommitRequired)?, parents))
 }
 
 #[cfg(test)]

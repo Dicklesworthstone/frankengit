@@ -335,15 +335,25 @@ fn imported_commit_metadata_requires_unambiguous_native_edges() {
         let tree = git_object_id(format, GitObjectKind::Tree, b"");
         let first = git_object_id(format, GitObjectKind::Commit, b"first");
         let second = git_object_id(format, GitObjectKind::Commit, b"second");
-        let body = format!("tree {tree}\nparent {second}\nparent {first}\n\nmessage\n");
-        assert_eq!(
-            commit_metadata(format, body.as_bytes()).unwrap(),
-            (tree, vec![second, first])
-        );
+        for body in [
+            format!("tree {tree}\nparent {second}\nparent {first}\n\nmessage\n"),
+            format!(
+                "tree {tree}\nparent {}\nparent {first}\ngpgsig opaque\n continued\n\nparent {tree}\n",
+                second.to_string().to_ascii_uppercase()
+            ),
+        ] {
+            assert_eq!(
+                commit_metadata(format, body.as_bytes()).unwrap(),
+                (tree, vec![second, first])
+            );
+        }
         for body in [
             format!("tree {tree}\ntree {tree}\n\nambiguous\n"),
             format!("tree {tree}\n continued\n\nambiguous\n"),
             format!("tree {tree}\nparent {first}\n continued\n\nambiguous\n"),
+            format!("parent {first}\ntree {tree}\n\nbefore tree\n"),
+            format!("tree {tree}\nextra x\nparent {first}\n\nlate\n"),
+            format!("tree {tree}\nparent {first}\nextra x\nparent {second}\n\nsplit\n"),
             format!(
                 "tree {tree}\nparent {}\n\nzero\n",
                 "0".repeat(format.digest_len() * 2)

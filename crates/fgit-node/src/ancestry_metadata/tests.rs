@@ -221,6 +221,14 @@ fn invalid_native_bytes_or_ambiguous_edges_cannot_construct_cache_entries() {
             format!("tree {tree}\ntree {tree}\n\nambiguous"),
             format!("tree {tree}\n continued\n\nambiguous"),
             format!("tree {tree}\nparent {tree}\n continued\n\nambiguous"),
+            format!("parent {id}\ntree {tree}\n\nbefore tree"),
+            format!("tree {tree}\ncommitter A <a@invalid> 1 +0000\nparent {id}\n\nlate"),
+            format!("tree {tree}\nparent {id}\nextra x\nparent {id}\n\nsplit"),
+            format!("tree {}\n\nzero tree", "0".repeat(format.digest_len() * 2)),
+            format!(
+                "tree {tree}\nparent {}\n\nzero parent",
+                "0".repeat(format.digest_len() * 2)
+            ),
             "tree invalid\n\nbad edge".into(),
         ] {
             let id = git_object_id(format, ObjectType::Commit, body.as_bytes());

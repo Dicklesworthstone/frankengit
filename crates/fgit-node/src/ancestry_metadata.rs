@@ -106,28 +106,27 @@ impl VerifiedCommitMetadata {
         };
         // The native certificate keeps admission's historical seconds hint;
         // this owner's additional date retains the stricter fetch profile.
-        if commit
-            .headers()
-            .iter()
-            .filter(|header| header.name == b"tree")
-            .count()
-            != 1
-            || commit.headers().iter().any(|header| {
-                (header.name == b"tree" || header.name == b"parent")
-                    && !header.continuations.is_empty()
-            })
-        {
-            return Err(MergeSourceError::InvalidObject(id));
+        let mut tree = None;
+        let mut parents = native.parents().iter();
+        let invalid = || MergeSourceError::InvalidObject(id);
+        crate::loose_import::graph::visit_commit_edges(
+            id.algorithm(),
+            &commit,
+            |_| Ok(()),
+            |oid, kind| {
+                if kind == fgit_git_object::ObjectType::Tree {
+                    tree = Some(oid);
+                } else if parents.next() != Some(&oid) {
+                    return Err(invalid());
+                }
+                Ok(())
+            },
+            |_| invalid(),
+        )?;
+        if parents.next().is_some() {
+            return Err(invalid());
         }
-        let oid = |value: &[u8]| {
-            let text =
-                std::str::from_utf8(value).map_err(|_| MergeSourceError::InvalidObject(id))?;
-            GitOid::from_hex(id.algorithm(), &text.to_ascii_lowercase())
-                .map_err(|_| MergeSourceError::InvalidObject(id))
-        };
-        let tree = oid(commit
-            .tree_reference()
-            .ok_or(MergeSourceError::InvalidObject(id))?)?;
+        let tree = tree.ok_or_else(invalid)?;
         Ok(Self { native, tree, date })
     }
 

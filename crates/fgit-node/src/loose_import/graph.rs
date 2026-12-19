@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fgit_git_object::{
-    AcceptanceProfile, LooseObject, ObjectType, ParseLimits, ParsedObject, TagTargetType,
-    parse_annotated_tag, parse_object_body,
+    AcceptanceProfile, Commit, LooseObject, ObjectError, ObjectType, ParseLimits, ParsedObject,
+    TagTargetType, parse_annotated_tag, parse_object_body,
 };
 use fgit_pack::Deadline;
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, RefusalCode};
@@ -370,37 +370,19 @@ pub fn references(
                 push(&mut edges, id, kind)?;
             }
         }
-        ParsedObject::Commit(commit) => {
-            // Git stops walking parents at the first metadata header. A
-            // later parent would give the node ancestry absent from Git.
-            let mut have_tree = false;
-            let mut metadata = false;
-            for header in commit.headers() {
+        ParsedObject::Commit(commit) => visit_commit_edges(
+            format,
+            commit,
+            |edge| {
                 checkpoint(deadline)?;
-                let kind = match header.name.as_slice() {
-                    b"tree" if !have_tree && !metadata => {
-                        have_tree = true;
-                        ObjectType::Tree
-                    }
-                    b"parent" if have_tree && !metadata => ObjectType::Commit,
-                    b"tree" | b"parent" => return Err(RefusalCode::ObjectHeaderInvalid),
-                    _ => {
-                        metadata = true;
-                        continue;
-                    }
-                };
-                if !header.continuations.is_empty() {
-                    return Err(RefusalCode::ObjectHeaderInvalid);
+                if edge.is_some() {
+                    charge_edge(edges_left)?;
                 }
-                charge_edge(edges_left)?;
-                let id = parse_commit_oid_hex(format, &header.value)
-                    .ok_or(RefusalCode::ObjectHeaderInvalid)?;
-                push(&mut edges, id, kind)?;
-            }
-            if !have_tree {
-                return Err(RefusalCode::ObjectHeaderInvalid);
-            }
-        }
+                Ok(())
+            },
+            |id, kind| push(&mut edges, id, kind),
+            |_| RefusalCode::ObjectHeaderInvalid,
+        )?,
         ParsedObject::Tag(_) => {
             let tag =
                 parse_annotated_tag(body, format, AcceptanceProfile::GitCompatibleImport, limits)
@@ -419,6 +401,47 @@ pub fn references(
     }
     checkpoint(deadline)?;
     Ok(edges)
+}
+
+/// Git walks only the parent block immediately following a leading tree.
+/// A raw import parse also preserves arbitrary metadata and continuations.
+/// Check every header, including those *after* that block, before the caller
+/// uses any collected edges. Only accumulate private results in `visit`.
+/// `checkpoint` charges work before decoding an edge, including duplicates.
+pub(crate) fn visit_commit_edges<E>(
+    format: GitHashAlgorithm,
+    commit: &Commit,
+    mut checkpoint: impl FnMut(Option<ObjectType>) -> Result<(), E>,
+    mut visit: impl FnMut(GitOid, ObjectType) -> Result<(), E>,
+    invalid: impl Fn(ObjectError) -> E,
+) -> Result<(), E> {
+    let mut metadata = false;
+    for (index, header) in commit.headers().iter().enumerate() {
+        let kind = match header.name.as_slice() {
+            b"tree" if index == 0 => ObjectType::Tree,
+            b"tree" => return Err(invalid(ObjectError::MissingOrDuplicateCommitTree)),
+            b"parent" if index != 0 && !metadata => ObjectType::Commit,
+            b"parent" => return Err(invalid(ObjectError::StrictCommitHeaderOrder)),
+            _ if index == 0 => return Err(invalid(ObjectError::MissingOrDuplicateCommitTree)),
+            _ => {
+                checkpoint(None)?;
+                metadata = true;
+                continue;
+            }
+        };
+        if !header.continuations.is_empty() {
+            return Err(invalid(ObjectError::MalformedObjectReference));
+        }
+        checkpoint(Some(kind))?;
+        let id = parse_commit_oid_hex(format, &header.value)
+            .filter(|id| !id.is_zero())
+            .ok_or_else(|| invalid(ObjectError::MalformedObjectReference))?;
+        visit(id, kind)?;
+    }
+    if commit.headers().is_empty() {
+        return Err(invalid(ObjectError::MissingOrDuplicateCommitTree));
+    }
+    Ok(())
 }
 
 /// Parse a raw Git commit `tree` or `parent` hexadecimal object ID accepting

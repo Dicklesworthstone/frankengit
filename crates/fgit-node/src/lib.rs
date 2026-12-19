@@ -4691,25 +4691,7 @@ impl VerifiedFabricPackSource<'_> {
                 }
                 Ok(references)
             }
-            ParsedObject::Commit(commit) => {
-                let tree = commit.tree_reference().ok_or_else(|| {
-                    PackWriteError::from(PackError::ObjectParse(
-                        ObjectError::MissingOrDuplicateCommitTree,
-                    ))
-                })?;
-                let parent_count = commit.parent_references().count();
-                let mut references = Vec::new();
-                references
-                    .try_reserve_exact(parent_count.saturating_add(1))
-                    .map_err(|_| PackError::AllocationFailed {
-                        requested: parent_count.saturating_add(1),
-                    })?;
-                references.push(self.native_commit_reference_from_hex(tree)?);
-                for parent in commit.parent_references() {
-                    references.push(self.native_commit_reference_from_hex(parent)?);
-                }
-                Ok(references)
-            }
+            ParsedObject::Commit(commit) => self.commit_references(&commit),
             ParsedObject::Tag(tag) => {
                 let mut targets = tag
                     .headers()
@@ -4742,9 +4724,28 @@ impl VerifiedFabricPackSource<'_> {
         }
     }
 
-    fn native_commit_reference_from_hex(&self, value: &[u8]) -> Result<GitOid, PackWriteError> {
-        crate::loose_import::graph::parse_commit_oid_hex(self.object_format, value)
-            .ok_or_else(|| PackError::ObjectParse(ObjectError::MalformedObjectReference).into())
+    /// The leading tree followed by the complete, ordered parent block.
+    fn commit_references(
+        &self,
+        commit: &fgit_git_object::Commit,
+    ) -> Result<Vec<GitOid>, PackWriteError> {
+        let mut references = Vec::new();
+        crate::loose_import::graph::visit_commit_edges(
+            self.object_format,
+            commit,
+            |_| self.session_checkpoint(),
+            |id, _| {
+                references
+                    .try_reserve(1)
+                    .map_err(|_| PackError::AllocationFailed {
+                        requested: references.len().saturating_add(1),
+                    })?;
+                references.push(id);
+                Ok(())
+            },
+            |error| PackError::ObjectParse(error).into(),
+        )?;
+        Ok(references)
     }
 
     fn native_reference_from_hex(&self, value: &[u8]) -> Result<GitOid, PackWriteError> {
@@ -5172,7 +5173,7 @@ impl CeiledFabricSource<'_, '_> {
     fn commit_tree_and_parents(
         &self,
         id: &GitOid,
-    ) -> Result<Option<(GitOid, Vec<GitOid>)>, PackWriteError> {
+    ) -> Result<Option<(GitOid, std::vec::IntoIter<GitOid>)>, PackWriteError> {
         if self.hint_object_kind(id)? != ObjectType::Commit {
             return Ok(None);
         }
@@ -5186,16 +5187,10 @@ impl CeiledFabricSource<'_, '_> {
             &self.inner.parse_limits(),
         )
         .map_err(PackError::ObjectParse)?;
-        let tree = commit.tree_reference().ok_or_else(|| {
-            PackWriteError::from(PackError::ObjectParse(
-                ObjectError::MissingOrDuplicateCommitTree,
-            ))
-        })?;
-        let tree = self.inner.native_commit_reference_from_hex(tree)?;
-        let parents = commit
-            .parent_references()
-            .map(|parent| self.inner.native_commit_reference_from_hex(parent))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut parents = self.inner.commit_references(&commit)?.into_iter();
+        let tree = parents.next().ok_or(PackError::ObjectParse(
+            ObjectError::MissingOrDuplicateCommitTree,
+        ))?;
         Ok(Some((tree, parents)))
     }
 
@@ -15932,6 +15927,67 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         node.shutdown().expect("node closes cleanly");
+    }
+
+    #[test]
+    fn pack_traversal_rejects_ambiguous_legacy_commits_in_both_formats() {
+        use fgit_git_object::{ObjectError, ObjectType as Kind};
+        use fgit_pack::{PackError, PackWriteError};
+
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let scratch = ScratchDirectory::new();
+            let config = test_config(scratch.path().to_path_buf()).with_object_format(format);
+            let (node, _) = OneNode::init(config).expect("empty node");
+            let tree = put_tree(&node, &[]);
+            let parent = put_commit(&node, tree, &[]);
+            let edge = format!("parent {}\n", parent.to_string().to_ascii_uppercase());
+            let metadata = "author A <a@invalid> 1 +0000\ncommitter A <a@invalid> 1 +0000\n";
+            let select = |headers: String| {
+                let id = put_object(
+                    &node,
+                    Kind::Commit,
+                    format!("{headers}\nmessage").into_bytes(),
+                );
+                let closure = PermittedObjectClosure::new(BTreeSet::from([id, tree, parent]));
+                let result = select_pack_ids(&node, &closure, &[id], &[], None);
+                (id, result)
+            };
+            let (id, valid) = select(format!("tree {tree}\n{edge}{metadata}"));
+            assert_eq!(
+                valid.expect("ordered parent block"),
+                BTreeSet::from([id, tree, parent])
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            for (headers, expected) in [
+                (
+                    format!("tree {tree}\n{metadata}{edge}"),
+                    ObjectError::StrictCommitHeaderOrder,
+                ),
+                (
+                    format!("tree {tree}\n{edge} continued\n{metadata}"),
+                    ObjectError::MalformedObjectReference,
+                ),
+                (
+                    format!("tree {tree}\ntree {tree}\n{metadata}"),
+                    ObjectError::MissingOrDuplicateCommitTree,
+                ),
+                (
+                    format!(
+                        "tree {tree}\nparent {}\n{metadata}",
+                        "0".repeat(format.digest_len() * 2)
+                    ),
+                    ObjectError::MalformedObjectReference,
+                ),
+            ] {
+                assert!(matches!(
+                    select(headers).1,
+                    Err(super::NodePackMaterializationRefusal::Pack(error))
+                        if matches!(error.as_ref(), PackWriteError::Pack(PackError::ObjectParse(cause)) if *cause == expected)
+                ));
+            }
+            node.shutdown().expect("node closes cleanly");
+        }
     }
 
     #[test]
