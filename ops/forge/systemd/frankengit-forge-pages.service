@@ -1,0 +1,15 @@
+# Repository-owned systemd unit template for frankengit-forge-pages.service
+# Bead: frankengit-decouple-live-forge-deploy-slot-85na
+# Executes strictly out of the active immutable deployment slot at
+# /data/frankengit-forge/current/web (NEVER from a mutable development checkout).
+[Unit]
+Description=Regenerate the fast forge pages at frankengit.com/forge/<repo>/ from the active slot
+After=frankengit-forge-sync.service frankengit-forge.service frankengit-forge-asupersync.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/frankengit-forge/current/web
+Environment=PATH=%h/.nvm/versions/node/v26.14.0/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+ExecStart=/bin/sh -c 'status=0; for c in frankengit-forge frankengit-forge-asupersync; do bun /data/frankengit-forge/current/web/src/viewer/generate.ts --config "${HOME}/.config/${c}/viewer.json" --no-mirror-fallback || { echo "pages for ${c} failed" >&2; status=1; }; done; exit ${status}'
+TimeoutStartSec=3h

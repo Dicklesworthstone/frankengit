@@ -1,0 +1,12 @@
+# Repository-owned systemd timer template for frankengit-forge-pages.timer
+# Bead: frankengit-decouple-live-forge-deploy-slot-85na
+[Unit]
+Description=Keep the fast forge pages in step with the active deployment slot
+
+[Timer]
+OnBootSec=8min
+OnUnitInactiveSec=15min
+RandomizedDelaySec=60s
+
+[Install]
+WantedBy=timers.target

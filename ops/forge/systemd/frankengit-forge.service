@@ -1,0 +1,22 @@
+# Repository-owned systemd unit template for frankengit-forge.service
+# Bead: frankengit-decouple-live-forge-deploy-slot-85na
+# Bound strictly to the active immutable deployment slot at
+# /data/frankengit-forge/current/ (version-coupled with frankengit-forge-pages.service).
+[Unit]
+Description=FrankenGit public read-only forge (slot-coupled fg serve-http on 127.0.0.1:8091)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=FORGE_DEPLOY_ROOT=/data/frankengit-forge
+Environment=FORGE_DATA_ROOT=/data/frankengit-forge
+Environment=FG=/data/frankengit-forge/current/bin/fg
+ExecStart=/data/frankengit-forge/current/bin/forge.sh serve
+# serve-http drains cleanly via its stop file rather than SIGTERM.
+ExecStop=/bin/sh -c '/data/frankengit-forge/current/bin/forge.sh stop; while kill -0 "$MAINPID" 2>/dev/null; do sleep 0.5; done'
+TimeoutStopSec=180
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

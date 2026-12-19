@@ -1,0 +1,22 @@
+# Repository-owned systemd unit template for frankengit-forge-asupersync.service
+# Bead: frankengit-decouple-live-forge-deploy-slot-85na
+# Bound strictly to the SAME immutable deployment slot at
+# /data/frankengit-forge/current/ (no drop-in binary skew across daemons).
+[Unit]
+Description=FrankenGit public read-only forge for asupersync (slot-coupled fg serve-http on 127.0.0.1:8092)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=FORGE_DEPLOY_ROOT=/data/frankengit-forge
+Environment=FORGE_CONF=%h/.config/frankengit-forge-asupersync
+Environment=FG=/data/frankengit-forge/current/bin/fg
+ExecStart=/data/frankengit-forge/current/bin/forge.sh serve
+# serve-http drains cleanly via its stop file rather than SIGTERM.
+ExecStop=/bin/sh -c '/data/frankengit-forge/current/bin/forge.sh stop; while kill -0 "$MAINPID" 2>/dev/null; do sleep 0.5; done'
+TimeoutStopSec=3700
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
