@@ -226,7 +226,7 @@ or an inconsistent continuation stops publication.
 ### How commit pages handle a short comparison reply
 
 The generator asks for up to 256 missing comparisons at a time under
-one ref and tip. The [native batch endpoint](../docs/HTTP_SOURCE_API.md#batch-first-parent-commit-diffs-post-repo_urlapiv1sourcecommit-diffs)
+one ref and tip. The [native batch endpoint](../docs/HTTP_SOURCE_API.md#batch-first-parent-commit-diffs-post-apiv1sourcecommit-diffs)
 can stop between commits when it reaches its output, line or read
 budget. The returned IDs must match a prefix of the request and
 `next_index` must point to its first unanswered commit. A complete
