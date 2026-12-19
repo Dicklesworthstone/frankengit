@@ -383,6 +383,66 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             b"review-resolved-squash",
         );
         let before = snapshot(&node);
+        // PRIVATE causal control: leave the original runtime-owned request's
+        // finite budget unchanged and let it expire before this separate request.
+        // Publisher errors retain effect-unknown seal/store ambiguity rather
+        // than the normalized preparation-only projection refusal. Observe
+        // authority independently, then recover through the original key.
+        let native = request.authority().attached_native_cx().unwrap();
+        let original_budget = native.budget();
+        let deadline = original_budget.deadline.unwrap();
+        let wait_bound = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while node.runtime().now() <= deadline && std::time::Instant::now() < wait_bound {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(node.runtime().now() > deadline);
+        let expired = node
+            .runtime()
+            .block_on(node.apply_reviewed_merge_bundle_with_method_durable_in(
+                &request,
+                actor(2),
+                b"publish-resolved-squash",
+                PullRequestNumber::FIRST,
+                ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                &merge,
+                &squash.bundle,
+                subject.policy_epoch,
+                &[actor(3)],
+                NativeMergeMethod::Squash,
+            ))
+            .unwrap_err();
+        eprintln!(
+            "PRIVATE_REQUEST_EXPIRY format={format:?} budget={original_budget:?} now={:?} native_reason={:?} local_reason={:?} refusal={expired:?}",
+            node.runtime().now(),
+            native.cancel_reason(),
+            request.authority().cancel_reason()
+        );
+        assert_eq!(
+            native.cancel_reason().unwrap().kind,
+            asupersync::CancelKind::Timeout
+        );
+        let crate::treefs_workspace::NodeWorkspaceRefusal::WorkspacePublication(error) = &expired
+        else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let crate::NodeReceiveTransportRefusal::Admission(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let fgit_admission::AdmissionError::Outcome(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let fgit_authority::OutcomeFailure::Seal(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        assert!(matches!(
+            error.as_ref(),
+            fgit_authority::SealFailure::Store(fgit_authority::AuthorityFailure::Ambiguous(
+                fgit_authority::AmbiguityReason::Cancelled
+            ))
+        ));
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        eprintln!("PRIVATE_REQUEST_EXPIRY_AUTHORITY format={format:?} observed_unchanged=true");
+        let request = node.request_context();
         let accepted = node
             .runtime()
             .block_on(node.apply_reviewed_merge_bundle_with_method_durable_in(
@@ -399,6 +459,10 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             ))
             .unwrap();
         committed(&accepted.1);
+        eprintln!(
+            "PRIVATE_REQUEST_FRESH format={format:?} terminal={:?}",
+            accepted.1
+        );
         let after = snapshot(&node);
         assert_eq!(
             after.basis().generation().get(),
