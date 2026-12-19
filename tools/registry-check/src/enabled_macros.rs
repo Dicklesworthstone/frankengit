@@ -69,6 +69,150 @@ impl SurfaceState {
     }
 }
 
+/// Closed, exhaustive native-linkage policy vocabulary parsed from column 9
+/// (`ffi_policy`) of `registries/dependency_policy.tsv`. Any unrecognized
+/// string fails closed rather than falling through to an implicit allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiPolicy {
+    /// Zero native link directives permitted (`no_foreign_engine_declared`,
+    /// `no_ffi`, `no_native_provider`, `prohibited`).
+    NoForeignEngine,
+    /// Zero native link directives permitted (`no_foreign_runtime`).
+    NoForeignRuntime,
+    /// Pure-Rust workspace override forced (`blake3` pure mode): ZERO
+    /// `rustc-link-lib` / `rustc-link-search` directives permitted.
+    PureRustForcedWorkspaceOverride,
+    /// Narrow Owner Decision OD-4 carve-out: strictly `psm` + `psm_s` only.
+    HostAssembledStackStubPsmOnly,
+    /// Build-time C toolchain driver (`cc`): crate itself emits zero link
+    /// directives.
+    HostCToolchainDriverOnly,
+    /// OS ABI dynamic/system shims only: allow ONLY documented OS ABI shims
+    /// (refusing any `static=` archive or non-OS-ABI C engine library).
+    OsAbiShimOnly,
+    /// External process / external plane tooling: zero Rust native linkage.
+    ExternalProcessOrPlaneOnly,
+}
+
+impl FfiPolicy {
+    /// Parse an active `ffi_policy` string from `registries/dependency_policy.tsv`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no_foreign_engine_declared" | "no_ffi" | "no_native_provider" | "prohibited" => {
+                Some(Self::NoForeignEngine)
+            }
+            "no_foreign_runtime" => Some(Self::NoForeignRuntime),
+            "host_assembled_native_default;_pure_rust_forced_workspace_override"
+            | "pure_Rust_workspace_feature_override" => Some(Self::PureRustForcedWorkspaceOverride),
+            "host_assembled_stack_stub_no_foreign_engine" => {
+                Some(Self::HostAssembledStackStubPsmOnly)
+            }
+            "host_C_toolchain_driver_for_psm_stack_stub_per_D4;_blake3_forced_pure" => {
+                Some(Self::HostCToolchainDriverOnly)
+            }
+            "os_abi_shim_no_foreign_engine" | "os_abi_only" => Some(Self::OsAbiShimOnly),
+            "external_process_tooling_only"
+            | "external_process_test_only"
+            | "external_process_verification_only"
+            | "external_plane_runtime_no_rust_ffi_or_linkage" => {
+                Some(Self::ExternalProcessOrPlaneOnly)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Permit only documented dynamic/system OS ABI libraries under
+/// `os_abi_shim_no_foreign_engine` / `os_abi_only`. Any `static=` archive or
+/// non-OS-ABI library (e.g. `sqlite3`, `git2`, `z`, `blake3_*`) is refused.
+fn is_allowed_os_abi_directive(directive: &str) -> bool {
+    if let Some(search) = directive.strip_prefix("rustc-link-search=") {
+        // Framework searches or native searches pointing to OS import libs are
+        // allowed only alongside allowed OS ABI link libraries; empty paths fail.
+        return !search.is_empty()
+            && (search.starts_with("framework=")
+                || search.starts_with("native=")
+                || !search.contains('='));
+    }
+    let Some(spec) = directive.strip_prefix("rustc-link-lib=") else {
+        return false;
+    };
+    let (kind, lib_name) = match spec.split_once('=') {
+        Some((kind, name)) => (Some(kind), name),
+        None => (None, spec),
+    };
+    if lib_name.is_empty() {
+        return false;
+    }
+    match kind {
+        Some(k) if k == "static" || k.starts_with("static:") => false,
+        Some(k) if k == "framework" || k.starts_with("framework:") => matches!(
+            lib_name,
+            "AppKit"
+                | "CoreFoundation"
+                | "CoreGraphics"
+                | "CoreServices"
+                | "Dispatch"
+                | "Foundation"
+                | "IOKit"
+                | "Security"
+                | "System"
+                | "SystemConfiguration"
+        ),
+        None | Some("dylib" | "raw-dylib") => is_documented_os_abi_lib(lib_name),
+        Some(k) if k.starts_with("dylib:") || k.starts_with("raw-dylib:") => {
+            is_documented_os_abi_lib(lib_name)
+        }
+        Some(_) => false,
+    }
+}
+
+fn is_documented_os_abi_lib(name: &str) -> bool {
+    matches!(
+        name,
+        "c" | "m"
+            | "dl"
+            | "rt"
+            | "pthread"
+            | "util"
+            | "execinfo"
+            | "iconv"
+            | "resolv"
+            | "System"
+            | "c_nonshared"
+            | "kernel32"
+            | "ntdll"
+            | "ws2_32"
+            | "bcrypt"
+            | "bcryptprimitives"
+            | "advapi32"
+            | "user32"
+            | "userenv"
+            | "shell32"
+            | "ole32"
+            | "oleaut32"
+            | "crypt32"
+            | "secur32"
+            | "ncrypt"
+            | "iphlpapi"
+            | "netapi32"
+            | "powrprof"
+            | "psapi"
+            | "shlwapi"
+            | "synchronization"
+            | "ucrt"
+            | "vcruntime"
+            | "msvcrt"
+            | "gdi32"
+            | "winmm"
+            | "dbghelp"
+    ) || name.starts_with("windows.")
+        || name.starts_with("windows_x86_64_")
+        || name.starts_with("windows_aarch64_")
+        || name.starts_with("windows_i686_")
+}
+
 /// The enabled surface of the resolved graph, resolved for one host triple.
 #[derive(Debug, Default)]
 pub struct EnabledSurface {
@@ -83,6 +227,9 @@ pub struct EnabledSurface {
     /// proof of absence. See `linkage_is_observed`.
     pub(crate) native_linkage: BTreeMap<String, BTreeSet<String>>,
     pub(crate) linkage_is_observed: bool,
+    /// Interrupted, truncated, or unbindable build-script artifacts detected
+    /// under the selected target/profile (`IncompleteObservedLinkage`).
+    pub(crate) incomplete_observations: Vec<String>,
     /// Package name -> the proc-macro packages it depends on directly, at its
     /// resolved features. This is what makes the derive guard feature-aware:
     /// plain `zerocopy` maps to an empty set, `zerocopy` with `derive` maps to
@@ -161,10 +308,17 @@ pub fn resolve_enabled_surface(root: &Path) -> Result<EnabledSurface, String> {
         &profile,
     )?;
     let linkage = collect_native_linkage(&build_root, &surface.build_scripts)?;
-    let linkage = bind_linkage_instances(&build_root, &surface.build_script_sources, linkage)?;
+    let mut incomplete_observations = Vec::new();
+    let linkage = bind_linkage_instances_with_diagnostics(
+        &build_root,
+        &surface.build_script_sources,
+        linkage,
+        &mut incomplete_observations,
+    )?;
     let observed = !linkage.is_empty();
     surface.native_linkage = linkage;
     surface.linkage_is_observed = observed;
+    surface.incomplete_observations = incomplete_observations;
     Ok(surface)
 }
 
@@ -274,10 +428,21 @@ fn read_build_directory(path: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
 /// Cargo metadata source path. A stale version with the same package name is
 /// not evidence about the enabled package instance. This checks Cargo's pinned
 /// cache format, not build freshness or the authenticity of a release artifact.
+#[cfg(test)]
 fn bind_linkage_instances(
     build_root: &Path,
     sources: &BTreeMap<String, BTreeSet<String>>,
     candidates: BTreeMap<String, BTreeSet<String>>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut incomplete = Vec::new();
+    bind_linkage_instances_with_diagnostics(build_root, sources, candidates, &mut incomplete)
+}
+
+fn bind_linkage_instances_with_diagnostics(
+    build_root: &Path,
+    sources: &BTreeMap<String, BTreeSet<String>>,
+    candidates: BTreeMap<String, BTreeSet<String>>,
+    incomplete: &mut Vec<String>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut bound = BTreeMap::new();
     for (package, paths) in sources {
@@ -313,13 +478,33 @@ fn bind_linkage_instances(
             }
         }
         for (instance, fingerprint) in &instances {
-            let run = fingerprint.join("run-build-script-build-script-build.json");
-            let Some(run) = read_linkage_text(&run)? else {
+            let output_path = instance.join("output");
+            let stdout_path = instance.join("run/stdout");
+            let has_output = output_path.exists() || stdout_path.exists();
+            let run_path = fingerprint.join("run-build-script-build-script-build.json");
+            let Some(run) = read_linkage_text(&run_path)? else {
+                if has_output && !compiled.is_empty() {
+                    incomplete.push(format!(
+                        "IncompleteObservedLinkage: build-script output for `{package}` at {} lacks run fingerprint {}",
+                        instance.display(),
+                        run_path.display()
+                    ));
+                }
                 continue;
             };
-            if run_build_fingerprint(&run).is_some_and(|hash| compiled.contains(&hash)) {
-                absorb_output(&instance.join("output"), package, &mut bound)?;
-                absorb_output(&instance.join("run/stdout"), package, &mut bound)?;
+            let Some(hash) = run_build_fingerprint(&run) else {
+                if has_output {
+                    incomplete.push(format!(
+                        "IncompleteObservedLinkage: build-script output for `{package}` at {} has malformed or truncated run fingerprint {}",
+                        instance.display(),
+                        run_path.display()
+                    ));
+                }
+                continue;
+            };
+            if compiled.contains(&hash) {
+                absorb_output(&output_path, package, &mut bound)?;
+                absorb_output(&stdout_path, package, &mut bound)?;
             }
         }
     }
@@ -407,6 +592,46 @@ fn strip_build_hash(dir_name: &str) -> &str {
     }
 }
 
+fn validate_observed_linkage_text(path: &Path, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.as_bytes().contains(&0) {
+        return Err(format!(
+            "IncompleteObservedLinkage: NUL byte in build-script output at {}",
+            path.display()
+        ));
+    }
+    if !text.ends_with('\n') {
+        return Err(format!(
+            "IncompleteObservedLinkage: truncated build-script output lacking terminating newline at {}",
+            path.display()
+        ));
+    }
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        for prefix in ["cargo::", "cargo:"] {
+            let Some(rest) = line.strip_prefix(prefix) else {
+                continue;
+            };
+            if rest.is_empty()
+                || rest == "rustc-link-lib"
+                || rest == "rustc-link-lib="
+                || rest == "rustc-link-search"
+                || rest == "rustc-link-search="
+            {
+                return Err(format!(
+                    "IncompleteObservedLinkage: truncated or empty cargo directive at {}:{}",
+                    path.display(),
+                    line_idx + 1
+                ));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn absorb_output(
     path: &Path,
     package: &str,
@@ -415,8 +640,9 @@ fn absorb_output(
     let Some(text) = read_linkage_text(path)? else {
         return Ok(());
     };
-    // Empty output is an observed script, not missing evidence. A malformed or
-    // unreadable file, conversely, must never establish an observed empty set.
+    validate_observed_linkage_text(path, &text)?;
+    // Empty output is an observed script, not missing evidence. A malformed,
+    // truncated, or unreadable file must never establish an observed empty set.
     linkage
         .entry(package.to_owned())
         .or_default()
@@ -432,7 +658,7 @@ fn read_linkage_text(path: &Path) -> Result<Option<String>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
-                "cannot read native-linkage evidence at {}: {error}",
+                "IncompleteObservedLinkage: cannot read native-linkage evidence at {}: {error}",
                 path.display()
             ));
         }
@@ -442,13 +668,13 @@ fn read_linkage_text(path: &Path) -> Result<Option<String>, String> {
         .read_to_string(&mut text)
         .map_err(|error| {
             format!(
-                "cannot read native-linkage evidence at {}: {error}",
+                "IncompleteObservedLinkage: cannot read native-linkage evidence at {}: {error}",
                 path.display()
             )
         })?;
     if text.len() as u64 > MAX_LINKAGE_TEXT_BYTES {
         return Err(format!(
-            "native-linkage output limit exceeded at {}",
+            "IncompleteObservedLinkage: native-linkage output limit exceeded at {}",
             path.display()
         ));
     }
@@ -721,6 +947,12 @@ fn load_surface_rows(root: &Path) -> Result<Vec<SurfaceRow>, String> {
                 fields[1], fields[0]
             ));
         }
+        let _ = FfiPolicy::parse(fields[8]).ok_or_else(|| {
+            format!(
+                "dependency registry row `{}` has unrecognized ffi_policy `{}` [UNKNOWN_FFI_POLICY]",
+                fields[0], fields[8]
+            )
+        })?;
         let build_script = SurfaceState::parse(fields[10]).ok_or_else(|| {
             format!(
                 "dependency registry row `{}` has build_script `{}`; expected one of enabled, disabled, absent, not_applicable",
@@ -767,7 +999,7 @@ fn governed_packages(
 /// The FG-069 constitution gate: enumerate the enabled macro surface, compare it
 /// with the dependency registry, and refuse a first-party crate that acquires a
 /// third-party derive macro.
-pub fn check_macro_surface(root: &Path, report: &mut Report) {
+pub fn check_macro_surface(root: &Path, require_observed_linkage: bool, report: &mut Report) {
     let unfiltered = match crate::cargo_metadata(root) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -799,21 +1031,35 @@ pub fn check_macro_surface(root: &Path, report: &mut Report) {
         .collect();
     let governed = governed_packages(&rows, &all_packages);
     check_enabled_macro_surface(&unfiltered, &surface, &rows, &governed, report);
-    check_native_linkage_policy(&surface, &rows, report);
+    check_native_linkage_policy(&surface, &rows, require_observed_linkage, report);
     check_first_party_derive_acquisition(root, &surface, report);
 }
 
 /// `GoldLotus` ruling 3: linking native object code is a property of the build,
 /// not of the manifest, so a manifest cannot be the oracle for it. A build
 /// script that emits `cargo:rustc-link-lib` or `rustc-link-search` for a package
-/// whose registry `ffi_policy` denies a foreign engine is a refusal.
+/// whose closed `FfiPolicy` denies that linkage is a refusal.
 ///
-/// This gate is evidence-when-present and silent-when-absent: emissions are only
-/// observable once a build script has actually run. It therefore never reports
-/// "no native linkage" as a proven fact, and `linkage_is_observed` records which
-/// case produced the result.
-fn check_native_linkage_policy(surface: &EnabledSurface, rows: &[SurfaceRow], report: &mut Report) {
+/// When `require_observed_linkage` is true (release and single-node lanes),
+/// missing or interrupted build-script observations fail closed with
+/// `IncompleteObservedLinkage`.
+fn check_native_linkage_policy(
+    surface: &EnabledSurface,
+    rows: &[SurfaceRow],
+    require_observed_linkage: bool,
+    report: &mut Report,
+) {
+    for incomplete in &surface.incomplete_observations {
+        report.error(incomplete.clone());
+    }
     if !surface.linkage_is_observed {
+        if require_observed_linkage {
+            report.error(format!(
+                "IncompleteObservedLinkage: --require-observed-linkage enabled, but no bound build-script output was observed under the target directory for {}",
+                surface.triple,
+            ));
+            return;
+        }
         // Silence here would be indistinguishable from "nothing links native
         // code", which is the exact overstatement this gate exists to prevent.
         // Say so in lane output instead.
@@ -833,46 +1079,74 @@ fn check_native_linkage_policy(surface: &EnabledSurface, rows: &[SurfaceRow], re
         }
         // Only a build script can emit link directives, so a package without an
         // ENABLED build script in our own resolved graph cannot have produced
-        // this output for us. The target directory is not necessarily ours
-        // alone: `CARGO_TARGET_DIR` is commonly shared across checkouts, and on
-        // the machine this was written it held 471 build directories against a
-        // 206-package graph, nine of them emitting native linkage for packages
-        // FrankenGit does not depend on at all. Judging our registry against
-        // another project's build would make this gate's verdict depend on what
-        // else someone happened to compile - the same reproducibility defect
-        // this gate exists to refuse.
+        // this output for us.
         if !surface.build_scripts.contains(package) {
             continue;
         }
         let Some(row) = governing_row(rows, package) else {
+            report.error(format!(
+                "package `{package}` links native object code ({}) with no governing active dependency-registry row [UNREGISTERED_NATIVE_LINKAGE]",
+                libraries.iter().cloned().collect::<Vec<_>>().join(", "),
+            ));
             continue;
         };
-        if row.ffi_policy == "no_foreign_engine_declared" || row.ffi_policy == "no_ffi" {
+        let Some(policy) = FfiPolicy::parse(&row.ffi_policy) else {
             report.error(format!(
-                "package `{package}` links native object code ({}) but dependency registry row `{}` declares ffi_policy `{}`",
+                "package `{package}` links native object code ({}) under unrecognized ffi_policy `{}` on row `{}` [UNKNOWN_FFI_POLICY]",
                 libraries.iter().cloned().collect::<Vec<_>>().join(", "),
-                row.id,
                 row.ffi_policy,
+                row.id,
             ));
-        } else if row.ffi_policy == "host_assembled_stack_stub_no_foreign_engine" {
-            let unauthorized: Vec<String> = libraries
-                .iter()
-                .filter(|directive| {
-                    package != "psm"
-                        || !(*directive == "rustc-link-lib=static=psm_s"
-                            || (directive.starts_with("rustc-link-lib=static:")
-                                && directive.ends_with("=psm_s"))
-                            || directive.starts_with("rustc-link-search=native="))
-                })
-                .cloned()
-                .collect();
-            if !unauthorized.is_empty() {
+            continue;
+        };
+        match policy {
+            FfiPolicy::NoForeignEngine
+            | FfiPolicy::NoForeignRuntime
+            | FfiPolicy::PureRustForcedWorkspaceOverride
+            | FfiPolicy::HostCToolchainDriverOnly
+            | FfiPolicy::ExternalProcessOrPlaneOnly => {
                 report.error(format!(
-                    "package `{package}` links native object code outside Owner Decision D4 `psm_s` stack-probe stub ({}) under row `{}` (`{}`)",
-                    unauthorized.join(", "),
+                    "package `{package}` links native object code ({}) but dependency registry row `{}` declares ffi_policy `{}` [FORBIDDEN_NATIVE_LINKAGE]",
+                    libraries.iter().cloned().collect::<Vec<_>>().join(", "),
                     row.id,
                     row.ffi_policy,
                 ));
+            }
+            FfiPolicy::HostAssembledStackStubPsmOnly => {
+                let unauthorized: Vec<String> = libraries
+                    .iter()
+                    .filter(|directive| {
+                        package != "psm"
+                            || !(*directive == "rustc-link-lib=static=psm_s"
+                                || (directive.starts_with("rustc-link-lib=static:")
+                                    && directive.ends_with("=psm_s"))
+                                || directive.starts_with("rustc-link-search=native="))
+                    })
+                    .cloned()
+                    .collect();
+                if !unauthorized.is_empty() {
+                    report.error(format!(
+                        "package `{package}` links native object code outside Owner Decision D4 `psm_s` stack-probe stub ({}) under row `{}` (`{}`) [FORBIDDEN_NATIVE_LINKAGE]",
+                        unauthorized.join(", "),
+                        row.id,
+                        row.ffi_policy,
+                    ));
+                }
+            }
+            FfiPolicy::OsAbiShimOnly => {
+                let unauthorized: Vec<String> = libraries
+                    .iter()
+                    .filter(|directive| !is_allowed_os_abi_directive(directive))
+                    .cloned()
+                    .collect();
+                if !unauthorized.is_empty() {
+                    report.error(format!(
+                        "package `{package}` links native object code outside documented OS ABI shims ({}) under row `{}` (`{}`) [FORBIDDEN_NATIVE_LINKAGE]",
+                        unauthorized.join(", "),
+                        row.id,
+                        row.ffi_policy,
+                    ));
+                }
             }
         }
     }
@@ -1054,12 +1328,36 @@ mod tests {
                 proc_macro: SurfaceState::Absent,
             };
             let mut denied = Report::new();
-            check_native_linkage_policy(&surface, &[row.clone()], &mut denied);
+            check_native_linkage_policy(&surface, &[row.clone()], false, &mut denied);
             assert_eq!(denied.errors.len(), 1, "{output}: {:?}", denied.errors);
             assert!(denied.errors[0].contains("forbidden_engine"));
-            row.ffi_policy = "dependency_reviewed_boundary".to_owned();
+
+            // Unrecognized ffi_policy strings fail closed rather than allowing linkage.
+            let mut unknown_row = row.clone();
+            unknown_row.ffi_policy = "dependency_reviewed_boundary".to_owned();
+            let mut unknown_report = Report::new();
+            check_native_linkage_policy(&surface, &[unknown_row], false, &mut unknown_report);
+            assert_eq!(
+                unknown_report.errors.len(),
+                1,
+                "{output}: {:?}",
+                unknown_report.errors
+            );
+            assert!(unknown_report.errors[0].contains("UNKNOWN_FFI_POLICY"));
+
+            // Near-identical permitted twin: OS ABI dynamic shim under os_abi_shim_no_foreign_engine.
+            let os_tree = LinkageTree::new();
+            os_tree.output(output, b"cargo::rustc-link-lib=dylib=dl\n");
+            let os_surface = EnabledSurface {
+                triple: "x86_64-unknown-linux-gnu".to_owned(),
+                build_scripts: BTreeSet::from(["crossbeam-utils".to_owned()]),
+                native_linkage: os_tree.read(None, "debug"),
+                linkage_is_observed: true,
+                ..EnabledSurface::default()
+            };
+            row.ffi_policy = "os_abi_shim_no_foreign_engine".to_owned();
             let mut allowed = Report::new();
-            check_native_linkage_policy(&surface, &[row], &mut allowed);
+            check_native_linkage_policy(&os_surface, &[row], false, &mut allowed);
             assert!(allowed.errors.is_empty(), "{:?}", allowed.errors);
             assert!(
                 allowed
@@ -1180,7 +1478,7 @@ mod tests {
             ..EnabledSurface::default()
         };
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &[], &mut report);
+        check_native_linkage_policy(&surface, &[], false, &mut report);
         assert!(report.notes[0].contains("cached"));
         assert!(report.notes[0].contains("do not attest the current package instances"));
     }
@@ -1606,17 +1904,17 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
             .native_linkage
             .insert("blake3".to_owned(), parse_linkage_lines(REAL_BLAKE3_OUTPUT));
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, false, &mut report);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(report.errors[0].contains("blake3"));
         assert!(report.errors[0].contains("no_foreign_engine_declared"));
     }
 
-    /// Absence of evidence must be VISIBLE, never a silent pass. This is the
-    /// defect the first landed version had: the check early-returned and the
-    /// lane looked clean.
+    /// Absence of evidence must be VISIBLE, never a silent pass. Under
+    /// `--require-observed-linkage`, missing evidence fails closed with
+    /// `IncompleteObservedLinkage`.
     #[test]
-    fn missing_linkage_evidence_is_reported_as_a_note_not_a_silent_pass() {
+    fn missing_linkage_evidence_is_reported_as_a_note_and_fails_closed_when_required() {
         let rows = Vec::new();
         let surface = EnabledSurface {
             triple: "x86_64-unknown-linux-gnu".to_owned(),
@@ -1624,10 +1922,15 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
             ..EnabledSurface::default()
         };
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, false, &mut report);
         assert_eq!(report.errors, Vec::<String>::new());
         assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
         assert!(report.notes[0].contains("not evaluated"));
+
+        let mut strict_report = Report::new();
+        check_native_linkage_policy(&surface, &rows, true, &mut strict_report);
+        assert_eq!(strict_report.errors.len(), 1, "{:?}", strict_report.errors);
+        assert!(strict_report.errors[0].contains("IncompleteObservedLinkage"));
     }
 
     /// Linkage from a package that is NOT in our resolved graph must be ignored.
@@ -1656,7 +1959,7 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
             .native_linkage
             .insert("serde".to_owned(), parse_linkage_lines(REAL_BLAKE3_OUTPUT));
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, false, &mut report);
         assert!(
             report.errors.is_empty(),
             "foreign build output must not be judged against our registry: {:?}",
@@ -1666,44 +1969,175 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
         // Same package, same emissions, but now it IS in our graph: refuse.
         surface.build_scripts.insert("serde".to_owned());
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, false, &mut report);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
     }
 
-    /// A package that links native code but whose row permits it must pass.
+    /// Exhaustive `FfiPolicy` tests: blake3 pure-Rust override, asupersync
+    /// `no_foreign_runtime`, unrecognized `ffi_policy` fail-closed, and OS ABI
+    /// shim allow vs static-engine refusal.
     #[test]
-    fn observed_linkage_against_a_permissive_row_is_allowed() {
-        let rows = vec![SurfaceRow {
+    fn exhaustive_ffi_policy_enforces_blake3_asupersync_os_abi_and_unknown_refusal() {
+        // (a) blake3 pure override emitting static C/ASM fails closed; empty passes.
+        let blake3_rows = vec![SurfaceRow {
+            id: "DEP-181".to_owned(),
+            crate_pattern: "blake3".to_owned(),
+            ffi_policy: "host_assembled_native_default;_pure_rust_forced_workspace_override"
+                .to_owned(),
+            build_script: SurfaceState::Enabled,
+            proc_macro: SurfaceState::Absent,
+        }];
+        let mut blake3_bad = EnabledSurface {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            build_scripts: BTreeSet::from(["blake3".to_owned()]),
+            linkage_is_observed: true,
+            ..EnabledSurface::default()
+        };
+        blake3_bad.native_linkage.insert(
+            "blake3".to_owned(),
+            parse_linkage_lines("cargo:rustc-link-lib=static=blake3_c\n"),
+        );
+        let mut report = Report::new();
+        check_native_linkage_policy(&blake3_bad, &blake3_rows, true, &mut report);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("FORBIDDEN_NATIVE_LINKAGE"));
+        assert!(report.errors[0].contains("blake3_c"));
+
+        // Clean permitted twin for blake3: zero linkage lines emitted.
+        let mut blake3_clean = EnabledSurface {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            build_scripts: BTreeSet::from(["blake3".to_owned()]),
+            linkage_is_observed: true,
+            ..EnabledSurface::default()
+        };
+        blake3_clean
+            .native_linkage
+            .insert("blake3".to_owned(), BTreeSet::new());
+        let mut report = Report::new();
+        check_native_linkage_policy(&blake3_clean, &blake3_rows, true, &mut report);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        // (b) asupersync `no_foreign_runtime` emitting any native link lib fails closed.
+        let asupersync_rows = vec![SurfaceRow {
+            id: "DEP-001".to_owned(),
+            crate_pattern: "asupersync".to_owned(),
+            ffi_policy: "no_foreign_runtime".to_owned(),
+            build_script: SurfaceState::Enabled,
+            proc_macro: SurfaceState::Absent,
+        }];
+        let mut asupersync_bad = EnabledSurface {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            build_scripts: BTreeSet::from(["asupersync".to_owned()]),
+            linkage_is_observed: true,
+            ..EnabledSurface::default()
+        };
+        asupersync_bad.native_linkage.insert(
+            "asupersync".to_owned(),
+            parse_linkage_lines("cargo:rustc-link-lib=static=uring_c\n"),
+        );
+        let mut report = Report::new();
+        check_native_linkage_policy(&asupersync_bad, &asupersync_rows, true, &mut report);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("FORBIDDEN_NATIVE_LINKAGE"));
+        assert!(report.errors[0].contains("no_foreign_runtime"));
+
+        // (c) Unknown ffi_policy string fails closed (never falls open).
+        assert_eq!(FfiPolicy::parse("links_native_objects"), None);
+        let unknown_rows = vec![SurfaceRow {
             id: "DEP-999".to_owned(),
             crate_pattern: "blake3".to_owned(),
             ffi_policy: "links_native_objects".to_owned(),
             build_script: SurfaceState::Enabled,
             proc_macro: SurfaceState::Absent,
         }];
-        let mut surface = EnabledSurface {
-            triple: "t".to_owned(),
+        let mut report = Report::new();
+        check_native_linkage_policy(&blake3_bad, &unknown_rows, true, &mut report);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("UNKNOWN_FFI_POLICY"));
+
+        // OS ABI shim permits documented system dylib/framework and refuses static C engine.
+        let os_rows = vec![SurfaceRow {
+            id: "DEP-020".to_owned(),
+            crate_pattern: "libc".to_owned(),
+            ffi_policy: "os_abi_shim_no_foreign_engine".to_owned(),
+            build_script: SurfaceState::Enabled,
+            proc_macro: SurfaceState::Absent,
+        }];
+        let mut os_surface = EnabledSurface {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            build_scripts: BTreeSet::from(["libc".to_owned()]),
             linkage_is_observed: true,
             ..EnabledSurface::default()
         };
-        // blake3 must be in OUR graph for its linkage to be judged at all.
-        surface.build_scripts.insert("blake3".to_owned());
-        surface
-            .native_linkage
-            .insert("blake3".to_owned(), parse_linkage_lines(REAL_BLAKE3_OUTPUT));
-        let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        os_surface.native_linkage.insert(
+            "libc".to_owned(),
+            parse_linkage_lines(
+                "cargo:rustc-link-lib=dylib=c\ncargo:rustc-link-lib=framework=Security\n",
+            ),
+        );
+        let mut ok_report = Report::new();
+        check_native_linkage_policy(&os_surface, &os_rows, true, &mut ok_report);
+        assert!(ok_report.errors.is_empty(), "{:?}", ok_report.errors);
 
-        // Guard against this passing vacuously: with the package in the graph
-        // and the same emissions, a denying row MUST refuse. Otherwise a future
-        // change that stops evaluating anything would keep this test green.
-        let denying = vec![SurfaceRow {
-            ffi_policy: "no_ffi".to_owned(),
-            ..rows.into_iter().next().expect("one row")
-        }];
-        let mut report = Report::new();
-        check_native_linkage_policy(&surface, &denying, &mut report);
-        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        os_surface.native_linkage.insert(
+            "libc".to_owned(),
+            parse_linkage_lines("cargo:rustc-link-lib=static=sqlite3\n"),
+        );
+        let mut bad_os_report = Report::new();
+        check_native_linkage_policy(&os_surface, &os_rows, true, &mut bad_os_report);
+        assert_eq!(bad_os_report.errors.len(), 1, "{:?}", bad_os_report.errors);
+        assert!(bad_os_report.errors[0].contains("outside documented OS ABI shims"));
+    }
+
+    #[test]
+    fn truncated_or_interrupted_build_output_fails_closed_as_incomplete_observed_linkage() {
+        let tree = LinkageTree::new();
+        let root = linkage_build_root(&tree.0, None, "debug").unwrap();
+        let enabled = BTreeSet::from(["crossbeam-utils".to_owned()]);
+        // Truncated mid-line (no trailing newline, simulating SIGKILL mid-write).
+        tree.output(
+            "debug/build/crossbeam-utils/0123456789abcdef/run/stdout",
+            b"cargo:rustc-link-lib=static=bla",
+        );
+        let err = collect_native_linkage(&root, &enabled).unwrap_err();
+        assert!(err.contains("IncompleteObservedLinkage"), "{err}");
+
+        // Clean terminated twin succeeds.
+        tree.output(
+            "debug/build/crossbeam-utils/0123456789abcdef/run/stdout",
+            b"cargo:rustc-cfg=clean_build\n",
+        );
+        let ok = collect_native_linkage(&root, &enabled).unwrap();
+        assert!(ok["crossbeam-utils"].is_empty());
+
+        // Malformed run fingerprint alongside present build output records IncompleteObservedLinkage.
+        let fp_tree = LinkageTree::new();
+        let source = fp_tree.0.join("registry/crossbeam-utils-1.0.0/build.rs");
+        let fp_build_root = linkage_build_root(&fp_tree.0, None, "debug").unwrap();
+        let sources = BTreeMap::from([(
+            "crossbeam-utils".to_owned(),
+            BTreeSet::from([source.display().to_string()]),
+        )]);
+        fp_tree.output(
+            "debug/build/crossbeam-utils/0000000000000001/run/stdout",
+            b"cargo:rustc-cfg=ok\n",
+        );
+        fp_tree.output(
+            "debug/build/crossbeam-utils/0000000000000001/fingerprint/run-build-script-build-script-build.json",
+            b"{\"deps\":[[123,\"build_script_build\",",
+        );
+        let cached = fp_tree.read(None, "debug");
+        let mut incomplete = Vec::new();
+        let bound = bind_linkage_instances_with_diagnostics(
+            &fp_build_root,
+            &sources,
+            cached,
+            &mut incomplete,
+        )
+        .unwrap();
+        assert!(bound.is_empty());
+        assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+        assert!(incomplete[0].contains("IncompleteObservedLinkage"));
     }
 
     #[test]
@@ -1729,7 +2163,7 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
         );
 
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, true, &mut report);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
 
         surface.native_linkage.insert(
@@ -1739,7 +2173,7 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
             ),
         );
         let mut report = Report::new();
-        check_native_linkage_policy(&surface, &rows, &mut report);
+        check_native_linkage_policy(&surface, &rows, true, &mut report);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(report.errors[0].contains("outside Owner Decision D4 `psm_s`"));
     }

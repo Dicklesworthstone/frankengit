@@ -496,6 +496,14 @@ OPERATOR_DISPATCH
         self.assertEqual(native["args"], ["constitution", "--root", str(self.root)])
         self.assertEqual(native["build_target"], "wasm32-unknown-unknown")
 
+    def test_constitution_forwards_require_observed_linkage_when_requested(self):
+        _, rows = self.invoke("constitution", changes={"FGIT_REQUIRE_OBSERVED_LINKAGE": "1"})
+        native = next(r for r in rows if r["kind"] == "native")
+        self.assertEqual(
+            native["args"],
+            ["constitution", "--require-observed-linkage", "--root", str(self.root)],
+        )
+
     def test_fast_checks_caller_schema_paths_and_keeps_workspace_test_denominator(self):
         _, rows = self.invoke("fast")
         schema = next(r for r in rows if r.get("binary") == "fgit-schema-gen")

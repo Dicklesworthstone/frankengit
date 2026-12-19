@@ -9,12 +9,27 @@ CG_REPO=$(cd "$CG_DIR/../../../.." && pwd)
 . "$CG_REPO/scripts/e2e/lib.sh"
 
 fge_init fg001c-crate-graph-constitution
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg001c-checker-crate-graph-vvr
 fge_context checker fgit-registry-check
 fge_phase setup
 
 CG_WORK=$(fge_tempdir crate-graph-constitution)
+CG_CHECKER="${FGIT_REGISTRY_CHECK_BIN:-}"
+if [[ -z "$CG_CHECKER" ]]; then
+  CG_BUILD_TARGET=$(fge_tempdir crate-graph-checker-target)
+  fge_capture checker-build bash -c '
+    set -euo pipefail
+    cd "$1"
+    export CARGO_TARGET_DIR="$2"
+    # shellcheck source=/dev/null
+    . "$1/scripts/verify_native_tools.sh"
+    verified_tool_path fgit-registry-check fgit-registry-check
+  ' _ "$CG_REPO" "$CG_BUILD_TARGET" || true
+  fge_assert_exit FG-001C-SETUP-001 0 "$FGE_LAST_EXIT" 'fgit-registry-check binary builds'
+  CG_CHECKER="$(tail -n 1 "$FGE_LAST_STDOUT_FILE" | tr -d '\r\n')"
+fi
 
 cg_fixture() {
   local name=$1
@@ -107,9 +122,7 @@ cg_gate() {
   fge_field command "$command"
   fge_field cargo_lock_digest "$(fge_digest_file "$fixture/Cargo.lock")"
   fge_capture "crate-graph-$case_name" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 cargo run --quiet \
-    --manifest-path "$CG_REPO/tools/registry-check/Cargo.toml" \
-    -- "$command" --root "$fixture" || true
+    "$CG_CHECKER" "$command" --root "$fixture" || true
   CG_GATE_EXIT=$FGE_LAST_EXIT
   # Assertion inputs must use the full capture. Constitution intentionally
   # reports every independent finding, so the inline evidence preview may end
@@ -169,6 +182,36 @@ cg_gate "$ledger_mismatch" ledger-mismatch constitution
 ledger_mismatch_exit=$CG_GATE_EXIT
 ledger_mismatch_diagnostic=$CG_GATE_DIAGNOSTIC
 
+ffi_evasion=$(cg_fixture ffi-evasion)
+cg_write_source "$ffi_evasion" $'#![forbid(unsafe_code)]\n\nextern "C-unwind" { fn hidden_c(); }\npub fn probe() {}'
+cg_gate "$ffi_evasion" ffi-evasion constitution
+ffi_evasion_exit=$CG_GATE_EXIT
+ffi_evasion_diagnostic=$CG_GATE_DIAGNOSTIC
+
+vcs_evasion=$(cg_fixture vcs-evasion)
+cg_write_source "$vcs_evasion" $'#![forbid(unsafe_code)]\n\npub fn probe() {\n    let _ = std::process::Command::new ( "git.exe" );\n}'
+cg_gate "$vcs_evasion" vcs-evasion constitution
+vcs_evasion_exit=$CG_GATE_EXIT
+vcs_evasion_diagnostic=$CG_GATE_DIAGNOSTIC
+
+l3_self=$(cg_fixture l3-self)
+printf '%s\n' \
+  '# franken-registry-v1' \
+  $'crate\tlayer\tallowed_dependency_layers\towner\tstatus' \
+  $'fgit-probe\tL3\tL0,L1,L2,L3\tprobe\tactive' >"$l3_self/registries/crate_layers.tsv"
+cg_gate "$l3_self" l3-self layer-report
+l3_self_exit=$CG_GATE_EXIT
+l3_self_diagnostic=$CG_GATE_DIAGNOSTIC
+
+bad_toolchain=$(cg_fixture bad-toolchain)
+printf '%s\n' \
+  '[toolchain]' \
+  'channel = "nightly-latest"' \
+  'components = ["rustfmt", "clippy"]' >"$bad_toolchain/rust-toolchain.toml"
+cg_gate "$bad_toolchain" bad-toolchain constitution
+bad_toolchain_exit=$CG_GATE_EXIT
+bad_toolchain_diagnostic=$CG_GATE_DIAGNOSTIC
+
 fge_phase assert
 fge_assert_eq FG-001C-GRAPH-001 0 "$positive_exit" 'real production crate passes'
 fge_assert_contains FG-001C-GRAPH-002 "$positive_diagnostic" \
@@ -200,3 +243,15 @@ fge_assert_ne FG-001C-GRAPH-016 0 "$ledger_mismatch_exit" \
 fge_assert_contains FG-001C-GRAPH-017 "$ledger_mismatch_diagnostic" \
   'unsafe ledger policy mismatch for resolved package `fgit-probe 0.0.1`' \
   'unsafe-policy drift diagnostic is typed'
+fge_assert_ne FG-001C-GRAPH-018 0 "$ffi_evasion_exit" 'extern C-unwind FFI evasion is refused'
+fge_assert_contains FG-001C-GRAPH-019 "$ffi_evasion_diagnostic" \
+  'FORBIDDEN_FFI_CONSTRUCT' 'FFI evasion diagnostic carries structured code'
+fge_assert_ne FG-001C-GRAPH-020 0 "$vcs_evasion_exit" 'whitespace git.exe subprocess evasion is refused'
+fge_assert_contains FG-001C-GRAPH-021 "$vcs_evasion_diagnostic" \
+  'FORBIDDEN_VCS_SUBPROCESS' 'VCS subprocess evasion diagnostic carries structured code'
+fge_assert_ne FG-001C-GRAPH-022 0 "$l3_self_exit" 'L3 row declaring L3 sibling layer is refused'
+fge_assert_contains FG-001C-GRAPH-023 "$l3_self_diagnostic" \
+  'L3_SELF_LAYER_FORBIDDEN' 'L3 self-layer diagnostic carries structured code'
+fge_assert_ne FG-001C-GRAPH-024 0 "$bad_toolchain_exit" 'malformed nightly-latest toolchain pin is refused'
+fge_assert_contains FG-001C-GRAPH-025 "$bad_toolchain_diagnostic" \
+  'INVALID_TOOLCHAIN_PIN' 'malformed toolchain diagnostic carries structured code'

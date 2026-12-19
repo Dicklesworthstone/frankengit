@@ -83,30 +83,32 @@ Must check:
 Must check every first-party Rust target and Cargo manifest for:
 
 - `#![forbid(unsafe_code)]` or inherited forbid;
-- no `unsafe`, `extern "C"`, raw FFI declarations, inline assembly, or lint relaxation;
-- no production subprocess invocation of `git` or another VCS engine;
+- no `unsafe`, `extern "C"`, `extern "C-unwind"`, `extern "system"`, `extern "cdecl"`, `#[link(...)]`, raw FFI declarations, inline assembly, or lint relaxation;
+- no production subprocess invocation of `git`, `git.exe`, `libgit2`, `hg`, `jj`, `svn`, or `GIT*` constants;
 - no banned dependency/runtime/native class;
-- one `Cargo.lock` and dated nightly;
+- one `Cargo.lock` and strict dated nightly (`nightly-YYYY-MM-DD`);
 - dependency registry approval, including the resolved Cargo.lock transitive graph;
-- one explicit `crate_layers.tsv` row for every workspace `fgit-*` package, with every direct first-party edge restricted to its declared lower-or-equal dependency layers and no L3 sibling edge;
-- version-universe consistency, build-script/proc-macro policy, and transitive-unsafe evidence (the closed-world name check and the first-party build-script/proc-macro refusals run today; version-universe and transitive-unsafe evidence join the lane as that machinery lands);
+- one explicit `crate_layers.tsv` row for every workspace `fgit-*` package, with every direct first-party edge restricted to its declared lower-or-equal dependency layers, no L3 sibling edge, and no `L3` entry in `allowed_dependency_layers` of an `L3` row;
+- version-universe consistency, build-script/proc-macro policy, zero-unsafe `unsafe_tokens == 0` assertions on zero-unsafe policies, and recomputed `constellation.lock` transitive-unsafe digest checks (enforced by `fgit-registry-check constitution`);
 - enumeration of the *enabled* build-script and proc-macro surface of the resolved graph, compared row-by-row with the dependency registry. Enabled means reachable from a workspace member over normal and build edges — development edges only from members themselves — after platform filtering, not merely present in `Cargo.lock`. The two are not the same number and the difference is not noise: at the time this clause was written the unfiltered lock listed 37 build scripts and 14 proc macros where the enabled set on `x86_64-unknown-linux-gnu` held 29 and 10, the remainder being Windows, wasm and macOS packages that never build here. A registry row records the state of the packages it wins under the registry's own precedence rule (exact pattern, then longest pattern, then lowest identifier), which is what allows a glob row and an exact row to describe the same package without contradicting each other. Drift in either direction is a refusal: an enabled build script or proc macro with no matching active row, and a row asserting a build script or proc macro the resolved graph does not have;
-- refusal when a build script emits `cargo:rustc-link-lib` or `cargo:rustc-link-search` for a package whose registry `ffi_policy` denies a foreign engine. Linking native object code is a property of the build, not of the manifest, so the manifest cannot be the oracle for it;
-- native-linkage inspection reads the selected `CARGO_TARGET_DIR` and build profile (`FGIT_LINKAGE_PROFILE`, default `debug`), including the pinned nightly's `build/<package>/<hash>/run/stdout` and the older `output` layouts. `CARGO_BUILD_TARGET`, when set, selects both the metadata platform and its target subdirectory. Run fingerprints must resolve to a compiled build script whose dep-info names an enabled package's exact custom-build source path. A same-name stale version, another target/profile, missing output, or an unrecognized fingerprint cannot establish that observation. Cached observations are explicitly not current source/feature/release attestations; release evidence still requires its revision-bound build and complete target matrix. The real-build positive and planted forbidden-emission cell is `scripts/e2e/suites/checker/native_linkage_observation.sh`;
+- exhaustive closed-enum `ffi_policy` enforcement refusing `cargo:rustc-link-lib` or `cargo:rustc-link-search` for any package whose registry `ffi_policy` denies native linkage (including `no_foreign_engine_declared`, `no_ffi`, `no_foreign_runtime`, `host_assembled_native_default;_pure_rust_forced_workspace_override`, `no_native_provider`, and `prohibited`), restricting `os_abi_shim_no_foreign_engine` / `os_abi_only` strictly to documented dynamic/framework OS ABI shims (refusing `static=` archives), restricting `host_assembled_stack_stub_no_foreign_engine` strictly to `psm` + `psm_s` (Owner Decision OD-4), and failing closed on any unrecognized `ffi_policy` value. Linking native object code is a property of the build, not of the manifest, so the manifest cannot be the oracle for it;
+- native-linkage inspection reads the selected `CARGO_TARGET_DIR` and build profile (`FGIT_LINKAGE_PROFILE`, default `debug`), including the pinned nightly's `build/<package>/<hash>/run/stdout` and the older `output` layouts. `CARGO_BUILD_TARGET`, when set, selects both the metadata platform and its target subdirectory. Run fingerprints must resolve to a compiled build script whose dep-info names an enabled package's exact custom-build source path. A same-name stale version, another target/profile, missing output, truncated/corrupted build-script output (`IncompleteObservedLinkage`), or an unrecognized fingerprint cannot establish that observation. Passing `--require-observed-linkage` (or `FGIT_REQUIRE_OBSERVED_LINKAGE=1` in release/single-node lanes) refuses unbuilt or interrupted build-script evidence fail-closed. Cached observations are explicitly not current source/feature/release attestations; release evidence still requires its revision-bound build and complete target matrix. The real-build positive and planted forbidden-emission cell is `scripts/e2e/suites/checker/native_linkage_observation.sh`;
 - refusal when any first-party crate acquires a third-party derive macro. The check reads `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` in both inline and table form, because a derive macro reaches first-party code through a test fixture's dependency section before it ever reaches `src/`;
-- no empty engine crate or placeholder durable abstraction (a review obligation until crate-graph checks exist);
+- no empty, test-only, re-export-only, or `todo!`/`unimplemented!` placeholder crate (enforced mechanically by `fgit-registry-check crate-graph` and `constitution`); semantic detection of a "placeholder durable `HashMap`" remains a human review obligation because lexical/AST checks cannot prove storage durability semantics;
+- static cross-registry sheaf `H¹` overlap witness (`fgit-registry-check sheaf-overlap` / `--check-sheaf-overlap`) detecting mismatches across `compatibility_ledger.tsv`, `degradation_modes.tsv`, `attack_matrix.tsv`, `crate_layers.tsv`, `invariants.tsv`, `release_profiles.tsv`, `single-node.tsv`, `COVERAGE_INVENTORY.md`, and `.beads/issues.jsonl`;
 - exactly one root `Cargo.lock` (nested lockfiles are refused).
 
-Status of the three clauses above covering enabled-surface enumeration, the `ffi_policy`
-link refusal, and the third-party derive refusal: specified here, not yet enforced by the
-lane. They are written first so the registry schema and the checker are built against a
-fixed obligation rather than the obligation being back-fitted to whatever the checker
-happens to do. Until the machinery lands they are review obligations, and this lane must
-not be described as enforcing them. Enumeration additionally has no present violation to
-find — every enabled build script and proc macro in the graph already matches an active
-registry row — so its value is drift refusal, not discovery, and reporting it as a catch
-would overstate the evidence. The `ffi_policy` clause is the one with a live violation
-behind it.
+Status of the enforcement clauses above: enabled build-script/proc-macro enumeration,
+exhaustive `ffi_policy` native-linkage refusal (including `--require-observed-linkage` and
+`IncompleteObservedLinkage` refusal), third-party derive refusal, crate-graph
+empty/placeholder/test-only/re-export-only refusal, zero-unsafe `unsafe_tokens` and
+`constellation.lock` transitive-unsafe digest checks, widened FFI/VCS subprocess scans,
+strict `nightly-YYYY-MM-DD` validation, and `L3`-in-`L3` layer-row prohibition are
+**enforced** by `fgit-registry-check` (`tools/registry-check/src/main.rs` and
+`tools/registry-check/src/enabled_macros.rs`). Explicit non-claims: static lexical/AST
+scans do not replace Miri or sanitizer auditing of transitive unsafe dependencies, do not
+mechanically decide whether an in-memory map is mislabeled as durable storage, and do not
+guarantee the absence of logic bugs.
 
 ### 5.3 Local execution lane
 

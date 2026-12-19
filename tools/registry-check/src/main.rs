@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode};
 
 mod claims;
 mod enabled_macros;
+mod sheaf_overlap;
 
 const REGISTRY_MARKER_V1: &str = "# franken-registry-v1";
 const DEPENDENCY_POLICY_MARKER_V2: &str = "# franken-registry-v2";
@@ -41,6 +42,7 @@ enum CheckSet {
     Claims,
     ClaimsStatus,
     LayerReport,
+    SheafOverlap,
     LedgerPolicy,
     LedgerFsqlitePolicy,
     LedgerSqlmodelPolicy,
@@ -61,6 +63,7 @@ impl CheckSet {
             "claims" => Ok(Self::Claims),
             "claims-status" => Ok(Self::ClaimsStatus),
             "layer-report" => Ok(Self::LayerReport),
+            "sheaf-overlap" => Ok(Self::SheafOverlap),
             "ledger-policy" => Ok(Self::LedgerPolicy),
             "ledger-fsqlite-policy" => Ok(Self::LedgerFsqlitePolicy),
             "ledger-sqlmodel-policy" => Ok(Self::LedgerSqlmodelPolicy),
@@ -68,7 +71,7 @@ impl CheckSet {
             "ledger-constellation" => Ok(Self::LedgerConstellation),
             "ledger-unsafe" => Ok(Self::LedgerUnsafe),
             other => Err(format!(
-                "unknown command `{other}`; expected all, docs, registries, constitution, constellation, crate-graph, claims, claims-status, layer-report, ledger-policy, ledger-fsqlite-policy, ledger-sqlmodel-policy, ledger-tui-policy, ledger-constellation, or ledger-unsafe"
+                "unknown command `{other}`; expected all, docs, registries, constitution, constellation, crate-graph, claims, claims-status, layer-report, sheaf-overlap, ledger-policy, ledger-fsqlite-policy, ledger-sqlmodel-policy, ledger-tui-policy, ledger-constellation, or ledger-unsafe"
             )),
         }
     }
@@ -103,16 +106,22 @@ struct Invocation {
     check_set: CheckSet,
     json: bool,
     root_override: Option<PathBuf>,
+    require_observed_linkage: bool,
+    check_sheaf_overlap: bool,
 }
 
 fn parse_invocation(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
     let mut positional = Vec::new();
     let mut json = false;
     let mut root_override = None;
+    let mut require_observed_linkage = false;
+    let mut check_sheaf_overlap = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--json" => json = true,
+            "--require-observed-linkage" => require_observed_linkage = true,
+            "--check-sheaf-overlap" => check_sheaf_overlap = true,
             "--root" => {
                 let Some(value) = arguments.next() else {
                     return Err("--root requires a directory path".to_owned());
@@ -135,6 +144,8 @@ fn parse_invocation(arguments: impl IntoIterator<Item = String>) -> Result<Invoc
         check_set,
         json,
         root_override,
+        require_observed_linkage,
+        check_sheaf_overlap,
     })
 }
 
@@ -220,6 +231,19 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(1);
     }
+    if invocation.check_set == CheckSet::SheafOverlap {
+        let ledger = sheaf_overlap::evaluate_sheaf_overlap(&root);
+        if invocation.json {
+            print!("{}", ledger.render_json());
+        } else {
+            print!("{}", ledger.render_human());
+        }
+        return if ledger.is_coherent() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
     let mut report = Report::new();
     if invocation.check_set == CheckSet::Constellation {
         check_constellation_manifests(&root, &mut report);
@@ -264,8 +288,15 @@ fn main() -> ExitCode {
             check_manifests(&root, &mut report);
             check_constellation(&root, &mut report);
             check_unsafe_ledger_policies(&root, &mut report);
-            enabled_macros::check_macro_surface(&root, &mut report);
+            enabled_macros::check_macro_surface(
+                &root,
+                invocation.require_observed_linkage,
+                &mut report,
+            );
             check_toolchain(&root, &mut report);
+        }
+        if invocation.check_sheaf_overlap {
+            let _ = sheaf_overlap::check_sheaf_overlap(&root, &mut report);
         }
         check_forbidden_artifacts(&root, &mut report);
     }
@@ -3355,6 +3386,28 @@ fn strip_rust_comments(text: &str) -> String {
             }
             continue;
         }
+        if character == '\'' {
+            output.push(character);
+            // Preserve char literals like `'"'` or `'\''` without letting an
+            // embedded `"` toggle `in_string`, while leaving lifetimes (`'a`) untouched.
+            if let Some(&next) = characters.peek() {
+                if next == '\\' {
+                    output.push(characters.next().unwrap_or(next));
+                    for ch in characters.by_ref() {
+                        output.push(ch);
+                        if ch == '\'' {
+                            break;
+                        }
+                    }
+                } else if next == '"' {
+                    output.push(characters.next().unwrap_or(next));
+                    if characters.peek() == Some(&'\'') {
+                        output.push(characters.next().unwrap_or('\''));
+                    }
+                }
+            }
+            continue;
+        }
         if character == '"' {
             in_string = true;
             output.push(character);
@@ -3542,9 +3595,6 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
         for forbidden in [
             concat!("#!", "[allow(uns", "afe_code)]"),
             concat!("#", "[allow(uns", "afe_code)]"),
-            concat!("extern ", "\"C\""),
-            "Command::new(\"git\")",
-            "Command::new(\"libgit2\")",
         ] {
             if text.contains(forbidden) {
                 report.error(format!(
@@ -3552,7 +3602,311 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
                 ));
             }
         }
+        if let Some(ffi_construct) = find_forbidden_ffi_construct(&text) {
+            report.error(format!(
+                "forbidden Rust construct `{ffi_construct}` [FORBIDDEN_FFI_CONSTRUCT] in {display}"
+            ));
+        }
+        if is_production_source(root, path)
+            && let Some(vcs_call) = find_forbidden_vcs_subprocess(&text)
+        {
+            report.error(format!(
+                "forbidden Rust construct `{vcs_call}` [FORBIDDEN_VCS_SUBPROCESS] in {display}"
+            ));
+        }
     }
+}
+
+/// Comment- and string-literal-aware scan for raw FFI ABI blocks/functions
+/// (`extern "C"`, `extern "C-unwind"`, `extern "system"`, `extern "cdecl"`,
+/// `extern "system-unwind"`, `extern "cdecl-unwind"`) and `#[link(...)]`
+/// native-link attributes.
+fn find_forbidden_ffi_construct(text: &str) -> Option<String> {
+    let code = strip_rust_comments(text);
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Skip char literals (`'"'`, `b'"'`, `'\''`) before checking `"` so
+        // quote char literals never flip string parity.
+        if bytes[i] == b'\''
+            && let Some(end) = try_skip_char_literal(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        // Skip ordinary and raw string literals so doc/test string data is not
+        // misread as live FFI syntax.
+        if bytes[i] == b'"' {
+            i = skip_quoted_string(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'r'
+            && let Some(end) = try_skip_raw_string(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            if j < len && bytes[j] == b'!' {
+                j += 1;
+            }
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"link") {
+                    let after_link = j + 4;
+                    let is_boundary = after_link >= len
+                        || !(bytes[after_link].is_ascii_alphanumeric()
+                            || bytes[after_link] == b'_');
+                    if is_boundary {
+                        let mut k = after_link;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len && bytes[k] == b'(' {
+                            return Some(concat!("#[", "link(").to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if bytes[i..].starts_with(b"extern") {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let end = i + 6;
+            let next_is_ident =
+                end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if !prev_is_ident && !next_is_ident {
+                let mut j = end;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let close = skip_quoted_string(bytes, j);
+                    if close > j + 1
+                        && let Ok(abi) = std::str::from_utf8(&bytes[j + 1..close - 1])
+                        && matches!(
+                            abi,
+                            "C" | "C-unwind"
+                                | "system"
+                                | "system-unwind"
+                                | "cdecl"
+                                | "cdecl-unwind"
+                        )
+                    {
+                        return Some(format!("extern \"{abi}\""));
+                    }
+                    i = close;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Comment-aware, whitespace-tolerant scan for production subprocess execution
+/// of foreign VCS binaries (`git`, `git.exe`, `libgit2`, `hg`, `jj`, `svn`) or
+/// `GIT*` / `LIBGIT2*` constants passed to `Command::new(...)`.
+fn find_forbidden_vcs_subprocess(text: &str) -> Option<String> {
+    let code = strip_rust_comments(text);
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\''
+            && let Some(end) = try_skip_char_literal(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = skip_quoted_string(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'r'
+            && let Some(end) = try_skip_raw_string(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"Command") {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_is_ident {
+                i += 1;
+                continue;
+            }
+            let mut j = i + "Command".len();
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !bytes[j..].starts_with(b"::") {
+                i += 1;
+                continue;
+            }
+            j += 2;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !bytes[j..].starts_with(b"new") {
+                i += 1;
+                continue;
+            }
+            j += 3;
+            let after_new_ident = j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            if after_new_ident {
+                i += 1;
+                continue;
+            }
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len || bytes[j] != b'(' {
+                i += 1;
+                continue;
+            }
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let close = skip_quoted_string(bytes, j);
+                if close > j + 1
+                    && let Ok(arg) = std::str::from_utf8(&bytes[j + 1..close - 1])
+                    && is_forbidden_vcs_binary_literal(arg)
+                {
+                    return Some(format!("Command::new(\"{arg}\")"));
+                }
+            } else if j < len {
+                let mut k = j;
+                while k < len && (bytes[k] == b'&' || bytes[k].is_ascii_whitespace()) {
+                    k += 1;
+                }
+                let expr_start = k;
+                while k < len
+                    && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b':')
+                {
+                    k += 1;
+                }
+                if let Ok(expr) = std::str::from_utf8(&bytes[expr_start..k]) {
+                    let leaf = expr.rsplit("::").next().unwrap_or(expr);
+                    if is_forbidden_vcs_const_ident(leaf) {
+                        return Some(format!("Command::new({expr})"));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 2 >= len || bytes[start] != b'\'' {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut i = start + 2;
+        if i < len {
+            i += 1;
+        }
+        while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return (i < len && bytes[i] == b'\'').then_some(i + 1);
+    }
+    if bytes[start + 2] == b'\'' {
+        return Some(start + 3);
+    }
+    None
+}
+
+fn is_forbidden_vcs_binary_literal(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    matches!(
+        basename.as_str(),
+        "git" | "git.exe" | "libgit2" | "hg" | "hg.exe" | "jj" | "jj.exe" | "svn" | "svn.exe"
+    )
+}
+
+fn is_forbidden_vcs_const_ident(ident: &str) -> bool {
+    if ident.is_empty()
+        || !ident.as_bytes()[0].is_ascii_uppercase()
+        || !ident
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return false;
+    }
+    ident == "GIT"
+        || ident.starts_with("GIT_")
+        || ident.ends_with("_GIT")
+        || ident.contains("_GIT_")
+        || ident.contains("LIBGIT2")
+        || matches!(ident, "HG_BIN" | "JJ_BIN" | "SVN_BIN")
+}
+
+fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && i + 1 + matched < bytes.len()
+                && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
 }
 
 /// Whether `path` is production source for the float gate: some component of
@@ -4767,7 +5121,20 @@ fn report_unsafe_ledger_policy_mismatches(rows: &[UnsafeLedgerRow], report: &mut
                 row.name, row.version, row.expected_policy, row.registry_policy
             ));
         }
+        if unsafe_policy_requires_zero_unsafe(&row.registry_policy) && row.unsafe_tokens > 0 {
+            report.error(format!(
+                "unsafe ledger violation [UNSAFE_TOKEN_EMERGENCE] for resolved package `{} {}`: policy `{}` requires 0 unsafe constructs, observed {}",
+                row.name, row.version, row.registry_policy, row.unsafe_tokens
+            ));
+        }
     }
+}
+
+fn unsafe_policy_requires_zero_unsafe(policy: &str) -> bool {
+    matches!(
+        policy,
+        "must_forbid_first_party_unsafe" | "forbid_or_zero_unsafe" | "zero_unsafe" | "none"
+    )
 }
 
 fn load_active_dependency_policies(root: &Path) -> Result<Vec<ActiveDependencyPolicy>, String> {
@@ -5594,6 +5961,12 @@ fn load_crate_layer_registry(root: &Path, report: &mut Report) -> CrateLayerRegi
                 continue;
             }
         };
+        if layer == CrateLayer::L3 && allowed_dependency_layers.contains(&CrateLayer::L3) {
+            report.error(format!(
+                "crate-layer registry `{crate_name}` at {display}:{} forbids `L3` in allowed_dependency_layers for an L3 crate [L3_SELF_LAYER_FORBIDDEN]",
+                line_index + 1
+            ));
+        }
         if !is_known_status(fields[4]) {
             report.error(format!(
                 "crate-layer registry `{crate_name}` at {display}:{} has unknown status `{}`",
@@ -6779,13 +7152,14 @@ fn check_constellation_exact(
         let Some(entry) = constellation.entries.get(&package.name) else {
             continue;
         };
-        check_constellation_entry(entry, package, dependencies, metadata, report);
+        check_constellation_entry(entry, package, packages, dependencies, metadata, report);
     }
 }
 
 fn check_constellation_entry(
     entry: &ConstellationEntry,
     package: &LockPackage,
+    packages: &[LockPackage],
     dependencies: &[WorkspaceDependency],
     metadata: &MetadataSnapshot,
     report: &mut Report,
@@ -6895,6 +7269,23 @@ fn check_constellation_entry(
         ));
     }
     check_entry_evidence(entry, package, report);
+    if !metadata.package_sources.is_empty() && is_hex_digest(&entry.transitive_unsafe_digest, 64) {
+        match transitive_unsafe_digest(package, packages, metadata) {
+            Ok(observed) if observed != entry.transitive_unsafe_digest => {
+                report.error(format!(
+                    "constellation transitive-unsafe digest drift [UNSAFE_DIGEST_DRIFT] for `{}`: observed `{observed}`, constellation records `{}`",
+                    package.name, entry.transitive_unsafe_digest
+                ));
+            }
+            Err(error) => {
+                report.error(format!(
+                    "cannot recompute constellation transitive-unsafe digest for `{}`: {error}",
+                    package.name
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
 }
 
 fn check_entry_evidence(entry: &ConstellationEntry, package: &LockPackage, report: &mut Report) {
@@ -7388,6 +7779,40 @@ fn extract_string_value(value: &str) -> Option<String> {
     Some(quoted[..end].to_owned())
 }
 
+fn is_dated_nightly_channel_literal(raw: &str) -> bool {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    let Some(date) = inner.strip_prefix("nightly-") else {
+        return false;
+    };
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = date[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = date[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = date[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !(2020..=2100).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
 fn check_toolchain(root: &Path, report: &mut Report) {
     let text = fs::read_to_string(root.join("rust-toolchain.toml")).unwrap_or_default();
     let mut channel_pinned = false;
@@ -7396,7 +7821,7 @@ fn check_toolchain(root: &Path, report: &mut Report) {
         let line = line.split('#').next().unwrap_or("").trim();
         if let Some(value) = line.strip_prefix("channel")
             && let Some(value) = value.trim_start().strip_prefix('=')
-            && value.trim().starts_with("\"nightly-")
+            && is_dated_nightly_channel_literal(value.trim())
         {
             channel_pinned = true;
         }
@@ -7405,7 +7830,9 @@ fn check_toolchain(root: &Path, report: &mut Report) {
         }
     }
     if !channel_pinned {
-        report.error("rust-toolchain.toml must pin a dated nightly channel");
+        report.error(
+            "rust-toolchain.toml must pin a dated nightly channel (expected \"nightly-YYYY-MM-DD\") [INVALID_TOOLCHAIN_PIN]",
+        );
     }
     for component in ["rustfmt", "clippy"] {
         if !components_line.contains(component) {
@@ -11487,5 +11914,265 @@ impl CanonicalBody for EvidenceRecordBody {
             &bad,
             "crates/fgit-sample/src/bad.rs:1 hardcodes a dated nightly toolchain literal in production code",
         );
+    }
+
+    #[test]
+    fn zero_unsafe_policy_refuses_planted_unsafe_tokens_and_permits_zero_twin() {
+        let bad_row = UnsafeLedgerRow {
+            name: "fgit-sample".to_owned(),
+            version: "0.0.1".to_owned(),
+            source: "workspace".to_owned(),
+            checksum: "not_applicable".to_owned(),
+            rust_files: 1,
+            unsafe_tokens: 1,
+            build_script: false,
+            proc_macro: false,
+            expected_policy: "must_forbid_first_party_unsafe".to_owned(),
+            registry_policy: "must_forbid_first_party_unsafe".to_owned(),
+        };
+        let mut bad_report = Report::new();
+        report_unsafe_ledger_policy_mismatches(&[bad_row.clone()], &mut bad_report);
+        assert_error(&bad_report, "UNSAFE_TOKEN_EMERGENCE");
+
+        let mut forbid_alias = bad_row.clone();
+        forbid_alias.expected_policy = "forbid_or_zero_unsafe".to_owned();
+        forbid_alias.registry_policy = "forbid_or_zero_unsafe".to_owned();
+        let mut alias_report = Report::new();
+        report_unsafe_ledger_policy_mismatches(&[forbid_alias], &mut alias_report);
+        assert_error(&alias_report, "UNSAFE_TOKEN_EMERGENCE");
+
+        let mut clean_row = bad_row;
+        clean_row.unsafe_tokens = 0;
+        let mut clean_report = Report::new();
+        report_unsafe_ledger_policy_mismatches(&[clean_row], &mut clean_report);
+        assert!(clean_report.errors.is_empty(), "{:?}", clean_report.errors);
+    }
+
+    #[test]
+    fn constellation_recomputes_transitive_unsafe_digest_and_catches_drift() {
+        let workspace = empty_fixture_workspace("constellation-unsafe-digest");
+        let crate_dir = workspace.root.join("vendor/asupersync-0.5.0");
+        fs::create_dir_all(crate_dir.join("src")).expect("create vendor src");
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"asupersync\"\nversion = \"0.5.0\"\n",
+        )
+        .expect("write vendor manifest");
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn pure_fn() -> u64 { 1 }\n",
+        )
+        .expect("write clean vendor src");
+
+        let package = LockPackage {
+            name: "asupersync".to_owned(),
+            version: "0.5.0".to_owned(),
+            source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+            checksum: Some("a".repeat(64)),
+            dependencies: Vec::new(),
+        };
+        let mut metadata = MetadataSnapshot::default();
+        metadata.feature_closures.insert(
+            ("asupersync".to_owned(), "0.5.0".to_owned()),
+            BTreeSet::new(),
+        );
+        metadata.package_sources.insert(
+            ("asupersync".to_owned(), "0.5.0".to_owned()),
+            PackageSource {
+                manifest_path: crate_dir.join("Cargo.toml"),
+                license: "MIT".to_owned(),
+                license_file: None,
+            },
+        );
+        let good_digest =
+            transitive_unsafe_digest(&package, std::slice::from_ref(&package), &metadata)
+                .expect("compute baseline digest");
+        let entry = ConstellationEntry {
+            package: "asupersync".to_owned(),
+            source: "registry+https://github.com/rust-lang/crates.io-index".to_owned(),
+            version: "0.5.0".to_owned(),
+            revision: "not_applicable".to_owned(),
+            checksum: "a".repeat(64),
+            features: BTreeSet::new(),
+            default_features: "disabled".to_owned(),
+            public_contract_fingerprint: "b".repeat(64),
+            target_support: "all-cargo-lock-targets".to_owned(),
+            license: "MIT".to_owned(),
+            build_scripts: "disabled".to_owned(),
+            proc_macros: "disabled".to_owned(),
+            transitive_unsafe_digest: good_digest,
+            evidence_class: "admitted".to_owned(),
+            removal_update_path: "docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md".to_owned(),
+        };
+
+        let mut clean = Report::new();
+        check_constellation_entry(
+            &entry,
+            &package,
+            std::slice::from_ref(&package),
+            &[],
+            &metadata,
+            &mut clean,
+        );
+        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+
+        // Plant an undeclared unsafe block in the transitive crate source.
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            format!(
+                "pub fn emergent() -> u64 {{ {} {{ 1 }} }}\n",
+                concat!("uns", "afe")
+            ),
+        )
+        .expect("write drifted vendor src");
+        let mut drifted = Report::new();
+        check_constellation_entry(
+            &entry,
+            &package,
+            std::slice::from_ref(&package),
+            &[],
+            &metadata,
+            &mut drifted,
+        );
+        assert_error(&drifted, "UNSAFE_DIGEST_DRIFT");
+    }
+
+    #[test]
+    fn widened_ffi_and_vcs_subprocess_scans_catch_evasion_and_permit_clean_twins() {
+        let ffi_samples = [
+            format!("{} \"C-unwind\" fn f();", "extern"),
+            format!("{} \"system\" fn f();", "extern"),
+            format!("{} \"cdecl\" fn f();", "extern"),
+            format!("{}name = \"z\")]\nfn f();", concat!("#[", "link(")),
+        ];
+        for sample in ffi_samples {
+            assert!(
+                find_forbidden_ffi_construct(&sample).is_some(),
+                "expected FFI refusal for `{sample}`"
+            );
+        }
+        // Comments and string literals mentioning FFI do not false-positive.
+        let clean_ffi = format!(
+            "// {} \"C-unwind\" and {}name = \"z\")] are forbidden\npub const MSG: &str = \"{}\";",
+            "extern",
+            concat!("#[", "link("),
+            concat!("#[", "link(name = \"z\")]")
+        );
+        assert_eq!(find_forbidden_ffi_construct(&clean_ffi), None);
+
+        let vcs_samples = [
+            "let _ = Command::new ( \"git.exe\" );",
+            "let _ = std::process::Command::new(\"/usr/bin/git\");",
+            "let _ = Command::new(\"hg\");",
+            "let _ = Command::new(\"jj\");",
+            "let _ = Command::new(\"svn\");",
+            "let _ = std::process::Command::new(GIT_BIN);",
+            "let _ = Command::new(crate::GIT_EXECUTABLE);",
+        ];
+        for sample in vcs_samples {
+            assert!(
+                find_forbidden_vcs_subprocess(sample).is_some(),
+                "expected VCS subprocess refusal for `{sample}`"
+            );
+        }
+        // Legitimate runtime/benchmark struct field & cargo calls pass cleanly.
+        assert_eq!(
+            find_forbidden_vcs_subprocess("let _ = Command::new(&self.git_binary);"),
+            None
+        );
+        assert_eq!(
+            find_forbidden_vcs_subprocess("let _ = Command::new(\"cargo\");"),
+            None
+        );
+        // Multi-byte UTF-8 and quote char literals must not crash or flip string parity.
+        let after_quote_ffi = format!(
+            "let q = '\"'; let bq = b'\"'; let utf8 = \"café\"; {} \"C-unwind\" fn f();",
+            "extern"
+        );
+        assert!(find_forbidden_ffi_construct(&after_quote_ffi).is_some());
+        let after_quote_vcs =
+            "let q = '\"'; let bq = b'\"'; let utf8 = \"café\"; let _ = Command::new(\"git\");";
+        assert!(find_forbidden_vcs_subprocess(after_quote_vcs).is_some());
+    }
+
+    #[test]
+    fn l3_crate_declaring_l3_in_allowed_dependency_layers_is_refused() {
+        let workspace = empty_fixture_workspace("l3-self-layer");
+        fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
+        fs::write(
+            workspace.root.join("registries/crate_layers.tsv"),
+            "# franken-registry-v1\ncrate\tlayer\tallowed_dependency_layers\towner\tstatus\nfgit-demo\tL3\tL0,L1,L2,L3\tdemo\tactive\n",
+        )
+        .expect("write bad crate_layers");
+        let mut bad = Report::new();
+        let _ = load_crate_layer_registry(&workspace.root, &mut bad);
+        assert_error(&bad, "L3_SELF_LAYER_FORBIDDEN");
+
+        fs::write(
+            workspace.root.join("registries/crate_layers.tsv"),
+            "# franken-registry-v1\ncrate\tlayer\tallowed_dependency_layers\towner\tstatus\nfgit-demo\tL3\tL0,L1,L2\tdemo\tactive\n",
+        )
+        .expect("write clean crate_layers");
+        let mut clean = Report::new();
+        let _ = load_crate_layer_registry(&workspace.root, &mut clean);
+        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+    }
+
+    #[test]
+    fn strict_dated_nightly_pin_refuses_malformed_channels_and_permits_valid_dates() {
+        for bad_channel in [
+            "\"nightly-latest\"",
+            "\"nightly\"",
+            "\"nightly-2026-13-01\"",
+            "\"nightly-2026-02-30\"",
+            "\"nightly-2026-8-31\"",
+            "\"nightly-2026-08-31-extra\"",
+        ] {
+            assert!(
+                !is_dated_nightly_channel_literal(bad_channel),
+                "must refuse malformed channel `{bad_channel}`"
+            );
+        }
+        assert!(is_dated_nightly_channel_literal("\"nightly-2026-08-31\""));
+        assert!(is_dated_nightly_channel_literal("\"nightly-2024-02-29\""));
+
+        let workspace = empty_fixture_workspace("toolchain-pin");
+        fs::write(
+            workspace.root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"nightly-latest\"\ncomponents = [\"rustfmt\", \"clippy\"]\n",
+        )
+        .expect("write bad toolchain");
+        let mut bad = Report::new();
+        check_toolchain(&workspace.root, &mut bad);
+        assert_error(&bad, "INVALID_TOOLCHAIN_PIN");
+
+        fs::write(
+            workspace.root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"nightly-2026-08-31\"\ncomponents = [\"rustfmt\", \"clippy\"]\n",
+        )
+        .expect("write clean toolchain");
+        let mut clean = Report::new();
+        check_toolchain(&workspace.root, &mut clean);
+        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+    }
+
+    #[test]
+    fn invocation_parser_supports_observed_linkage_and_sheaf_overlap_flags() {
+        let inv = parse_invocation(vec![
+            "constitution".to_owned(),
+            "--require-observed-linkage".to_owned(),
+            "--check-sheaf-overlap".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("parse flags");
+        assert_eq!(inv.check_set, CheckSet::Constitution);
+        assert!(inv.require_observed_linkage);
+        assert!(inv.check_sheaf_overlap);
+        assert!(inv.json);
+
+        let sheaf = parse_invocation(vec!["sheaf-overlap".to_owned(), "--json".to_owned()])
+            .expect("parse sheaf-overlap");
+        assert_eq!(sheaf.check_set, CheckSet::SheafOverlap);
+        assert!(sheaf.json);
     }
 }
