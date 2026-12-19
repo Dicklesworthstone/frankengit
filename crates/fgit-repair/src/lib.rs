@@ -45,6 +45,10 @@ pub enum DurableClass {
     MicrosegmentV1,
     /// `DUR-002`, the multi-tier `adaptive_segment_v1` `RaptorQ` profile (`<= 4.125 MiB`).
     RepositorySegmentV1,
+    /// `DUR-002-STRIPED-V2`, the systematic `(k, m)` multi-domain striped and
+    /// 4 MiB Merkle-chunked `RaptorQ` profile (`< 1.5x` total storage, arbitrary
+    /// large objects bounded by [`fgit_raptorq::MAX_CHUNK_COUNT`] × 4 MiB).
+    RepositorySegmentStripedV2,
 }
 
 impl DurableClass {
@@ -54,6 +58,7 @@ impl DurableClass {
         match self {
             Self::MicrosegmentV1 => fgit_raptorq::DURABLE_CLASS,
             Self::RepositorySegmentV1 => fgit_raptorq::REPOSITORY_SEGMENT_CLASS,
+            Self::RepositorySegmentStripedV2 => fgit_raptorq::STRIPED_DURABLE_CLASS,
         }
     }
 
@@ -63,6 +68,9 @@ impl DurableClass {
         match self {
             Self::MicrosegmentV1 => MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u64,
             Self::RepositorySegmentV1 => fgit_raptorq::MAX_SEGMENT_SOURCE_BYTES as u64,
+            Self::RepositorySegmentStripedV2 => {
+                (fgit_raptorq::CHUNK_BLOCK_BYTES as u64) * (fgit_raptorq::MAX_CHUNK_COUNT as u64)
+            }
         }
     }
 }

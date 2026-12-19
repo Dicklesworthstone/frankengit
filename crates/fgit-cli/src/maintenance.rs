@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use fgit_node::storage_maintenance::{
     MAX_NODE_REPAIR_PAGES, NodeCompactionOptions, NodeGcOptions, NodeRepairCursor,
     NodeRepairOptions, RaptorKeyRing, RaptorProtectOptions, RaptorSegmentProfileMode,
+    StripedProtectOptions, StripedRepairOptions,
 };
 use fgit_node::{NodeConfig, OneNode};
+use fgit_raptorq::StripeGeometry;
 use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId};
 
 use super::fsck::{head_token, parse_head};
@@ -36,20 +38,28 @@ const REPAIR_USAGE: &str = "usage: fg repair keygen <private-key-file>
          [--object-format sha1|sha256] [--expected-head <snapshot-token>]
          [--repair-store <external-dir>] [--failure-domain <label>]
          [--require-distinct-failure-domain] [--require-distinct-device]
-         [--key-file <private-key-file>] [--profile multi-tier|microsegment]
+         [--key-file <private-key-file>] [--profile multi-tier|microsegment|striped-v2]
          [--repair-overhead-per-mille <50..500>]
+         [--stripe-k <2..16>] [--stripe-m <1..8>]
+         [--domain-store <dir>...] [--allow-logical-domain-test-only]
+         [--migrate-from-unstriped]
        fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
          [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
          [--repair-store <external-dir>] [--failure-domain <label>]
          [--require-distinct-failure-domain] [--require-distinct-device]
-         [--key-file <private-key-file>]
+         [--key-file <private-key-file>] [--profile striped-v2]
+         [--stripe-k <2..16>] [--stripe-m <1..8>]
+         [--domain-store <dir>...] [--allow-logical-domain-test-only]
+         [--no-heal-domains]
          [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
          [--drop-source-symbols <N>]
 
-`protect` encodes node objects across DUR-016 (<=8 KiB microsegments) and
-multi-tier DUR-002 (<=68 KiB medium / <=4.125 MiB striped large segments)
-using secret fgit-crypto KeyLifecycle HMAC keys and optional separate
-failure-domain custody (--repair-store).
+`protect` encodes node objects across DUR-016 (<=8 KiB microsegments),
+multi-tier DUR-002 (<=68 KiB medium / <=4.125 MiB striped large segments), or
+DUR-002-STRIPED-V2 (`--profile striped-v2`, systematic (k, m) multi-domain
+striping + 4 MiB Merkle-bound ChunkedRaptorQManifest for arbitrary large blobs
+at <1.5x total storage across k+m strictly distinct failure domains) using
+secret fgit-crypto KeyLifecycle HMAC keys.
 `run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
 default). Pass --apply to restore damaged/missing objects only after verifying
 symbol MACs, original commitments, and revalidating the live RepositoryAuthorityHead.
@@ -364,6 +374,13 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let mut require_distinct_device = false;
     let mut key_file: Option<PathBuf> = None;
     let mut segment_profile_mode: Option<RaptorSegmentProfileMode> = None;
+    let mut striped_profile = false;
+    let mut stripe_k: Option<u16> = None;
+    let mut stripe_m: Option<u16> = None;
+    let mut domain_stores: Vec<PathBuf> = Vec::new();
+    let mut allow_logical_domain_test_only = false;
+    let mut migrate_from_unstriped = false;
+    let mut no_heal_domains = false;
     let mut repair_overhead_per_mille: Option<u16> = None;
     let mut max_targets = None;
     let mut max_pages = None;
@@ -401,6 +418,24 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 }
                 require_distinct_device = true;
             }
+            "--allow-logical-domain-test-only" => {
+                if allow_logical_domain_test_only {
+                    return Err("duplicate --allow-logical-domain-test-only".into());
+                }
+                allow_logical_domain_test_only = true;
+            }
+            "--migrate-from-unstriped" if protect_mode => {
+                if migrate_from_unstriped {
+                    return Err("duplicate --migrate-from-unstriped".into());
+                }
+                migrate_from_unstriped = true;
+            }
+            "--no-heal-domains" if !protect_mode => {
+                if no_heal_domains {
+                    return Err("duplicate --no-heal-domains".into());
+                }
+                no_heal_domains = true;
+            }
             _ => {
                 let value = args
                     .get(idx)
@@ -435,17 +470,59 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                         }
                         set_once(&mut key_file, PathBuf::from(value), flag)?;
                     }
-                    "--profile" if protect_mode => set_once(
-                        &mut segment_profile_mode,
-                        match value.as_str() {
-                            "multi-tier" => RaptorSegmentProfileMode::MultiTier,
-                            "microsegment" => RaptorSegmentProfileMode::MicrosegmentOnly,
-                            _ => {
-                                return Err("--profile must be multi-tier or microsegment".into());
+                    "--profile" => match value.as_str() {
+                        "striped-v2" => {
+                            if striped_profile || segment_profile_mode.is_some() {
+                                return Err("duplicate --profile".into());
                             }
-                        },
-                        flag,
-                    )?,
+                            striped_profile = true;
+                        }
+                        "multi-tier" if protect_mode => {
+                            if striped_profile {
+                                return Err("duplicate --profile".into());
+                            }
+                            set_once(
+                                &mut segment_profile_mode,
+                                RaptorSegmentProfileMode::MultiTier,
+                                flag,
+                            )?;
+                        }
+                        "microsegment" if protect_mode => {
+                            if striped_profile {
+                                return Err("duplicate --profile".into());
+                            }
+                            set_once(
+                                &mut segment_profile_mode,
+                                RaptorSegmentProfileMode::MicrosegmentOnly,
+                                flag,
+                            )?;
+                        }
+                        _ => {
+                            return Err(if protect_mode {
+                                "--profile must be multi-tier, microsegment, or striped-v2".into()
+                            } else {
+                                "--profile on fg repair run must be striped-v2".into()
+                            });
+                        }
+                    },
+                    "--stripe-k" => {
+                        let parsed: u16 = value
+                            .parse()
+                            .map_err(|_| "invalid --stripe-k integer".to_owned())?;
+                        set_once(&mut stripe_k, parsed, flag)?;
+                    }
+                    "--stripe-m" => {
+                        let parsed: u16 = value
+                            .parse()
+                            .map_err(|_| "invalid --stripe-m integer".to_owned())?;
+                        set_once(&mut stripe_m, parsed, flag)?;
+                    }
+                    "--domain-store" => {
+                        if value.is_empty() {
+                            return Err("--domain-store must not be empty".into());
+                        }
+                        domain_stores.push(PathBuf::from(value));
+                    }
                     "--repair-overhead-per-mille" if protect_mode => {
                         let parsed: u16 = value.parse().map_err(|_| {
                             "invalid --repair-overhead-per-mille integer".to_owned()
@@ -493,6 +570,152 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     }
     if !trusted {
         return Err("--trusted-local is required for fg repair".into());
+    }
+    if striped_profile {
+        if repair_store.is_some()
+            || failure_domain_label.is_some()
+            || require_distinct_failure_domain
+            || require_distinct_device
+            || repair_overhead_per_mille.is_some()
+            || max_targets.is_some()
+            || max_pages.is_some()
+            || cursor.is_some()
+            || drop_source_symbols.is_some()
+        {
+            return Err(
+                "unstriped repair flags cannot be combined with --profile striped-v2".into(),
+            );
+        }
+        let geometry = StripeGeometry::new(stripe_k.unwrap_or(6), stripe_m.unwrap_or(2))
+            .map_err(|e| e.to_string())?;
+        if domain_stores.len() != usize::from(geometry.total_shards()) {
+            return Err(format!(
+                "--profile striped-v2 requires exactly {} --domain-store directories (k={} + m={}), got {}",
+                geometry.total_shards(),
+                geometry.k,
+                geometry.m,
+                domain_stores.len()
+            ));
+        }
+        let format = format.unwrap_or(GitHashAlgorithm::Sha1);
+        let node = open_service_node(storage, tenant, repository, format)?;
+        let request = fgit_cli::command_request_context(&node);
+        if protect_mode {
+            let result = node.runtime().block_on(node.protect_raptorq_striped_in(
+                &request,
+                StripedProtectOptions {
+                    expected_head,
+                    domain_stores,
+                    geometry,
+                    allow_logical_domain_test_only,
+                    key_file,
+                    key_ring: None,
+                    migrate_from_unstriped,
+                },
+            ));
+            let close = node.shutdown().err().map(|e| e.to_string());
+            let report = result.map_err(|e| e.to_string())?;
+            let non_claim_json = report
+                .non_claim
+                .map_or_else(|| "null".to_owned(), quote);
+            let line = format!(
+                "{{\"schema\":\"frankengit.cli.repair_protect_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"domain_count\":{},\"key_epoch\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"objects_in_closure\":{},\"objects_protected\":{},\"chunked_large_objects_protected\":{},\"chunks_created\":{},\"raw_object_bytes\":{},\"total_striped_shard_bytes\":{},\"total_manifest_bytes\":{},\"total_striped_stored_bytes\":{},\"total_storage_amplification_per_mille\":{},\"migration_activated\":{},\"legacy_unstriped_retained\":{},\"node_closed\":{}}}",
+                quote(&report.authority_head.to_string()),
+                quote(&head_token(report.authority_head)),
+                quote(report.durable_class),
+                quote(report.coding_profile),
+                report.stripe_k,
+                report.stripe_m,
+                report.domain_count,
+                report.key_epoch,
+                report.all_distinct_devices,
+                report.objects_in_closure,
+                report.objects_protected,
+                report.chunked_large_objects_protected,
+                report.chunks_created,
+                report.raw_object_bytes,
+                report.total_striped_shard_bytes,
+                report.total_manifest_bytes,
+                report.total_striped_stored_bytes,
+                report.total_storage_amplification_per_mille,
+                report.migration_activated,
+                report.legacy_unstriped_retained,
+                close.is_none(),
+            );
+            writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+            if let Some(error) = close {
+                return Err(error);
+            }
+            return Ok(0);
+        }
+
+        let result = node.runtime().block_on(node.repair_raptorq_striped_in(
+            &request,
+            StripedRepairOptions {
+                apply,
+                expected_head,
+                domain_stores,
+                geometry,
+                allow_logical_domain_test_only,
+                heal_missing_domains: !no_heal_domains,
+                key_file,
+                key_ring: None,
+            },
+        ));
+        let close = node.shutdown().err().map(|e| e.to_string());
+        let report = result.map_err(|e| e.to_string())?;
+        let non_claim_json = report
+            .non_claim
+            .map_or_else(|| "null".to_owned(), quote);
+        let epochs_json = format!(
+            "[{}]",
+            report
+                .key_epochs_verified
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let line = format!(
+            "{{\"schema\":\"frankengit.cli.repair_run_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"key_epochs_verified\":{epochs_json},\"objects_checked\":{},\"objects_missing_or_corrupt\":{},\"objects_repaired\":{},\"chunked_large_objects_repaired\":{},\"domain_shards_healed\":{},\"dry_run_repairable_objects\":{},\"repairs_refused\":{},\"surviving_domains_min\":{},\"node_closed\":{}}}",
+            quote(&report.authority_head.to_string()),
+            quote(&head_token(report.authority_head)),
+            report.generation,
+            report.apply,
+            quote(report.durable_class),
+            quote(report.coding_profile),
+            report.stripe_k,
+            report.stripe_m,
+            report.all_distinct_devices,
+            report.objects_checked,
+            report.objects_missing_or_corrupt,
+            report.objects_repaired,
+            report.chunked_large_objects_repaired,
+            report.domain_shards_healed,
+            report.dry_run_repairable_objects,
+            report.repairs_refused,
+            report.surviving_domains_min,
+            close.is_none(),
+        );
+        writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+        if let Some(error) = close {
+            return Err(error);
+        }
+        let unresolved = report.objects_missing_or_corrupt > report.objects_repaired
+            || report.repairs_refused > 0;
+        return Ok(if unresolved { 3 } else { 0 });
+    }
+    if stripe_k.is_some()
+        || stripe_m.is_some()
+        || !domain_stores.is_empty()
+        || allow_logical_domain_test_only
+        || migrate_from_unstriped
+        || no_heal_domains
+    {
+        return Err(
+            "--stripe-k, --stripe-m, --domain-store, --allow-logical-domain-test-only, --migrate-from-unstriped, and --no-heal-domains require --profile striped-v2"
+                .into(),
+        );
     }
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
     let node = open_service_node(storage, tenant, repository, format)?;
@@ -840,5 +1063,34 @@ mod tests {
         let mut bad_overhead = s(&base);
         bad_overhead.extend(s(&["--repair-overhead-per-mille", "10"]));
         assert!(run_repair(&bad_overhead).is_err());
+
+        // Striped-v2 flags require --profile striped-v2.
+        let mut stray_striped = s(&base);
+        stray_striped.extend(s(&["--stripe-k", "6"]));
+        assert!(run_repair(&stray_striped).is_err());
+
+        // Mixing unstriped --repair-store with --profile striped-v2 is refused.
+        let mut mixed = s(&base);
+        mixed.extend(s(&[
+            "--profile",
+            "striped-v2",
+            "--repair-store",
+            "/tmp/ext",
+        ]));
+        assert!(run_repair(&mixed).is_err());
+
+        // Striped-v2 requires exactly k + m --domain-store flags.
+        let mut too_few_domains = s(&base);
+        too_few_domains.extend(s(&[
+            "--profile",
+            "striped-v2",
+            "--stripe-k",
+            "6",
+            "--stripe-m",
+            "2",
+            "--domain-store",
+            "/tmp/d0",
+        ]));
+        assert!(run_repair(&too_few_domains).is_err());
     }
 }

@@ -57,6 +57,7 @@ mod custody;
 mod keyring;
 #[cfg(all(test, unix))]
 mod publication_tests;
+pub mod striped;
 mod targets;
 
 use custody::ProtectedInventory;
@@ -64,6 +65,10 @@ use targets::SelectedTarget;
 
 pub use cursor::{MAX_NODE_REPAIR_CURSOR_BYTES, NodeRepairCursor, NodeRepairCursorRefusal};
 pub use keyring::RaptorKeyRing;
+pub use striped::{
+    StripedProtectOptions, StripedProtectReport, StripedRepairOptions, StripedRepairReport,
+    striped_profile_active_path,
+};
 
 /// Maximum explicit page budget in one repair call. The inventory has the same
 /// finite target ceiling, so a larger budget cannot add coverage.

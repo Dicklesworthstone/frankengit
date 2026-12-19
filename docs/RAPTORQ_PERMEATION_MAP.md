@@ -47,7 +47,8 @@ A decoder returning bytes is only `CandidateReconstructed`. Success requires exa
 |---|---|---|---|---|
 | Git loose/pack ingress representation | EXEMPT | untrusted client transport bytes | pure-Rust pack/object validation and native Git OID | transaction quarantine |
 | Admitted Git object microsegment | MUST encode in managed durable profile | deterministic sealed microsegment | segment digest, Merkle/index/footer, every record length/type/native OID/strong envelope digest | object manifest + object-closure root |
-| Large repository segment | MUST encode in managed durable profile | exact sealed segment bytes | digest, Merkle root, manifest, authenticated index, every referenced object | segment-manifest/retention roots |
+| Large repository segment (unstriped 2-domain `DUR-002`) | MUST encode in managed durable profile | exact sealed segment bytes (<= 4.125 MiB) | digest, Merkle root, manifest, authenticated index, every referenced object | segment-manifest/retention roots |
+| Striped multi-domain & chunked large object (`DUR-002-STRIPED-V2`) | MUST encode when `< 1.5x` total storage or `> 4.125 MiB` blob durability is required | canonical payload partitioned into deterministic 4 MiB chunks (`ChunkedRaptorQManifest` `FGCM0001`), each systematically striped `(k, m)` across `k + m` strictly distinct failure domains (`FGRS0001`) | per-symbol secret-keyed MAC, shard SHA-256, chunk SHA-256, domain-separated SHA-256 Merkle root, native Git OID (SHA-1/SHA-256), strong SHA-256 payload digest, and live authority head revalidation | segment-manifest and object-closure roots |
 | Transaction seal body | EXEMPT | canonical immutable seal bytes | strong put-if-absent, exact request commitment, authority replay | seal namespace and decision stream |
 | Prepared transaction capsule | POLICY | exact immutable prepared-candidate bytes | digest, base head receipt, witnesses, object/effect roots, expiry | active-seal/preparation roots |
 | Repository Decision Batch record | EXEMPT at individual record layer | canonical batch bytes | digest, predecessor head/batch, sequences, RCR/refusal/effect roots | repository authority head |
@@ -163,6 +164,15 @@ Large blobs, artifacts, package layers, checkpoint segments, and backup chunks u
 - object-store request/range economics;
 - symbol overhead and loss concentration;
 - ATP path bandwidth-delay product.
+
+FrankenGit separates two explicit `DUR-002` durability profiles so storage amplification and failure-domain guarantees are never conflated (`NEG-049`):
+
+1. **Unstriped 2-domain profile (`DUR-002` / `adaptive_segment_v1`):** retains one unstriped primary copy (`1.0x`) plus an independent external RaptorQ custody store (`~1.19x` persisted), yielding `>= 2.1x` (`2.186x` measured) total storage across 2 failure domains for segments up to `4.125 MiB`.
+2. **Systematic `(k, m)` multi-domain striped & 4 MiB chunked profile (`DUR-002-STRIPED-V2` / `striped_km_v2`):** splits any admitted object (including `> 4.125 MiB` large blobs) into deterministic `4 MiB` chunks subdivided into `1 MiB` sub-blocks (`T = 16 KiB`, `K = 64`), encodes each chunk into `k` systematic shards plus `m` RFC 6330 RaptorQ repair shards across `D = k + m` **strictly distinct failure domains**, and binds every chunk digest, shard digest, exact payload length, native Git OID (SHA-1 or SHA-256), strong SHA-256 payload commitment, and domain-separated SHA-256 Merkle root into an immutable `ChunkedRaptorQManifest` (`FGCM0001`) replicated across `m + 1` domains.
+   - `(k=4, m=2)` across 6 distinct domains achieves `~1.50x` coded storage while tolerating any 2 simultaneous domain losses.
+   - `(k=6, m=2)` across 8 distinct domains achieves `< 1.45x` (`~1.41x` total persisted storage including shard headers, 32-byte keyed MACs, and replicated manifests) while tolerating ANY 2 simultaneous domain losses (including total loss of the primary node object fabric) under bounded `<= 16 MiB` decode scratch.
+   - **Device-independence rule and explicit non-claim:** Placement refuses overlapping paths or any two domains sharing an OS filesystem device (`st_dev`) unless the operator explicitly selects test-only logical simulation (`--allow-logical-domain-test-only`), which emits `non_claim = "logical_domain_test_only"`. Physical hardware/disk-failure independence requires distinct physical/cloud failure domains.
+   - **Atomic migration (`DUR-002 -> DUR-002-STRIPED-V2`):** Opt-in `--migrate-from-unstriped` writes all shards and manifests, verifies full disk readback of every shard digest across all `k + m` domains, and activates `striped_profile.active` root-last; legacy unstriped `.rq` custody stays completely intact if interrupted before activation.
 
 ### 5.3 Padding
 

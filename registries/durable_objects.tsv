@@ -2,6 +2,7 @@
 id	object_class	canonical_identity	raptorq_profile	encoding_class	post_decode_verification	retention_owner	status
 DUR-001	git_object	native_oid_plus_strong_envelope_digest	segment_optional	exempt	expected_length, native Git OID, object type and parser	object_closure_root	specified
 DUR-002	repository_segment	domain_separated_segment_digest	adaptive_segment_v1	must	digest, Merkle footer, index, every referenced object identity	segment_manifest_root	specified
+DUR-002-STRIPED-V2	repository_segment_striped_chunked	domain_separated_chunked_manifest_and_merkle_root	striped_km_v2	must	per-symbol keyed MAC, domain shard SHA-256, 4 MiB chunk SHA-256, Merkle root, native Git OID, strong SHA-256 payload commitment, and live authority head revalidation	segment_manifest_and_object_closure_roots	implemented
 DUR-003	repository_decision_batch	domain_separated_batch_digest	record_none_archive_segment_v1	exempt	digest, predecessor head/batch, sequences, RCR/refusal/effect roots	repository_authority_head	specified
 DUR-004	repository_capsule	domain_separated_unsigned_body_digest	record_none_checkpoint_bundle_v1	exempt	digest, signatures, exact authority head/RCR and all closure roots	checkpoint_retention_root	specified
 DUR-005	search_generation	domain_separated_generation_digest	generation_optional_v1	may	digest, source position, manifest, shard and index checks	generation_authority	specified

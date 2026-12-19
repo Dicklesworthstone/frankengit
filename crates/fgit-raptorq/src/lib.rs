@@ -8,6 +8,15 @@
 //! placement authority can make them visible.
 
 pub mod checkpoint;
+pub mod striped;
+
+pub use striped::{
+    CHUNK_BLOCK_BYTES, ChunkBlockDescriptor, ChunkedRaptorQManifest, DomainShardBundle,
+    MAX_CHUNK_COUNT, MAX_DECODE_SCRATCH_BYTES, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID,
+    SUB_BLOCK_BYTES, ShardSymbolRecord, StreamingObjectVerifier, StripeGeometry,
+    compute_chunks_merkle_root, decode_chunk_striped, encode_chunk_striped,
+    encode_object_chunked_striped, reconstruct_object_chunked_striped,
+};
 
 use std::error::Error;
 use std::fmt;
