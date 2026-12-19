@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # Keep the benchmark driver alive long enough to drain its session-owning
 # listeners and meter threads. A foreground Python process would defer Bash's
 # signal trap until the entire campaign finished.

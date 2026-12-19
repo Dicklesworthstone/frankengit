@@ -2645,40 +2645,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         )
 
     pipeline_budget_certificates = compute_pipeline_budget_certificates(row_reports)
-    for pipe_name, cert in sorted(pipeline_budget_certificates.items()):
-        ndjson_lines.append(
-            json.dumps(
-                {
-                    "schema": "frankengit.e2e.v1",
-                    "kind": "pipeline_budget_certificate",
-                    "bead": "frankengit-u4g6t",
-                    "sha": sha,
-                    "fg_sha256": fg_sha256,
-                    "pipeline": pipe_name,
-                    **cert,
-                },
-                sort_keys=True,
-                default=json_percent,
-            )
-        )
-
     info_budget_cards = compute_info_budget_cards(row_reports, ndjson_lines)
-    for card_name, card in sorted(info_budget_cards.items()):
-        ndjson_lines.append(
-            json.dumps(
-                {
-                    "schema": "frankengit.e2e.v1",
-                    "kind": "info_budget_card",
-                    "bead": "frankengit-zewke",
-                    "sha": sha,
-                    "fg_sha256": fg_sha256,
-                    "corpus": card_name,
-                    **card,
-                },
-                sort_keys=True,
-                default=json_percent,
-            )
-        )
 
     report = {
         "schema": "frankengit.perf_targets_report.v1",

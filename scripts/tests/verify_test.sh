@@ -626,11 +626,19 @@ OPERATOR_DISPATCH
             'test -x "$FG_BIN"\n'
             'exit "${TEST_PERF_EXIT:-0}"\n',
         )
+        self.shell(
+            "scripts/e2e/suites/benchmark/independent_replay.sh",
+            'test "$FG_BIN" = "$TEST_TARGET/' + HOST + '/debug/fg"\n'
+            'test -x "$FG_BIN"\n'
+            'exit "${TEST_REPLAY_EXIT:-0}"\n',
+        )
         _, rows = self.invoke("perf", expected=0, unset=("FG_BIN",))
         build = [r for r in rows if r["kind"] == "cargo" and r["args"][0] == "build"][-1]
         self.assertEqual(build["args"][-4:], ["-p", "fgit-cli", "--bin", "fg"])
         self.log.write_text("")
         self.invoke("perf", expected=7, changes={"TEST_PERF_EXIT": "7"}, unset=("FG_BIN",))
+        self.log.write_text("")
+        self.invoke("perf", expected=9, changes={"TEST_REPLAY_EXIT": "9"}, unset=("FG_BIN",))
 
 unittest.main()
 PY
