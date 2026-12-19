@@ -98,6 +98,8 @@ for theorem in \
   accepted_publish_is_continuous \
   head_chain_is_continuous_and_monotone \
   ref_and_forge_visibility_is_atomic \
+  policy_epoch_pinned_per_attempt \
+  head_policy_epoch_is_monotone \
   unsealed_decision_is_not_fabricated \
   crash_retry_does_not_lose_or_fabricate_decision \
   interrupted_publication_is_anti_rollback
@@ -197,7 +199,9 @@ else
   # would fail for an unavailable artifact rather than for anything the drill did.
   mkdir -p "$prf_sb/proofs/fg041/generated"
   cp "$PRF_REPO/proofs/fg041/Refinement.lean" "$prf_sb/proofs/fg041/"
-  cp "$PRF_REPO/proofs/fg041/generated/Vectors.lean" "$prf_sb/proofs/fg041/generated/"
+  cp "$PRF_REPO/proofs/fg041/generated/Vectors.lean" \
+     "$PRF_REPO/proofs/fg041/generated/COVERAGE_INVENTORY.md" \
+     "$prf_sb/proofs/fg041/generated/"
   # CLM-001 binds sources outside proofs/, and an unavailable artifact demotes
   # exactly like a changed one. Without these the baseline would fail for a
   # reason that has nothing to do with the drill, and the drill would be
@@ -281,8 +285,11 @@ else
   # The checkout itself never moved. This is the assertion that keeps the drill
   # runnable in a shared worktree.
 
-  # The terminal-uniqueness and continuity rows both cite the bounded corpus.
-  # Changing its bytes demotes both. The remaining model-only rows stay verified.
+  # CLM-002, CLM-003, and CLM-004 cite the checked-in reference Vectors.lean;
+  # changing its bytes demotes all three while sparing CLM-005 (whose differential
+  # crash/lostResponse traces live in Refinement.lean + authority-diff, not
+  # reference-only Vectors.lean). Changing Refinement.lean demotes all four
+  # CLM-002..CLM-005 while sparing CLM-001.
   printf '\n-- fg041d drill: a drifted trace\n' \
     >>"$prf_sb/proofs/fg041/generated/Vectors.lean"
   prf_drift_exit=0
@@ -290,16 +297,29 @@ else
   printf '%s\n' "$prf_drift_out" >"$(fge_artifact_path fg041-registry-drift-drill.log)"
   fge_field registry_drift_drill_exit "$prf_drift_exit"
   fge_assert_ne fg041-demotes-on-drifted-trace 0 "$prf_drift_exit" \
-    'a drifted trace must demote the claim that rests on it'
+    'a drifted trace must demote the claims that rest on it'
   fge_assert_contains fg041-drift-demotes-the-refinement-row "$prf_drift_out" 'CLM-004' \
     'the row that took refinement evidence is the one that loses its binding'
   fge_assert_contains fg041-drift-demotes-terminal-uniqueness "$prf_drift_out" 'CLM-002' \
     'terminal uniqueness cites the replayed decisions and must demote on drift'
-  fge_assert_not_contains fg041-drift-spares-atomic-visibility "$prf_drift_out" 'CLM-003' \
-    'the separate atomic visibility theorem retains its original inputs'
+  fge_assert_contains fg041-drift-demotes-atomic-visibility "$prf_drift_out" 'CLM-003' \
+    'atomic visibility cites ref_forge_atomic_visibility vectors and must demote on drift'
   fge_assert_not_contains fg041-drift-spares-crash-retry "$prf_drift_out" 'CLM-005' \
-    'the separate crash and lost-response theorem retains its original inputs'
+    'crash/lostResponse row does not bind reference-only Vectors.lean'
   cp "$PRF_REPO/proofs/fg041/generated/Vectors.lean" "$prf_sb/proofs/fg041/generated/"
+
+  printf '\n-- fg041 hist04/hist05 drill: drifted Refinement.lean\n' \
+    >>"$prf_sb/proofs/fg041/Refinement.lean"
+  prf_ref_drift_exit=0
+  prf_ref_drift_out=$(prf_check_sandbox) || prf_ref_drift_exit=$?
+  printf '%s\n' "$prf_ref_drift_out" >"$(fge_artifact_path fg041-registry-refinement-drift.log)"
+  fge_assert_ne fg041-refinement-drift-demotes 0 "$prf_ref_drift_exit" \
+    'drifting Refinement.lean must demote CLM-002..CLM-005'
+  fge_assert_contains fg041-refinement-drift-clm005 "$prf_ref_drift_out" 'CLM-005' \
+    'CLM-005 binds Refinement.lean and must demote on drift'
+  fge_assert_not_contains fg041-refinement-drift-spares-clm001 "$prf_ref_drift_out" 'CLM-001' \
+    'CLM-001 does not bind Refinement.lean'
+  cp "$PRF_REPO/proofs/fg041/Refinement.lean" "$prf_sb/proofs/fg041/"
 
   # Axis four (x2mv.4.67): attempting to append a new claims row that crosses
   # the model-to-Rust boundary (CLAIM-002 backed only by CLAIM-003 bounded
@@ -374,13 +394,15 @@ else
     'specified proof bridge is not executable' \
     'a caller can distinguish a missing reference bridge from a Lean toolchain refusal'
 
-  # Generated coverage inventory freshness gate (x2mv.4.67).
+  # Generated coverage inventory freshness + mechanical orphan-bead gate
+  # (x2mv.4.67, frankengit-lean-proof-bridge-hist04-hist05-l2ft).
   prf_inv_log=$(fge_artifact_path fg041-inventory-check.log)
   prf_inv_exit=0
   "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
-    "$PRF_REPO/proofs/fg041/generated" >"$prf_inv_log" 2>&1 || prf_inv_exit=$?
+    "$PRF_REPO/proofs/fg041/generated" --beads "$PRF_REPO/.beads/issues.jsonl" \
+    >"$prf_inv_log" 2>&1 || prf_inv_exit=$?
   fge_assert_eq fg041-coverage-inventory-current 0 "$prf_inv_exit" \
-    'generated COVERAGE_INVENTORY.md matches live corpus and authority-diff census'
+    'generated COVERAGE_INVENTORY.md matches live corpus/authority-diff census and cites zero orphaned beads'
 
   prf_stale_inv=$(fge_tempdir fg041-stale-inventory)
   cp "$PRF_REPO/proofs/fg041/generated/COVERAGE_INVENTORY.md" "$prf_stale_inv/"
@@ -388,14 +410,32 @@ else
   prf_stale_inv_log=$(fge_artifact_path fg041-stale-inventory.log)
   prf_stale_inv_exit=0
   "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
-    "$prf_stale_inv" >"$prf_stale_inv_log" 2>&1 || prf_stale_inv_exit=$?
+    "$prf_stale_inv" --beads "$PRF_REPO/.beads/issues.jsonl" \
+    >"$prf_stale_inv_log" 2>&1 || prf_stale_inv_exit=$?
   fge_assert_eq fg041-stale-inventory-refused 1 "$prf_stale_inv_exit" \
     'check-inventory must reject a stale inventory copy'
   fge_assert_contains fg041-stale-inventory-reason "$(cat "$prf_stale_inv_log")" 'Stale' \
     'stale inventory refusal identifies drift'
 
+  # Planted orphan-bead negative: a planned-* row citing a closed bead MUST fail closed.
+  prf_orphan_beads="$prf_stale_inv/planted-closed-beads.jsonl"
+  printf '{"id":"frankengit-3wzm","title":"planted closed owner","status":"closed"}\n' \
+    >"$prf_orphan_beads"
+  prf_orphan_log=$(fge_artifact_path fg041-orphan-bead-negative.log)
+  prf_orphan_exit=0
+  "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
+    "$PRF_REPO/proofs/fg041/generated" --beads "$prf_orphan_beads" \
+    >"$prf_orphan_log" 2>&1 || prf_orphan_exit=$?
+  fge_assert_eq fg041-orphan-bead-refused 1 "$prf_orphan_exit" \
+    'check-inventory must fail closed when a planned-* row cites a closed bead'
+  fge_assert_contains fg041-orphan-bead-reason "$(cat "$prf_orphan_log")" 'OrphanOwnerBeads' \
+    'orphan-bead refusal emits typed OrphanOwnerBeads diagnostic'
+  fge_assert_contains fg041-orphan-bead-names-id "$(cat "$prf_orphan_log")" 'frankengit-3wzm' \
+    'orphan-bead refusal names the closed owner bead'
+
   # Live Rust fgit-authority differential check through Lean 4 Refinement.lean
-  # plus planted-divergence failure controls (x2mv.4.67).
+  # covering HIST-03, HIST-04 (crash/lostResponse), and HIST-05 (coupled
+  # SHA-1/SHA-256 ref+forge+policy_epoch) plus all 4 planted-divergence controls.
   prf_auth_work=$(fge_tempdir fg041-authority-diff)
   cp "$PRF_REPO/proofs/fg041/OrderedResidue.lean" "$PRF_REPO/proofs/fg041/Refinement.lean" \
     "$prf_auth_work/"
@@ -415,9 +455,14 @@ else
   ) >"$prf_auth_log" 2>&1 || prf_auth_exit=$?
   fge_field authority_diff_lean_exit "$prf_auth_exit"
   fge_assert_eq fg041-authority-diff-refinement 0 "$prf_auth_exit" \
-    'Lean kernel Refinement.lean accepts live Rust fgit-authority interrupted-publication and CAS-retry histories'
+    'Lean kernel Refinement.lean accepts live Rust fgit-authority HIST-03, HIST-04, and HIST-05 histories'
 
-  for prf_div in interrupted-advances-gen retry-flips-outcome; do
+  for prf_div in \
+    interrupted-advances-gen \
+    retry-flips-outcome \
+    lost-response-fabricates-duplicate-decision \
+    split-ref-without-forge-event
+  do
     "$FGIT_PROOF_BRIDGE_BIN" authority-diff --planted-divergence "$prf_div" >"$prf_auth_work/Vectors.lean"
     prf_div_vec_log=$(fge_artifact_path "fg041-authority-diff-planted-${prf_div}-vectors.log")
     prf_div_vec_exit=0
@@ -439,6 +484,14 @@ else
       "$(cat "$prf_div_log")" 'decide' \
       "planted divergence ${prf_div} must fail inside kernel decide"
   done
+
+  # Deterministic single-command replay receipt with exact artifact digests.
+  fge_field lean_toolchain "$prf_lean_tc"
+  fge_field ordered_residue_sha256 "$(fge_digest_file "$PRF_REPO/proofs/fg041/OrderedResidue.lean")"
+  fge_field refinement_sha256 "$(fge_digest_file "$PRF_REPO/proofs/fg041/Refinement.lean")"
+  fge_field vectors_sha256 "$(fge_digest_file "$PRF_REPO/proofs/fg041/generated/Vectors.lean")"
+  fge_field inventory_sha256 "$(fge_digest_file "$PRF_REPO/proofs/fg041/generated/COVERAGE_INVENTORY.md")"
+  fge_field replay_command "FGIT_PROOF_BRIDGE_BIN=$FGIT_PROOF_BRIDGE_BIN bash proofs/fg041/check.sh"
 fi
 
 fge_phase teardown

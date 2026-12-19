@@ -87,21 +87,26 @@ inductive Op where
   | sealRequest (target : Nat)
   | decide (target : Nat) (committed : Bool)
   | retry (target : Nat) (committed : Bool)
+  | crash
+  | lostResponse
   | publish (predecessor : Nat) (generation : Nat)
       (refEffects : List Nat := []) (forgeEffects : List Nat := [])
+      (policyEpoch : Nat := 1) (coupledForgeRequired : Bool := false)
   | interruptedPublication (predecessor : Nat) (generation : Nat)
   deriving Repr
 
-/-- One concrete step's projection, paired with the generation and both sequence
-positions recorded by the reference head. `ops` is empty for a stuttering step, and can
-hold several operations: a won compare-and-swap both advances the head and makes
-every capsule in its batch terminal. -/
+/-- One concrete step's projection, paired with the generation, sequence
+positions, and pinned policy epoch recorded by the authority head. `ops` is
+empty for a stuttering step, and can hold several operations: a won
+compare-and-swap both advances the head and makes every capsule in its batch
+terminal. -/
 structure Step where
   concreteIndex : Nat
   ops : List Op
   generationAfter : Nat
   decisionSequenceAfter : Nat
   repositorySequenceAfter : Nat
+  policyEpochAfter : Nat := 1
   deriving Repr
 
 /-- One projected history. -/
@@ -148,11 +153,12 @@ structure Trace where
                 .join(", ");
             let _ = write!(
                 out,
-                "{{ concreteIndex := {}, ops := [{ops}], generationAfter := {}, decisionSequenceAfter := {}, repositorySequenceAfter := {} }}",
+                "{{ concreteIndex := {}, ops := [{ops}], generationAfter := {}, decisionSequenceAfter := {}, repositorySequenceAfter := {}, policyEpochAfter := {} }}",
                 step.concrete_index,
                 step.generation_after,
                 step.decision_sequence_after,
-                step.repository_sequence_after
+                step.repository_sequence_after,
+                step.policy_epoch_after
             );
         }
         out.push_str("\n    ]\n  }\n");
@@ -187,13 +193,17 @@ fn render_op(op: &AbstractOp) -> String {
             "Op.retry {target} {}",
             matches!(outcome, crate::project::AbstractOutcome::Committed)
         ),
+        AbstractOp::Crash => "Op.crash".to_owned(),
+        AbstractOp::LostResponse => "Op.lostResponse".to_owned(),
         AbstractOp::Publish {
             predecessor,
             generation,
             ref_effects,
             forge_effects,
+            policy_epoch,
+            coupled_forge_required,
         } => format!(
-            "Op.publish {predecessor} {generation} [{}] [{}]",
+            "Op.publish {predecessor} {generation} [{}] [{}] {policy_epoch} {coupled_forge_required}",
             nat_list(ref_effects),
             nat_list(forge_effects),
         ),

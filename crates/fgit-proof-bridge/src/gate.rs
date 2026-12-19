@@ -41,6 +41,14 @@ pub enum BridgeRefusal {
         /// What the filesystem said.
         message: String,
     },
+    /// One or more `planned-*` rows in `COVERAGE_CATALOG` cited a missing,
+    /// `closed`, or `tombstone` owner bead in `.beads/issues.jsonl`.
+    OrphanOwnerBeads {
+        /// Path to the beads issue log that was checked.
+        beads_path: PathBuf,
+        /// Human-readable descriptions of every orphaned citation.
+        violations: Vec<String>,
+    },
 }
 
 /// The first byte offset at which two renderings differ.

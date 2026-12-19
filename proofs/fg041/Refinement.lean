@@ -28,10 +28,12 @@ def rebase (genesis value : Nat) : Option Nat :=
   if genesis ≤ value then some (value - genesis) else none
 
 /-- Winning and interrupted publications use the same coordinate conversion. -/
-def toBatch (genesis predecessor generation : Nat) (refEffects forgeEffects : List Nat) :
+def toBatch (genesis predecessor generation : Nat)
+    (refEffects forgeEffects : List Nat) (policyEpoch : Nat) :
     Option Batch := do
-  return { predecessor := ← rebase genesis predecessor, generation := ← rebase genesis generation,
-           refEffects, forgeEffects }
+  return { predecessor := ← rebase genesis predecessor,
+           generation := ← rebase genesis generation,
+           refEffects, forgeEffects, policyEpoch }
 
 /-- A winning publication exposes new decisions in stream order. Check each
 target was sealed and undecided and that the model records the exported label. -/
@@ -46,13 +48,17 @@ def applyDecision (progress : State × Nat) : FgitBridge.Op → Option (State ×
   | _ => none
 
 /-- A retry observes an existing terminal. A fresh decision can only follow
-the winning publication that exposed it. Count new terminals and commits separately. -/
+the winning publication that exposed it. `crash` and `lostResponse` leave the
+visible authority state unchanged so recovery resolves strictly from recorded
+history. Coupled ref+forge batches must carry both effect vectors atomically. -/
 def applyStep (genesis : Nat) (state : State) (step : FgitBridge.Step) : Option (State × Nat × Nat) := do
   match step.ops with
   | [] => return (state, 0, 0)
-  | .publish predecessor generation refs forge :: decisions =>
-      let batch ← toBatch genesis predecessor generation refs forge
+  | .publish predecessor generation refs forge policyEpoch coupledForgeRequired :: decisions =>
+      let batch ← toBatch genesis predecessor generation refs forge policyEpoch
       guard (validSuccessor state batch)
+      if coupledForgeRequired then
+        guard (!refs.isEmpty && !forge.isEmpty)
       let (next, commits) ← decisions.foldlM applyDecision (apply (.publish batch) state, 0)
       return (next, decisions.length, commits)
   | [.retry target committed] =>
@@ -60,11 +66,16 @@ def applyStep (genesis : Nat) (state : State) (step : FgitBridge.Step) : Option 
       guard (state.outcomes target == some label)
       return (apply (.retry target label) state, 0, 0)
   | [.sealRequest target] => return (apply (.sealRequest target) state, 0, 0)
+  | [.crash] => return (apply .crash state, 0, 0)
+  | [.lostResponse] => return (apply .lostResponse state, 0, 0)
   | [.interruptedPublication predecessor generation] =>
-      return (apply (.interruptedPublication (← toBatch genesis predecessor generation [] [])) state, 0, 0)
+      return (apply (.interruptedPublication
+        (← toBatch genesis predecessor generation [] [] state.policyEpoch)) state, 0, 0)
   | _ => none
 
-/-- All three recorded head positions must match after each step, including stutters. -/
+/-- All four recorded head positions (generation, both sequences, and pinned
+policy epoch) must match after each step, including stutters, crashes, and
+lost responses. -/
 def checkSteps (genesis : Nat) (state : State) (decisionSequence repositorySequence : Nat) :
     List FgitBridge.Step → Bool
   | [] => true
@@ -75,7 +86,9 @@ def checkSteps (genesis : Nat) (state : State) (decisionSequence repositorySeque
           let sequence := decisionSequence + added
           let committed := repositorySequence + commits
           rebase genesis step.generationAfter == some next.generation &&
-            step.decisionSequenceAfter == sequence && step.repositorySequenceAfter == committed &&
+            step.decisionSequenceAfter == sequence &&
+            step.repositorySequenceAfter == committed &&
+            step.policyEpochAfter == next.policyEpoch &&
             checkSteps genesis next sequence committed rest
 
 /-- The empty genesis head has no terminal decisions. -/
@@ -83,28 +96,45 @@ def checkTrace (trace : FgitBridge.Trace) : Bool :=
   checkSteps trace.genesisGeneration initial 0 0 trace.steps
 
 example :
-    checkSteps 1 initial 0 0 [⟨0, [], 0, 0, 0⟩] = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.publish 0 2], 2, 0, 0⟩] = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.publish 2 3], 1, 0, 0⟩] = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.publish 1 3], 1, 0, 0⟩] = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.interruptedPublication 1 0], 1, 0, 0⟩] = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [], 1, 0, 0⟩] = true ∧
-    checkSteps 1 initial 0 0 [⟨0, [.publish 1 2], 2, 0, 0⟩] = true ∧
-    checkSteps 1 initial 0 0 [⟨0, [.interruptedPublication 1 2], 1, 0, 0⟩] = true := by decide
+    checkSteps 1 initial 0 0 [⟨0, [], 0, 0, 0, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.publish 0 2], 2, 0, 0, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.publish 2 3], 1, 0, 0, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.publish 1 3], 1, 0, 0, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.interruptedPublication 1 0], 1, 0, 0, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [], 1, 0, 0, 1⟩] = true ∧
+    checkSteps 1 initial 0 0 [⟨0, [.publish 1 2], 2, 0, 0, 1⟩] = true ∧
+    checkSteps 1 initial 0 0 [⟨0, [.interruptedPublication 1 2], 1, 0, 0, 1⟩] = true := by decide
 
 /-- A missing decision, a duplicate target, and an incorrect retry can all
 preserve generation. Only a valid publication may establish the recorded result. -/
 example :
-    let seals := [FgitBridge.Step.mk 0 [.sealRequest 0] 1 0 0, ⟨1, [.sealRequest 1], 1, 0, 0⟩]
-    let win := FgitBridge.Step.mk 2 [.publish 1 2, .decide 0 true, .decide 1 false] 2 2 1
-    checkSteps 1 initial 0 0 (seals ++ [win, ⟨3, [.retry 1 false], 2, 2, 1⟩]) = true ∧
-    checkSteps 1 initial 0 0 (seals ++ [win, ⟨3, [.retry 1 true], 2, 2, 1⟩]) = false ∧
-    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2], 2, 2, 1⟩]) = false ∧
-    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.decide 0 true], 1, 1, 1⟩]) = false ∧
-    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2, .decide 0 true, .decide 0 false], 2, 2, 1⟩]) = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.publish 1 2, .decide 0 true], 2, 1, 1⟩] = false ∧
-    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2, .decide 0 true, .decide 1 true], 2, 2, 1⟩]) = false ∧
-    checkSteps 1 initial 0 0 [⟨0, [.retry 0 false], 1, 0, 0⟩] = false := by decide
+    let seals := [FgitBridge.Step.mk 0 [.sealRequest 0] 1 0 0 1, ⟨1, [.sealRequest 1], 1, 0, 0, 1⟩]
+    let win := FgitBridge.Step.mk 2 [.publish 1 2, .decide 0 true, .decide 1 false] 2 2 1 1
+    checkSteps 1 initial 0 0 (seals ++ [win, ⟨3, [.retry 1 false], 2, 2, 1, 1⟩]) = true ∧
+    checkSteps 1 initial 0 0 (seals ++ [win, ⟨3, [.retry 1 true], 2, 2, 1, 1⟩]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2], 2, 2, 1, 1⟩]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.decide 0 true], 1, 1, 1, 1⟩]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2, .decide 0 true, .decide 0 false], 2, 2, 1, 1⟩]) = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.publish 1 2, .decide 0 true], 2, 1, 1, 1⟩] = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [⟨2, [.publish 1 2, .decide 0 true, .decide 1 true], 2, 2, 1, 1⟩]) = false ∧
+    checkSteps 1 initial 0 0 [⟨0, [.retry 0 false], 1, 0, 0, 1⟩] = false := by decide
+
+/-- HIST-04 & HIST-05 kernel guards: `crash` and `lostResponse` preserve state
+without fabricating decisions, coupled ref+forge publication requires both
+effect vectors in one atomic batch, and `policyEpoch` is pinned & monotone. -/
+example :
+    let seal0 := FgitBridge.Step.mk 0 [.sealRequest 0] 1 0 0 1
+    let coupledOk := FgitBridge.Step.mk 1 [.publish 1 2 [0] [0, 1] 2 true, .decide 0 true] 2 1 1 2
+    let coupledSplit := FgitBridge.Step.mk 1 [.publish 1 2 [0] [] 2 true, .decide 0 true] 2 1 1 2
+    let policyRollback := FgitBridge.Step.mk 2 [.publish 2 3 [0] [] 1 false] 3 1 1 1
+    let lostOk := FgitBridge.Step.mk 2 [.lostResponse] 2 1 1 2
+    let crashOk := FgitBridge.Step.mk 3 [.crash] 2 1 1 2
+    let retryOk := FgitBridge.Step.mk 4 [.retry 0 true] 2 1 1 2
+    let dupAfterLoss := FgitBridge.Step.mk 3 [.publish 2 3 [0] [] 2 false, .decide 0 true] 3 2 2 2
+    checkSteps 1 initial 0 0 [seal0, coupledOk, lostOk, crashOk, retryOk] = true ∧
+    checkSteps 1 initial 0 0 [seal0, coupledSplit] = false ∧
+    checkSteps 1 initial 0 0 [seal0, coupledOk, policyRollback] = false ∧
+    checkSteps 1 initial 0 0 [seal0, coupledOk, lostOk, dupAfterLoss] = false := by decide
 
 /-- Every exported history is a run of the model.
 

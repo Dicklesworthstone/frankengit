@@ -49,7 +49,8 @@ pub mod inventory;
 pub mod project;
 
 pub use authority_diff::{
-    AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
+    AuthorityDiffRefusal, ObservedAuthorityTransition, PlantedDivergence, plant_divergence,
+    project_observed_head_chain, record_authority_histories, record_crash_lost_response_histories,
     record_fault_injected_interrupted_publication, record_memory_authority_diff_suite,
     verify_against_ordered_residue, verify_persisted_authority_histories,
 };
@@ -57,10 +58,12 @@ pub use emit::{render, render_authority_diff};
 pub use gate::{ARTIFACT, BridgeRefusal, check, first_difference, write};
 pub use inventory::{
     COVERAGE_CATALOG, CoverageDisposition, HistoryCoverageClass, INVENTORY_ARTIFACT,
-    OperationCensus, check_inventory, render_inventory, write_inventory,
+    MAX_BEADS_JSONL_BYTES, OperationCensus, OrphanBeadCitation, check_inventory,
+    check_inventory_with_beads, check_planned_owner_beads, render_inventory, write_inventory,
 };
 pub use project::{
-    AbstractOp, AbstractOutcome, ProjectedStep, ProjectedTrace, ProjectionRefusal, project,
+    AbstractOp, AbstractOutcome, MAX_EFFECTS_PER_PUBLISH, MAX_OPS_PER_STEP, MAX_PROJECTED_STEPS,
+    MAX_TRACE_BYTES, ProjectedStep, ProjectedTrace, ProjectionRefusal, project,
 };
 
 use std::path::Path;
@@ -99,6 +102,17 @@ pub fn project_corpus(goldens: &Path) -> Result<Vec<ProjectedTrace>, CorpusRefus
 
     let mut projected = Vec::with_capacity(names.len());
     for (name, path) in names {
+        let meta = std::fs::metadata(&path).map_err(|error| CorpusRefusal::Unreadable {
+            message: error.to_string(),
+        })?;
+        let actual_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if actual_bytes > MAX_TRACE_BYTES {
+            return Err(CorpusRefusal::TraceTooLarge {
+                golden: name,
+                actual: actual_bytes,
+                limit: MAX_TRACE_BYTES,
+            });
+        }
         let bytes = std::fs::read(&path).map_err(|error| CorpusRefusal::Unreadable {
             message: error.to_string(),
         })?;
@@ -161,6 +175,15 @@ pub enum CorpusRefusal {
         step_index: usize,
         /// Whether the outcome, roots, or head differed.
         kind: fgit_reference::trace::DivergenceKind,
+    },
+    /// A golden file exceeded [`MAX_TRACE_BYTES`] before decoding.
+    TraceTooLarge {
+        /// Which golden.
+        golden: String,
+        /// Observed byte length.
+        actual: usize,
+        /// Configured ceiling.
+        limit: usize,
     },
     /// A faithfully replayed golden could not be projected.
     Unprojectable {

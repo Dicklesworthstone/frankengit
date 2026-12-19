@@ -1,12 +1,18 @@
-//! Machine-generated refinement-bridge coverage inventory (`x2mv.4.67`).
+//! Machine-generated refinement-bridge coverage inventory (`x2mv.4.67`,
+//! `frankengit-lean-proof-bridge-hist04-hist05-l2ft`).
 //!
 //! Replaces hand-written prose ("uncovered histories") with a deterministic,
 //! staleness-checked Markdown inventory generated directly by
 //! `fgit-proof-bridge-gen inventory` from the live reference corpus census,
 //! live Rust `fgit-authority` differential suite, and the typed boundary
 //! catalog below.
+//!
+//! `check_inventory_with_beads` additionally cross-checks every `planned-*`
+//! row against `.beads/issues.jsonl` and fails closed if any planned owner bead
+//! is `closed`, `tombstone`, or missing.
 
 use core::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -15,6 +21,9 @@ use crate::project::{AbstractOp, ProjectedTrace};
 
 /// Generated inventory file name relative to `proofs/fg041/generated`.
 pub const INVENTORY_ARTIFACT: &str = "COVERAGE_INVENTORY.md";
+
+/// Hard ceiling on `.beads/issues.jsonl` bytes read during orphan-bead checking.
+pub const MAX_BEADS_JSONL_BYTES: usize = 64 * 1024 * 1024;
 
 /// How one ordered-residue history class is disposed of at the proof boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +54,13 @@ impl CoverageDisposition {
             Self::NegativeEvidenceBoundary => "negative-evidence-boundary",
         }
     }
+
+    /// True when this row represents planned (not yet closed) future work that
+    /// MUST cite at least one live non-closed owner bead in `.beads/issues.jsonl`.
+    #[must_use]
+    pub const fn is_planned(self) -> bool {
+        matches!(self, Self::PlannedDifferential | Self::PlannedDischarge)
+    }
 }
 
 /// One row of the refinement-bridge coverage catalog.
@@ -56,6 +72,9 @@ pub struct HistoryCoverageClass {
     pub name: &'static str,
     /// Disposition across the proof/differential/negative-evidence boundary.
     pub disposition: CoverageDisposition,
+    /// Active owner bead IDs for `planned-*` rows (checked mechanically against
+    /// `.beads/issues.jsonl` so closed/tombstone/missing owners fail closed).
+    pub planned_owner_beads: &'static [&'static str],
     /// Existing Lean theorem or exact new theorem needed.
     pub lean_theorem: &'static str,
     /// Rust production or reference path bound to this history class.
@@ -73,6 +92,7 @@ pub const COVERAGE_CATALOG: &[HistoryCoverageClass] = &[
         id: "HIST-01",
         name: "Reference-model golden corpus (seal, decide, retry, publish, interrupted, ref+forge atomic)",
         disposition: CoverageDisposition::CoveredReferenceAndDpor,
+        planned_owner_beads: &[],
         lean_theorem: "terminal_outcome_is_unique, accepted_publish_is_continuous, head_chain_is_continuous_and_monotone, ref_and_forge_visibility_is_atomic, interrupted_publication_is_anti_rollback",
         rust_path: "crates/fgit-reference/tests/goldens/*.fgtrace -> crates/fgit-proof-bridge/src/project.rs",
         gate: "bash proofs/fg041/check.sh (proofs/fg041/Refinement.lean)",
@@ -82,6 +102,7 @@ pub const COVERAGE_CATALOG: &[HistoryCoverageClass] = &[
         id: "HIST-02",
         name: "Competing two-writer DPOR CAS schedules (disjoint refs and shared-ref conflict)",
         disposition: CoverageDisposition::CoveredReferenceAndDpor,
+        planned_owner_beads: &[],
         lean_theorem: "accepted_publish_is_continuous, interrupted_publication_is_anti_rollback, DporRace.both_sealed_writers_win_once",
         rust_path: "crates/fgit-proof-bridge/src/bin/fgit-proof-bridge-gen/race.rs + fgit-lab Dpor",
         gate: "bash proofs/fg041/check.sh --dpor (proofs/fg041/DporRace.lean)",
@@ -91,6 +112,7 @@ pub const COVERAGE_CATALOG: &[HistoryCoverageClass] = &[
         id: "HIST-03",
         name: "Live Rust AuthorityStore interrupted publication and CAS loser retry (disjoint + shared-ref refusal + fault-injected LoseRequest)",
         disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
         lean_theorem: "interrupted_publication_is_anti_rollback, accepted_publish_is_continuous, terminal_outcome_is_unique",
         rust_path: "crates/fgit-authority/src/outcome.rs::publish_decisions + crates/fgit-authority/src/seal.rs::seal_request + crates/fgit-authority-fsqlite/src/lib.rs::FsqliteAuthorityStore",
         gate: "fgit-proof-bridge-gen authority-diff -> Lean Refinement.lean + crates/fgit-authority-fsqlite/tests/lean_differential.rs (with planted-divergence failure controls)",
@@ -98,59 +120,86 @@ pub const COVERAGE_CATALOG: &[HistoryCoverageClass] = &[
     },
     HistoryCoverageClass {
         id: "HIST-04",
-        name: "Explicit crash and lostResponse RPC ambiguity recovery (ambiguous CAS after commit vs before commit)",
-        disposition: CoverageDisposition::PlannedDifferential,
-        lean_theorem: "crash_retry_does_not_lose_or_fabricate_decision (boundary axiom: crash_retry_history_is_observed)",
-        rust_path: "crates/fgit-authority/src/contract.rs::resolve_ambiguous_cas + crates/fgit-authority/src/outcome.rs::resolve_outcome + crates/fgit-authority-fsqlite/tests/fault_conformance.rs",
-        gate: "Planned: extend Refinement.lean applyStep with explicit Op.crash / Op.lostResponse projection from FaultKind::LoseResponse histories",
-        non_claim: "Currently exercised by AF-01..AF-08 fault conformance in Rust, not yet projected as Op.crash/Op.lostResponse in Refinement.lean (census counts = 0).",
+        name: "Explicit crash and lostResponse RPC ambiguity recovery (ambiguous CAS commit-before-loss vs loss-before-commit + reopen)",
+        disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
+        lean_theorem: "crash_retry_does_not_lose_or_fabricate_decision, terminal_outcome_is_unique, interrupted_publication_is_anti_rollback (boundary axiom: crash_retry_history_is_observed)",
+        rust_path: "crates/fgit-authority/src/contract.rs::resolve_ambiguous_cas + crates/fgit-authority/src/outcome.rs::resolve_outcome + crates/fgit-authority-fsqlite/tests/lean_differential.rs",
+        gate: "fgit-proof-bridge-gen authority-diff (Op.crash + Op.lostResponse) -> Lean Refinement.lean + crates/fgit-authority-fsqlite/tests/lean_differential.rs (with planted lost-response-fabricates-duplicate-decision control)",
+        non_claim: "Bounded differential check over scripted store-boundary LoseResponse/LoseRequest and close+reopen histories; does not prove OS crash or WAL fsync durability.",
     },
     HistoryCoverageClass {
         id: "HIST-05",
-        name: "Full OneNode / fgit-admission receive-pack + merge + policy-snapshot coupled ref/forge publication",
-        disposition: CoverageDisposition::PlannedDifferential,
-        lean_theorem: "ref_and_forge_visibility_is_atomic + new policy_epoch_pinned_per_attempt theorem",
-        rust_path: "crates/fgit-admission/src/lib.rs + crates/fgit-node/src/treefs_workspace/native_merge.rs",
-        gate: "Planned: deterministic simulation differential lane under frankengit-root-doctrine-x2mv.4.47 (fgit-lab PCT + OneNode)",
-        non_claim: "Admission currently verifies ref/forge atomicity via Rust integration tests; Lean projection of live OneNode policy-gated batches is not yet wired.",
+        name: "Coupled ref+forge publication with pinned monotone policy_epoch across SHA-1 and SHA-256 authority batches",
+        disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
+        lean_theorem: "ref_and_forge_visibility_is_atomic, accepted_publish_is_continuous, policy_epoch_pinned_per_attempt, head_policy_epoch_is_monotone",
+        rust_path: "crates/fgit-proof-bridge/src/authority_diff.rs::project_observed_head_chain + crates/fgit-authority/src/outcome.rs::publish_decisions + crates/fgit-authority-fsqlite/tests/lean_differential.rs",
+        gate: "fgit-proof-bridge-gen authority-diff (SHA-1 & SHA-256 coupled ref+forge+policy_epoch) -> Lean Refinement.lean + crates/fgit-authority-fsqlite/tests/lean_differential.rs (with planted split-ref-without-forge-event control)",
+        non_claim: "Bounded differential check over finite coupled SHA-1/SHA-256 batches and pinned policy_epoch transitions; does not prove general implementation refinement across all admission paths.",
     },
     HistoryCoverageClass {
         id: "HIST-06",
         name: "Cross-session flat combiner and multi-transaction group publication under head contention",
         disposition: CoverageDisposition::PlannedDifferential,
+        planned_owner_beads: &["frankengit-3wzm"],
         lean_theorem: "terminal_outcome_is_unique, accepted_publish_is_continuous + new deterministic_tie_break_preserves_serial_equivalence theorem",
-        rust_path: "crates/fgit-txn/src/combiner/mod.rs + crates/fgit-txn/src/lanes/mod.rs (tracked in frankengit-root-doctrine-x2mv.4.9)",
-        gate: "Planned: randomized differential equivalence vs serial single-decision oracle under x2mv.4.9",
+        rust_path: "crates/fgit-txn/src/combiner/mod.rs + crates/fgit-txn/src/lanes/mod.rs",
+        gate: "Planned (frankengit-3wzm): randomized differential equivalence vs serial single-decision oracle once flat combiner is wired in production admission",
         non_claim: "Multi-session combiner is not yet wired into production admission (single-writer gate baseline recorded in NEG-040).",
     },
     HistoryCoverageClass {
         id: "HIST-07",
         name: "WAL checkpoint durability (PublicationEpoch::Durable) and power-loss / SIGKILL crash recovery",
         disposition: CoverageDisposition::PlannedDischarge,
+        planned_owner_beads: &["frankengit-3wzm"],
         lean_theorem: "New durable_epoch_survives_process_crash theorem (discharging publication_epochs_preserve_authenticated_head beyond Staged/Visible)",
         rust_path: "crates/fgit-authority-fsqlite/src/lib.rs + crates/fgit-authority-fsqlite/tests/publication_epochs.rs",
-        gate: "Empirical: publication_epochs.rs witnesses Staged->Visible only; WAL durability remains outside OrderedResidue.lean",
+        gate: "Planned (frankengit-3wzm): empirical publication_epochs.rs witnesses Staged->Visible only; WAL durability remains outside OrderedResidue.lean",
         non_claim: "OrderedResidue.lean models Visible authority-head transitions only and makes zero claim about OS/fsync durability.",
     },
     HistoryCoverageClass {
         id: "HIST-08",
         name: "GC root revalidation and quarantine repair racing with live authority publication",
         disposition: CoverageDisposition::PlannedDischarge,
+        planned_owner_beads: &["frankengit-3wzm"],
         lean_theorem: "New retention_revalidation_forbids_live_object_reclaim theorem",
         rust_path: "crates/fgit-node/src/storage_maintenance/gc.rs + crates/fgit-repair/src/lib.rs",
-        gate: "Empirical: crates/fgit-node/tests/storage_maintenance.rs concurrent-push race and RaptorQ stale-authority refusal tests",
+        gate: "Planned (frankengit-3wzm): empirical crates/fgit-node/tests/storage_maintenance.rs concurrent-push race and RaptorQ stale-authority refusal tests",
         non_claim: "Object-fabric retention and RaptorQ repair live outside the ordered-residue state machine.",
     },
     HistoryCoverageClass {
         id: "HIST-09",
         name: "Unbounded / arbitrary-length histories and multi-cell / multi-region replication",
         disposition: CoverageDisposition::NegativeEvidenceBoundary,
+        planned_owner_beads: &[],
         lean_theorem: "Out of scope for finite kernel `decide` vector replay; requires inductive refinement proof over Rust semantics",
         rust_path: "crates/fgit-node/src/lib.rs + future distributed authority backends (FG-036b)",
         gate: "Recorded boundary limit: claims registry rows CLM-002..CLM-005 remain CLAIM-002 contained Lean model only; fgit-registry-check refuses unbacked promotion",
         non_claim: "No finite differential corpus can certify all unbounded histories or multi-region replication; no claim row may cross this boundary without matching proof evidence.",
     },
 ];
+
+/// One mechanical orphan-bead violation detected on a `planned-*` catalog row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrphanBeadCitation {
+    /// History class ID (e.g. `HIST-05`).
+    pub history_id: String,
+    /// Offending bead ID, or `<missing>` if a `planned-*` row declared none.
+    pub bead_id: String,
+    /// Exact observed status (`closed`, `tombstone`, `missing`, or `undeclared`).
+    pub observed_status: String,
+}
+
+impl core::fmt::Display for OrphanBeadCitation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{}: planned owner bead `{}` is {}",
+            self.history_id, self.bead_id, self.observed_status
+        )
+    }
+}
 
 /// Live machine-counted operation census across one slice of projected traces.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -173,9 +222,9 @@ pub struct OperationCensus {
     pub ref_effect_publications: usize,
     /// Publications carrying non-empty forge effects.
     pub forge_effect_publications: usize,
-    /// `Operation.crash` steps projected (always 0 in current bridge).
+    /// `Operation.crash` steps projected.
     pub crashes: usize,
-    /// `Operation.lostResponse` steps projected (always 0 in current bridge).
+    /// `Operation.lostResponse` steps projected.
     pub lost_responses: usize,
 }
 
@@ -195,6 +244,8 @@ impl OperationCensus {
                         AbstractOp::SealRequest { .. } => census.seal_requests += 1,
                         AbstractOp::Decide { .. } => census.decides += 1,
                         AbstractOp::Retry { .. } => census.retries += 1,
+                        AbstractOp::Crash => census.crashes += 1,
+                        AbstractOp::LostResponse => census.lost_responses += 1,
                         AbstractOp::Publish {
                             ref_effects,
                             forge_effects,
@@ -238,11 +289,12 @@ pub fn render_inventory(
          Check freshness with `fgit-proof-bridge-gen check-inventory`. -->\n\n\
          # FG-041 Refinement-Bridge Coverage Inventory\n\n\
          This inventory is generated by `fgit-proof-bridge` rather than maintained\n\
-         as hand-written prose (`frankengit-root-doctrine-x2mv.4.67`). It records\n\
+         as hand-written prose (`frankengit-root-doctrine-x2mv.4.67`,\n\
+         `frankengit-lean-proof-bridge-hist04-hist05-l2ft`). It records\n\
          every ordered-residue history class covered by the Lean refinement bridge,\n\
          every class closed differentially against production Rust authority code,\n\
          and every uncovered class with the Lean theorem needed, the Rust path\n\
-         bound, and its explicit disposition.\n\n\
+         bound, its active owner bead, and its explicit disposition.\n\n\
          ## Machine-counted operation census\n\n\
          | Suite | Traces | Steps | `sealRequest` | `decide` | `retry` | `publish` | `interruptedPublication` | Ref-effect pubs | Forge-effect pubs | `crash` | `lostResponse` |\n\
          |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
@@ -392,4 +444,405 @@ pub fn check_inventory(directory: &Path, rendered: &str) -> Result<usize, Bridge
     first_difference(&committed, rendered).map_or(Ok(committed.len()), |offset| {
         Err(BridgeRefusal::Stale { path, offset })
     })
+}
+
+/// Checks both `COVERAGE_INVENTORY.md` freshness AND that every `planned-*`
+/// row in [`COVERAGE_CATALOG`] cites only live, non-closed, non-tombstone
+/// beads present in `beads_jsonl_path`.
+///
+/// # Errors
+///
+/// Returns [`BridgeRefusal`] if the inventory is missing/stale, if
+/// `beads_jsonl_path` cannot be read or exceeds [`MAX_BEADS_JSONL_BYTES`], or
+/// if any `planned-*` row cites an orphaned bead.
+pub fn check_inventory_with_beads(
+    directory: &Path,
+    rendered: &str,
+    beads_jsonl_path: &Path,
+) -> Result<usize, BridgeRefusal> {
+    let bytes = check_inventory(directory, rendered)?;
+    let violations = check_planned_owner_beads(COVERAGE_CATALOG, beads_jsonl_path)?;
+    if !violations.is_empty() {
+        return Err(BridgeRefusal::OrphanOwnerBeads {
+            beads_path: beads_jsonl_path.to_path_buf(),
+            violations: violations.into_iter().map(|v| v.to_string()).collect(),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Cross-checks every `planned-*` row in `catalog` against `beads_jsonl_path`.
+///
+/// Fails closed if a `planned-*` row declares no `planned_owner_beads`, or if
+/// any declared owner bead OR any `frankengit-*` bead ID cited in its `gate`
+/// or `rust_path` text is missing, `closed`, or `tombstone` in
+/// `beads_jsonl_path`.
+///
+/// # Errors
+///
+/// Returns [`BridgeRefusal::Unreadable`] if `beads_jsonl_path` is unreadable
+/// or exceeds [`MAX_BEADS_JSONL_BYTES`].
+pub fn check_planned_owner_beads(
+    catalog: &[HistoryCoverageClass],
+    beads_jsonl_path: &Path,
+) -> Result<Vec<OrphanBeadCitation>, BridgeRefusal> {
+    let statuses = load_beads_statuses(beads_jsonl_path)?;
+    let mut violations = Vec::new();
+    for row in catalog {
+        if !row.disposition.is_planned() {
+            continue;
+        }
+        let mut cited: BTreeSet<String> = row
+            .planned_owner_beads
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        for text in [row.gate, row.rust_path] {
+            for id in extract_frankengit_bead_ids(text) {
+                cited.insert(id);
+            }
+        }
+        if row.planned_owner_beads.is_empty() {
+            violations.push(OrphanBeadCitation {
+                history_id: row.id.to_owned(),
+                bead_id: "<none>".to_owned(),
+                observed_status: "undeclared".to_owned(),
+            });
+        }
+        for bead_id in cited {
+            match statuses.get(&bead_id).map(String::as_str) {
+                None => violations.push(OrphanBeadCitation {
+                    history_id: row.id.to_owned(),
+                    bead_id,
+                    observed_status: "missing".to_owned(),
+                }),
+                Some("closed") => violations.push(OrphanBeadCitation {
+                    history_id: row.id.to_owned(),
+                    bead_id,
+                    observed_status: "closed".to_owned(),
+                }),
+                Some("tombstone") => violations.push(OrphanBeadCitation {
+                    history_id: row.id.to_owned(),
+                    bead_id,
+                    observed_status: "tombstone".to_owned(),
+                }),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(violations)
+}
+
+fn load_beads_statuses(path: &Path) -> Result<BTreeMap<String, String>, BridgeRefusal> {
+    let meta = fs::metadata(path).map_err(|error| BridgeRefusal::Unreadable {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let actual = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if actual > MAX_BEADS_JSONL_BYTES {
+        return Err(BridgeRefusal::Unreadable {
+            path: path.to_path_buf(),
+            message: format!(
+                "beads jsonl size {actual} exceeds MAX_BEADS_JSONL_BYTES ({MAX_BEADS_JSONL_BYTES})"
+            ),
+        });
+    }
+    let text = fs::read_to_string(path).map_err(|error| BridgeRefusal::Unreadable {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let mut statuses = BTreeMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((id, status)) = extract_top_level_id_and_status(trimmed) else {
+            return Err(BridgeRefusal::Unreadable {
+                path: path.to_path_buf(),
+                message: format!(
+                    "malformed beads jsonl record at line {}: missing top-level id/status",
+                    idx + 1
+                ),
+            });
+        };
+        statuses.insert(id, status);
+    }
+    Ok(statuses)
+}
+
+fn extract_frankengit_bead_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let needle = b"frankengit-";
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-'))
+        {
+            let mut end = i + needle.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'.')
+            {
+                end += 1;
+            }
+            while end > i + needle.len() && (bytes[end - 1] == b'.' || bytes[end - 1] == b'-') {
+                end -= 1;
+            }
+            if end > i + needle.len() {
+                out.push(text[i..end].to_owned());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Zero-dependency top-level JSON object scanner extracting ONLY top-level
+/// `"id"` and `"status"` string fields (ignoring nested objects, arrays, and
+/// escaped strings inside descriptions/comments).
+fn extract_top_level_id_and_status(line: &str) -> Option<(String, String)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i += 1;
+    let mut id = None;
+    let mut status = None;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied()? {
+            b'}' => break,
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                let (key, next) = parse_json_string(bytes, i)?;
+                i = next;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if bytes.get(i).copied() != Some(b':') {
+                    return None;
+                }
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if (key == "id" || key == "status") && bytes.get(i).copied() == Some(b'"') {
+                    let (val, next) = parse_json_string(bytes, i)?;
+                    i = next;
+                    if key == "id" {
+                        id = Some(val);
+                    } else {
+                        status = Some(val);
+                    }
+                    if id.is_some() && status.is_some() {
+                        return Some((id?, status?));
+                    }
+                } else {
+                    i = skip_json_value(bytes, i)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((id?, status?))
+}
+
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    if i + 4 >= bytes.len() {
+                        return None;
+                    }
+                    let hex = core::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                    i += 4;
+                }
+                _ => return None,
+            }
+            i += 1;
+        } else {
+            let rest = core::str::from_utf8(&bytes[i..]).ok()?;
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    match *bytes.get(i)? {
+        b'"' => {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i = i.checked_add(2)?,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if b == b'\\' {
+                        i = i.checked_add(2)?;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                i += 1;
+            }
+            if i == start { None } else { Some(i) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_bead_gate_rejects_closed_tombstone_missing_and_ignores_nested_strings() {
+        let dir = std::env::temp_dir().join(format!(
+            "fgit-proof-bridge-orphan-beads-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let jsonl = dir.join("issues.jsonl");
+        fs::write(
+            &jsonl,
+            concat!(
+                "{\"id\":\"frankengit-open-1\",\"description\":\"contains \\\"status\\\":\\\"closed\\\" in body\",\"status\":\"open\"}\n",
+                "{\"id\":\"frankengit-closed-1\",\"title\":\"old\",\"status\":\"closed\"}\n",
+                "{\"id\":\"frankengit-tomb-1\",\"title\":\"dead\",\"status\":\"tombstone\"}\n",
+            ),
+        )
+        .expect("write jsonl");
+
+        let ok_catalog = [HistoryCoverageClass {
+            id: "HIST-TEST-OK",
+            name: "live planned row",
+            disposition: CoverageDisposition::PlannedDifferential,
+            planned_owner_beads: &["frankengit-open-1"],
+            lean_theorem: "t",
+            rust_path: "r",
+            gate: "Planned (frankengit-open-1)",
+            non_claim: "n",
+        }];
+        assert_eq!(
+            check_planned_owner_beads(&ok_catalog, &jsonl).expect("check ok"),
+            Vec::new()
+        );
+
+        let bad_catalog = [
+            HistoryCoverageClass {
+                id: "HIST-CLOSED",
+                name: "closed owner",
+                disposition: CoverageDisposition::PlannedDifferential,
+                planned_owner_beads: &["frankengit-closed-1"],
+                lean_theorem: "t",
+                rust_path: "r",
+                gate: "Planned (frankengit-closed-1)",
+                non_claim: "n",
+            },
+            HistoryCoverageClass {
+                id: "HIST-TOMB",
+                name: "tombstone owner",
+                disposition: CoverageDisposition::PlannedDischarge,
+                planned_owner_beads: &["frankengit-tomb-1"],
+                lean_theorem: "t",
+                rust_path: "r",
+                gate: "Planned",
+                non_claim: "n",
+            },
+            HistoryCoverageClass {
+                id: "HIST-MISSING",
+                name: "missing owner in text",
+                disposition: CoverageDisposition::PlannedDifferential,
+                planned_owner_beads: &["frankengit-open-1"],
+                lean_theorem: "t",
+                rust_path: "r",
+                gate: "Planned under frankengit-does-not-exist",
+                non_claim: "n",
+            },
+        ];
+        let violations = check_planned_owner_beads(&bad_catalog, &jsonl).expect("check bad");
+        assert_eq!(violations.len(), 3);
+        assert!(violations.iter().any(|v| v.history_id == "HIST-CLOSED" && v.observed_status == "closed"));
+        assert!(violations.iter().any(|v| v.history_id == "HIST-TOMB" && v.observed_status == "tombstone"));
+        assert!(violations.iter().any(|v| v.history_id == "HIST-MISSING" && v.observed_status == "missing"));
+
+        let _ = fs::remove_file(&jsonl);
+        let _ = fs::remove_dir(&dir);
+    }
 }

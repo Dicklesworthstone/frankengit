@@ -22,11 +22,12 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
 use fgit_authority::{
-    AuthorityFailure, AuthorityOpKind, AuthorityStore, ExpectedOld, FaultDirective, FaultKind,
-    FaultPlan, FaultableAuthorityStore, HeadKey, HeadRead, IdempotencyKey, ImmutableRead,
-    MemoryAuthorityStore, OutcomeFailure, OutcomeLookup, ProposedNew, PublicationOutcome,
-    RefCommand, SealAttempt, SealFailure, SemanticRequest, StoreInstanceId, body_key,
-    canonical_body_id, initialize_repository, publish_decisions, resolve_outcome, seal_request,
+    AuthorityFailure, AuthorityOpKind, AuthorityStore, CasResolution, ExpectedOld, FaultDirective,
+    FaultKind, FaultPlan, FaultableAuthorityStore, HeadKey, HeadRead, IdempotencyKey,
+    ImmutableRead, MemoryAuthorityStore, OutcomeFailure, OutcomeLookup, ProposedNew,
+    PublicationOutcome, RefCommand, ScopedEntry, SealAttempt, SealFailure, SemanticRequest,
+    StoreInstanceId, body_key, canonical_body_id, initialize_repository, publish_decisions,
+    resolve_ambiguous_cas, resolve_outcome, seal_request,
 };
 use fgit_codec::wire::encode_body;
 use fgit_codec::{RepositoryAuthorityHeadBody, RepositoryDecision, RepositoryDecisionBatchBody};
@@ -37,15 +38,18 @@ use fgit_types::identity::{
     PrincipalId, RefusalRecordId, RepositoryAuthorityHeadId, RepositoryCommitId,
     RepositoryDecisionBatchId, RepositoryId, TenantId,
 };
-use fgit_types::label::{SchemaFamily, SchemaId};
-use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1};
+use fgit_types::label::{AsciiSlug, SchemaFamily, SchemaId};
+use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 use fgit_types::numeric::{
     DecisionSequence, HeadGeneration, PolicyEpoch, RegistryEpoch, RepositorySequence,
 };
 use fgit_types::refs::RefName;
 use fgit_types::vocabulary::{DecisionOutcome, RefusalCode};
 
-use crate::project::{AbstractOp, AbstractOutcome, ProjectedStep, ProjectedTrace};
+use crate::project::{
+    AbstractOp, AbstractOutcome, MAX_EFFECTS_PER_PUBLISH, MAX_OPS_PER_STEP, MAX_PROJECTED_STEPS,
+    ProjectedStep, ProjectedTrace,
+};
 
 /// Why a live Rust authority differential trace could not be recorded or failed
 /// verification against the `OrderedResidue` model.
@@ -126,15 +130,36 @@ pub enum PlantedDivergence {
     /// A `retry` step flips a previously `Committed` transaction's observed
     /// terminal outcome to `Refused`, violating `terminal_outcome_is_unique`.
     RetryFlipsTerminalOutcome,
+    /// After a `lostResponse` on an already-committed transaction, fabricates a
+    /// duplicate `publish` + `decide` for the same transaction, violating
+    /// `crash_retry_does_not_lose_or_fabricate_decision` and
+    /// `terminal_outcome_is_unique`.
+    LostResponseFabricatesDuplicateDecision,
+    /// Strips `forge_effects` from a coupled ref+forge publication (`HIST-05`),
+    /// simulating a torn ref write without its atomic forge event and violating
+    /// `ref_and_forge_visibility_is_atomic`.
+    SplitRefWithoutForgeEvent,
 }
 
 impl PlantedDivergence {
+    /// All four planted-divergence controls in deterministic order.
+    pub const ALL: [Self; 4] = [
+        Self::InterruptedAdvancesGeneration,
+        Self::RetryFlipsTerminalOutcome,
+        Self::LostResponseFabricatesDuplicateDecision,
+        Self::SplitRefWithoutForgeEvent,
+    ];
+
     /// CLI flag name accepted by `fgit-proof-bridge-gen authority-diff --planted-divergence`.
     #[must_use]
     pub const fn as_flag(self) -> &'static str {
         match self {
             Self::InterruptedAdvancesGeneration => "interrupted-advances-gen",
             Self::RetryFlipsTerminalOutcome => "retry-flips-outcome",
+            Self::LostResponseFabricatesDuplicateDecision => {
+                "lost-response-fabricates-duplicate-decision"
+            }
+            Self::SplitRefWithoutForgeEvent => "split-ref-without-forge-event",
         }
     }
 
@@ -144,6 +169,10 @@ impl PlantedDivergence {
         match value {
             "interrupted-advances-gen" => Some(Self::InterruptedAdvancesGeneration),
             "retry-flips-outcome" => Some(Self::RetryFlipsTerminalOutcome),
+            "lost-response-fabricates-duplicate-decision" => {
+                Some(Self::LostResponseFabricatesDuplicateDecision)
+            }
+            "split-ref-without-forge-event" => Some(Self::SplitRefWithoutForgeEvent),
             _ => None,
         }
     }
@@ -240,18 +269,40 @@ fn seal_attempt(
     ref_name: &str,
     oid_byte: u8,
 ) -> SealAttempt {
+    seal_attempt_with_format(
+        repository_id,
+        key,
+        ref_name,
+        GitHashAlgorithm::Sha1,
+        oid_byte,
+        Vec::new(),
+    )
+}
+
+fn seal_attempt_with_format(
+    repository_id: RepositoryId,
+    key: &[u8],
+    ref_name: &str,
+    algorithm: GitHashAlgorithm,
+    oid_byte: u8,
+    scoped_entries: Vec<ScopedEntry>,
+) -> SealAttempt {
+    let oid = match algorithm {
+        GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::from_bytes([oid_byte; 20])),
+        GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::from_bytes([oid_byte; 32])),
+    };
     let request = SemanticRequest::build(
         SchemaId::new(SchemaFamily::from_static("receive-pack"), 1, 0),
-        GitHashAlgorithm::Sha1,
+        algorithm,
         true,
         vec![RefCommand {
             name: RefName::try_new(ref_name.as_bytes()).expect("valid static ref name"),
             expected_old: ExpectedOld::Absent,
-            proposed_new: ProposedNew::Update(GitOid::Sha1(GitOidSha1::from_bytes([oid_byte; 20]))),
+            proposed_new: ProposedNew::Update(oid),
             force: false,
         }],
         Vec::new(),
-        Vec::new(),
+        scoped_entries,
     )
     .expect("valid semantic request");
     SealAttempt {
@@ -260,6 +311,60 @@ fn seal_attempt(
         authenticated_principal_id: principal(),
         idempotency_key: IdempotencyKey::new(key.to_vec()).expect("valid idempotency key"),
         request,
+    }
+}
+
+fn coupled_decision_batch(
+    predecessor: &RepositoryAuthorityHeadBody,
+    first_seq: u64,
+    decisions: Vec<RepositoryDecision>,
+    ref_root_tag: u8,
+    forge_root_tag: u8,
+    policy_epoch: PolicyEpoch,
+) -> RepositoryDecisionBatchBody {
+    RepositoryDecisionBatchBody {
+        repository_id: predecessor.repository_id,
+        predecessor_head_id: head_id_of(predecessor),
+        predecessor_head_generation: predecessor.generation,
+        first_decision_sequence: DecisionSequence::try_new(first_seq).expect("positive"),
+        decisions,
+        committed_rcrs: Vec::new(),
+        resulting_ref_root: fixed_digest(ref_root_tag),
+        resulting_forge_position_root: fixed_digest(forge_root_tag),
+        resulting_outcome_index_root: fixed_digest(ref_root_tag),
+        resulting_retention_root: fixed_digest(0),
+        resulting_outbox_root: fixed_digest(forge_root_tag),
+        resulting_policy_epoch: policy_epoch,
+        batch_evidence_root: fixed_digest(ref_root_tag ^ forge_root_tag),
+        compaction_generation_link: None,
+    }
+}
+
+fn coupled_next_head(
+    predecessor: &RepositoryAuthorityHeadBody,
+    batch: &RepositoryDecisionBatchBody,
+    latest_dec: u64,
+    latest_repo: Option<u64>,
+    latest_rcr: Option<RepositoryCommitId>,
+    ref_root_tag: u8,
+    forge_root_tag: u8,
+    policy_epoch: PolicyEpoch,
+) -> RepositoryAuthorityHeadBody {
+    RepositoryAuthorityHeadBody {
+        generation: HeadGeneration::try_new(predecessor.generation.get() + 1).expect("positive"),
+        predecessor_head_id: Some(head_id_of(predecessor)),
+        decision_tail_id: Some(batch_id_of(batch)),
+        latest_decision_sequence: Some(DecisionSequence::try_new(latest_dec).expect("positive")),
+        latest_committed_rcr_id: latest_rcr.or(predecessor.latest_committed_rcr_id),
+        latest_repository_sequence: latest_repo
+            .map(|seq| RepositorySequence::try_new(seq).expect("positive"))
+            .or(predecessor.latest_repository_sequence),
+        ref_root: fixed_digest(ref_root_tag),
+        forge_position_root: fixed_digest(forge_root_tag),
+        outcome_index_root: fixed_digest(ref_root_tag),
+        outbox_root: fixed_digest(forge_root_tag),
+        policy_epoch,
+        ..predecessor.clone()
     }
 }
 
@@ -362,22 +467,143 @@ fn step_from_head(
         generation_after,
         decision_sequence_after,
         repository_sequence_after,
+        policy_epoch_after: body.policy_epoch.get(),
     }
 }
 
-/// Records three real Rust `fgit-authority` histories over any [`AuthorityStore`]:
+/// One live committed head+batch transition observed from `OneNode` or an
+/// `AuthorityStore` backend (`HIST-05`), used to project authentic repository
+/// authority transitions into Lean `Refinement.lean` vectors.
+#[derive(Clone, Debug)]
+pub struct ObservedAuthorityTransition {
+    /// Sealed transaction index (`0..`) for each decision in `batch`, or any
+    /// newly sealed transactions that became known immediately prior to this
+    /// publication.
+    pub batch: RepositoryDecisionBatchBody,
+    /// Authenticated authority head immediately after publishing `batch`.
+    pub successor_head: RepositoryAuthorityHeadBody,
+    /// True when the published request carried coupled ref+forge effects that
+    /// MUST appear atomically in this single batch.
+    pub coupled_forge_required: bool,
+}
+
+/// Projects a live sequence of authenticated `(batch, successor_head)` records
+/// (e.g. extracted from a real `OneNode` / `FsqliteAuthorityStore` run) onto a
+/// [`ProjectedTrace`] and verifies it against [`verify_against_ordered_residue`].
 ///
-/// 1. `authority_interrupted_publication`: body-first staging (`Staged`) interrupted
-///    before head CAS (`InterruptedPublication`), proving anti-rollback and
-///    undecided state before completing publication and idempotent observation.
-/// 2. `authority_cas_loser_retry_disjoint`: two sealed writers race on one genesis
-///    token; loser gets `PredecessorMismatch` (`InterruptedPublication`), reloads
-///    the winning head, republishes its exact sealed `TxId` cleanly, and winner's
-///    duplicate retry observes `AlreadyDecided` (`Retry`).
-/// 3. `authority_cas_loser_retry_conflict_refusal`: same competing-CAS race on a
-///    shared ref; loser revalidates on the winning head and publishes a
-///    decision-only refusal (`ExpectedOldRefMismatch`) without moving
-///    `repository_sequence`, then a retry preserves `Refused`.
+/// # Errors
+///
+/// Returns [`AuthorityDiffRefusal`] if trace bounds are exceeded, predecessor
+/// continuity or policy-epoch pinning disagrees with the heads, or the
+/// resulting trace violates `OrderedResidue`.
+pub fn project_observed_head_chain(
+    name: &str,
+    genesis: &RepositoryAuthorityHeadBody,
+    transitions: &[ObservedAuthorityTransition],
+) -> Result<ProjectedTrace, AuthorityDiffRefusal> {
+    if transitions.len().saturating_mul(2) > MAX_PROJECTED_STEPS {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: "project_observed_head_chain",
+            detail: format!(
+                "transition count {} exceeds MAX_PROJECTED_STEPS ({MAX_PROJECTED_STEPS})",
+                transitions.len()
+            ),
+        });
+    }
+    let mut tx_indices: BTreeMap<fgit_types::TxId, u64> = BTreeMap::new();
+    let mut transactions: Vec<(u64, String)> = Vec::new();
+    let mut steps = Vec::new();
+    let mut current_head = genesis.clone();
+    let mut concrete_index = 0_usize;
+    let mut forge_pos = 0_u64;
+
+    for transition in transitions {
+        if transition.batch.predecessor_head_generation != current_head.generation
+            || transition.batch.predecessor_head_id != head_id_of(&current_head)
+        {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: "project_observed_head_chain",
+                detail: format!(
+                    "batch predecessor generation {} did not match current head {}",
+                    transition.batch.predecessor_head_generation.get(),
+                    current_head.generation.get()
+                ),
+            });
+        }
+        if transition.batch.resulting_policy_epoch != transition.successor_head.policy_epoch {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: "project_observed_head_chain",
+                detail: format!(
+                    "batch policy_epoch {} disagreed with successor head policy_epoch {}",
+                    transition.batch.resulting_policy_epoch.get(),
+                    transition.successor_head.policy_epoch.get()
+                ),
+            });
+        }
+        for decision in &transition.batch.decisions {
+            if !tx_indices.contains_key(&decision.tx_id) {
+                let next_idx = u64::try_from(tx_indices.len()).unwrap_or(u64::MAX);
+                tx_indices.insert(decision.tx_id, next_idx);
+                transactions.push((next_idx, decision.tx_id.to_string()));
+                steps.push(step_from_head(
+                    concrete_index,
+                    vec![AbstractOp::SealRequest { target: next_idx }],
+                    &current_head,
+                ));
+                concrete_index += 1;
+            }
+        }
+        let ref_changed = transition.successor_head.ref_root != current_head.ref_root;
+        let forge_changed =
+            transition.successor_head.forge_position_root != current_head.forge_position_root;
+        let ref_effects = if ref_changed { vec![0] } else { Vec::new() };
+        let forge_effects = if forge_changed {
+            forge_pos += 1;
+            vec![0, forge_pos]
+        } else {
+            Vec::new()
+        };
+        let mut ops = vec![AbstractOp::Publish {
+            predecessor: current_head.generation.get(),
+            generation: transition.successor_head.generation.get(),
+            ref_effects,
+            forge_effects,
+            policy_epoch: transition.successor_head.policy_epoch.get(),
+            coupled_forge_required: transition.coupled_forge_required,
+        }];
+        for decision in &transition.batch.decisions {
+            let target = tx_indices[&decision.tx_id];
+            ops.push(AbstractOp::Decide {
+                target,
+                outcome: AbstractOutcome::from(decision.outcome),
+            });
+        }
+        steps.push(step_from_head(
+            concrete_index,
+            ops,
+            &transition.successor_head,
+        ));
+        concrete_index += 1;
+        current_head = transition.successor_head.clone();
+    }
+
+    let trace = ProjectedTrace {
+        name: name.to_owned(),
+        steps,
+        genesis_generation: genesis.generation.get(),
+        transactions,
+    };
+    verify_against_ordered_residue(&trace)?;
+    Ok(trace)
+}
+
+/// Records five real Rust `fgit-authority` histories over any [`AuthorityStore`]:
+///
+/// 1. `authority_interrupted_publication` (`HIST-03`)
+/// 2. `authority_cas_loser_retry_disjoint` (`HIST-03`)
+/// 3. `authority_cas_loser_retry_conflict_refusal` (`HIST-03`)
+/// 4. `authority_coupled_ref_forge_policy_sha1` (`HIST-05`, SHA-1)
+/// 5. `authority_coupled_ref_forge_policy_sha256` (`HIST-05`, SHA-256)
 ///
 /// Every recorded trace is verified against [`verify_against_ordered_residue`]
 /// before returning.
@@ -393,6 +619,49 @@ where
         record_interrupted_publication(store)?,
         record_cas_loser_retry_disjoint(store)?,
         record_cas_loser_retry_conflict_refusal(store)?,
+        record_coupled_ref_forge_policy_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x65,
+            "coupled-ref-forge-sha1",
+            "authority_coupled_ref_forge_policy_sha1",
+        )?,
+        record_coupled_ref_forge_policy_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x66,
+            "coupled-ref-forge-sha256",
+            "authority_coupled_ref_forge_policy_sha256",
+        )?,
+    ];
+    for trace in &traces {
+        verify_against_ordered_residue(trace)?;
+    }
+    Ok(traces)
+}
+
+/// Records the two `HIST-04` `Op.crash` + `Op.lostResponse` ambiguity-recovery
+/// histories (`FaultKind::LoseResponse` commit-before-loss and
+/// `FaultKind::LoseRequest` loss-before-commit) over any faultable store,
+/// invoking `on_crash_reopen` at each `Op.crash` boundary (allowing persistent
+/// backends such as `FsqliteAuthorityStore` to close and reopen the SQLite file
+/// mid-history).
+///
+/// # Errors
+///
+/// Returns [`AuthorityDiffRefusal`] if any authority operation, reopen hook,
+/// or refinement check fails.
+pub fn record_crash_lost_response_histories<S, F>(
+    store: &S,
+    mut on_crash_reopen: F,
+) -> Result<Vec<ProjectedTrace>, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + FaultableAuthorityStore + ?Sized,
+    F: FnMut() -> Result<(), AuthorityDiffRefusal>,
+{
+    let traces = vec![
+        record_lost_response_commit_before_loss_crash_retry(store, &mut on_crash_reopen)?,
+        record_lost_response_loss_before_commit_crash_retry(store, &mut on_crash_reopen)?,
     ];
     for trace in &traces {
         verify_against_ordered_residue(trace)?;
@@ -401,9 +670,9 @@ where
 }
 
 /// Records the full differential suite for `fgit-proof-bridge-gen authority-diff`:
-/// the three backend-agnostic `AuthorityStore` histories PLUS a fourth history
-/// driving `FaultableAuthorityStore` with an injected `CompareExchangeHead`
-/// `LoseRequest` fault during `publish_decisions`.
+/// - `HIST-03`: 3 backend-agnostic histories + 1 fault-injected `LoseRequest`
+/// - `HIST-04`: 2 `Op.crash` + `Op.lostResponse` ambiguity-recovery histories
+/// - `HIST-05`: 2 coupled ref+forge+pinned-`policy_epoch` histories (SHA-1 & SHA-256)
 ///
 /// # Errors
 ///
@@ -414,6 +683,9 @@ pub fn record_memory_authority_diff_suite() -> Result<Vec<ProjectedTrace>, Autho
     let fault_trace = record_fault_injected_interrupted_publication()?;
     verify_against_ordered_residue(&fault_trace)?;
     traces.push(fault_trace);
+    let crash_store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(43));
+    let mut hist04 = record_crash_lost_response_histories(&crash_store, || Ok(()))?;
+    traces.append(&mut hist04);
     Ok(traces)
 }
 
@@ -521,6 +793,8 @@ fn record_interrupted_publication<S: AuthorityStore + ?Sized>(
                 generation: head2.generation.get(),
                 ref_effects: vec![0],
                 forge_effects: Vec::new(),
+                policy_epoch: head2.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 0,
@@ -629,6 +903,8 @@ fn record_cas_loser_retry_disjoint<S: AuthorityStore + ?Sized>(
                 generation: head_a.generation.get(),
                 ref_effects: vec![0],
                 forge_effects: Vec::new(),
+                policy_epoch: head_a.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 0,
@@ -733,6 +1009,8 @@ fn record_cas_loser_retry_disjoint<S: AuthorityStore + ?Sized>(
                 generation: retry_head_b.generation.get(),
                 ref_effects: vec![1],
                 forge_effects: Vec::new(),
+                policy_epoch: retry_head_b.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 1,
@@ -899,6 +1177,8 @@ fn record_cas_loser_retry_conflict_refusal<S: AuthorityStore + ?Sized>(
                 generation: head_a.generation.get(),
                 ref_effects: vec![0],
                 forge_effects: Vec::new(),
+                policy_epoch: head_a.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 0,
@@ -992,6 +1272,8 @@ fn record_cas_loser_retry_conflict_refusal<S: AuthorityStore + ?Sized>(
                 generation: refusal_head_b.generation.get(),
                 ref_effects: Vec::new(),
                 forge_effects: Vec::new(),
+                policy_epoch: refusal_head_b.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 1,
@@ -1160,6 +1442,8 @@ pub fn record_fault_injected_interrupted_publication()
                 generation: head2.generation.get(),
                 ref_effects: vec![0],
                 forge_effects: Vec::new(),
+                policy_epoch: head2.policy_epoch.get(),
+                coupled_forge_required: false,
             },
             AbstractOp::Decide {
                 target: 0,
@@ -1167,6 +1451,580 @@ pub fn record_fault_injected_interrupted_publication()
             },
         ],
         &after_publish,
+    ));
+
+    Ok(ProjectedTrace {
+        name: SCENARIO.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: vec![(0, tx0.to_string())],
+    })
+}
+
+/// HIST-05: Coupled ref + forge publication with pinned monotone `policy_epoch`
+/// over real `AuthorityStore` batches (exercised for both SHA-1 and SHA-256).
+fn record_coupled_ref_forge_policy_history<S: AuthorityStore + ?Sized>(
+    store: &S,
+    algorithm: GitHashAlgorithm,
+    repo_tag: u8,
+    slot_label: &str,
+    scenario: &'static str,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal> {
+    let repository_id = repo(repo_tag);
+    let slot = head_slot(slot_label);
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, scenario)?;
+
+    let mut steps = Vec::new();
+    let forge_entry_0 = ScopedEntry::new(
+        AsciiSlug::from_static("forge"),
+        AsciiSlug::from_static("pr-merge"),
+        b"pr:1:refs/heads/main".to_vec(),
+    )
+    .expect("valid scoped forge entry");
+    let tx0 = seal_request(
+        store,
+        &seal_attempt_with_format(
+            repository_id,
+            b"diff-coupled-0",
+            "refs/heads/main",
+            algorithm,
+            0xE1,
+            vec![forge_entry_0],
+        ),
+    )?
+    .tx_id();
+    let (_, after_s0) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        0,
+        vec![AbstractOp::SealRequest { target: 0 }],
+        &after_s0,
+    ));
+
+    // Publication 1 at policy_epoch = 1: atomically advances BOTH ref_root and
+    // forge_position_root in one head CAS (coupled_forge_required = true).
+    let epoch1 = PolicyEpoch::FIRST;
+    let batch1 = coupled_decision_batch(
+        &gen_body,
+        1,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::try_new(1).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(repo_tag ^ 0x11),
+            },
+        }],
+        0x51,
+        0x71,
+        epoch1,
+    );
+    let head2 = coupled_next_head(
+        &gen_body,
+        &batch1,
+        1,
+        Some(1),
+        Some(commit_id(repo_tag ^ 0x11)),
+        0x51,
+        0x71,
+        epoch1,
+    );
+    let pub1 = publish_decisions(store, &slot, gen_receipt.token(), &batch1, &head2, tenant())?;
+    if !matches!(pub1, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!("coupled batch1 expected Published, got {pub1:?}"),
+        });
+    }
+    let (receipt2, body2) = read_observed_head(store, &slot, scenario)?;
+    if body2.ref_root == gen_body.ref_root
+        || body2.forge_position_root == gen_body.forge_position_root
+        || body2.policy_epoch != epoch1
+    {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: "coupled batch1 did not advance both ref_root and forge_position_root at epoch 1".to_owned(),
+        });
+    }
+    steps.push(step_from_head(
+        1,
+        vec![
+            AbstractOp::Publish {
+                predecessor: gen_body.generation.get(),
+                generation: head2.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: vec![0, 1],
+                policy_epoch: epoch1.get(),
+                coupled_forge_required: true,
+            },
+            AbstractOp::Decide {
+                target: 0,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &body2,
+    ));
+
+    // Seal second coupled PR merge under advanced policy_epoch = 2.
+    let forge_entry_1 = ScopedEntry::new(
+        AsciiSlug::from_static("forge"),
+        AsciiSlug::from_static("pr-merge"),
+        b"pr:2:refs/heads/main".to_vec(),
+    )
+    .expect("valid scoped forge entry");
+    let tx1 = seal_request(
+        store,
+        &seal_attempt_with_format(
+            repository_id,
+            b"diff-coupled-1",
+            "refs/heads/main",
+            algorithm,
+            0xE2,
+            vec![forge_entry_1],
+        ),
+    )?
+    .tx_id();
+    let (_, after_s1) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        2,
+        vec![AbstractOp::SealRequest { target: 1 }],
+        &after_s1,
+    ));
+
+    let epoch2 = PolicyEpoch::try_new(2).expect("positive");
+    let batch2 = coupled_decision_batch(
+        &body2,
+        2,
+        vec![RepositoryDecision {
+            tx_id: tx1,
+            decision_sequence: DecisionSequence::try_new(2).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(repo_tag ^ 0x12),
+            },
+        }],
+        0x52,
+        0x72,
+        epoch2,
+    );
+    let head3 = coupled_next_head(
+        &body2,
+        &batch2,
+        2,
+        Some(2),
+        Some(commit_id(repo_tag ^ 0x12)),
+        0x52,
+        0x72,
+        epoch2,
+    );
+    let pub2 = publish_decisions(store, &slot, receipt2.token(), &batch2, &head3, tenant())?;
+    if !matches!(pub2, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!("coupled batch2 expected Published, got {pub2:?}"),
+        });
+    }
+    let (_, body3) = read_observed_head(store, &slot, scenario)?;
+    if body3.policy_epoch != epoch2
+        || body3.ref_root == body2.ref_root
+        || body3.forge_position_root == body2.forge_position_root
+    {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: "coupled batch2 failed to pin epoch 2 and advance ref+forge roots".to_owned(),
+        });
+    }
+    steps.push(step_from_head(
+        3,
+        vec![
+            AbstractOp::Publish {
+                predecessor: body2.generation.get(),
+                generation: head3.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: vec![0, 2],
+                policy_epoch: epoch2.get(),
+                coupled_forge_required: true,
+            },
+            AbstractOp::Decide {
+                target: 1,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &body3,
+    ));
+
+    // Reconciling tx0 and tx1 preserves both Committed terminals without moving head or policy_epoch.
+    for (idx, (target, tx)) in [(0_u64, tx0), (1_u64, tx1)].into_iter().enumerate() {
+        let OutcomeLookup::Decided(terminal) =
+            resolve_outcome(store, &slot, tenant(), repository_id, tx)?
+        else {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: format!("coupled tx{target} resolved as undecided"),
+            });
+        };
+        let (_, head_now) = read_observed_head(store, &slot, scenario)?;
+        steps.push(step_from_head(
+            4 + idx,
+            vec![AbstractOp::Retry {
+                target,
+                outcome: AbstractOutcome::from(terminal.outcome),
+            }],
+            &head_now,
+        ));
+    }
+
+    Ok(ProjectedTrace {
+        name: scenario.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: vec![(0, tx0.to_string()), (1, tx1.to_string())],
+    })
+}
+
+/// HIST-04a: `FaultKind::LoseResponse` commit-before-loss + crash/reopen +
+/// exact-key `resolve_ambiguous_cas` + `resolve_outcome` + duplicate retry.
+fn record_lost_response_commit_before_loss_crash_retry<S, F>(
+    store: &S,
+    on_crash_reopen: &mut F,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + FaultableAuthorityStore + ?Sized,
+    F: FnMut() -> Result<(), AuthorityDiffRefusal>,
+{
+    const SCENARIO: &str = "authority_lost_response_commit_before_loss_crash_retry";
+    let repository_id = repo(0x67);
+    let slot = head_slot("hist04-commit-before-loss");
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, SCENARIO)?;
+
+    let mut steps = Vec::new();
+    let tx0 = seal_request(
+        store,
+        &seal_attempt(repository_id, b"diff-hist04-cbl-0", "refs/heads/main", 0xF1),
+    )?
+    .tx_id();
+    let (_, after_seal) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        0,
+        vec![AbstractOp::SealRequest { target: 0 }],
+        &after_seal,
+    ));
+
+    let batch1 = decision_batch(
+        &gen_body,
+        1,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::try_new(1).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x71),
+            },
+        }],
+        0x71,
+    );
+    let head2 = next_head(&gen_body, &batch1, 1, Some(1), Some(commit_id(0x71)), 0x71);
+    let head2_bytes = encode_body(&head2).map_err(OutcomeFailure::from)?;
+
+    // Inject LoseResponse on the first CompareExchangeHead: the CAS SUCCEEDS in
+    // the store, then the response is dropped -> caller observes Ambiguous.
+    store.install_fault_plan(FaultPlan::explicit(vec![FaultDirective::nth_of_kind(
+        0,
+        AuthorityOpKind::CompareExchangeHead,
+        FaultKind::LoseResponse,
+    )]));
+    let ambiguous = publish_decisions(
+        store,
+        &slot,
+        gen_receipt.token(),
+        &batch1,
+        &head2,
+        tenant(),
+    );
+    let is_ambiguous = matches!(
+        &ambiguous,
+        Err(OutcomeFailure::Seal(seal))
+            if matches!(seal.as_ref(), SealFailure::Store(AuthorityFailure::Ambiguous(_)))
+    );
+    if !is_ambiguous {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("LoseResponse CAS expected Ambiguous, got {ambiguous:?}"),
+        });
+    }
+    store.install_fault_plan(FaultPlan::none());
+
+    // Store-side linearization succeeded (gen 1 -> 2, tx0 Committed).
+    let (_, after_commit) = read_observed_head(store, &slot, SCENARIO)?;
+    if after_commit.generation != head2.generation {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "LoseResponse commit-before-loss did not commit head2 in store".to_owned(),
+        });
+    }
+    steps.push(step_from_head(
+        1,
+        vec![
+            AbstractOp::Publish {
+                predecessor: gen_body.generation.get(),
+                generation: head2.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: Vec::new(),
+                policy_epoch: head2.policy_epoch.get(),
+                coupled_forge_required: false,
+            },
+            AbstractOp::Decide {
+                target: 0,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &after_commit,
+    ));
+
+    // Caller observes lost response without altering canonical head.
+    steps.push(step_from_head(
+        2,
+        vec![AbstractOp::LostResponse],
+        &after_commit,
+    ));
+
+    // Client/process crashes and reopens the backing store cleanly.
+    on_crash_reopen()?;
+    let (reopened_receipt, reopened_body) = read_observed_head(store, &slot, SCENARIO)?;
+    if reopened_body != after_commit {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "head changed across crash/reopen boundary after LoseResponse".to_owned(),
+        });
+    }
+    steps.push(step_from_head(3, vec![AbstractOp::Crash], &reopened_body));
+
+    // Ambiguity resolution via exact-key read confirms Applied, resolve_outcome
+    // confirms Committed, and duplicate publish_decisions returns AlreadyDecided.
+    let cas_res = resolve_ambiguous_cas(store, &slot, head2.generation, &head2_bytes)?;
+    if !matches!(cas_res, CasResolution::Applied(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("resolve_ambiguous_cas expected Applied, got {cas_res:?}"),
+        });
+    }
+    let OutcomeLookup::Decided(terminal) =
+        resolve_outcome(store, &slot, tenant(), repository_id, tx0)?
+    else {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "post-crash resolve_outcome returned Undecided for committed tx0".to_owned(),
+        });
+    };
+    let dup_batch = decision_batch(
+        &reopened_body,
+        2,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::try_new(1).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x71),
+            },
+        }],
+        0x72,
+    );
+    let dup_head = next_head(
+        &reopened_body,
+        &dup_batch,
+        2,
+        Some(2),
+        Some(commit_id(0x71)),
+        0x72,
+    );
+    let dup_outcome = publish_decisions(
+        store,
+        &slot,
+        reopened_receipt.token(),
+        &dup_batch,
+        &dup_head,
+        tenant(),
+    )?;
+    if !matches!(dup_outcome, PublicationOutcome::AlreadyDecided { .. }) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("duplicate retry after crash expected AlreadyDecided, got {dup_outcome:?}"),
+        });
+    }
+    let (_, final_head) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        4,
+        vec![AbstractOp::Retry {
+            target: 0,
+            outcome: AbstractOutcome::from(terminal.outcome),
+        }],
+        &final_head,
+    ));
+
+    Ok(ProjectedTrace {
+        name: SCENARIO.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: vec![(0, tx0.to_string())],
+    })
+}
+
+/// HIST-04b: `FaultKind::LoseRequest` loss-before-commit + crash/reopen +
+/// exact-key `resolve_ambiguous_cas` (`NotApplied`) + clean retry publication.
+fn record_lost_response_loss_before_commit_crash_retry<S, F>(
+    store: &S,
+    on_crash_reopen: &mut F,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + FaultableAuthorityStore + ?Sized,
+    F: FnMut() -> Result<(), AuthorityDiffRefusal>,
+{
+    const SCENARIO: &str = "authority_lost_response_loss_before_commit_crash_retry";
+    let repository_id = repo(0x68);
+    let slot = head_slot("hist04-loss-before-commit");
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, SCENARIO)?;
+
+    let mut steps = Vec::new();
+    let tx0 = seal_request(
+        store,
+        &seal_attempt(repository_id, b"diff-hist04-lbc-0", "refs/heads/main", 0xF2),
+    )?
+    .tx_id();
+    let (_, after_seal) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        0,
+        vec![AbstractOp::SealRequest { target: 0 }],
+        &after_seal,
+    ));
+
+    let batch1 = decision_batch(
+        &gen_body,
+        1,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::try_new(1).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x73),
+            },
+        }],
+        0x73,
+    );
+    let head2 = next_head(&gen_body, &batch1, 1, Some(1), Some(commit_id(0x73)), 0x73);
+    let head2_bytes = encode_body(&head2).map_err(OutcomeFailure::from)?;
+
+    // Inject LoseRequest on CompareExchangeHead: bodies stage, CAS never runs -> Ambiguous.
+    store.install_fault_plan(FaultPlan::explicit(vec![FaultDirective::nth_of_kind(
+        0,
+        AuthorityOpKind::CompareExchangeHead,
+        FaultKind::LoseRequest,
+    )]));
+    let ambiguous = publish_decisions(
+        store,
+        &slot,
+        gen_receipt.token(),
+        &batch1,
+        &head2,
+        tenant(),
+    );
+    let is_ambiguous = matches!(
+        &ambiguous,
+        Err(OutcomeFailure::Seal(seal))
+            if matches!(seal.as_ref(), SealFailure::Store(AuthorityFailure::Ambiguous(_)))
+    );
+    if !is_ambiguous {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("LoseRequest CAS expected Ambiguous, got {ambiguous:?}"),
+        });
+    }
+    store.install_fault_plan(FaultPlan::none());
+
+    let (_, after_interrupt) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        1,
+        vec![AbstractOp::InterruptedPublication {
+            predecessor: gen_body.generation.get(),
+            generation: head2.generation.get(),
+        }],
+        &after_interrupt,
+    ));
+
+    // Crash and reopen backing store before ambiguity resolution.
+    on_crash_reopen()?;
+    let (reopened_receipt, reopened_body) = read_observed_head(store, &slot, SCENARIO)?;
+    if reopened_body.generation != gen_body.generation {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "loss-before-commit head moved across crash/reopen".to_owned(),
+        });
+    }
+    steps.push(step_from_head(2, vec![AbstractOp::Crash], &reopened_body));
+
+    // Ambiguity resolution proves NotApplied and Undecided; client safely retries exact tx0.
+    let cas_res = resolve_ambiguous_cas(store, &slot, head2.generation, &head2_bytes)?;
+    if !matches!(cas_res, CasResolution::NotApplied(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("resolve_ambiguous_cas expected NotApplied, got {cas_res:?}"),
+        });
+    }
+    if resolve_outcome(store, &slot, tenant(), repository_id, tx0)? != OutcomeLookup::Undecided {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "loss-before-commit tx0 unexpectedly decided".to_owned(),
+        });
+    }
+    let published = publish_decisions(
+        store,
+        &slot,
+        reopened_receipt.token(),
+        &batch1,
+        &head2,
+        tenant(),
+    )?;
+    if !matches!(published, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: format!("post-crash retry expected Published, got {published:?}"),
+        });
+    }
+    let (_, after_publish) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        3,
+        vec![
+            AbstractOp::Publish {
+                predecessor: gen_body.generation.get(),
+                generation: head2.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: Vec::new(),
+                policy_epoch: head2.policy_epoch.get(),
+                coupled_forge_required: false,
+            },
+            AbstractOp::Decide {
+                target: 0,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &after_publish,
+    ));
+
+    let OutcomeLookup::Decided(terminal) =
+        resolve_outcome(store, &slot, tenant(), repository_id, tx0)?
+    else {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario: SCENARIO,
+            detail: "post-retry tx0 resolved Undecided".to_owned(),
+        });
+    };
+    let (_, final_head) = read_observed_head(store, &slot, SCENARIO)?;
+    steps.push(step_from_head(
+        4,
+        vec![AbstractOp::Retry {
+            target: 0,
+            outcome: AbstractOutcome::from(terminal.outcome),
+        }],
+        &final_head,
     ));
 
     Ok(ProjectedTrace {
@@ -1187,13 +2045,25 @@ pub fn record_fault_injected_interrupted_publication()
 /// # Errors
 ///
 /// Returns [`AuthorityDiffRefusal::LeanOracleMismatch`] at the first step where
-/// any seal, outcome uniqueness, successor continuity, anti-rollback, or
-/// sequence-position invariant fails.
+/// any bound, seal, outcome uniqueness, successor continuity, anti-rollback,
+/// coupled ref+forge atomicity, policy-epoch monotonicity, or sequence-position
+/// invariant fails.
 pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), AuthorityDiffRefusal> {
+    if trace.steps.len() > MAX_PROJECTED_STEPS {
+        return Err(AuthorityDiffRefusal::LeanOracleMismatch {
+            trace: trace.name.clone(),
+            step_index: 0,
+            reason: format!(
+                "trace step count {} exceeds MAX_PROJECTED_STEPS ({MAX_PROJECTED_STEPS})",
+                trace.steps.len()
+            ),
+        });
+    }
     let genesis = trace.genesis_generation;
     let mut sealed: BTreeMap<u64, bool> = BTreeMap::new();
     let mut outcomes: BTreeMap<u64, AbstractOutcome> = BTreeMap::new();
     let mut generation: u64 = 0;
+    let mut policy_epoch: u64 = 1;
     let mut decision_sequence: u64 = 0;
     let mut repository_sequence: u64 = 0;
 
@@ -1206,6 +2076,12 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
             step_index: idx,
             reason,
         };
+        if step.operations.len() > MAX_OPS_PER_STEP {
+            return Err(mismatch(format!(
+                "step operations {} exceed MAX_OPS_PER_STEP ({MAX_OPS_PER_STEP})",
+                step.operations.len()
+            )));
+        }
 
         let (added_decisions, added_commits) = match step.operations.as_slice() {
             [] => (0_u64, 0_u64),
@@ -1213,10 +2089,20 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 AbstractOp::Publish {
                     predecessor,
                     generation: next_gen,
-                    ..
+                    ref_effects,
+                    forge_effects,
+                    policy_epoch: batch_epoch,
+                    coupled_forge_required,
                 },
                 decisions @ ..,
             ] => {
+                if ref_effects.len() > MAX_EFFECTS_PER_PUBLISH
+                    || forge_effects.len() > MAX_EFFECTS_PER_PUBLISH
+                {
+                    return Err(mismatch(format!(
+                        "publish effects exceed MAX_EFFECTS_PER_PUBLISH ({MAX_EFFECTS_PER_PUBLISH})"
+                    )));
+                }
                 let Some(pred) = rebase(*predecessor) else {
                     return Err(mismatch("publish predecessor below genesis".to_owned()));
                 };
@@ -1228,7 +2114,19 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                         "invalid successor ({pred} -> {next}) from model generation {generation}"
                     )));
                 }
+                if *batch_epoch < policy_epoch {
+                    return Err(mismatch(format!(
+                        "policy_epoch regressed from {policy_epoch} to {batch_epoch}"
+                    )));
+                }
+                if *coupled_forge_required && (ref_effects.is_empty() || forge_effects.is_empty()) {
+                    return Err(mismatch(
+                        "coupled ref+forge publication omitted ref_effects or forge_effects"
+                            .to_owned(),
+                    ));
+                }
                 generation = next;
+                policy_epoch = *batch_epoch;
                 let mut commits = 0_u64;
                 for op in decisions {
                     let AbstractOp::Decide { target, outcome } = *op else {
@@ -1266,6 +2164,7 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 sealed.insert(*target, true);
                 (0, 0)
             }
+            [AbstractOp::Crash] | [AbstractOp::LostResponse] => (0, 0),
             [
                 AbstractOp::InterruptedPublication {
                     predecessor,
@@ -1311,6 +2210,12 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 step.repository_sequence_after, repository_sequence
             )));
         }
+        if step.policy_epoch_after != policy_epoch {
+            return Err(mismatch(format!(
+                "recorded policy_epoch_after {} diverged from model {}",
+                step.policy_epoch_after, policy_epoch
+            )));
+        }
     }
     Ok(())
 }
@@ -1329,11 +2234,13 @@ where
 {
     const SCENARIO: &str = "verify_persisted_authority_histories";
     let expected_slots = [
-        ("interrupted-pub", 0x61_u8, 2_u64, 1_u64, 1_u64),
-        ("cas-loser-disjoint", 0x62_u8, 3_u64, 2_u64, 2_u64),
-        ("cas-loser-conflict", 0x63_u8, 3_u64, 2_u64, 1_u64),
+        ("interrupted-pub", 0x61_u8, 2_u64, 1_u64, 1_u64, 1_u64),
+        ("cas-loser-disjoint", 0x62_u8, 3_u64, 2_u64, 2_u64, 1_u64),
+        ("cas-loser-conflict", 0x63_u8, 3_u64, 2_u64, 1_u64, 1_u64),
+        ("coupled-ref-forge-sha1", 0x65_u8, 3_u64, 2_u64, 2_u64, 2_u64),
+        ("coupled-ref-forge-sha256", 0x66_u8, 3_u64, 2_u64, 2_u64, 2_u64),
     ];
-    for (label, repo_tag, exp_gen, exp_dec, exp_repo) in expected_slots {
+    for (label, repo_tag, exp_gen, exp_dec, exp_repo, exp_epoch) in expected_slots {
         let slot = head_slot(label);
         let (_, body) = read_observed_head(store, &slot, SCENARIO)?;
         if head_positions(&body) != (exp_gen, exp_dec, exp_repo) {
@@ -1342,6 +2249,15 @@ where
                 detail: format!(
                     "reopened slot {label} had positions {:?}, expected ({exp_gen}, {exp_dec}, {exp_repo})",
                     head_positions(&body)
+                ),
+            });
+        }
+        if body.policy_epoch.get() != exp_epoch {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: SCENARIO,
+                detail: format!(
+                    "reopened slot {label} policy_epoch {} != expected {exp_epoch}",
+                    body.policy_epoch.get()
                 ),
             });
         }
@@ -1430,6 +2346,50 @@ where
             });
         }
     }
+
+    // Also verify SHA-1 and SHA-256 coupled ref+forge transactions survived reopen.
+    for (label, repo_tag, algorithm) in [
+        ("coupled-ref-forge-sha1", 0x65_u8, GitHashAlgorithm::Sha1),
+        ("coupled-ref-forge-sha256", 0x66_u8, GitHashAlgorithm::Sha256),
+    ] {
+        let repository_id = repo(repo_tag);
+        for (key, oid_byte, pr_val, seq, commit_xor) in [
+            (b"diff-coupled-0".as_slice(), 0xE1_u8, b"pr:1:refs/heads/main".as_slice(), 1_u64, 0x11_u8),
+            (b"diff-coupled-1".as_slice(), 0xE2_u8, b"pr:2:refs/heads/main".as_slice(), 2_u64, 0x12_u8),
+        ] {
+            let entry = ScopedEntry::new(
+                AsciiSlug::from_static("forge"),
+                AsciiSlug::from_static("pr-merge"),
+                pr_val.to_vec(),
+            )
+            .expect("valid scoped entry");
+            let (tx_id, _) = seal_attempt_with_format(
+                repository_id,
+                key,
+                "refs/heads/main",
+                algorithm,
+                oid_byte,
+                vec![entry],
+            )
+            .derive()?;
+            let observed =
+                resolve_outcome(store, &head_slot(label), tenant(), repository_id, tx_id)?;
+            let expected = OutcomeLookup::Decided(fgit_authority::TerminalOutcome {
+                decision_sequence: DecisionSequence::try_new(seq).expect("positive"),
+                outcome: DecisionOutcome::Committed {
+                    repository_commit_id: commit_id(repo_tag ^ commit_xor),
+                },
+            });
+            if observed != expected {
+                return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                    scenario: SCENARIO,
+                    detail: format!(
+                        "reopened coupled slot {label} seq {seq} resolved {observed:?}, expected {expected:?}"
+                    ),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1445,9 +2405,9 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
     let mut mutated = traces.to_vec();
     let mut applied = false;
     'outer: for trace in &mut mutated {
-        for step in &mut trace.steps {
-            match kind {
-                PlantedDivergence::InterruptedAdvancesGeneration => {
+        match kind {
+            PlantedDivergence::InterruptedAdvancesGeneration => {
+                for step in &mut trace.steps {
                     if matches!(
                         step.operations.as_slice(),
                         [AbstractOp::InterruptedPublication { .. }]
@@ -1457,12 +2417,63 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
                         break 'outer;
                     }
                 }
-                PlantedDivergence::RetryFlipsTerminalOutcome => {
+            }
+            PlantedDivergence::RetryFlipsTerminalOutcome => {
+                for step in &mut trace.steps {
                     if let [AbstractOp::Retry { outcome, .. }] = step.operations.as_mut_slice() {
                         *outcome = match *outcome {
                             AbstractOutcome::Committed => AbstractOutcome::Refused,
                             AbstractOutcome::Refused => AbstractOutcome::Committed,
                         };
+                        applied = true;
+                        break 'outer;
+                    }
+                }
+            }
+            PlantedDivergence::LostResponseFabricatesDuplicateDecision => {
+                if let Some(pos) = trace
+                    .steps
+                    .iter()
+                    .position(|step| matches!(step.operations.as_slice(), [AbstractOp::LostResponse]))
+                {
+                    let base = trace.steps[pos].clone();
+                    trace.steps.insert(
+                        pos + 1,
+                        ProjectedStep {
+                            concrete_index: base.concrete_index + 1,
+                            operations: vec![
+                                AbstractOp::Publish {
+                                    predecessor: base.generation_after,
+                                    generation: base.generation_after + 1,
+                                    ref_effects: vec![0],
+                                    forge_effects: Vec::new(),
+                                    policy_epoch: base.policy_epoch_after,
+                                    coupled_forge_required: false,
+                                },
+                                AbstractOp::Decide {
+                                    target: 0,
+                                    outcome: AbstractOutcome::Committed,
+                                },
+                            ],
+                            generation_after: base.generation_after + 1,
+                            decision_sequence_after: base.decision_sequence_after + 1,
+                            repository_sequence_after: base.repository_sequence_after + 1,
+                            policy_epoch_after: base.policy_epoch_after,
+                        },
+                    );
+                    applied = true;
+                    break 'outer;
+                }
+            }
+            PlantedDivergence::SplitRefWithoutForgeEvent => {
+                for step in &mut trace.steps {
+                    if let Some(AbstractOp::Publish {
+                        forge_effects,
+                        coupled_forge_required: true,
+                        ..
+                    }) = step.operations.first_mut()
+                    {
+                        forge_effects.clear();
                         applied = true;
                         break 'outer;
                     }
@@ -1484,15 +2495,23 @@ mod tests {
     #[test]
     fn memory_authority_differential_suite_verifies_cleanly_and_rejects_planted_divergences() {
         let traces = record_memory_authority_diff_suite().expect("authority diff suite verifies");
-        assert_eq!(traces.len(), 4);
+        assert_eq!(traces.len(), 8);
         for trace in &traces {
             verify_against_ordered_residue(trace).expect("each trace refines OrderedResidue");
         }
 
-        for kind in [
-            PlantedDivergence::InterruptedAdvancesGeneration,
-            PlantedDivergence::RetryFlipsTerminalOutcome,
-        ] {
+        let census = crate::inventory::OperationCensus::from_traces(&traces);
+        assert!(census.crashes >= 2, "HIST-04 must record crashes > 0");
+        assert!(
+            census.lost_responses >= 1,
+            "HIST-04 must record lost_responses > 0"
+        );
+        assert!(
+            census.forge_effect_publications >= 4,
+            "HIST-05 must record live forge_effect_publications > 0"
+        );
+
+        for kind in PlantedDivergence::ALL {
             let planted = plant_divergence(&traces, kind);
             let failures: Vec<_> = planted
                 .iter()
@@ -1508,5 +2527,71 @@ mod tests {
                 AuthorityDiffRefusal::LeanOracleMismatch { .. }
             ));
         }
+    }
+
+    #[test]
+    fn project_observed_head_chain_projects_coupled_policy_epoch_transitions() {
+        let repository_id = repo(0x79);
+        let genesis = genesis_head(repository_id);
+        let store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(79));
+        let slot = head_slot("observed-chain");
+        initialize_repository(&store, &slot, &genesis).expect("init");
+        let tx0 = seal_request(
+            &store,
+            &seal_attempt_with_format(
+                repository_id,
+                b"obs-0",
+                "refs/heads/main",
+                GitHashAlgorithm::Sha256,
+                0x99,
+                vec![
+                    ScopedEntry::new(
+                        AsciiSlug::from_static("forge"),
+                        AsciiSlug::from_static("pr-merge"),
+                        b"pr:42".to_vec(),
+                    )
+                    .expect("entry"),
+                ],
+            ),
+        )
+        .expect("seal")
+        .tx_id();
+        let epoch2 = PolicyEpoch::try_new(2).expect("positive");
+        let batch1 = coupled_decision_batch(
+            &genesis,
+            1,
+            vec![RepositoryDecision {
+                tx_id: tx0,
+                decision_sequence: DecisionSequence::FIRST,
+                outcome: DecisionOutcome::Committed {
+                    repository_commit_id: commit_id(0x99),
+                },
+            }],
+            0x91,
+            0x92,
+            epoch2,
+        );
+        let head2 = coupled_next_head(
+            &genesis,
+            &batch1,
+            1,
+            Some(1),
+            Some(commit_id(0x99)),
+            0x91,
+            0x92,
+            epoch2,
+        );
+        let projected = project_observed_head_chain(
+            "live_observed_coupled",
+            &genesis,
+            &[ObservedAuthorityTransition {
+                batch: batch1,
+                successor_head: head2,
+                coupled_forge_required: true,
+            }],
+        )
+        .expect("observed coupled head chain projects cleanly");
+        assert_eq!(projected.steps.len(), 2);
+        assert_eq!(projected.steps[1].policy_epoch_after, 2);
     }
 }

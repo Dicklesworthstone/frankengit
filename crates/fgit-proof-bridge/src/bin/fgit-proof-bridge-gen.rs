@@ -20,19 +20,23 @@ mod race;
 
 const DEFAULT_GOLDENS: &str = "crates/fgit-reference/tests/goldens";
 const DEFAULT_OUT: &str = "proofs/fg041/generated";
+const DEFAULT_BEADS_JSONL: &str = ".beads/issues.jsonl";
 
 fn usage() -> ExitCode {
     eprintln!("usage: fgit-proof-bridge-gen <generate|check> [goldens-dir] [out-dir]");
-    eprintln!("       fgit-proof-bridge-gen <inventory|check-inventory> [goldens-dir] [out-dir]");
+    eprintln!(
+        "       fgit-proof-bridge-gen <inventory|check-inventory> [goldens-dir] [out-dir] [--beads <issues.jsonl>]"
+    );
     eprintln!(
         "       fgit-proof-bridge-gen dpor [--disjoint-only] [competing-cas.fgtrace] > Vectors.lean"
     );
     eprintln!(
-        "       fgit-proof-bridge-gen authority-diff [--planted-divergence <interrupted-advances-gen|retry-flips-outcome>] > Vectors.lean"
+        "       fgit-proof-bridge-gen authority-diff [--planted-divergence <interrupted-advances-gen|retry-flips-outcome|lost-response-fabricates-duplicate-decision|split-ref-without-forge-event>] > Vectors.lean"
     );
     eprintln!("  goldens-dir defaults to {DEFAULT_GOLDENS}");
     eprintln!("  out-dir     defaults to {DEFAULT_OUT}");
-    eprintln!("exit 0 clean, 1 stale or missing, 2 usage");
+    eprintln!("  beads       defaults to {DEFAULT_BEADS_JSONL}");
+    eprintln!("exit 0 clean, 1 stale/orphan/missing, 2 usage");
     ExitCode::from(2)
 }
 
@@ -75,11 +79,48 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if command == "inventory" || command == "check-inventory" {
-        let goldens = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_GOLDENS.to_owned()));
-        let out = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_OUT.to_owned()));
-        if args.next().is_some() {
+        let mut positional = Vec::new();
+        let mut beads_jsonl: Option<PathBuf> = None;
+        while let Some(arg) = args.next() {
+            if arg == "--beads" {
+                let Some(path) = args.next() else {
+                    return usage();
+                };
+                beads_jsonl = Some(PathBuf::from(path));
+            } else if arg.starts_with("--") {
+                return usage();
+            } else {
+                positional.push(arg);
+            }
+        }
+        if positional.len() > 2 {
             return usage();
         }
+        let goldens = PathBuf::from(
+            positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_GOLDENS.to_owned()),
+        );
+        let out = PathBuf::from(
+            positional
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_OUT.to_owned()),
+        );
+        let beads_path = beads_jsonl.unwrap_or_else(|| {
+            let direct = PathBuf::from(DEFAULT_BEADS_JSONL);
+            if direct.exists() {
+                return direct;
+            }
+            for ancestor in out.ancestors() {
+                let candidate = ancestor.join(DEFAULT_BEADS_JSONL);
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+            direct
+        });
         let projected = match fgit_proof_bridge::project_corpus(&goldens) {
             Ok(projected) => projected,
             Err(refusal) => {
@@ -119,20 +160,23 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             },
-            "check-inventory" => match fgit_proof_bridge::check_inventory(&out, &rendered) {
-                Ok(bytes) => {
-                    println!(
-                        "fgit-proof-bridge-gen: {}/{} is current ({bytes} bytes)",
-                        out.display(),
-                        fgit_proof_bridge::INVENTORY_ARTIFACT,
-                    );
-                    ExitCode::SUCCESS
+            "check-inventory" => {
+                match fgit_proof_bridge::check_inventory_with_beads(&out, &rendered, &beads_path) {
+                    Ok(bytes) => {
+                        println!(
+                            "fgit-proof-bridge-gen: {}/{} is current ({bytes} bytes, orphan-bead check clean against {})",
+                            out.display(),
+                            fgit_proof_bridge::INVENTORY_ARTIFACT,
+                            beads_path.display(),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(refusal) => {
+                        eprintln!("fgit-proof-bridge-gen: {refusal:?}");
+                        ExitCode::from(1)
+                    }
                 }
-                Err(refusal) => {
-                    eprintln!("fgit-proof-bridge-gen: {refusal:?}");
-                    ExitCode::from(1)
-                }
-            },
+            }
             _ => unreachable!(),
         };
     }

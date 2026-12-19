@@ -183,6 +183,7 @@ fn the_projected_corpus_exercises_seals_publications_and_outcomes() {
                     // A re-decide against an already-terminal transaction.
                     AbstractOp::Retry { .. } => retries += 1,
                     AbstractOp::InterruptedPublication { .. } => interrupted += 1,
+                    AbstractOp::Crash | AbstractOp::LostResponse => {}
                 }
             }
         }
@@ -391,7 +392,7 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
     };
 
     let traces = record_memory_authority_diff_suite().expect("authority differential suite");
-    assert_eq!(traces.len(), 4);
+    assert_eq!(traces.len(), 8);
     for trace in &traces {
         verify_against_ordered_residue(trace).expect("authority trace must refine OrderedResidue");
     }
@@ -400,18 +401,23 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
     assert!(lean.contains("def trace_authority_interrupted_publication"));
     assert!(lean.contains("def trace_authority_cas_loser_retry_disjoint"));
     assert!(lean.contains("def trace_authority_cas_loser_retry_conflict_refusal"));
+    assert!(lean.contains("def trace_authority_coupled_ref_forge_policy_sha1"));
+    assert!(lean.contains("def trace_authority_coupled_ref_forge_policy_sha256"));
     assert!(lean.contains("def trace_authority_fault_injected_interrupted_publication"));
+    assert!(lean.contains("def trace_authority_lost_response_commit_before_loss_crash_retry"));
+    assert!(lean.contains("def trace_authority_lost_response_loss_before_commit_crash_retry"));
 
-    for kind in [
-        PlantedDivergence::InterruptedAdvancesGeneration,
-        PlantedDivergence::RetryFlipsTerminalOutcome,
-    ] {
+    for kind in PlantedDivergence::ALL {
         let planted = plant_divergence(&traces, kind);
         let failures: Vec<_> = planted
             .iter()
             .filter_map(|trace| verify_against_ordered_residue(trace).err())
             .collect();
-        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures.len(),
+            1,
+            "planted divergence {kind:?} must fail exactly one trace"
+        );
         assert!(matches!(
             failures[0],
             AuthorityDiffRefusal::LeanOracleMismatch { .. }
@@ -430,14 +436,94 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
                 generation: u64::MAX,
                 ref_effects: Vec::new(),
                 forge_effects: Vec::new(),
+                policy_epoch: 1,
+                coupled_forge_required: false,
             }],
             generation_after: u64::MAX,
             decision_sequence_after: 0,
             repository_sequence_after: 0,
+            policy_epoch_after: 1,
         }],
     };
     assert!(matches!(
         verify_against_ordered_residue(&overflow_trace),
         Err(AuthorityDiffRefusal::LeanOracleMismatch { .. })
     ));
+
+    // Bound guard: exceeding MAX_PROJECTED_STEPS fails closed before running steps.
+    let oversized_trace = fgit_proof_bridge::ProjectedTrace {
+        name: "too_many_steps".to_owned(),
+        genesis_generation: 1,
+        transactions: Vec::new(),
+        steps: (0..=fgit_proof_bridge::MAX_PROJECTED_STEPS)
+            .map(|i| fgit_proof_bridge::ProjectedStep {
+                concrete_index: i,
+                operations: Vec::new(),
+                generation_after: 1,
+                decision_sequence_after: 0,
+                repository_sequence_after: 0,
+                policy_epoch_after: 1,
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        verify_against_ordered_residue(&oversized_trace),
+        Err(AuthorityDiffRefusal::LeanOracleMismatch { reason, .. })
+            if reason.contains("MAX_PROJECTED_STEPS")
+    ));
+}
+
+#[test]
+fn check_inventory_with_beads_passes_on_live_tracker_and_refuses_planted_closed_owner() {
+    use fgit_proof_bridge::{
+        check_inventory_with_beads, record_memory_authority_diff_suite, render_inventory,
+        write_inventory,
+    };
+
+    let reference = project_corpus(&goldens()).expect("corpus projects");
+    let authority = record_memory_authority_diff_suite().expect("authority diff suite runs");
+    let rendered = render_inventory(&reference, &authority);
+    let dir = scratch("inventory-beads");
+    write_inventory(&dir, &rendered).expect("writes inventory");
+
+    let live_beads = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .join(".beads/issues.jsonl");
+    assert_eq!(
+        check_inventory_with_beads(&dir, &rendered, &live_beads),
+        Ok(rendered.len()),
+        "live .beads/issues.jsonl must satisfy every planned-* owner bead in COVERAGE_CATALOG"
+    );
+
+    // Planted negative: mark frankengit-3wzm as closed in a private temp JSONL -> MUST fail closed.
+    let closed_beads = dir.join("planted_closed.jsonl");
+    std::fs::write(
+        &closed_beads,
+        "{\"id\":\"frankengit-3wzm\",\"title\":\"closed copy\",\"status\":\"closed\"}\n",
+    )
+    .expect("write planted closed beads");
+    match check_inventory_with_beads(&dir, &rendered, &closed_beads) {
+        Err(BridgeRefusal::OrphanOwnerBeads { violations, .. }) => {
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.contains("frankengit-3wzm") && v.contains("closed")),
+                "expected frankengit-3wzm closed violation, got {violations:?}"
+            );
+        }
+        other => panic!("planted closed owner bead must fail closed, got {other:?}"),
+    }
+
+    // Planted negative: empty JSONL (missing owner) -> MUST fail closed.
+    let empty_beads = dir.join("planted_empty.jsonl");
+    std::fs::write(&empty_beads, "").expect("write empty beads");
+    assert!(matches!(
+        check_inventory_with_beads(&dir, &rendered, &empty_beads),
+        Err(BridgeRefusal::OrphanOwnerBeads { .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

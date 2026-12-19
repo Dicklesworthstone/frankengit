@@ -50,7 +50,11 @@ else
 fi
 
 work=$(mktemp -d)
-trap 'rm -f -- "$work"/{OrderedResidue,Vectors}.{lean,olean} "$work"/{Refinement,DporRace,FalseVariant}.lean "$work/control.log"; rmdir -- "$work"' EXIT
+cleanup_work() {
+  rm -f -- "$work"/{OrderedResidue,Vectors}.{lean,olean} "$work"/{Refinement,DporRace,FalseVariant}.lean "$work/control.log"
+  rmdir -- "$work" 2>/dev/null || true
+}
+trap cleanup_work EXIT INT TERM
 cp "$proof_dir"/{OrderedResidue,Refinement,FalseVariant}.lean "$work/"
 cp "$proof_dir/generated/Vectors.lean" "$work/"
 cd "$work"

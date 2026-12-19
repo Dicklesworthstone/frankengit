@@ -1,28 +1,38 @@
 //! Live differential bridge check over a real file-backed `FsqliteAuthorityStore`
-//! (`frankengit-root-doctrine-x2mv.4.67`).
+//! (`frankengit-root-doctrine-x2mv.4.67`,
+//! `frankengit-lean-proof-bridge-hist04-hist05-l2ft`).
 //!
-//! Runs the exact same interrupted-publication and competing-CAS-loser-retry
-//! histories as `fgit-proof-bridge-gen authority-diff` against the production
-//! persistent FrankenSQLite authority store, confirms byte-for-byte trace parity
-//! with the reference `MemoryAuthorityStore` profile, verifies every step against
-//! the `OrderedResidue` refinement oracle, and proves both planted divergences
-//! fail closed.
+//! Exercises:
+//! 1. `HIST-03` + `HIST-05`: interrupted publication, competing CAS loser retry,
+//!    and SHA-1 / SHA-256 coupled ref+forge+pinned-`policy_epoch` publication
+//!    against a real file-backed `FsqliteAuthorityStore` with close+reopen
+//!    verification and byte-for-byte Lean vector parity against `MemoryAuthorityStore`.
+//! 2. `HIST-04`: scripted store-boundary `FaultKind::LoseResponse` (commit-before-loss)
+//!    and `FaultKind::LoseRequest` (loss-before-commit) with a REAL SQLite
+//!    close+reopen right at each `AbstractOp::Crash` boundary, exact-key
+//!    `resolve_ambiguous_cas`, `resolve_outcome`, and duplicate retry parity.
+//! 3. All four planted divergences (`PlantedDivergence::ALL`) failing closed
+//!    against the `OrderedResidue` refinement oracle.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use asupersync::cx::Cx as NativeCx;
 use fgit_authority::{
-    AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityStore, AuthorityVersionToken,
-    CasOutcome, DuplicateAbsenceWitness, HeadGeneration, HeadInit, HeadKey, HeadRead,
-    HeadReadReceipt, ImmutableKey, ImmutableRead, MemoryAuthorityStore, PutOutcome,
-    StoreInstanceId,
+    AmbiguityReason, AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityOpKind,
+    AuthorityRefusal, AuthorityStore, AuthorityVersionToken, CasOutcome, DuplicateAbsenceWitness,
+    EffectLog, EffectRecord, FaultKind, FaultLog, FaultPlan, FaultPosition, FaultRecord,
+    FaultableAuthorityStore, HeadGeneration, HeadInit, HeadKey, HeadRead, HeadReadReceipt,
+    ImmutableKey, ImmutableRead, MemoryAuthorityStore, OpIndex, PutOutcome, StoreInstanceId,
 };
 use fgit_authority_fsqlite::{EngineError, FsqliteAuthorityStore};
 use fgit_proof_bridge::{
     AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
-    render_authority_diff, verify_against_ordered_residue, verify_persisted_authority_histories,
+    record_crash_lost_response_histories, render_authority_diff, verify_against_ordered_residue,
+    verify_persisted_authority_histories,
 };
 use fgit_runtime::boot::{NodeRuntime, RuntimeProfile};
 use fgit_runtime::meter::BudgetClass;
@@ -36,7 +46,7 @@ impl Scratch {
     fn new(label: &str) -> Self {
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "fgit-x2mv467-lean-diff-{}-{label}.db",
+            "fgit-lean-diff-{}-{label}.db",
             std::process::id()
         ));
         let scratch = Self { path };
@@ -188,24 +198,367 @@ impl AuthorityStore for BlockingFsqliteAuthority<'_> {
     }
 }
 
+/// Real file-backed `FsqliteAuthorityStore` wrapped with a scripted store-boundary
+/// fault engine AND live SQLite close+reopen support for `HIST-04` (`Op.crash` +
+/// `Op.lostResponse`).
+#[derive(Default)]
+struct FaultState {
+    plan: FaultPlan,
+    op_index: u64,
+    kind_counts: BTreeMap<AuthorityOpKind, u64>,
+    crashed: bool,
+    logical_time: u64,
+    fault_sequence: u64,
+    effect_sequence: u64,
+    faults: Vec<FaultRecord>,
+    effects: Vec<EffectRecord>,
+}
+
+struct ReopenableFaultingFsqlite<'a> {
+    node: &'a NodeRuntime,
+    path: String,
+    instance: StoreInstanceId,
+    inner: Mutex<Option<BlockingFsqliteAuthority<'a>>>,
+    faults: Mutex<FaultState>,
+}
+
+impl<'a> ReopenableFaultingFsqlite<'a> {
+    fn open(node: &'a NodeRuntime, path: &str, instance: StoreInstanceId) -> Self {
+        let store = BlockingFsqliteAuthority::open(node, path, instance);
+        Self {
+            node,
+            path: path.to_owned(),
+            instance,
+            inner: Mutex::new(Some(store)),
+            faults: Mutex::new(FaultState::default()),
+        }
+    }
+
+    /// Closes the live SQLite handle and reopens the exact on-disk database file,
+    /// witnessing a real process-restart boundary at `AbstractOp::Crash`.
+    fn reopen_on_disk(&self) -> Result<(), AuthorityDiffRefusal> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = guard.take() {
+            store
+                .close()
+                .map_err(|err| AuthorityDiffRefusal::UnexpectedObservation {
+                    scenario: "reopen_on_disk",
+                    detail: format!("FsqliteAuthorityStore close failed: {err:?}"),
+                })?;
+        }
+        *guard = Some(BlockingFsqliteAuthority::open(
+            self.node,
+            &self.path,
+            self.instance,
+        ));
+        Ok(())
+    }
+
+    fn close_final(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = guard.take() {
+            store.close().expect("final close succeeds");
+        }
+    }
+
+    fn fault_state(&self) -> MutexGuard<'_, FaultState> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run_faulted<T>(
+        &self,
+        op_kind: AuthorityOpKind,
+        mut apply: impl FnMut(&BlockingFsqliteAuthority<'a>) -> Result<(T, bool), AuthorityFailure>,
+    ) -> Result<T, AuthorityFailure> {
+        let (at, directives) = {
+            let mut st = self.fault_state();
+            if st.crashed {
+                return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
+            }
+            let at = OpIndex::from_raw(st.op_index);
+            st.op_index = st.op_index.saturating_add(1);
+            let seen = st.kind_counts.entry(op_kind).or_insert(0);
+            let within_kind = OpIndex::from_raw(*seen);
+            *seen = seen.saturating_add(1);
+            let directives = st.plan.selecting(at, within_kind, op_kind);
+            (at, directives)
+        };
+
+        for directive in &directives {
+            match directive.kind {
+                FaultKind::Throttle => {
+                    self.record_fault(at, op_kind, directive.kind, false);
+                    return Err(AuthorityFailure::Refused(AuthorityRefusal::Throttled));
+                }
+                FaultKind::LoseRequest => {
+                    self.record_fault(at, op_kind, directive.kind, false);
+                    return Err(AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse));
+                }
+                FaultKind::Crash {
+                    position: FaultPosition::BeforeEffect,
+                } => {
+                    self.fault_state().crashed = true;
+                    self.record_fault(at, op_kind, directive.kind, false);
+                    return Err(AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse));
+                }
+                FaultKind::Delay {
+                    position: FaultPosition::BeforeEffect,
+                    ticks,
+                } => {
+                    {
+                        let mut st = self.fault_state();
+                        st.logical_time = st.logical_time.saturating_add(ticks);
+                    }
+                    self.record_fault(at, op_kind, directive.kind, false);
+                }
+                FaultKind::Crash { .. }
+                | FaultKind::Delay { .. }
+                | FaultKind::LoseResponse
+                | FaultKind::DuplicateRequest { .. } => {}
+            }
+        }
+
+        let (mut result, mutated) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let store = guard.as_ref().expect("SQLite store is open");
+            apply(store)?
+        };
+        self.record_effect(at, op_kind, mutated);
+
+        if let Some(directive) = directives
+            .iter()
+            .find(|d| matches!(d.kind, FaultKind::DuplicateRequest { .. }))
+        {
+            let (second, mutated2) = {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let store = guard.as_ref().expect("SQLite store is open");
+                apply(store)?
+            };
+            self.record_effect(at, op_kind, mutated2);
+            self.record_fault(at, op_kind, directive.kind, true);
+            if matches!(
+                directive.kind,
+                FaultKind::DuplicateRequest {
+                    deliver: fgit_authority::DuplicateDelivery::Second
+                }
+            ) {
+                result = second;
+            }
+        }
+
+        for directive in &directives {
+            match directive.kind {
+                FaultKind::Delay {
+                    position: FaultPosition::AfterEffect,
+                    ticks,
+                } => {
+                    {
+                        let mut st = self.fault_state();
+                        st.logical_time = st.logical_time.saturating_add(ticks);
+                    }
+                    self.record_fault(at, op_kind, directive.kind, true);
+                }
+                FaultKind::LoseResponse => {
+                    self.record_fault(at, op_kind, directive.kind, true);
+                    return Err(AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse));
+                }
+                FaultKind::Crash {
+                    position: FaultPosition::AfterEffect,
+                } => {
+                    self.fault_state().crashed = true;
+                    self.record_fault(at, op_kind, directive.kind, true);
+                    return Err(AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse));
+                }
+                FaultKind::Crash { .. }
+                | FaultKind::Delay { .. }
+                | FaultKind::LoseRequest
+                | FaultKind::Throttle
+                | FaultKind::DuplicateRequest { .. } => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn record_fault(
+        &self,
+        at: OpIndex,
+        op_kind: AuthorityOpKind,
+        kind: FaultKind,
+        effect_reached: bool,
+    ) {
+        let mut st = self.fault_state();
+        let sequence = st.fault_sequence;
+        st.fault_sequence = sequence.saturating_add(1);
+        let logical_time = st.logical_time;
+        st.faults.push(FaultRecord {
+            sequence,
+            at,
+            op_kind,
+            kind,
+            effect_reached,
+            logical_time,
+        });
+    }
+
+    fn record_effect(&self, at: OpIndex, op_kind: AuthorityOpKind, mutated: bool) {
+        let mut st = self.fault_state();
+        let sequence = st.effect_sequence;
+        st.effect_sequence = sequence.saturating_add(1);
+        let logical_time = st.logical_time;
+        st.effects.push(EffectRecord {
+            sequence,
+            at,
+            op_kind,
+            mutated,
+            logical_time,
+        });
+    }
+}
+
+impl FaultableAuthorityStore for ReopenableFaultingFsqlite<'_> {
+    fn install_fault_plan(&self, plan: FaultPlan) {
+        let mut st = self.fault_state();
+        st.plan = plan;
+        st.op_index = 0;
+        st.kind_counts.clear();
+        st.crashed = false;
+        st.logical_time = 0;
+        st.fault_sequence = 0;
+        st.effect_sequence = 0;
+        st.faults.clear();
+        st.effects.clear();
+    }
+
+    fn fault_log(&self) -> FaultLog {
+        FaultLog::from_records(self.fault_state().faults.clone())
+    }
+
+    fn effect_log(&self) -> EffectLog {
+        EffectLog::from_records(self.fault_state().effects.clone())
+    }
+
+    fn is_crashed(&self) -> bool {
+        self.fault_state().crashed
+    }
+
+    fn restart(&self) {
+        self.fault_state().crashed = false;
+    }
+}
+
+impl AuthorityStore for ReopenableFaultingFsqlite<'_> {
+    fn instance_id(&self) -> StoreInstanceId {
+        self.instance
+    }
+
+    fn limits(&self) -> AuthorityLimits {
+        AuthorityLimits::default()
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &ImmutableKey,
+        body: &[u8],
+    ) -> Result<PutOutcome, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::PutIfAbsent, |s| {
+            let out = s.put_if_absent(key, body)?;
+            let mutated = matches!(out, PutOutcome::Created);
+            Ok((out, mutated))
+        })
+    }
+
+    fn read_immutable(&self, key: &ImmutableKey) -> Result<ImmutableRead, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::ReadImmutable, |s| {
+            Ok((s.read_immutable(key)?, false))
+        })
+    }
+
+    fn initialize_head(
+        &self,
+        key: &HeadKey,
+        generation: HeadGeneration,
+        body: &[u8],
+    ) -> Result<HeadInit, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::InitializeHead, |s| {
+            let out = s.initialize_head(key, generation, body)?;
+            let mutated = matches!(out, HeadInit::Created(_));
+            Ok((out, mutated))
+        })
+    }
+
+    fn read_head(&self, key: &HeadKey) -> Result<HeadRead, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::ReadHead, |s| Ok((s.read_head(key)?, false)))
+    }
+
+    fn compare_exchange_head(
+        &self,
+        key: &HeadKey,
+        expected: AuthorityVersionToken,
+        new_generation: HeadGeneration,
+        new_body: &[u8],
+    ) -> Result<CasOutcome, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::CompareExchangeHead, |s| {
+            let out = s.compare_exchange_head(key, expected, new_generation, new_body)?;
+            let mutated = matches!(out, CasOutcome::Committed(_));
+            Ok((out, mutated))
+        })
+    }
+
+    fn publish_head_with_outcomes(
+        &self,
+        key: &HeadKey,
+        expected: AuthorityVersionToken,
+        new_generation: HeadGeneration,
+        new_body: &[u8],
+        outcomes: &[(ImmutableKey, Vec<u8>)],
+        witness: &DuplicateAbsenceWitness,
+    ) -> Result<CasOutcome, AuthorityFailure> {
+        self.run_faulted(AuthorityOpKind::CompareExchangeHead, |s| {
+            let out = s.publish_head_with_outcomes(
+                key,
+                expected,
+                new_generation,
+                new_body,
+                outcomes,
+                witness,
+            )?;
+            let mutated = matches!(out, CasOutcome::Committed(_));
+            Ok((out, mutated))
+        })
+    }
+
+    fn authenticate_head_receipt(
+        &self,
+        receipt: &HeadReadReceipt,
+    ) -> Result<AuthenticatedHead, AuthorityFailure> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .expect("SQLite store is open")
+            .authenticate_head_receipt(receipt)
+    }
+}
+
 #[test]
-fn fsqlite_authority_interrupted_publication_and_cas_retry_match_lean_model_and_reject_planted_divergence()
- {
+fn fsqlite_authority_hist03_hist04_hist05_match_lean_model_and_reject_all_planted_divergences() {
     let node = RuntimeProfile::deterministic()
         .build()
         .expect("deterministic runtime builds");
-    let scratch = Scratch::new("fsqlite-lean-diff");
+
+    // 1. HIST-03 + HIST-05 (SHA-1 & SHA-256 coupled ref+forge+policy_epoch) over real file-backed SQLite.
+    let scratch = Scratch::new("fsqlite-lean-diff-hist03-05");
     let persistent =
         BlockingFsqliteAuthority::open(&node, scratch.as_str(), StoreInstanceId::from_raw(41));
 
     let persistent_traces = record_authority_histories(&persistent)
         .expect("file-backed FsqliteAuthorityStore traces must refine OrderedResidue");
+    assert_eq!(persistent_traces.len(), 5);
     persistent
         .close()
         .expect("FsqliteAuthorityStore closes cleanly");
 
-    // Reopen the exact same on-disk SQLite file and verify all published heads
-    // and terminal decisions survive persistence reopen intact.
+    // Reopen exact same on-disk SQLite file and verify all 5 heads (including SHA-1 & SHA-256
+    // coupled ref+forge+policy_epoch=2) and all terminal decisions survived reopen.
     let reopened =
         BlockingFsqliteAuthority::open(&node, scratch.as_str(), StoreInstanceId::from_raw(41));
     verify_persisted_authority_histories(&reopened)
@@ -228,12 +581,39 @@ fn fsqlite_authority_interrupted_publication_and_cas_retry_match_lean_model_and_
         "emitted Lean Vectors.lean must be byte-identical across both backends"
     );
 
-    // Planted divergence controls: both must fail closed against OrderedResidue.
-    for kind in [
-        PlantedDivergence::InterruptedAdvancesGeneration,
-        PlantedDivergence::RetryFlipsTerminalOutcome,
-    ] {
-        let planted = plant_divergence(&persistent_traces, kind);
+    // 2. HIST-04 (FaultKind::LoseResponse commit-before-loss + FaultKind::LoseRequest
+    // loss-before-commit) with REAL on-disk SQLite close+reopen at every AbstractOp::Crash step.
+    let scratch_hist04 = Scratch::new("fsqlite-lean-diff-hist04");
+    let faulted_fsqlite = ReopenableFaultingFsqlite::open(
+        &node,
+        scratch_hist04.as_str(),
+        StoreInstanceId::from_raw(43),
+    );
+    let mut reopen_count = 0_usize;
+    let persistent_hist04 = record_crash_lost_response_histories(&faulted_fsqlite, || {
+        reopen_count += 1;
+        faulted_fsqlite.reopen_on_disk()
+    })
+    .expect("HIST-04 on real file-backed FsqliteAuthorityStore must refine OrderedResidue");
+    faulted_fsqlite.close_final();
+    assert_eq!(
+        reopen_count, 2,
+        "HIST-04 must execute a real SQLite close+reopen at both Op.crash boundaries"
+    );
+
+    let memory_hist04_store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(43));
+    let memory_hist04 = record_crash_lost_response_histories(&memory_hist04_store, || Ok(()))
+        .expect("HIST-04 on MemoryAuthorityStore must refine OrderedResidue");
+    assert_eq!(
+        persistent_hist04, memory_hist04,
+        "HIST-04 traces must be byte-identical between file-backed FsqliteAuthorityStore and MemoryAuthorityStore"
+    );
+
+    // 3. Combined suite across HIST-03 + HIST-04 + HIST-05: all 4 planted divergences MUST fail closed.
+    let mut all_persistent = persistent_traces;
+    all_persistent.extend(persistent_hist04);
+    for kind in PlantedDivergence::ALL {
+        let planted = plant_divergence(&all_persistent, kind);
         let failures: Vec<_> = planted
             .iter()
             .filter_map(|trace| verify_against_ordered_residue(trace).err())

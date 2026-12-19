@@ -29,12 +29,14 @@ structure Batch where
   generation : Nat
   refEffects : List Nat
   forgeEffects : List Nat
+  policyEpoch : Nat := 1
   deriving Repr
 
 structure State where
   sealed : TxId -> Bool
   outcomes : TxId -> Option TerminalOutcome
   generation : Nat
+  policyEpoch : Nat := 1
   headChain : List Batch
   published : List Batch
 
@@ -42,13 +44,15 @@ def initial : State := {
   sealed := fun _ => false
   outcomes := fun _ => none
   generation := 0
+  policyEpoch := 1
   headChain := []
   published := []
 }
 
 def validSuccessor (state : State) (candidate : Batch) : Prop :=
   candidate.predecessor = state.generation /\
-    candidate.generation = state.generation + 1
+    candidate.generation = state.generation + 1 /\
+    state.policyEpoch <= candidate.policyEpoch
 
 instance validSuccessorDecidable (state : State) (candidate : Batch) :
     Decidable (validSuccessor state candidate) := by
@@ -88,6 +92,7 @@ def apply : Operation -> State -> State
       if validSuccessor state candidate then {
         state with
           generation := candidate.generation
+          policyEpoch := candidate.policyEpoch
           headChain := candidate :: state.headChain
           published := candidate :: state.published
       } else state
@@ -217,8 +222,8 @@ theorem accepted_publish_is_continuous
     candidate.predecessor = state.generation /\
       (apply (.publish candidate) state).generation = state.generation + 1 /\
       (apply (.publish candidate) state).headChain.head? = some candidate := by
-  rcases accepted with ⟨predecessor, generation⟩
-  simp [apply, validSuccessor, predecessor, generation]
+  rcases accepted with ⟨predecessor, generation, policyMonotone⟩
+  simp [apply, validSuccessor, predecessor, generation, policyMonotone]
 
 /-- The explicit FG-004 boundary turns an externally observed successful CAS
 into the exact-predecessor publication fact used by the model theorem. -/
@@ -249,8 +254,8 @@ theorem apply_generation_is_monotone (operation : Operation) (state : State) :
   | interruptedPublication candidate => simp [apply]
   | publish candidate =>
       by_cases accepted : validSuccessor state candidate
-      · rcases accepted with ⟨predecessor, generation⟩
-        simp [apply, validSuccessor, predecessor, generation]
+      · rcases accepted with ⟨predecessor, generation, policyMonotone⟩
+        simp [apply, validSuccessor, predecessor, generation, policyMonotone]
       · simp [apply, accepted]
 
 /-- Core theorem 2: every execution preserves head-generation monotonicity;
@@ -275,8 +280,51 @@ theorem ref_and_forge_visibility_is_atomic
         some candidate.refEffects /\
       (apply (.publish candidate) state).published.head?.map Batch.forgeEffects =
         some candidate.forgeEffects := by
-  rcases accepted with ⟨predecessor, generation⟩
-  simp [apply, validSuccessor, predecessor, generation]
+  rcases accepted with ⟨predecessor, generation, policyMonotone⟩
+  simp [apply, validSuccessor, predecessor, generation, policyMonotone]
+
+/-- Core theorem 6: every accepted publication pins one monotone policy epoch
+for the entire attempt alongside its coupled ref and forge effects. -/
+theorem policy_epoch_pinned_per_attempt
+    (state : State) (candidate : Batch)
+    (accepted : validSuccessor state candidate) :
+    state.policyEpoch <= candidate.policyEpoch /\
+      (apply (.publish candidate) state).policyEpoch = candidate.policyEpoch /\
+      (apply (.publish candidate) state).published.head?.map Batch.policyEpoch =
+        some candidate.policyEpoch := by
+  rcases accepted with ⟨predecessor, generation, policyMonotone⟩
+  simp [apply, validSuccessor, predecessor, generation, policyMonotone]
+
+/-- No permitted operation moves the canonical policy epoch backwards. -/
+theorem apply_policy_epoch_is_monotone (operation : Operation) (state : State) :
+    state.policyEpoch <= (apply operation state).policyEpoch := by
+  cases operation with
+  | sealRequest target => simp [apply]
+  | decide target outcome =>
+      cases sealed : state.sealed target <;>
+        cases observed : state.outcomes target <;>
+          simp [apply, decide, sealed, observed]
+  | retry target outcome =>
+      cases sealed : state.sealed target <;>
+        cases observed : state.outcomes target <;>
+          simp [apply, decide, sealed, observed]
+  | crash => simp [apply]
+  | lostResponse => simp [apply]
+  | interruptedPublication candidate => simp [apply]
+  | publish candidate =>
+      by_cases accepted : validSuccessor state candidate
+      · rcases accepted with ⟨predecessor, generation, policyMonotone⟩
+        simp [apply, validSuccessor, predecessor, generation, policyMonotone]
+      · simp [apply, accepted]
+
+theorem head_policy_epoch_is_monotone
+    (state : State) (operations : List Operation) :
+    state.policyEpoch <= (run state operations).policyEpoch := by
+  induction operations generalizing state with
+  | nil => simp [run]
+  | cons operation rest inductionHypothesis =>
+      exact Nat.le_trans (apply_policy_epoch_is_monotone operation state)
+        (inductionHypothesis (apply operation state))
 
 /-- Core theorem 4: after an authority decision, a crash, lost response, and
 even a retry proposing the opposite outcome converge on the original terminal

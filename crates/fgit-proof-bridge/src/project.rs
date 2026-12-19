@@ -27,6 +27,15 @@ use fgit_types::native::GitOid;
 use fgit_types::refs::RefName;
 use fgit_types::{DecisionOutcome, DecisionSequence, RepositorySequence, TxId};
 
+/// Hard ceiling on concrete steps per projected trace (adversarial pre-allocation guardrail).
+pub const MAX_PROJECTED_STEPS: usize = 4096;
+/// Hard ceiling on encoded `.fgtrace` bytes read before decode.
+pub const MAX_TRACE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling on abstract operations projected from a single concrete step.
+pub const MAX_OPS_PER_STEP: usize = 256;
+/// Hard ceiling on ref or forge effect dictionary entries in a single publication.
+pub const MAX_EFFECTS_PER_PUBLISH: usize = 1024;
+
 /// The Lean model's terminal outcomes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbstractOutcome {
@@ -58,12 +67,11 @@ impl AbstractOutcome {
 
 /// One `OrderedResidue.Operation`.
 ///
-/// `crash` and `lostResponse` exist in the Lean model but are not produced
-/// here: the reference model records a cancellation, not a crash, and mapping
-/// one onto the other would assert a correspondence nothing checks. `retry`
-/// IS produced, exactly where the recorded history shows one: a decide that
-/// found its transaction already terminal. A vector set that never exercises
-/// `crash` or `lostResponse` is a stated limit, not a silent one.
+/// The reference model records cancellations rather than crashes, so golden
+/// projections emit `SealRequest`, `Decide`, `Retry`, `Publish`, and
+/// `InterruptedPublication`. Live authority differential histories
+/// (`HIST-04`, `authority_diff`) additionally emit `Crash` and `LostResponse`
+/// directly from `FaultKind::LoseResponse` and process-reopen observations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AbstractOp {
     /// `Operation.sealRequest`.
@@ -90,6 +98,13 @@ pub enum AbstractOp {
         /// The outcome the history had already recorded.
         outcome: AbstractOutcome,
     },
+    /// `Operation.crash`: client/process crash or persistent store close+reopen
+    /// boundary. Visible authority state must remain identical across the boundary.
+    Crash,
+    /// `Operation.lostResponse`: ambiguous RPC response loss after an authority
+    /// transition (e.g. `FaultKind::LoseResponse` on `CompareExchangeHead`).
+    /// Recovery resolves strictly from recorded authority history.
+    LostResponse,
     /// `Operation.publish`.
     Publish {
         /// Generation the batch claims to succeed.
@@ -104,6 +119,11 @@ pub enum AbstractOp {
         /// then raw position, ascending stream order — for every forge stream
         /// the publication advanced. Empty when it advanced none.
         forge_effects: Vec<u64>,
+        /// Pinned monotone `policy_epoch` under which this attempt published.
+        policy_epoch: u64,
+        /// Whether this publication belonged to a coupled ref+forge intent
+        /// (requiring both `ref_effects` and `forge_effects` atomically in one batch).
+        coupled_forge_required: bool,
     },
     /// `Operation.interruptedPublication`.
     InterruptedPublication {
@@ -133,6 +153,8 @@ pub struct ProjectedStep {
     pub decision_sequence_after: u64,
     /// Final repository sequence recorded by this head. Only commits advance it.
     pub repository_sequence_after: u64,
+    /// Pinned monotone policy epoch recorded by this head (starts at 1).
+    pub policy_epoch_after: u64,
 }
 
 /// A whole history, projected.
@@ -217,6 +239,24 @@ pub enum ProjectionRefusal {
         /// Step whose roots refused to decode.
         concrete_index: usize,
     },
+    /// The trace exceeded [`MAX_PROJECTED_STEPS`] before allocation.
+    TooManySteps {
+        /// Concrete step count supplied.
+        actual: usize,
+        /// Maximum admitted step count.
+        limit: usize,
+    },
+    /// A single step exceeded [`MAX_OPS_PER_STEP`] or [`MAX_EFFECTS_PER_PUBLISH`].
+    StepBoundExceeded {
+        /// Concrete step index.
+        concrete_index: usize,
+        /// Which limit was exceeded.
+        field: &'static str,
+        /// Observed count.
+        actual: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
 }
 
 /// Projects one recorded history onto the abstract model.
@@ -241,6 +281,12 @@ pub(crate) fn project_replayed(
     trace: &GoldenTrace,
     published: &[PublishedDecision],
 ) -> Result<ProjectedTrace, ProjectionRefusal> {
+    if trace.steps.len() > MAX_PROJECTED_STEPS {
+        return Err(ProjectionRefusal::TooManySteps {
+            actual: trace.steps.len(),
+            limit: MAX_PROJECTED_STEPS,
+        });
+    }
     let mut decisions = published.iter().peekable();
     let mut capsules = BTreeMap::new();
     let mut indices: BTreeMap<TxId, u64> = BTreeMap::new();
@@ -254,6 +300,7 @@ pub(crate) fn project_replayed(
     // indices on first sight, assigned in ascending order within each step.
     let mut ref_dictionary: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
     let mut stream_dictionary: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut current_policy_epoch: u64 = trace.genesis.policy.epoch.get();
 
     let index_of = |tx: TxId, indices: &mut BTreeMap<TxId, u64>, order: &mut Vec<(u64, String)>| {
         if let Some(found) = indices.get(&tx) {
@@ -327,11 +374,31 @@ pub(crate) fn project_replayed(
                             &roots_now.forge_positions,
                             &mut stream_dictionary,
                         );
+                        if ref_effects.len() > MAX_EFFECTS_PER_PUBLISH {
+                            return Err(ProjectionRefusal::StepBoundExceeded {
+                                concrete_index,
+                                field: "ref_effects",
+                                actual: ref_effects.len(),
+                                limit: MAX_EFFECTS_PER_PUBLISH,
+                            });
+                        }
+                        if forge_effects.len() > MAX_EFFECTS_PER_PUBLISH {
+                            return Err(ProjectionRefusal::StepBoundExceeded {
+                                concrete_index,
+                                field: "forge_effects",
+                                actual: forge_effects.len(),
+                                limit: MAX_EFFECTS_PER_PUBLISH,
+                            });
+                        }
+                        let coupled_forge_required =
+                            !ref_effects.is_empty() && !forge_effects.is_empty();
                         operations.push(AbstractOp::Publish {
                             predecessor,
                             generation,
                             ref_effects,
                             forge_effects,
+                            policy_epoch: current_policy_epoch,
+                            coupled_forge_required,
                         });
                         // The replayed decision stream supplies actual terminal identities
                         // and ordering. The position in this recorded head bounds the
@@ -367,10 +434,40 @@ pub(crate) fn project_replayed(
                     _ => None,
                 }
             }
+            (ModelInput::PublishConfiguration(request), observed) => {
+                let predecessor = request.expected_generation.get();
+                let generation = predecessor.saturating_add(1);
+                match observed {
+                    ObservedOutcome::ConfigurationWon => {
+                        current_policy_epoch = request.policy.epoch.get();
+                        Some(AbstractOp::Publish {
+                            predecessor,
+                            generation,
+                            ref_effects: Vec::new(),
+                            forge_effects: Vec::new(),
+                            policy_epoch: current_policy_epoch,
+                            coupled_forge_required: false,
+                        })
+                    }
+                    ObservedOutcome::ConfigurationLost => Some(AbstractOp::InterruptedPublication {
+                        predecessor,
+                        generation,
+                    }),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         previous_roots = Some(roots_now);
         operations.extend(projected);
+        if operations.len() > MAX_OPS_PER_STEP {
+            return Err(ProjectionRefusal::StepBoundExceeded {
+                concrete_index,
+                field: "operations",
+                actual: operations.len(),
+                limit: MAX_OPS_PER_STEP,
+            });
+        }
         steps.push(ProjectedStep {
             concrete_index,
             operations,
@@ -383,6 +480,7 @@ pub(crate) fn project_replayed(
                 .head
                 .latest_repository_sequence
                 .map_or(0, RepositorySequence::get),
+            policy_epoch_after: current_policy_epoch,
         });
     }
 

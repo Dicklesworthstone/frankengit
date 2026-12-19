@@ -11,11 +11,11 @@ open FgitBridge
     decision-only refusal when both writers asked to create the same ref. -/
 def sealedWritersAndWinner (sameRef : Bool) (trace : Trace) : Option (List Nat × Nat) := do
   let retried :: staged :: prepared :: lost :: won :: reversedPrefix := trace.steps.reverse | none
-  let [.publish predecessor generation [wonRef] [], .decide winner true] := won.ops | none
+  let [.publish predecessor generation [wonRef] [] _ _, .decide winner true] := won.ops | none
   let [.interruptedPublication lostPredecessor lostGeneration] := lost.ops | none
   let [] := prepared.ops | none
   let [] := staged.ops | none
-  let [.publish retryBasis successor retryRefs [], .decide loser committed] := retried.ops | none
+  let [.publish retryBasis successor retryRefs [] _ _, .decide loser committed] := retried.ops | none
   guard (retryBasis == generation && successor == retryBasis + 1 && retried.generationAfter == successor)
   guard (prepared.generationAfter == generation && staged.generationAfter == generation)
   guard (retried.decisionSequenceAfter == won.decisionSequenceAfter + 1)
@@ -64,7 +64,7 @@ def replaceRetry (trace : Trace) (target : Nat) (committed : Bool) : Trace :=
   match trace.steps.reverse with
   | last :: before =>
     match last.ops with
-    | [publish@(.publish _ _ _ _), .decide _ _] =>
+    | [publish@(.publish _ _ _ _ _ _), .decide _ _] =>
       { trace with steps := before.reverse ++
           [{ last with ops := [publish, .decide target committed],
                        repositorySequenceAfter := if committed then 2 else 1 }] }
