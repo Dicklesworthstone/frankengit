@@ -154,6 +154,20 @@ function subjectHtml(r: Repo, subject: string, href?: string) {
     .join("");
 }
 
+// One commit can supply every row of a directory or ref list, as well as
+// the header on every file. Leave oversized fields on the commit page.
+const SUMMARY_LIMIT = 512;
+const LONG_SUBJECT = "View long commit subject";
+
+function linkedSubject(r: Repo, c: Commit, url: string) {
+  return c.subject.length <= SUMMARY_LIMIT ? subjectHtml(r, c.subject, url)
+    : `<a ${selectionHref(url)}>${LONG_SUBJECT}</a>`;
+}
+
+function plainSubject(c: Commit) {
+  return c.subject.length <= SUMMARY_LIMIT ? escape(c.subject) : LONG_SUBJECT;
+}
+
 /** A commit message body as HTML: escaped, with its commit ids and #numbers linked. */
 function messageHtml(r: Repo, body: string) {
   return linkIds(r, escape(body)).replace(/(?<![&\w])#([1-9]\d{0,15})\b/g, (whole, n: string) => {
@@ -203,7 +217,12 @@ export function pageSources(r: Repo) {
     if (files) files.push(entry);
     else byCommit.set(id, [entry]);
   }
-  const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
+  // Migrate just the cached fragments that used to repeat oversized text.
+  // Directory rows have a subject but no author. Ordinary IDs stay byte-identical.
+  const summaryId = (c: Commit) => c.subject.length > SUMMARY_LIMIT || c.author.name.length > SUMMARY_LIMIT
+    ? `summary-v1:${c.oid}` : c.oid;
+  const subjectLinks = (c: Commit) => c.subject.length <= SUMMARY_LIMIT && c.subject.includes("#")
+    ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
   const plan = (m: MilestoneListItem) => [m.number, m.title, m.state, m.due_at, m.open_issues, m.closed_issues];
   // Hash one validated record at a time. A long thread can span many native
   // replies. Its version alone cannot establish the links or attribution.
@@ -237,7 +256,7 @@ export function pageSources(r: Repo) {
       }
       if (diff && data) {
         const range = pullCommits(r, data.source_tip, diff.base);
-        hash.update(JSON.stringify([diff.base, range.complete, range.commits.map(c => c.oid)]));
+        hash.update(JSON.stringify([diff.base, range.complete, range.commits.map(summaryId)]));
         for (const file of diff.files) hash.update(JSON.stringify([file, diffFileHref(file, { repo: r })]));
       } else if (comparison && "omitted" in comparison) {
         hash.update(JSON.stringify(comparison.omitted));
@@ -246,7 +265,10 @@ export function pageSources(r: Repo) {
     },
     history(ids: string[]) {
       // Verified Git IDs commit to the subjects, author dates and parents.
-      return digest("history-v1", COMMITS_PER_PAGE, r.branch, r.tip !== null, r.counts.commits, ids);
+      return digest("history-v1", COMMITS_PER_PAGE, r.branch, r.tip !== null, r.counts.commits, ids.map(id => {
+        const c = r.commits.get(id);
+        return c ? summaryId(c) : id;
+      }));
     },
     milestones(items: MilestoneListItem[], page: number, counts: ListCounts) {
       return digest("plans-v1", ISSUES_PER_PAGE, counts, items.length, listRows(items, page).map(plan));
@@ -276,15 +298,20 @@ export function pageSources(r: Repo) {
       // tree and last-change inputs, while each has its own storage key.
       const layout = directoryPages(r, path) > 1 ? `directory-paged-v1-${FILES_PER_PAGE}`
         : readme && readme.size > INLINE_LINES ? "directory-v3" : "directory-v2";
+      const rows = r.children.get(path)?.map(e => {
+        const id = r.last.get(e.path);
+        const c = id && r.commits.get(id);
+        return c && c.subject.length > SUMMARY_LIMIT ? summaryId(c) : id;
+      });
       return digest(layout, r.name, r.branch, dir?.oid ?? r.tip?.tree, readme?.path, readme?.size,
         readme && MARKDOWN.test(readme.path) ? markdownLinks : subjectLinks(last),
-        last.oid, r.children.get(path)?.map(e => r.last.get(e.path)), ...breadcrumbPages(path));
+        summaryId(last), rows, ...breadcrumbPages(path));
     },
     blob(entry: TreeEntry) {
       const last = lastChange(r, entry.path);
       return digest(
         entry.size > INLINE_LINES ? "source-windows-v1" : "source-breadcrumbs-v1",
-        entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
+        entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), summaryId(last),
         subjectLinks(last),
         // The same bytes can be a file or a link. A match can appear or disappear
         // in a later tree without changing the link or its last-change commit.
@@ -335,7 +362,9 @@ function pathHtml(key: string) {
 /** The newest commit touching `path`, as the bar above a file list or file. */
 function lastCommitBar(r: Repo, path: string, extra = "") {
   const c = lastChange(r, path);
-  return `<div class="boxhead"><div class="headline">${avatar(c.author.name)}<span class="who">${escape(c.author.name)}</span><span class="msg">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)}</span></div><div class="right"><span class="meta">${shaLink(r, c.oid)} · ${date(c.committer.time)}</span>${extra}</div></div>`;
+  const by = c.author.name.length <= SUMMARY_LIMIT ? `${avatar(c.author.name)}<span class="who">${escape(c.author.name)}</span>`
+    : `<span class="who">Long author name omitted</span>`;
+  return `<div class="boxhead"><div class="headline">${by}<span class="msg">${linkedSubject(r, c, `${r.base}/commit/${c.oid}`)}</span></div><div class="right"><span class="meta">${shaLink(r, c.oid)} · ${date(c.committer.time)}</span>${extra}</div></div>`;
 }
 
 function crumbs(r: Repo, path: string, isFile: boolean) {
@@ -394,7 +423,9 @@ function fileTable(r: Repo, dir: string, page = 1) {
     else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${name} @ ${short(e.oid)}</span></span>`;
     else if (isSymlink(e)) link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.link}<span>${name}</span><span class="badge">symlink</span></a>`;
     else link = `<a ${selectionHref(blobUrl(r, e.path))}>${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
-    const msg = c ? `<a ${commitHref(r, c.oid)} title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
+    const subject = c ? plainSubject(c) : "";
+    const title = c && c.subject.length <= SUMMARY_LIMIT ? ` title="${subject}"` : "";
+    const msg = c ? `<a ${commitHref(r, c.oid)}${title}>${subject}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
   const nav = pager(treeUrl(r, dir), page, directoryPages(r, dir), undefined, ["Previous", "Next"]);
@@ -695,6 +726,11 @@ function personLine(p: Person, verb: string) {
   return `${avatar(p.name, " sm")}<span class="who">${escape(p.name)}</span> ${verb} ${date(p.time)}`;
 }
 
+function authorSummary(c: Commit) {
+  return c.author.name.length <= SUMMARY_LIMIT ? personLine(c.author, "committed")
+    : `Long author name omitted · ${date(c.author.time)}`;
+}
+
 export function commitList(r: Repo, list: Commit[], page: number, pages: number): Fragment {
   const days: [string, Commit[]][] = [];
   for (const c of list) {
@@ -709,7 +745,7 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number)
         `<section class="day"><h3>${ICON.commit}Commits on ${dayLabel(key)}</h3><ul class="rows box">${cs
           .map(
             (c) =>
-              `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${escape(c.subject) || "<i>(no message)</i>"}</a><div class="sub">${personLine(c.author, "committed")}${c.parents.length > 1 ? ` · <span class="badge">merge</span>` : ""}</div></div><div class="side">${shaLink(r, c.oid)}${copyButton(c.oid, "Copy full commit id")}</div></li>`,
+              `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${plainSubject(c) || "<i>(no message)</i>"}</a><div class="sub">${authorSummary(c)}${c.parents.length > 1 ? ` · <span class="badge">merge</span>` : ""}</div></div><div class="side">${shaLink(r, c.oid)}${copyButton(c.oid, "Copy full commit id")}</div></li>`,
           )
           .join("")}</ul></section>`,
     )
@@ -900,9 +936,6 @@ function tagDetails(oid: string, tag: NonNullable<ForgeRef["tag"]>) {
 }
 
 const REFS_PER_PAGE = 100;
-// A single large commit can be the tip of every ref on a page. Leave
-// oversized fields on the commit page instead of repeating them per row.
-const REF_SUMMARY_LIMIT = 512;
 
 /** Sort the verified inventory and resolve unique tag paths once for the entire list. */
 export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags") {
@@ -932,7 +965,7 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags") {
     return digest("ref-list-v1", r.base, kind, REFS_PER_PAGE, page, n,
       subset(page).map(({ ref, c, isDefault }) => {
         const url = target(ref, c);
-        const links = c && c.subject.length <= REF_SUMMARY_LIMIT && c.subject.includes("#")
+        const links = c && c.subject.length <= SUMMARY_LIMIT && c.subject.includes("#")
           ? subjectHtml(r, c.subject, url) : null;
         return [ref, isDefault, url, links];
       }));
@@ -945,9 +978,8 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags") {
       const url = target(ref, c);
       let sub = "";
       if (c && url) {
-        const subject = c.subject.length <= REF_SUMMARY_LIMIT ? subjectHtml(r, c.subject, url)
-          : `<a ${selectionHref(url)}>View long commit subject</a>`;
-        const by = c.committer.name.length <= REF_SUMMARY_LIMIT ? personLine(c.committer, "")
+        const subject = linkedSubject(r, c, url);
+        const by = c.committer.name.length <= SUMMARY_LIMIT ? personLine(c.committer, "")
           : `Long committer name omitted · ${date(c.committer.time)}`;
         sub = `<div class="sub">${subject} · ${by}</div>`;
       }
@@ -1390,7 +1422,7 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const partial = range && !range.complete;
   const commitRows = commits.length
     ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
-        .map((c) => `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${escape(c.subject)}</a><div class="sub">${personLine(c.author, "committed")}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
+        .map((c) => `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${plainSubject(c)}</a><div class="sub">${authorSummary(c)}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
         .join("")}</ul></section>`
     : "";
   let filesHtml = "";

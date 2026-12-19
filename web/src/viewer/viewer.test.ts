@@ -668,6 +668,64 @@ test("large repeated ref summaries retain the full subject and committer on the 
   expect(detail.html).toContain("/issues/7");
 });
 
+test("a shared last change cannot multiply an oversized subject across a directory", () => {
+  const r = repo([A, B, C]);
+  const dir = { path: "src", type: "tree", mode: "040000", size: -1, oid: C } as const;
+  const files = Array.from({ length: 250 }, (_, i) =>
+    ({ path: `src/f${i}`, type: "blob", mode: "100644", size: 1, oid: A } as const));
+  r.children.set(dir.path, files);
+  for (const file of files) r.last.set(file.path, B);
+  const file = files[0]!;
+  const comparison = { base: C, files: [] };
+  const keys = () => {
+    const s = pageSources(r);
+    return [s.directory(dir), s.blob(file), s.history([B]), s.pull(pull([]), comparison)];
+  };
+  const ordinary = { ...commit(B), parents: [C] };
+  r.commits.set(B, ordinary);
+  const original = keys();
+  // Hold IDs fixed to simulate cache inputs from the prior renderer, which
+  // only included IDs for these rows. The directory bar still points to A.
+  const fit = "🙂".repeat(256);
+  r.commits.set(B, { ...ordinary, subject: fit, author: { ...who, name: fit } });
+  expect(keys()).toEqual(original);
+  expect(tree(r, "src").html).toContain(`title="${fit}">${fit}</a>`);
+  expect(blob(r, file, bytes("a")).html).toContain(`class="who">${fit}</span>`);
+
+  const subject = "x".repeat(8192) + " #7";
+  const name = fit + "!";
+  const long = { ...ordinary, subject, author: { ...who, name } };
+  r.commits.set(B, long);
+  keys().forEach((key, i) => expect(key).not.toBe(original[i]!));
+  const rows = tree(r, "src").html;
+  expect(rows.length).toBeLessThan(500_000);
+  expect(rows.split(`href="/forge/demo/commit/${B}" data-fg-select>View long commit subject</a>`).length - 1).toBe(files.length);
+  r.last.set("src", B);
+  const shortKeys = keys();
+  for (const html of [tree(r, "src").html, blob(r, file, bytes("a")).html,
+    commitList(r, [long], 1, 1).html, pullPage(r, pull([]), comparison).html]) {
+    expect(html).toContain("View long commit subject");
+    expect(html).toContain("Long author name omitted");
+    expect(html).not.toContain(name);
+    expect(html).not.toContain("x".repeat(16));
+    expect(html).not.toContain("/issues/7");
+  }
+  const detail = commitPage(r, long, []);
+  expect(detail.html).toContain(name);
+  expect(detail.html).toContain("x".repeat(8192));
+  expect(detail.html).toContain("/issues/7");
+  r.numbers.set(7, "pulls");
+  expect(keys().slice(0, 3)).toEqual(shortKeys.slice(0, 3));
+
+  // Author alone affects the bar and lists but never a file row.
+  r.last.delete("src");
+  r.numbers.set(7, "issues");
+  r.commits.set(B, { ...ordinary, author: long.author });
+  const authorOnly = keys();
+  expect(authorOnly[0]).toBe(original[0]);
+  for (const i of [1, 2, 3]) expect(authorOnly[i]).not.toBe(original[i]);
+});
+
 test("ordinary Git names cannot select inherited highlighting or language entries", () => {
   const names = ["constructor", "src/toString", "__proto__", "file.constructor", "dir/file.__proto__"];
   for (const path of names) {

@@ -180,6 +180,22 @@ row shows the subject and committer name up to 512 UTF-16 code units
 each. Longer fields are omitted in full and marked on the row. Follow
 the commit link to read them.
 
+### Why a file listing might say “View long commit subject”
+
+A single import can be the last change to every file in a directory.
+Copying the entire subject into each row and its tooltip would make
+the listing grow with both the number of files and the length of the
+message. File and directory headers, file rows, commit history and
+pull request history use the same 512-unit limit for each subject or
+author name they show. A long name leaves the date visible. Follow
+the commit link for the full name, message and linked issue numbers.
+
+The generator stores a separate input digest for each reusable page.
+It marks a commit ID in that digest when the preview omits a field.
+This refreshes affected listings on the next run even when the branch
+has stayed still. A long author name alone leaves file rows reusable
+because those rows show only the subject and date.
+
 ### Recovering the page size after a large reply
 
 The [generator's source reader](src/viewer/forge.ts) walks the whole tree
