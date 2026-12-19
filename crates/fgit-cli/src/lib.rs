@@ -4,6 +4,7 @@
 
 extern crate self as fgit_cli;
 
+pub mod agent_capability_chain;
 pub mod agent_context;
 pub mod agent_credential_token;
 pub mod agent_recover;

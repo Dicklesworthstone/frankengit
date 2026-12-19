@@ -392,6 +392,105 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                 }
             };
         }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "mint-capability")
+        {
+            return match fgit_cli::agent_capability_chain::run_mint_capability(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json("mint_capability", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "attenuate-capability")
+        {
+            return match fgit_cli::agent_capability_chain::run_attenuate_capability(&arguments[2..])
+            {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json(
+                            "attenuate_capability",
+                            &error
+                        )
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "issue-discharge")
+        {
+            return match fgit_cli::agent_capability_chain::run_issue_discharge(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json("issue_discharge", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "seal-capability")
+        {
+            return match fgit_cli::agent_capability_chain::run_seal_capability(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json("seal_capability", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "export-revocation-proof")
+        {
+            return match fgit_cli::agent_capability_chain::run_export_revocation_proof(
+                &arguments[2..],
+            ) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json(
+                            "export_revocation_proof",
+                            &error
+                        )
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "verify-discharge")
+        {
+            return match fgit_cli::agent_capability_chain::run_verify_discharge(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_capability_chain::error_json("verify_discharge", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
         return match fgit_cli::agent_context::run(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

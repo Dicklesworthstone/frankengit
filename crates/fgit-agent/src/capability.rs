@@ -35,8 +35,14 @@
 
 use core::fmt;
 
-use fgit_crypto::{TAG_BYTES, hmac_sha256, verify_mac};
-use fgit_resource::{ResourceVector, algebra::ResourceError};
+use fgit_crypto::{
+    CapabilityChainRefusal, CapabilityVerificationContext, DelegationChainRevocationProof,
+    EffectiveCapabilityScope, RevocationId, RevocationRootCommitment, SealedCapabilitySubmission,
+    TAG_BYTES, VerifiedAttenuatedCapability, hmac_sha256, verify_mac,
+    verify_sealed_capability_chain,
+};
+use fgit_resource::{Grade, ResourceVector, algebra::ResourceError};
+use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 
 use crate::classes::{ClassSet, UnknownClassBits};
 
@@ -719,6 +725,175 @@ impl fmt::Display for ChainRefused {
 
 impl core::error::Error for ChainRefused {}
 
+// ---------------------------------------------------------------------------
+// Biscuit-style asymmetric ephemeral Ed25519 capability chains & Sparse-Merkle
+// revocation policy bridge (`frankengit-8259`, `alien_cs_graveyard §11.8/§11.16`).
+// ---------------------------------------------------------------------------
+
+/// Policy controlling whether legacy symmetric MAC capability grants remain
+/// acceptable or whether an asymmetric Biscuit-style ephemeral Ed25519
+/// capability chain with Sparse-Merkle non-revocation proofs is mandatory.
+///
+/// When [`Self::RequireAsymmetricChain`] is configured, missing asymmetric
+/// submissions fail closed — never silently downgrading to legacy grants.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CapabilityGrantPolicyMode {
+    /// Legacy symmetric MAC grants remain admitted alongside optional asymmetric chains.
+    #[default]
+    LegacyMacPermitted,
+    /// Fail-closed: requires a cryptographically verified [`SealedCapabilitySubmission`].
+    RequireAsymmetricChain,
+}
+
+/// Typed refusal when bridging and verifying an asymmetric capability chain in
+/// `fgit-agent`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AsymmetricCapabilityRefusal {
+    /// Policy requires an asymmetric Biscuit-style capability chain, but none was supplied.
+    AsymmetricChainRequired,
+    /// Underlying asymmetric chain, final seal, third-party discharge, or Sparse-Merkle
+    /// revocation verification failed.
+    Chain(CapabilityChainRefusal),
+    /// Decoded effective operations mask contained unknown operation class bits.
+    UnknownOperationBits(UnknownClassBits),
+}
+
+impl fmt::Display for AsymmetricCapabilityRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AsymmetricChainRequired => f.write_str(
+                "policy requires an asymmetric ephemeral Ed25519 capability chain; legacy downgrade refused",
+            ),
+            Self::Chain(err) => write!(f, "asymmetric capability verification refused: {err}"),
+            Self::UnknownOperationBits(err) => {
+                write!(f, "asymmetric capability operation mask invalid: {err}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AsymmetricCapabilityRefusal {}
+
+impl From<CapabilityChainRefusal> for AsymmetricCapabilityRefusal {
+    fn from(err: CapabilityChainRefusal) -> Self {
+        Self::Chain(err)
+    }
+}
+
+/// Converts a 128-bit [`CapabilityId`] into its canonical 16-byte [`RevocationId`].
+#[must_use]
+pub const fn capability_id_to_revocation_id(id: CapabilityId) -> RevocationId {
+    id.value().to_be_bytes()
+}
+
+/// Converts a canonical 16-byte [`RevocationId`] back into a [`CapabilityId`].
+#[must_use]
+pub const fn revocation_id_to_capability_id(id: RevocationId) -> CapabilityId {
+    CapabilityId::new(u128::from_be_bytes(id))
+}
+
+/// Returns the full hierarchical delegation chain as [`CapabilityId`] values
+/// (`[root_token_id, hop_1, ..., hop_k]`).
+#[must_use]
+pub fn delegation_chain_capability_ids(
+    verified: &VerifiedAttenuatedCapability,
+) -> Vec<CapabilityId> {
+    verified
+        .delegation_chain_ids
+        .iter()
+        .copied()
+        .map(revocation_id_to_capability_id)
+        .collect()
+}
+
+/// Converts a verified effective `allowed_operations_mask` into a typed
+/// [`ClassSet`], failing closed on any unknown bit above `CLASS_COUNT`.
+pub fn effective_scope_class_set(
+    scope: &EffectiveCapabilityScope,
+) -> Result<ClassSet, AsymmetricCapabilityRefusal> {
+    let raw = u16::try_from(scope.allowed_operations_mask).map_err(|_| {
+        AsymmetricCapabilityRefusal::UnknownOperationBits(UnknownClassBits { unknown: u16::MAX })
+    })?;
+    ClassSet::from_bits(raw).map_err(AsymmetricCapabilityRefusal::UnknownOperationBits)
+}
+
+/// Request context expressed in native `fgit-agent` / `fgit-types` types for
+/// verifying a [`SealedCapabilitySubmission`] with zero shared secrets.
+pub struct AsymmetricCapabilityAuthorizationRequest<'a> {
+    pub trusted_issuer_pubkey: [u8; 32],
+    pub producer_pubkey: Option<[u8; 32]>,
+    pub tenant_id: TenantId,
+    pub repository_id: RepositoryId,
+    pub hash_algorithm: GitHashAlgorithm,
+    pub target_ref: Option<&'a RefName>,
+    pub requested_quota: ResourceVector,
+    pub requested_operations: ClassSet,
+    pub logical_now: LogicalTime,
+    pub request_binding_digest: [u8; 32],
+    pub ecc_commitment: Option<[u8; 32]>,
+    pub revocation_root: &'a RevocationRootCommitment,
+    pub min_revocation_epoch: u64,
+    pub revocation_proof: &'a DelegationChainRevocationProof,
+}
+
+/// Verifies an optional [`SealedCapabilitySubmission`] under
+/// [`CapabilityGrantPolicyMode`], enforcing fail-closed non-downgrade semantics
+/// when [`CapabilityGrantPolicyMode::RequireAsymmetricChain`] is active.
+pub fn verify_asymmetric_agent_capability(
+    submission: Option<&SealedCapabilitySubmission>,
+    policy: CapabilityGrantPolicyMode,
+    req: &AsymmetricCapabilityAuthorizationRequest<'_>,
+) -> Result<Option<VerifiedAttenuatedCapability>, AsymmetricCapabilityRefusal> {
+    let Some(submission) = submission else {
+        return match policy {
+            CapabilityGrantPolicyMode::LegacyMacPermitted => Ok(None),
+            CapabilityGrantPolicyMode::RequireAsymmetricChain => {
+                Err(AsymmetricCapabilityRefusal::AsymmetricChainRequired)
+            }
+        };
+    };
+    let ctx = CapabilityVerificationContext {
+        trusted_issuer_pubkey: req.trusted_issuer_pubkey,
+        producer_pubkey: req.producer_pubkey,
+        tenant_id: *req.tenant_id.as_bytes(),
+        repository_id: *req.repository_id.as_bytes(),
+        hash_algorithm: req.hash_algorithm,
+        target_ref: req.target_ref.map(RefName::as_bytes),
+        requested_bytes: req.requested_quota.get(Grade::Bytes),
+        requested_operations_mask: u64::from(req.requested_operations.bits()),
+        current_epoch: req.logical_now.value(),
+        request_binding_digest: req.request_binding_digest,
+        ecc_commitment: req.ecc_commitment,
+        revocation_root: req.revocation_root,
+        min_revocation_epoch: req.min_revocation_epoch,
+        revocation_proof: req.revocation_proof,
+    };
+    let verified = verify_sealed_capability_chain(submission, &ctx)?;
+    let _ = effective_scope_class_set(&verified.effective_scope)?;
+    Ok(Some(verified))
+}
+
+/// Re-exports of Biscuit-style asymmetric capability chain and Sparse-Merkle
+/// revocation types for direct consumption by `fgit-node` and `fgit-cli`.
+pub mod asymmetric {
+    pub use super::{
+        AsymmetricCapabilityAuthorizationRequest, AsymmetricCapabilityRefusal,
+        CapabilityGrantPolicyMode, capability_id_to_revocation_id, delegation_chain_capability_ids,
+        effective_scope_class_set, revocation_id_to_capability_id,
+        verify_asymmetric_agent_capability,
+    };
+    pub use fgit_crypto::{
+        CapabilityChainRefusal, CapabilityToken, CapabilityVerificationContext, ChainCaveat,
+        DelegationChainRevocationProof, EffectiveCapabilityScope, EphemeralCapabilityKey,
+        MAX_CAVEAT_CHAIN_DEPTH, RevocationId, RevocationRootCommitment, RevocationTree,
+        RevocationTreeRefusal, RootCapabilityParams, SealedCapabilitySubmission,
+        ThirdPartyCaveatSpec, ThirdPartyDischargeBlock, ThirdPartyDischargeParams,
+        VerifiedAttenuatedCapability, derive_capability_verifier_key_id,
+        derive_hop_capability_id_16, derive_issuer_key_id, submission_revocable_ids,
+        verify_sealed_capability_chain,
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Capability, CapabilityId, ChainRefused, LogicalTime, check_tag, verify_chain};
@@ -811,5 +986,146 @@ mod tests {
         let leaf = verify_chain(&[sealed_parent, sealed_child], KEY)
             .expect("an equally-scoped, correctly sealed child is a legal delegation");
         assert_eq!(leaf.id(), CapabilityId::new(2));
+    }
+
+    #[test]
+    fn require_asymmetric_policy_refuses_legacy_downgrade_and_accepts_verified_multi_hop_chain() {
+        use super::asymmetric::{
+            AsymmetricCapabilityAuthorizationRequest, AsymmetricCapabilityRefusal,
+            CapabilityGrantPolicyMode, CapabilityToken, ChainCaveat, RevocationTree,
+            RootCapabilityParams, ThirdPartyCaveatSpec, ThirdPartyDischargeBlock,
+            ThirdPartyDischargeParams, capability_id_to_revocation_id,
+            delegation_chain_capability_ids, effective_scope_class_set, submission_revocable_ids,
+            verify_asymmetric_agent_capability,
+        };
+        use fgit_crypto::DsseEd25519SigningKey;
+        use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
+
+        let issuer_seed = [0x41_u8; 32];
+        let verifier_seed = [0x42_u8; 32];
+        let issuer_pk = *DsseEd25519SigningKey::from_seed(issuer_seed)
+            .verifying_key()
+            .as_bytes();
+        let verifier_pk = *DsseEd25519SigningKey::from_seed(verifier_seed)
+            .verifying_key()
+            .as_bytes();
+        let tenant = TenantId::from_bytes([0x11; 16]);
+        let repo = RepositoryId::from_bytes([0x22; 16]);
+        let target_ref = RefName::try_new(b"refs/heads/agent/task-9").unwrap();
+        let root_cap_id = CapabilityId::new(0x0102_0304);
+        let root_ops = ClassSet::from_classes(&[
+            OperationClass::TreeFsWorkspace,
+            OperationClass::PreparePublication,
+            OperationClass::PublishRefTransaction,
+        ]);
+        let worker_ops = ClassSet::from_classes(&[
+            OperationClass::PreparePublication,
+            OperationClass::PublishRefTransaction,
+        ]);
+        let ecc_commit = [0x9A; 32];
+        let req_bind = [0x5B; 32];
+
+        let (root_tok, ek1) = CapabilityToken::mint(
+            &issuer_seed,
+            [0x61; 32],
+            RootCapabilityParams {
+                root_token_id: capability_id_to_revocation_id(root_cap_id),
+                tenant_id: *tenant.as_bytes(),
+                repository_id: *repo.as_bytes(),
+                hash_algorithm: GitHashAlgorithm::Sha256,
+                not_before_epoch: 1,
+                expires_at_epoch: 500,
+                max_bytes: 65_536,
+                allowed_operations_mask: u64::from(root_ops.bits()),
+                caveats: vec![ChainCaveat::RefPrefix(b"refs/heads/agent/".to_vec())],
+            },
+        )
+        .unwrap();
+
+        let (worker_tok, ek2, hop1_id) = root_tok
+            .attenuate(
+                ek1,
+                [0x62; 32],
+                vec![
+                    ChainCaveat::RefPrefix(b"refs/heads/agent/task-9".to_vec()),
+                    ChainCaveat::MaxBytes(8_192),
+                    ChainCaveat::AllowedOperationsMask(u64::from(worker_ops.bits())),
+                    ChainCaveat::ThirdPartyDischarge(
+                        ThirdPartyCaveatSpec::new(verifier_pk, Some(ecc_commit), Some(400)).unwrap(),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let discharge = ThirdPartyDischargeBlock::issue(
+            &verifier_seed,
+            &worker_tok,
+            ThirdPartyDischargeParams {
+                ecc_commitment: ecc_commit,
+                tenant_id: *tenant.as_bytes(),
+                repository_id: *repo.as_bytes(),
+                hash_algorithm: GitHashAlgorithm::Sha256,
+                issued_at_epoch: 10,
+                expires_at_epoch: 300,
+            },
+        )
+        .unwrap();
+        let submission = worker_tok
+            .seal_submission(&ek2, req_bind, vec![discharge])
+            .unwrap();
+        let rev_tree =
+            RevocationTree::build(*tenant.as_bytes(), *repo.as_bytes(), 4, [0x77; 32], []).unwrap();
+        let rev_proof = rev_tree
+            .prove_chain_non_revocation(&submission_revocable_ids(&submission).unwrap())
+            .unwrap();
+
+        let req = AsymmetricCapabilityAuthorizationRequest {
+            trusted_issuer_pubkey: issuer_pk,
+            producer_pubkey: None,
+            tenant_id: tenant,
+            repository_id: repo,
+            hash_algorithm: GitHashAlgorithm::Sha256,
+            target_ref: Some(&target_ref),
+            requested_quota: ResourceVector::single(Grade::Bytes, 4_096),
+            requested_operations: worker_ops,
+            logical_now: LogicalTime::new(50),
+            request_binding_digest: req_bind,
+            ecc_commitment: Some(ecc_commit),
+            revocation_root: rev_tree.root(),
+            min_revocation_epoch: 4,
+            revocation_proof: &rev_proof,
+        };
+
+        // Fail-closed non-downgrade: RequireAsymmetricChain refuses None!
+        assert_eq!(
+            verify_asymmetric_agent_capability(
+                None,
+                CapabilityGrantPolicyMode::RequireAsymmetricChain,
+                &req
+            ),
+            Err(AsymmetricCapabilityRefusal::AsymmetricChainRequired)
+        );
+        // Legacy policy permits None cleanly.
+        assert_eq!(
+            verify_asymmetric_agent_capability(
+                None,
+                CapabilityGrantPolicyMode::LegacyMacPermitted,
+                &req
+            ),
+            Ok(None)
+        );
+        // Valid multi-hop asymmetric chain succeeds and preserves typed ClassSet & CapabilityIds!
+        let verified = verify_asymmetric_agent_capability(
+            Some(&submission),
+            CapabilityGrantPolicyMode::RequireAsymmetricChain,
+            &req,
+        )
+        .unwrap()
+        .expect("verified asymmetric capability");
+        assert_eq!(effective_scope_class_set(&verified.effective_scope).unwrap(), worker_ops);
+        assert_eq!(
+            delegation_chain_capability_ids(&verified),
+            vec![root_cap_id, CapabilityId::new(u128::from_be_bytes(hop1_id))]
+        );
     }
 }

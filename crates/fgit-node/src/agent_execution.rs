@@ -50,18 +50,20 @@ use fgit_agent::ref_publication::{
 use fgit_agent::{
     AgentChangePlan, AgentChangePlanSpec, AgentControlPulse, AgentInstanceId,
     AgentPublicationEvidence, AgentPublicationRefusal, AgentRefTransaction, AgentSituationReceipt,
-    AuthorityReadReceipt, CapabilityId, ClassSet, ContextControl, ContextPacket, ContextSource,
-    CurrentAuthorityCapabilityRevocationReadRefusal, CurrentAuthorityRevocationCheckedEffectBroker,
-    EccPolicy, EvidenceCarryingChange, EvidenceClass, EvidenceRecordRef,
-    IndependenceClassification, IntentRun, IntentRunCommitment, LearningRequirementOutcome,
-    LogicalTime, OperationClass, PartyFacts, PlanApproval, PlanCheckpoint, PlanCheckpointId,
-    PlanCheckpointPurpose, PlanEvidenceRequirement, PlanRequirementId, PlanStopConditionSet,
-    PlanSurface, PlanSurfaceKind, ProtocolRefusal, RejectedShortcutSet, RequirementDisposition,
-    RetrievalChannel, RunId, RunReconciliationReport, SituationComponent, SituationComponentKind,
-    TaskPhase, VerifiedCapabilityChain, VerifierAttestation, VerifierAttestationEnvelope,
-    VerifierAttestationExpectation, VerifierAttestationRefusal, WorkConflict,
-    WorkEligibilityInputs, WorkFrontier, WorkItem, WorkRankingInputs, WorkTaskId,
-    read_current_authority_capability_revocations_async,
+    AsymmetricCapabilityAuthorizationRequest, AsymmetricCapabilityRefusal, AuthorityReadReceipt,
+    CapabilityGrantPolicyMode, CapabilityId, ClassSet, ContextControl, ContextPacket,
+    ContextSource, CurrentAuthorityCapabilityRevocationReadRefusal,
+    CurrentAuthorityRevocationCheckedEffectBroker, EccPolicy, EvidenceCarryingChange,
+    EvidenceClass, EvidenceRecordRef, IndependenceClassification, IntentRun, IntentRunCommitment,
+    LearningRequirementOutcome, LogicalTime, OperationClass, PartyFacts, PlanApproval,
+    PlanCheckpoint, PlanCheckpointId, PlanCheckpointPurpose, PlanEvidenceRequirement,
+    PlanRequirementId, PlanStopConditionSet, PlanSurface, PlanSurfaceKind, ProtocolRefusal,
+    RejectedShortcutSet, RequirementDisposition, RetrievalChannel, RunId, RunReconciliationReport,
+    SituationComponent, SituationComponentKind, TaskPhase, VerifiedCapabilityChain,
+    VerifierAttestation, VerifierAttestationEnvelope, VerifierAttestationExpectation,
+    VerifierAttestationRefusal, WorkConflict, WorkEligibilityInputs, WorkFrontier, WorkItem,
+    WorkRankingInputs, WorkTaskId, read_current_authority_capability_revocations_async,
+    revocation_id_to_capability_id, verify_asymmetric_agent_capability,
 };
 use fgit_authority::{
     CapabilityRevocationGenerationBody, HeadReadReceipt, IdempotencyKey, PublicationOutcome,
@@ -80,7 +82,11 @@ use fgit_codec::{
     CryptoBodyIdentity, RepositoryAuthorityHeadBody, RepositoryDecision,
     RepositoryDecisionBatchBody, RepositoryIncarnationConfigurationBodyV2_2,
 };
-use fgit_crypto::{GitHashAlgorithm, sha256_digest};
+use fgit_crypto::{
+    DelegationChainRevocationProof, GitHashAlgorithm, RevocationId, RevocationRootCommitment,
+    RevocationTree, RevocationTreeRefusal, SealedCapabilitySubmission,
+    VerifiedAttenuatedCapability, sha256_digest, submission_revocable_ids,
+};
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_reference::effect::FoldBasis;
@@ -907,6 +913,32 @@ pub struct RecoveredAgentExecution {
     pub log: AgentExecutionLog,
 }
 
+/// Canonical admission expectation verified by
+/// [`OneNode::verify_attenuated_capability_submission_in`] against live
+/// `RepositoryAuthorityHead` Sparse-Merkle revocation state (`frankengit-8259`).
+pub struct NodeCapabilityAdmissionExpectation<'a> {
+    /// Trusted issuer Ed25519 verifying key (never read from untrusted token).
+    pub trusted_issuer_pubkey: [u8; 32],
+    /// Optional producer Ed25519 verifying key (for non-collusion enforcement).
+    pub producer_pubkey: Option<[u8; 32]>,
+    /// Target ref checked against every attenuated `RefPrefix` caveat.
+    pub target_ref: Option<&'a RefName>,
+    /// Requested resource quota checked against `max_bytes`.
+    pub requested_quota: ResourceVector,
+    /// Requested operation classes checked against `allowed_operations_mask`.
+    pub requested_operations: ClassSet,
+    /// Logical timestamp checked against token and discharge validity windows.
+    pub logical_now: LogicalTime,
+    /// Exact 32-byte request binding checked against the mandatory final seal.
+    pub request_binding_digest: [u8; 32],
+    /// Optional 32-byte ECC/closure commitment required when third-party caveats exist.
+    pub ecc_commitment: Option<[u8; 32]>,
+    /// Optional caller-supplied `O(log N)` revocation proof; when `Some`,
+    /// verified against the live authority head's root and anti-rollback epoch.
+    /// When `None`, `OneNode` derives and verifies a fresh proof from the live head.
+    pub supplied_revocation_proof: Option<&'a DelegationChainRevocationProof>,
+}
+
 /// Typed refusal across all execution, ECC, containment, codec, and recovery stages.
 #[derive(Debug)]
 pub enum AgentExecutionRefusal {
@@ -933,6 +965,8 @@ pub enum AgentExecutionRefusal {
     Planning(String),
     PublicationGate(Box<AgentPublicationRefusal>),
     VerifierAttestation(VerifierAttestationRefusal),
+    AsymmetricCapability(AsymmetricCapabilityRefusal),
+    RevocationTree(RevocationTreeRefusal),
     NativePublication(Box<NativeAgentPublicationError>),
     NativePublicationPreflight(Box<NativeAgentPublicationRefusal>),
     RecoverySettlement(Box<NativeRecoveredRefTransactionRefusal>),
@@ -1235,6 +1269,217 @@ impl OneNode {
         )
         .await
         .map_err(|err| AgentExecutionRefusal::Revocations(Box::new(err)))
+    }
+
+    /// Reads the repository's canonical `CapabilityRevocationGenerationBody`
+    /// anchored in `RepositoryAuthorityHead` and constructs its deterministic
+    /// authenticated Sparse/Ordered Merkle [`RevocationTree`] at the current
+    /// `policy_epoch` (`frankengit-8259`).
+    ///
+    /// Propagates cooperative cancellation cleanly between authority awaits.
+    pub async fn export_capability_revocation_tree_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<(RevocationRootCommitment, RevocationTree), AgentExecutionRefusal> {
+        Box::pin(async move {
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let authenticated = self
+                .authenticate_authority_head_in(request)
+                .await
+                .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let head = authenticated
+                .body()
+                .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let config = read_repository_incarnation_configuration_async(
+                &self.authority,
+                request.authority(),
+                &head.configuration_root,
+            )
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let rev_root = config.capability_revocation_root.ok_or(
+                AgentExecutionRefusal::InvalidInput(
+                    "repository configuration has no initialized capability revocation root; initialize with --with-agent-revocations",
+                ),
+            )?;
+            let rev_root_bytes: [u8; 32] = rev_root
+                .bytes()
+                .as_bytes()
+                .try_into()
+                .map_err(|_| AgentExecutionRefusal::Authority("capability_revocation_root must be 32 bytes".into()))?;
+            let rev_id = capability_revocation_generation_id_from_root(&rev_root);
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let generation = read_capability_revocation_generation_by_id_async(
+                &self.authority,
+                request.authority(),
+                rev_id,
+            )
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let tree = RevocationTree::build(
+                *self.tenant_id.as_bytes(),
+                *self.repository_id.as_bytes(),
+                head.policy_epoch.get(),
+                rev_root_bytes,
+                generation.body().revoked_capability_ids().iter().copied(),
+            )
+            .map_err(AgentExecutionRefusal::RevocationTree)?;
+            Ok((tree.root().clone(), tree))
+        })
+        .await
+    }
+
+    /// Emits a compact `O(log N)` hierarchical cascade non-revocation proof
+    /// for `ids` (`[root_token_id, hop_1..hop_k, verifier_key_ids...]`) bound
+    /// to the repository's current canonical `RepositoryAuthorityHead`.
+    ///
+    /// Fails closed with [`AgentExecutionRefusal::CapabilityRevoked`] if ANY
+    /// ancestor, intermediate orchestrator hop, worker hop, or verifier key is
+    /// already revoked.
+    pub async fn prove_capability_chain_non_revocation_in(
+        &self,
+        request: &NodeRequestContext,
+        ids: &[RevocationId],
+    ) -> Result<(RevocationRootCommitment, DelegationChainRevocationProof), AgentExecutionRefusal>
+    {
+        Box::pin(async move {
+            let (root, tree) = self.export_capability_revocation_tree_in(request).await?;
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let proof = tree.prove_chain_non_revocation(ids).map_err(|err| match err {
+                RevocationTreeRefusal::IdIsRevoked(id) => AgentExecutionRefusal::CapabilityRevoked {
+                    capability_id: revocation_id_to_capability_id(id),
+                },
+                other => AgentExecutionRefusal::RevocationTree(other),
+            })?;
+            Ok((root, proof))
+        })
+        .await
+    }
+
+    /// Verifies an optional Biscuit-style asymmetric ephemeral Ed25519
+    /// [`SealedCapabilitySubmission`] against live canonical authority state,
+    /// enforcing:
+    /// - fail-closed non-downgrade when [`CapabilityGrantPolicyMode::RequireAsymmetricChain`]
+    ///   is selected;
+    /// - anti-rollback freshness (`proof.root.revocation_root_epoch >= live_policy_epoch`);
+    /// - hierarchical delegation-chain cascade revocation (`[root_token_id, hop_1..hop_k, verifier_key_ids...]`);
+    /// - exact tenant, repository, Git hash domain (SHA-1 vs SHA-256), ref prefix,
+    ///   byte budget, operation mask, epoch, final possession seal, and third-party
+    ///   independent verifier discharge bindings.
+    pub async fn verify_attenuated_capability_submission_in(
+        &self,
+        request: &NodeRequestContext,
+        submission: Option<&SealedCapabilitySubmission>,
+        policy: CapabilityGrantPolicyMode,
+        expectation: &NodeCapabilityAdmissionExpectation<'_>,
+    ) -> Result<Option<VerifiedAttenuatedCapability>, AgentExecutionRefusal> {
+        Box::pin(async move {
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let Some(sub) = submission else {
+                return match policy {
+                    CapabilityGrantPolicyMode::LegacyMacPermitted => Ok(None),
+                    CapabilityGrantPolicyMode::RequireAsymmetricChain => {
+                        Err(AgentExecutionRefusal::AsymmetricCapability(
+                            AsymmetricCapabilityRefusal::AsymmetricChainRequired,
+                        ))
+                    }
+                };
+            };
+            let (live_root, live_tree) = self.export_capability_revocation_tree_in(request).await?;
+            if !request.is_live() {
+                return Err(AgentExecutionRefusal::Cancelled);
+            }
+            let live_epoch = live_root.revocation_root_epoch;
+            let owned_proof;
+            let proof_ref = if let Some(supplied) = expectation.supplied_revocation_proof {
+                // Anti-rollback check: reject stale pre-revocation proofs immediately
+                // even before checking Merkle paths!
+                if supplied.root.revocation_root_epoch < live_epoch {
+                    return Err(AgentExecutionRefusal::AsymmetricCapability(
+                        AsymmetricCapabilityRefusal::Chain(
+                            fgit_crypto::CapabilityChainRefusal::Revocation(
+                                RevocationTreeRefusal::StaleRevocationEpoch {
+                                    observed_epoch: supplied.root.revocation_root_epoch,
+                                    min_required_epoch: live_epoch,
+                                },
+                            ),
+                        ),
+                    ));
+                }
+                supplied
+            } else {
+                let ids = submission_revocable_ids(sub).map_err(|err| {
+                    AgentExecutionRefusal::AsymmetricCapability(AsymmetricCapabilityRefusal::Chain(
+                        err,
+                    ))
+                })?;
+                owned_proof = live_tree.prove_chain_non_revocation(&ids).map_err(|err| match err {
+                    RevocationTreeRefusal::IdIsRevoked(id) => {
+                        AgentExecutionRefusal::CapabilityRevoked {
+                            capability_id: revocation_id_to_capability_id(id),
+                        }
+                    }
+                    other => AgentExecutionRefusal::RevocationTree(other),
+                })?;
+                &owned_proof
+            };
+
+            let auth_req = AsymmetricCapabilityAuthorizationRequest {
+                trusted_issuer_pubkey: expectation.trusted_issuer_pubkey,
+                producer_pubkey: expectation.producer_pubkey,
+                tenant_id: self.tenant_id,
+                repository_id: self.repository_id,
+                hash_algorithm: self.object_format,
+                target_ref: expectation.target_ref,
+                requested_quota: expectation.requested_quota,
+                requested_operations: expectation.requested_operations,
+                logical_now: expectation.logical_now,
+                request_binding_digest: expectation.request_binding_digest,
+                ecc_commitment: expectation.ecc_commitment,
+                revocation_root: &live_root,
+                min_revocation_epoch: live_epoch,
+                revocation_proof: proof_ref,
+            };
+            verify_asymmetric_agent_capability(Some(sub), policy, &auth_req)
+                .map_err(AgentExecutionRefusal::AsymmetricCapability)
+        })
+        .await
+    }
+
+    /// Executes a trusted-local agent run gated by a mandatory Biscuit-style
+    /// asymmetric ephemeral Ed25519 capability submission verified against the
+    /// live canonical authority head and Sparse-Merkle revocation tree BEFORE
+    /// any workspace preparation, check execution, or canonical CAS publication.
+    pub async fn execute_agent_run_with_attenuated_capability_in<A: GitHashAlgorithm>(
+        &self,
+        request: &NodeRequestContext,
+        input: &AgentExecutionRequest<'_>,
+        submission: Option<&SealedCapabilitySubmission>,
+        policy: CapabilityGrantPolicyMode,
+        expectation: &NodeCapabilityAdmissionExpectation<'_>,
+    ) -> Result<(Box<AgentExecutionReceipt>, Option<VerifiedAttenuatedCapability>), AgentExecutionRefusal>
+    {
+        let verified = Box::pin(self.verify_attenuated_capability_submission_in(
+            request,
+            submission,
+            policy,
+            expectation,
+        ))
+        .await?;
+        let receipt =
+            Box::pin(self.execute_agent_run_trusted_local_in::<A>(request, input)).await?;
+        Ok((receipt, verified))
     }
 
     /// Atomically publishes newly revoked capability IDs into the repository's

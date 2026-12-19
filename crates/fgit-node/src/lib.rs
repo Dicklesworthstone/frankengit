@@ -59,9 +59,10 @@ pub use agent_execution::{
     AgentCheckStrategy, AgentExecutionEnvelope, AgentExecutionLog, AgentExecutionReceipt,
     AgentExecutionRefusal, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
     EXECUTION_ENVELOPE_FILENAME, ExecutedCheckEvidence, MAX_EXECUTION_ENVELOPE_BYTES,
-    MAX_UNTRUSTED_INSTRUCTION_BYTES, ModelHarnessProvenance, PreparedAgentExecution,
-    RecoveredAgentExecution, decode_execution_envelope, encode_execution_envelope,
-    migrate_execution_envelope_to_current, validate_untrusted_instruction_text,
+    MAX_UNTRUSTED_INSTRUCTION_BYTES, ModelHarnessProvenance, NodeCapabilityAdmissionExpectation,
+    PreparedAgentExecution, RecoveredAgentExecution, decode_execution_envelope,
+    encode_execution_envelope, migrate_execution_envelope_to_current,
+    validate_untrusted_instruction_text,
 };
 pub mod agent_situation;
 pub use agent_situation::{

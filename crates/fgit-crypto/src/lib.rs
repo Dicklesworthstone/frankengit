@@ -98,6 +98,7 @@
 //! them byte for byte.
 
 mod body_identity;
+pub mod capability_chain;
 mod commitment;
 mod corpus;
 mod defense;
@@ -112,6 +113,7 @@ mod merkle;
 mod native;
 mod registry;
 mod rendezvous;
+pub mod revocation_tree;
 mod schemes;
 mod screened;
 mod sha1dc;
@@ -127,6 +129,18 @@ pub use body_identity::{
     internal_digest_in_domain, internal_digest_over_parts, internal_digest_value,
     internal_domain_tag, internal_id_preimage, internal_id_preimage_header, internal_object_id,
     internal_object_id_for_tag, lowercase_hex, resolve_domain, verify_internal_object_id,
+};
+pub use capability_chain::{
+    CAPABILITY_CHAIN_CODEC_VERSION, CAPABILITY_SUBMISSION_MAGIC, CAPABILITY_TOKEN_MAGIC,
+    CapabilityAttenuationBlock, CapabilityChainRefusal, CapabilityRootBlock, CapabilityToken,
+    CapabilityVerificationContext, ChainCaveat, EffectiveCapabilityScope, EphemeralCapabilityKey,
+    FinalPossessionSeal, MAX_CAVEAT_CHAIN_DEPTH, MAX_CAVEATS_PER_BLOCK, MAX_DISCHARGE_BLOCKS,
+    MAX_ENCODED_CAPABILITY_CHAIN_BYTES, MAX_REF_PREFIX_BYTES, RootCapabilityParams,
+    SealedCapabilitySubmission, THIRD_PARTY_DISCHARGE_MAGIC, ThirdPartyCaveatSpec,
+    ThirdPartyDischargeBlock, ThirdPartyDischargeParams, VerifiedAttenuatedCapability,
+    derive_capability_verifier_key_id, derive_hop_capability_id_16, derive_hop_capability_id_32,
+    derive_issuer_key_id, ref_matches_prefix, submission_revocable_ids,
+    verify_sealed_capability_chain,
 };
 pub use commitment::{GitObjectCommitment, NativeCommitmentError, committed_bytes};
 pub use corpus::{
@@ -190,6 +204,16 @@ pub use registry::{
     RESERVED_NON_IDENTITY_TAGS, RowStatus,
 };
 pub use rendezvous::{combiner_order, placement_score, preferred_combiner};
+pub use revocation_tree::{
+    DelegationChainRevocationProof, MAX_ENCODED_REVOCATION_PROOF_BYTES, MAX_REVOCATION_PROOF_BATCH,
+    MAX_REVOCATION_PROOF_DEPTH, MAX_REVOCATION_TREE_LEAVES, REVOCATION_CODEC_VERSION,
+    REVOCATION_PROOF_MAGIC, REVOCATION_ROOT_ENCODED_LEN, REVOCATION_ROOT_MAGIC,
+    RevocationCheckEntry, RevocationId, RevocationMembershipProof, RevocationNeighbour,
+    RevocationNonMembershipProof, RevocationRootCommitment, RevocationTree, RevocationTreeRefusal,
+    capability_revocation_schema, revocation_leaf, revocation_root_envelope,
+    verify_delegation_chain_non_revocation, verify_revocation_membership,
+    verify_revocation_non_membership,
+};
 pub use schemes::{
     AEAD_SCHEME_REGISTRY, AeadSchemeRow, ED25519_CODE_POINT, SIGNATURE_SCHEME_REGISTRY,
     SIGNATURE_SCHEME_RESERVED_CODE_POINTS, SignatureSchemeError, SignatureSchemeRow,

@@ -150,8 +150,11 @@ pub use cancellation::{
     TaskClaimCancellationProjection,
 };
 pub use capability::{
-    AttenuationRefused, AttenuationRequest, Capability, CapabilityId, ChainRefused, IssueRefused,
-    LogicalTime, SealRefused, SealedCapability, verify_chain,
+    AsymmetricCapabilityAuthorizationRequest, AsymmetricCapabilityRefusal, AttenuationRefused,
+    AttenuationRequest, Capability, CapabilityGrantPolicyMode, CapabilityId, ChainRefused,
+    IssueRefused, LogicalTime, SealRefused, SealedCapability, capability_id_to_revocation_id,
+    delegation_chain_capability_ids, effective_scope_class_set, revocation_id_to_capability_id,
+    verify_asymmetric_agent_capability, verify_chain,
 };
 pub use claim::{
     ActiveTaskClaim, ActiveTaskClaimId, MAX_CLAIM_SURFACES, TaskClaimProjection, TaskClaimReceipt,
