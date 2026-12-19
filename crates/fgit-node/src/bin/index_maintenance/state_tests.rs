@@ -230,3 +230,119 @@ fn missing_resume_symlinks_and_interrupted_replacement_fail_without_overwrite() 
     assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
     assert_eq!(fs::read(scratch.0.join("target")).unwrap(), original);
 }
+
+#[test]
+fn v3_suppression_watermark_roundtrips_validates_and_clears_back_to_v2() {
+    let other = b"refs/heads/z\xff".as_slice();
+    let watermark_sha1 = SuppressedRefusalWatermark {
+        source_head: [0x11; 32],
+        tip_commit: Some(vec![0x22; 20]),
+        config_digest: [0x33; 32],
+        refusal_class: "budget_index_files".to_owned(),
+    };
+    let watermark_sha256_none = SuppressedRefusalWatermark {
+        source_head: [0x44; 32],
+        tip_commit: None,
+        config_digest: [0x55; 32],
+        refusal_class: "ref_unavailable".to_owned(),
+    };
+    let watermark_sha256 = SuppressedRefusalWatermark {
+        source_head: [0x66; 32],
+        tip_commit: Some(vec![0x77; 32]),
+        config_digest: [0x88; 32],
+        refusal_class: "budget_source_bytes".to_owned(),
+    };
+
+    // Baseline state without suppression encodes canonically as v2.
+    let mut s = state();
+    assert!(s.encode().unwrap().starts_with(b"frankengit-index-worker-v2 "));
+
+    // Recording a suppression watermark emits v3, preserves sibling rows as `- - - -`,
+    // and survives canonical roundtrip + truncation refusal at every prefix.
+    s.begin_preparation(REF).unwrap();
+    s.refuse_with_suppression(REF, watermark_sha1.clone())
+        .unwrap();
+    let bytes = s.encode().unwrap();
+    assert!(bytes.starts_with(b"frankengit-index-worker-v3 "));
+    for cut in 0..bytes.len() {
+        assert!(State::decode(&bytes[..cut], &state()).is_err());
+    }
+    let decoded = State::decode(&bytes, &state()).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!(decoded.rows[REF].suppressed_refusal, Some(watermark_sha1));
+    assert_eq!(decoded.rows[other].suppressed_refusal, None);
+
+    // Also test None tip_commit and 32-byte SHA-256 tip_commit roundtrip.
+    let mut s2 = state();
+    s2.begin_preparation(REF).unwrap();
+    s2.refuse_with_suppression(REF, watermark_sha256_none)
+        .unwrap();
+    s2.begin_preparation(other).unwrap();
+    s2.refuse_with_suppression(other, watermark_sha256).unwrap();
+    let b2 = s2.encode().unwrap();
+    assert_eq!(State::decode(&b2, &state()).unwrap(), s2);
+
+    // Clearing suppression returns cleanly to canonical v2.
+    assert!(s.clear_suppression(REF).unwrap());
+    assert!(!s.clear_suppression(REF).unwrap());
+    let back_to_v2 = s.encode().unwrap();
+    assert!(back_to_v2.starts_with(b"frankengit-index-worker-v2 "));
+    assert_eq!(State::decode(&back_to_v2, &state()).unwrap(), state());
+
+    // Reject invalid watermarks (zero head/config, invalid tip width, bad class token).
+    for bad in [
+        SuppressedRefusalWatermark {
+            source_head: [0; 32],
+            tip_commit: None,
+            config_digest: [1; 32],
+            refusal_class: "budget_index_files".into(),
+        },
+        SuppressedRefusalWatermark {
+            source_head: [1; 32],
+            tip_commit: None,
+            config_digest: [0; 32],
+            refusal_class: "budget_index_files".into(),
+        },
+        SuppressedRefusalWatermark {
+            source_head: [1; 32],
+            tip_commit: Some(vec![0xaa; 19]),
+            config_digest: [2; 32],
+            refusal_class: "budget_index_files".into(),
+        },
+        SuppressedRefusalWatermark {
+            source_head: [1; 32],
+            tip_commit: None,
+            config_digest: [2; 32],
+            refusal_class: "Bad Class!".into(),
+        },
+        SuppressedRefusalWatermark {
+            source_head: [1; 32],
+            tip_commit: None,
+            config_digest: [2; 32],
+            refusal_class: String::new(),
+        },
+    ] {
+        let mut attempt = state();
+        attempt.begin_preparation(REF).unwrap();
+        assert!(attempt.refuse_with_suppression(REF, bad).is_err());
+    }
+
+    // Non-canonical v3 header with zero suppressed rows is refused.
+    let fake_v3 = format!(
+        "frankengit-index-worker-v3 0101 0202 0303 sha256\n{} - 0 - 0 - - - -\n{} - 0 - 0 - - - -\n",
+        hex(REF),
+        hex(other)
+    );
+    assert!(State::decode(fake_v3.as_bytes(), &state()).is_err());
+
+    // Contradictory v3 row with both pending candidate AND suppression is refused.
+    let contradictory = format!(
+        "frankengit-index-worker-v3 0101 0202 0303 sha256\n{} - 0 {} 0 {} - {} budget_index_files\n{} - 0 - 0 - - - -\n",
+        hex(REF),
+        hex(&[9; 32]),
+        hex(&[1; 32]),
+        hex(&[2; 32]),
+        hex(other)
+    );
+    assert!(State::decode(contradictory.as_bytes(), &state()).is_err());
+}

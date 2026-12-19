@@ -12,8 +12,58 @@ mod ownership;
 
 pub const MAX_REFS: usize = 32;
 pub const MAX_STATE_BYTES: usize = 64 * 1024;
+const MAGIC_V3: &str = "frankengit-index-worker-v3";
 const MAGIC: &str = "frankengit-index-worker-v2";
 const LEGACY_MAGIC: &str = "frankengit-index-worker-v1";
+const MAX_REFUSAL_CLASS_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CodecVersion {
+    V1,
+    V2,
+    V3,
+}
+
+fn validate_refusal_class(text: &str) -> io::Result<()> {
+    if text.is_empty()
+        || text.len() > MAX_REFUSAL_CLASS_BYTES
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(invalid("invalid refusal class token"));
+    }
+    Ok(())
+}
+
+/// Durable per-ref suppression watermark for a head-deterministic refusal.
+/// Efficiency/availability guard only: never asserts an index is current,
+/// never fabricates a generation, and never overrides an armed pending candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SuppressedRefusalWatermark {
+    pub source_head: [u8; 32],
+    pub tip_commit: Option<Vec<u8>>,
+    pub config_digest: [u8; 32],
+    pub refusal_class: String,
+}
+impl SuppressedRefusalWatermark {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.source_head == [0; 32] {
+            return Err(invalid("zero suppressed source head digest"));
+        }
+        if self.config_digest == [0; 32] {
+            return Err(invalid("zero suppressed config digest"));
+        }
+        if let Some(tip) = &self.tip_commit
+            && tip.len() != 20
+            && tip.len() != 32
+        {
+            return Err(invalid("invalid suppressed tip commit width"));
+        }
+        validate_refusal_class(&self.refusal_class)?;
+        Ok(())
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -80,6 +130,10 @@ pub struct Row {
     /// replaces this marker. Unlike legacy running, it is safe to abandon
     /// after independently recovering exclusive process ownership.
     pub preparing: bool,
+    /// Optional durable watermark suppressing redundant re-traversal when a
+    /// head-deterministic refusal has already been observed for the exact
+    /// `(source_head, tip_commit, config_digest)` tuple.
+    pub suppressed_refusal: Option<SuppressedRefusalWatermark>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct State {
@@ -111,17 +165,41 @@ impl State {
         Ok(Self { binding, rows })
     }
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        self.encode_version(false)
+        let version = if self
+            .rows
+            .values()
+            .any(|row| row.suppressed_refusal.is_some())
+        {
+            CodecVersion::V3
+        } else {
+            CodecVersion::V2
+        };
+        self.encode_version(version)
     }
-    fn encode_version(&self, legacy: bool) -> io::Result<Vec<u8>> {
-        let magic = if legacy { LEGACY_MAGIC } else { MAGIC };
+    fn encode_version(&self, version: CodecVersion) -> io::Result<Vec<u8>> {
+        let magic = match version {
+            CodecVersion::V1 => LEGACY_MAGIC,
+            CodecVersion::V2 => MAGIC,
+            CodecVersion::V3 => MAGIC_V3,
+        };
+        if version == CodecVersion::V3
+            && !self
+                .rows
+                .values()
+                .any(|row| row.suppressed_refusal.is_some())
+        {
+            return Err(invalid("v3 progress requires at least one suppression watermark"));
+        }
         let mut out = format!("{magic} {}\n", self.binding);
         for (reference, row) in &self.rows {
             if usize::from(row.running)
                 + usize::from(row.preparing)
                 + usize::from(row.pending.is_some())
                 > 1
-                || (legacy && row.preparing)
+                || (version == CodecVersion::V1 && row.preparing)
+                || (version != CodecVersion::V3 && row.suppressed_refusal.is_some())
+                || (row.suppressed_refusal.is_some()
+                    && (row.running || row.preparing || row.pending.is_some()))
             {
                 return Err(invalid("contradictory attempt state"));
             }
@@ -148,8 +226,40 @@ impl State {
             } else {
                 "0"
             };
-            writeln!(out, "{} {floor} {number} {pending} {phase}", hex(reference))
-                .expect("writing to a String cannot fail");
+            match version {
+                CodecVersion::V1 | CodecVersion::V2 => {
+                    writeln!(out, "{} {floor} {number} {pending} {phase}", hex(reference))
+                        .expect("writing to a String cannot fail");
+                }
+                CodecVersion::V3 => {
+                    let (sup_head, sup_tip, sup_cfg, sup_class) =
+                        if let Some(watermark) = &row.suppressed_refusal {
+                            watermark.validate()?;
+                            (
+                                hex(&watermark.source_head),
+                                watermark
+                                    .tip_commit
+                                    .as_deref()
+                                    .map_or_else(|| "-".to_owned(), hex),
+                                hex(&watermark.config_digest),
+                                watermark.refusal_class.clone(),
+                            )
+                        } else {
+                            (
+                                "-".to_owned(),
+                                "-".to_owned(),
+                                "-".to_owned(),
+                                "-".to_owned(),
+                            )
+                        };
+                    writeln!(
+                        out,
+                        "{} {floor} {number} {pending} {phase} {sup_head} {sup_tip} {sup_cfg} {sup_class}",
+                        hex(reference)
+                    )
+                    .expect("writing to a String cannot fail");
+                }
+            }
             if out.len() > MAX_STATE_BYTES {
                 return Err(invalid("progress size limit"));
             }
@@ -165,18 +275,24 @@ impl State {
         let header = lines
             .next()
             .ok_or_else(|| invalid("missing progress header"))?;
-        let legacy = if header == format!("{MAGIC} {}", expected.binding) {
-            false
+        let version = if header == format!("{MAGIC_V3} {}", expected.binding) {
+            CodecVersion::V3
+        } else if header == format!("{MAGIC} {}", expected.binding) {
+            CodecVersion::V2
         } else if header == format!("{LEGACY_MAGIC} {}", expected.binding) {
-            true
+            CodecVersion::V1
         } else {
             return Err(invalid("progress namespace mismatch"));
+        };
+        let expected_fields = match version {
+            CodecVersion::V1 | CodecVersion::V2 => 5,
+            CodecVersion::V3 => 9,
         };
         let mut result = expected.clone();
         let mut seen = BTreeMap::new();
         for line in lines {
             let fields: Vec<_> = line.split(' ').collect();
-            if fields.len() != 5 {
+            if fields.len() != expected_fields {
                 return Err(invalid("invalid progress row"));
             }
             let reference = unhex(fields[0], 1024)?;
@@ -197,8 +313,37 @@ impl State {
             let (running, preparing) = match fields[4] {
                 "0" => (false, false),
                 "1" => (true, false),
-                "p" if !legacy => (false, true),
+                "p" if version != CodecVersion::V1 => (false, true),
                 _ => return Err(invalid("invalid attempt marker")),
+            };
+            let suppressed_refusal = if version == CodecVersion::V3 {
+                match (fields[5], fields[6], fields[7], fields[8]) {
+                    ("-", "-", "-", "-") => None,
+                    (head_hex, tip_hex, cfg_hex, class_tok) => {
+                        let source_head = digest(head_hex)?;
+                        let tip_commit = if tip_hex == "-" {
+                            None
+                        } else {
+                            let bytes = unhex(tip_hex, 32)?;
+                            if bytes.len() != 20 && bytes.len() != 32 {
+                                return Err(invalid("invalid suppressed tip commit width"));
+                            }
+                            Some(bytes)
+                        };
+                        let config_digest = digest(cfg_hex)?;
+                        validate_refusal_class(class_tok)?;
+                        let watermark = SuppressedRefusalWatermark {
+                            source_head,
+                            tip_commit,
+                            config_digest,
+                            refusal_class: class_tok.to_owned(),
+                        };
+                        watermark.validate()?;
+                        Some(watermark)
+                    }
+                }
+            } else {
+                None
             };
             if !result.rows.contains_key(&reference) || seen.insert(reference.clone(), ()).is_some()
             {
@@ -211,10 +356,11 @@ impl State {
                     pending,
                     running,
                     preparing,
+                    suppressed_refusal,
                 },
             );
         }
-        if seen.len() != result.rows.len() || result.encode_version(legacy)? != bytes {
+        if seen.len() != result.rows.len() || result.encode_version(version)? != bytes {
             return Err(invalid("noncanonical or incomplete progress"));
         }
         Ok(result)
@@ -231,6 +377,7 @@ impl State {
             return Err(invalid("unresolved previous attempt"));
         }
         row.running = true;
+        row.suppressed_refusal = None;
         Ok(())
     }
     pub fn refuse(&mut self, reference: &[u8]) -> io::Result<()> {
@@ -240,7 +387,28 @@ impl State {
         }
         row.running = false;
         row.preparing = false;
+        row.suppressed_refusal = None;
         Ok(())
+    }
+    pub fn refuse_with_suppression(
+        &mut self,
+        reference: &[u8],
+        watermark: SuppressedRefusalWatermark,
+    ) -> io::Result<()> {
+        watermark.validate()?;
+        let row = self.row(reference)?;
+        if (!row.running && !row.preparing) || row.pending.is_some() {
+            return Err(invalid("no running attempt to refuse"));
+        }
+        row.running = false;
+        row.preparing = false;
+        row.suppressed_refusal = Some(watermark);
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn clear_suppression(&mut self, reference: &[u8]) -> io::Result<bool> {
+        let row = self.row(reference)?;
+        Ok(row.suppressed_refusal.take().is_some())
     }
     #[cfg(test)] // Legacy state conversion coverage, never a new publication path.
     pub fn uncertain(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<()> {
@@ -250,6 +418,7 @@ impl State {
         }
         row.running = false;
         row.pending = Some(candidate);
+        row.suppressed_refusal = None;
         Ok(())
     }
     pub fn begin_preparation(&mut self, reference: &[u8]) -> io::Result<()> {
@@ -258,6 +427,7 @@ impl State {
             return Err(invalid("unresolved previous attempt"));
         }
         row.preparing = true;
+        row.suppressed_refusal = None;
         Ok(())
     }
     pub fn abandon_preparation(&mut self, reference: &[u8]) -> io::Result<()> {
@@ -327,6 +497,7 @@ impl State {
         row.pending = None;
         row.running = false;
         row.preparing = false;
+        row.suppressed_refusal = None;
         Ok(())
     }
 }

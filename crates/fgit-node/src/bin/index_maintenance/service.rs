@@ -4,9 +4,10 @@
 //! lane, requests stop and joins the returned result before shutting down its
 //! parent. Every native attempt retains one original finite request context.
 use super::{
-    CANONICAL_CODEC_VERSION, Duration, GitHashAlgorithm, IdentityDomain, IndexKind, NodeConfig,
-    OneNode, Options, Path, PathBuf, ProgressFile, ProgressOutput, RefName, State, Stop,
-    internal_algorithm_id, invalid, io, run_controlled, state, wait,
+    CANONICAL_CODEC_VERSION, ControllerSession, Duration, GitHashAlgorithm, IdentityDomain,
+    IndexKind, NodeConfig, OneNode, Options, Path, PathBuf, ProgressFile, ProgressOutput, RefName,
+    SearchLimits, State, Stop, internal_algorithm_id, invalid, io, run_controlled_with_session,
+    state, wait,
 };
 #[cfg(test)]
 use super::{NodeWorkspaceRefusal, RepositoryId, TICK, TenantId, drive};
@@ -31,6 +32,7 @@ pub struct MaintenanceConfig {
     interval: Duration,
     refs: Vec<RefName>,
     attempt_timeout: Duration,
+    search_limits: SearchLimits,
 }
 impl MaintenanceConfig {
     /// Validate the complete scope before opening a node or taking ownership.
@@ -74,6 +76,7 @@ impl MaintenanceConfig {
             interval,
             refs,
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
+            search_limits: SearchLimits::default(),
         })
     }
 
@@ -129,6 +132,20 @@ impl MaintenanceConfig {
     #[must_use]
     pub const fn attempt_timeout(&self) -> Duration {
         self.attempt_timeout
+    }
+
+    /// Narrow indexing search limits without ever widening beyond v1 ceilings.
+    pub fn with_search_limits(mut self, limits: SearchLimits) -> io::Result<Self> {
+        limits
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
+        self.search_limits = limits;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn search_limits(&self) -> SearchLimits {
+        self.search_limits
     }
 }
 
@@ -239,6 +256,10 @@ pub struct MaintenanceReceipt {
     pub observed_current: u64,
     pub recovered: u64,
     pub refused: u64,
+    /// Passes short-circuited without tree traversal or checkpoint writes because
+    /// the authenticated `(source_head, tip_commit, config_digest)` matched a
+    /// recorded head-deterministic refusal watermark.
+    pub suppressed_refusals: u64,
     /// References still carrying their original unresolved candidate.
     pub pending: usize,
 }
@@ -462,9 +483,11 @@ pub fn run_service_with_ready(
         refs: config.refs,
         profile: config.kind,
         token_profile: config.token_profile,
+        search_limits: config.search_limits,
         output: ProgressOutput::Stderr,
     };
     let mut receipt = MaintenanceReceipt::default();
+    let mut session = ControllerSession::default();
     let result = (|| {
         loop {
             stop.observe(&options.directory);
@@ -473,16 +496,22 @@ pub fn run_service_with_ready(
             }
             // Ordinary native refusal is a bounded observation. A future pass
             // may try again only after the previous owner has returned.
-            let _ = run_controlled(
+            let _ = run_controlled_with_session(
                 &node,
                 &options,
                 &mut progress,
                 Some(control.clone()),
                 &mut receipt,
+                &mut session,
             )
             .map_err(MaintenanceError::Controller)?;
             stop.observe(&options.directory);
-            wait(&node, &options.directory, options.interval, &mut stop);
+            wait(
+                &node,
+                &options.directory,
+                session.next_wait(options.interval),
+                &mut stop,
+            );
         }
         if let Some(error) = stop.error {
             return Err(MaintenanceError::Controller(invalid(format!(

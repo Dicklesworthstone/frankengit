@@ -8,8 +8,9 @@ mod service;
 #[path = "index_maintenance/state.rs"]
 mod state;
 use backend::AttemptFailure;
-pub use backend::IndexKind;
+pub use backend::{IndexKind, config_digest};
 use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
+use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{IndexError, LexicalError, LexicalTokenProfile};
 use fgit_graph::{
     GenerationActivation, GenerationAuthorityError, GenerationRecovery, GraphGenerationId,
@@ -21,14 +22,17 @@ use fgit_node::source_retrieval::command_budget::{
 use fgit_node::{NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, HeadGeneration, InternalObjectId,
-    RefName, RepositoryId, TenantId,
+    CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration,
+    InternalObjectId, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 pub use service::{
     MaintenanceConfig, MaintenanceControl, MaintenanceError, MaintenanceGroup, MaintenanceReceipt,
     run_service, run_service_with_ready,
 };
-use state::{Pin as IndexPin, ProgressFile, State, decimal, hex, unhex};
+use state::{
+    Pin as IndexPin, ProgressFile, State, SuppressedRefusalWatermark, decimal, hex, unhex,
+};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -40,6 +44,43 @@ use std::time::Duration;
 
 const USAGE: &str = "fg-index-maintain [--symbols | --token-profile PROFILE] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\n--token-profile pins ascii-word-postings-v1 or unicode-word-postings-v1. Repeat on resume. Default: ASCII genesis, inherit existing profile.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
 const TICK: Duration = Duration::from_millis(250);
+const STOP_POLL_TICK: Duration = Duration::from_millis(25);
+const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
+
+/// Deterministic truncated binary exponential backoff for transient refusals.
+/// Uses pure integer arithmetic and never shrinks below the operator's interval.
+pub(crate) fn transient_backoff_duration(
+    base_interval: Duration,
+    consecutive_transient: u32,
+    max_backoff: Duration,
+) -> Duration {
+    if consecutive_transient == 0 {
+        return base_interval;
+    }
+    let shift = consecutive_transient.min(30);
+    let factor = 1u64 << shift;
+    let base_ms = base_interval.as_millis().min(u128::from(u64::MAX)) as u64;
+    let cap_ms = max_backoff.as_millis().min(u128::from(u64::MAX)) as u64;
+    let bounded_ms = base_ms.saturating_mul(factor).min(cap_ms.max(base_ms));
+    Duration::from_millis(bounded_ms)
+}
+
+#[derive(Default)]
+pub(crate) struct ControllerSession {
+    announced_suppressions: BTreeMap<Vec<u8>, SuppressedRefusalWatermark>,
+    last_observed_targets: BTreeMap<Vec<u8>, (RepositoryAuthorityHeadId, Option<GitOid>)>,
+    consecutive_transient: u32,
+}
+
+impl ControllerSession {
+    pub(crate) fn next_wait(&self, base_interval: Duration) -> Duration {
+        transient_backoff_duration(
+            base_interval,
+            self.consecutive_transient,
+            MAX_TRANSIENT_BACKOFF,
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ProgressOutput {
@@ -58,6 +99,7 @@ struct Options {
     refs: Vec<RefName>,
     profile: IndexKind,
     token_profile: Option<LexicalTokenProfile>,
+    search_limits: SearchLimits,
     output: ProgressOutput,
 }
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -141,6 +183,7 @@ fn parse(args: &[OsString]) -> io::Result<Options> {
         refs,
         profile,
         token_profile,
+        search_limits: SearchLimits::default(),
         output: ProgressOutput::Stdout,
     })
 }
@@ -246,12 +289,32 @@ fn drive<F: Future>(
     }))
 }
 fn wait(node: &OneNode, directory: &Path, mut remaining: Duration, stop: &mut Stop) {
+    stop.observe(directory);
     while !remaining.is_zero() && !stop.requested {
-        let step = remaining.min(TICK);
+        let step = remaining.min(STOP_POLL_TICK);
         node.runtime().wait_for(step);
         remaining = remaining.saturating_sub(step);
         stop.observe(directory);
     }
+}
+fn suppression_fields(
+    source_head: &RepositoryAuthorityHeadId,
+    tip_commit: Option<GitOid>,
+    config_digest: &[u8; 32],
+    refusal_class: &str,
+) -> String {
+    let mut out = format!(
+        ",\"snapshot_token\":\"{}\"",
+        token(source_head.as_internal_object_id())
+    );
+    if let Some(commit) = tip_commit {
+        out.push_str(&format!(",\"source_commit\":\"{commit}\""));
+    }
+    out.push_str(&format!(
+        ",\"refusal_class\":\"{refusal_class}\",\"config_digest\":\"{}\"",
+        hex(config_digest)
+    ));
+    out
 }
 fn emit(options: &Options, reference: &RefName, status: &str, fields: &str) -> io::Result<()> {
     let line = format!(
@@ -296,12 +359,13 @@ fn candidate_digest(candidate: GraphGenerationId) -> io::Result<[u8; 32]> {
     }
     Ok(digest)
 }
-fn run_controlled(
+fn run_controlled_with_session(
     node: &OneNode,
     options: &Options,
     progress: &mut ProgressFile,
     control: Option<MaintenanceControl>,
     receipt: &mut MaintenanceReceipt,
+    session: &mut ControllerSession,
 ) -> io::Result<bool> {
     run_controlled_with_budget(
         node,
@@ -310,6 +374,7 @@ fn run_controlled(
         control,
         receipt,
         OperatorDeadline::default(),
+        session,
     )
 }
 fn run_controlled_with_budget(
@@ -319,6 +384,7 @@ fn run_controlled_with_budget(
     control: Option<MaintenanceControl>,
     receipt: &mut MaintenanceReceipt,
     budget: OperatorDeadline,
+    session: &mut ControllerSession,
 ) -> io::Result<bool> {
     let mut stop = Stop {
         budget,
@@ -326,12 +392,20 @@ fn run_controlled_with_budget(
         ..Stop::default()
     };
     let mut healthy = true;
+    let cfg_digest = backend::config_digest(
+        options.profile,
+        options.token_profile,
+        options.format,
+        options.search_limits,
+    );
     'passes: for pass in 0..options.passes {
         stop.observe(&options.directory);
         if stop.requested {
             break;
         }
         service::increment(&mut receipt.passes)?;
+        let mut saw_transient = false;
+        let mut saw_target_change = false;
         for reference in &options.refs {
             stop.observe(&options.directory);
             if stop.requested {
@@ -358,7 +432,6 @@ fn run_controlled_with_budget(
             let floor = row.floor.as_ref().map(activation).transpose()?;
             // One finite background-controller budget per independent attempt.
             // Never replace the context of an in-flight or draining attempt.
-            service::increment(&mut receipt.attempts)?;
             let request = match budget.request(node, BudgetClass::BackgroundController) {
                 Ok(request) => request,
                 Err(error) => {
@@ -367,7 +440,9 @@ fn run_controlled_with_budget(
                     break 'passes;
                 }
             };
+            // Armed pending recovery strictly takes precedence over suppression.
             if let Some(candidate) = row.pending {
+                service::increment(&mut receipt.attempts)?;
                 let result = drive(
                     node,
                     &request,
@@ -393,6 +468,7 @@ fn run_controlled_with_budget(
                             Some(candidate),
                         )?;
                         progress.save()?;
+                        session.announced_suppressions.remove(reference.as_bytes());
                         service::increment(&mut receipt.recovered)?;
                         emit(options, reference, "recovered", &pin_fields(&pin))?;
                     }
@@ -412,6 +488,7 @@ fn run_controlled_with_budget(
                     }
                     Err(error) => {
                         healthy = false;
+                        saw_transient = true;
                         service::increment(&mut receipt.refused)?;
                         emit(options, reference, "recovery_unavailable", "")?;
                         eprintln!("Index recovery: {error}");
@@ -419,6 +496,70 @@ fn run_controlled_with_budget(
                 }
                 continue; // Recovery and a new build are separate invocations.
             }
+            // Cheap O(1) authenticated head+ref observation before any write-ahead
+            // checkpoint save or tree traversal.
+            let target = match drive(
+                node,
+                &request,
+                &options.directory,
+                backend::observe_source_target(node, &request, reference),
+                &mut stop,
+            ) {
+                Ok(target) => target,
+                Err(error) => {
+                    healthy = false;
+                    saw_transient = true;
+                    service::increment(&mut receipt.refused)?;
+                    emit(
+                        options,
+                        reference,
+                        "refused",
+                        ",\"refusal_class\":\"authority_unavailable\"",
+                    )?;
+                    eprintln!("Index maintenance: authority observation refused: {error}");
+                    continue;
+                }
+            };
+            let current_pair = (target.source_head, target.tip_commit);
+            if session
+                .last_observed_targets
+                .get(reference.as_bytes())
+                .is_some_and(|prev| *prev != current_pair)
+            {
+                saw_target_change = true;
+            }
+            session
+                .last_observed_targets
+                .insert(reference.as_bytes().to_vec(), current_pair);
+            let head_bytes = target.head_digest()?;
+            let tip_bytes = target.tip_bytes();
+            if let Some(watermark) = row.suppressed_refusal.as_ref()
+                && watermark.source_head == head_bytes
+                && watermark.tip_commit == tip_bytes
+                && watermark.config_digest == cfg_digest
+            {
+                healthy = false;
+                service::increment(&mut receipt.suppressed_refusals)?;
+                if session.announced_suppressions.get(reference.as_bytes()) != Some(watermark) {
+                    emit(
+                        options,
+                        reference,
+                        "refused_suppressed_for_head",
+                        &suppression_fields(
+                            &target.source_head,
+                            target.tip_commit,
+                            &cfg_digest,
+                            &watermark.refusal_class,
+                        ),
+                    )?;
+                    session
+                        .announced_suppressions
+                        .insert(reference.as_bytes().to_vec(), watermark.clone());
+                }
+                continue;
+            }
+            session.announced_suppressions.remove(reference.as_bytes());
+            service::increment(&mut receipt.attempts)?;
             // Guarded preparation is restartable; only a durable original
             // candidate permits the native builder to proceed to any index put.
             progress.state.begin_preparation(reference.as_bytes())?;
@@ -446,8 +587,11 @@ fn run_controlled_with_budget(
                         node,
                         &request,
                         reference,
+                        Some(&target),
                         floor.as_ref(),
+                        options.search_limits,
                         options.token_profile,
+                        cfg_digest,
                         &mut before_publish,
                     ),
                     &mut stop,
@@ -471,6 +615,7 @@ fn run_controlled_with_budget(
                         .state
                         .completed(reference.as_bytes(), pin.clone())?;
                     progress.save()?; // Durably retain the floor BEFORE acknowledging it.
+                    session.announced_suppressions.remove(reference.as_bytes());
                     service::increment(&mut receipt.observed_current)?;
                     emit(
                         options,
@@ -505,6 +650,7 @@ fn run_controlled_with_budget(
                             .state
                             .publication_refused(reference.as_bytes(), candidate)?;
                         progress.save()?;
+                        saw_transient = true;
                         service::increment(&mut receipt.refused)?;
                         emit(options, reference, "refused", "")?;
                     } else {
@@ -519,23 +665,77 @@ fn run_controlled_with_budget(
                     }
                     eprintln!("Index publication not confirmed: {error}");
                 }
-                Err(AttemptFailure::Refused(error)) => {
+                Err(AttemptFailure::PermanentForSource {
+                    source_head,
+                    tip_commit,
+                    config_digest,
+                    refusal_class,
+                    message,
+                }) => {
                     if armed.is_some() {
                         return Err(invalid(format!(
-                            "Unexpected failure after candidate recording; preserve pending state: {error}"
+                            "Unexpected failure after candidate recording; preserve pending state: {message}"
+                        )));
+                    }
+                    let watermark = SuppressedRefusalWatermark {
+                        source_head: backend::head_digest(&source_head)?,
+                        tip_commit: tip_commit.map(|oid| oid.as_bytes().to_vec()),
+                        config_digest,
+                        refusal_class: refusal_class.to_owned(),
+                    };
+                    progress
+                        .state
+                        .refuse_with_suppression(reference.as_bytes(), watermark)?;
+                    progress.save()?;
+                    healthy = false;
+                    service::increment(&mut receipt.refused)?;
+                    let fields = format!(
+                        "{},\"suppressed_for_head\":true",
+                        suppression_fields(&source_head, tip_commit, &config_digest, refusal_class)
+                    );
+                    emit(options, reference, "refused", &fields)?;
+                    eprintln!("Index maintenance: {message}");
+                }
+                Err(AttemptFailure::Transient {
+                    refusal_class,
+                    message,
+                }) => {
+                    if armed.is_some() {
+                        return Err(invalid(format!(
+                            "Unexpected failure after candidate recording; preserve pending state: {message}"
                         )));
                     }
                     progress.state.refuse(reference.as_bytes())?;
                     progress.save()?;
                     healthy = false;
+                    saw_transient = true;
                     service::increment(&mut receipt.refused)?;
-                    emit(options, reference, "refused", "")?;
-                    eprintln!("Index maintenance: {error}");
+                    emit(
+                        options,
+                        reference,
+                        "refused",
+                        &format!(",\"refusal_class\":\"{refusal_class}\""),
+                    )?;
+                    eprintln!("Index maintenance: {message}");
                 }
             }
         }
+        if saw_transient {
+            session.consecutive_transient = if saw_target_change {
+                1
+            } else {
+                session.consecutive_transient.saturating_add(1)
+            };
+        } else {
+            session.consecutive_transient = 0;
+        }
         if pass + 1 < options.passes {
-            wait(node, &options.directory, options.interval, &mut stop);
+            wait(
+                node,
+                &options.directory,
+                session.next_wait(options.interval),
+                &mut stop,
+            );
         }
     }
     stop.observe(&options.directory);
@@ -662,6 +862,7 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
+    let mut session = ControllerSession::default();
     let result = run_controlled_with_budget(
         &node,
         &options,
@@ -669,6 +870,7 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
         None,
         &mut MaintenanceReceipt::default(),
         budget,
+        &mut session,
     );
     let shutdown = node.shutdown(); // Explicit after success, refusal or stop; no live future is dropped.
     if let Err(error) = shutdown {

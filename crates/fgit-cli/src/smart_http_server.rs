@@ -53,7 +53,8 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    [--index-token-profile ascii-word-postings-v1|unicode-word-postings-v1] (lexical or both, repeat on resume)
    [--index-symbol-state-dir <private-directory>]
    --index-ref <full-ref> [--index-ref <full-ref> ...]
-   [--index-interval-secs <1..3600>] [--index-attempt-timeout-secs <1..3600>]]
+   [--index-interval-secs <1..3600>] [--index-attempt-timeout-secs <1..3600>]
+   [--index-max-files <1..20000>] [--index-max-source-bytes <1..268435456>]]
   [--workflow-trusted-local
    (--workflow-ref <full-ref> | --workflow-ref-hex <full-ref-bytes>)
    --workflow-format sha1|sha256 --workflow-dir <committed-directory>
@@ -657,6 +658,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--index-ref"
                     | "--index-interval-secs"
                     | "--index-attempt-timeout-secs"
+                    | "--index-max-files"
+                    | "--index-max-source-bytes"
                     | "--workflow-ref"
                     | "--workflow-ref-hex"
                     | "--workflow-dir"
@@ -907,6 +910,22 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         let interval = Duration::from_secs(number(&flags, "--index-interval-secs", 5, 3600)?);
         let timeout =
             Duration::from_secs(number(&flags, "--index-attempt-timeout-secs", 300, 3600)?);
+        let default_limits = fgit_forge::source_search::SearchLimits::default();
+        let search_limits = fgit_forge::source_search::SearchLimits {
+            max_files: number(
+                &flags,
+                "--index-max-files",
+                default_limits.max_files as u64,
+                default_limits.max_files as u64,
+            )? as usize,
+            max_total_bytes: number(
+                &flags,
+                "--index-max-source-bytes",
+                default_limits.max_total_bytes as u64,
+                default_limits.max_total_bytes as u64,
+            )? as usize,
+            ..default_limits
+        };
         let mut configs = Vec::with_capacity(profiles.len());
         for (ordinal, &kind) in profiles.iter().enumerate() {
             let directory = required(if ordinal == 0 {
@@ -923,6 +942,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 index_refs.clone(),
             )
             .and_then(|config| config.with_attempt_timeout(timeout))
+            .and_then(|config| config.with_search_limits(search_limits))
             .map_err(|error| error.to_string())?;
             configs.push(config);
         }
@@ -2161,6 +2181,27 @@ mod tests {
                 assert!(parse(&args).is_err());
             }
         }
+        for (flag, bad) in [
+            ("--index-max-files", "0"),
+            ("--index-max-files", "20001"),
+            ("--index-max-source-bytes", "0"),
+            ("--index-max-source-bytes", "268435457"),
+        ] {
+            let mut args = maintenance_arguments();
+            args.extend([flag.into(), bad.into()]);
+            assert!(parse(&args).is_err(), "{flag} {bad}");
+        }
+        let mut narrowed = maintenance_arguments();
+        narrowed.extend([
+            "--index-max-files".into(),
+            "12".into(),
+            "--index-max-source-bytes".into(),
+            "65536".into(),
+        ]);
+        let parsed = parse(&narrowed).unwrap();
+        let group = parsed.index_maintenance.unwrap();
+        assert_eq!(group.configs()[0].search_limits().max_files, 12);
+        assert_eq!(group.configs()[0].search_limits().max_total_bytes, 65536);
         let mut duplicate = maintenance_arguments();
         duplicate.extend(["--index-ref".into(), "refs/heads/main".into()]);
         assert!(parse(&duplicate).is_err());
