@@ -447,29 +447,25 @@ fge_assert_eq FG-000A-ST-EXPLICIT-CONTROL-DISP ok "$explicit_control_disposition
 # legitimate area-scoped profile into an all-corpus gate
 # ---------------------------------------------------------------------------
 fge_phase action
-profile_manifest="$HERE/manifests/profile-coverage-probe.tsv"
-profile_declared_dir="$HERE/suites/profile_coverage_declared"
+# Keep the real script ID namespace without publishing fixtures into the
+# live suite inventory. Both root markers are needed by fge__repo_root.
+profile_root=$(fge_tempdir profile-coverage)
+profile_e2e="$profile_root/scripts/e2e"
+mkdir -p "$profile_e2e/manifests"
+cp "$FGE_REPO_ROOT/AGENTS.md" "$FGE_REPO_ROOT/Cargo.toml" "$profile_root/"
+cp "$HERE"/*.sh "$profile_e2e/"
+profile_manifest="$profile_e2e/manifests/profile-coverage-probe.tsv"
+profile_declared_dir="$profile_e2e/suites/profile_coverage_declared"
 profile_declared_script="$profile_declared_dir/declared.sh"
-profile_probe_dir="$HERE/suites/profile_coverage_probe"
+profile_probe_dir="$profile_e2e/suites/profile_coverage_probe"
 profile_probe_script="$profile_probe_dir/undeclared.sh"
 profile_nested_dir="$profile_declared_dir/nested"
 profile_nested_script="$profile_nested_dir/undeclared.sh"
-profile_root=$(fge_tempdir profile-coverage)
 profile_probe_ready=false
 if [ -e "$profile_manifest" ] || [ -e "$profile_declared_dir" ] || [ -e "$profile_probe_dir" ] || [ -e "$profile_nested_dir" ]; then
   fge_fail FG-000A-ST-PROFILE-PRECONDITION \
     'profile-coverage probe paths already exist; refusing to overwrite them'
 else
-  # Cleanup is registered before either real-tree probe path exists. The test
-  # must exercise repo-relative discovery -- a copied runner derives a different
-  # ID namespace and can make an empty profile result look like a valid pass.
-  fge_cleanup_register rm -f -- "$profile_manifest"
-  fge_cleanup_register rmdir -- "$profile_probe_dir"
-  fge_cleanup_register rm -f -- "$profile_probe_script"
-  fge_cleanup_register rmdir -- "$profile_declared_dir"
-  fge_cleanup_register rm -f -- "$profile_declared_script"
-  fge_cleanup_register rmdir -- "$profile_nested_dir"
-  fge_cleanup_register rm -f -- "$profile_nested_script"
   mkdir -p "$profile_declared_dir" "$profile_probe_dir"
   cp "$FIXTURES/pos_control.sh" "$profile_declared_script"
   cp "$FIXTURES/pos_control.sh" "$profile_probe_script"
@@ -487,7 +483,7 @@ profile_status=''
 declare -a profile_uncovered_areas=() profile_unregistered=()
 if [ "$profile_probe_ready" = true ]; then
   profile_rc=0
-  "$RUN_ALL" --profile profile-coverage-probe \
+  "$profile_e2e/run_all.sh" --profile profile-coverage-probe \
     --out "$profile_root/run" --timeout 60 \
     >"$profile_root/stdout.log" 2>"$profile_root/stderr.log" || profile_rc=$?
   profile_terminal=$(grep -m1 '"kind":"suite_terminal"' \
@@ -514,7 +510,7 @@ if [ "$profile_probe_ready" = true ]; then
   cp "$FIXTURES/pos_control.sh" "$profile_nested_script"
   chmod +x "$profile_nested_script"
   profile_nested_rc=0
-  "$RUN_ALL" --profile profile-coverage-probe \
+  "$profile_e2e/run_all.sh" --profile profile-coverage-probe \
     --out "$profile_root/nested" --timeout 60 \
     >"$profile_root/nested-stdout.log" 2>"$profile_root/nested-stderr.log" || profile_nested_rc=$?
   profile_nested_stderr=$(<"$profile_root/nested-stderr.log")
@@ -525,6 +521,8 @@ fge_assert_eq FG-000A-ST-PROFILE-SCOPED-RC 0 "$profile_rc" \
   'an area-scoped profile still runs and passes its declared surface'
 fge_assert_eq FG-000A-ST-PROFILE-SCOPED-STATUS pass "$profile_status" \
   'the controlled scoped profile retains its passing terminal status'
+fge_assert_cmd FG-000A-ST-PROFILE-SCOPED-ID 'the scoped receipt records the declared script under its repository ID' \
+  grep -Fq '"script_id":"suites-profile_coverage_declared-declared"' "$profile_root/run/receipt.ndjson"
 fge_assert_eq FG-000A-ST-PROFILE-SCOPED-UNREGISTERED 0 "${#profile_unregistered[@]}" \
   'a suite in an unowned area is not misreported as unregistered in the owned area'
 fge_assert_contains FG-000A-ST-PROFILE-UNCOVERED-NAME \

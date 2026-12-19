@@ -32,13 +32,8 @@ fge_artifact "$stderr" runtime-build-output
 fge_phase assert
 fge_assert_exit RUNTIME-CX-001 0 "$rc" 'fgit-runtime all targets complete'
 require_case() {
-  local id=$1 name=$2 detail=$3 count capture result
-  count=0
-  for capture in "$stdout" "$stderr"; do
-    while IFS= read -r result || [[ -n $result ]]; do
-      if [[ $result == "test $name ... ok" ]]; then count=$((count + 1)); fi
-    done < "$capture"
-  done
+  local id=$1 name=$2 detail=$3 count
+  count=$(fge_count_libtest_successes "$name" "$stdout" "$stderr")
   fge_assert_eq "$id" 1 "$count" "$detail"
 }
 require_case RUNTIME-CX-002 live_ledger_service_drains_before_its_long_work_completes \

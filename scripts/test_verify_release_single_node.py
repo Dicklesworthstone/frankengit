@@ -232,6 +232,36 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("FG_BIN must name a prebuilt executable", run.stderr + run.stdout)
 
+    def test_stock_suites_refuse_missing_receipt_before_launch(self):
+        root = REPO_ROOT / "scripts/e2e"
+        # Keep the original failures explicit. Also cover future users of
+        # the launcher, without letting removal of a call erase its test.
+        drivers = {root / "suites" / (name + ".sh") for name in (
+            "admission/import_recovery", "benchmark/multicell_slo",
+            "benchmark/perf_baseline", "node/command_time_policy",
+            "node/first_clone", "node/first_push", "node/time_travel",
+            "operator/entitlement_display", "recovery/source_backup_preflight",
+            "release/install_single_node", "storage/stored_object_ceiling",
+            "transport/second_push_url", "transport/ssh_git_compat",
+            "transport/ssh_large_transfer", "transport/ssh_transport_security",
+        )}
+        drivers.add(root / "distributed_fault_matrix.sh")
+        for script in root.rglob("*.sh"):
+            if re.search(r'^\.\s+.*[/]oracle/suite\.sh"', script.read_text(), re.M):
+                drivers.add(script)
+        with tempfile.TemporaryDirectory() as tmp:
+            for driver in sorted(drivers):
+                with self.subTest(driver=driver.relative_to(root)):
+                    run_dir = Path(tmp) / driver.stem
+                    env = {**os.environ, "FGIT_ORACLE_ROOT": str(Path(tmp) / "absent"),
+                           "FGE_RUN_DIR": str(run_dir), "FG_BIN": "",
+                           "CARGO_TARGET_DIR": str(Path(tmp) / "private")}
+                    run = subprocess.run(["bash", driver], env=env, capture_output=True,
+                                         text=True, timeout=15)
+                    self.assertEqual(run.returncode, 69, run.stderr)
+                    self.assertIn("FGIT_ORACLE_UNAVAILABLE", run.stderr)
+                    self.assertFalse(run_dir.exists(), "setup began without a receipt")
+
     def test_runtime_terminals_may_use_either_stream_but_must_be_unique(self):
         reader = REPO_ROOT / "scripts/e2e/helpers/runtime_lifecycle.awk"
         name = "live_ledger_service_drains_before_its_long_work_completes"
@@ -250,6 +280,11 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                     count = subprocess.check_output(
                         ["awk", "-v", f"name={name}", "-f", reader, out, err], text=True)
                     self.assertEqual(int(count), expected)
+                    actual = subprocess.check_output([
+                        "bash", "-euc", '. "$1"; shift; fge_count_libtest_successes "$@"',
+                        "libtest", REPO_ROOT / "scripts/e2e/lib.sh", name, out, err,
+                    ], text=True)
+                    self.assertEqual(int(actual), expected)
 
     def test_receipt_storage_and_candidate_refusals_precede_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1711,6 +1711,19 @@ fge_context() {
   return 0
 }
 
+# Cargo prints libtest terminals on stdout. A remote worker can relay
+# them on stderr. Count across both without accepting prefixes or retries.
+fge_count_libtest_successes() {
+  local name=$1 capture result count=0
+  shift
+  for capture in "$@"; do
+    while IFS= read -r result || [[ -n $result ]]; do
+      if [[ $result == "test $name ... ok" ]]; then count=$((count + 1)); fi
+    done < "$capture" || return 1
+  done
+  printf '%s\n' "$count"
+}
+
 # Suites inherit the caller's offload policy. A standalone suite gets a
 # private target owned by this run, with the usual evidence retention rules.
 fge_cargo_target() {

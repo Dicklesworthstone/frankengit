@@ -28,6 +28,9 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 # shellcheck source=scripts/e2e/lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
+# A missing stock client invalidates the whole matrix. Stop before either
+# product seed and before the independent database build can acquire work.
+"$E2E_ROOT/oracle/oracle.sh" verify git-2.54.0
 fge_init distributed_fault_matrix
 fge_context helper_runtime python3
 fge_cargo_target
