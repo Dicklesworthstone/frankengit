@@ -441,6 +441,11 @@ pub(crate) fn visit_commit_edges<E>(
     if commit.headers().is_empty() {
         return Err(invalid(ObjectError::MissingOrDuplicateCommitTree));
     }
+    // Git can ignore a final parent at EOF or reject it with just one LF.
+    // A following metadata header suffices even without a message separator.
+    if !metadata && commit.message().is_empty() && !commit.as_bytes().ends_with(b"\n\n") {
+        return Err(invalid(ObjectError::MalformedObjectReference));
+    }
     Ok(())
 }
 

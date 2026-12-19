@@ -243,23 +243,26 @@ fn native_graph_edges_cannot_be_hidden_by_empty_source_metadata_and_extras_refus
 #[test]
 fn only_contiguous_parent_headers_can_extend_the_bundle_closure() {
     for &format in ObjectFormat::ALL {
-        for late in [false, true] {
-            let mut source = Source::new();
-            let tree = source.add(format, ObjectType::Tree, Vec::new());
-            let metadata = "author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n";
-            let parent = source.add(
-                format,
-                ObjectType::Commit,
-                format!("tree {tree}\n{metadata}\nbase\n").into_bytes(),
-            );
-            let edge = format!("parent {}\n", parent.to_string().to_ascii_uppercase());
-            let body = if late {
-                format!("tree {tree}\n{metadata}{edge}\nchild\n")
-            } else {
-                format!("tree {tree}\n{edge}{metadata}\nchild\n")
-            };
+        let mut source = Source::new();
+        let tree = source.add(format, ObjectType::Tree, Vec::new());
+        let metadata = "author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n";
+        let parent = source.add(
+            format,
+            ObjectType::Commit,
+            format!("tree {tree}\n{metadata}\nbase\n").into_bytes(),
+        );
+        let edge = format!("parent {}", parent.to_string().to_ascii_uppercase());
+        for (body, valid) in [
+            (format!("tree {tree}\n{edge}\n{metadata}\nchild\n"), true),
+            (format!("tree {tree}\n{metadata}{edge}\n\nchild\n"), false),
+            (format!("tree {tree}\n{edge}"), false),
+            (format!("tree {tree}\n{edge}\n"), false),
+            (format!("tree {tree}\n{edge}\n\n"), true),
+            (format!("tree {tree}\n{edge}\nextra ok"), true),
+        ] {
             let tip = source.add(format, ObjectType::Commit, body.into_bytes());
-            let ids = source.objects.keys().copied().collect::<Vec<_>>();
+            let mut ids = [tree, parent, tip];
+            ids.sort_unstable();
             let result = export(
                 &source,
                 format,
@@ -268,7 +271,7 @@ fn only_contiguous_parent_headers_can_extend_the_bundle_closure() {
                 &ids,
                 &StreamFullBundleLimits::default(),
             );
-            if late {
+            if !valid {
                 assert!(matches!(
                     result,
                     Err(StreamFullBundleError::Bundle(FullBundleError::Invalid(

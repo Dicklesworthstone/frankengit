@@ -776,6 +776,56 @@ fn flip_single_hex_letter(hex: &str) -> String {
 }
 
 #[test]
+fn a_commit_edge_needs_a_following_header_or_message_separator() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let tree = git_object_id(format, ObjectType::Tree, b"");
+        let parent = git_object_id(format, ObjectType::Commit, b"parent");
+        for prefix in [
+            format!("tree {tree}"),
+            format!("tree {tree}\nparent {parent}"),
+        ] {
+            let mut expected = vec![(tree, ObjectType::Tree)];
+            if prefix.contains('\n') {
+                expected.push((parent, ObjectType::Commit));
+            }
+            for (suffix, valid) in [
+                ("", false),
+                ("\n", false),
+                ("\n\n", true),
+                ("\n\nmessage", true),
+                ("\nextra ok", true),
+                ("\nextra ok\n", true),
+            ] {
+                let body = format!("{prefix}{suffix}");
+                let limits = limits(format);
+                let parsed = parse_object_body(
+                    ObjectType::Commit,
+                    body.as_bytes(),
+                    AcceptanceProfile::GitCompatibleImport,
+                    &limits,
+                )
+                .unwrap();
+                let mut remaining = expected.len();
+                let result = references(
+                    format,
+                    &parsed,
+                    body.as_bytes(),
+                    &limits,
+                    &mut remaining,
+                    &mut || true,
+                );
+                if valid {
+                    assert_eq!(result.as_ref().unwrap(), &expected);
+                    assert_eq!(remaining, 0);
+                } else {
+                    assert_eq!(result, Err(RefusalCode::ObjectHeaderInvalid));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn uppercase_and_mixed_case_commit_edges_import_preserve_bytes_and_refuse_malformed_twins() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for packed in [false, true] {
@@ -908,6 +958,18 @@ fn uppercase_and_mixed_case_commit_edges_import_preserve_bytes_and_refuse_malfor
         let parent_id = base.commit(format, sample_tree, &[], "real parent");
         let parent_hex = parent_id.to_string().to_ascii_uppercase();
         let invalid_cases = [
+            ("tree_eof", format!("tree {upper_tree}"), false),
+            ("tree_lf", format!("tree {upper_tree}\n"), false),
+            (
+                "parent_eof",
+                format!("tree {upper_tree}\nparent {parent_hex}"),
+                false,
+            ),
+            (
+                "parent_lf",
+                format!("tree {upper_tree}\nparent {parent_hex}\n"),
+                false,
+            ),
             (
                 "late_parent",
                 format!(

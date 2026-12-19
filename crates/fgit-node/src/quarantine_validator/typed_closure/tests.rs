@@ -770,6 +770,10 @@ fn uppercase_and_mixed_case_commit_edges_receive_admit_preserve_bytes_and_round_
             GitHashAlgorithm::Sha256 => 40,
         });
         let malformed_cases = [
+            format!("tree {upper_tree}"),
+            format!("tree {upper_tree}\n"),
+            format!("tree {upper_tree}\nparent {}", parent_a.id),
+            format!("tree {upper_tree}\nparent {}\n", parent_a.id),
             format!(
                 "tree {upper_tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nparent {}\n\nlate parent",
                 parent_a.id.to_string().to_ascii_uppercase()

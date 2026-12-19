@@ -893,6 +893,14 @@ impl Graph {
                     if !have_tree {
                         return Err(FullBundleError::Invalid("commit tree"));
                     }
+                    // A terminal edge needs another header or a blank line.
+                    // Otherwise Git can ignore the last parent at EOF.
+                    if !metadata
+                        && commit.message().is_empty()
+                        && !commit.as_bytes().ends_with(b"\n\n")
+                    {
+                        return Err(FullBundleError::Invalid("commit graph headers"));
+                    }
                 }
                 ParsedObject::Tag(tag) => {
                     // The typed annotated-tag parser is the shared native

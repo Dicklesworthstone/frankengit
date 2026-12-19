@@ -37,6 +37,14 @@ header. For example, moving the only parent line below the committer makes
 Git walk the resulting commit as a root. Import and receive refuse such ambiguous
 edges with `ObjectHeaderInvalid` before publication. This is a graph admission
 rule. The raw object parser can still preserve unusual metadata and messages.
+
+The last structural line must have a following header or a blank line. In
+both object formats, pinned Git 2.54.0 ignores a final parent when the body
+ends at its last hexadecimal digit. With just one trailing LF, Git rejects
+the commit. Both inputs yield `ObjectHeaderInvalid` here. Two LFs can end
+the headers with an empty message. A following metadata header also ends
+the parent block, even in an imported object with no message separator.
+
 Directories require trees; regular files and symlinks require blobs. Annotated
 tags use the existing typed `parse_annotated_tag` view and require their declared
 blob, tree, commit, or tag target. Zero required local references and unknown

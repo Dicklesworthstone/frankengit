@@ -107,13 +107,15 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
 
     who = "Fixture <fixture@example.invalid> 1700000001 +0000"
 
-    def commit(headers: str, extension: str = "") -> tuple[str, bytes]:
-        raw = f"{headers}\nauthor {who}\ncommitter {who}\n{extension}\nMerge fixture\n".encode()
+    def raw_commit(raw: bytes) -> tuple[str, bytes]:
         oid = git(source, "hash-object", "--literally", "-t", "commit", "-w",
                   "--stdin", data=raw).decode().strip()
         expected = hashlib.new(fmt, f"commit {len(raw)}\0".encode() + raw).hexdigest()
         require(oid == expected, f"{fmt} fixture identity changed")
         return oid, raw
+
+    def commit(headers: str, extension: str = "") -> tuple[str, bytes]:
+        return raw_commit(f"{headers}\nauthor {who}\ncommitter {who}\n{extension}\nMerge fixture\n".encode())
 
     tree = commands.local_git("-C", str(source), "rev-parse", "HEAD^{tree}")
     scope = [str(root / "import"), TENANT, REPOSITORY]
@@ -148,16 +150,24 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
         "long-parent": valid + "A",
         "zero-tree": f"tree {zero}",
         "zero-parent": f"tree {tree}\nparent {zero}",
-        "late-parent": f"tree {tree.upper()}",
     }
+    malformed = {label: commit(headers)[0] for label, headers in invalid.items()}
+    malformed["late-parent"] = commit(f"tree {tree.upper()}", f"parent {initial.upper()}\n")[0]
+    for name, prefix in (("tree", f"tree {tree.upper()}"), ("parent", valid)):
+        for ending, suffix in (("eof", ""), ("lf", "\n")):
+            malformed[f"{name}-{ending}"] = raw_commit((prefix + suffix).encode())[0]
     # Directly write this private loose ref so even invalid objects reach fg.
     ref_file = source / ".git" / control
-    for label, headers in invalid.items():
-        late = label == "late-parent"
-        oid, _ = commit(headers, f"parent {initial.upper()}\n" if late else "")
-        if late:
+    for label, oid in malformed.items():
+        if label in ("late-parent", "parent-eof"):
             require(git(source, "rev-list", "--parents", "-1", oid).split() == [oid.encode()],
-                    f"{fmt} Git unexpectedly followed a parent after the committer")
+                    f"{fmt} Git unexpectedly followed the {label} edge")
+        elif label in ("tree-eof", "tree-lf", "parent-lf"):
+            oracle = subprocess.run([commands.git, "-C", source, "rev-list", "--parents", "-1", oid],
+                                    env=commands.env, capture_output=True, timeout=commands.timeout)
+            reason = b"bad parents in commit" if label == "parent-lf" else b"bogus commit object"
+            require(oracle.returncode == 128 and not oracle.stdout and reason in oracle.stderr,
+                    f"{fmt} unexpected Git result for {label}: {oracle.stderr[:240]!r}")
         ref_file.write_text(oid + "\n", encoding="ascii")
         refused = subprocess.run([fg, "import", *scope, PRINCIPAL, label, source],
                                  env=commands.env, capture_output=True, text=True, timeout=commands.timeout)
@@ -237,7 +247,7 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
                 f"{fmt} clone changed {ref}")
     commands.local_git("-C", str(clone), "fsck", "--strict")
     compare(clone, "push/clone")
-    return expected, list(invalid)
+    return expected, list(malformed)
 
 
 def check_merge_history(fg: str, commands: Commands, root: Path, source: Path,
