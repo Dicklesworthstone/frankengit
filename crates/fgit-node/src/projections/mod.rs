@@ -25,6 +25,8 @@
 //! verify canonical `RepositoryAuthorityHead`, and authorization filtering
 //! ALWAYS executes before returning projected rows.
 
+pub mod forge_read_model;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;

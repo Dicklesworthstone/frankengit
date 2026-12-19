@@ -1756,6 +1756,16 @@ pub static UNDESCRIBED: &[UndescribedBody] = &[
                     carrying the key field and the canonical order the entries are sorted by",
     },
     UndescribedBody {
+        family: "outbox-settled-chunk",
+        construct: "a canonical MAP of settled outbox entries keyed by delivery key with \
+                    cryptographic MMR folding invariants: `CanonicalOutboxSettledChunk::try_new` \
+                    sorts entries by delivery key, refuses duplicates, verifies contiguous \
+                    `mmr_leaf_index` assignments, and enforces that `resulting_mmr_peaks` and \
+                    `resulting_mmr_root` match the folded MMR over predecessor peaks plus every \
+                    entry. Describing it as a plain `Cardinality::Sequence` would omit both the \
+                    canonical map order/uniqueness and the derived MMR commitment invariants",
+    },
+    UndescribedBody {
         family: "outbox-state",
         construct: "a canonical MAP keyed by delivery key, with the same obstacle as \
                     `forge-position-state`: `CanonicalOutboxState::try_new` sorts the entries \

@@ -64,6 +64,7 @@ fn families_by_type() -> BTreeSet<String> {
     // as undescribable rather than described; see `registry::UNDESCRIBED`.
     families.insert(fgit_codec::CanonicalForgePositionState::SCHEMA_FAMILY.to_string());
     families.insert(fgit_codec::CanonicalOutboxState::SCHEMA_FAMILY.to_string());
+    families.insert(fgit_codec::CanonicalOutboxSettledChunk::SCHEMA_FAMILY.to_string());
     families.insert(fgit_codec::CanonicalOutboxDeliveryReceipt::SCHEMA_FAMILY.to_string());
     families.insert(fgit_codec::CanonicalOutboxEffectState::SCHEMA_FAMILY.to_string());
     // `fgit-verified-read`.
@@ -71,6 +72,9 @@ fn families_by_type() -> BTreeSet<String> {
     families.insert(fgit_verified_read::RefStateNonMembershipProofBody::SCHEMA_FAMILY.to_string());
     families
         .insert(fgit_verified_read::ObjectClosureNonMembershipProofBody::SCHEMA_FAMILY.to_string());
+    families.insert(
+        fgit_verified_read::ForgePositionNonMembershipProofV2Body::SCHEMA_FAMILY.to_string(),
+    );
     families.insert(fgit_verified_read::VerifiedReadEnvelope::SCHEMA_FAMILY.to_string());
     families.insert(fgit_verified_read::VerifiedReadEnvelopeV2::SCHEMA_FAMILY.to_string());
     families.insert(fgit_verified_read::VerifiedReadQueryEnvelope::SCHEMA_FAMILY.to_string());

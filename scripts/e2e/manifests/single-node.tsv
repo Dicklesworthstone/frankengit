@@ -104,6 +104,7 @@ suites-policy-policy_eval	frankengit-fg043a-policy-impl-b5n	single-node	scripts/
 suites-policy-policy_integrity	frankengit-root-doctrine-x2mv.4.6	single-node	scripts/e2e/suites/policy/policy_integrity.sh	linux	optional	mechanism	pass
 suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	scripts/e2e/suites/policy/policy_rollout_replay.sh	any	required	mechanism	pass
 suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	scripts/e2e/suites/policy/protected_refs_breakglass.sh	any	required	mechanism	pass
+suites-projection-forge_50k_history	frankengit-root-doctrine-x2mv.4.7	single-node	scripts/e2e/suites/projection/forge_50k_history.sh	linux	optional	mechanism	pass
 suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_crash_rebuild.sh	linux	required	mechanism	pass
 suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_substrate.sh	linux	required	mechanism	pass
 suites-raptorq-checkpoint_profile	frankengit-fg077a-raptorq-microsegment-checkpoint-ko1i	single-node	scripts/e2e/suites/raptorq/checkpoint_profile.sh	linux	optional	mechanism	pass

@@ -248,6 +248,23 @@ impl OneNode {
             &|| !super::workspace_request_live(request),
         )
         .await?;
+        if let Some(page) = self
+            .try_read_issues_from_read_model_in(
+                request,
+                current.basis.id(),
+                &selected,
+                after,
+                limit,
+            )
+            .await
+            .map_err(|code| {
+                IssueReadRefusal::Admission(Box::new(
+                    fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+                ))
+            })?
+        {
+            return Ok(page);
+        }
         let cache = self.aggregate_history_index_cache();
         let kind = crate::aggregate_history::HistoryKind::Issues;
         let previous = cache

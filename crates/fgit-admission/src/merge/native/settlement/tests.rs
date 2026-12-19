@@ -2,6 +2,7 @@
 //! The scripted transport supplies observations, not durability evidence. These
 //! tests do not establish filesystem crash behavior or a real remote service.
 
+mod compaction;
 mod dispatch;
 mod recovery;
 mod retirement;

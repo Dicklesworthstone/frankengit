@@ -61,7 +61,7 @@ pub fn validate_prepared(prepared: &PreparedNativeMerge) -> Result<(), Admission
         || crate::forge_position_root(prepared.root_layout, &prepared.forge).map_err(unavailable)?
             != roots.forge_position_root
         || record.resulting_forge_position_root != roots.forge_position_root
-        || root(&prepared.outbox)? != roots.outbox_root
+        || prepared.outbox.root().map_err(|_| invalid())? != roots.outbox_root
         || roots.compaction_generation_link.is_some()
         || principal_snapshot_id(prepared.evidence.principal_snapshot()).map_err(unavailable)?
             != record.principal_snapshot_id
@@ -235,7 +235,35 @@ pub async fn stage_prepared<S: AsyncAuthorityStore + ?Sized>(
         &prepared.forge,
     )
     .await?;
-    stage(store, cx, repository, OUTBOX, &prepared.outbox).await
+    let outbox_root = prepared.outbox.root().map_err(|_| invalid())?;
+    let outbox_frame = prepared
+        .outbox
+        .encode_canonical()
+        .map_err(|_| unavailable(RefusalCode::CanonicalFramingInvalid))?;
+    stage_frame_at(store, cx, repository, OUTBOX, outbox_root, &outbox_frame).await
+}
+
+async fn stage_frame_at<S: AsyncAuthorityStore + ?Sized>(
+    store: &S,
+    cx: &S::Context,
+    repository: RepositoryId,
+    namespace: &[u8],
+    digest: Digest,
+    frame: &[u8],
+) -> Result<(), AdmissionError> {
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
+    }
+    let mut bytes = Vec::with_capacity(namespace.len() + 18 + digest.bytes().len());
+    bytes.extend_from_slice(namespace);
+    bytes.extend_from_slice(repository.as_bytes());
+    bytes.extend_from_slice(&digest.algorithm().code_point().to_be_bytes());
+    bytes.extend_from_slice(digest.bytes().as_bytes());
+    let key = ImmutableKey::new(bytes).map_err(|_| invalid())?;
+    match store.put_if_absent(cx, &key, frame).await? {
+        PutOutcome::Created | PutOutcome::IdenticalRetry => Ok(()),
+        PutOutcome::Conflict => Err(invalid()),
+    }
 }
 
 async fn stage<S: AsyncAuthorityStore + ?Sized, B: CanonicalBody + Sync>(

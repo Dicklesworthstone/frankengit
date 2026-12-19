@@ -111,6 +111,8 @@ impl Fixture {
             permissive: true,
             canonical_principal: None,
             replay_key: None,
+            max_entries: 4096,
+            settle_projection: false,
         };
         let root = entry.payload_root();
         node.shutdown().unwrap();

@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod canonical_state;
 pub mod error;
 pub mod harness;
+pub mod outbox_compaction;
 pub mod outbox_delivery_receipt;
 pub mod outbox_effect_state;
 pub mod outbox_identity;
@@ -24,9 +25,17 @@ pub use bounds::DecodeLimits;
 pub use bridge::CryptoBodyIdentity;
 pub use canonical_state::{
     CanonicalForgePositionState, CanonicalOutboxState, CanonicalOutboxStateEntry,
-    ForgePositionStateEntry, MAX_FORGE_POSITION_STATE_ENTRIES, MAX_OUTBOX_STATE_ENTRIES,
+    CanonicalOutboxStateV2, ForgePositionStateEntry, MAX_FORGE_POSITION_STATE_ENTRIES,
+    MAX_OUTBOX_STATE_ENTRIES,
 };
 pub use error::CodecRefusal;
+pub use outbox_compaction::{
+    CanonicalOutboxCompactionCheckpoint, CanonicalOutboxSettledChunk, CanonicalOutboxSettledEntry,
+    MAX_OUTBOX_MMR_PEAKS, MAX_OUTBOX_SETTLED_CHUNK_ENTRIES, MAX_OUTBOX_SETTLED_ENTRY_STREAMS,
+    OutboxSettledMmrProof, SettledOutboxEntryInput, mmr_append_peaks, outbox_settled_mmr_bag_peaks,
+    outbox_settled_mmr_leaf_digest, outbox_settled_mmr_node_digest,
+    verify_outbox_settled_mmr_proof,
+};
 pub use outbox_delivery_receipt::{
     CanonicalOutboxDeliveryReceipt, MAX_OUTBOX_DELIVERY_RECEIPT_EVIDENCE_BYTES,
     OutboxDeliveryDisposition,

@@ -301,7 +301,7 @@ pub fn apply_batch_delivery_transition(
         input.initial_effect_state_root,
         None,
     ));
-    let outbox = CanonicalOutboxState::try_new(input.repository_id, outbox_entries)?;
+    let outbox = outbox_basis.with_entries(outbox_entries)?;
     let forge_position_root = forge_positions.root()?;
     let outbox_root = outbox.root()?;
 

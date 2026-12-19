@@ -1035,8 +1035,10 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "blake3",
+ "fgit-codec",
  "fgit-crypto",
  "fgit-evidence",
+ "fgit-forge",
  "fgit-runtime",
  "fgit-statistics",
  "fgit-types",

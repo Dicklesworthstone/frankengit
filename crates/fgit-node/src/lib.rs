@@ -1152,7 +1152,7 @@ impl AdmissionEvidence for DurableAdmissionEvidence {
 
 #[derive(Clone, Debug)]
 struct MaterializedAdmissionState {
-    delivery: fgit_admission::merge::native::delivery::DeliveryState,
+    delivery: Arc<fgit_admission::merge::native::delivery::DeliveryState>,
     authenticated: AuthenticatedHead,
     basis: PublicationBasis,
     cache_permit: CachePermit,
@@ -1264,6 +1264,7 @@ pub struct MaterializedAdmission {
     selected_closure: AuthoritySelectedClosure,
     latest_committed_rcr: Option<Arc<RepositoryCommitRecord>>,
     root_layout: RootLayoutVersion,
+    delivery: Arc<fgit_admission::merge::native::delivery::DeliveryState>,
 }
 
 impl MaterializedAdmission {
@@ -2749,6 +2750,7 @@ impl DurableAdmissionMaterializer {
             .await;
             let selected_layout = configuration.as_ref().ok().map(|(layout, _)| *layout);
             let prefix = self.closure_prefix_for(authority.instance_id(), authenticated, basis)?;
+            let prior_delivery_source = prefix.clone();
             let selection = closure_selection::select_in(
                 authority,
                 cx,
@@ -2773,14 +2775,27 @@ impl DurableAdmissionMaterializer {
             let (selected_closure, closure_roots, latest_committed_rcr) = selection
                 .materialize_in(authority, cx, repository_id, root_layout, is_cancelled)
                 .await?;
-            let delivery = fgit_admission::merge::native::delivery::read_in(
-                authority,
-                cx,
-                basis,
-                is_cancelled,
-            )
-            .await
-            .map_err(|error| AdmissionMaterializationRefusal::Delivery(Box::new(error)))?;
+            let prior_delivery = prior_delivery_source
+                .as_deref()
+                .filter(|cached| cached.root_layout == root_layout)
+                .map(|cached| {
+                    (
+                        cached.delivery.as_ref(),
+                        cached.basis.body().forge_position_root,
+                        cached.basis.body().outbox_root,
+                    )
+                });
+            let delivery = Arc::new(
+                fgit_admission::merge::native::delivery::read_incremental_in(
+                    authority,
+                    cx,
+                    basis,
+                    prior_delivery,
+                    is_cancelled,
+                )
+                .await
+                .map_err(|error| AdmissionMaterializationRefusal::Delivery(Box::new(error)))?,
+            );
             let snapshot = AdmissionSnapshot {
                 refs: ref_state.refs().clone(),
                 head_target: ref_state.head_target().cloned(),
@@ -2801,6 +2816,7 @@ impl DurableAdmissionMaterializer {
                 selected_closure: selected_closure.clone(),
                 latest_committed_rcr: latest_committed_rcr.as_ref().map(Arc::clone),
                 root_layout,
+                delivery: Arc::clone(&delivery),
             };
             let state = MaterializedAdmissionState {
                 delivery,
@@ -3134,6 +3150,7 @@ struct AsyncMaterializedBasis {
     ref_state: CanonicalRefState,
     selected_closure: Arc<PermittedObjectClosure>,
     root_layout: RootLayoutVersion,
+    delivery: Arc<fgit_admission::merge::native::delivery::DeliveryState>,
     /// What a receive validator built from this basis would commit to.
     validation_authority: fgit_admission::ReceiveValidationAuthority,
 }
@@ -3783,6 +3800,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
                 None => CanonicalRefState::new(materialized.snapshot().refs.clone()),
             },
             root_layout: materialized.root_layout(),
+            delivery: Arc::clone(&materialized.delivery),
             validation_authority: quarantine_validator::receive_validation_authority(&materialized),
             selected_closure: Arc::new(materialized.selected_closure.closure),
         };
@@ -4003,14 +4021,7 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             ));
         }
         let is_cancelled = || cx.checkpoint().is_err();
-        let delivery =
-            fgit_admission::merge::native::delivery::read_in(authority, cx, basis, &is_cancelled)
-                .await
-                .map_err(|error| {
-                    async_projection_unavailable(AdmissionMaterializationRefusal::Delivery(
-                        Box::new(error),
-                    ))
-                })?;
+        let delivery = Arc::unwrap_or_clone(prepared_basis.delivery);
         let resolved = fgit_admission::merge::NativeMergeBasis {
             refs: prepared_basis.ref_state,
             selected_closure: Arc::unwrap_or_clone(prepared_basis.selected_closure),

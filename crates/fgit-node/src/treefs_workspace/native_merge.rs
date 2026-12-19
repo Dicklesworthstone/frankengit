@@ -935,7 +935,7 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
 
     async fn resolve_merge_basis_async<'a>(
         &'a self,
-        authority: &'a FsqliteAuthorityStore,
+        _authority: &'a FsqliteAuthorityStore,
         cx: &'a Cx,
         basis: &'a PublicationBasis,
         authenticated: &'a AuthenticatedHead,
@@ -961,16 +961,7 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
                 RefusalCode::AuthorityReceiptStale,
             ));
         }
-        let delivery =
-            fgit_admission::merge::native::delivery::read_in(authority, cx, basis, &|| {
-                self.merge_checkpoint(cx).is_err()
-            })
-            .await
-            .map_err(|error| {
-                async_projection_unavailable(crate::AdmissionMaterializationRefusal::Delivery(
-                    Box::new(error),
-                ))
-            })?;
+        let delivery = std::sync::Arc::unwrap_or_clone(prepared.delivery);
         self.merge_checkpoint(cx)
             .map_err(ProjectionFailure::Unavailable)?;
         Ok(NativeMergeBasis {

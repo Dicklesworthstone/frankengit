@@ -40,6 +40,9 @@ usage: fg webhook inspect <storage-root> <tenant-id> <repository-id> --trusted-l
 usage: fg webhook receipt <storage-root> <tenant-id> <repository-id> --trusted-local
          --delivery-id <delivery-id> --destination <canonical-destination>
          [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+usage: fg webhook compact <storage-root> <tenant-id> <repository-id> --trusted-local
+         --principal <principal-id> [--object-format sha1|sha256]
+         [--max-entries <1..16384>] [--settle-projection]
 
 usage: fg webhook dispatch --help
 usage: fg webhook dispatch-migrate --help
@@ -64,7 +67,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "list" => run_list(&args[1..]),
         "rotate" => run_rotate(&args[1..]),
         "dead-letter" => run_dead_letter(&args[1..]),
-        "outbox" | "inspect" | "receipt" | "deliver" => delivery::run(args[0].as_str(), &args[1..]),
+        "outbox" | "inspect" | "receipt" | "deliver" | "compact" => {
+            delivery::run(args[0].as_str(), &args[1..])
+        }
         _ => Err(format!("unknown webhook subcommand: {}", args[0])),
     }
 }

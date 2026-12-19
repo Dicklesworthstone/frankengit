@@ -197,6 +197,25 @@ impl OneNode {
                     && !current.hidden_refs.hides(reference.as_bytes())
             })
         };
+        if let Some(page) = self
+            .try_read_pull_requests_from_read_model_in(
+                request,
+                current.basis.id(),
+                &selected,
+                after,
+                limit,
+                labels,
+                &visible,
+            )
+            .await
+            .map_err(|code| {
+                PullRequestReadRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(code),
+                ))
+            })?
+        {
+            return Ok(page);
+        }
         let (page, index) = self
             .read_pull_request_page_at_in(request, &selected, after, limit, labels, &visible)
             .await

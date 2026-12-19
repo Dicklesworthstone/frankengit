@@ -4,15 +4,18 @@
 
 use fgit_authority::AsyncAuthorityStore;
 use fgit_chronicle::{HistoryStep, PublicationBasis, read_history_step_async};
-use fgit_codec::{CanonicalOutboxEffectState, CanonicalOutboxState};
+use fgit_codec::{
+    CanonicalOutboxCompactionCheckpoint, CanonicalOutboxEffectState, OutboxDeliveryDisposition,
+    verify_outbox_settled_mmr_proof,
+};
 use fgit_resource::ObligationState;
-use fgit_types::{AsciiSlug, RefusalCode};
+use fgit_types::{AsciiSlug, RefusalCode, RepositoryId};
 
 use super::super::{delivery, storage, unavailable};
 use super::{
     MAX_HISTORY_BATCHES, MAX_HISTORY_RECORDS, OutboxRecordEvidence, checkpoint,
-    latest_progress_for_entry, read_body, read_effect_receipt, read_selected_entry,
-    validate_terminal_progress, verify_record_evidence,
+    latest_progress_for_entry, read_body, read_effect_receipt, read_outbox_body,
+    read_selected_entry, validate_terminal_progress, verify_record_evidence,
 };
 use crate::AdmissionError;
 
@@ -77,6 +80,23 @@ where
         return Err(unavailable(RefusalCode::EvidenceStale));
     }
     let repository = basis.body().repository_id;
+    if let Some(cp) = current.outbox.settled_checkpoint()
+        && let Some(effect) = find_retired_in_compaction_chain(
+            store,
+            cx,
+            CompactionLookup {
+                repository,
+                checkpoint_head: cp,
+                key,
+                destination,
+                required_class,
+            },
+            cancelled,
+        )
+        .await?
+    {
+        return Ok(Some(effect));
+    }
     let mut successor = basis.body().clone();
     let mut batches = 0;
     let mut records = 0_usize;
@@ -139,15 +159,8 @@ where
                 return Err(unavailable(RefusalCode::EvidenceInvalid));
             }
             let prior = read_selected_entry(store, cx, predecessor.body(), key, cancelled).await?;
-            let selected: CanonicalOutboxState = read_body(
-                store,
-                cx,
-                repository,
-                delivery::OUTBOX_NAMESPACE,
-                successor.outbox_root,
-                cancelled,
-            )
-            .await?;
+            let selected =
+                read_outbox_body(store, cx, repository, successor.outbox_root, cancelled).await?;
             if selected.repository_id() != repository
                 || selected.entry(key).is_some()
                 || (prior.effect_class() != AsciiSlug::from_static("forge-event")
@@ -200,5 +213,139 @@ where
             return Ok(Some(effect));
         }
         successor = predecessor.body().clone();
+    }
+}
+
+struct CompactionLookup<'a> {
+    repository: RepositoryId,
+    checkpoint_head: &'a CanonicalOutboxCompactionCheckpoint,
+    key: AsciiSlug,
+    destination: AsciiSlug,
+    required_class: Option<AsciiSlug>,
+}
+
+/// Resolves a compacted settled delivery by walking the authenticated MMR
+/// compaction chunk chain in `O(chunks)` independent of decision-batch depth.
+///
+/// Every traversed chunk verifies its exact ordinal, MMR peak continuity,
+/// predecessor linkage, and content-addressed root. Matching entries also
+/// verify their MMR inclusion proof, terminal `CanonicalOutboxEffectState`,
+/// and immutable `CanonicalOutboxDeliveryReceipt`. Any missing or tampered
+/// chunk fails closed; it can never authorize a duplicate resend.
+async fn find_retired_in_compaction_chain<S, C>(
+    store: &S,
+    cx: &S::Context,
+    lookup: CompactionLookup<'_>,
+    cancelled: &C,
+) -> Result<Option<CanonicalOutboxEffectState>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    let CompactionLookup {
+        repository,
+        checkpoint_head,
+        key,
+        destination,
+        required_class,
+    } = lookup;
+    let mut expected_root = checkpoint_head.latest_chunk_root();
+    let mut expected_ordinal = checkpoint_head.chunk_count();
+    let mut expected_settled_count = checkpoint_head.settled_count();
+    let mut expected_peaks = checkpoint_head.mmr_peaks().to_vec();
+    let mut expected_mmr_root = Some(checkpoint_head.mmr_root());
+    let mut walked = 0_usize;
+
+    loop {
+        checkpoint(cancelled)?;
+        walked = walked
+            .checked_add(1)
+            .filter(|count| *count <= delivery::MAX_COMPACTION_CHUNKS)
+            .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        let chunk =
+            delivery::read_settled_chunk_in(store, cx, repository, expected_root, cancelled)
+                .await?;
+        if chunk.chunk_ordinal() != expected_ordinal
+            || chunk.resulting_settled_count() != expected_settled_count
+            || chunk.resulting_mmr_peaks() != expected_peaks.as_slice()
+            || expected_mmr_root.is_some_and(|root| chunk.resulting_mmr_root() != root)
+        {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
+        if let Some(entry) = chunk.entry(key) {
+            if (entry.effect_class() != AsciiSlug::from_static("forge-event")
+                && entry.effect_class() != super::super::dispatch::replay::REPLAY_CLASS)
+                || required_class.is_some_and(|class| entry.effect_class() != class)
+                || entry.destination() != destination
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            let chunk_cp = chunk
+                .checkpoint()
+                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+            let proof = chunk
+                .proof_for(key)
+                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
+                .ok_or_else(|| unavailable(RefusalCode::EvidenceInvalid))?;
+            if !verify_outbox_settled_mmr_proof(repository, entry, &proof, &chunk_cp)
+                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            let effect: CanonicalOutboxEffectState = read_body(
+                store,
+                cx,
+                repository,
+                delivery::EFFECT_NAMESPACE,
+                entry.terminal_effect_state_root(),
+                cancelled,
+            )
+            .await?;
+            let expected_state = match entry.disposition() {
+                OutboxDeliveryDisposition::Acknowledged => ObligationState::Acknowledged,
+                OutboxDeliveryDisposition::TerminallyRefused => ObligationState::TerminallyFailed,
+                OutboxDeliveryDisposition::Indeterminate => {
+                    return Err(unavailable(RefusalCode::EvidenceInvalid));
+                }
+            };
+            if effect.repository_id() != repository
+                || effect.delivery_key() != key
+                || effect.tx_id() != entry.tx_id()
+                || effect.payload_root() != entry.payload_root()
+                || effect.state() != expected_state
+                || effect.evidence_root() != Some(entry.delivery_receipt_root())
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            let receipt = read_effect_receipt(store, cx, &effect, cancelled)
+                .await?
+                .ok_or_else(|| unavailable(RefusalCode::EvidenceMissing))?;
+            if receipt.destination() != destination
+                || receipt.disposition() != entry.disposition()
+                || storage::root(&receipt)? != entry.delivery_receipt_root()
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            checkpoint(cancelled)?;
+            return Ok(Some(effect));
+        }
+        match chunk.predecessor_chunk_root() {
+            Some(prev_root) => {
+                if expected_ordinal <= 1 {
+                    return Err(unavailable(RefusalCode::EvidenceInvalid));
+                }
+                expected_root = prev_root;
+                expected_ordinal -= 1;
+                expected_settled_count = chunk.predecessor_settled_count();
+                expected_peaks = chunk.predecessor_mmr_peaks().to_vec();
+                expected_mmr_root = None;
+            }
+            None => {
+                if expected_ordinal != 1 || chunk.predecessor_settled_count() != 0 {
+                    return Err(unavailable(RefusalCode::EvidenceInvalid));
+                }
+                return Ok(None);
+            }
+        }
     }
 }

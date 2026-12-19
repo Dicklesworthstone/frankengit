@@ -77,6 +77,8 @@ pub struct ClosurePrefix {
     pub(super) roots: Arc<BTreeSet<Digest>>,
     pub(super) selected: Arc<AuthoritySelectedClosure>,
     pub(super) latest_committed_rcr: Option<Arc<RepositoryCommitRecord>>,
+    pub(super) delivery: Arc<fgit_admission::merge::native::delivery::DeliveryState>,
+    pub(super) root_layout: RootLayoutVersion,
 }
 
 impl ClosurePrefix {
@@ -88,6 +90,8 @@ impl ClosurePrefix {
             roots: Arc::clone(&state.closure_roots),
             selected: Arc::clone(&state.selected_closure),
             latest_committed_rcr: state.latest_committed_rcr.as_ref().map(Arc::clone),
+            delivery: Arc::clone(&state.delivery),
+            root_layout: state.root_layout,
         }
     }
 }

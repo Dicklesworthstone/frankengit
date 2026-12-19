@@ -26,6 +26,8 @@ struct Options {
     permissive: bool,
     canonical_principal: Option<fgit_types::PrincipalId>,
     replay_key: Option<String>,
+    max_entries: usize,
+    settle_projection: bool,
 }
 
 pub(super) fn run(action: &str, args: &[String]) -> Result<u8, String> {
@@ -34,6 +36,7 @@ pub(super) fn run(action: &str, args: &[String]) -> Result<u8, String> {
         "outbox" => (0, list(&options)?),
         "inspect" => (0, inspect(&options)?),
         "receipt" => (0, receipt(&options)?),
+        "compact" => (0, compact(&options)?),
         "deliver" | "replay" => {
             if options.canonical_principal.is_some() {
                 let signals =
@@ -262,6 +265,63 @@ fn head_token(head: RepositoryAuthorityHeadId) -> String {
     format!("alg:{}:{hex}", identity.algorithm().code_point())
 }
 
+fn compact(options: &Options) -> Result<String, String> {
+    let principal = options
+        .canonical_principal
+        .ok_or_else(|| "compact requires --principal <principal-id>".to_owned())?;
+    with_node(options, |node| {
+        let request = node.outbox_delivery_context();
+        let idempotency = fgit_authority::IdempotencyKey::new(
+            format!("cli-outbox-compact-{}", options.max_entries).into_bytes(),
+        )
+        .map_err(|err| err.to_string())?;
+        let session = fgit_node::LoopbackReceiveSession::authenticated(principal, idempotency);
+        let report = if options.settle_projection {
+            node.runtime()
+                .block_on(node.settle_and_compact_projection_outbox_in(
+                    &request,
+                    &session,
+                    fgit_admission::AdmissionLimits::default(),
+                    options.max_entries,
+                    fgit_admission::merge::native::settlement::CompactionCrashBoundary::None,
+                ))
+                .map_err(|err| err.to_string())?
+        } else {
+            node.runtime()
+                .block_on(node.compact_settled_outbox_in(
+                    &request,
+                    &session,
+                    fgit_admission::AdmissionLimits::default(),
+                    options.max_entries,
+                    fgit_admission::merge::native::settlement::CompactionCrashBoundary::None,
+                ))
+                .map_err(|err| err.to_string())?
+        };
+        match report {
+            Some(rep) => {
+                let chunk_hex = fgit_crypto::lowercase_hex(rep.chunk_root.bytes().as_bytes());
+                let mmr_hex = fgit_crypto::lowercase_hex(rep.mmr_root.bytes().as_bytes());
+                let outbox_hex = fgit_crypto::lowercase_hex(rep.outbox_root.bytes().as_bytes());
+                Ok(format!(
+                    "{{\"compacted\":true,\"compacted_entries\":{},\"remaining_active_entries\":{},\"chunk_ordinal\":{},\"settled_count\":{},\"migrated_from_v1\":{},\"chunk_root\":{},\"mmr_root\":{},\"outbox_root\":{}}}",
+                    rep.compacted_entries,
+                    rep.remaining_active_entries,
+                    rep.chunk_ordinal,
+                    rep.settled_count,
+                    rep.migrated_from_v1,
+                    quote(&chunk_hex),
+                    quote(&mmr_hex),
+                    quote(&outbox_hex),
+                ))
+            }
+            None => Ok(
+                "{\"compacted\":false,\"compacted_entries\":0,\"reason\":\"no_eligible_settled_entries\"}"
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
 fn check_head(options: &Options, head: RepositoryAuthorityHeadId) -> Result<(), String> {
     if options
         .expected_head
@@ -276,7 +336,7 @@ fn check_head(options: &Options, head: RepositoryAuthorityHeadId) -> Result<(), 
 fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     if !matches!(
         action,
-        "outbox" | "inspect" | "receipt" | "deliver" | "replay"
+        "outbox" | "inspect" | "receipt" | "deliver" | "replay" | "compact"
     ) || args.len() > 30
         || args.iter().any(|value| value.len() > 8192)
         || args.iter().map(String::len).sum::<usize>() > 32768
@@ -292,6 +352,11 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
         let flag = args[index].as_str();
         let permitted = matches!(flag, "--object-format" | "--expected-head")
             || (action == "outbox" && matches!(flag, "--after" | "--limit"))
+            || (action == "compact"
+                && matches!(
+                    flag,
+                    "--principal" | "--max-entries" | "--settle-projection"
+                ))
             || (matches!(action, "inspect" | "receipt" | "deliver" | "replay")
                 && matches!(flag, "--delivery-id" | "--destination"))
             || (matches!(action, "deliver" | "replay")
@@ -308,7 +373,10 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
             return Err(format!("unknown {action} option {flag}"));
         }
         index += 1;
-        if matches!(flag, "--at-least-once" | "--permissive-for-tests") {
+        if matches!(
+            flag,
+            "--at-least-once" | "--permissive-for-tests" | "--settle-projection"
+        ) {
             if flags.insert(flag, "").is_some() {
                 return Err(format!("duplicate {action} option {flag}"));
             }
@@ -341,7 +409,7 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     };
     let key = slug("--delivery-id")?;
     let destination = slug("--destination")?;
-    if action != "outbox" && (key.is_none() || destination.is_none()) {
+    if !matches!(action, "outbox" | "compact") && (key.is_none() || destination.is_none()) {
         return Err(
             "canonical delivery requires --delivery-id and --destination from fg webhook outbox"
                 .into(),
@@ -369,10 +437,15 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     }
     let canonical_principal = flags
         .get("--canonical-principal")
+        .or_else(|| flags.get("--principal"))
         .map(|v| fgit_types::PrincipalId::from_hex(v).map_err(|e| e.to_string()))
         .transpose()?;
     let replay_key = flags.get("--replay-key").map(|s| s.to_string());
-    if (canonical_principal.is_some() || replay_key.is_some())
+    if action == "compact" && canonical_principal.is_none() {
+        return Err("compact requires --principal <principal-id>".into());
+    }
+    if action != "compact"
+        && (canonical_principal.is_some() || replay_key.is_some())
         && (action != "replay"
             || canonical_principal.is_none()
             || replay_key.is_none()
@@ -380,6 +453,21 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     {
         return Err("canonical replay requires --canonical-principal and --replay-key; --attempt cannot reopen the original delivery".into());
     }
+    let max_entries = match flags.get("--max-entries").copied() {
+        Some(raw) => {
+            if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("max-entries must be 1..16384".into());
+            }
+            let parsed = raw
+                .parse::<usize>()
+                .map_err(|_| "max-entries must be 1..16384")?;
+            if !(1..=fgit_codec::MAX_OUTBOX_SETTLED_CHUNK_ENTRIES).contains(&parsed) {
+                return Err("max-entries must be 1..16384".into());
+            }
+            parsed
+        }
+        None => 4096,
+    };
     if replay_key.as_ref().is_some_and(|s| {
         s.is_empty()
             || s.len() > 128
@@ -417,6 +505,8 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
         permissive: flags.contains_key("--permissive-for-tests"),
         canonical_principal,
         replay_key,
+        max_entries,
+        settle_projection: flags.contains_key("--settle-projection"),
     })
 }
 

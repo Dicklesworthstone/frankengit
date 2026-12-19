@@ -7,7 +7,10 @@ pub use receipt::RetiredForgeDeliveryReceipt;
 use fgit_admission::merge::native::dispatch::{
     DispatchResult, DispatchTransport, dispatch_outbox_async,
 };
-use fgit_admission::merge::native::settlement::{OutboxDestination, deliver_outbox_async};
+use fgit_admission::merge::native::settlement::{
+    CompactionCrashBoundary, CompactionReport, OutboxDestination, compact_settled_outbox_async,
+    deliver_outbox_async, settle_and_compact_projection_outbox_async,
+};
 use fgit_admission::{AdmissionContext, AdmissionLimits};
 use fgit_codec::CanonicalOutboxEffectState;
 use fgit_resource::ReconcilePolicy;
@@ -399,5 +402,157 @@ impl OneNode {
         .map_err(|e| R::Admission(Box::new(e)))?;
         checkpoint(request)?;
         Ok(plan)
+    }
+
+    /// Compacts already-terminal (`Acknowledged` or `TerminallyFailed`) active
+    /// outbox entries into an immutable `CanonicalOutboxSettledChunk` committed
+    /// by a schema-v2 MMR compaction checkpoint under one exact-predecessor
+    /// authority-head CAS.
+    pub async fn compact_settled_outbox_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        limits: AdmissionLimits,
+        max_entries: usize,
+        crash_boundary: CompactionCrashBoundary,
+    ) -> Result<Option<CompactionReport>, NodeReceiveTransportRefusal> {
+        let authenticated = session
+            .authenticated_session()
+            .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        self.push_quota.evaluate(&authenticated.principal_id())?;
+        self.receive_publication_admitted()?;
+        let checkpoint = || match checkpoint_pack_context(request.authority()) {
+            PackContextCheckpoint::Live => Ok(()),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: Some(_),
+            } => Err(RefusalCode::ResourceBudgetExceeded),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: None,
+            } => Err(RefusalCode::CancellationInProgress),
+        };
+        checkpoint().map_err(|code| {
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+            ))
+        })?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let projection = self
+            .durable_admission_projection(&context)
+            .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
+        let report = Box::pin(compact_settled_outbox_async(
+            &self.authority,
+            request.authority(),
+            &context,
+            &projection,
+            limits,
+            max_entries,
+            crash_boundary,
+            &checkpoint,
+        ))
+        .await
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
+        if report.is_some() && self.forge_read_model_path().exists() {
+            let _ = self.sync_forge_read_model_in(request).await;
+        }
+        Ok(report)
+    }
+
+    /// Synchronizes the persistent watermarked `fgit-projection` forge read
+    /// model to the current authenticated head, settles built-in
+    /// `"forge-projection"` outbox obligations with the verified reconciliation
+    /// receipt, and compacts them into a schema-v2 MMR compaction checkpoint.
+    ///
+    /// External webhook destinations and unresolved escalations are untouched.
+    pub async fn settle_and_compact_projection_outbox_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        limits: AdmissionLimits,
+        max_entries: usize,
+        crash_boundary: CompactionCrashBoundary,
+    ) -> Result<Option<CompactionReport>, NodeReceiveTransportRefusal> {
+        let authenticated = session
+            .authenticated_session()
+            .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        self.push_quota.evaluate(&authenticated.principal_id())?;
+        self.receive_publication_admitted()?;
+        let checkpoint = || match checkpoint_pack_context(request.authority()) {
+            PackContextCheckpoint::Live => Ok(()),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: Some(_),
+            } => Err(RefusalCode::ResourceBudgetExceeded),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: None,
+            } => Err(RefusalCode::CancellationInProgress),
+        };
+        checkpoint().map_err(|code| {
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+            ))
+        })?;
+        let sync = self
+            .sync_forge_read_model_in(request)
+            .await
+            .map_err(|err| {
+                let code = match err {
+                    fgit_projection::forge_read_model::ForgeReadModelError::Cancelled => {
+                        RefusalCode::CancellationInProgress
+                    }
+                    fgit_projection::forge_read_model::ForgeReadModelError::ForgeRefusal(code) => {
+                        code
+                    }
+                    _ => RefusalCode::EvidenceInvalid,
+                };
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+                ))
+            })?;
+        let head_hex = fgit_crypto::lowercase_hex(
+            sync.watermark
+                .authority_head
+                .as_internal_object_id()
+                .digest()
+                .as_bytes(),
+        );
+        let evidence = format!(
+            "fgit-projection/forge-read-model/v1:head={head_hex}:gen={}:sha256={}",
+            sync.watermark.authority_generation.get(),
+            sync.reconciliation_sha256
+        );
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let projection = self
+            .durable_admission_projection(&context)
+            .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
+        let report = Box::pin(settle_and_compact_projection_outbox_async(
+            &self.authority,
+            request.authority(),
+            &context,
+            &projection,
+            limits,
+            evidence.as_bytes(),
+            max_entries,
+            crash_boundary,
+            &checkpoint,
+        ))
+        .await
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
+        if report.is_some() {
+            let _ = self.sync_forge_read_model_in(request).await;
+        }
+        Ok(report)
     }
 }

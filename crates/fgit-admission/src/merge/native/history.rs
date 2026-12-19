@@ -8,8 +8,8 @@ use fgit_authority::AsyncAuthorityStore;
 use fgit_chronicle::{HistoryStep, PublicationBasis, read_history_step_async};
 use fgit_codec::{
     CanonicalBody, CanonicalOutboxDeliveryReceipt, CanonicalOutboxEffectState,
-    CanonicalOutboxState, CanonicalOutboxStateEntry, DecodeLimits, OutboxDeliveryDisposition,
-    RepositoryAuthorityHeadBody, RepositoryCommitRecord, decode_body,
+    CanonicalOutboxSettledChunk, CanonicalOutboxState, CanonicalOutboxStateEntry, DecodeLimits,
+    OutboxDeliveryDisposition, RepositoryAuthorityHeadBody, RepositoryCommitRecord, decode_body,
 };
 use fgit_resource::{ObligationState, ReconcileState};
 use fgit_types::{AsciiSlug, Digest, RefusalCode, RepositoryId};
@@ -40,6 +40,8 @@ pub enum OutboxRecordEvidence {
     Effect(CanonicalOutboxEffectState),
     /// Explicitly owned route-set progress using the shared Weak reconciler.
     Dispatch(super::dispatch::CanonicalDispatchProgress),
+    /// Canonical settled-outbox MMR compaction chunk committing retired entries.
+    Compaction(CanonicalOutboxSettledChunk),
 }
 
 /// Find the latest progress for `key` through the exact authenticated decision
@@ -189,6 +191,11 @@ where
             }
             match evidence {
                 OutboxRecordEvidence::Ordinary => {}
+                OutboxRecordEvidence::Compaction(chunk) => {
+                    if chunk.entry(key).is_some() {
+                        return Err(unavailable(RefusalCode::EvidenceInvalid));
+                    }
+                }
                 OutboxRecordEvidence::Progress(progress) => chain.progress(progress)?,
                 OutboxRecordEvidence::Dispatch(progress) => {
                     if progress.delivery_key() == key {
@@ -249,6 +256,33 @@ where
     chain.finish()
 }
 
+pub(super) async fn read_outbox_body<S, C>(
+    store: &S,
+    cx: &S::Context,
+    repository: RepositoryId,
+    root: Digest,
+    cancelled: &C,
+) -> Result<CanonicalOutboxState, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    checkpoint(cancelled)?;
+    let frame = storage::read_frame(store, cx, repository, delivery::OUTBOX_NAMESPACE, root)
+        .await?
+        .ok_or_else(|| unavailable(RefusalCode::EvidenceMissing))?;
+    let outbox = CanonicalOutboxState::decode_v1_or_v2(&frame, DecodeLimits::DEFAULT)
+        .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+    let actual_root = outbox
+        .root()
+        .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+    if outbox.repository_id() != repository || actual_root != root {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
+    checkpoint(cancelled)?;
+    Ok(outbox)
+}
+
 pub(super) async fn read_selected_entry<S, C>(
     store: &S,
     cx: &S::Context,
@@ -260,18 +294,8 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    let outbox: CanonicalOutboxState = read_body(
-        store,
-        cx,
-        head.repository_id,
-        delivery::OUTBOX_NAMESPACE,
-        head.outbox_root,
-        cancelled,
-    )
-    .await?;
-    if outbox.repository_id() != head.repository_id {
-        return Err(unavailable(RefusalCode::EvidenceInvalid));
-    }
+    let outbox =
+        read_outbox_body(store, cx, head.repository_id, head.outbox_root, cancelled).await?;
     outbox
         .entry(key)
         .copied()
@@ -331,9 +355,12 @@ where
         // this compatibility case can require a complete prefix replay.
         return delivery::verify_legacy_empty_outbox(store, cx, predecessor, cancelled).await;
     };
-    let outbox: CanonicalOutboxState = decode_body(&frame, DecodeLimits::DEFAULT)
+    let outbox = CanonicalOutboxState::decode_v1_or_v2(&frame, DecodeLimits::DEFAULT)
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-    if outbox.repository_id() != repository || storage::root(&outbox)? != root {
+    let actual_root = outbox
+        .root()
+        .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+    if outbox.repository_id() != repository || actual_root != root {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
     }
     if outbox.entry(key).is_some() {
@@ -430,6 +457,20 @@ where
             verify_effect_predecessor(store, cx, effect, cancelled).await?;
             read_effect_receipt(store, cx, effect, cancelled).await?;
         }
+        OutboxRecordEvidence::Compaction(_) => {
+            let chunk_frame = required_frame(
+                store,
+                cx,
+                repository,
+                delivery::OUTBOX_SETTLED_CHUNK_NAMESPACE,
+                record.outbox_effect_root,
+                cancelled,
+            )
+            .await?;
+            if chunk_frame != frame {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+        }
     }
     checkpoint(cancelled)?;
     Ok(evidence)
@@ -471,6 +512,15 @@ fn decode_record_effect(
             return Err(unavailable(RefusalCode::EvidenceInvalid));
         }
         return Ok(OutboxRecordEvidence::Effect(effect));
+    }
+    if let Ok(chunk) = decode_body::<CanonicalOutboxSettledChunk>(frame, DecodeLimits::DEFAULT) {
+        if chunk.repository_id() != repository
+            || storage::root(&chunk)? != record.outbox_effect_root
+            || record.invariant_evidence_root != record.outbox_effect_root
+        {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
+        return Ok(OutboxRecordEvidence::Compaction(chunk));
     }
     let ordinary = decode_body::<crate::evidence::OutboxEffectBatch>(frame, DecodeLimits::DEFAULT)
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;

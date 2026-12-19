@@ -101,15 +101,7 @@ where
         CanonicalOutboxState::try_new(repository_id, Vec::new())
             .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?
     } else {
-        read_evidence_body_in(
-            authority,
-            cx,
-            repository_id,
-            OUTBOX_KEY_PREFIX,
-            head.outbox_root,
-            is_cancelled,
-        )
-        .await?
+        read_outbox_state_in(authority, cx, repository_id, head.outbox_root, is_cancelled).await?
     };
     require_repository(repository_id, forge.repository_id())?;
     require_repository(repository_id, outbox.repository_id())?;
@@ -280,15 +272,7 @@ where
         is_cancelled,
     )
     .await?;
-    stage_evidence_body_in(
-        authority,
-        cx,
-        repository_id,
-        OUTBOX_KEY_PREFIX,
-        &state.outbox,
-        is_cancelled,
-    )
-    .await
+    stage_outbox_state_in(authority, cx, &state.outbox, is_cancelled).await
 }
 
 /// Stage one settlement successor and its outbox index. The caller publishes
@@ -350,15 +334,63 @@ where
         is_cancelled,
     )
     .await?;
-    stage_evidence_body_in(
-        authority,
-        cx,
-        repository_id,
-        OUTBOX_KEY_PREFIX,
-        outbox,
-        is_cancelled,
-    )
-    .await
+    stage_outbox_state_in(authority, cx, outbox, is_cancelled).await
+}
+
+async fn read_outbox_state_in<Authority, IsCancelled>(
+    authority: &Authority,
+    cx: &Authority::Context,
+    repository_id: RepositoryId,
+    root: Digest,
+    is_cancelled: &IsCancelled,
+) -> Result<CanonicalOutboxState, AdmissionMaterializationRefusal>
+where
+    Authority: AsyncAuthorityStore + ?Sized,
+    IsCancelled: Fn() -> bool + Sync,
+{
+    ensure_materializer_catch_up_live(is_cancelled)?;
+    let key = super::admission_immutable_key(OUTBOX_KEY_PREFIX, repository_id, root)
+        .map_err(AdmissionMaterializationRefusal::Key)?;
+    let fgit_authority::ImmutableRead::Present(frame) = authority
+        .read_immutable(cx, &key)
+        .await
+        .map_err(AdmissionMaterializationRefusal::Authority)?
+    else {
+        return Err(AdmissionMaterializationRefusal::ImmutableAbsent(root));
+    };
+    let outbox = CanonicalOutboxState::decode_v1_or_v2(&frame, fgit_codec::DecodeLimits::DEFAULT)
+        .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+    let actual_root = outbox
+        .root()
+        .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+    if outbox.repository_id() != repository_id || actual_root != root {
+        return Err(invalid());
+    }
+    ensure_materializer_catch_up_live(is_cancelled)?;
+    Ok(outbox)
+}
+
+async fn stage_outbox_state_in<Authority, IsCancelled>(
+    authority: &Authority,
+    cx: &Authority::Context,
+    outbox: &CanonicalOutboxState,
+    is_cancelled: &IsCancelled,
+) -> Result<(), AdmissionMaterializationRefusal>
+where
+    Authority: AsyncAuthorityStore + ?Sized,
+    IsCancelled: Fn() -> bool + Sync,
+{
+    ensure_materializer_catch_up_live(is_cancelled)?;
+    let root = outbox
+        .root()
+        .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+    let frame = outbox
+        .encode_canonical()
+        .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+    let key = super::admission_immutable_key(OUTBOX_KEY_PREFIX, outbox.repository_id(), root)
+        .map_err(AdmissionMaterializationRefusal::Key)?;
+    super::stage_immutable_frame(authority, cx, &key, &frame).await?;
+    ensure_materializer_catch_up_live(is_cancelled)
 }
 
 fn validate_payload_position(

@@ -104,6 +104,7 @@
 
 pub mod boundary;
 pub mod catchup;
+pub mod forge_read_model;
 pub mod identity;
 pub mod inbox;
 pub mod ivm;

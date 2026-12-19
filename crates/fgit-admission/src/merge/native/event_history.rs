@@ -12,7 +12,7 @@ use fgit_authority::AsyncAuthorityStore;
 use fgit_chronicle::{HistoryStep, PublicationBasis, read_history_step_async};
 use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState, ForgePositionStateEntry};
 use fgit_forge::{AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch};
-use fgit_types::{Digest, HeadGeneration, RefusalCode, RepositoryId};
+use fgit_types::{AsciiSlug, Digest, HeadGeneration, RefusalCode, RepositoryId};
 
 use super::{delivery, storage, unavailable};
 use crate::AdmissionError;
@@ -283,6 +283,21 @@ where
             .await?;
     }
 
+    // If compacted settled-outbox chunks exist, recover missing selected
+    // aggregate payloads directly from the authenticated MMR chunk chain in
+    // `O(chunks + |selected_events|)` without walking >4,096 decision batches.
+    if replay.events.len() != expected_events
+        && let Some(cp) = outbox.settled_checkpoint()
+    {
+        let selected_streams: BTreeSet<AsciiSlug> = selected
+            .values()
+            .map(ForgePositionStateEntry::stream)
+            .collect();
+        replay
+            .visit_compacted_settled_chunks(store, cx, repository, cp, &selected_streams, cancelled)
+            .await?;
+    }
+
     // Every retained identity is unique, nonzero and no newer than its own
     // frontier. Equality therefore proves contiguous coverage without walking
     // attacker-selected integer ranges. Outbox absence never proves retention.
@@ -459,6 +474,85 @@ impl<'a, F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> Repl
             scanned_events: self.scanned_events,
             scanned_bytes: self.scanned_bytes,
         }
+    }
+
+    async fn visit_compacted_settled_chunks<S, C>(
+        &mut self,
+        store: &S,
+        cx: &S::Context,
+        repository: RepositoryId,
+        cp: &fgit_codec::CanonicalOutboxCompactionCheckpoint,
+        selected_streams: &BTreeSet<AsciiSlug>,
+        cancelled: &C,
+    ) -> Result<(), AdmissionError>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
+        let mut expected_root = cp.latest_chunk_root();
+        let mut expected_ordinal = cp.chunk_count();
+        let mut expected_settled = cp.settled_count();
+        let mut expected_peaks = cp.mmr_peaks().to_vec();
+        let mut expected_mmr_root = Some(cp.mmr_root());
+        let mut walked = 0_usize;
+
+        loop {
+            checkpoint(cancelled)?;
+            walked = walked
+                .checked_add(1)
+                .filter(|count| *count <= delivery::MAX_COMPACTION_CHUNKS)
+                .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+            let chunk =
+                delivery::read_settled_chunk_in(store, cx, repository, expected_root, cancelled)
+                    .await?;
+            if chunk.chunk_ordinal() != expected_ordinal
+                || chunk.resulting_settled_count() != expected_settled
+                || chunk.resulting_mmr_peaks() != expected_peaks.as_slice()
+                || expected_mmr_root.is_some_and(|root| chunk.resulting_mmr_root() != root)
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            for entry in chunk.entries() {
+                checkpoint(cancelled)?;
+                if entry.effect_class() != AsciiSlug::from_static("forge-event") {
+                    continue;
+                }
+                let relevant = entry.streams().is_empty()
+                    || selected_streams
+                        .iter()
+                        .any(|stream| entry.contains_stream(*stream));
+                if relevant {
+                    self.read_root(
+                        store,
+                        cx,
+                        repository,
+                        entry.payload_root(),
+                        false,
+                        cancelled,
+                    )
+                    .await?;
+                }
+            }
+            match chunk.predecessor_chunk_root() {
+                Some(prev_root) => {
+                    if expected_ordinal <= 1 {
+                        return Err(unavailable(RefusalCode::EvidenceInvalid));
+                    }
+                    expected_root = prev_root;
+                    expected_ordinal -= 1;
+                    expected_settled = chunk.predecessor_settled_count();
+                    expected_peaks = chunk.predecessor_mmr_peaks().to_vec();
+                    expected_mmr_root = None;
+                }
+                None => {
+                    if expected_ordinal != 1 || chunk.predecessor_settled_count() != 0 {
+                        return Err(unavailable(RefusalCode::EvidenceInvalid));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn charge_scan_bytes(&mut self, bytes: usize) -> Result<(), AdmissionError> {

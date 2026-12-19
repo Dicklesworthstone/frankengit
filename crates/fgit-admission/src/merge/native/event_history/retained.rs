@@ -10,7 +10,7 @@ use super::{
     CanonicalOutboxState, Digest, ForgeEvent, ForgePositionStateEntry, PublicationBasis,
     RefusalCode, ReplayEvents, RepositoryId, checkpoint, delivery, storage, unavailable,
 };
-use fgit_codec::{CanonicalBody, DecodeLimits, decode_body};
+use fgit_codec::{DecodeLimits, decode_body};
 
 impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEvents<'_, F> {
     /// Called only after Chronicle verifies the checkpoint's exact edge in the
@@ -48,12 +48,11 @@ impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEv
         else {
             return Ok(());
         };
-        let Some(outbox): Option<CanonicalOutboxState> = self
-            .read_retained_map(
+        let Some(outbox) = self
+            .read_retained_outbox_map(
                 store,
                 cx,
                 repository,
-                delivery::OUTBOX_NAMESPACE,
                 predecessor.body().outbox_root,
                 cancelled,
             )
@@ -123,30 +122,32 @@ impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEv
         checkpoint(cancelled)
     }
 
-    async fn read_retained_map<S, C, B>(
+    async fn read_retained_outbox_map<S, C>(
         &mut self,
         store: &S,
         cx: &S::Context,
         repository: RepositoryId,
-        namespace: &[u8],
         root: Digest,
         cancelled: &C,
-    ) -> Result<Option<B>, AdmissionError>
+    ) -> Result<Option<CanonicalOutboxState>, AdmissionError>
     where
         S: AsyncAuthorityStore + ?Sized,
         C: Fn() -> bool + Sync,
-        B: CanonicalBody,
     {
         checkpoint(cancelled)?;
-        let frame = storage::read_frame(store, cx, repository, namespace, root).await?;
+        let frame =
+            storage::read_frame(store, cx, repository, delivery::OUTBOX_NAMESPACE, root).await?;
         checkpoint(cancelled)?;
         let Some(frame) = frame else {
             return Ok(None);
         };
         self.charge_scan_bytes(frame.len())?;
-        let body = decode_body::<B>(&frame, DecodeLimits::DEFAULT)
+        let body = CanonicalOutboxState::decode_v1_or_v2(&frame, DecodeLimits::DEFAULT)
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-        if storage::root(&body)? != root {
+        let actual_root = body
+            .root()
+            .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+        if actual_root != root {
             return Err(unavailable(RefusalCode::EvidenceInvalid));
         }
         checkpoint(cancelled)?;

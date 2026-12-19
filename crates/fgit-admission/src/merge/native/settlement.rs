@@ -5,7 +5,13 @@
 //! progress resumes its next dispatch. Automatic dispatch requires durable
 //! downstream idempotency; weaker destinations need a separate fenced owner.
 
+pub mod compaction;
 pub(super) mod publication;
+
+pub use compaction::{
+    CompactionCrashBoundary, CompactionReport, compact_settled_outbox_async,
+    settle_and_compact_projection_outbox_async,
+};
 
 use std::future::Future;
 
@@ -673,17 +679,23 @@ where
                             }
                         })
                         .collect();
-                    let outbox = CanonicalOutboxState::try_new(context.repository_id, entries)
-                        .map_err(codec_error)?;
+                    let outbox = state.outbox.with_entries(entries).map_err(codec_error)?;
                     delivery::stage_effect_and_outbox_in(store, cx, &outbox, effect, &|| {
                         checkpoint().is_err()
                     })
                     .await?;
                     materialization.roots.outbox_root = if retired_state(effect.state()) {
-                        stage_retired_map(store, cx, &outbox, entry.delivery_key(), checkpoint)
-                            .await?
+                        stage_retired_map(
+                            store,
+                            cx,
+                            &outbox,
+                            entry.delivery_key(),
+                            effect,
+                            checkpoint,
+                        )
+                        .await?
                     } else {
-                        storage::root(&outbox)?
+                        outbox.root().map_err(codec_error)?
                     };
                 } else if next.ordinal() == 0
                     || next.finished_effect_root().is_some()
@@ -720,8 +732,7 @@ where
                     next_root,
                     Some(entry.effect_state_root()),
                 );
-                let outbox = CanonicalOutboxState::try_new(context.repository_id, entries)
-                    .map_err(codec_error)?;
+                let outbox = state.outbox.with_entries(entries).map_err(codec_error)?;
                 if let Some(receipt) = receipt {
                     checkpoint().map_err(unavailable)?;
                     storage::stage_body(
@@ -739,10 +750,17 @@ where
                 .await?;
                 stage_runtime_evidence(store, cx, context, *next, checkpoint).await?;
                 materialization.roots.outbox_root = if retired_state(next.state()) {
-                    stage_retired_map(store, cx, &outbox, original.delivery_key(), checkpoint)
-                        .await?
+                    stage_retired_map(
+                        store,
+                        cx,
+                        &outbox,
+                        original.delivery_key(),
+                        next,
+                        checkpoint,
+                    )
+                    .await?
                 } else {
-                    storage::root(&outbox)?
+                    outbox.root().map_err(codec_error)?
                 };
             }
             RuntimeMutation::Progress(body) => {
@@ -765,6 +783,7 @@ where
                     cx,
                     &state.outbox,
                     original.delivery_key(),
+                    effect,
                     checkpoint,
                 )
                 .await?;
@@ -825,11 +844,16 @@ const fn retired_state(state: ObligationState) -> bool {
 // predecessor/receipt closure in a map that actually contains it. Its staged
 // retained map grants no authority. Only the pruned map below is selected by
 // the final CAS; do not relax the lifecycle stager's membership check.
+//
+// Repositories still on schema v1 keep exact v1 retirement behavior until
+// migrated via compaction; repositories already on schema v2 automatically fold
+// each retired terminal entry into a successor MMR compaction chunk.
 async fn stage_retired_map<S, C>(
     store: &S,
     cx: &S::Context,
     validated: &CanonicalOutboxState,
     key: AsciiSlug,
+    terminal_effect: &CanonicalOutboxEffectState,
     checkpoint: &C,
 ) -> Result<Digest, AdmissionError>
 where
@@ -837,24 +861,75 @@ where
     C: Fn() -> Result<(), RefusalCode> + Sync,
 {
     checkpoint().map_err(unavailable)?;
-    let entries = validated
+    let entries: Vec<CanonicalOutboxStateEntry> = validated
         .entries()
         .iter()
         .copied()
         .filter(|entry| entry.delivery_key() != key)
         .collect();
-    let active =
-        CanonicalOutboxState::try_new(validated.repository_id(), entries).map_err(codec_error)?;
-    let root = storage::stage_body(
-        store,
-        cx,
-        validated.repository_id(),
-        delivery::OUTBOX_NAMESPACE,
-        &active,
-    )
-    .await?;
-    checkpoint().map_err(unavailable)?;
-    Ok(root)
+    let active = if let Some(cp) = validated.settled_checkpoint() {
+        let retired_entry = validated
+            .entry(key)
+            .ok_or_else(|| unavailable(RefusalCode::EvidenceMissing))?;
+        let receipt_root = terminal_effect
+            .evidence_root()
+            .ok_or_else(|| unavailable(RefusalCode::EvidenceMissing))?;
+        let disposition = match terminal_effect.state() {
+            ObligationState::Acknowledged => OutboxDeliveryDisposition::Acknowledged,
+            ObligationState::TerminallyFailed => OutboxDeliveryDisposition::TerminallyRefused,
+            _ => return Err(unavailable(RefusalCode::EvidenceInvalid)),
+        };
+        let streams = compaction::extract_entry_streams(
+            store,
+            cx,
+            validated.repository_id(),
+            retired_entry,
+            checkpoint,
+        )
+        .await?;
+        let settled =
+            fgit_codec::CanonicalOutboxSettledEntry::try_new(fgit_codec::SettledOutboxEntryInput {
+                delivery_key: retired_entry.delivery_key(),
+                effect_class: retired_entry.effect_class(),
+                destination: retired_entry.destination(),
+                payload_root: retired_entry.payload_root(),
+                tx_id: retired_entry.tx_id(),
+                predecessor_rcr_id: retired_entry.predecessor_rcr_id(),
+                terminal_effect_state_root: storage::root(terminal_effect)?,
+                delivery_receipt_root: receipt_root,
+                disposition,
+                mmr_leaf_index: cp.settled_count(),
+                streams,
+            })
+            .map_err(codec_error)?;
+        let chunk_ordinal = cp
+            .chunk_count()
+            .checked_add(1)
+            .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        let chunk = fgit_codec::CanonicalOutboxSettledChunk::try_new(
+            validated.repository_id(),
+            chunk_ordinal,
+            cp.settled_count(),
+            cp.mmr_peaks().to_vec(),
+            Some(cp.latest_chunk_root()),
+            vec![settled],
+        )
+        .map_err(codec_error)?;
+        storage::stage_body(
+            store,
+            cx,
+            validated.repository_id(),
+            delivery::OUTBOX_SETTLED_CHUNK_NAMESPACE,
+            &chunk,
+        )
+        .await?;
+        let next_cp = chunk.checkpoint().map_err(codec_error)?;
+        CanonicalOutboxState::try_new_v2(validated.repository_id(), entries, next_cp)
+            .map_err(codec_error)?
+    } else {
+        CanonicalOutboxState::try_new(validated.repository_id(), entries).map_err(codec_error)?
+    };
+    delivery::stage_outbox_state_in(store, cx, &active, &|| checkpoint().is_err()).await
 }
 
 pub(super) async fn stage_runtime_evidence<S, B, C>(
