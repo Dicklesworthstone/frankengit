@@ -10,6 +10,7 @@ fn log() -> String {
         .map(|(i, kind)| {
             let mut fields = json::Object::from([
                 ("schema".into(), json::text("frankengit.e2e.v1")),
+                ("schema_version".into(), json::number(1)),
                 ("run_id".into(), json::text("example")),
                 ("script".into(), json::text(SUITE)),
                 ("attempt".into(), json::number(1)),
@@ -38,11 +39,19 @@ fn log() -> String {
             }
             if kind == "terminal" {
                 fields.insert(
+                    "result".into(),
+                    json::object([
+                        ("status", json::text("pass")),
+                        ("exit_code", json::number(0)),
+                    ]),
+                );
+                fields.insert(
                     "terminal".into(),
                     json::parse(
                         br#"{"status":"pass","first_attempt_status":"pass",
               "exit_code":0,"assertions_discovered":1,"assertion_ids":["A"],"passed_ids":["A"],
               "zero_assertions":false,"passed":1,"failed":0,"skipped":0,"unsupported":0,
+              "failed_ids":[],"unsupported_ids":[],"skipped_ids":[],"error_ids":[],
               "errors":0,"timeouts":0,"cleanup_state":"ok","cleanup_failures":[],"duplicate_ids":[],
               "containment":"ok","orphans":[],"obligations_outstanding":0,"record_count":3}"#,
                     )
@@ -115,7 +124,12 @@ fn retained_run_claims_require_first_attempt_exact_pins_and_complete_counts() {
         raw.clone() + "{}\n",
         raw.replace("\"seq\":2", "\"seq\":1"),
         raw.replace("\"seq\":3", "\"seq\":3,\"seq\":3"),
+        raw.replace("\"schema_version\":1", "\"schema_version\":2"),
+        raw.replace("\"failed_ids\":[]", "\"failed_ids\":[\"A\"]"),
+        raw.replacen("\"exit_code\":0", "\"exit_code\":1", 1),
+        raw.replace("\"error_ids\":[]", "\"error_ids\":[\"A\"]"),
     ] {
+        assert_ne!(invalid, raw);
         assert!(evaluate(&invalid).is_err());
     }
     let missing = CompatibilityLedger::generate(&target, &ctx, &[], None).unwrap();

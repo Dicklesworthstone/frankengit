@@ -89,6 +89,7 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
         let kind = text(&row, "kind")?;
         let seq = number(&row, "seq")?;
         if text(&row, "schema")? != "frankengit.e2e.v1"
+            || number(&row, "schema_version")? != 1
             || seq != idx as u64 + 1
             || (idx == 0) != (kind == "run_begin")
         {
@@ -152,6 +153,22 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
             return Err("trailing events after terminal".into());
         }
         let t = object(&row, "terminal")?;
+        let result = object(&row, "result")?;
+        if text(result, "status")? != text(t, "status")?
+            || number(result, "exit_code")? != number(t, "exit_code")?
+        {
+            return Err("inconsistent terminal outcome".into());
+        }
+        for (count, ids) in [
+            ("failed", "failed_ids"),
+            ("errors", "error_ids"),
+            ("skipped", "skipped_ids"),
+            ("unsupported", "unsupported_ids"),
+        ] {
+            if unique_strings(t, ids)?.len() as u64 != number(t, count)? {
+                return Err(format!("inconsistent terminal {count} inventory"));
+            }
+        }
         let total = number(t, "assertions_discovered")?;
         let success = number(t, "passed")?;
         let errors = number(t, "failed")?;
@@ -250,17 +267,16 @@ fn tier(bytes: &[u8], path: &str) -> Result<Tier, String> {
         })
     };
     let fg_sha256 = receipt_hash("fg_sha256").map(str::to_owned);
+    let tier_rows = array(&doc, "rows")?;
     let clean = doc.get("dirty") == Some(&Value::Bool(false))
         && text(&doc, "verdict")? == "pass"
         && fg_sha256.is_some()
         && receipt_hash("oracle_install_receipt_sha256").is_some()
         && object(&doc, "counts").is_ok_and(|counts| {
-            counts.len() == 1
-                && number(counts, "pass").ok()
-                    == Some(array(&doc, "rows").map_or(0, |rows| rows.len() as u64))
+            counts.len() == 1 && number(counts, "pass").ok() == Some(tier_rows.len() as u64)
         });
     let mut rows = BTreeMap::new();
-    for row in array(&doc, "rows")? {
+    for row in tier_rows {
         let row = row.object().ok_or("invalid Tier A row")?;
         if rows.insert(text(row, "id")?, row).is_some() {
             return Err("duplicate Tier A row".into());
