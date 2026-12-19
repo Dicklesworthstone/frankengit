@@ -18,7 +18,11 @@ fn log() -> String {
                 ("kind".into(), json::text(kind)),
                 (
                     "fields".into(),
-                    json::object([("oracle_pin", json::text("git-2.54.0"))]),
+                    json::object([
+                        ("oracle_pin", json::text("git-2.54.0")),
+                        ("kind", json::text("e2e-binary")),
+                        ("fg_sha256", json::text(digest(b"candidate"))),
+                    ]),
                 ),
                 (
                     "env".into(),
@@ -136,6 +140,97 @@ fn retained_run_claims_require_first_attempt_exact_pins_and_complete_counts() {
     assert!(render(&missing).unwrap().blocked);
     let run = receipts::parse_run(raw.as_bytes(), "run.ndjson", &|| Ok(())).unwrap();
     assert!(receipts::bind(&target, vec![run.clone(), run], None).is_err());
+}
+
+#[test]
+fn passing_suites_must_agree_on_one_binary_and_failed_controls_do_not_earn_credit() {
+    use fgit_evidence::compat_ledger::{COMPAT_LEDGER_HEADER, CompatStatus};
+    let tags = "scripts/e2e/suites/node/tag_lifecycle.sh";
+    let sha256 = "scripts/e2e/suites/node/sha256_repo_roundtrip.sh";
+    let md = "## Git transport, object, and repository semantics\n\
+              | Surface | V1 target | Required semantics / oracle |\n\
+              | Tags | required-v1 | tags |\n\
+              | SHA-256 | required-v1 | sha256 |\n\
+              | Certificates | planned | planned |\n\
+              | Other | explicitly-out-of-scope | out |\n";
+    let tsv = format!(
+        "# franken-registry-v1\n{}\n\
+        GCM-001\tgit_semantics\tTags\trequired-v1\ttags\tsingle-node\t{tags}\te2e_ndjson\tnone\tfg097\tactive\n\
+        GCM-002\tgit_semantics\tSHA-256\trequired-v1\tobject\tsingle-node\t{sha256}\te2e_ndjson\tnone\tfg090\tactive\n\
+        GCM-003\tgit_semantics\tCertificates\tplanned\tplanned_other\tnone\tnone\tnone\tnone\tfg098\tactive\n\
+        GCM-004\tgit_semantics\tOther\texplicitly-out-of-scope\tout_of_scope\tnone\tnone\tnone\tnone\tfg090\tactive\n",
+        COMPAT_LEDGER_HEADER.join("\t")
+    );
+    let target = TargetMatrix::parse_tsv_and_verify_matrix(&tsv, md).unwrap();
+    let ctx = GenerationContext {
+        expected_revision: REV.into(),
+        expected_toolchain: "nightly-test".into(),
+        selected_profile: ReleaseProfile::SingleNode,
+        matrix_sha256: digest(md.as_bytes()),
+        default_oracle_pin: "unobserved".into(),
+        default_client_version: "unobserved".into(),
+    };
+    let baseline = log().replace(SUITE, tags);
+    let other = log()
+        .replace(SUITE, sha256)
+        .replace("example", "second")
+        .replace("fg_sha256", "fg_digest");
+    let evaluate = |raw: &str| {
+        let a = receipts::parse_run(raw.as_bytes(), "tag.ndjson", &|| Ok(()))?;
+        let b = receipts::parse_run(other.as_bytes(), "sha256.ndjson", &|| Ok(()))?;
+        let verdicts = receipts::bind(&target, vec![a, b], None)?;
+        CompatibilityLedger::generate(&target, &ctx, &verdicts, None).map_err(|e| e.to_string())
+    };
+    let clean = evaluate(&baseline).unwrap();
+    let bundle = clean.emit_release_claims().unwrap();
+    assert_eq!(bundle.claim_records.len(), 2);
+    assert_eq!(bundle.non_claimed_visible_rows.len(), 2);
+    let encoded = render(&clean).unwrap();
+    let json = json::parse(encoded.json.as_bytes()).unwrap();
+    let Value::Array(records) = &json.object().unwrap()["claims"] else {
+        panic!("expected canonical claims")
+    };
+    assert_eq!(records.len(), 2);
+    for (row, record) in records.iter().zip(&bundle.claim_records) {
+        let decoded = fgit_evidence::EvidenceRecord::decode(
+            record.id(),
+            record.frame(),
+            fgit_codec::DecodeLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(
+            row.object().unwrap()["frame_hex"].text(),
+            Some(hex(decoded.frame()).as_str())
+        );
+    }
+    let pin = digest(b"candidate");
+    let mixed = baseline.replace(&pin, &digest(b"another binary"));
+    assert!(matches!(evaluate(&mixed), Err(e) if e.contains("mixed producer binaries")));
+    for invalid in [
+        baseline.replacen(&pin, &digest(b"different event"), 1),
+        baseline.replace(&pin, "short"),
+        baseline.replace("fg_sha256", "no_digest"),
+        baseline.replace(
+            "\"fg_sha256\"",
+            &format!("\"fg_digest\":\"{}\",\"fg_sha256\"", digest(b"conflict")),
+        ),
+    ] {
+        assert!(evaluate(&invalid).is_err());
+    }
+    let failed = mixed.replace(
+        "\"first_attempt_status\":\"pass\"",
+        "\"first_attempt_status\":\"fail\"",
+    );
+    let regressed = evaluate(&failed).unwrap();
+    assert_eq!(
+        regressed.get("GCM-001").unwrap().status,
+        CompatStatus::Missing
+    );
+    assert_eq!(
+        regressed.get("GCM-002").unwrap().status,
+        CompatStatus::Present
+    );
+    assert!(render(&regressed).unwrap().blocked);
 }
 
 #[test]

@@ -1682,9 +1682,11 @@ fge_init() {
   fi
   if [[ -n ${FGE_ORACLE_SHA256:-} && -f /run/fgit-oracle/receipt.tsv ]]; then
     fge_context git_oracle_sha256 "$FGE_ORACLE_SHA256"
-    if [[ -x ${FG_BIN:-} ]]; then
-      fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
-    fi
+  fi
+  # Some release producers isolate only their Git client. Bind the candidate
+  # for those suites too, even outside the oracle's mount namespace.
+  if [[ -x ${FG_BIN:-} && ( -n ${FGE_RELEASE_PROFILE:-} || -n ${FGE_CONTEXT_FIELDS[git_oracle_sha256]:-} ) ]]; then
+    fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
   fi
   fge__build_env_json
   FGE_INITIALIZED=1

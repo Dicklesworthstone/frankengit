@@ -14,6 +14,13 @@ const TIERS: &str = include_str!("../../../../registries/compatibility_tiers.tsv
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 const MAX_RUNS: usize = 256;
 
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 fn text<'a>(obj: &'a Object, key: &str) -> Result<&'a str, String> {
     obj.get(key)
         .and_then(Value::text)
@@ -81,6 +88,8 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
     let mut pin = None;
     let mut client = None;
     let mut declared = None;
+    let mut binary: Option<String> = None;
+    let mut binary_suite = false;
     let mut failed = false;
     let mut lines = content.split(|b| *b == b'\n').enumerate().peekable();
     while let Some((idx, line)) = lines.next() {
@@ -117,6 +126,19 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
                 let value = text(map, key)?;
                 if slot.get_or_insert_with(|| value.to_owned()).as_str() != value {
                     return Err(format!("conflicting {key}"));
+                }
+            }
+        }
+        // The pinned launcher and the older suite helpers use different names
+        // for the same executable. Check both on every event, including terminal.
+        binary_suite |= fields.get("kind").and_then(Value::text) == Some("e2e-binary");
+        for key in ["fg_sha256", "fg_digest"] {
+            if fields.contains_key(key) {
+                let value = text(fields, key)?;
+                if !is_digest(value)
+                    || binary.get_or_insert_with(|| value.to_owned()).as_str() != value
+                {
+                    return Err(format!("invalid or conflicting {key}"));
                 }
             }
         }
@@ -210,12 +232,12 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
             VerdictKind::PassWithAcceptedDivergence
         };
         let (id, producer_id, revision, toolchain) = current;
+        if binary_suite && binary.is_none() && declared.is_some() {
+            return Err("release binary receipt lacks executable digest".into());
+        }
         return Ok(Run {
             id,
-            fg_sha256: fields
-                .get("fg_digest")
-                .and_then(Value::text)
-                .map(str::to_owned),
+            fg_sha256: binary,
             passed,
             verdict: ProducerVerdict {
                 row_id: String::new(),
@@ -259,12 +281,9 @@ fn tier(bytes: &[u8], path: &str) -> Result<Tier, String> {
         return Err("Tier A registry or schema mismatch".into());
     }
     let receipt_hash = |key: &str| {
-        doc.get(key).and_then(Value::text).filter(|hash| {
-            hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        })
+        doc.get(key)
+            .and_then(Value::text)
+            .filter(|hash| is_digest(hash))
     };
     let fg_sha256 = receipt_hash("fg_sha256").map(str::to_owned);
     let tier_rows = array(&doc, "rows")?;
@@ -348,6 +367,9 @@ pub(super) fn bind(
         }
     }
     let mut verdicts = Vec::new();
+    // Never combine passing evidence from two builds of one candidate. Failed
+    // attempts (including the seeded wrapper) must still reach the evaluator.
+    let mut candidates = BTreeMap::new();
     for row in target.rows() {
         let both = matches!(row.tier_a_binding, TierABinding::Both | TierABinding::TierA);
         for suite in &row.producer_suites {
@@ -373,6 +395,17 @@ pub(super) fn bind(
                 }
                 verdict.artifact_path = tier.path.clone();
                 verdict.artifact_sha256 = tier.hash.clone();
+            }
+            if matches!(
+                verdict.verdict_kind,
+                VerdictKind::Pass | VerdictKind::PassWithAcceptedDivergence
+            ) && let Some(hash) = run.fg_sha256.as_deref()
+            {
+                let v = &run.verdict;
+                let key = (&v.revision, &v.toolchain, &v.profile);
+                if *candidates.entry(key).or_insert(hash) != hash {
+                    return Err("mixed producer binaries for the same release candidate".into());
+                }
             }
             verdicts.push(verdict);
         }

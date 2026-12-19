@@ -1,79 +1,21 @@
 #!/usr/bin/env python3
-"""Unit tests for FG-090 compatibility-ledger generator (`compat_ledger.py`)."""
+"""FG-090 black-box controls. Never derive a verdict from producer data here."""
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from scripts.e2e.helpers import compat_ledger as cl
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-REV_CUR = "a" * 40
+REGISTRY = REPO_ROOT / "registries/compatibility_ledger.tsv"
 REV_OLD = "b" * 40
-TOOLCHAIN = "nightly-2026-08-31"
-SHA_A = "1" * 64
-SHA_B = "2" * 64
-
-MINI_MD = """\
-## Git transport, object, and repository semantics
-
-| Surface | V1 target | Required semantics / oracle |
-|---|---:|---|
-| Smart HTTP `git-upload-pack` | required-v1 | upload |
-| Partial clone / filters | required-v1 | filters |
-| Archive generation | required-v1 subset | tar/zip |
-| Signed push certificates | planned | certs |
-| “Protocol v2 push” | explicitly-out-of-scope | none |
-
-## Native ATP-Git transport
-
-| Surface | Status | Boundary |
-|---|---:|---|
-| Ordinary Git fallback | required-v1 | fallback |
-
-## Forge and ecosystem surfaces
-
-| Surface | V1 target | Required semantics / oracle |
-|---|---:|---|
-| Git LFS batch API | required-v1 | lfs |
-"""
-
-MINI_TSV = """\
-# franken-registry-v1
-id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus
-GCM-001\tgit_semantics\tSmart HTTP `git-upload-pack`\trequired-v1\tupload\tsingle-node,v1-full\tsuite/http_a.sh;suite/http_b.sh\te2e_ndjson\tDIV-TA-001\tfg090\tactive
-GCM-002\tgit_semantics\tPartial clone / filters\trequired-v1\tupload\tsingle-node,v1-full\tsuite/filters.sh\te2e_ndjson\tDIV-TA-002\tfg090\tactive
-GCM-003\tgit_semantics\tArchive generation\trequired-v1 subset\tobject\tv1-full\tnone\tnone\tnone\tfg090\tactive
-GCM-004\tgit_semantics\tSigned push certificates\tplanned\tplanned_other\tnone\tnone\tnone\tnone\tfg098\tactive
-GCM-005\tgit_semantics\t“Protocol v2 push”\texplicitly-out-of-scope\tout_of_scope\tnone\tnone\tnone\tnone\tfg090\tactive
-GCM-006\tatp_git\tOrdinary Git fallback\trequired-v1\tatp\tsingle-node,v1-full\tsuite/atp.sh\te2e_ndjson\tnone\tfg088\tactive
-GCM-007\tforge_ecosystem\tGit LFS batch API\trequired-v1\tlfs\tv1-full\tsuite/lfs.sh\te2e_ndjson\tnone\tfg053\tactive
-"""
-
-
-def make_pass(row_id: str, producer: str, sha: str = SHA_A, profile: str = "single-node") -> cl.ProducerVerdict:
-    return cl.ProducerVerdict(
-        row_id=row_id,
-        producer_id=producer,
-        verdict_kind="pass",
-        revision=REV_CUR,
-        toolchain=TOOLCHAIN,
-        profile=profile,
-        oracle_pin="git-2.54.0",
-        client_version="git-2.54.0",
-        artifact_path=f"evidence/{row_id}.ndjson",
-        artifact_sha256=sha,
-        assertions_total=10,
-        assertions_passed=10,
-        assertions_failed=0,
-        assertions_skipped=0,
-        assertions_unsupported=0,
-    )
 
 
 class TestCompatLedger(unittest.TestCase):
@@ -132,206 +74,169 @@ class TestCompatLedger(unittest.TestCase):
                 child.write("\n")
             grade(1)
 
-    def test_live_repo_57_row_three_way_parity(self) -> None:
-        parity = cl.verify_three_way_rust_parity(REPO_ROOT)
-        self.assertEqual(parity["row_count"], 57)
-        self.assertEqual(len(parity["target_row_set_digest"]), 64)
 
-    def test_target_parser_catches_missing_duplicate_orphan_and_bad_claim(self) -> None:
-        rows, digest = cl.parse_and_verify_target_matrix(MINI_TSV, MINI_MD)
-        self.assertEqual(len(rows), 7)
-        self.assertEqual(len(digest), 64)
+class NativeCampaign(unittest.TestCase):
+    """Use the exact prebuilt binary, full matrix and retained first attempts."""
 
-        missing = "\n".join(line for line in MINI_TSV.splitlines() if not line.startswith("GCM-007\t"))
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.parse_and_verify_target_matrix(missing, MINI_MD)
-        self.assertEqual(ctx.exception.code, "missing_target_rows")
+    def check_campaign(self, fg: str, work: pathlib.Path, revision: str) -> None:
+        self.fg = fg
+        self.work = work
+        self.revision = revision
+        self.receipts = work / "partial"
+        self.baseline = work / "ledger-partial"
+        self.registry = REGISTRY.read_bytes()
+        self.expected = {s.split("\t", 1)[0] for s in self.registry.decode().splitlines()
+                         if s.startswith("GCM-")}
+        self.assertEqual(len(self.expected), 57)
+        self.check_binary_labels()
+        self.check_real_rows()
+        self.check_producer_pins()
+        self.check_matrix_and_output()
 
-        dup = MINI_TSV + "GCM-007\tforge_ecosystem\tGit LFS batch API\trequired-v1\tlfs\tv1-full\tsuite/lfs.sh\te2e_ndjson\tnone\tfg053\tactive\n"
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.parse_and_verify_target_matrix(dup, MINI_MD)
-        self.assertEqual(ctx.exception.code, "duplicate_row_id")
+    def check_binary_labels(self):
+        with open(self.fg, "rb") as binary:
+            expected = hashlib.file_digest(binary, "sha256").hexdigest()
+        logs = sorted(self.receipts.glob("*.ndjson"))
+        self.assertEqual(len(logs), 7)
+        for log in logs:
+            with self.subTest(producer=log.name):
+                for event in log.read_bytes().splitlines():
+                    fields = json.loads(event)["fields"]
+                    self.assertEqual(fields["fg_sha256"], expected)
+                    self.assertEqual(fields["release_profile"], "single-node")
 
-        orphan = MINI_TSV + "GCM-099\tforge_ecosystem\tGhost Surface\tplanned\tforge\tnone\tnone\tnone\tnone\tfg090\tactive\n"
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.parse_and_verify_target_matrix(orphan, MINI_MD)
-        self.assertEqual(ctx.exception.code, "orphan_ledger_row")
+    def run_fg(self, operation, receipts, out, expected, *, profile="single-node",
+               revision=None, registry=REGISTRY, reason=""):
+        command = [self.fg, "compat-ledger", operation, "--profile", profile,
+                   "--revision", revision or self.revision, "--registry", str(registry),
+                   "--receipts", str(receipts), "--out", str(out)]
+        result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+        print(json.dumps({"argv": command, "exit": result.returncode, "error": result.stderr.strip()}))
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        if expected == 1:
+            self.assertEqual(json.loads(result.stdout)["result"], "release_gate_blocked")
+        else:
+            self.assertIn("compat_ledger_refused", result.stderr)
+            self.assertIn(reason, result.stderr)
 
-        bad_claim = MINI_TSV.replace(
-            "GCM-004\tgit_semantics\tSigned push certificates\tplanned\tplanned_other\tnone",
-            "GCM-004\tgit_semantics\tSigned push certificates\tplanned\tplanned_other\tsingle-node",
-        )
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.parse_and_verify_target_matrix(bad_claim, MINI_MD)
-        self.assertEqual(ctx.exception.code, "non_v1_claimed")
+    def read_rows(self, out, revision, profile):
+        report = json.loads((out / "claims.json").read_bytes())
+        self.assertEqual(report["revision"], revision)
+        self.assertEqual(report["profile"], profile)
+        self.assertEqual(report["matrix_sha256"], hashlib.sha256(
+            (REPO_ROOT / "docs/GIT_COMPATIBILITY_MATRIX.md").read_bytes()).hexdigest())
+        self.assertIs(report["blocked"], True)
+        self.assertEqual(report["claims"], [])
+        self.assertEqual(len(report["rows"]), len(self.expected))
+        rows = {row["id"]: row for row in report["rows"]}
+        self.assertEqual(set(rows), self.expected)
+        with (out / "ledger.tsv").open(encoding="utf-8") as stream:
+            next(stream)
+            tsv = list(csv.DictReader(stream, delimiter="\t"))
+        self.assertEqual([row["id"] for row in tsv], sorted(self.expected))
+        for row in tsv:
+            self.assertEqual(rows[row["id"]]["status"], row["status"])
+            rows[row["id"]]["transition"] = row["claim_transition"]
+        return rows
 
-    def test_lattice_demotion_and_all_planted_negatives(self) -> None:
-        rows, digest = cl.parse_and_verify_target_matrix(MINI_TSV, MINI_MD)
-        mat_sha = cl.sha256_bytes(MINI_MD.encode("utf-8"))
+    def check_real_rows(self):
+        for label in ("partial", "regressed", "withdrawn"):
+            out = self.work / f"ledger-{label}"
+            rows = self.read_rows(out, self.revision, "single-node")
+            for rid in ("GCM-007", "GCM-018"):
+                self.assertEqual(rows[rid]["status"], "unsupported")
+                self.assertIs(rows[rid]["blocking"], False)
+            self.assertIs(rows["GCM-043"]["claimed"], False)
+            self.assertIs(rows["GCM-043"]["blocking"], False)
+            self.assertEqual(rows["GCM-035"]["status"], "missing")
+            self.assertIs(rows["GCM-035"]["blocking"], True)
+            for rid in ("GCM-008", "GCM-009"):
+                self.assertEqual(rows[rid]["status"], "partial")
+                self.assertIs(rows[rid]["blocking"], True)
+            tags = rows["GCM-026"]
+            self.assertEqual(tags["status"], "missing" if label == "regressed" else "partial")
+            self.assertIs(tags["blocking"], True)
+            if label == "regressed":
+                self.assertIn("failing assertions", " ".join(tags["demotions"]))
+            for rid in ("GCM-048", "GCM-052"):
+                removed = label == "withdrawn" and rid == "GCM-052"
+                self.assertEqual(rows[rid]["status"], "missing" if removed else "present")
+                self.assertIs(rows[rid]["blocking"], removed)
+                self.assertEqual(rows[rid]["transition"], "demoted" if removed else "promoted")
+        # A new selection must invalidate a prior bundle even if both block release.
+        self.run_fg("verify", self.work / "withdrawn", self.baseline, 2, reason="projection_mismatch")
 
-        v_div = make_pass("GCM-002", "suite/filters.sh", SHA_B)
-        v_div.verdict_kind = "pass_with_accepted_divergence"
-        v_div.observed_divergences = {"DIV-TA-002"}
+    def check_producer_pins(self):
+        # Change one condition of a real passing producer. Other scripts are absent.
+        source = self.receipts / "workflow_merge_queue_races.ndjson"
+        events = [json.loads(line) for line in source.read_bytes().splitlines()]
+        self.assertGreater(events[-1]["terminal"]["passed"], 0)
+        stale = REV_OLD if self.revision != REV_OLD else "a" * 40
+        for name, reason in (("stale", "stale revision"), ("wrong-profile", "profile mismatch"),
+                             ("wrong-toolchain", "toolchain mismatch"), ("empty", "zero-run"),
+                             ("divergence", "unregistered divergence")):
+            out = self.work / f"negative-{name}"
+            profile = "v1-full" if name == "wrong-profile" else "single-node"
+            revision = stale if name == "stale" else self.revision
+            sample = self.work / f"{name}.ndjson"
+            rows = json.loads(json.dumps(events))
+            if name == "empty":
+                rows = [rows[0], rows[-1]]
+                rows[-1]["seq"] = 2
+                rows[-1]["terminal"].update(assertions_discovered=0, passed=0, record_count=2,
+                                            assertion_ids=[], passed_ids=[], zero_assertions=True)
+            elif name == "wrong-toolchain":
+                for row in rows:
+                    row["env"]["toolchain"] = "other-toolchain"
+            elif name == "divergence":
+                rows[-1]["fields"]["divergences"] = ["DIV-UNREGISTERED"]
+            sample.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+            for operation in ("generate", "verify"):
+                self.run_fg(operation, sample, out, 1, profile=profile, revision=revision)
+            queue = self.read_rows(out, revision, profile)["GCM-052"]
+            self.assertEqual(queue["status"], "missing")
+            self.assertIs(queue["blocking"], True)
+            self.assertEqual(queue["transition"], "demoted")
+            self.assertIn(reason, " ".join(queue["demotions"]))
+        duplicates = self.work / "duplicates"
+        duplicates.mkdir()
+        for name in ("first", "second"):
+            shutil.copyfile(source, duplicates / f"{name}.ndjson")
+        self.run_fg("generate", duplicates, self.work / "duplicate-out", 2,
+                    reason="duplicate producer receipt")
 
-        verdicts = [
-            make_pass("GCM-001", "suite/http_a.sh", SHA_A),
-            make_pass("GCM-001", "suite/http_b.sh", SHA_B),
-            v_div,
-            make_pass("GCM-006", "suite/atp.sh", SHA_A),
-        ]
-        clean = cl.generate_ledger(
-            rows,
-            digest,
-            expected_revision=REV_CUR,
-            expected_toolchain=TOOLCHAIN,
-            selected_profile="single-node",
-            matrix_sha256=mat_sha,
-            verdicts=verdicts,
-        )
-        self.assertEqual(clean["release_gate"], "pass")
-        self.assertEqual(len(clean["fg055_claim_records"]), 3)
-        by_id = {r["id"]: r for r in clean["rows"]}
-        self.assertEqual(by_id["GCM-001"]["status"], "present")
-        self.assertEqual(by_id["GCM-002"]["status"], "accepted_divergence")
-        self.assertEqual(by_id["GCM-004"]["status"], "unsupported")
-        self.assertFalse(by_id["GCM-004"]["blocking_release"])
-
-        # Permutation invariance.
-        rev_clean = cl.generate_ledger(
-            rows,
-            digest,
-            expected_revision=REV_CUR,
-            expected_toolchain=TOOLCHAIN,
-            selected_profile="single-node",
-            matrix_sha256=mat_sha,
-            verdicts=list(reversed(verdicts)),
-        )
-        self.assertEqual(clean["generated_row_set_digest"], rev_clean["generated_row_set_digest"])
-
-        # Planted passing row whose corpus fails + zero-run + stale revision -> demote & block!
-        prior = [
-            {"id": r["id"], "status": r["status"], "revision": REV_CUR, "profile": "single-node"}
-            for r in clean["rows"]
-        ]
-        v_fail = make_pass("GCM-001", "suite/http_b.sh", SHA_B)
-        v_fail.verdict_kind = "fail"
-        v_fail.assertions_failed = 1
-        v_fail.bead_closed_hint = True
-
-        v_zero = make_pass("GCM-002", "suite/filters.sh", SHA_B)
-        v_zero.assertions_total = 0
-        v_zero.assertions_passed = 0
-
-        v_stale = make_pass("GCM-006", "suite/atp.sh", SHA_A)
-        v_stale.revision = REV_OLD
-
-        reg = cl.generate_ledger(
-            rows,
-            digest,
-            expected_revision=REV_CUR,
-            expected_toolchain=TOOLCHAIN,
-            selected_profile="single-node",
-            matrix_sha256=mat_sha,
-            verdicts=[make_pass("GCM-001", "suite/http_a.sh", SHA_A), v_fail, v_zero, v_stale],
-            prior_snapshot=prior,
-        )
-        self.assertEqual(reg["release_gate"], "incomplete")
-        reg_by_id = {r["id"]: r for r in reg["rows"]}
-        self.assertEqual(reg_by_id["GCM-001"]["status"], "partial")
-        self.assertEqual(reg_by_id["GCM-001"]["claim_transition"], "demoted")
-        self.assertEqual(reg_by_id["GCM-002"]["status"], "missing")
-        self.assertEqual(reg_by_id["GCM-006"]["status"], "missing")
-
-        # Hand-edited optimistic projection caught.
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.verify_checked_in_projection(reg, prior)
-        self.assertEqual(ctx.exception.code, "hand_edited_optimistic_status")
-
-        # Planned row improperly promoted caught.
-        bad_planned = [dict(item) for item in prior]
-        for item in bad_planned:
-            if item["id"] == "GCM-004":
-                item["status"] = "present"
-        with self.assertRaises(cl.StructuralDefect) as ctx:
-            cl.verify_checked_in_projection(clean, bad_planned)
-        self.assertEqual(ctx.exception.code, "planned_row_promoted")
-
-    def test_ndjson_and_tier_a_parsers_plus_cli_exit_codes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            td = pathlib.Path(tmp)
-            rows, _ = cl.parse_and_verify_target_matrix(
-                (REPO_ROOT / "registries/compatibility_ledger.tsv").read_text(encoding="utf-8"),
-                (REPO_ROOT / "docs/GIT_COMPATIBILITY_MATRIX.md").read_text(encoding="utf-8"),
-                repo_root=REPO_ROOT,
-            )
-            # First-attempt fail followed by retry pass MUST preserve first-attempt fail!
-            ndjson = td / "e2e.ndjson"
-            ndjson.write_text(
-                json.dumps(
-                    {
-                        "kind": "run_begin",
-                        "script": "scripts/e2e/suites/node/tag_lifecycle.sh",
-                        "env": {"revision": REV_CUR, "toolchain": TOOLCHAIN},
-                    }
-                )
-                + "\n"
-                + json.dumps(
-                    {
-                        "kind": "terminal",
-                        "script": "scripts/e2e/suites/node/tag_lifecycle.sh",
-                        "terminal": {
-                            "status": "pass",
-                            "first_attempt_status": "fail",
-                            "assertions_discovered": 5,
-                            "passed": 5,
-                            "failed": 0,
-                            "skipped": 0,
-                            "unsupported": 0,
-                            "zero_assertions": False,
-                        },
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            verdicts = cl.parse_e2e_ndjson_artifact(ndjson, rows, profile="single-node")
-            self.assertEqual(len(verdicts), 1)
-            self.assertEqual(verdicts[0].verdict_kind, "fail")
-
-            # Real Tier A receipt parser.
-            receipt = td / "tier_a_receipt.json"
-            receipt.write_text(
-                json.dumps(
-                    {
-                        "schema": "frankengit.tier-a-receipt.v1",
-                        "revision": REV_CUR,
-                        "dirty": False,
-                        "rows": [
-                            {
-                                "id": "TA-CLONE-SHA256",
-                                "gcm_surfaces": "SHA-256 repositories;Annotated and lightweight tags",
-                                "oracle_pin": "git-2.54.0",
-                                "owning_suite": "scripts/e2e/suites/tier-a/git_daemon_differential.sh",
-                                "status": "pass",
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            ta_verdicts = cl.parse_tier_a_receipt_artifact(
-                receipt, rows, toolchain=TOOLCHAIN, profile="single-node"
-            )
-            self.assertTrue(any(v.row_id == "GCM-009" and v.verdict_kind == "pass" for v in ta_verdicts))
-
-            # CLI exit code on partial input (no verdicts) -> EXIT_INCOMPLETE (2), NOT 0 and NOT 1.
-            out_json = td / "ledger.json"
-            rc = cl.main(["generate", "--repo-root", str(REPO_ROOT), "--out", str(out_json)])
-            self.assertEqual(rc, cl.EXIT_INCOMPLETE)
-            doc = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(doc["row_count"], 57)
-            self.assertEqual(doc["release_gate"], "incomplete")
+    def check_matrix_and_output(self):
+        lines = self.registry.splitlines(keepends=True)
+        first = next(line for line in lines if line.startswith(b"GCM-001\t"))
+        planned = next(line for line in lines if line.startswith(b"GCM-018\t"))
+        invalid = self.work / "invalid.tsv"
+        for bad in (self.registry.replace(first, b""), self.registry + first,
+                    self.registry + first.replace(b"GCM-001", b"GCM-999"),
+                    self.registry.replace(planned, planned.replace(b"\tnone\t", b"\tsingle-node\t", 1))):
+            self.assertNotEqual(bad, self.registry)
+            invalid.write_bytes(bad)
+            out = self.work / "invalid-out"
+            self.run_fg("generate", self.receipts, out, 2, registry=invalid, reason="registry differs")
+            self.assertFalse(out.exists())
+        for rid in ("GCM-018", "GCM-035"):
+            out = self.work / f"forged-{rid}"
+            shutil.copytree(self.baseline, out)
+            claims = out / "claims.json"
+            data = json.loads(claims.read_bytes())
+            row = next(r for r in data["rows"] if r["id"] == rid)
+            row.update(status="present", claimed=True, blocking=False)
+            fake = json.dumps(data, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            claims.write_bytes(fake)
+            self.run_fg("verify", self.receipts, out, 2, reason="projection_mismatch: claims.json")
+            self.assertEqual(claims.read_bytes(), fake)
+        repeated = self.work / "repeat"
+        self.run_fg("generate", self.receipts, repeated, 1)
+        for name in ("ledger.tsv", "claims.json", "claims.md"):
+            self.assertEqual((self.baseline / name).read_bytes(), (repeated / name).read_bytes())
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--live"]:
+        NativeCampaign().check_campaign(sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4])
+    else:
+        unittest.main()
