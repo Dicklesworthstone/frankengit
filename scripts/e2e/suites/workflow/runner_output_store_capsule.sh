@@ -25,6 +25,7 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 fge_init workflow-runner-output-store-capsule
 fge_cargo_target
 fge_kind e2e-binary
+fge_context helper_runtime python3
 fge_context bead frankengit-8j8t
 fge_context suite runner-output-store-capsule
 fge_context evidence_class local_exact

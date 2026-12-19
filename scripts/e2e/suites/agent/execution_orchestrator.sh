@@ -16,7 +16,7 @@ fge_init suites-agent-execution_orchestrator
 fge_cargo_target
 fge_kind e2e-binary
 fge_context bead "frankengit-rtqa"
-fge_context helper_runtime "python3"
+fge_context helper_runtime python3
 fge_context profile "frankengit-agent-execution-trusted-local-v1"
 fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Trusted-local host execution profile; hostile-code sandboxing remains separate from this proof."
