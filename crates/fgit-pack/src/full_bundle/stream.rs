@@ -984,18 +984,7 @@ impl Graph {
 }
 
 fn hex_reference(format: ObjectFormat, bytes: &[u8]) -> Result<ObjectId, FullBundleError> {
-    let hex_len = format.digest_len() * 2;
-    let mut lower = [0_u8; 64];
-    if hex_len > lower.len() || bytes.len() != hex_len {
-        return Err(FullBundleError::Invalid("native graph reference"));
-    }
-    for (dst, &src) in lower[..hex_len].iter_mut().zip(bytes.iter()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    std::str::from_utf8(&lower[..hex_len])
-        .ok()
-        .and_then(|text| ObjectId::from_hex(format, text).ok())
-        .ok_or(FullBundleError::Invalid("native graph reference"))
+    crate::commit_reference(format, bytes).ok_or(FullBundleError::Invalid("native graph reference"))
 }
 
 struct Control<'a, D> {

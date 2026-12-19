@@ -3,7 +3,7 @@
 //! FG-052 commit-graph V1 materialization tests.
 //!
 //! Each fixture uses a real strict Git commit body and is named by the native
-//! SHA-1 object identity of that exact body.  The emitted bytes are decoded at
+//! SHA-1 or SHA-256 identity of that exact body. The emitted bytes are decoded at
 //! the standard chunk boundary; these tests do not claim a pinned-Git
 //! differential run.
 
@@ -88,10 +88,16 @@ fn read_u32(input: &[u8], offset: usize) -> u32 {
     )
 }
 
-fn chunk_offsets(input: &[u8]) -> BTreeMap<[u8; 4], usize> {
+fn chunk_offsets(input: &[u8], format: ObjectFormat) -> BTreeMap<[u8; 4], usize> {
     assert_eq!(&input[..4], b"CGPH");
     assert_eq!(input[4], 1);
-    assert_eq!(input[5], 1);
+    assert_eq!(
+        input[5],
+        match format {
+            ObjectFormat::Sha1 => 1,
+            ObjectFormat::Sha256 => 2,
+        }
+    );
     assert_eq!(input[7], 0, "fixtures use no base graph chain");
     let chunks = usize::from(input[6]);
     let mut offsets = BTreeMap::new();
@@ -108,7 +114,7 @@ fn chunk_offsets(input: &[u8]) -> BTreeMap<[u8; 4], usize> {
         .expect("fixture graph offset fits usize");
         if id == [0; 4] {
             assert_eq!(index, chunks, "only the final TOC entry terminates");
-            assert_eq!(offset, input.len() - SHA1_BYTES);
+            assert_eq!(offset, input.len() - format.digest_len());
         } else {
             offsets.insert(id, offset);
         }
@@ -118,9 +124,7 @@ fn chunk_offsets(input: &[u8]) -> BTreeMap<[u8; 4], usize> {
 
 fn oid_position(oid_lookup: &[u8], id: ObjectId) -> usize {
     oid_lookup
-        .as_chunks::<SHA1_BYTES>()
-        .0
-        .iter()
+        .chunks_exact(id.algorithm().digest_len())
         .position(|candidate| candidate == id.as_bytes())
         .expect("fixture commit identity occurs in its OID lookup chunk")
 }
@@ -162,7 +166,7 @@ fn commit_graph_v1_encodes_closed_native_commit_history_and_extra_edges() {
         sha1_digest(&graph.bytes()[..graph.bytes().len() - SHA1_BYTES])
     );
 
-    let chunks = chunk_offsets(graph.bytes());
+    let chunks = chunk_offsets(graph.bytes(), ObjectFormat::Sha1);
     let fanout = chunks[b"OIDF"];
     let oidl = chunks[b"OIDL"];
     let cdat = chunks[b"CDAT"];
@@ -245,6 +249,74 @@ fn commit_graph_v1_encodes_closed_native_commit_history_and_extra_edges() {
         Err(CommitGraphRefusal::Pack(PackError::DeadlineExceeded)),
         "query cancellation refuses before a parent result is exposed"
     );
+}
+
+#[test]
+fn commit_graph_resolves_raw_hex_without_changing_commit_identity() {
+    for &format in ObjectFormat::ALL {
+        let width = format.digest_len();
+        let tree = ObjectId::from_hex(format, &"ab".repeat(width)).unwrap();
+        let left = commit_in_format(format, tree, &[], 1);
+        let right = commit_in_format(format, tree, &[], 2);
+        let parents = [*right.commit_oid(), *left.commit_oid()];
+        let lower = commit_in_format(format, tree, &parents, 3);
+        let mut raw = lower.body().to_vec();
+        for line in raw.split_mut(|byte| *byte == b'\n') {
+            if line.starts_with(b"tree ") {
+                for byte in line[5..].iter_mut().step_by(2) {
+                    byte.make_ascii_uppercase();
+                }
+            } else if line.starts_with(b"parent ") {
+                line[7..].make_ascii_uppercase();
+            }
+        }
+        let tip = git_object_id(format, GitObjectKind::Commit, &raw);
+        assert_ne!(&tip, lower.commit_oid());
+        assert!(ObjectId::from_hex(format, &tree.to_string().to_ascii_uppercase()).is_err());
+        let inputs = [left, CommitGraphInput::new(tip, raw).unwrap(), right, lower];
+        let graph = CommitGraphV1::write(
+            source(tip),
+            &inputs,
+            &CommitGraphLimits::default(),
+            &mut || true,
+        )
+        .unwrap();
+        let chunks = chunk_offsets(graph.bytes(), format);
+        let cdat = chunks[b"CDAT"];
+        let oids = &graph.bytes()[chunks[b"OIDL"]..cdat];
+        for id in [tip, *inputs[3].commit_oid()] {
+            assert_eq!(
+                graph.parents(&id, &mut || true).unwrap(),
+                Some(parents.to_vec())
+            );
+            let offset = cdat + oid_position(oids, id) * (width + 16);
+            assert_eq!(&graph.bytes()[offset..offset + width], tree.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn commit_graph_refuses_edges_hidden_after_the_committer() {
+    for &format in ObjectFormat::ALL {
+        let tree = ObjectId::from_hex(format, &"ab".repeat(format.digest_len())).unwrap();
+        let parent = commit_in_format(format, tree, &[], 1);
+        for (field, edge) in [("tree", tree), ("parent", *parent.commit_oid())] {
+            let body = format!(
+                "tree {tree}\nauthor A <a@example.org> 2 +0000\ncommitter A <a@example.org> 2 +0000\n{field} {edge}\n\nfixture\n"
+            ).into_bytes();
+            let tip = git_object_id(format, GitObjectKind::Commit, &body);
+            let inputs = [parent.clone(), CommitGraphInput::new(tip, body).unwrap()];
+            assert_eq!(
+                CommitGraphV1::write(
+                    source(tip),
+                    &inputs,
+                    &CommitGraphLimits::default(),
+                    &mut || true
+                ),
+                Err(CommitGraphRefusal::MalformedReference { commit: tip, field }),
+            );
+        }
+    }
 }
 
 #[test]

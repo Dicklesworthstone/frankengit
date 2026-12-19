@@ -22,7 +22,7 @@ import tempfile
 import urllib.parse
 
 from smart_http_smoke import (
-    Commands, REPOSITORY, SECRETS, TENANT, USER_AGENT, isolated_environment,
+    Commands, PRINCIPAL, REPOSITORY, SECRETS, TENANT, USER_AGENT, isolated_environment,
     redact, require, seed, server,
 )
 
@@ -89,6 +89,149 @@ def has_ref(commands: Commands, token: str, url: str, name: str, tip: str) -> bo
     return read_refs(commands, token, url).get(name) == tip
 
 
+def mixed_hex(oid: str) -> str:
+    # Change just one letter, leaving at least one other letter lowercase.
+    mixed = re.sub("[a-f]", lambda m: m[0].upper(), oid, count=1)
+    require(oid != mixed != oid.upper(), "fixture has too few hex letters")
+    return mixed
+
+
+def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
+                          initial: str, fmt: str, token: str, url: str) -> dict[str, object]:
+    """Compare loose import and authorized receive on identical raw commits."""
+    def git(repo: Path, *args: str, data: bytes = b"") -> bytes:
+        result = subprocess.run([commands.git, "-C", repo, *args], input=data,
+                                env=commands.env, capture_output=True, timeout=commands.timeout)
+        require(result.returncode == 0, f"{fmt} {args[0]} failed: {result.stderr[-500:]!r}")
+        return result.stdout
+
+    who = "Fixture <fixture@example.invalid> 1700000001 +0000"
+
+    def commit(headers: str) -> tuple[str, bytes]:
+        raw = f"{headers}\nauthor {who}\ncommitter {who}\n\nMerge fixture\n".encode()
+        oid = git(source, "hash-object", "--literally", "-t", "commit", "-w",
+                  "--stdin", data=raw).decode().strip()
+        expected = hashlib.new(fmt, f"commit {len(raw)}\0".encode() + raw).hexdigest()
+        require(oid == expected, f"{fmt} fixture identity changed")
+        return oid, raw
+
+    tree = commands.local_git("-C", str(source), "rev-parse", "HEAD^{tree}")
+    scope = [str(root / "import"), TENANT, REPOSITORY]
+    commands.run([fg, "init", *scope, fmt])
+    inspect = [fg, "at", *scope, "latest", "refs"]
+    empty = commands.run(inspect)
+    before = read_refs(commands, token, url)
+    control = "refs/heads/edge-control"
+    require(control not in before, "refusal target already exists")
+    zero = "0" * len(initial)
+    caps = "report-status atomic" + (" object-format=sha256" if fmt == "sha256" else "")
+
+    def submit(oid: str) -> tuple[int, bytes]:
+        # An ordinary push can fail inside the client before sending a malformed
+        # commit. Name the one object explicitly and use the same authorized RPC
+        # for the permitted twin. Its tree and parent already exist on the node.
+        pack = git(source, "pack-objects", "--stdout", data=f"{oid}\n".encode())
+        command = f"{zero} {oid} {control}\0{caps}\n".encode()
+        rpc, _ = attempt(url, token)
+        status, _, body = exchange(url, rpc, token,
+                                   body=f"{len(command) + 4:04x}".encode() + command + b"0000" + pack)
+        return status, body
+
+    valid = f"tree {tree.upper()}\nparent {initial.upper()}"
+    invalid = {
+        "nonhex": f"tree G{tree[1:]}",
+        "duplicate": f"tree {tree}\n{valid}",
+        "folded-tree": f"tree {tree.upper()}\n continuation",
+        "folded-parent": valid + "\n continuation",
+        "missing": f"parent {initial}",
+        "short-tree": f"tree {tree[1:]}",
+        "long-parent": valid + "A",
+        "zero-tree": f"tree {zero}",
+        "zero-parent": f"tree {tree}\nparent {zero}",
+    }
+    # Directly write this private loose ref so even invalid objects reach fg.
+    ref_file = source / ".git" / control
+    for label, headers in invalid.items():
+        oid, _ = commit(headers)
+        ref_file.write_text(oid + "\n", encoding="ascii")
+        refused = subprocess.run([fg, "import", *scope, PRINCIPAL, label, source],
+                                 env=commands.env, capture_output=True, text=True, timeout=commands.timeout)
+        reason = (f"reachable commit {oid} has no tree edge" if label == "missing" else
+                  f"source object {oid} has an invalid native graph: ObjectHeaderInvalid")
+        require(refused.returncode == 2 and reason in refused.stderr,
+                f"{fmt} {label} import refusal differs: {refused.stderr[:400]}")
+        require(commands.run(inspect) == empty, f"{fmt} {label} import changed refs")
+        require(submit(oid) == (400, b"Smart HTTP request refused\n"),
+                f"{fmt} {label} unexpected receive reply")
+        require(read_refs(commands, token, url) == before, f"{fmt} {label} receive changed refs")
+
+    good, control_body = commit(valid)
+    ref_file.write_text(good + "\n", encoding="ascii")
+    status, reply = submit(good)
+    require(status == 200 and b"unpack ok\n" in reply and f"ok {control}\n".encode() in reply
+            and read_refs(commands, token, url) == {**before, control: good},
+            f"{fmt} valid single-commit receive did not publish exactly one ref")
+
+    walk = ("rev-list", "--objects", "--no-object-names")
+    base_objects = set(git(source, *walk, initial).splitlines())
+    cases = {}
+    for label in ("lower", "upper", "mixed-tree", "mixed-parent"):
+        # Only this merge reaches its new tree and its second parent.
+        blob = git(source, "hash-object", "-w", "--stdin", data=label.encode()).strip()
+        root_tree = git(source, "mktree", data=b"100644 blob " + blob + b"\tfile\n").decode().strip()
+        side = commands.local_git("-C", str(source), "commit-tree", tree, "-m", label)
+        t, p, q = root_tree, initial, side
+        if label == "upper":
+            t, p, q = t.upper(), p.upper(), q.upper()
+        elif label == "mixed-tree":
+            t = mixed_hex(t)
+        elif label == "mixed-parent":
+            q = mixed_hex(q)
+        tip, raw = commit(f"tree {t}\nparent {p}\nparent {q}")
+        ref = f"refs/heads/{label}"
+        commands.local_git("-C", str(source), "update-ref", ref, tip)
+        cases[ref] = (tip, raw, root_tree, side, blob)
+
+    def compare(repo: Path, path: str) -> None:
+        require(git(repo, "cat-file", "commit", good) == control_body,
+                f"{fmt} {path} changed the permitted twin")
+        for ref, (tip, raw, root_tree, side, blob) in cases.items():
+            context = f"{fmt} {path} {ref}"
+            require(git(repo, "cat-file", "commit", tip) == raw, context + " changed commit bytes")
+            require(commands.local_git("-C", str(repo), "rev-parse", tip + "^{tree}", tip + "^1",
+                                       tip + "^2").splitlines() == [root_tree, initial, side],
+                    context + " changed tree or parent order")
+            objects = base_objects | {tip.encode(), root_tree.encode(), side.encode(), blob}
+            require(set(git(repo, *walk, tip).splitlines()) == objects,
+                    context + " changed reachable object set")
+
+    compare(source, "oracle")
+    expected = {ref: entry[0] for ref, entry in cases.items()}
+    commands.run([fg, "import", *scope, PRINCIPAL, "commit-edges", str(source)])
+    imported = commands.run(inspect).splitlines()[1:]
+    all_refs = {**expected, control: good, "refs/heads/main": initial}
+    require(sorted(line.strip() for line in imported) ==
+            sorted(f"{ref} -> {oid}" for ref, oid in all_refs.items()), f"{fmt} import changed refs")
+    pack = root / "import.pack"
+    commands.run([fg, "export", *scope, str(pack)])
+    bare = root / "from-import.git"
+    commands.local_git("init", "--bare", f"--object-format={fmt}", str(bare))
+    git(bare, "index-pack", "--strict", "--stdin", data=pack.read_bytes())
+    compare(bare, "import/export")
+
+    commands.remote_git(token, 2, "-C", str(source), "push", "--atomic", url, *expected)
+    require(read_refs(commands, token, url) == {**before, control: good, **expected},
+            f"{fmt} stock push changed the wrong refs")
+    clone = root / "from-receive.git"
+    commands.remote_git(token, 2, "clone", "--mirror", url, str(clone))
+    for ref, oid in expected.items():
+        require(commands.local_git("-C", str(clone), "rev-parse", ref) == oid,
+                f"{fmt} clone changed {ref}")
+    commands.local_git("-C", str(clone), "fsck", "--strict")
+    compare(clone, "push/clone")
+    return {"tips": expected, "refusals": list(invalid)}
+
+
 def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str, object]:
     root.mkdir()
     commands = Commands(git, isolated_environment(root / "home"), timeout)
@@ -142,6 +285,7 @@ def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str,
         require(commands.local_git("-C", str(clone), "rev-parse", "HEAD") == initial, "clone-back identity differs")
         require((clone / "README").read_bytes() == (source / "README").read_bytes(), "clone-back content differs")
         commands.local_git("-C", str(clone), "fsck", "--strict")
+        edges = exercise_commit_edges(fg, commands, root, source, initial, fmt, token, url)
 
     with server(fg, commands, root, token_file, receive=False) as url:
         route = urllib.parse.urlsplit(url).path
@@ -149,6 +293,7 @@ def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str,
         require(exchange(url, rpc, token, body=body)[0] == 403, "old attempt bypassed readonly policy")
         require(has_ref(commands, token, url, "refs/heads/topic", initial), "readonly refusal changed refs")
     return {"type": "stock_http_receive_passed", "format": fmt, "tip": initial,
+            "commit_edges": edges,
             "checks": ["stock-create-delete-recreate", "independent-discoveries",
                        "per-request-auth", "conflicting-key-refusal", "native-delete",
                        "restart-replay-preserves-newer-state", "atomic-multiref",

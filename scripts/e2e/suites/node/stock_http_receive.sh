@@ -4,7 +4,6 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init stock-http-receive
@@ -14,7 +13,7 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd FG-HTTP-STOCK-001 'an already-built fg binary is executable' test -x "$FG_BIN"
 [[ -x "$FG_BIN" ]] || fge_die 'stock HTTP receive requires FG_BIN; no build or substitute server is run'
-fge_note FG-HTTP-STOCK-SCOPE 'Unmodified installed Git client; not pinned differential conformance. The campaign records the fg binary digest and actual Git version. Both SHA-1 and SHA-256 must pass.'
+fge_note FG-HTTP-STOCK-SCOPE 'Pinned Git checks SHA-1 and SHA-256 stock receive, replay, and byte-exact commit edges through import/export and push/clone. Malformed commits use explicit single-object receive requests.'
 WORK="$(fge_tempdir stock-http-receive)"
 fge_preserve "$WORK" 'native stock receive state, exact retries and listener receipts'
 fge_phase action

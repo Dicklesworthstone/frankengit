@@ -399,6 +399,31 @@ covers retry semantics, size profiles and alternate object stores. This
 workflow reads an existing Git directory. A hosted migration archive also
 needs separate handling for its container, issues, reviews and attachments.
 
+### Why a commit can spell the same tree two ways
+
+Suppose two commits differ by one letter in a `tree` header. One writes
+`ab12…` and the other writes `Ab12…` (abbreviated here). Both point to the
+same tree. The commits themselves have different IDs because Git hashes the
+original commit bytes, including that letter. Rewriting the header during
+import would also break every child that names the original commit.
+
+FrankenGit keeps the original body and decodes each `tree` and `parent`
+value separately. The repository format fixes the width at 40 hexadecimal
+digits for SHA-1 or 64 for SHA-256. The decoder folds ASCII case in a
+bounded copy and resolves the resulting ID in that same format. The public
+`GitOid::from_hex` parser still requires lowercase. A merge keeps its parents
+in header order, so following the first parent continues along the same line
+of history even when the second parent's ID sorts first.
+
+The [stock HTTP receive campaign](scripts/e2e/suites/node/stock_http_receive.sh)
+checks this distinction with pinned Git. Each merge has a tree and a second
+parent that only it reaches. The campaign reads the merge back both from an
+export into an empty repository and from a fresh mirror clone after a push.
+It compares the raw body, tree, ordered parents and reachable objects. It
+also sends malformed commits directly to the receiver because a Git client
+can reject one before it sends anything. The test checks that the refs stay
+unchanged, then sends a valid commit through the same request path.
+
 ### Native workflow shells and monorepo defaults
 
 Trusted-local workflows accept explicit `shell: bash` and `shell: sh`, plus

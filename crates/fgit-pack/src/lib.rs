@@ -111,6 +111,19 @@ pub use writer::{
 use std::error::Error;
 use std::fmt;
 
+/// Git accepts either case in a commit's tree and parent headers. Normalize
+/// only a bounded copy. The original bytes still determine the commit ID.
+fn commit_reference(format: ObjectFormat, bytes: &[u8]) -> Option<ObjectId> {
+    let mut scratch = [0_u8; 64];
+    let hex = scratch.get_mut(..format.digest_len() * 2)?;
+    if bytes.len() != hex.len() {
+        return None;
+    }
+    hex.copy_from_slice(bytes);
+    hex.make_ascii_lowercase();
+    ObjectId::from_hex(format, std::str::from_utf8(hex).ok()?).ok()
+}
+
 pub(crate) fn object_id_from_bytes(
     format: ObjectFormat,
     bytes: &[u8],

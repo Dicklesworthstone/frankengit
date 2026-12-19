@@ -322,14 +322,30 @@ impl CommitGraphV1 {
                 return Err(CommitGraphRefusal::ZeroObjectId { subject: "tree" });
             }
             let mut parents = Vec::new();
-            parents
-                .try_reserve_exact(parsed.parent_references().size_hint().0)
-                .map_err(|_| CommitGraphRefusal::AllocationFailed {
-                    requested: parsed.parent_references().size_hint().0,
-                })?;
             let mut parent_set = BTreeSet::new();
-            for reference in parsed.parent_references() {
+            // StrictCreate checked the initial tree and contiguous parent
+            // block. Extension headers must never supply a second tree or
+            // invent ancestry that Git's commit walker would skip.
+            let mut in_parents = true;
+            for header in parsed.headers().iter().skip(1) {
                 checkpoint(deadline).map_err(CommitGraphRefusal::Pack)?;
+                match header.name.as_slice() {
+                    b"parent" if in_parents => {}
+                    b"tree" | b"parent" => {
+                        return Err(CommitGraphRefusal::MalformedReference {
+                            commit: input.commit_oid,
+                            field: if header.name == b"tree" {
+                                "tree"
+                            } else {
+                                "parent"
+                            },
+                        });
+                    }
+                    _ => {
+                        in_parents = false;
+                        continue;
+                    }
+                }
                 if parents.len() >= limits.max_parents_per_commit {
                     return Err(CommitGraphRefusal::ParentLimitExceeded {
                         commit: input.commit_oid,
@@ -337,7 +353,7 @@ impl CommitGraphV1 {
                         limit: limits.max_parents_per_commit,
                     });
                 }
-                let parent = parse_reference(reference, format, input.commit_oid, "parent")?;
+                let parent = parse_reference(&header.value, format, input.commit_oid, "parent")?;
                 if parent.is_zero() {
                     return Err(CommitGraphRefusal::ZeroObjectId { subject: "parent" });
                 }
@@ -347,6 +363,11 @@ impl CommitGraphV1 {
                         parent,
                     });
                 }
+                parents
+                    .try_reserve(1)
+                    .map_err(|_| CommitGraphRefusal::AllocationFailed {
+                        requested: parents.len().saturating_add(1),
+                    })?;
                 parents.push(parent);
             }
             commits.push(ParsedCommit {
@@ -995,10 +1016,8 @@ fn parse_reference(
     commit: ObjectId,
     field: &'static str,
 ) -> Result<ObjectId, CommitGraphRefusal> {
-    let reference = core::str::from_utf8(reference)
-        .map_err(|_| CommitGraphRefusal::MalformedReference { commit, field })?;
-    ObjectId::from_hex(format, reference)
-        .map_err(|_| CommitGraphRefusal::MalformedReference { commit, field })
+    crate::commit_reference(format, reference)
+        .ok_or(CommitGraphRefusal::MalformedReference { commit, field })
 }
 
 fn committer_time(headers: &[HeaderField], commit: ObjectId) -> Result<u64, CommitGraphRefusal> {
