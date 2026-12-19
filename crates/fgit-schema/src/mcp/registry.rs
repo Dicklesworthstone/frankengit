@@ -2,6 +2,7 @@
 //! Complete immutable MCP registry. Existing definitions remain byte-identical
 //! in core; explicit additional tools join them at compile time in canonical order.
 mod agent_context;
+mod agent_orchestrator;
 mod append;
 mod artifacts;
 mod assignees;
@@ -94,6 +95,9 @@ const fn entry() -> McpToolEntry {
 const TRANSACTION: McpToolEntry = entry();
 const ADDITIONS: &[McpToolEntry] = &[
     agent_context::ENTRY,
+    agent_orchestrator::EXECUTE_ECC,
+    agent_orchestrator::RECOVER_ECC,
+    agent_orchestrator::SITUATION,
     artifacts::INSPECT,
     artifacts::READ,
     TRANSACTION,

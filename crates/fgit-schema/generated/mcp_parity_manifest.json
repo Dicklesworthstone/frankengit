@@ -3,7 +3,7 @@
   "$id": "https://frankengit.invalid/schemas/mcp_parity_manifest.json",
   "title": "FrankenGit MCP to CLI and REST API parity manifest",
   "description": "Mapping of MCP tools to equivalent fg CLI commands and native REST API paths, verifying zero isolated or ambient surfaces.",
-  "total_tools": 116,
+  "total_tools": 119,
   "parity": [
     {
       "tool": "frankengit_admin_exec",
@@ -24,6 +24,36 @@
       "capability": "read_agent_context",
       "cli_command": "fg agent context",
       "rest_api_path": "POST /{repository}/api/v1/source/agent-context"
+    },
+    {
+      "tool": "frankengit_agent_execute_ecc",
+      "version": 1,
+      "owner_subsystem": "agent",
+      "support_profile": "active",
+      "read_mutation": "mutation",
+      "capability": "prepare_publication",
+      "cli_command": "fg agent task native execute-ecc",
+      "rest_api_path": "POST /api/v1/agent/execute-ecc"
+    },
+    {
+      "tool": "frankengit_agent_recover_ecc",
+      "version": 1,
+      "owner_subsystem": "agent",
+      "support_profile": "active",
+      "read_mutation": "recovery",
+      "capability": "read_canonical_object",
+      "cli_command": "fg agent task native recover-ecc",
+      "rest_api_path": "GET /api/v1/agent/recover-ecc"
+    },
+    {
+      "tool": "frankengit_agent_situation",
+      "version": 1,
+      "owner_subsystem": "agent",
+      "support_profile": "active",
+      "read_mutation": "read_only",
+      "capability": "read_agent_context",
+      "cli_command": "fg agent task native situation",
+      "rest_api_path": "GET /api/v1/agent/situation"
     },
     {
       "tool": "frankengit_ambient_fs_read",

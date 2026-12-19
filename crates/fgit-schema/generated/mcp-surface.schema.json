@@ -183,6 +183,243 @@
       },
       "additionalProperties": false
     },
+    "frankengit_agent_execute_ecc": {
+      "title": "frankengit_agent_execute_ecc",
+      "description": "Run one bounded trusted-local agent change through OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reference": {
+              "type": "string",
+              "description": "Full visible native branch ref, such as refs/heads/main.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "expected_commit": {
+              "type": "string",
+              "description": "Exact native SHA-1 (40-hex) or SHA-256 (64-hex) expected tip commit OID.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "destination_reference": {
+              "type": "string",
+              "description": "Optional absent destination branch ref to create instead of updating reference.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "patch": {
+              "type": "string",
+              "description": "Bounded unified diff UTF-8 text applied inside isolated TreeFS workspace.",
+              "x-classification": "untrusted_content",
+              "maxLength": 196608
+            },
+            "read_paths": {
+              "type": "array",
+              "description": "Allowed repository-relative read TreePaths.",
+              "x-classification": "selector_position",
+              "maxLength": 16384
+            },
+            "write_paths": {
+              "type": "array",
+              "description": "Allowed repository-relative write TreePaths.",
+              "x-classification": "selector_position",
+              "maxLength": 16384
+            },
+            "workflow_path": {
+              "type": "string",
+              "description": "Repository-relative workflow YAML path verified on the candidate tree.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "author": {
+              "type": "string",
+              "description": "Git commit author identity.",
+              "x-classification": "untrusted_content",
+              "maxLength": 512
+            },
+            "committer": {
+              "type": "string",
+              "description": "Git commit committer identity.",
+              "x-classification": "untrusted_content",
+              "maxLength": 512
+            },
+            "message": {
+              "type": "string",
+              "description": "Git commit message.",
+              "x-classification": "untrusted_content",
+              "maxLength": 8192
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "Durable printable ASCII idempotency key binding the transaction.",
+              "x-classification": "selector_position",
+              "maxLength": 256,
+              "pattern": "^[!-~]+$"
+            },
+            "run_id": {
+              "type": "integer",
+              "description": "Positive integer IntentRun identifier.",
+              "x-classification": "system_metadata"
+            },
+            "approval_root": {
+              "type": "string",
+              "description": "64-hex canonical plan approval digest.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "issuer_key_hex": {
+              "type": "string",
+              "description": "Hex-encoded capability sealing key; never echoed in outputs or logs.",
+              "x-classification": "system_metadata",
+              "maxLength": 256
+            },
+            "journal_dir": {
+              "type": "string",
+              "description": "Private local directory storing durable execution envelope and broker journal.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "capability_id": {
+              "type": "integer",
+              "description": "Optional capability identifier checked against canonical revocations.",
+              "x-classification": "system_metadata"
+            },
+            "stage_candidate_only": {
+              "type": "boolean",
+              "description": "When true, stages candidate and executes bounded check without publishing.",
+              "x-classification": "system_metadata"
+            },
+            "verifier_attestations_json": {
+              "type": "array",
+              "description": "External Ed25519-signed VerifierAttestationEnvelope JSON strings required for publication.",
+              "x-classification": "untrusted_content",
+              "maxLength": 65536
+            },
+            "candidate_manifest_json": {
+              "type": "string",
+              "description": "Optional staged candidate manifest JSON binding retained check evidence to external verifier attestations without re-running the workflow.",
+              "x-classification": "untrusted_content",
+              "maxLength": 65536
+            },
+            "producer_pubkey_hex": {
+              "type": "string",
+              "description": "Optional 64-hex Ed25519 producer public key for cross-key independence checks.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "sponsor_pubkey_hex": {
+              "type": "string",
+              "description": "Optional 64-hex Ed25519 sponsor public key for cross-key independence checks.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "untrusted_instruction_text": {
+              "type": "string",
+              "description": "Optional untrusted prompt text screened for authority-widening injection.",
+              "x-classification": "untrusted_content",
+              "maxLength": 8192
+            },
+            "budget_bytes": {
+              "type": "integer",
+              "description": "Optional positive byte budget ceiling.",
+              "x-classification": "system_metadata"
+            },
+            "budget_cpu_micros": {
+              "type": "integer",
+              "description": "Optional positive CPU microsecond budget ceiling.",
+              "x-classification": "system_metadata"
+            },
+            "timestamp": {
+              "type": "integer",
+              "description": "Optional Unix commit timestamp.",
+              "x-classification": "system_metadata"
+            }
+          },
+          "required": ["reference", "expected_commit", "patch", "read_paths", "write_paths", "workflow_path", "author", "committer", "message", "idempotency_key", "run_id", "approval_root", "issuer_key_hex", "journal_dir"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "frankengit_agent_recover_ecc": {
+      "title": "frankengit_agent_recover_ecc",
+      "description": "Recover a persisted trusted-local agent execution via OneNode::recover_agent_execution_in without re-running checks or duplicating irreversible side effects. Optionally settles pending broker journal ACKs from the canonical authority outcome. Absence or undecided observations never prove non-commit.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "idempotency_key": {
+              "type": "string",
+              "description": "Original durable printable ASCII idempotency key for correlation.",
+              "x-classification": "selector_position",
+              "maxLength": 256,
+              "pattern": "^[!-~]+$"
+            },
+            "journal_dir": {
+              "type": "string",
+              "description": "Private local directory containing the persisted execution envelope and broker journal.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "settle_ack": {
+              "type": "boolean",
+              "description": "When true, settles a pending canonical RefTxn ACK in the broker journal without re-running effects.",
+              "x-classification": "system_metadata"
+            },
+            "observed_at": {
+              "type": "integer",
+              "description": "Optional logical clock tick for reconciliation report.",
+              "x-classification": "system_metadata"
+            }
+          },
+          "required": ["idempotency_key", "journal_dir"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "frankengit_agent_situation": {
+      "title": "frankengit_agent_situation",
+      "description": "Collect a live 10-component generation-bound AgentSituationReceipt directly from OneNode::collect_agent_situation_in under explicit disclosure policy and launch-bound principal authorization. Requires trusted-local agent-context and source-read grants; read-only; fails closed on authority, ref, or incarnation mismatch.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reference": {
+              "type": "string",
+              "description": "Full visible native branch ref, such as refs/heads/main.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "disclosure_mode": {
+              "type": "string",
+              "description": "Explicit disclosure level: restricted, canonical-only (default), or authorized.",
+              "x-classification": "selector_position",
+              "maxLength": 32,
+              "pattern": "^(restricted|canonical-only|authorized)$"
+            },
+            "run_id": {
+              "type": "integer",
+              "description": "Optional positive IntentRun identifier bound to the situation receipt.",
+              "x-classification": "system_metadata"
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Optional exact authority-head snapshot token; mismatch fails closed.",
+              "x-classification": "selector_position",
+              "maxLength": 256
+            }
+          },
+          "required": ["reference"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_ambient_fs_read": {
       "title": "frankengit_ambient_fs_read",
       "description": "Ambient filesystem read outside admitted treefs workspaces is prohibited. Returns typed refusal.",

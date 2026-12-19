@@ -2,6 +2,7 @@
 //! are fixed at launch; repository text never selects an admission identity.
 mod agent;
 mod agent_context;
+mod agent_orchestrator;
 mod artifacts;
 mod candidate;
 mod check_evidence;
@@ -231,6 +232,17 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
     tools.extend(queues::tools(options.queues, options.writes.pulls()));
     if options.reads.agent_context() {
         tools.push(agent_context::tool());
+        if options.agent_token_file.is_none() {
+            if options.reads.source() {
+                tools.push(agent_orchestrator::situation_tool());
+            }
+            if options.writes.source() {
+                tools.push(agent_orchestrator::execute_tool());
+            }
+            if options.reads.outcomes() {
+                tools.push(agent_orchestrator::recover_tool());
+            }
+        }
     }
     if options.reads.artifacts() {
         tools.extend(artifacts::tools());
@@ -409,6 +421,10 @@ impl ReadTools for NodeTools {
                         | pull_labels::WRITE
                         | pull_labels::ADD
                 ))
+            || (self.options.reads.agent_context()
+                && self.options.writes.source()
+                && self.options.agent_token_file.is_none()
+                && name == agent_orchestrator::EXECUTE_ECC)
             || (self.options.writes.source() && source_writes::is_tool(name))
             || (self.options.writes.source() && tags::is_write(name))
             || (self.options.writes.default_branch() && name == default_branch::WRITE)
@@ -497,6 +513,27 @@ impl NodeTools {
         }
         if self.options.reads.agent_context() && name == agent_context::NAME {
             return agent_context::call(self, args);
+        }
+        if self.options.reads.agent_context()
+            && self.options.reads.source()
+            && self.options.agent_token_file.is_none()
+            && name == agent_orchestrator::SITUATION
+        {
+            return agent_orchestrator::call_situation(self, args);
+        }
+        if self.options.reads.agent_context()
+            && self.options.writes.source()
+            && self.options.agent_token_file.is_none()
+            && name == agent_orchestrator::EXECUTE_ECC
+        {
+            return agent_orchestrator::call_execute(self, args);
+        }
+        if self.options.reads.agent_context()
+            && self.options.reads.outcomes()
+            && self.options.agent_token_file.is_none()
+            && name == agent_orchestrator::RECOVER_ECC
+        {
+            return agent_orchestrator::call_recover(self, args);
         }
         if self.options.reads.artifacts() && artifacts::is_tool(name) {
             return artifacts::call(self, name, args);
