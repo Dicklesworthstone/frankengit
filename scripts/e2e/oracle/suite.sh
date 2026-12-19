@@ -6,7 +6,7 @@
 set -euo pipefail
 
 oracle_suite() {
-  local here repo suite root pin run base name file node digest
+  local here repo suite root pin run base name file node bun digest
   local -a command
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   repo=$(cd "$here/../../.." && pwd -P)
@@ -65,7 +65,7 @@ oracle_suite() {
     file=$CARGO_TARGET_DIR/release/fgit-benchmark
     [[ -n ${FG_BENCH_DRIVER_BINARY:-} || ! -x $file ]] || FG_BENCH_DRIVER_BINARY=$file
   fi
-  for name in FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
+  for name in FG_BIN OLD_FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
     [[ -n ${!name:-} ]] || continue
     file=$(realpath -ms -- "${!name}")
     if [[ -f $file && -x $file ]]; then
@@ -77,6 +77,19 @@ oracle_suite() {
   done
   if node=$(type -P node); then
     args+=(--ro-bind "$node" /run/bin/node)
+  fi
+  if bun=$(type -P bun); then
+    args+=(--ro-bind "$bun" /run/bin/bun)
+  fi
+  if [[ -L $repo/web/node_modules ]] && file=$(realpath -e -- "$repo/web/node_modules" 2>/dev/null); then
+    args+=(--ro-bind "$file" "$file")
+    if [[ -f $(dirname "$file")/package.json ]]; then
+      args+=(--ro-bind "$(dirname "$file")/package.json" "$(dirname "$file")/package.json")
+      args+=(--setenv FRANKENGIT_WEB_HOME "$(dirname "$(dirname "$file")")")
+    fi
+  fi
+  if [[ -L $repo/web/out ]] && file=$(realpath -e -- "$repo/web/out" 2>/dev/null); then
+    args+=(--ro-bind "$file" "$file")
   fi
   # Some helpers clear GIT_* when constructing a clean client environment.
   # Restore the oracle's configure prefix inside the namespace so even

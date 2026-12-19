@@ -852,7 +852,78 @@ async function main() {
     const missingRespB = await rawGet(workerB.port, "/forge/absent/");
     assert.deepEqual(verifyIndistinguishableRefusal({ staleTokenResp, missingRespB }, 404), { ok: true });
 
+    // 5b. Live repeated unsafe redirects refused before contact (sentinel target hit count MUST stay 0!).
+    let forbiddenTargetHits = 0;
+    const forbiddenTarget = http.createServer((_req, res) => {
+      forbiddenTargetHits++;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("forbidden-redirect-target");
+    });
+    await new Promise<void>((resolve) => forbiddenTarget.listen(0, "127.0.0.1", () => resolve()));
+    stops.push(() => new Promise<void>((resolve) => forbiddenTarget.close(() => resolve())));
+    const forbiddenPort = (forbiddenTarget.address() as net.AddressInfo).port;
+
+    let redirectStep = 0;
+    const redirectOrigin = http.createServer((_req, res) => {
+      redirectStep++;
+      const status = redirectStep === 1 ? 302 : 301;
+      res.writeHead(status, { location: `http://127.0.0.1:${forbiddenPort}/secret-target-${redirectStep}` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirectOrigin.listen(0, "127.0.0.1", () => resolve()));
+    stops.push(() => new Promise<void>((resolve) => redirectOrigin.close(() => resolve())));
+    const redirectPort = (redirectOrigin.address() as net.AddressInfo).port;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const redirObs = await probePublishedPage(
+        `http://127.0.0.1:${redirectPort}/forge/alpha/`,
+        { expectedPath: "/forge/alpha/", expectedRouteMarker: 'href="/forge/alpha/"' },
+        { counters },
+      );
+      assert.equal(redirObs.ok, false, "unsafe redirect must be refused");
+      assert.equal(redirObs.reason, "unsafe_redirect", `expected unsafe_redirect, got ${redirObs.reason}`);
+    }
+    assert.equal(forbiddenTargetHits, 0, "unsafe redirect target must never be contacted");
+    assert.ok(counters.redirectRefusals >= 2 && counters.byReason.unsafe_redirect >= 2, "expected >= 2 redirect refusals");
+
+    const fileDigest = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+    const clientAndExecutableDigests = {
+      fg_sha256: FG_SHA256,
+      old_fg_sha256: OLD_FG_SHA256 || null,
+      bun_sha256: fileDigest(process.execPath),
+      generate_ts_sha256: fileDigest(join(REPO_ROOT, "web/src/viewer/generate.ts")),
+      worker_js_sha256: fileDigest(join(REPO_ROOT, "web/worker.js")),
+      recovery_probe_ts_sha256: fileDigest(join(REPO_ROOT, "web/src/viewer/recovery_probe.ts")),
+    };
+    const supportedCombinations = [
+      {
+        server: "candidate_new_fg",
+        generator: "candidate_new_generate_ts",
+        admitted_by_policy: true,
+        observed_outcome: "admitted_and_verified",
+      },
+      {
+        server: OLD_FG_BIN && existsSync(OLD_FG_BIN) ? "historical_pre_visibility_fg" : "documented_legacy_405_profile",
+        generator: "candidate_new_generate_ts",
+        admitted_by_policy: false,
+        observed_outcome: "refused_fail_closed_empty_and_cached_no_fallback",
+      },
+      {
+        server: "candidate_new_fg",
+        generator: "pre_visibility_legacy_generator",
+        admitted_by_policy: false,
+        observed_outcome: "unsupported_for_private_edge_policy_requires_visibility_contract",
+      },
+      {
+        server: "historical_pre_visibility_fg",
+        generator: "pre_visibility_legacy_generator",
+        admitted_by_policy: false,
+        observed_outcome: "retired_pre_visibility_pair_never_admitted_on_private_edge",
+      },
+    ];
+
     facts.credential_rotation_and_verified_recovery = true;
+    facts.repeated_unsafe_redirects_refused_before_contact = true;
     facts.elapsed_downtime_ms = elapsedDowntimeMs;
     facts.one_successful_retry = true;
     facts.rev1_sha = rev1Sha;
@@ -862,6 +933,8 @@ async function main() {
     facts.recovered_age_ms = rev2Probe.ageMs;
     facts.fg_sha256 = FG_SHA256;
     facts.old_fg_sha256 = OLD_FG_SHA256 || null;
+    facts.client_and_executable_digests = clientAndExecutableDigests;
+    facts.supported_combinations = supportedCombinations;
     facts.refusal_phases = refusalPhases;
     facts.counters = counters;
 
@@ -941,6 +1014,8 @@ if [ -f "$SUMMARY_JSON" ]; then
     "credential rotation, permission restore, restart, and one retry recover verified new digest and age"
   fge_assert_eq FPR-017 true "$(read_fact zero_secret_or_canary_leak)" \
     "zero raw tokens or private canaries appear in recovery_events.ndjson or summary.json"
+  fge_assert_eq FPR-018 true "$(read_fact repeated_unsafe_redirects_refused_before_contact)" \
+    "repeated unsafe redirects refused before contacting redirect target with exact client/executable digests recorded"
 fi
 
 [ -f "$EVENTS_NDJSON" ] && fge_artifact "$EVENTS_NDJSON" ndjson
