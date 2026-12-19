@@ -616,11 +616,13 @@ def run_format_case(
 
     # Phase 0: Export Snapshot B_basis BEFORE the held-reply issue mutation!
     basis_archive, basis_approval, identity, basis_gen = export_signed("basis", exports)
+    basis_archive_sha256 = file_sha256(basis_archive)
     basis_size = basis_archive.stat().st_size
     basis_canonical = canonical_issue(repository, "1")
     policy = [*identity, "--minimum-head-generation", str(basis_gen), "--trust-key", public_key]
     independent_approval = home / "independent-basis.approval"
     independent_approval.write_bytes(basis_approval.read_bytes())
+    basis_approval_sha256 = file_sha256(independent_approval)
     witness = home / "witness"
     operator("repository_backup_witness.mjs", ["init", witness, *policy])
 
@@ -1169,6 +1171,151 @@ def run_format_case(
             )
             timings["denied_grant_and_unresolved"] = int((time.monotonic() - t0) * 1000)
 
+            # Contention retry: two concurrent mutations compete for expected-version 4;
+            # retain the contending loser's first failure separately, then retry cleanly on version 5.
+            t0 = time.monotonic()
+            cont_rec_a = records_dir / "contention-a.json"
+            cont_rec_b = records_dir / "contention-b.json"
+            cont_marker_a = f"contention-branch-a-{fmt}"
+            cont_marker_b = f"contention-branch-b-{fmt}"
+            cont_env = {k: v for k, v in os.environ.items() if k != "FG_NATIVE_BIN"}
+
+            def _spawn_contention(marker: str, rec: Path) -> subprocess.Popen[str]:
+                return subprocess.Popen(
+                    [
+                        str(c.node),
+                        str(forge_script),
+                        "comment",
+                        *base_conn,
+                        "--number",
+                        "1",
+                        "--expected-version",
+                        "4",
+                        "--body",
+                        marker,
+                        "--record",
+                        str(rec),
+                    ],
+                    cwd=str(ROOT),
+                    env=cont_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+            proc_a = _spawn_contention(cont_marker_a, cont_rec_a)
+            proc_b = _spawn_contention(cont_marker_b, cont_rec_b)
+            out_a, err_a = proc_a.communicate(timeout=20)
+            out_b, err_b = proc_b.communicate(timeout=20)
+            cont_elapsed_ms = int((time.monotonic() - t0) * 1000)
+            parsed_a = json.loads(out_a) if out_a.strip() else {}
+            parsed_b = json.loads(out_b) if out_b.strip() else {}
+            cont_attempts = [
+                {
+                    "label": "a",
+                    "marker": cont_marker_a,
+                    "record": cont_rec_a,
+                    "exit_code": proc_a.returncode,
+                    "reply": parsed_a,
+                    "stderr_len": len(err_a),
+                },
+                {
+                    "label": "b",
+                    "marker": cont_marker_b,
+                    "record": cont_rec_b,
+                    "exit_code": proc_b.returncode,
+                    "reply": parsed_b,
+                    "stderr_len": len(err_b),
+                },
+            ]
+            winners = [
+                item
+                for item in cont_attempts
+                if item["exit_code"] == 0
+                and item["reply"].get("state") == "terminal_observed"
+                and (item["reply"].get("result") or {}).get("outcome") == "committed"
+            ]
+            losers = [item for item in cont_attempts if item not in winners]
+            require(
+                len(winners) == 1 and len(losers) == 1,
+                f"{fmt}: expected 1 contention winner and 1 loser, got winners={len(winners)} losers={len(losers)}: a=({proc_a.returncode}, {parsed_a}) b=({proc_b.returncode}, {parsed_b})",
+            )
+            cont_winner = winners[0]
+            cont_loser = losers[0]
+            cont_winner_tx = _extract_tx_id(cont_winner["reply"]) or ""
+            require(bool(cont_winner_tx), f"{fmt}: missing tx_id on contention winner")
+            loser_record_sha256 = file_sha256(cont_loser["record"]) if cont_loser["record"].is_file() else None
+            # Retain first failure separately before retrying the contending intent at refreshed version 5.
+            cont_first_failure = {
+                "attempt": 1,
+                "label": cont_loser["label"],
+                "exit_code": cont_loser["exit_code"],
+                "state": cont_loser["reply"].get("state"),
+                "outcome": (cont_loser["reply"].get("result") or {}).get("outcome"),
+                "http_status": cont_loser["reply"].get("http_status"),
+                "code": cont_loser["reply"].get("code") or (cont_loser["reply"].get("result") or {}).get("refusal_code"),
+                "record_sha256": loser_record_sha256,
+                "elapsed_ms": cont_elapsed_ms,
+            }
+            t_retry = time.monotonic()
+            cont_retry_rec = records_dir / "contention-retry.json"
+            cont_retry_res = forge_cmd(
+                "comment",
+                [
+                    "--number",
+                    "1",
+                    "--expected-version",
+                    "5",
+                    "--body",
+                    cont_loser["marker"],
+                    "--record",
+                    str(cont_retry_rec),
+                ],
+                expected=0,
+            )
+            cont_retry_ms = int((time.monotonic() - t_retry) * 1000)
+            cont_retry_tx = _extract_tx_id(cont_retry_res) or ""
+            after_cont = canonical_issue(repository, "1")
+            after_cont_json = json.dumps(after_cont["events"])
+            both_present_once = (
+                after_cont["issue"]["version"] == 6
+                and after_cont_json.count(cont_marker_a) == 1
+                and after_cont_json.count(cont_marker_b) == 1
+            )
+            require(
+                cont_retry_res.get("state") == "terminal_observed"
+                and (cont_retry_res.get("result") or {}).get("outcome") == "committed"
+                and bool(cont_retry_tx)
+                and cont_retry_tx != cont_winner_tx
+                and both_present_once,
+                f"{fmt}: separate contention retry failed or duplicated event: {cont_retry_res}",
+            )
+            if cont_loser["record"].is_file() and loser_record_sha256 is not None:
+                require(
+                    file_sha256(cont_loser["record"]) == loser_record_sha256,
+                    f"{fmt}: contention retry mutated retained first-failure record",
+                )
+            contention_retry_summary = {
+                "first_failure": cont_first_failure,
+                "retry_result": {
+                    "attempt": 2,
+                    "exit_code": 0,
+                    "state": cont_retry_res.get("state"),
+                    "outcome": (cont_retry_res.get("result") or {}).get("outcome"),
+                    "tx_id": cont_retry_tx,
+                    "record_sha256": file_sha256(cont_retry_rec),
+                    "elapsed_ms": cont_retry_ms,
+                },
+                "winner_tx_id": cont_winner_tx,
+                "retry_tx_id": cont_retry_tx,
+                "winner_and_retry_distinct": cont_winner_tx != cont_retry_tx,
+                "canonical_issue_version": after_cont["issue"]["version"],
+                "canonical_both_comments_present_once": both_present_once,
+                "first_failure_retained_separately_and_retry_committed": True,
+            }
+            timings["contention_retry"] = cont_elapsed_ms + cont_retry_ms
+
             # Backup missing-root refusal: missing approval file refuses explicitly with zero partial destination!
             missing_approval = home / "does-not-exist.approval"
             dest_missing = home / "restored-missing-root"
@@ -1280,8 +1427,66 @@ def run_format_case(
     require(post_contains_recovered, f"{fmt}: post-recovery restore did not match final canonical state")
     timings["post_recovery_backup_verify"] = int((time.monotonic() - t0) * 1000)
 
+    post_archive_sha256 = file_sha256(post_archive)
+    post_approval_sha256 = file_sha256(post_approval)
+    retained_first_failures = {
+        "held_issue_initial_uncertain": {
+            "attempt": 1,
+            "exit_code": 2,
+            "state": held_err.get("state"),
+            "absence_proves_non_commit": False,
+            "elapsed_ms": timings["held_issue_admission"],
+        },
+        "backup_acquisition_first_failure": {
+            "attempt": 1,
+            "exit_code": 1,
+            "phase": acq_err.get("recovery", {}).get("phase"),
+            "code": acq_err.get("code"),
+            "partial_destination_exists": dest_acq.exists(),
+            "leaked_children": 0,
+            "elapsed_ms": timings["backup_acquisition_interrupt"],
+        },
+        "backup_native_verify_first_failure": {
+            "attempt": 1,
+            "interrupted": nat_interrupt["interrupted"],
+            "phase": nat_interrupt["phase"],
+            "partial_destination_exists": dest_nat.exists(),
+            "leaked_children": nat_interrupt["leaked_children"],
+            "elapsed_ms": timings["backup_native_interrupt"],
+        },
+        "denied_grant_first_failure": {
+            "attempt": 1,
+            "exit_code": 2,
+            "state": denied.get("state"),
+            "http_status": denied.get("http_status"),
+        },
+    }
+    input_and_artifact_digests = {
+        "issue_cli_sha256": file_sha256(forge_script),
+        "backup_cli_sha256": file_sha256(ROOT / "scripts" / "recover_repository_backup.mjs"),
+        "basis_archive_sha256": basis_archive_sha256,
+        "basis_approval_sha256": basis_approval_sha256,
+        "post_archive_sha256": post_archive_sha256,
+        "post_approval_sha256": post_approval_sha256,
+        "held_record_sha256": hashlib.sha256(held_record_bytes).hexdigest(),
+        "grant_record_sha256": file_sha256(grant_rec),
+    }
+    counters = {
+        "proxy_get_count": proxy.get_count,
+        "proxy_post_count": proxy.post_count,
+        "admitted_post_count": len(proxy.admitted_posts),
+        "drains_verified": len(drains),
+        "retained_first_failures_count": len(retained_first_failures),
+        "contention_first_failures": 1,
+        "contention_retries_committed": 1,
+    }
+
     return {
         "binary_sha256": fg_sha,
+        "input_and_artifact_digests": input_and_artifact_digests,
+        "counters": counters,
+        "retained_first_failures": retained_first_failures,
+        "contention_retry": contention_retry_summary,
         "held_issue_recovery": {
             "idempotency_key": orig_key,
             "recovered_idempotency_key": orig_key,

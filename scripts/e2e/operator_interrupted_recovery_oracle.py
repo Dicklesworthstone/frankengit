@@ -244,6 +244,83 @@ def verify_interrupted_recovery_bundle(
         elif any(not isinstance(v, (int, float)) or v < 0 for v in timings.values()):
             errors.append(f"{fmt}: invalid negative/non-numeric phase_timings_ms")
 
+        # 3f. Input & artifact SHA-256 digests + execution counters.
+        digests = rec.get("input_and_artifact_digests")
+        required_digests = (
+            "issue_cli_sha256",
+            "backup_cli_sha256",
+            "basis_archive_sha256",
+            "basis_approval_sha256",
+            "post_archive_sha256",
+            "post_approval_sha256",
+            "held_record_sha256",
+            "grant_record_sha256",
+        )
+        if not isinstance(digests, dict):
+            errors.append(f"{fmt}: missing input_and_artifact_digests")
+        else:
+            for dk in required_digests:
+                val = digests.get(dk)
+                if not isinstance(val, str) or len(val) != 64 or any(ch not in "0123456789abcdef" for ch in val):
+                    errors.append(f"{fmt}: invalid or missing artifact digest {dk}={val!r}")
+
+        counters = rec.get("counters")
+        required_counters = (
+            "proxy_get_count",
+            "proxy_post_count",
+            "admitted_post_count",
+            "drains_verified",
+            "retained_first_failures_count",
+            "contention_first_failures",
+            "contention_retries_committed",
+        )
+        if not isinstance(counters, dict):
+            errors.append(f"{fmt}: missing counters")
+        else:
+            for ck in required_counters:
+                val = counters.get(ck)
+                if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                    errors.append(f"{fmt}: invalid counter {ck}={val!r}")
+            if isinstance(drains, list) and counters.get("drains_verified") != len(drains):
+                errors.append(
+                    f"{fmt}: counter mismatch drains_verified={counters.get('drains_verified')!r} != {len(drains)}"
+                )
+
+        # 3g. Retained first failures and separate contention retry.
+        retained_ff = rec.get("retained_first_failures")
+        required_ff = (
+            "held_issue_initial_uncertain",
+            "backup_acquisition_first_failure",
+            "backup_native_verify_first_failure",
+            "denied_grant_first_failure",
+        )
+        if not isinstance(retained_ff, dict):
+            errors.append(f"{fmt}: missing retained_first_failures")
+        else:
+            for fk in required_ff:
+                entry = retained_ff.get(fk)
+                if not isinstance(entry, dict) or entry.get("attempt") != 1:
+                    errors.append(f"{fmt}: dropped or malformed retained first failure {fk}={entry!r}")
+
+        cont = rec.get("contention_retry")
+        if not isinstance(cont, dict):
+            errors.append(f"{fmt}: missing contention_retry section")
+        else:
+            ff = cont.get("first_failure")
+            rr = cont.get("retry_result")
+            if not isinstance(ff, dict) or ff.get("attempt") != 1 or ff.get("exit_code") == 0:
+                errors.append(f"{fmt}: contention first failure missing or collapsed: {ff!r}")
+            if not isinstance(rr, dict) or rr.get("attempt") != 2 or rr.get("exit_code") != 0 or rr.get("outcome") != "committed":
+                errors.append(f"{fmt}: contention separate retry did not commit cleanly: {rr!r}")
+            w_tx = cont.get("winner_tx_id")
+            r_tx = cont.get("retry_tx_id")
+            if not w_tx or not r_tx or w_tx == r_tx or cont.get("winner_and_retry_distinct") is not True:
+                errors.append(f"{fmt}: contention winner and retry collapsed onto same tx: winner={w_tx!r}, retry={r_tx!r}")
+            if cont.get("canonical_both_comments_present_once") is not True:
+                errors.append(f"{fmt}: contention canonical readback missing or duplicated comments")
+            if cont.get("first_failure_retained_separately_and_retry_committed") is not True:
+                errors.append(f"{fmt}: contention retry flag not confirmed")
+
     # 4. Complete operator discovery parity & interrupted discovery drain.
     disc = fixture.get("operator_discovery") if isinstance(fixture, dict) else None
     if not isinstance(disc, dict):

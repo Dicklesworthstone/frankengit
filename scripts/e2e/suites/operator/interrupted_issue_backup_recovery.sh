@@ -118,6 +118,8 @@ for fmt in sha1 sha256; do
     "$fmt: backup native verification interruption failed closed with zero leaked children"
   fge_assert_eq "ARJI-$fmt-012" true "$(check_field "live_admission_and_native_evidence.formats.$fmt.controls.stale_key_body_refused_preserving_decision")" \
     "$fmt: stale key body refused while preserving original single decision"
+  fge_assert_eq "ARJI-$fmt-014" true "$(check_field "live_admission_and_native_evidence.formats.$fmt.contention_retry.first_failure_retained_separately_and_retry_committed")" \
+    "$fmt: contention first failure retained separately and refreshed retry committed once"
 done
 
 fge_assert_eq ARJI-013 true "$(check_field "fixture_and_unit_evidence.operator_discovery.clean_profile_ok")" \

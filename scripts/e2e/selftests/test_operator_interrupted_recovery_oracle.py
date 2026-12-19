@@ -24,6 +24,41 @@ class InterruptedRecoveryOracleTests(unittest.TestCase):
     def _clean_format(self, fmt: str) -> dict:
         return {
             "binary_sha256": self.FG_SHA,
+            "input_and_artifact_digests": {
+                "issue_cli_sha256": "1" * 64,
+                "backup_cli_sha256": "2" * 64,
+                "basis_archive_sha256": "3" * 64,
+                "basis_approval_sha256": "4" * 64,
+                "post_archive_sha256": "5" * 64,
+                "post_approval_sha256": "6" * 64,
+                "held_record_sha256": "7" * 64,
+                "grant_record_sha256": "8" * 64,
+            },
+            "counters": {
+                "proxy_get_count": 6,
+                "proxy_post_count": 5,
+                "admitted_post_count": 4,
+                "drains_verified": 4,
+                "retained_first_failures_count": 4,
+                "contention_first_failures": 1,
+                "contention_retries_committed": 1,
+            },
+            "retained_first_failures": {
+                "held_issue_initial_uncertain": {"attempt": 1, "exit_code": 2, "state": "submitted_unknown"},
+                "backup_acquisition_first_failure": {"attempt": 1, "exit_code": 1, "phase": "acquiring"},
+                "backup_native_verify_first_failure": {"attempt": 1, "interrupted": True, "phase": "native"},
+                "denied_grant_first_failure": {"attempt": 1, "exit_code": 2, "http_status": 403},
+            },
+            "contention_retry": {
+                "first_failure": {"attempt": 1, "label": "b", "exit_code": 2, "http_status": 409},
+                "retry_result": {"attempt": 2, "exit_code": 0, "state": "terminal_observed", "outcome": "committed", "tx_id": f"tx-{fmt}-retry"},
+                "winner_tx_id": f"tx-{fmt}-winner",
+                "retry_tx_id": f"tx-{fmt}-retry",
+                "winner_and_retry_distinct": True,
+                "canonical_issue_version": 6,
+                "canonical_both_comments_present_once": True,
+                "first_failure_retained_separately_and_retry_committed": True,
+            },
             "held_issue_recovery": {
                 "idempotency_key": f"key-{fmt}-001",
                 "recovered_idempotency_key": f"key-{fmt}-001",
@@ -196,6 +231,35 @@ class InterruptedRecoveryOracleTests(unittest.TestCase):
         b2["leaked_note"] = "CANARY_SECRET_999"
         errs2 = self._verify(b2, forbidden_secrets=["CANARY_SECRET_999"])
         self.assertTrue(any("secret/canary leakage" in e for e in errs2), errs2)
+
+    def test_dropped_first_failure_or_contention_collapse_refused(self) -> None:
+        b = self._clean_bundle()
+        del b["live_admission_and_native_evidence"]["formats"]["sha1"]["retained_first_failures"]["denied_grant_first_failure"]
+        errs = self._verify(b)
+        self.assertTrue(any("retained first failure" in e for e in errs), errs)
+
+        b2 = self._clean_bundle()
+        cont = b2["live_admission_and_native_evidence"]["formats"]["sha256"]["contention_retry"]
+        cont["first_failure"]["exit_code"] = 0
+        errs2 = self._verify(b2)
+        self.assertTrue(any("contention first failure" in e for e in errs2), errs2)
+
+        b3 = self._clean_bundle()
+        cont3 = b3["live_admission_and_native_evidence"]["formats"]["sha1"]["contention_retry"]
+        cont3["retry_tx_id"] = cont3["winner_tx_id"]
+        errs3 = self._verify(b3)
+        self.assertTrue(any("same tx" in e for e in errs3), errs3)
+
+    def test_missing_or_malformed_artifact_digests_and_counters_refused(self) -> None:
+        b = self._clean_bundle()
+        b["live_admission_and_native_evidence"]["formats"]["sha1"]["input_and_artifact_digests"]["basis_archive_sha256"] = "not-a-sha256"
+        errs = self._verify(b)
+        self.assertTrue(any("artifact digest" in e for e in errs), errs)
+
+        b2 = self._clean_bundle()
+        b2["live_admission_and_native_evidence"]["formats"]["sha256"]["counters"]["drains_verified"] = 99
+        errs2 = self._verify(b2)
+        self.assertTrue(any("counter mismatch" in e for e in errs2), errs2)
 
 
 if __name__ == "__main__":
