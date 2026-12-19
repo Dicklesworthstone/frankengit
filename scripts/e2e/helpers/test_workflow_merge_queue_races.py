@@ -23,6 +23,7 @@ def _clean_report() -> dict[str, object]:
         "queue_final_version": 12,
         "reply_loss_recovered": True,
         "key_reuse_refused": True,
+        "key_reuse_error": "IdempotencyKeyReuse",
         "direct_bypass_refused": True,
         "landed_transactions": [
             {"pr": 7, "tx_id": "tx1", "decision_sequence": 10},
@@ -97,6 +98,11 @@ class TestMergeQueueRaceOracle(unittest.TestCase):
                 case = _clean_report()
                 case["formats"]["sha256"]["refused_landings"][-1][field] = value
                 self.assertTrue(wmqr.evaluate_race_report(case))
+
+    def test_bundle_failure_is_not_key_reuse_evidence(self) -> None:
+        report = _clean_report()
+        report["formats"]["sha1"]["key_reuse_error"] = "InvalidWorkspaceCandidate"
+        self.assertIn("reply_loss_check_failed:sha1", wmqr.evaluate_race_report(report))
 
     def test_clean_report_passes_and_planted_regressions_fail_closed(self) -> None:
         clean = _clean_report()

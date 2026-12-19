@@ -70,6 +70,20 @@ class Campaign:
         if self.incarnation is not None:
             require(report["repository_incarnation"] == self.incarnation, "queue incarnation")
 
+    def verify_original_outcome(self, key, expected, receipt):
+        outcome = document(self.run([
+            "outcome", self.node, TENANT, REPOSITORY, "--trusted-local", "--object-format", self.algorithm,
+            "--principal", PRINCIPAL, "--idempotency-key", key,
+        ], expected))
+        decision = outcome["decision"]
+        record = "repository_commit_id" if receipt["committed"] else "refusal_record_id"
+        require(outcome["transaction"]["tx_id"] == receipt["tx_id"]
+                and outcome["request_reexecuted"] is False
+                and decision["kind"] == receipt["outcome"]
+                and decision["decision_sequence"] == receipt["decision_sequence"]
+                and decision[record] == receipt[record]
+                and decision.get("code") == receipt["refusal_code"], "original queue outcome changed")
+
     def mutation_args(self, action, queue, version, key, extra):
         return self.queue_args(action, queue, "--principal", PRINCIPAL,
                                "--idempotency-key", key, "--expected-version", version,
@@ -374,21 +388,25 @@ def landing_campaign(binary, root, algorithm):
             stale_refresh, "refresh refusal changed after later landing or policy replacement")
     changed_refresh = list(refresh_flags)
     changed_refresh[changed_refresh.index("--title") + 1] = "A new intention under an old key"
-    c.run(c.mutation_args("refresh", 1, 5, "refresh-survivor-target", changed_refresh), 2)
+    changed = c.run(c.mutation_args("refresh", 1, 5, "refresh-survivor-target", changed_refresh), 2)
+    reuse = b"idempotency key already bound to a different canonical request"
+    require(reuse in changed.stderr, "altered refresh did not reach the key binding")
     changed_candidate = list(candidate_flags)
     changed_candidate[changed_candidate.index("--expected-commit") + 1] = f["candidate"]
-    c.run(c.mutation_args("land-candidate", 1, 5, "land-divergent", changed_candidate), 2)
-    c.run(c.mutation_args("land", 1, 3, "land-first",
-                         landing_flags(7, 2, SOURCE, first, f["target"], next_epoch)), 2)
+    mismatch = c.run(c.mutation_args("land-candidate", 1, 5, "land-divergent", changed_candidate), 2)
+    require(b"bundle tip differs from the reviewed candidate commit" in mismatch.stderr,
+            "mismatched bundle bypassed the candidate guard")
+    # Keep the reviewed candidate intact so the request can reach sealing.
+    changed = c.run(c.mutation_args("land-candidate", 1, 4, "land-divergent", candidate_flags), 2)
+    require(b"IdempotencyKeyReuse" in changed.stderr, "changed queue version missed the key binding")
+    changed = c.run(c.mutation_args("land", 1, 3, "land-first",
+                                   landing_flags(7, 2, SOURCE, first, f["target"], next_epoch)), 2)
+    require(reuse in changed.stderr, "changed policy epoch missed the key binding")
     for key, expected, receipt in [("land-first", 0, landed), ("stale-queue", 3, stale),
                                    ("land-divergent", 0, candidate_landed),
                                    ("refresh-survivor-target", 0, refreshed),
                                    ("refresh-stale-queue", 3, stale_refresh)]:
-        outcome = document(c.run([
-            "outcome", c.node, TENANT, REPOSITORY, "--trusted-local", "--object-format", algorithm,
-            "--principal", PRINCIPAL, "--idempotency-key", key,
-        ], expected))
-        require(outcome["transaction"]["tx_id"] == receipt["tx_id"], "landing recovery transaction identity")
+        c.verify_original_outcome(key, expected, receipt)
     require(c.show(1) == latest and c.run(refs_args).stdout == refs_after,
             "landing retry or key reuse changed current queue/refs")
     require(show_pull(7)["pull_request"] == merged["pull_request"], "landing retry rewrote merged PR")
@@ -477,11 +495,7 @@ def campaign(binary, root, algorithm):
     require(c.mutate("enqueue", 1, 0, "first", first_flags) == first, "post-dequeue exact retry")
     require(c.show(1) == empty, "historical retry revived removed entry")
     for key, expected, receipt in [("first", 0, first), ("stale", 3, stale)]:
-        outcome = document(c.run([
-            "outcome", c.node, TENANT, REPOSITORY, "--trusted-local", "--object-format", algorithm,
-            "--principal", PRINCIPAL, "--idempotency-key", key,
-        ], expected))
-        require(outcome["transaction"]["tx_id"] == receipt["tx_id"], "recovery transaction identity")
+        c.verify_original_outcome(key, expected, receipt)
     require(c.run(refs_args).stdout == refs_before, "queue management altered Git refs")
 
     # A separately admitted target move invalidates the old queue candidate;

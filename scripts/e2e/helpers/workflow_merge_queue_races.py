@@ -402,7 +402,12 @@ class FgDriver:
             require(rows[-1]["committed_check_decisions"] == 0, "unexpected early publication")
             before_publish()
             resumed, rows = observe(publish)
-            require(resumed["state"] == "previously_settled", "publication reran CI")
+            require(
+                resumed["state"] == "previously_settled" and resumed["dispatch"] is None
+                and resumed["event"]["event_id"] == event["event_id"]
+                and resumed["event"]["dispatch_id"] == event["dispatch_id"],
+                "publication did not resume the original settled execution",
+            )
         plan, = [row for row in rows if row["type"] == "workflow_check_set"]
         decision, = [row for row in rows if row["type"] == "workflow_check_set_decision"]
         check, = plan["checks"]
@@ -1000,21 +1005,32 @@ def run_format_campaign(
             out_doc["transaction"]["tx_id"] == orig["tx_id"]
             and out_doc["decision"]["decision_sequence"] == orig["decision_sequence"]
             and out_doc["decision"]["kind"] == orig["outcome"]
+            and out_doc["decision"].get("code") == orig["refusal_code"]
+            and out_doc["decision"].get("repository_commit_id") == orig["repository_commit_id"]
+            and out_doc["decision"].get("refusal_record_id") == orig["refusal_record_id"]
             and out_doc["request_reexecuted"] is False,
             f"outcome mismatch for {key}",
         )
 
-    # Reusing committed key with altered expected-commit MUST fail closed (exit 2).
-    altered_flags = list(land9_flags)
-    altered_flags[altered_flags.index("--expected-commit") + 1] = c9_on_t0
-    d.run(
-        d.queue_base("land-candidate", 1)
-        + [
-            "--principal", OWNER, "--idempotency-key", "land-pr9-fresh",
-            "--expected-version", 6, "--target-ref", TARGET, *altered_flags,
-        ],
-        expected=2,
-    )
+    # The bundle guard and the seal both exit 2. Exercise each one independently.
+    retry_args = d.queue_base("land-candidate") + [
+        "--principal", OWNER, "--idempotency-key", "land-pr9-fresh",
+        "--expected-version", 6, "--target-ref", TARGET, *land9_flags,
+    ]
+    mismatched = retry_args.copy()
+    mismatched[mismatched.index("--expected-commit") + 1] = c9_on_t0
+    mismatch = d.run(mismatched, expected=2)
+    require(b"bundle tip differs from the reviewed candidate commit" in mismatch.stderr,
+            f"unexpected bundle rejection: {mismatch.stderr!r}")
+
+    # Only the version changes. This valid bundle must reach key binding, even
+    # though the original landing is now historical.
+    retry_args[retry_args.index("--expected-version") + 1] = 8
+    changed = d.run(retry_args, expected=2)
+    reuse = re.search(rb"\bIdempotencyKeyReuse\b", changed.stderr)
+    require(reuse is not None, f"expected a key conflict: {changed.stderr!r}")
+    require(d.queue_mutate("land-candidate", 6, "land-pr9-fresh", land9_flags) == land9,
+            "changed request displaced the original landing")
     require(d.queue_show(1) == final_queue, "reply-loss/key-reuse altered queue state!")
     require(d.refs_map()[TARGET] == t3, "reply-loss/key-reuse altered target ref!")
 
@@ -1058,7 +1074,8 @@ def run_format_campaign(
         "workflow_checks": checks,
         "landed_transactions": landed,
         "reply_loss_recovered": True,
-        "key_reuse_refused": True,
+        "key_reuse_refused": reuse is not None,
+        "key_reuse_error": reuse.group().decode("ascii") if reuse else None,
         "direct_bypass_refused": True,
         "export_oracle": export_check,
     }
@@ -1139,6 +1156,7 @@ def evaluate_race_report(report: dict[str, Any]) -> list[str]:
         if type(wasted) is not int or wasted != 2:
             errors.append(f"invalidation_not_exercised:{fmt}")
         if (row.get("reply_loss_recovered") is not True or row.get("key_reuse_refused") is not True
+                or row.get("key_reuse_error") != "IdempotencyKeyReuse"
                 or row.get("queue_final_version") != 12):
             errors.append(f"reply_loss_check_failed:{fmt}")
         if row.get("direct_bypass_refused") is not True:
