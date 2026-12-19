@@ -709,10 +709,12 @@ dependencies = [
  "fgit-codec",
  "fgit-crypto",
  "fgit-deflate",
+ "fgit-evidence",
  "fgit-git-object",
  "fgit-object-fabric",
  "fgit-pack",
  "fgit-runtime",
+ "fgit-statistics",
  "fgit-types",
  "fsqlite-types",
 ]

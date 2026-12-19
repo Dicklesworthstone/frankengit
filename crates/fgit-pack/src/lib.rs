@@ -9,6 +9,7 @@ pub mod binary_patch;
 mod bitmap;
 mod bundle;
 mod bundle_uri;
+mod celf_bitmap;
 mod commit_graph;
 mod delta;
 mod fst_table;
@@ -22,6 +23,7 @@ mod reader;
 mod roaring;
 mod scan;
 mod stream;
+mod surf_filter;
 mod verify;
 mod writer;
 
@@ -37,6 +39,13 @@ pub use bundle_uri::{
     BundleUriCompleteness, BundleUriEntry, BundleUriLimits, BundleUriListReceipt, BundleUriListV1,
     BundleUriProfile, BundleUriReadLimits, BundleUriRefusal, BundleUriVerification,
     QuarantinedBundleUriEntry, QuarantinedBundleUriListV1,
+};
+pub use celf_bitmap::{
+    BitmapSelectionPolicy, CELF_CERT_SCHEMA, CelfCommitNode, CelfQueryTip, CelfRefusal,
+    EffectiveSelectionMode, KNAPSACK_CELF_GUARANTEE_PPM, MAX_CELF_COMMITS, MAX_CELF_EVAL_BUDGET,
+    SelectedBitmapCommit, SubmodularMarginalGainCertificate, UNIFORM_CELF_GUARANTEE_PPM,
+    build_celf_nodes_from_commit_graph, evaluate_walk_avoidance_objective,
+    select_bitmap_commits_celf,
 };
 pub use commit_graph::{
     CommitGraphCompleteness, CommitGraphInput, CommitGraphLimits, CommitGraphProfile,
@@ -95,6 +104,10 @@ pub use stream::{
     StreamPackError, StreamPackEvent, StreamPackReceipt, read_streamed_pack,
     read_streamed_pack_chunks,
 };
+pub use surf_filter::{
+    MAX_SURF_BYTES, MAX_SURF_KEY_BYTES, MAX_SURF_KEYS, SURF_MAGIC, SURF_VERSION, SurfRangeFilter,
+    SurfRefusal, point_lookup_with_exact_fallback, range_exists_with_exact_fallback,
+};
 pub use verify::{
     NativeChecksumVerifier, object_type_from_base_entry, verify_base_entry, verify_native_object,
     verify_native_object_structure, verify_native_object_structure_with_detector,
@@ -105,10 +118,9 @@ pub use writer::{
     DeltaSearch, DeltaWorkBudget, DeterministicPackEncoder, IndexedDeltaBase,
     MAX_THIN_BASES_PER_TARGET, MAX_WINNOWED_INDEX_BYTES, MaterializedPack, MemoizedPackEncoder,
     PackArtifactSink, PackCacheStats, PackComputationCache, PackEntryEncoder, PackEvictionPolicy,
-    PackOrderKey,
-    PackOrderingSource, PackPlan, PackPlanEntry, PackPlanner, PackWriteError, PackWriteProfile,
-    PackWriteReceipt, PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase, WINNOWING_WINDOW_BYTES,
-    basename_path_hash, encode_delta_program,
+    PackOrderKey, PackOrderingSource, PackPlan, PackPlanEntry, PackPlanner, PackWriteError,
+    PackWriteProfile, PackWriteReceipt, PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase,
+    WINNOWING_WINDOW_BYTES, basename_path_hash, encode_delta_program,
 };
 
 use std::error::Error;

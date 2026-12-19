@@ -2662,6 +2662,24 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             )
         )
 
+    info_budget_cards = compute_info_budget_cards(row_reports, ndjson_lines)
+    for card_name, card in sorted(info_budget_cards.items()):
+        ndjson_lines.append(
+            json.dumps(
+                {
+                    "schema": "frankengit.e2e.v1",
+                    "kind": "info_budget_card",
+                    "bead": "frankengit-zewke",
+                    "sha": sha,
+                    "fg_sha256": fg_sha256,
+                    "corpus": card_name,
+                    **card,
+                },
+                sort_keys=True,
+                default=json_percent,
+            )
+        )
+
     report = {
         "schema": "frankengit.perf_targets_report.v1",
         "schema_version": 1,
@@ -2699,6 +2717,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "active_threshold_failures": active_threshold_failures,
         "specified_threshold_exceeded": specified_threshold_exceeded,
         "pipeline_budget_certificates": pipeline_budget_certificates,
+        "info_budget_cards": info_budget_cards,
         "rows": row_reports,
     }
 
@@ -2831,6 +2850,143 @@ def compute_pipeline_budget_certificates(row_reports: list[dict[str, Any]]) -> d
     }
 
     return certs
+
+
+_LOG2_MILLI_LUT = (
+    0, 22, 44, 66, 87, 109, 129, 150, 170, 190, 209, 229, 248, 267, 285, 304,
+    322, 340, 358, 375, 392, 409, 426, 443, 459, 476, 492, 508, 524, 539, 555,
+    570, 585, 600, 615, 629, 644, 658, 672, 687, 700, 714, 728, 741, 755, 768,
+    781, 794, 807, 820, 833, 845, 858, 870, 883, 895, 907, 919, 931, 943, 954,
+    966, 977, 989, 1000,
+)
+
+
+def _integer_log2_milli(n: int) -> int:
+    """Exact integer fixed-point log2(n) * 1000 matching fgit-benchmark::entropy_floor."""
+    if n <= 1:
+        return 0
+    msb = n.bit_length() - 1
+    integer_part = msb * 1000
+    if msb <= 6:
+        idx = (n << (6 - msb)) - 64
+        return integer_part + _LOG2_MILLI_LUT[idx]
+    shift = msb - 6
+    idx = (n >> shift) - 64
+    base = _LOG2_MILLI_LUT[idx]
+    nxt = _LOG2_MILLI_LUT[idx + 1]
+    frac_bits = min(shift, 10)
+    frac = (n >> (shift - frac_bits)) & ((1 << frac_bits) - 1)
+    interp = ((nxt - base) * frac + (1 << (frac_bits - 1))) >> frac_bits
+    return integer_part + base + interp
+
+
+def compute_integer_entropy_floor_card(
+    corpus_label: str,
+    corpus: bytes,
+    actual_stored_bytes: int,
+) -> dict[str, Any]:
+    """Compute exact integer H_0 / H_1 empirical entropy floor & info_budget card
+    in milli-bits/byte (matching fgit-benchmark::entropy_floor, zero floating point)."""
+    n = len(corpus)
+    if n == 0:
+        return {
+            "schema": "frankengit.info-budget.v1",
+            "card_kind": "info_budget",
+            "corpus_label": corpus_label,
+            "raw_bytes": 0,
+            "actual_stored_bytes": actual_stored_bytes,
+            "h0_milli_bpb": 0,
+            "h1_milli_bpb": 0,
+            "h_emp_milli_bpb": 0,
+            "actual_wire_milli_bpb": 0,
+            "overhead_above_floor_ppm": 0,
+            "diminishing_returns_reached": True,
+        }
+    freq0 = [0] * 256
+    for b in corpus:
+        freq0[b] += 1
+    n_log_n = n * _integer_log2_milli(n)
+    c_log_c = sum(c * _integer_log2_milli(c) for c in freq0 if c > 0)
+    h0 = min(8000, max(0, (n_log_n - c_log_c) // n))
+
+    if n < 2:
+        h1 = h0
+    else:
+        prev_counts = [0] * 256
+        by_prev: list[dict[int, int]] = [{} for _ in range(256)]
+        for i in range(n - 1):
+            p = corpus[i]
+            c = corpus[i + 1]
+            prev_counts[p] += 1
+            by_prev[p][c] = by_prev[p].get(c, 0) + 1
+        num = 0
+        for p in range(256):
+            pc = prev_counts[p]
+            if pc == 0:
+                continue
+            if pc < 64:
+                num += pc * h0
+                continue
+            row = by_prev[p]
+            raw_ctx = pc * _integer_log2_milli(pc) - sum(
+                cc * _integer_log2_milli(cc) for cc in row.values()
+            )
+            mm_bias = max(0, len(row) - 1) * 721
+            num += min(pc * h0, max(0, raw_ctx) + mm_bias)
+        h1 = min(h0, num // (n - 1))
+
+    h_emp = min(h0, h1)
+    wire = (actual_stored_bytes * 8000) // n
+    overhead_ppm = 0 if wire <= h_emp else ((wire - h_emp) * 1_000_000) // max(1, h_emp)
+    diminishing = (wire * 100) <= (h_emp * 115)
+    return {
+        "schema": "frankengit.info-budget.v1",
+        "card_kind": "info_budget",
+        "corpus_label": corpus_label,
+        "raw_bytes": n,
+        "actual_stored_bytes": actual_stored_bytes,
+        "h0_milli_bpb": h0,
+        "h1_milli_bpb": h1,
+        "h_emp_milli_bpb": h_emp,
+        "actual_wire_milli_bpb": wire,
+        "overhead_above_floor_ppm": overhead_ppm,
+        "diminishing_returns_reached": diminishing,
+        "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
+    }
+
+
+def compute_info_budget_cards(
+    row_reports: list[dict[str, Any]],
+    ndjson_lines: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Emit integer info_budget Galaxy-Brain receipts over the measured PERF-010
+    storage footprint and emitted NDJSON telemetry corpus (frankengit-zewke)."""
+    cards: dict[str, dict[str, Any]] = {}
+    stream_bytes = ("\n".join(ndjson_lines) + "\n").encode("utf-8")
+    cards["ndjson_telemetry_stream"] = compute_integer_entropy_floor_card(
+        "ndjson_telemetry_stream",
+        stream_bytes,
+        len(stream_bytes),
+    )
+    by_id = {rec["id"]: rec for rec in row_reports}
+    perf10 = by_id.get("PERF-010")
+    if perf10 and isinstance(perf10.get("extra"), dict):
+        footprints = perf10["extra"].get("footprints") or []
+        if footprints:
+            fp = footprints[0]
+            fg_bytes = int(fp.get("fg_store", {}).get("logical_bytes", 0) or 0)
+            git_bytes = int(fp.get("packed_git_objects", {}).get("logical_bytes", 0) or 0)
+            if git_bytes > 0 and fg_bytes > 0:
+                cards["perf010_storage_vs_git_pack"] = {
+                    "schema": "frankengit.info-budget.v1",
+                    "card_kind": "info_budget",
+                    "corpus_label": "perf010_storage_vs_git_pack",
+                    "packed_git_bytes": git_bytes,
+                    "fg_logical_bytes": fg_bytes,
+                    "amplification_ppm": (fg_bytes * 1_000_000) // git_bytes,
+                    "diminishing_returns_reached": (fg_bytes * 100) <= (git_bytes * 115),
+                }
+    return cards
 
 
 def print_report(report: dict) -> None:
