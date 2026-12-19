@@ -10,6 +10,7 @@ pub mod agent_recover;
 pub mod agent_settle;
 pub mod agent_tasks;
 pub mod bounded_file;
+pub mod doctor_json;
 pub mod entitlement;
 pub mod http_catalog;
 pub mod installation_doctor;

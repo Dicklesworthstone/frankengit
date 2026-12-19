@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from typing import Any
@@ -40,6 +41,8 @@ TENANT_HEX = "11111111111111111111111111111111"
 REPO_HEX = "22222222222222222222222222222222"
 PRINCIPAL_HEX = "44444444444444444444444444444444"
 TEST_COMMIT_SHA1 = "5e9959f2ad60cba83b1c67dc65db19c34dda83e8"
+REPO_DOCTOR_SCHEMA = "frankengit.repo-doctor.v1"
+
 SEVEN_CHECKS = [
     "binary_manifest_checksum",
     "storage_root_permissions",
@@ -49,6 +52,109 @@ SEVEN_CHECKS = [
     "data_volume_free_space",
     "latest_backup_receipt_age",
 ]
+
+# Exact documented top-level `fg` verb inventory from crates/fgit-cli/src/{main,lib}.rs.
+ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
+    "account",
+    "agent",
+    "agent-credential",
+    "artifact",
+    "at",
+    "attachment",
+    "authority-backup",
+    "backup",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "checkpoint",
+    "cherry-pick",
+    "compact",
+    "deploy-key",
+    "diff",
+    "discussion",
+    "doctor",
+    "entitlement",
+    "estimate",
+    "events",
+    "evidence",
+    "export",
+    "fetch-atp",
+    "fsck",
+    "gc",
+    "graph",
+    "import",
+    "inbox",
+    "index",
+    "index-maintain",
+    "index-scope",
+    "init",
+    "issue",
+    "lfs",
+    "log",
+    "mcp",
+    "merge",
+    "mfa-proof",
+    "milestone",
+    "notification",
+    "org",
+    "outcome",
+    "patch",
+    "pr",
+    "principal",
+    "protection",
+    "queue",
+    "quota",
+    "rebase",
+    "refs",
+    "related",
+    "release",
+    "repair",
+    "repository-backup",
+    "revert",
+    "scrub",
+    "search",
+    "serve",
+    "serve-atp",
+    "serve-http",
+    "serve-ssh",
+    "setup",
+    "show",
+    "supervise",
+    "symbol-index",
+    "tag",
+    "team",
+    "token",
+    "tree",
+    "verify-forge-position",
+    "verify-object",
+    "verify-read",
+    "verify-ref",
+    "webhook",
+    "workflow",
+    "workspace",
+)
+
+EXPECTED_REPO_CHECK_KEYS: frozenset[str] = frozenset(
+    {
+        "init_ok",
+        "import_ok",
+        "clean_sampled_doctor_ok",
+        "native_json_schema_verified",
+        "cross_format_oid_refused",
+        "non_canonical_oid_refused",
+        "matching_incarnation_ok",
+        "wrong_incarnation_refused",
+        "corrupt_object_detected",
+        "corrupt_object_not_auto_repaired",
+        "restored_object_clean",
+        "projection_wipe_canonical_healthy",
+        "authority_db_located",
+        "corrupt_authority_detected",
+        "corrupt_authority_not_auto_repaired",
+        "restored_authority_clean",
+    }
+)
 
 SECRET_PATTERNS = (
     re.compile(r"fg_pat_[A-Za-z0-9._-]+"),
@@ -214,11 +320,143 @@ def find_physical_object_file(storage_root: pathlib.Path, oid_hex: str) -> pathl
     return None
 
 
-def find_sqlite_file(storage_root: pathlib.Path) -> pathlib.Path | None:
+def find_authority_db_file(storage_root: pathlib.Path) -> pathlib.Path | None:
+    """Locate FrankenGit's real canonical authority DB (`authority.fsqlite`)."""
+    candidates: list[pathlib.Path] = []
     for path in sorted(storage_root.rglob("*")):
-        if path.is_file() and (path.name.endswith(".sqlite") or path.name.endswith(".db")):
+        if not path.is_file():
+            continue
+        if (
+            path.name == "authority.fsqlite"
+            or path.name.endswith(".fsqlite")
+            or path.name.endswith(".sqlite")
+            or path.name.endswith(".db")
+        ):
+            candidates.append(path)
+    for path in candidates:
+        if path.name == "authority.fsqlite":
             return path
-    return None
+    return candidates[0] if candidates else None
+
+
+find_sqlite_file = find_authority_db_file
+
+
+def validate_native_doctor_json(
+    doc: dict[str, Any],
+    *,
+    expect_ok: bool | None = None,
+    allow_auto_repair: bool = False,
+) -> list[str]:
+    """Validate native `fg doctor --json` output against `frankengit.repo-doctor.v1`."""
+    errors: list[str] = []
+    if doc.get("schema") != REPO_DOCTOR_SCHEMA:
+        errors.append(f"unexpected doctor JSON schema: {doc.get('schema')!r}")
+    for key in (
+        "overall_status",
+        "code",
+        "severity",
+        "claim_class",
+        "observed_basis",
+        "auto_repaired",
+        "remediation",
+        "non_claim",
+        "findings",
+    ):
+        if key not in doc:
+            errors.append(f"native doctor JSON missing required key `{key}`")
+    if expect_ok is True and doc.get("overall_status") != "ok":
+        errors.append(f"expected overall_status=ok, got {doc.get('overall_status')!r}")
+    if expect_ok is False and doc.get("overall_status") != "failed":
+        errors.append(f"expected overall_status=failed, got {doc.get('overall_status')!r}")
+    if not allow_auto_repair and doc.get("auto_repaired") is not False:
+        errors.append("read-only native doctor JSON reported unauthorized auto_repaired!=False")
+    findings = doc.get("findings")
+    if not isinstance(findings, list) or not findings:
+        errors.append("native doctor JSON findings must be a non-empty list")
+    else:
+        for item in findings:
+            if not allow_auto_repair and item.get("auto_repaired") is not False:
+                errors.append(f"finding {item.get('code')} reported auto_repaired!=False")
+    serialized = json.dumps(doc)
+    for pat in SECRET_PATTERNS:
+        if pat.search(serialized):
+            errors.append("secret token pattern leaked into native doctor JSON")
+    return errors
+
+
+def validate_repo_check_keys(checks: dict[str, bool]) -> list[str]:
+    """Fail closed if any required repo doctor check key is missing or unexpected."""
+    observed = frozenset(checks.keys())
+    errors: list[str] = []
+    missing = sorted(EXPECTED_REPO_CHECK_KEYS - observed)
+    extra = sorted(observed - EXPECTED_REPO_CHECK_KEYS)
+    if missing:
+        errors.append(f"missing required repo doctor checks (silent skip forbidden): {missing}")
+    if extra:
+        errors.append(f"unexpected repo doctor check keys: {extra}")
+    return errors
+
+
+def validate_concurrent_trace(
+    reads: list[dict[str, Any]],
+    write_start_ns: int,
+    write_end_ns: int,
+    gen_before: int | None,
+    gen_after: int | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify genuine overlapping reads, zero torn reads, and monotone head generations."""
+    overlapping = [
+        r for r in reads if r["start_ns"] <= write_end_ns and r["end_ns"] >= write_start_ns
+    ]
+    all_reads_clean = bool(reads) and all(
+        r["exit_code"] == 0
+        and r["json_valid"]
+        and r["auto_repaired"] is False
+        and isinstance(r["generation"], int)
+        for r in reads
+    )
+    ordered = sorted(reads, key=lambda r: r["end_ns"])
+    gens = [r["generation"] for r in ordered if isinstance(r["generation"], int)]
+    monotone = len(gens) == len(ordered) and all(
+        gens[i] <= gens[i + 1] for i in range(len(gens) - 1)
+    )
+    advanced = (
+        isinstance(gen_before, int)
+        and isinstance(gen_after, int)
+        and gen_after > gen_before
+        and (not gens or gens[0] >= gen_before)
+    )
+    ok = len(reads) >= 2 and len(overlapping) >= 1 and all_reads_clean and monotone and advanced
+    summary = {
+        "total_reads": len(reads),
+        "overlapping_reads": len(overlapping),
+        "all_reads_clean": all_reads_clean,
+        "generations_monotone": monotone,
+        "generation_advanced": advanced,
+        "observed_generations": gens,
+    }
+    return ok, summary
+
+
+def run_native_doctor_json(
+    fg_bin: pathlib.Path,
+    args: list[str],
+    *,
+    expect_ok: bool | None = None,
+    allow_auto_repair: bool = False,
+    secrets: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
+    """Execute `fg doctor ... --json` and validate its native JSON payload."""
+    res = run_cmd([str(fg_bin), "doctor", *args, "--json"], secrets=secrets)
+    try:
+        doc = json.loads(res["stdout"])
+    except json.JSONDecodeError as exc:
+        return res, None, [f"invalid native doctor JSON: {exc}; stdout={res['stdout']!r}"]
+    errors = validate_native_doctor_json(
+        doc, expect_ok=expect_ok, allow_auto_repair=allow_auto_repair
+    )
+    return res, doc, errors
 
 
 def extract_incarnation(doctor_output: str) -> str | None:
@@ -232,27 +470,63 @@ def extract_generation(doctor_output: str) -> int | None:
 
 
 def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict[str, Any]:
-    help_verbs = [
+    # 1. Verify ALL 78 documented top-level `fg` verbs dispatch cleanly with zero panics.
+    verb_results: list[dict[str, Any]] = []
+    all_ok = len(ALL_DOCUMENTED_FG_VERBS) >= 78
+    help_zero_count = 0
+    for verb in ALL_DOCUMENTED_FG_VERBS:
+        res = run_cmd([str(fg_bin), verb, "--help"])
+        combined = res["stdout"] + "\n" + res["stderr"]
+        panicked = "panicked at" in combined or "SIGSEGV" in combined
+        has_output = len(combined.strip()) > 0
+        # Verbs either print help (exit 0) or emit a typed usage refusal (exit 1/2), never panic.
+        ok = (not panicked) and has_output and res["exit_code"] in (0, 1, 2)
+        if res["exit_code"] == 0:
+            help_zero_count += 1
+        if not ok:
+            all_ok = False
+        verb_results.append(
+            {
+                "verb": verb,
+                "argv_sha256": res["argv_sha256"],
+                "exit_code": res["exit_code"],
+                "ok": ok,
+            }
+        )
+
+    # 2. Explicit subsystem `--help` matrix covering CLI, checkpoint/capsule, GC/repair,
+    #    index/search, verification, queue/inbox, agent, entitlement, and doctor.
+    subsystem_help = [
+        ["doctor", "--help"],
         ["setup", "init", "--help"],
         ["release", "--help"],
         ["lfs", "--help"],
         ["verify-read", "--help"],
         ["verify-ref", "--help"],
         ["verify-object", "--help"],
+        ["verify-forge-position", "--help"],
+        ["checkpoint", "--help"],
+        ["checkpoint", "repository", "--help"],
+        ["gc", "--help"],
+        ["repair", "--help"],
+        ["compact", "--help"],
+        ["fsck", "--help"],
+        ["scrub", "--help"],
+        ["index-scope", "--help"],
         ["queue", "--help"],
         ["inbox", "--help"],
         ["agent", "context", "--help"],
         ["entitlement", "--help"],
+        ["graph", "--help"],
     ]
-    verb_results: list[dict[str, Any]] = []
-    all_ok = True
-    for args in help_verbs:
+    subsystem_results: list[dict[str, Any]] = []
+    for args in subsystem_help:
         res = run_cmd([str(fg_bin), *args])
         combined = res["stdout"] + res["stderr"]
         ok = res["exit_code"] == 0 and len(combined.strip()) > 0
         if not ok:
             all_ok = False
-        verb_results.append(
+        subsystem_results.append(
             {
                 "verb": " ".join(args),
                 "argv_sha256": res["argv_sha256"],
@@ -261,16 +535,25 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
             }
         )
 
-    # Refusal controls: unknown verb, bare `fg doctor`, missing `--installation` dir.
+    # 3. Typed refusal controls (including native `fg doctor --json` usage/missing-dir errors).
     refusal_cases = [
         (["unknown-fg051b-verb"], "unknown_verb"),
         (["doctor"], "missing_doctor_args"),
+        (["doctor", "--json"], "missing_doctor_args_json"),
         (["doctor", "--installation", str(workdir / "no-such-dir"), "--json"], "missing_install_dir"),
+        (["checkpoint", "unknown-scope"], "unknown_checkpoint_scope"),
+        (["graph", "unknown-subcmd"], "unknown_graph_subcmd"),
     ]
     refusal_results: list[dict[str, Any]] = []
     for args, label in refusal_cases:
         res = run_cmd([str(fg_bin), *args])
         ok = res["exit_code"] != 0
+        if label == "missing_doctor_args_json":
+            try:
+                parsed = json.loads(res["stdout"])
+                ok = ok and len(validate_native_doctor_json(parsed, expect_ok=False)) == 0
+            except json.JSONDecodeError:
+                ok = False
         if not ok:
             all_ok = False
         refusal_results.append(
@@ -286,12 +569,21 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
         code="FG-051B-CLI-CONTRACT",
         domain="cli_contract",
         severity="high",
-        observed_basis=f"{len(help_verbs)} documented CLI help verbs passed and {len(refusal_cases)} malformed invocations refused nonzero",
+        observed_basis=(
+            f"all {len(ALL_DOCUMENTED_FG_VERBS)} documented top-level fg verbs dispatched cleanly "
+            f"({help_zero_count} exit-0 help, {len(subsystem_help)} subsystem help checks, "
+            f"{len(refusal_cases)} typed refusal controls)"
+        ),
         claim_class="CLAIM-006",
         remediation="Verify `fg <verb> --help` and typed refusal exit codes on malformed arguments.",
-        non_claim="Covers documented headless CLI surface on this binary; does not exercise interactive TUI or network protocols.",
+        non_claim="Covers full documented headless CLI verb surface on this binary; does not exercise interactive TUI or multi-host protocols.",
         passed=all_ok,
-        evidence={"verbs": verb_results, "refusals": refusal_results},
+        evidence={
+            "top_level_verb_count": len(ALL_DOCUMENTED_FG_VERBS),
+            "verbs": verb_results,
+            "subsystems": subsystem_results,
+            "refusals": refusal_results,
+        },
     )
 
 
@@ -320,96 +612,181 @@ def run_repo_doctor_checks(
             str(src_dir),
         ]
     )
-    clean_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, head_oid])
-    combined_clean = clean_doc["stdout"] + "\n" + clean_doc["stderr"]
-    incarnation = extract_incarnation(combined_clean)
 
+    clean_res, clean_doc, clean_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, head_oid], expect_ok=True
+    )
+    incarnation = (
+        str(clean_doc["repository_incarnation"])
+        if clean_doc and clean_doc.get("repository_incarnation")
+        else None
+    )
+
+    native_errors: list[str] = list(clean_errs)
     checks: dict[str, bool] = {
         "init_ok": init_res["exit_code"] == 0,
         "import_ok": imp_res["exit_code"] == 0,
-        "clean_sampled_doctor_ok": clean_doc["exit_code"] == 0,
+        "clean_sampled_doctor_ok": clean_res["exit_code"] == 0 and clean_doc is not None,
     }
 
-    # Cross-format & non-canonical sample OID refusals.
+    # Cross-format & non-canonical sample OID refusals via native JSON.
     other_oid = ("a" * 64) if object_format == "sha1" else ("a" * 40)
-    cross_res = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, other_oid])
-    bad_oid_res = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "not-an-oid"])
-    checks["cross_format_oid_refused"] = cross_res["exit_code"] != 0
-    checks["non_canonical_oid_refused"] = bad_oid_res["exit_code"] != 0
+    cross_res, cross_doc, cross_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, other_oid], expect_ok=False
+    )
+    bad_oid_res, bad_oid_doc, bad_oid_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, "not-an-oid"], expect_ok=False
+    )
+    native_errors.extend(cross_errs)
+    native_errors.extend(bad_oid_errs)
+    checks["cross_format_oid_refused"] = (
+        cross_res["exit_code"] != 0
+        and cross_doc is not None
+        and cross_doc.get("code") == "FG_DOCTOR_SAMPLE_FORMAT_MISMATCH"
+    )
+    checks["non_canonical_oid_refused"] = (
+        bad_oid_res["exit_code"] != 0
+        and bad_oid_doc is not None
+        and bad_oid_doc.get("code") == "FG_DOCTOR_INVALID_OBJECT_ID"
+    )
 
+    # Incarnation binding: NEVER silently skip if missing.
     if incarnation:
-        ok_inc = run_cmd(
-            [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--expected-incarnation", incarnation]
+        ok_inc_res, _, ok_inc_errs = run_native_doctor_json(
+            fg_bin,
+            [str(storage), TENANT_HEX, REPO_HEX, "--expected-incarnation", incarnation],
+            expect_ok=True,
         )
         bad_inc_val = incarnation[:-2] + ("ff" if not incarnation.endswith("ff") else "00")
-        bad_inc = run_cmd(
-            [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--expected-incarnation", bad_inc_val]
+        bad_inc_res, bad_inc_doc, bad_inc_errs = run_native_doctor_json(
+            fg_bin,
+            [str(storage), TENANT_HEX, REPO_HEX, "--expected-incarnation", bad_inc_val],
+            expect_ok=False,
         )
-        checks["matching_incarnation_ok"] = ok_inc["exit_code"] == 0
-        checks["wrong_incarnation_refused"] = bad_inc["exit_code"] != 0
+        native_errors.extend(ok_inc_errs)
+        native_errors.extend(bad_inc_errs)
+        checks["matching_incarnation_ok"] = ok_inc_res["exit_code"] == 0
+        checks["wrong_incarnation_refused"] = (
+            bad_inc_res["exit_code"] != 0 and bad_inc_doc is not None
+        )
+    else:
+        checks["matching_incarnation_ok"] = False
+        checks["wrong_incarnation_refused"] = False
 
-    # Independent on-disk Git object bit-flip + read-only non-mutation + clean restore.
+    # Independent on-disk Git object bit-flip + read-only non-mutation + clean restore (NO silent skip).
     obj_file = find_physical_object_file(storage, head_oid)
     if obj_file is not None:
         orig_bytes = obj_file.read_bytes()
         damaged = bytearray(orig_bytes)
         damaged[-1] ^= 0xFF
         obj_file.write_bytes(bytes(damaged))
-        corrupt_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, head_oid])
-        checks["corrupt_object_detected"] = corrupt_doc["exit_code"] != 0
+        corrupt_res, corrupt_doc, corrupt_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX, head_oid], expect_ok=False
+        )
+        native_errors.extend(corrupt_errs)
+        checks["corrupt_object_detected"] = (
+            corrupt_res["exit_code"] != 0 and corrupt_doc is not None
+        )
         checks["corrupt_object_not_auto_repaired"] = obj_file.read_bytes() == bytes(damaged)
         obj_file.write_bytes(orig_bytes)
-        restored_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, head_oid])
-        checks["restored_object_clean"] = restored_doc["exit_code"] == 0
+        restored_res, _, restored_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX, head_oid], expect_ok=True
+        )
+        native_errors.extend(restored_errs)
+        checks["restored_object_clean"] = restored_res["exit_code"] == 0
+    else:
+        checks["corrupt_object_detected"] = False
+        checks["corrupt_object_not_auto_repaired"] = False
+        checks["restored_object_clean"] = False
 
     # Projection-only wipe leaves canonical doctor cleanly healthy.
     derived_dir = storage / "derived-index-store"
     derived_dir.mkdir(parents=True, exist_ok=True)
     (derived_dir / "marker").write_text("derived\n", encoding="utf-8")
     shutil.rmtree(derived_dir)
-    after_proj_wipe = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX])
-    checks["projection_wipe_canonical_healthy"] = after_proj_wipe["exit_code"] == 0
+    after_proj_res, _, proj_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=True
+    )
+    native_errors.extend(proj_errs)
+    checks["projection_wipe_canonical_healthy"] = after_proj_res["exit_code"] == 0
 
-    # Canonical SQLite authority header corruption detected + restored cleanly.
-    sqlite_file = find_sqlite_file(storage)
-    if sqlite_file is not None:
-        orig_db = sqlite_file.read_bytes()
-        sqlite_file.write_bytes(b"CORRUPT_AUTHORITY_SQLITE_HEADER_FG051B")
-        bad_db_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX])
-        checks["corrupt_authority_detected"] = bad_db_doc["exit_code"] != 0
-        sqlite_file.write_bytes(orig_db)
-        restored_db_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX])
-        checks["restored_authority_clean"] = restored_db_doc["exit_code"] == 0
+    # Canonical authority.fsqlite corruption: HARD FAIL if authority.fsqlite is absent!
+    authority_file = find_authority_db_file(storage)
+    checks["authority_db_located"] = authority_file is not None
+    if authority_file is not None:
+        orig_db = authority_file.read_bytes()
+        corrupt_db_bytes = b"CORRUPT_AUTHORITY_FSQLITE_HEADER_FG051B"
+        authority_file.write_bytes(corrupt_db_bytes)
+        bad_db_res, bad_db_doc, bad_db_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=False
+        )
+        native_errors.extend(bad_db_errs)
+        checks["corrupt_authority_detected"] = (
+            bad_db_res["exit_code"] != 0 and bad_db_doc is not None
+        )
+        checks["corrupt_authority_not_auto_repaired"] = (
+            authority_file.read_bytes() == corrupt_db_bytes
+        )
+        authority_file.write_bytes(orig_db)
+        restored_db_res, _, restored_db_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=True
+        )
+        native_errors.extend(restored_db_errs)
+        checks["restored_authority_clean"] = restored_db_res["exit_code"] == 0
+    else:
+        checks["corrupt_authority_detected"] = False
+        checks["corrupt_authority_not_auto_repaired"] = False
+        checks["restored_authority_clean"] = False
+
+    checks["native_json_schema_verified"] = len(native_errors) == 0
+    key_errors = validate_repo_check_keys(checks)
+
+    # Surface native finding metadata directly from `fg doctor --json`.
+    native_claim_class = str(clean_doc.get("claim_class", "CLAIM-006")) if clean_doc else "CLAIM-006"
+    native_remediation = (
+        str(clean_doc.get("remediation", ""))
+        if clean_doc and clean_doc.get("remediation")
+        else "Run `fg doctor <storage-root> <tenant> <repo> [oid] --json`."
+    )
+    native_non_claim = (
+        str(clean_doc.get("non_claim", ""))
+        if clean_doc and clean_doc.get("non_claim")
+        else "Single-node local storage inspection."
+    )
 
     return make_finding(
         code=f"FG-051B-REPO-{object_format.upper()}",
         domain=f"repository_{object_format}",
         severity="critical",
-        observed_basis=f"{object_format} doctor clean control vs object/authority/incarnation/format mutations: {checks}",
-        claim_class="CLAIM-006",
-        remediation="Run `fg doctor <storage-root> <tenant> <repo> [oid]` to isolate canonical vs derived faults; restore corrupted objects via verified RaptorQ/backup.",
-        non_claim="Tests single-node local storage mutations; does not claim distributed multi-region consensus recovery.",
-        passed=all(checks.values()),
-        evidence={"head_oid": head_oid, "checks": checks},
+        observed_basis=(
+            f"{object_format} native fg doctor --json clean control vs object/authority.fsqlite/"
+            f"incarnation/format mutations: {checks}"
+        ),
+        claim_class=native_claim_class,
+        remediation=native_remediation,
+        non_claim=native_non_claim,
+        passed=all(checks.values()) and len(key_errors) == 0 and len(native_errors) == 0,
+        evidence={
+            "head_oid": head_oid,
+            "authority_db": str(authority_file) if authority_file else None,
+            "native_clean_code": clean_doc.get("code") if clean_doc else None,
+            "checks": checks,
+            "native_errors": native_errors,
+            "key_errors": key_errors,
+        },
     )
 
 
 def run_joint_budget_recovery_check(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict[str, Any]:
     storage = workdir / "joint_budget_repo"
     init_res = run_cmd([str(fg_bin), "init", str(storage), TENANT_HEX, REPO_HEX, "sha1"])
-    clean_jb = run_cmd(
-        [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"]
+    clean_jb_res, clean_jb_doc, clean_jb_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"], expect_ok=True
     )
-    dup_jb = run_cmd(
-        [
-            str(fg_bin),
-            "doctor",
-            str(storage),
-            TENANT_HEX,
-            REPO_HEX,
-            "--joint-budget",
-            "--joint-budget",
-        ]
+    dup_jb_res, _, dup_jb_errs = run_native_doctor_json(
+        fg_bin,
+        [str(storage), TENANT_HEX, REPO_HEX, "--joint-budget", "--joint-budget"],
+        expect_ok=False,
     )
 
     ledger = storage / "maintenance" / "joint-budget.v1"
@@ -418,38 +795,56 @@ def run_joint_budget_recovery_check(fg_bin: pathlib.Path, workdir: pathlib.Path)
     ledger.write_bytes(corrupt_bytes)
     corrupt_sha = sha256_bytes(corrupt_bytes)
 
-    # Plain read-only doctor and --joint-budget must NOT auto-repair!
-    _ = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX])
-    _ = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"])
+    # Plain read-only doctor and --joint-budget --json must NOT auto-repair!
+    _ = run_native_doctor_json(fg_bin, [str(storage), TENANT_HEX, REPO_HEX])
+    bad_jb_res, bad_jb_doc, bad_jb_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"], expect_ok=False
+    )
     unchanged_after_readonly = sha256_file(ledger) == corrupt_sha
 
-    # Explicit opt-in --repair-joint-budget quarantines and rebuilds cleanly!
-    repair_res = run_cmd(
-        [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--repair-joint-budget"]
+    # Explicit opt-in --repair-joint-budget --json quarantines and rebuilds cleanly!
+    repair_res, repair_doc, repair_errs = run_native_doctor_json(
+        fg_bin,
+        [str(storage), TENANT_HEX, REPO_HEX, "--repair-joint-budget"],
+        expect_ok=True,
+        allow_auto_repair=True,
     )
     rebuilt_ok = ledger.is_file() and sha256_file(ledger) != corrupt_sha
-    post_repair_jb = run_cmd(
-        [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"]
+    post_res, _, post_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, "--joint-budget"], expect_ok=True
     )
 
+    native_errors = clean_jb_errs + dup_jb_errs + bad_jb_errs + repair_errs + post_errs
     checks = {
         "init_ok": init_res["exit_code"] == 0,
-        "clean_joint_budget_ok": clean_jb["exit_code"] == 0,
-        "duplicate_flag_refused": dup_jb["exit_code"] != 0,
+        "clean_joint_budget_ok": clean_jb_res["exit_code"] == 0 and clean_jb_doc is not None,
+        "duplicate_flag_refused": dup_jb_res["exit_code"] != 0,
+        "corrupt_joint_budget_failed_readonly": (
+            bad_jb_res["exit_code"] != 0
+            and bad_jb_doc is not None
+            and bad_jb_doc.get("code") == "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY"
+            and bad_jb_doc.get("auto_repaired") is False
+        ),
         "readonly_never_auto_repaired": unchanged_after_readonly,
-        "explicit_repair_succeeded": repair_res["exit_code"] == 0 and rebuilt_ok,
-        "post_repair_joint_budget_ok": post_repair_jb["exit_code"] == 0,
+        "explicit_repair_succeeded": (
+            repair_res["exit_code"] == 0
+            and rebuilt_ok
+            and repair_doc is not None
+            and repair_doc.get("recovery_status") == "quarantined_and_rebuilt"
+        ),
+        "post_repair_joint_budget_ok": post_res["exit_code"] == 0,
+        "native_json_schema_verified": len(native_errors) == 0,
     }
     return make_finding(
         code="FG-051B-JOINT-BUDGET-RECOVERY",
         domain="joint_budget_recovery",
         severity="high",
-        observed_basis=f"read-only doctor preserved damaged joint-budget ledger unchanged; explicit --repair-joint-budget recovered cleanly: {checks}",
+        observed_basis=f"read-only native fg doctor --joint-budget --json preserved damaged ledger unchanged; explicit --repair-joint-budget recovered cleanly: {checks}",
         claim_class="CLAIM-006",
         remediation="Run `fg doctor <storage-root> <tenant> <repo> --repair-joint-budget` only after reviewing the diagnostic finding.",
         non_claim="Validates single-node joint-budget ledger quarantine/rebuild; does not modify canonical authority heads.",
         passed=all(checks.values()),
-        evidence={"checks": checks},
+        evidence={"checks": checks, "native_errors": native_errors},
     )
 
 
@@ -463,13 +858,11 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
     )
     key_file.chmod(0o600)
 
+    # Copy the real prebuilt `fg` binary (never a 3-line shell stub) for manifest signing.
     bin_copy = inst_dir / "fg_installed"
-    orig_bin_bytes = (
-        f"#!/bin/sh\n# FG-051b signed binary fixture bound to fg sha256={sha256_file(fg_bin)}\n"
-        "echo fg-installed-fixture\n"
-    ).encode("utf-8")
-    bin_copy.write_bytes(orig_bin_bytes)
+    shutil.copy2(fg_bin, bin_copy)
     bin_copy.chmod(0o755)
+    orig_bin_sha = sha256_file(bin_copy)
 
     manifest_file = inst_dir / "manifest.signed"
     pubkey_file = inst_dir / "rc-test.pub"
@@ -692,8 +1085,8 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
         1,
         "binary_manifest_checksum",
         lambda: bin_copy.write_bytes(b"TAMPERED-FG-BINARY-FG051B"),
-        lambda: (bin_copy.write_bytes(orig_bin_bytes), bin_copy.chmod(0o755)),
-        "tampered binary payload",
+        lambda: (shutil.copy2(fg_bin, bin_copy), bin_copy.chmod(0o755)),
+        f"tampered real fg binary copy (sha256={orig_bin_sha[:12]})",
     )
     exercise_fault(
         2,
@@ -809,8 +1202,10 @@ def run_live_concurrent_doctor_check(
         == 0
     )
 
-    pre_doc = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, seed_oid])
-    gen_before = extract_generation(pre_doc["stdout"] + "\n" + pre_doc["stderr"])
+    pre_res, pre_doc, pre_errs = run_native_doctor_json(
+        fg_bin, [str(storage), TENANT_HEX, REPO_HEX, seed_oid], expect_ok=True
+    )
+    gen_before = pre_doc.get("generation") if pre_doc else None
 
     def start_server(stop_path: pathlib.Path) -> tuple[subprocess.Popen[str], str]:
         if stop_path.exists():
@@ -865,29 +1260,77 @@ def run_live_concurrent_doctor_check(
     git_http_env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
     git_http_env["GIT_CONFIG_VALUE_0"] = f"Authorization: Bearer {bearer}"
 
+    concurrent_reads: list[dict[str, Any]] = []
+    push_results: list[dict[str, Any]] = []
+    new_oid = seed_oid
+    write_start_ns = 0
+    write_end_ns = 0
+    gen_after: int | None = None
+    mid_doc_2_ok = False
+
     proc1, url1 = start_server(stop_file)
     try:
-        # Doctor while server is live before push.
-        mid_doc_1 = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX])
+        # Spawn a live parallel reader thread polling `fg doctor --json` continuously
+        # WHILE stock `git push` publishes 3 commits over HTTP to `fg serve-http`.
+        stop_readers = threading.Event()
+        first_read_ready = threading.Event()
 
-        # Push a real second commit over HTTP while running concurrent doctor inspection.
-        (src_dir / "live.txt").write_text("concurrent publication commit\n", encoding="utf-8")
-        assert run_cmd([git_bin, "add", "live.txt"], cwd=src_dir, env=env)["exit_code"] == 0
-        assert (
-            run_cmd([git_bin, "commit", "-qm", "live concurrent push"], cwd=src_dir, env=env)[
-                "exit_code"
-            ]
-            == 0
+        def reader_loop() -> None:
+            while not stop_readers.is_set():
+                t0 = time.monotonic_ns()
+                r, doc, errs = run_native_doctor_json(
+                    fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=True
+                )
+                t1 = time.monotonic_ns()
+                concurrent_reads.append(
+                    {
+                        "start_ns": t0,
+                        "end_ns": t1,
+                        "exit_code": r["exit_code"],
+                        "json_valid": doc is not None and len(errs) == 0,
+                        "auto_repaired": doc.get("auto_repaired") if doc else None,
+                        "generation": doc.get("generation") if doc else None,
+                    }
+                )
+                first_read_ready.set()
+
+        reader_thread = threading.Thread(target=reader_loop, daemon=True)
+        reader_thread.start()
+        first_read_ready.wait(timeout=10)
+
+        write_start_ns = time.monotonic_ns()
+        try:
+            for step in range(1, 4):
+                (src_dir / f"live-{step}.txt").write_text(
+                    f"concurrent publication commit {step}\n", encoding="utf-8"
+                )
+                assert run_cmd([git_bin, "add", f"live-{step}.txt"], cwd=src_dir, env=env)["exit_code"] == 0
+                assert (
+                    run_cmd(
+                        [git_bin, "commit", "-qm", f"live concurrent push {step}"],
+                        cwd=src_dir,
+                        env=env,
+                    )["exit_code"]
+                    == 0
+                )
+                new_oid = run_cmd([git_bin, "rev-parse", "HEAD"], cwd=src_dir, env=env)["stdout"].strip()
+                p_res = run_cmd(
+                    [git_bin, "push", url1, "HEAD:refs/heads/main"],
+                    cwd=src_dir,
+                    env=git_http_env,
+                    secrets=[bearer],
+                )
+                push_results.append(p_res)
+        finally:
+            write_end_ns = time.monotonic_ns()
+            stop_readers.set()
+            reader_thread.join(timeout=15)
+
+        mid_res_2, mid_doc_2, mid_errs_2 = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX, new_oid], expect_ok=True
         )
-        new_oid = run_cmd([git_bin, "rev-parse", "HEAD"], cwd=src_dir, env=env)["stdout"].strip()
-        push_res = run_cmd(
-            [git_bin, "push", url1, "HEAD:refs/heads/main"],
-            cwd=src_dir,
-            env=git_http_env,
-            secrets=[bearer],
-        )
-        mid_doc_2 = run_cmd([str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, new_oid])
-        gen_after = extract_generation(mid_doc_2["stdout"] + "\n" + mid_doc_2["stderr"])
+        mid_doc_2_ok = mid_res_2["exit_code"] == 0 and mid_doc_2 is not None and len(mid_errs_2) == 0
+        gen_after = mid_doc_2.get("generation") if mid_doc_2 else None
     finally:
         stop_rc_1 = stop_server(proc1, stop_file)
 
@@ -901,37 +1344,51 @@ def run_live_concurrent_doctor_check(
             env=git_http_env,
             secrets=[bearer],
         )
-        post_restart_doc = run_cmd(
-            [str(fg_bin), "doctor", str(storage), TENANT_HEX, REPO_HEX, new_oid]
+        post_res, post_doc, post_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX, new_oid], expect_ok=True
         )
     finally:
         stop_rc_2 = stop_server(proc2, stop_file_2)
 
+    trace_ok, trace_summary = validate_concurrent_trace(
+        concurrent_reads, write_start_ns, write_end_ns, gen_before, gen_after
+    )
     checks = {
-        "pre_doctor_ok": pre_doc["exit_code"] == 0,
-        "mid_doctor_before_push_ok": mid_doc_1["exit_code"] == 0,
-        "http_push_ok": push_res["exit_code"] == 0,
-        "mid_doctor_after_push_verified_new_oid": mid_doc_2["exit_code"] == 0,
+        "pre_doctor_ok": pre_res["exit_code"] == 0 and pre_doc is not None and len(pre_errs) == 0,
+        "all_http_pushes_ok": len(push_results) == 3 and all(p["exit_code"] == 0 for p in push_results),
+        "true_overlapping_concurrent_reads_ok": trace_ok,
+        "mid_doctor_after_push_verified_new_oid": mid_doc_2_ok,
         "generation_advanced": (
-            gen_before is not None and gen_after is not None and gen_after > gen_before
+            isinstance(gen_before, int) and isinstance(gen_after, int) and gen_after > gen_before
         ),
-        "clean_shutdown_1": stop_rc_1 == 0,
+        "clean_shutdown_1": stop_rc_1 == 0 and proc1.poll() == 0,
         "restart_ls_remote_matches_new_oid": (
             ls_remote["exit_code"] == 0 and new_oid in ls_remote["stdout"]
         ),
-        "post_restart_doctor_ok": post_restart_doc["exit_code"] == 0,
-        "clean_shutdown_2": stop_rc_2 == 0,
+        "post_restart_doctor_ok": (
+            post_res["exit_code"] == 0 and post_doc is not None and len(post_errs) == 0
+        ),
+        "clean_shutdown_2": stop_rc_2 == 0 and proc2.poll() == 0,
     }
     return make_finding(
         code="FG-051B-LIVE-CONCURRENT",
         domain="live_concurrent_restart",
         severity="critical",
-        observed_basis=f"live serve-http push advanced generation {gen_before} -> {gen_after}, concurrent doctor verified new tip, and clean restart preserved tip: {checks}",
+        observed_basis=(
+            f"live serve-http 3-push overlap advanced generation {gen_before} -> {gen_after} "
+            f"with {trace_summary['overlapping_reads']} overlapping native doctor --json reads "
+            f"(monotone={trace_summary['generations_monotone']}), zero torn reads, and clean restart: {checks}"
+        ),
         claim_class="CLAIM-006",
-        remediation="Inspect serve-http stderr and run `fg doctor` after unexpected restart.",
+        remediation="Inspect serve-http stderr and run `fg doctor --json` after unexpected restart.",
         non_claim="Single-host loopback concurrent HTTP publication + restart; does not claim cross-host network partition tolerance.",
         passed=all(checks.values()),
-        evidence={"gen_before": gen_before, "gen_after": gen_after, "checks": checks},
+        evidence={
+            "gen_before": gen_before,
+            "gen_after": gen_after,
+            "concurrent_trace": trace_summary,
+            "checks": checks,
+        },
     )
 
 

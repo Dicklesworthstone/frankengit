@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fgit_cli::doctor_json::{REPO_DOCTOR_JSON_SCHEMA, redact_doctor_secrets, run_repo_doctor_json};
 use fgit_cli::entitlement::{inspect_installation_dir, run_installation_doctor};
 use fgit_cli::installation_doctor::DoctorCheckStatus;
 use fgit_cli::release_rc_commands::run_release;
@@ -195,8 +196,9 @@ fn seed_repo_with_commit(
     (commit, incarnation)
 }
 
-fn find_first_sqlite_file(root: &Path) -> Option<PathBuf> {
+fn find_authority_db_file(root: &Path) -> Option<PathBuf> {
     let mut stack = vec![root.to_path_buf()];
+    let mut matches = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -205,18 +207,26 @@ fn find_first_sqlite_file(root: &Path) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("sqlite") || ext.eq_ignore_ascii_case("db")
-                })
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("authority.fsqlite")
+                || path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("fsqlite")
+                            || ext.eq_ignore_ascii_case("sqlite")
+                            || ext.eq_ignore_ascii_case("db")
+                    })
             {
-                return Some(path);
+                matches.push(path);
             }
         }
     }
-    None
+    matches.sort();
+    matches
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("authority.fsqlite"))
+        .cloned()
+        .or_else(|| matches.into_iter().next())
 }
 
 #[test]
@@ -351,21 +361,166 @@ fn repo_doctor_clean_negative_vs_causal_object_incarnation_and_authority_mutatio
             Ok(CliOutcome::Doctor(_))
         ));
 
-        // 6. Canonical authority corruption: corrupting SQLite authority header fails closed!
-        if let Some(sqlite_path) = find_first_sqlite_file(&storage) {
-            let clean_db = fs::read(&sqlite_path).expect("read clean authority db");
-            fs::write(&sqlite_path, b"NOT A VALID SQLITE DATABASE HEADER!!!").expect("corrupt db");
-            assert!(
-                run(&[s("doctor"), root_str.clone(), s(TENANT_HEX), s(REPO_HEX)]).is_err(),
-                "{format:?}: corrupt canonical authority db must fail doctor"
-            );
-            fs::write(&sqlite_path, &clean_db).expect("restore clean authority db");
-            assert!(matches!(
-                run(&[s("doctor"), root_str, s(TENANT_HEX), s(REPO_HEX)]),
-                Ok(CliOutcome::Doctor(_))
-            ));
-        }
+        // 6. Canonical authority corruption: MUST locate real `authority.fsqlite` (never silently skip!).
+        let authority_db = find_authority_db_file(&storage).expect(
+            "canonical authority.fsqlite database MUST exist under storage root (no silent skip)",
+        );
+        let clean_db = fs::read(&authority_db).expect("read clean authority db");
+        fs::write(&authority_db, b"NOT A VALID FSQLITE AUTHORITY HEADER!!!").expect("corrupt db");
+        assert!(
+            run(&[s("doctor"), root_str.clone(), s(TENANT_HEX), s(REPO_HEX)]).is_err(),
+            "{format:?}: corrupt canonical authority db must fail doctor"
+        );
+        // Native JSON mode must fail closed with auto_repaired=false and typed authority code.
+        let (corrupt_code, corrupt_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--json"),
+        ]);
+        assert_ne!(
+            corrupt_code, 0,
+            "{format:?}: corrupt authority.fsqlite must return nonzero in --json mode"
+        );
+        assert!(corrupt_json.contains(REPO_DOCTOR_JSON_SCHEMA));
+        assert!(corrupt_json.contains("\"overall_status\":\"failed\""));
+        assert!(corrupt_json.contains("\"auto_repaired\":false"));
+        // Read-only doctor must never auto-repair damaged authority bytes.
+        assert_eq!(
+            fs::read(&authority_db).expect("re-read corrupt authority db"),
+            b"NOT A VALID FSQLITE AUTHORITY HEADER!!!"
+        );
+
+        fs::write(&authority_db, &clean_db).expect("restore clean authority db");
+        let (restored_code, restored_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str,
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--json"),
+        ]);
+        assert_eq!(
+            restored_code, 0,
+            "{format:?}: restored authority.fsqlite must pass: {restored_json}"
+        );
+        assert!(restored_json.contains("\"overall_status\":\"ok\""));
+        assert!(restored_json.contains("\"code\":\"FG_DOCTOR_REPO_HEALTHY\""));
+        assert!(restored_json.contains("\"auto_repaired\":false"));
     }
+}
+
+#[test]
+fn native_repo_doctor_json_golden_redaction_and_missing_authority_hard_fail() {
+    // 1. Missing authority.fsqlite in empty dir MUST hard-fail (never silent skip).
+    let empty_scratch = Scratch::new("missing-authority");
+    assert!(
+        find_authority_db_file(&empty_scratch.0).is_none(),
+        "empty storage root must report absent authority.fsqlite"
+    );
+    let (missing_code, missing_json) = run_repo_doctor_json(&[
+        s("doctor"),
+        empty_scratch.0.display().to_string(),
+        s(TENANT_HEX),
+        s(REPO_HEX),
+        s("--json"),
+    ]);
+    assert_ne!(missing_code, 0);
+    assert!(missing_json.contains("\"schema\":\"frankengit.repo-doctor.v1\""));
+    assert!(missing_json.contains("\"overall_status\":\"failed\""));
+    assert!(missing_json.contains("\"auto_repaired\":false"));
+    assert!(missing_json.contains("\"claim_class\":\"CLAIM-006\""));
+    assert!(missing_json.contains("\"remediation\":"));
+    assert!(missing_json.contains("\"non_claim\":"));
+
+    // 2. Native JSON schema golden checks in BOTH SHA-1 and SHA-256.
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new(match format {
+            GitHashAlgorithm::Sha1 => "json-sha1",
+            GitHashAlgorithm::Sha256 => "json-sha256",
+        });
+        let storage = scratch.0.join("storage");
+        let (commit_oid, incarnation) = seed_repo_with_commit(&scratch, &storage, format);
+        let root_str = storage.display().to_string();
+        let oid_hex = commit_oid.to_string();
+
+        let (ok_code, ok_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            oid_hex.clone(),
+            s("--expected-incarnation"),
+            incarnation.clone(),
+            s("--json"),
+        ]);
+        assert_eq!(ok_code, 0, "{format:?}: clean --json failed: {ok_json}");
+        assert!(ok_json.contains("\"schema\":\"frankengit.repo-doctor.v1\""));
+        assert!(ok_json.contains("\"overall_status\":\"ok\""));
+        assert!(ok_json.contains("\"code\":\"FG_DOCTOR_REPO_HEALTHY\""));
+        assert!(ok_json.contains("\"auto_repaired\":false"));
+        assert!(ok_json.contains(&format!("\"repository_incarnation\":\"{incarnation}\"")));
+        assert!(ok_json.contains(&format!("\"sampled_object\":\"{oid_hex}\"")));
+
+        // Cross-format OID refusal returns typed JSON with auto_repaired=false.
+        let wrong_fmt_oid = match format {
+            GitHashAlgorithm::Sha1 => "b".repeat(64),
+            GitHashAlgorithm::Sha256 => "b".repeat(40),
+        };
+        let (xf_code, xf_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            wrong_fmt_oid,
+            s("--json"),
+        ]);
+        assert_eq!(xf_code, 1);
+        assert!(xf_json.contains("\"code\":\"FG_DOCTOR_SAMPLE_FORMAT_MISMATCH\""));
+        assert!(xf_json.contains("\"auto_repaired\":false"));
+
+        // Corrupt joint-budget ledger under read-only --joint-budget --json reports failure
+        // without mutating bytes; explicit --repair-joint-budget --json recovers cleanly.
+        let ledger = storage.join("maintenance/joint-budget.v1");
+        fs::create_dir_all(ledger.parent().expect("parent")).expect("mkdir maintenance");
+        let bad_jb = b"CORRUPT_JB_NATIVE_JSON_TEST";
+        fs::write(&ledger, bad_jb).expect("write corrupt jb");
+        let (jb_bad_code, jb_bad_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--joint-budget"),
+            s("--json"),
+        ]);
+        assert_eq!(
+            jb_bad_code, 1,
+            "{format:?}: expected failed joint-budget json: {jb_bad_json}"
+        );
+        assert!(jb_bad_json.contains("\"code\":\"FG_DOCTOR_JOINT_BUDGET_UNHEALTHY\""));
+        assert!(jb_bad_json.contains("\"auto_repaired\":false"));
+        assert_eq!(fs::read(&ledger).expect("re-read jb"), bad_jb);
+
+        let (jb_rep_code, jb_rep_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str,
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--repair-joint-budget"),
+            s("--json"),
+        ]);
+        assert_eq!(jb_rep_code, 0, "{format:?}: repair failed: {jb_rep_json}");
+        assert!(jb_rep_json.contains("\"code\":\"FG_DOCTOR_JOINT_BUDGET_REPAIRED\""));
+        assert!(jb_rep_json.contains("\"recovery_status\":\"quarantined_and_rebuilt\""));
+    }
+
+    // 3. Secret redaction guard across PAT, setup token, and Bearer tokens.
+    let redacted = redact_doctor_secrets(
+        "path fg_pat_secret999 setup fg_setup_token777 header Bearer secret_bearer_xyz",
+    );
+    assert!(!redacted.contains("fg_pat_secret999"));
+    assert!(!redacted.contains("fg_setup_token777"));
+    assert!(!redacted.contains("secret_bearer_xyz"));
 }
 
 #[test]

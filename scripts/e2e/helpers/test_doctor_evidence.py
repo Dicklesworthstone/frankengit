@@ -105,6 +105,81 @@ class TestDoctorEvidence(unittest.TestCase):
         self.assertTrue(any("duplicate" in e for e in errs))
         self.assertTrue(any("failed" in e for e in errs))
 
+    def test_authority_fsqlite_locator_and_anti_silent_skip_key_enforcement(self) -> None:
+        import pathlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="fg051b-auth-test-") as td:
+            root = pathlib.Path(td)
+            # Planted missing authority.fsqlite -> returns None (must hard-fail in driver).
+            self.assertIsNone(de.find_authority_db_file(root))
+            # Real authority.fsqlite is preferred and found explicitly.
+            db_path = root / "nested" / "authority.fsqlite"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            db_path.write_bytes(b"SQLite format 3\x00")
+            self.assertEqual(de.find_authority_db_file(root), db_path)
+
+        # Complete exact check-key set passes.
+        full_checks = {k: True for k in de.EXPECTED_REPO_CHECK_KEYS}
+        self.assertEqual(de.validate_repo_check_keys(full_checks), [])
+
+        # Dropping corrupt_authority_detected or restored_authority_clean MUST fail closed.
+        missing_auth = dict(full_checks)
+        del missing_auth["corrupt_authority_detected"]
+        errs = de.validate_repo_check_keys(missing_auth)
+        self.assertTrue(any("corrupt_authority_detected" in e for e in errs), errs)
+
+    def test_native_doctor_json_validator_and_concurrent_trace_guards(self) -> None:
+        clean_doc = {
+            "schema": de.REPO_DOCTOR_SCHEMA,
+            "schema_version": 1,
+            "overall_status": "ok",
+            "code": "FG_DOCTOR_REPO_HEALTHY",
+            "severity": "info",
+            "claim_class": "CLAIM-006",
+            "observed_basis": "generation=2",
+            "auto_repaired": False,
+            "remediation": "none",
+            "non_claim": "single-node",
+            "findings": [{"code": "FG_DOCTOR_REPO_HEALTHY", "auto_repaired": False}],
+        }
+        self.assertEqual(de.validate_native_doctor_json(clean_doc, expect_ok=True), [])
+
+        bad_auto = dict(clean_doc, auto_repaired=True)
+        self.assertTrue(de.validate_native_doctor_json(bad_auto, expect_ok=True))
+
+        leaked = dict(clean_doc, observed_basis="leaked fg_pat_secret999")
+        self.assertTrue(de.validate_native_doctor_json(leaked, expect_ok=True))
+
+        # True overlapping monotone concurrent trace passes.
+        good_reads = [
+            {"start_ns": 100, "end_ns": 150, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 1},
+            {"start_ns": 160, "end_ns": 220, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 2},
+        ]
+        ok, summary = de.validate_concurrent_trace(good_reads, 120, 200, 1, 4)
+        self.assertTrue(ok, summary)
+        self.assertEqual(summary["overlapping_reads"], 2)
+
+        # Zero-overlap sequential trace MUST fail closed.
+        seq_reads = [
+            {"start_ns": 10, "end_ns": 50, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 1},
+            {"start_ns": 300, "end_ns": 350, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 4},
+        ]
+        ok_seq, _ = de.validate_concurrent_trace(seq_reads, 120, 200, 1, 4)
+        self.assertFalse(ok_seq)
+
+        # Non-monotone generation regression MUST fail closed.
+        regressed = [
+            {"start_ns": 100, "end_ns": 150, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 3},
+            {"start_ns": 160, "end_ns": 220, "exit_code": 0, "json_valid": True, "auto_repaired": False, "generation": 2},
+        ]
+        ok_reg, _ = de.validate_concurrent_trace(regressed, 120, 200, 1, 4)
+        self.assertFalse(ok_reg)
+
+        # Full 78-verb CLI contract inventory is non-empty and unique.
+        self.assertEqual(len(de.ALL_DOCUMENTED_FG_VERBS), 78)
+        self.assertEqual(len(set(de.ALL_DOCUMENTED_FG_VERBS)), 78)
+
 
 if __name__ == "__main__":
     unittest.main()

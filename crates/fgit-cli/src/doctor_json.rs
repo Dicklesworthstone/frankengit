@@ -1,0 +1,618 @@
+//! Native canonical JSON finding output for repository `fg doctor`
+//! (`frankengit-ighk`, FG-051b).
+//!
+//! Emits a stable, machine-verifiable JSON envelope (`frankengit.repo-doctor.v1`)
+//! directly from production `fg doctor` execution so harnesses and operators
+//! consume real native findings rather than scraping human stdout. Read-only
+//! invocations strictly emit `auto_repaired: false` and redact all secret token
+//! patterns before serialization.
+
+use std::fmt::Write as _;
+
+use fgit_identity::entitlement::json_quote;
+use fgit_node::{DoctorReport, Grade, JointBudgetLedgerRecovery, ServiceClass};
+
+use crate::{CliOutcome, CliRefusal, run};
+
+/// Stable schema identifier for repository `fg doctor --json` output.
+pub const REPO_DOCTOR_JSON_SCHEMA: &str = "frankengit.repo-doctor.v1";
+
+/// Human-readable usage text for `fg doctor --help`.
+pub const REPO_DOCTOR_USAGE: &str = "\
+usage:
+  fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-oid]
+            [--expected-incarnation <hex>] [--joint-budget] [--repair-joint-budget] [--json]
+  fg doctor --installation <config-dir> [--json]
+
+Inspects canonical repository authority head, optional sampled Git object integrity
+(SHA-1 or SHA-256), incarnation binding, and joint-budget ledger conservation.
+Read-only by default (auto_repaired=false); `--repair-joint-budget` is explicit opt-in.";
+
+const REPO_DOCTOR_NON_CLAIM: &str = "Single-node local repository inspection against canonical authority and sampled local object custody; does not prove distributed consensus or uninspected object completeness.";
+
+/// Structured native finding entry emitted inside `frankengit.repo-doctor.v1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoDoctorFinding {
+    pub code: &'static str,
+    pub domain: &'static str,
+    pub severity: &'static str,
+    pub claim_class: &'static str,
+    pub observed_basis: String,
+    pub auto_repaired: bool,
+    pub remediation: &'static str,
+    pub non_claim: &'static str,
+    pub passed: bool,
+}
+
+impl RepoDoctorFinding {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"code\":{},\"domain\":{},\"severity\":{},\"claim_class\":{},\"observed_basis\":{},\"auto_repaired\":{},\"remediation\":{},\"non_claim\":{},\"passed\":{}}}",
+            json_quote(self.code),
+            json_quote(self.domain),
+            json_quote(self.severity),
+            json_quote(self.claim_class),
+            json_quote(&redact_doctor_secrets(&self.observed_basis)),
+            self.auto_repaired,
+            json_quote(self.remediation),
+            json_quote(self.non_claim),
+            self.passed,
+        )
+    }
+}
+
+/// Redacts credential/token patterns (`fg_pat_*`, `fg_setup_*`, `Bearer <tok>`,
+/// `token=<tok>`, `secret=<tok>`, `password=<tok>`) so repository doctor JSON
+/// output never discloses operator or cross-principal secrets.
+#[must_use]
+pub fn redact_doctor_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(prefix) = matching_secret_prefix(&bytes[i..]) {
+            if matches!(prefix, b"fg_pat_" | b"fg_setup_") {
+                out.push_str("[REDACTED]");
+                i += prefix.len();
+                while i < len && is_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            if prefix.eq_ignore_ascii_case(b"Bearer ") {
+                out.push_str("Bearer [REDACTED]");
+                i += prefix.len();
+                while i < len && bytes[i] == b' ' {
+                    i += 1;
+                }
+                while i < len && is_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            // Key=value forms: keep key name, redact secret value.
+            let prefix_str = std::str::from_utf8(prefix).unwrap_or("");
+            out.push_str(prefix_str);
+            out.push_str("[REDACTED]");
+            i += prefix.len();
+            while i < len && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn matching_secret_prefix(slice: &[u8]) -> Option<&'static [u8]> {
+    for prefix in [
+        b"fg_pat_".as_slice(),
+        b"fg_setup_".as_slice(),
+        b"token=".as_slice(),
+        b"secret=".as_slice(),
+        b"password=".as_slice(),
+    ] {
+        if slice.starts_with(prefix) {
+            return Some(prefix);
+        }
+    }
+    if slice.len() >= 7 && slice[..7].eq_ignore_ascii_case(b"Bearer ") {
+        return Some(b"Bearer ");
+    }
+    None
+}
+
+const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+}
+
+/// Executes `fg doctor ... --json` (excluding `--installation`) and returns
+/// `(exit_code, canonical_json)`.
+#[must_use]
+pub fn run_repo_doctor_json(arguments: &[String]) -> (u8, String) {
+    let mut json_count = 0usize;
+    let mut filtered = Vec::with_capacity(arguments.len());
+    for arg in arguments {
+        if arg == "--json" {
+            json_count += 1;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    if json_count > 1 {
+        return (2, render_repo_doctor_refusal_json(&CliRefusal::Usage));
+    }
+    match run(&filtered) {
+        Ok(outcome) => render_repo_doctor_outcome_json(&outcome),
+        Err(refusal) => {
+            let exit_code = refusal_exit_code(&refusal);
+            (exit_code, render_repo_doctor_refusal_json(&refusal))
+        }
+    }
+}
+
+/// Renders a successful `CliOutcome::Doctor*` variant into `(exit_code, json)`.
+#[must_use]
+pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
+    match outcome {
+        CliOutcome::Doctor(report) => {
+            let finding = healthy_repo_finding(report);
+            let json = render_envelope(&EnvelopeParams {
+                overall_status: "ok",
+                code: finding.code,
+                severity: finding.severity,
+                observed_basis: &finding.observed_basis,
+                auto_repaired: false,
+                remediation: finding.remediation,
+                report: Some(report),
+                include_joint_budget: false,
+                recovery_status: None,
+                findings: std::slice::from_ref(&finding),
+            });
+            (0, json)
+        }
+        CliOutcome::DoctorWithJointBudget(report) => {
+            let repo_finding = healthy_repo_finding(report);
+            let jb = report.joint_budget();
+            let jb_ok = jb.pool_conserved && !jb.closed;
+            let jb_finding = RepoDoctorFinding {
+                code: if jb_ok {
+                    "FG_DOCTOR_JOINT_BUDGET_HEALTHY"
+                } else {
+                    "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY"
+                },
+                domain: "joint_budget",
+                severity: if jb_ok { "info" } else { "high" },
+                claim_class: "CLAIM-006",
+                observed_basis: format!(
+                    "pool_conserved={}; closed={}; slots={}/{}; outstanding={}; queued={}",
+                    jb.pool_conserved,
+                    jb.closed,
+                    jb.available_capacity.get(Grade::FailureDomainSlots),
+                    jb.total_capacity.get(Grade::FailureDomainSlots),
+                    jb.total_outstanding_permits,
+                    jb.total_queued_waiters,
+                ),
+                auto_repaired: false,
+                remediation: if jb_ok {
+                    "None required; joint-budget conservation holds."
+                } else {
+                    "Run `fg doctor <storage-root> <tenant> <repo> --repair-joint-budget` explicitly after inspecting the finding."
+                },
+                non_claim: REPO_DOCTOR_NON_CLAIM,
+                passed: jb_ok,
+            };
+            let (exit_code, overall, top_code, top_sev, top_rem) = if jb_ok {
+                (
+                    0_u8,
+                    "ok",
+                    "FG_DOCTOR_REPO_HEALTHY",
+                    "info",
+                    "None required; canonical authority and joint-budget ledger are healthy.",
+                )
+            } else {
+                (
+                    1_u8,
+                    "failed",
+                    "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY",
+                    "high",
+                    jb_finding.remediation,
+                )
+            };
+            let top_basis = format!(
+                "{}; {}",
+                repo_finding.observed_basis, jb_finding.observed_basis
+            );
+            let findings = [repo_finding, jb_finding];
+            let json = render_envelope(&EnvelopeParams {
+                overall_status: overall,
+                code: top_code,
+                severity: top_sev,
+                observed_basis: &top_basis,
+                auto_repaired: false,
+                remediation: top_rem,
+                report: Some(report),
+                include_joint_budget: true,
+                recovery_status: None,
+                findings: &findings,
+            });
+            (exit_code, json)
+        }
+        CliOutcome::DoctorWithJointBudgetRecovery { report, recovery } => {
+            let repo_finding = healthy_repo_finding(report);
+            let (recovery_status, auto_repaired, detail) = match recovery {
+                JointBudgetLedgerRecovery::Healthy { .. } => (
+                    "healthy",
+                    false,
+                    "joint-budget ledger was already healthy".to_owned(),
+                ),
+                JointBudgetLedgerRecovery::Initialized { .. } => (
+                    "initialized",
+                    false,
+                    "initialized missing joint-budget ledger via explicit opt-in".to_owned(),
+                ),
+                JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+                    quarantine_path, ..
+                } => (
+                    "quarantined_and_rebuilt",
+                    true,
+                    format!(
+                        "explicit opt-in quarantined damaged ledger to {} and rebuilt conserved ledger",
+                        quarantine_path.display()
+                    ),
+                ),
+            };
+            let rec_finding = RepoDoctorFinding {
+                code: if auto_repaired {
+                    "FG_DOCTOR_JOINT_BUDGET_REPAIRED"
+                } else {
+                    "FG_DOCTOR_JOINT_BUDGET_HEALTHY"
+                },
+                domain: "joint_budget_recovery",
+                severity: "info",
+                claim_class: "CLAIM-006",
+                observed_basis: detail,
+                auto_repaired,
+                remediation: "Inspect quarantined file if present and verify steady-state conservation with `--joint-budget`.",
+                non_claim: REPO_DOCTOR_NON_CLAIM,
+                passed: true,
+            };
+            let top_basis = format!(
+                "{}; {}",
+                repo_finding.observed_basis, rec_finding.observed_basis
+            );
+            let findings = [repo_finding, rec_finding];
+            let json = render_envelope(&EnvelopeParams {
+                overall_status: "ok",
+                code: findings[1].code,
+                severity: "info",
+                observed_basis: &top_basis,
+                auto_repaired,
+                remediation: findings[1].remediation,
+                report: Some(report),
+                include_joint_budget: true,
+                recovery_status: Some(recovery_status),
+                findings: &findings,
+            });
+            (0, json)
+        }
+        other => {
+            let finding = RepoDoctorFinding {
+                code: "FG_DOCTOR_UNEXPECTED_OUTCOME",
+                domain: "repository_doctor",
+                severity: "high",
+                claim_class: "CLAIM-006",
+                observed_basis: format!("unexpected non-doctor CLI outcome: {other:?}"),
+                auto_repaired: false,
+                remediation: "Invoke `fg doctor <storage-root> <tenant> <repo> [--json]`.",
+                non_claim: REPO_DOCTOR_NON_CLAIM,
+                passed: false,
+            };
+            let json = render_envelope(&EnvelopeParams {
+                overall_status: "failed",
+                code: finding.code,
+                severity: finding.severity,
+                observed_basis: &finding.observed_basis,
+                auto_repaired: false,
+                remediation: finding.remediation,
+                report: None,
+                include_joint_budget: false,
+                recovery_status: None,
+                findings: std::slice::from_ref(&finding),
+            });
+            (2, json)
+        }
+    }
+}
+
+/// Renders a typed `CliRefusal` from `fg doctor` into canonical native JSON.
+#[must_use]
+pub fn render_repo_doctor_refusal_json(refusal: &CliRefusal) -> String {
+    let raw_message = redact_doctor_secrets(&refusal.to_string());
+    let (code, domain, severity, remediation) = classify_refusal(refusal, &raw_message);
+    let finding = RepoDoctorFinding {
+        code,
+        domain,
+        severity,
+        claim_class: "CLAIM-006",
+        observed_basis: raw_message,
+        auto_repaired: false,
+        remediation,
+        non_claim: REPO_DOCTOR_NON_CLAIM,
+        passed: false,
+    };
+    render_envelope(&EnvelopeParams {
+        overall_status: "failed",
+        code: finding.code,
+        severity: finding.severity,
+        observed_basis: &finding.observed_basis,
+        auto_repaired: false,
+        remediation: finding.remediation,
+        report: None,
+        include_joint_budget: false,
+        recovery_status: None,
+        findings: std::slice::from_ref(&finding),
+    })
+}
+
+fn healthy_repo_finding(report: &DoctorReport) -> RepoDoctorFinding {
+    let generation = report.authority_head().receipt().generation().get();
+    let sample_part = report
+        .sampled_object()
+        .map_or_else(String::new, |id| format!("; verified_object_sample={id}"));
+    RepoDoctorFinding {
+        code: "FG_DOCTOR_REPO_HEALTHY",
+        domain: "repository_authority",
+        severity: "info",
+        claim_class: "CLAIM-006",
+        observed_basis: format!(
+            "authenticated authority head at generation={generation}; repository_incarnation={}; object_format={}{sample_part}",
+            report.repository_incarnation_id(),
+            report.object_format().as_str(),
+        ),
+        auto_repaired: false,
+        remediation: "None required; canonical authority head verified cleanly.",
+        non_claim: REPO_DOCTOR_NON_CLAIM,
+        passed: true,
+    }
+}
+
+const fn refusal_exit_code(refusal: &CliRefusal) -> u8 {
+    match refusal {
+        CliRefusal::Usage
+        | CliRefusal::Tenant(_)
+        | CliRefusal::Repository(_)
+        | CliRefusal::RepositoryIncarnation(_)
+        | CliRefusal::Principal(_)
+        | CliRefusal::Object(_) => 2,
+        _ => 1,
+    }
+}
+
+fn classify_refusal(
+    refusal: &CliRefusal,
+    message: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match refusal {
+        CliRefusal::Usage => (
+            "FG_DOCTOR_USAGE_ERROR",
+            "cli_usage",
+            "high",
+            "Run `fg doctor --help` and supply `<storage-root> <tenant> <repo>` or `--installation <config-dir>`.",
+        ),
+        CliRefusal::SampleObjectFormat { .. } => (
+            "FG_DOCTOR_SAMPLE_FORMAT_MISMATCH",
+            "object_domain",
+            "high",
+            "Supply a sample object ID in the repository's permanent SHA-1 (40 hex) or SHA-256 (64 hex) domain.",
+        ),
+        CliRefusal::Object(_) => (
+            "FG_DOCTOR_INVALID_OBJECT_ID",
+            "object_domain",
+            "high",
+            "Supply a canonical lowercase hexadecimal Git object ID (40 chars for SHA-1 or 64 chars for SHA-256).",
+        ),
+        CliRefusal::Tenant(_)
+        | CliRefusal::Repository(_)
+        | CliRefusal::RepositoryIncarnation(_)
+        | CliRefusal::Principal(_) => (
+            "FG_DOCTOR_INVALID_IDENTITY",
+            "identity_parsing",
+            "high",
+            "Supply canonical lowercase 32-hex tenant/repository/principal/incarnation identifiers.",
+        ),
+        CliRefusal::JointBudgetRecovery(_) | CliRefusal::JointBudgetRecoveryCleanup { .. } => (
+            "FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED",
+            "joint_budget_recovery",
+            "critical",
+            "Inspect maintenance directory permissions and quarantine files before retrying `--repair-joint-budget`.",
+        ),
+        _ => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("incarnation") {
+                (
+                    "FG_DOCTOR_INCARNATION_MISMATCH",
+                    "repository_incarnation",
+                    "critical",
+                    "Verify the target repository incarnation matches the expected repository custody lineage.",
+                )
+            } else if lower.contains("unresolved")
+                || lower.contains("rollback")
+                || lower.contains("stale head")
+                || lower.contains("higher")
+            {
+                (
+                    "FG_DOCTOR_HIGHER_UNRESOLVED_ROOT",
+                    "authority_continuity",
+                    "critical",
+                    "Do not roll back to an older root; restore missing higher-generation authority/object custody from verified backups.",
+                )
+            } else if lower.contains("object")
+                || lower.contains("digest")
+                || lower.contains("checksum")
+                || lower.contains("inflate")
+                || lower.contains("missing canonical")
+            {
+                (
+                    "FG_DOCTOR_OBJECT_CORRUPT_OR_MISSING",
+                    "object_integrity",
+                    "critical",
+                    "Quarantine damaged object custody and recover exact verified bytes via RaptorQ repair or signed backup.",
+                )
+            } else if lower.contains("authority")
+                || lower.contains("sqlite")
+                || lower.contains("fsqlite")
+                || lower.contains("database")
+                || lower.contains("corrupt")
+                || lower.contains("genesis")
+                || lower.contains("not initialized")
+            {
+                (
+                    "FG_DOCTOR_AUTHORITY_UNAVAILABLE_OR_CORRUPT",
+                    "canonical_authority",
+                    "critical",
+                    "Inspect `authority.fsqlite` integrity and restore canonical authority from a verified backup without mutating corrupt files in place.",
+                )
+            } else {
+                (
+                    "FG_DOCTOR_NODE_REFUSAL",
+                    "repository_doctor",
+                    "critical",
+                    "Inspect typed refusal basis and verify local repository storage custody before retrying.",
+                )
+            }
+        }
+    }
+}
+
+struct EnvelopeParams<'a> {
+    overall_status: &'a str,
+    code: &'a str,
+    severity: &'a str,
+    observed_basis: &'a str,
+    auto_repaired: bool,
+    remediation: &'a str,
+    report: Option<&'a DoctorReport>,
+    include_joint_budget: bool,
+    recovery_status: Option<&'a str>,
+    findings: &'a [RepoDoctorFinding],
+}
+
+fn render_envelope(params: &EnvelopeParams<'_>) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = write!(
+        out,
+        "{{\"schema\":{},\"schema_version\":1,\"overall_status\":{},\"code\":{},\"severity\":{},\"claim_class\":\"CLAIM-006\",\"observed_basis\":{},\"auto_repaired\":{},\"remediation\":{},\"non_claim\":{}",
+        json_quote(REPO_DOCTOR_JSON_SCHEMA),
+        json_quote(params.overall_status),
+        json_quote(params.code),
+        json_quote(params.severity),
+        json_quote(&redact_doctor_secrets(params.observed_basis)),
+        params.auto_repaired,
+        json_quote(params.remediation),
+        json_quote(REPO_DOCTOR_NON_CLAIM),
+    );
+    if let Some(rep) = params.report {
+        let generation = rep.authority_head().receipt().generation().get();
+        let inc = rep.repository_incarnation_id().to_string();
+        let fmt = rep.object_format().as_str();
+        let _ = write!(
+            out,
+            ",\"generation\":{generation},\"repository_incarnation\":{},\"object_format\":{}",
+            json_quote(&inc),
+            json_quote(fmt),
+        );
+        if let Some(sample) = rep.sampled_object() {
+            let sample_text = sample.to_string();
+            let _ = write!(out, ",\"sampled_object\":{}", json_quote(&sample_text));
+        } else {
+            out.push_str(",\"sampled_object\":null");
+        }
+        if params.include_joint_budget {
+            let jb = rep.joint_budget();
+            let total_refused: u64 = ServiceClass::ALL
+                .into_iter()
+                .map(|c| jb.class(c).total_refused)
+                .sum();
+            let _ = write!(
+                out,
+                ",\"joint_budget\":{{\"pool_conserved\":{},\"closed\":{},\"available_slots\":{},\"total_slots\":{},\"outstanding_permits\":{},\"queued_waiters\":{},\"refused_total\":{total_refused}}}",
+                jb.pool_conserved,
+                jb.closed,
+                jb.available_capacity.get(Grade::FailureDomainSlots),
+                jb.total_capacity.get(Grade::FailureDomainSlots),
+                jb.total_outstanding_permits,
+                jb.total_queued_waiters,
+            );
+        } else {
+            out.push_str(",\"joint_budget\":null");
+        }
+    } else {
+        out.push_str(",\"generation\":null,\"repository_incarnation\":null,\"object_format\":null,\"sampled_object\":null,\"joint_budget\":null");
+    }
+    match params.recovery_status {
+        Some(status) => {
+            let _ = write!(out, ",\"recovery_status\":{}", json_quote(status));
+        }
+        None => out.push_str(",\"recovery_status\":null"),
+    }
+    out.push_str(",\"findings\":[");
+    for (idx, finding) in params.findings.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&finding.to_json());
+    }
+    out.push_str("]}");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgit_types::GitHashAlgorithm;
+
+    #[test]
+    fn secret_redaction_strips_pat_setup_bearer_and_kv_tokens() {
+        let raw = "refused with fg_pat_alpha_999 and fg_setup_beta_123 Authorization: Bearer tok_xyz token=abc123 password=pw9";
+        let redacted = redact_doctor_secrets(raw);
+        assert!(!redacted.contains("fg_pat_alpha_999"));
+        assert!(!redacted.contains("fg_setup_beta_123"));
+        assert!(!redacted.contains("tok_xyz"));
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("pw9"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn refusal_json_emits_required_schema_and_auto_repaired_false() {
+        let json = render_repo_doctor_refusal_json(&CliRefusal::SampleObjectFormat {
+            repository: GitHashAlgorithm::Sha1,
+            sample: GitHashAlgorithm::Sha256,
+        });
+        assert!(json.contains("\"schema\":\"frankengit.repo-doctor.v1\""));
+        assert!(json.contains("\"overall_status\":\"failed\""));
+        assert!(json.contains("\"code\":\"FG_DOCTOR_SAMPLE_FORMAT_MISMATCH\""));
+        assert!(json.contains("\"claim_class\":\"CLAIM-006\""));
+        assert!(json.contains("\"auto_repaired\":false"));
+        assert!(json.contains("\"non_claim\":"));
+    }
+
+    #[test]
+    fn duplicate_json_flag_is_refused_with_typed_usage_error() {
+        let args = vec![
+            "doctor".to_owned(),
+            "--json".to_owned(),
+            "--json".to_owned(),
+        ];
+        let (code, json) = run_repo_doctor_json(&args);
+        assert_eq!(code, 2);
+        assert!(json.contains("\"code\":\"FG_DOCTOR_USAGE_ERROR\""));
+        assert!(json.contains("\"auto_repaired\":false"));
+    }
+}

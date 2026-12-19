@@ -131,6 +131,23 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             }
         };
     }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "doctor")
+    {
+        if arguments[1..]
+            .iter()
+            .any(|argument| argument == "--help" || argument == "-h")
+        {
+            println!("{}", fgit_cli::doctor_json::REPO_DOCTOR_USAGE);
+            return ExitCode::SUCCESS;
+        }
+        if arguments[1..].iter().any(|argument| argument == "--json") {
+            let (code, rendered) = fgit_cli::doctor_json::run_repo_doctor_json(&arguments);
+            println!("{rendered}");
+            return ExitCode::from(code);
+        }
+    }
     if arguments.first().is_some_and(|argument| argument == "lfs") {
         #[cfg(unix)]
         {
