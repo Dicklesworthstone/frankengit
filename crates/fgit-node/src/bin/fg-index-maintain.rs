@@ -406,6 +406,7 @@ fn run_controlled_with_budget(
         service::increment(&mut receipt.passes)?;
         let mut saw_transient = false;
         let mut saw_target_change = false;
+        let mut pass_head_id: Option<RepositoryAuthorityHeadId> = None;
         for reference in &options.refs {
             stop.observe(&options.directory);
             if stop.requested {
@@ -495,6 +496,57 @@ fn run_controlled_with_budget(
                     }
                 }
                 continue; // Recovery and a new build are separate invocations.
+            }
+            // O(1) authenticated head-id fast path: once a suppression
+            // watermark for this ref has been verified in this session against
+            // the live materialized target (confirming both source_head and
+            // tip_commit), subsequent passes only need a single authenticated
+            // head read (shared across all refs in this pass) — zero immutable
+            // ref-state, config, or history materialization while the canonical
+            // authority head is unchanged.
+            if let Some(watermark) = row.suppressed_refusal.as_ref()
+                && watermark.config_digest == cfg_digest
+                && session.announced_suppressions.get(reference.as_bytes()) == Some(watermark)
+            {
+                let head_result = match pass_head_id {
+                    Some(cached) => Ok(cached),
+                    None => match drive(
+                        node,
+                        &request,
+                        &options.directory,
+                        backend::observe_authority_head_id(node, &request),
+                        &mut stop,
+                    ) {
+                        Ok(id) => {
+                            pass_head_id = Some(id);
+                            Ok(id)
+                        }
+                        Err(error) => Err(error),
+                    },
+                };
+                match head_result {
+                    Ok(current_head_id)
+                        if backend::head_digest(&current_head_id)? == watermark.source_head =>
+                    {
+                        healthy = false;
+                        service::increment(&mut receipt.suppressed_refusals)?;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        healthy = false;
+                        saw_transient = true;
+                        service::increment(&mut receipt.refused)?;
+                        emit(
+                            options,
+                            reference,
+                            "refused",
+                            ",\"refusal_class\":\"authority_unavailable\"",
+                        )?;
+                        eprintln!("Index maintenance: authority observation refused: {error}");
+                        continue;
+                    }
+                }
             }
             // Cheap O(1) authenticated head+ref observation before any write-ahead
             // checkpoint save or tree traversal.

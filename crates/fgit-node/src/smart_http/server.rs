@@ -1006,6 +1006,9 @@ fn serve_smart_http_profiles_on_runtime(
     if failure.is_none() && !startup_stopped {
         warmup.activate(runtime);
     }
+    const IDLE_ACCEPT_POLL_MIN: Duration = Duration::from_millis(1);
+    const IDLE_ACCEPT_POLL_MAX: Duration = Duration::from_millis(20);
+    let mut idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
     let mut last_eviction_sweep = Instant::now();
     while failure.is_none() && !startup_stopped {
         warmup.poll(runtime);
@@ -1049,6 +1052,7 @@ fn serve_smart_http_profiles_on_runtime(
             if pending[index].finished.load(Ordering::Acquire) {
                 (pending.swap_remove(index).join)();
                 last_activity = Instant::now();
+                idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
             } else {
                 index += 1;
             }
@@ -1190,10 +1194,16 @@ fn serve_smart_http_profiles_on_runtime(
             continue;
         }
         let (stream, peer) = match listener.accept() {
-            Ok(connection) => connection,
+            Ok(connection) => {
+                idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
+                connection
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                runtime.wait_for(Duration::from_millis(1));
+                runtime.wait_for(idle_accept_poll);
+                idle_accept_poll = idle_accept_poll
+                    .saturating_mul(2)
+                    .min(IDLE_ACCEPT_POLL_MAX);
                 continue;
             }
             Err(source) => {

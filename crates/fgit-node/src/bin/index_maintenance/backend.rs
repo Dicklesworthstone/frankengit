@@ -91,6 +91,26 @@ pub fn config_digest(
     fgit_crypto::sha256_digest(&payload)
 }
 
+/// Single-row O(1) authenticated observation of ONLY the current
+/// `RepositoryAuthorityHeadId` (zero immutable frame reads, zero ref-state or
+/// configuration materialization). Because `RepositoryAuthorityHeadId` is a
+/// SHA-256 commitment over the complete repository authority state at that
+/// head, an unchanged head identity proves no ref tip or hidden-ref policy has
+/// changed since the head was verified.
+pub(super) async fn observe_authority_head_id(
+    node: &OneNode,
+    request: &NodeRequestContext,
+) -> Result<RepositoryAuthorityHeadId, String> {
+    let authenticated = node
+        .authenticate_authority_head_in(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let body = authenticated
+        .body()
+        .map_err(|error| error.to_string())?;
+    fgit_authority::authority_head_identity(&body).map_err(|error| error.to_string())
+}
+
 /// Cheap O(1) authenticated observation of the canonical authority head and
 /// visible ref tip via the node's exact-head materializer cache. Performs zero
 /// tree traversal, zero blob reads, and zero checkpoint writes.
