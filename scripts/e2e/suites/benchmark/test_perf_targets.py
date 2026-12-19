@@ -30,6 +30,133 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 class PerfTargetsUnitTests(unittest.TestCase):
+    def forge_pages(self, fmt="sha1"):
+        issues = pt.expected_perf007_issues(128, pt.PRINCIPAL_HEX)
+        width = 40 if fmt == "sha1" else 64
+        prs = pt.expected_perf007_prs([("writer", "a" * width)] * 26, 26, "b" * width, pt.PRINCIPAL_HEX)
+        fixture = pt.ForgeFixture("31" * 16, fmt, issues, prs)
+        pulls = []
+        for pr in prs:
+            row = {k: pr[k] for k in ("number", "version", "kind", "state", "last_action", "opened_by")}
+            pulls.append(dict(row, data={k: v for k, v in pr.items() if k not in row}))
+        pages = []
+        for rows, key, name, scope in (
+            (issues, "issues", "issue_page", "repository_issues"),
+            (pulls, "pull_requests", "pull_request_page", "native_prs_and_merge_receipts"),
+        ):
+            for start in range(0, len(rows), 25):
+                window = rows[start:start + 25]
+                more = start + 25 < len(rows)
+                pages.append(dict(
+                    type=name, scope=scope, schema_version=1, node_closed=True,
+                    source_head="frankengit/authority-head/v1/v1.0/alg:2/" + "1" * 64,
+                    snapshot_token="alg:2:" + "1" * 64, tenant_id=pt.TENANT_HEX,
+                    repository_id=fixture.repo_id, object_format=fmt, after=start,
+                    count=len(window), limit=25, has_more=more, next_after=start + 25 if more else None,
+                    **{key: window},
+                ))
+        return fixture, deepcopy(pages)
+
+    def read_pages(self, fixture, pages, before=None):
+        responses = [(0, json.dumps(p), "", i + 1) for i, p in enumerate(pages)]
+        with patch.object(pt, "run_cmd", side_effect=responses) as run:
+            observation = pt.read_forge(Path("fg"), Path("node"), fixture, before=before)
+        return observation, [args.args[0] for args in run.call_args_list]
+
+    def test_forge_follows_exact_windows_pinned_across_surfaces_and_restore(self):
+        for fmt in ("sha1", "sha256"):
+            fixture, pages = self.forge_pages(fmt)
+            before, calls = self.read_pages(fixture, pages)
+            self.assertEqual(before["issue_page_ms"], [1, 2, 3, 4, 5, 6])
+            self.assertEqual(before["pr_page_ms"], [7, 8])
+            self.assertNotIn("--expected-head", calls[0])
+            self.assertEqual([int(c[c.index("--after") + 1]) for c in calls], [0, 25, 50, 75, 100, 125, 0, 25])
+            after, restored = self.read_pages(fixture, pages, before)
+            self.assertEqual(after, before)
+            for cmd in calls[1:] + restored:
+                self.assertEqual(cmd[cmd.index("--expected-head") + 1], before["snapshot_token"])
+                self.assertEqual(cmd[cmd.index("--object-format") + 1], fmt)
+
+    def test_forge_rejects_cursor_order_and_head_faults(self):
+        fixture, pages = self.forge_pages()
+        for idx, field, value in (
+            (0, "next_after", 26), (1, "after", 0), (5, "has_more", True),
+            (6, "has_more", 1), (7, "next_after", 25), (0, "snapshot_token", ""),
+            (6, "source_head", "other"), (2, "issues", pages[1]["issues"]),
+            (6, "pull_requests", pages[6]["pull_requests"][::-1]),
+        ):
+            altered = deepcopy(pages)
+            altered[idx][field] = value
+            with self.subTest(idx=idx, field=field), self.assertRaises(transport.Incomplete):
+                self.read_pages(fixture, altered)
+        del pages[-1]["next_after"]
+        with self.assertRaises(transport.Incomplete):
+            self.read_pages(fixture, pages)
+
+    def test_restore_refuses_missing_issue_or_changed_unprojected_pr_field(self):
+        fixture, pages = self.forge_pages("sha256")
+        before, _ = self.read_pages(fixture, pages)
+        missing = deepcopy(pages)
+        missing[5]["issues"].pop()
+        missing[5]["count"] -= 1
+        with self.assertRaisesRegex(transport.Incomplete, "issue_page"):
+            self.read_pages(fixture, missing, before)
+        pages[-1]["pull_requests"][0]["data"]["labels"] = ["changed"]
+        with self.assertRaisesRegex(transport.Incomplete, "pr.*snapshot"):
+            self.read_pages(fixture, pages, before)
+
+    def test_direct_clone_bypasses_meter_and_validates_exact_checkout(self):
+        client = Path("fresh")
+        with patch.object(transport, "PinnedGit") as git, patch.object(pt, "verify_client") as verify, \
+                patch.object(transport, "CloneMeter", side_effect=AssertionError("proxied")):
+            git.run.return_value = (0, "", "", 17)
+            verify.return_value = {"fsck_ms": 400}
+            result = pt.direct_clone(git, client, "http://127.0.0.1:9/", "tip", {"oid"}, {})
+            self.assertEqual(result["clone_ms"], 17)
+            self.assertEqual(git.run.call_args.args[0], ["clone", "--quiet", "http://127.0.0.1:9/", "fresh"])
+            self.assertTrue(git.run.call_args.kwargs["authenticated"])
+            verify.assert_called_once_with(git, client, "tip", {"oid"}, tags={})
+
+    def test_refresh_uses_both_pins_and_refuses_stale_or_full_rebuild_receipts(self):
+        def receipt(name, token, **fields):
+            doc = dict(type=name, source_commit="new", root_tree="tree", index_number=2,
+                       index_token=token, snapshot_token="head", repository_transaction_created=False,
+                       **fields)
+            return (0, json.dumps(doc), "", 5)
+
+        cold = {"index": {"index_number": 1, "index_token": "old-lex"},
+                "symbol-index": {"index_number": 1, "index_token": "old-sym"}, "snapshot_token": "old"}
+        docs = [receipt("index_refresh", "lex", reused_documents=3, rebuilt_documents=1),
+                receipt("symbol_index_refresh", "sym", reused_files=2, source_blobs_read=1)]
+        with patch.object(pt, "run_cmd", side_effect=docs) as run:
+            warm = pt.activate_indexes(Path("fg"), Path("store"), "repo", "new", "tree", cold)
+        self.assertEqual(warm["lag_ms"], 10)
+        self.assertEqual([c.args[0][-2:] for c in run.call_args_list],
+                         [["refresh", "old-lex"], ["refresh", "old-sym"]])
+        for i, key, value in ((0, "index_number", 1), (0, "index_token", "old-lex"),
+                              (1, "source_commit", "old"), (0, "reused_documents", 0),
+                              (1, "reused_files", False), (1, "snapshot_token", "drift"),
+                              (1, "repository_transaction_created", True)):
+            bad = docs.copy()
+            bad[i] = (0, json.dumps({**json.loads(bad[i][1]), key: value}), "", 5)
+            with self.subTest(key=key), patch.object(pt, "run_cmd", side_effect=bad), \
+                    self.assertRaises(transport.Incomplete):
+                pt.activate_indexes(Path("fg"), Path("store"), "repo", "new", "tree", cold)
+
+    def test_specified_miss_enforcement_and_smoke_provenance(self):
+        row = pt.load_performance_targets(REPO_ROOT / "registries/performance_targets.tsv")[0]
+        row = replace(row, status="specified")
+        missed = pt.RowMeasurement(row, "ms", [10**8], [10**8], True, "exact")
+        hw = dict(os="linux", arch="x86_64", nvme_observed=True, cpu_model="x", ram_gib=64)
+        for strict, state in ((False, "advisory_specified"), (True, "enforced_active")):
+            args = Namespace(smoke=True, strict_thresholds=strict, fg="fg")
+            report, _ = pt.prepare_report(args, [missed], "abc", False, "0" * 64, {}, "", {}, hw)
+            self.assertIs(report["gzl_smoke_mode"], True)
+            self.assertEqual(report["threshold_enforcement_state"], state)
+            self.assertEqual(report["active_threshold_failures"], int(strict))
+            self.assertEqual(report["specified_threshold_exceeded"], int(not strict))
+            self.assertEqual(report["rows"][0]["verdict"], "THRESHOLD_EXCEEDED")
+
     def test_byte_thresholds_use_exact_order_statistics_and_never_round_down_a_miss(self):
         rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / "registries/performance_targets.tsv")}
         for name, limit in (("PERF-002", 160), ("PERF-010", 500)):

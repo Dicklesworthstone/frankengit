@@ -24,6 +24,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-independent-replay
+source "$REPO_ROOT/scripts/e2e/suites/benchmark/runner.sh"
 fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-gzlq"
@@ -34,6 +35,7 @@ fge_context non_claim "Independent single-node consumer replay over perf_targets
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
 GZL_SMOKE="${GZL_SMOKE:-1}"
+[[ $GZL_SMOKE =~ ^[01]$ ]] || fge_die 'GZL_SMOKE must be 0 or 1'
 
 fge_assert_cmd GZL-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
@@ -51,14 +53,17 @@ REPLAY_LOG="$WORK/replay.log"
 
 fge_phase action
 set +e
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "$REPO_ROOT/scripts/e2e/suites/benchmark" -p 'test_perf_targets.py' -v >"$UNIT_LOG" 2>&1
+benchmark_run "$UNIT_LOG" -m unittest discover -s "$REPO_ROOT/scripts/e2e/suites/benchmark" -p 'test_perf_targets.py' -v
 UNIT_EXIT=$?
 
 REPLAY_ARGS=(--fg "$FG_BIN" --out-json "$REPORT_JSON")
 if [ "$GZL_SMOKE" = "1" ]; then
   REPLAY_ARGS+=(--smoke)
 fi
-PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/e2e/suites/benchmark/independent_replay.py" "${REPLAY_ARGS[@]}" >"$REPLAY_LOG" 2>&1
+if [[ ${PERF_TARGETS_STRICT:-0} == 1 ]]; then
+  REPLAY_ARGS+=(--strict-thresholds)
+fi
+benchmark_run "$REPLAY_LOG" "$REPO_ROOT/scripts/e2e/suites/benchmark/independent_replay.py" "${REPLAY_ARGS[@]}"
 REPLAY_EXIT=$?
 set -e
 
@@ -70,6 +75,9 @@ if [ "$REPLAY_EXIT" -ne 0 ] && [ -f "$REPLAY_LOG" ]; then
 fi
 
 if [ -f "$REPORT_JSON" ]; then
+  python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print(json.dumps({k:d[k] for k in ("gzl_smoke_mode","threshold_enforcement_state","specified_threshold_exceeded","active_threshold_failures")}))' "$REPORT_JSON"
   read_check() {
     python3 -c '
 import json, sys
@@ -79,7 +87,8 @@ ev = d["evidence_classification"]
 checks = {
     "clean_repeats": ev["benchmark_evidence"]["repeats_identical_identities"] is True and ev["benchmark_evidence"]["clean_repeats"] == 2,
     "near_ceiling": ev["live_evidence"]["near_state_ceiling_trial"]["limit_101_refused"] is True and ev["live_evidence"]["near_state_ceiling_trial"]["issues_created"] >= 100,
-    "interrupted_no_credit": ev["live_evidence"]["interrupted_run_no_credit"]["no_credit_enforced"] is True,
+    "interrupted_no_credit": all(ev["live_evidence"][key]["no_credit_enforced"] is True for key in
+                                 ("interrupted_run_no_credit", "terminated_run_no_credit")),
     "nine_mutations": ev["fixture_and_mutation_replay_evidence"]["mutations_replayed"] == 9 and ev["fixture_and_mutation_replay_evidence"]["all_refused"] is True,
     "redacted": d["zero_token_leak"] is True and d["neg_058_retained"] is True and d["cleanup_ok"] is True,
 }
@@ -91,7 +100,7 @@ print("true" if checks[k] else "false")
   fge_assert_eq GZL-013 true "$(read_check near_ceiling)" \
     "separate near-state-ceiling paginated trial verified exact order and --limit 101 refusal"
   fge_assert_eq GZL-014 true "$(read_check interrupted_no_credit)" \
-    "real SIGINT-interrupted benchmark run enforced explicit no-credit"
+    "SIGINT and SIGTERM both produced cancelled terminals with zero credit"
   fge_assert_eq GZL-015 true "$(read_check nine_mutations)" \
     "all 9 single-field mutations (swapped refs, reordered pages, stale files, wrong spans, duplicate packets, unrelated 101, altered helper, changed wire framing, partial samples) refused"
   fge_assert_eq GZL-016 true "$(read_check redacted)" \

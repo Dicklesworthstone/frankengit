@@ -211,7 +211,19 @@ run_perf() {
     }
   fi
   echo_step "Running single-node performance targets lane against $fg_binary"
-  FG_BIN="$fg_binary" bash "$ROOT/scripts/e2e/suites/benchmark/perf_targets.sh"
+  local mode="${PERF_TARGETS_SMOKE:-${GZL_SMOKE:-0}}" measured=0 replay=0
+  if [[ "${GZL_SMOKE:-$mode}" != "$mode" || ! "$mode" =~ ^[01]$ ]]; then
+    printf 'verify: PERF_TARGETS_SMOKE and GZL_SMOKE must agree on 0 or 1\n' >&2
+    return 2
+  fi
+  FG_BIN="$fg_binary" PERF_TARGETS_SMOKE="$mode" \
+    bash "$ROOT/scripts/e2e/suites/benchmark/perf_targets.sh" || measured=$?
+  if (( measured >= 128 )); then return "$measured"; fi
+  echo_step "Replaying benchmark observations and negative controls"
+  FG_BIN="$fg_binary" GZL_SMOKE="$mode" \
+    bash "$ROOT/scripts/e2e/suites/benchmark/independent_replay.sh" || replay=$?
+  if (( measured )); then return "$measured"; fi
+  return "$replay"
 }
 
 run_full() {

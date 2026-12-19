@@ -34,7 +34,7 @@ if str(HERE) not in sys.path:
 import perf_targets as pt  # noqa: E402
 import perf_transport as transport  # noqa: E402
 
-TARGET_ROWS = ("PERF-001", "PERF-002", "PERF-007", "PERF-008", "PERF-010")
+TARGET_ROWS = ("PERF-001", "PERF-002", "PERF-007", "PERF-008", "PERF-009", "PERF-010")
 REQUIRED_MUTATIONS = (
     "swapped_refs",
     "reordered_pages",
@@ -58,6 +58,7 @@ def run_benchmark_consumer(
     out_ndjson: Path,
     *,
     smoke: bool,
+    strict: bool,
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]], str]:
     cmd = [
         sys.executable,
@@ -73,14 +74,21 @@ def run_benchmark_consumer(
     ]
     if smoke:
         cmd.append("--smoke")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
+    if strict:
+        cmd.append("--strict-thresholds")
+    # Give the consumer time to drain its own session leaders before escalating.
+    proc = transport.capture(cmd, timeout=600, terminate_grace=90)
+    if not out_json.exists() or not out_ndjson.exists():
         raise RuntimeError(
             f"perf_targets.py failed ({proc.returncode})\nSTDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
         )
     report = json.loads(out_json.read_text(encoding="utf-8"))
+    if (report.get("oracle_failures") != 0 or proc.returncode != int(report["active_threshold_failures"] > 0)
+            or report.get("gzl_smoke_mode") is not smoke
+            or report.get("samples_sha256") != sha256_file(out_ndjson)):
+        raise RuntimeError(f"unqualified benchmark consumer output: {proc.stderr[-600:]!r}")
     samples = [json.loads(line) for line in out_ndjson.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return proc.returncode, report, samples, proc.stdout
+    return proc.returncode, report, samples, proc.stdout.decode()
 
 
 def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[str, Any]:
@@ -112,6 +120,40 @@ def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[
             "p95": row["stats"]["p95"],
             "p99": row["stats"]["p99"],
         }
+
+        if row_id == "PERF-001":
+            direct = row["extra"]["direct_clones"]
+            for n, samples in enumerate((a1, a2), 1):
+                if [x["clone_ms"] for x in direct if x["pass"] == n] != samples:
+                    raise AssertionError("cold clone latency differs from direct listener samples")
+
+        if row_id == "PERF-007":
+            key = lambda x: (x["pass"], x["object_format"])
+            pages = row["extra"]["paginated"]
+            restored = by_id["PERF-009"]["extra"]["paginated_restores"]
+            snapshots = {(x["pass"], x["forge"]["object_format"]): x["forge"] for x in restored}
+            if (len(restored) != 4 or len(pages) != 4 or sorted(map(key, pages)) !=
+                    [(n, fmt) for n in (1, 2) for fmt in ("sha1", "sha256")]):
+                raise AssertionError("missing dual-hash A/A page traversal")
+            for observation in pages:
+                recovered = snapshots[key(observation)]
+                for field in ("snapshot_token", "issue_count", "pr_count", "issue_sha256", "pr_sha256"):
+                    if observation[field] != recovered[field]:
+                        raise AssertionError(f"restored forge differs on {field}")
+                for sample in (observation, recovered):
+                    if (sample["limit"] != 25 or sample["issue_count"] != 128 or sample["pr_count"] != 26
+                            or len(sample["issue_page_ms"]) != 6 or len(sample["pr_page_ms"]) != 2):
+                        raise AssertionError("wrong page workload or pooled latency samples")
+
+        if row_id == "PERF-008":
+            pairs = row["extra"]["index_pairs"]
+            if any(sum(x["pass"] == n for x in pairs) != len(a1) for n in (1, 2)) or len(a1) < 2:
+                raise AssertionError("unbalanced index build and refresh")
+            for pair in pairs:
+                for stage in ("genesis", "refresh"):
+                    op = pair[stage]
+                    if op["lag_ms"] != op["index"]["elapsed_ms"] + op["symbol-index"]["elapsed_ms"]:
+                        raise AssertionError("index lag includes work outside activation")
 
         # Independently recalculate PERF-002 raw HTTP egress ratio from recorded byte totals.
         if row_id == "PERF-002":
@@ -398,18 +440,16 @@ def replay_nine_mutations(
 
     # 2. reordered_pages (PERF-007): swap first two real issues from near-ceiling page1 preserving exact length.
     page1_clean = copy.deepcopy(near_ceiling["captured_page1"])
-    page1_clean["has_more"] = False
-    page1_clean["next_after"] = None
     page1_reordered = copy.deepcopy(page1_clean)
     page1_reordered["issues"][0], page1_reordered["issues"][1] = page1_reordered["issues"][1], page1_reordered["issues"][0]
     assert len(json.dumps(page1_clean)) == len(json.dumps(page1_reordered))
     clean_p7 = pt.verify_perf007_issue_page(
         page1_clean, near_ceiling["expected_page1"],
-        tenant_id=near_ceiling["tenant"], repo_id=near_ceiling["repo"], object_format="sha1",
+        tenant_id=near_ceiling["tenant"], repo_id=near_ceiling["repo"], object_format="sha1", next_after=100,
     )
     bad_p7 = pt.verify_perf007_issue_page(
         page1_reordered, near_ceiling["expected_page1"],
-        tenant_id=near_ceiling["tenant"], repo_id=near_ceiling["repo"], object_format="sha1",
+        tenant_id=near_ceiling["tenant"], repo_id=near_ceiling["repo"], object_format="sha1", next_after=100,
     )
     assert clean_p7 == [] and len(bad_p7) > 0
     results["reordered_pages"] = {"row": "PERF-007", "refused": True, "discrepancy": pt.bound_discrepancies(bad_p7)[0]}
@@ -530,10 +570,10 @@ def replay_nine_mutations(
     return results
 
 
-def test_interrupted_run_gives_no_credit(fg_bin: Path, work: Path) -> dict[str, Any]:
-    """Send SIGINT mid-run to real perf_targets.py and assert explicit no-credit & clean exit."""
-    out_json = work / "interrupted.json"
-    out_ndjson = work / "interrupted.ndjson"
+def test_interrupted_run_gives_no_credit(fg_bin: Path, work: Path, sig: signal.Signals) -> dict[str, Any]:
+    """Send a cancellation signal mid-run to real perf_targets.py and assert explicit no-credit & clean exit."""
+    out_json = work / f"interrupted-{sig.name}.json"
+    out_ndjson = work / f"interrupted-{sig.name}.ndjson"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -553,30 +593,30 @@ def test_interrupted_run_gives_no_credit(fg_bin: Path, work: Path) -> dict[str, 
         text=True,
         start_new_session=True,
     )
-    time.sleep(1.5)
-    proc.send_signal(signal.SIGINT)
     try:
-        _, err = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        _, err = proc.communicate(timeout=5)
-    if proc.returncode == 0:
-        raise AssertionError("interrupted perf_targets.py MUST NOT exit 0")
-    verdicts: list[str] = []
-    if out_json.exists():
-        doc = json.loads(out_json.read_text(encoding="utf-8"))
-        if doc.get("rows_measured", 0) != 0:
-            raise AssertionError(f"interrupted run claimed rows_measured={doc.get('rows_measured')}")
-        verdicts = sorted({r.get("verdict") for r in doc.get("rows", [])})
-        if verdicts and verdicts != ["INCOMPLETE"]:
-            raise AssertionError(f"interrupted run emitted non-INCOMPLETE verdicts: {verdicts}")
-    return {
-        "interrupted_exit_code": proc.returncode,
-        "report_written": out_json.exists(),
-        "verdicts": verdicts,
-        "no_credit_enforced": True,
-        "stderr_excerpt": err.strip()[:160],
-    }
+        time.sleep(1.5)
+        proc.send_signal(sig)
+        _, err = proc.communicate(timeout=90)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=90)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
+                raise
+    doc = json.loads(out_json.read_bytes())
+    terminal = json.loads(out_ndjson.read_bytes().splitlines()[-1])
+    verdicts = sorted({r.get("verdict") for r in doc["rows"]})
+    if (proc.returncode != 130 or doc.get("status") != "cancelled" or doc["rows_measured"] != 0
+            or terminal != {"type": "terminal", "status": "cancelled", "rows_measured": 0}
+            or verdicts != ["INCOMPLETE"] or len(doc["rows"]) != len(pt.WORKLOADS)
+            or doc["samples_sha256"] != sha256_file(out_ndjson)):
+        raise AssertionError(f"{sig.name} did not publish a cancelled, zero-credit result")
+    return {"signal": sig.name, "interrupted_exit_code": proc.returncode, "terminal": terminal,
+            "report_written": True, "verdicts": verdicts, "no_credit_enforced": True,
+            "stderr_excerpt": err.strip()[:160]}
 
 
 def main() -> int:
@@ -584,6 +624,7 @@ def main() -> int:
     parser.add_argument("--fg", type=Path, required=True)
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true", help="Use reduced smoke corpus for fast local replay")
+    parser.add_argument("--strict-thresholds", action="store_true")
     args = parser.parse_args()
 
     fg_bin = args.fg.resolve(strict=True)
@@ -596,8 +637,12 @@ def main() -> int:
         sha, dirty = git.metadata()
 
         # 1. Two clean repeats through the REAL benchmark consumer (separate benchmark evidence).
-        _, rep1, _, _ = run_benchmark_consumer(fg_bin, work / "r1.json", work / "r1.ndjson", smoke=args.smoke)
-        _, rep2, _, _ = run_benchmark_consumer(fg_bin, work / "r2.json", work / "r2.ndjson", smoke=args.smoke)
+        repeats = [run_benchmark_consumer(fg_bin, work / f"r{i}.json", work / f"r{i}.ndjson",
+                                          smoke=args.smoke, strict=args.strict_thresholds) for i in (1, 2)]
+        (_, rep1, samples1, _), (_, rep2, samples2, _) = repeats
+        if (rep1["threshold_enforcement_state"] != rep2["threshold_enforcement_state"]
+                or any(r["sha"] != sha or r["input_sha256"] != inputs for r in (rep1, rep2))):
+            raise AssertionError("benchmark source or policy moved during replay")
         s1 = independently_verify_report(rep1, fg_sha256)
         s2 = independently_verify_report(rep2, fg_sha256)
 
@@ -627,7 +672,10 @@ def main() -> int:
         assert all(v["refused"] is True for v in mutations.values())
 
         # 4. Real interrupted subprocess run -> explicit no-credit.
-        interrupted = test_interrupted_run_gives_no_credit(fg_bin, work)
+        interrupted = test_interrupted_run_gives_no_credit(fg_bin, work, signal.SIGINT)
+        terminated = test_interrupted_run_gives_no_credit(fg_bin, work, signal.SIGTERM)
+        if git.metadata()[0] != sha or pt.input_digests(REPO_ROOT) != inputs or sha256_file(fg_bin) != fg_sha256:
+            raise AssertionError("source or binary moved before replay publication")
 
         # 5. Assemble classified evidence summary (fixture vs live vs benchmark separated!).
         payload = {
@@ -636,6 +684,10 @@ def main() -> int:
             "bead": "frankengit-gzlq",
             "sha": sha,
             "dirty": dirty,
+            "gzl_smoke_mode": args.smoke,
+            "threshold_enforcement_state": rep1["threshold_enforcement_state"],
+            "specified_threshold_exceeded": sum(r["specified_threshold_exceeded"] for r in (rep1, rep2)),
+            "active_threshold_failures": sum(r["active_threshold_failures"] for r in (rep1, rep2)),
             "fg_binary": str(fg_bin),
             "fg_sha256": fg_sha256,
             "git_provenance": git.identity,
@@ -647,6 +699,7 @@ def main() -> int:
                     "repeats_identical_identities": True,
                     "repeat_1": s1,
                     "repeat_2": s2,
+                    "samples": [samples1, samples2],
                 },
                 "live_evidence": {
                     "near_state_ceiling_trial": {
@@ -654,6 +707,7 @@ def main() -> int:
                         if k not in ("captured_page1", "expected_page1", "store_root")
                     },
                     "interrupted_run_no_credit": interrupted,
+                    "terminated_run_no_credit": terminated,
                 },
                 "fixture_and_mutation_replay_evidence": {
                     "mutations_replayed": len(mutations),
@@ -668,15 +722,21 @@ def main() -> int:
         rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         if pt.TOKEN_HEX in rendered:
             raise AssertionError("synthetic benchmark token leaked into independent replay output")
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(rendered, encoding="utf-8")
 
     # Confirm tempdir was cleaned up cleanly.
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
         raise AssertionError("temporary workspace was not cleaned up")
-    return 0
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(rendered, encoding="utf-8")
+    return int(payload["active_threshold_failures"] > 0)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print(json.dumps({"type": "terminal", "status": "cancelled"}), file=sys.stderr)
+        raise SystemExit(130)

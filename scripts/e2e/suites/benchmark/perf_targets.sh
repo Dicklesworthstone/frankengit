@@ -17,6 +17,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init perf-targets
+source "$REPO_ROOT/scripts/e2e/suites/benchmark/runner.sh"
+[[ ${PERF_TARGETS_SMOKE:-0} =~ ^[01]$ ]] || fge_die 'PERF_TARGETS_SMOKE must be 0 or 1'
 fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-root-doctrine-x2mv.4.63"
@@ -50,12 +52,12 @@ fi
 
 fge_phase action
 set +e
-PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/e2e/suites/benchmark/perf_targets.py" \
+benchmark_run "$RUN_LOG" "$REPO_ROOT/scripts/e2e/suites/benchmark/perf_targets.py" \
   --repo-root "$REPO_ROOT" \
   --fg "$FG_BIN" \
   --out-json "$REPORT_JSON" \
   --out-ndjson "$SAMPLES_NDJSON" \
-  "${EXTRA_ARGS[@]}" >"$RUN_LOG" 2>&1
+  "${EXTRA_ARGS[@]}"
 RUN_RC=$?
 set -e
 

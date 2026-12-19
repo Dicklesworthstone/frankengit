@@ -397,6 +397,7 @@ INPUT_FILES = [
     "scripts/e2e/suites/benchmark/perf_targets.py",
     "scripts/e2e/suites/benchmark/perf_transport.py",
     "scripts/e2e/suites/benchmark/perf_targets.sh",
+    "scripts/e2e/suites/benchmark/runner.sh",
 ]
 
 
@@ -529,13 +530,14 @@ def check_fsck(receipt: dict, stage: str, repo_id: str, objects: int, payload: i
 
 def check_restore_receipts(exported: dict, verified: dict, restored: dict, audit: dict, *,
                            repo_id: str, incarnation: str, archive_sha: str, archive_bytes: int,
-                           objects: int, refs: int, verify_instance: int, restore_instance: int) -> None:
+                           objects: int, refs: int, verify_instance: int, restore_instance: int,
+                           object_format: str = "sha1") -> None:
     """Bind all four commands to this archive and its clean destination."""
     generation, payload = exported.get("head_generation"), exported.get("payload_bytes")
     if any(type(n) is not int or n <= 0 for n in (generation, payload)):
         raise transport.Incomplete("restore export lacks a positive generation or payload size")
     common = dict(schema_version=1, tenant_id=TENANT_HEX, repository_id=repo_id, incarnation_id=incarnation,
-                  object_format="sha1", scope="authority_and_selected_git_objects", sha256=archive_sha,
+                  object_format=object_format, scope="authority_and_selected_git_objects", sha256=archive_sha,
                   head_generation=generation, objects=objects, references=refs, payload_bytes=payload,
                   complete=True, object_graph_verified=True, original_payload_commitments_verified=True,
                   node_closed=True)
@@ -547,7 +549,7 @@ def check_restore_receipts(exported: dict, verified: dict, restored: dict, audit
     check_receipt(restored, "restore", **common, type="repository_source_backup_restore",
                   archive_bytes=archive_bytes, destination_instance=restore_instance,
                   reopened_and_verified=True, already_published=False, routing_published=False)
-    check_fsck(audit, "restored node", repo_id, objects, payload, refs)
+    check_fsck(audit, "restored node", repo_id, objects, payload, refs, object_format=object_format)
     check_receipt(audit, "restored node", authority_generation=generation)
 
 
@@ -857,6 +859,8 @@ def verify_perf007_issue_page(
     repo_id: str,
     object_format: str,
     limit: int = 100,
+    after: int = 0,
+    next_after: int | None = None,
 ) -> list[str]:
     """Verify ordered issue identities, versions, state, and pagination envelope."""
     errors: list[str] = []
@@ -869,16 +873,16 @@ def verify_perf007_issue_page(
         "tenant_id": tenant_id,
         "repository_id": repo_id,
         "object_format": object_format,
-        "after": 0,
+        "after": after,
         "limit": limit,
         "count": len(expected_issues),
-        "has_more": False,
-        "next_after": None,
+        "has_more": next_after is not None,
+        "next_after": next_after,
         "node_closed": True,
     }
     for key, exp in expected_env.items():
         actual = doc.get(key)
-        if type(actual) is not type(exp) or actual != exp:
+        if key not in doc or type(actual) is not type(exp) or actual != exp:
             errors.append(f"issue_page.{key} mismatch (expected {exp!r}, got {actual!r})")
     rows = doc.get("issues")
     if not isinstance(rows, list):
@@ -915,6 +919,8 @@ def verify_perf007_pr_page(
     repo_id: str,
     object_format: str,
     limit: int = 100,
+    after: int = 0,
+    next_after: int | None = None,
 ) -> list[str]:
     """Verify ordered PR identities, versions, state, ref tips, and pagination envelope."""
     errors: list[str] = []
@@ -927,16 +933,16 @@ def verify_perf007_pr_page(
         "tenant_id": tenant_id,
         "repository_id": repo_id,
         "object_format": object_format,
-        "after": 0,
+        "after": after,
         "limit": limit,
         "count": len(expected_prs),
-        "has_more": False,
-        "next_after": None,
+        "has_more": next_after is not None,
+        "next_after": next_after,
         "node_closed": True,
     }
     for key, exp in expected_env.items():
         actual = doc.get(key)
-        if type(actual) is not type(exp) or actual != exp:
+        if key not in doc or type(actual) is not type(exp) or actual != exp:
             errors.append(f"pull_request_page.{key} mismatch (expected {exp!r}, got {actual!r})")
     rows = doc.get("pull_requests")
     if not isinstance(rows, list):
@@ -986,6 +992,88 @@ def verify_perf007_pr_page(
     return bound_discrepancies(errors)
 
 
+@dataclass(frozen=True)
+class ForgeFixture:
+    repo_id: str
+    object_format: str
+    issues: list[dict]
+    pulls: list[dict]
+
+
+def seed_forge(fg_bin: Path, store: Path, repo_id: str, fmt: str, writers: dict[str, str],
+               tip: str, issues: int, pulls: int, *, previous: ForgeFixture | None = None) -> ForgeFixture:
+    # The companion traversal reuses known writer refs across distinct PRs.
+    branches = list(writers.items())
+    if not branches:
+        raise transport.Incomplete("forge fixture requires an independent source ref")
+    sources = [branches[i % len(branches)] for i in range(pulls)]
+    fixture = ForgeFixture(repo_id, fmt, expected_perf007_issues(issues, PRINCIPAL_HEX),
+                           expected_perf007_prs(sources, pulls, tip, PRINCIPAL_HEX))
+    for kind, rows in (("issue", fixture.issues), ("pr", fixture.pulls)):
+        start = 0
+        if previous:
+            start = len(previous.issues if kind == "issue" else previous.pulls)
+        for row in rows[start:]:
+            n = str(row["number"])
+            args = [str(fg_bin), kind, "open", str(store), TENANT_HEX, repo_id, n,
+                    "--trusted-local", "--object-format", fmt, "--principal", PRINCIPAL_HEX,
+                    "--idempotency-key", f"perf7-{kind}-{n}", "--expected-version", "0",
+                    "--title", row["title"], "--body", row["body"]]
+            if kind == "pr":
+                branch, source = sources[row["number"] - 1]
+                args.extend(["--source-ref", f"refs/heads/{branch}", "--expected-source", source,
+                             "--target-ref", "refs/heads/main", "--expected-target", tip])
+            run_cmd(args)
+    return fixture
+
+
+def read_forge(fg_bin: Path, store: Path, fixture: ForgeFixture, *, limit: int = 25,
+               before: dict | None = None) -> dict:
+    """Traverse both collections at one head. The fixture bounds every request."""
+    token = before["snapshot_token"] if before else None
+    result = {"object_format": fixture.object_format, "limit": limit}
+    for kind, key, rows, verify in (
+        ("issue", "issues", fixture.issues, verify_perf007_issue_page),
+        ("pr", "pull_requests", fixture.pulls, verify_perf007_pr_page),
+    ):
+        times = []
+        observed = []
+        after = 0
+        for start in range(0, max(1, len(rows)), limit):
+            expected = rows[start:start + limit]
+            next_after = expected[-1]["number"] if start + limit < len(rows) else None
+            args = [str(fg_bin), kind, "list", str(store), TENANT_HEX, fixture.repo_id,
+                    "--trusted-local", "--object-format", fixture.object_format,
+                    "--after", str(after), "--limit", str(limit)]
+            if token is not None:
+                args.extend(["--expected-head", token])
+            _, out, _, elapsed = run_cmd(args)
+            doc = parse_json_line(out, f"{kind} list")
+            errors = verify(doc, expected, tenant_id=TENANT_HEX, repo_id=fixture.repo_id,
+                            object_format=fixture.object_format, limit=limit,
+                            after=after, next_after=next_after)
+            if errors:
+                raise transport.Incomplete(oracle_failure_detail(errors))
+            if token is None:
+                token = doc.get("snapshot_token")
+            if (not isinstance(token, str) or not re.fullmatch(r"alg:2:[0-9a-f]{64}", token)
+                    or doc.get("snapshot_token") != token
+                    or doc.get("source_head") != "frankengit/authority-head/v1/v1.0/alg:2/" + token[6:]):
+                raise transport.Incomplete(f"{kind} page does not match pinned source head")
+            times.append(elapsed)
+            observed.extend(doc[key])
+            after = doc["next_after"]
+        # Include unprojected fields as well as those checked against the seed.
+        encoded = json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        if before and digest != before[f"{kind}_sha256"]:
+            raise transport.Incomplete(f"{kind} rows differ from pre-backup snapshot")
+        result[f"{kind}_sha256"] = digest
+        result[f"{kind}_count"] = len(observed)
+        result[f"{kind}_page_ms"] = times
+    return dict(result, snapshot_token=token)
+
+
 def parse_index_activation(
     doc: Any,
     *,
@@ -1016,6 +1104,39 @@ def parse_index_activation(
     if errors:
         return None, bound_discrepancies(errors)
     return {"index_token": idx_token, "index_number": idx_num}, []
+
+
+def activate_indexes(fg_bin: Path, store: Path, repo_id: str, tip: str, tree: str,
+                     previous: dict | None = None) -> dict:
+    """Time only the two CLI operations. Check the source and reuse outside each timer."""
+    result = {"lag_ms": 0, "source_commit": tip, "root_tree": tree}
+    for kind, counters in (("index", ("reused_documents", "rebuilt_documents")),
+                           ("symbol-index", ("reused_files", "source_blobs_read"))):
+        action = ["refresh", previous[kind]["index_token"]] if previous else ["build", "genesis"]
+        _, out, _, elapsed = run_cmd([str(fg_bin), kind, str(store), TENANT_HEX, repo_id,
+                                      "sha1", "refs/heads/main", *action])
+        doc = parse_json_line(out, kind)
+        event = kind.replace("-", "_") + ("_refresh" if previous else "_activation")
+        pin, errors = parse_index_activation(doc, expected_type=event, expected_commit=tip,
+                                             expected_root_tree=tree)
+        if errors or pin is None:
+            raise transport.Incomplete(oracle_failure_detail(errors))
+        token = doc.get("snapshot_token")
+        if (not isinstance(token, str) or not token or token != result.setdefault("snapshot_token", token)
+                or doc.get("repository_transaction_created") is not False):
+            raise transport.Incomplete(f"{kind} changed the source head or used another snapshot")
+        if previous:
+            old = previous[kind]
+            if (token == previous["snapshot_token"] or pin["index_token"] == old["index_token"]
+                    or pin["index_number"] != old["index_number"] + 1):
+                raise transport.Incomplete(f"{kind} failed to advance exactly one generation")
+            for field in counters:
+                if type(doc.get(field)) is not int or doc[field] <= 0:
+                    raise transport.Incomplete(f"{kind} refresh lacks positive {field}")
+                pin[field] = doc[field]
+        result[kind] = dict(pin, elapsed_ms=elapsed)
+        result["lag_ms"] += elapsed
+    return result
 
 
 def git_commit_blobs(
@@ -1532,6 +1653,13 @@ def read_back_push(git: transport.PinnedGit, server: SmartHttpHarness, destinati
             **verify_client(git, destination, tip, oids, tags=tags)}
 
 
+def direct_clone(git, dst, url, tip, oids, tags):
+    if dst.exists():
+        raise transport.Incomplete("direct clone destination is not fresh")
+    _, _, _, elapsed = git.run(["clone", "--quiet", url, str(dst)], authenticated=True, env=git_env())
+    return dict(clone_ms=elapsed, **verify_client(git, dst, tip, oids, tags=tags))
+
+
 def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None,
                       writers: dict[str, str] | None = None, tags: dict[str, str] | None = None,
                       parity_out: dict[str, Any] | None = None):
@@ -1665,8 +1793,9 @@ def import_corpus(fg_bin: Path, store: Path, repo_id: str, fmt: str, source: Pat
 def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id: str,
                     incarnation: str, clients: Path, pass_idx: int, iteration: int,
                     tip: str, writers: dict[str, str], expected_oids: set[str], *,
-                    tags: dict[str, str] | None = None) -> dict:
+                    fixture: ForgeFixture, before: dict, tags: dict[str, str] | None = None) -> dict:
     """Return one RTO sample only after checking this exact destination."""
+    fmt = fixture.object_format
     work = store.parent
     archive = work / f"backup-{iteration}.fgitcap"
     scratch = work / f"verify-scratch-{iteration}"
@@ -1675,7 +1804,7 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
     restore_instance = 950 + pass_idx * 10 + iteration
     backup = [str(fg_bin), "backup"]
     _, out, _, export_ms = run_cmd([*backup, "export", str(store), str(archive), TENANT_HEX,
-                                    repo_id, "--trusted-local", "--object-format", "sha1"])
+                                    repo_id, "--trusted-local", "--object-format", fmt])
     exported = parse_json_line(out, "backup export")
     archive_sha = transport.digest(archive)
     check_receipt(exported, "restore export", sha256=archive_sha)
@@ -1691,16 +1820,18 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
     # sample has a distinct listener, stop file and pinned client checkout.
     storage_at_close = measured_store(restored)
     _, out, _, fsck_ms = run_cmd([str(fg_bin), "fsck", str(restored), TENANT_HEX, repo_id,
-                                  "--trusted-local", "--object-format", "sha1"])
+                                  "--trusted-local", "--object-format", fmt])
     audit = parse_json_line(out, "restored node fsck")
     size = archive.stat().st_size
     expected_refs = 1 + len(writers) + len(tags or {})
     check_restore_receipts(exported, verified, receipt, audit, repo_id=repo_id, incarnation=incarnation,
                            archive_sha=archive_sha, archive_bytes=size,
                            objects=len(expected_oids), refs=expected_refs,
-                           verify_instance=verify_instance, restore_instance=restore_instance)
+                           verify_instance=verify_instance, restore_instance=restore_instance,
+                           object_format=fmt)
+    forge = read_forge(fg_bin, restored, fixture, limit=before["limit"], before=before)
     client = clients / f"restored-verify-clone-{iteration}"
-    with closing(SmartHttpHarness(fg_bin, restored, TENANT_HEX, repo_id, "sha1", incarnation,
+    with closing(SmartHttpHarness(fg_bin, restored, TENANT_HEX, repo_id, fmt, incarnation,
                                   work / f"restored-http-{iteration}")) as srv:
         exchange = transport.fg_response(srv.url, TOKEN_HEX)
         # Verify the first clone before a fetch can repair it. Give each
@@ -1720,12 +1851,33 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
     storage_after_readback = measured_store(restored)
     return {"pass": pass_idx, "iteration": iteration, "archive_bytes": size, "sha256": archive_sha,
             "storage_at_close": storage_at_close, "storage_after_readback": storage_after_readback,
-            "clone": clone, "fetch": fetch,
+            "clone": clone, "fetch": fetch, "forge": forge,
             "head_generation": audit["authority_generation"], "objects": len(oids), "refs": audit["references_checked"],
             "refs_sha256": hashlib.sha256(listing.encode()).hexdigest(),
             "oids_sha256": hashlib.sha256("\n".join(sorted(oids)).encode()).hexdigest(),
             "export_ms": export_ms, "verify_ms": verify_ms, "restore_ms": restore_ms,
             "rto_ms": export_ms + verify_ms + restore_ms, "fsck_ms": fsck_ms, "drain": srv.drain}
+
+
+def measure_index_pair(fg_bin: Path, git: transport.PinnedGit, store: Path, repo: str,
+                       incarnation: str, client: Path, tip: str, tree: str) -> dict:
+    """Each restore starts index-free. Refresh exactly that predecessor after one push."""
+    cold = activate_indexes(fg_bin, store, repo, tip, tree)
+    env = git_env(ts=1734182000)
+    marker = client / "crates/fgit-graph/src/perf_refresh.rs"
+    with marker.open("x", encoding="utf-8") as fh:
+        fh.write("pub struct IncrementalIndexProbe;\n")
+    git.run(["add", str(marker)], cwd=client, env=env)
+    git.run(["commit", "-q", "-m", "one source change"], cwd=client, env=env)
+    new_tip, parent, new_tree = git.run(["rev-parse", "HEAD", "HEAD^", "HEAD^{tree}"], cwd=client)[1].split()
+    if parent != tip or new_tree == tree:
+        raise transport.Incomplete("incremental index writer did not advance the sampled revision once")
+    with closing(SmartHttpHarness(fg_bin, store, TENANT_HEX, repo, "sha1", incarnation,
+                                  store.parent / f"index-http-{store.name}")) as srv:
+        git.run(["remote", "set-url", "origin", srv.url], cwd=client)
+        git.run(["push", "--quiet", "origin", "main"], cwd=client, authenticated=True, env=env)
+    warm = activate_indexes(fg_bin, store, repo, new_tip, new_tree, cold)
+    return {"genesis": cold, "refresh": warm, "drain": srv.drain}
 
 
 def measure_all_targets(
@@ -1837,6 +1989,14 @@ def measure_all_targets(
         # separate warm control and is never pooled into either cold percentile.
         for i in range(iters):
             with closing(SmartHttpHarness(fg_bin, store_sha1, TENANT_HEX, repo_sha1_id,
+                                          "sha1", inc1, pass_dir / f"direct-{i}")) as direct:
+                timed = direct_clone(git, clients / f"direct-{i}", direct.url, expected_tip,
+                                     expected_sha1_oids, expected_sha1_tags)
+            extra["PERF-001"].setdefault("direct_clones", []).append({
+                "pass": pass_idx, "iteration": i, "drain": direct.drain, **timed,
+            })
+            bucket["PERF-001"].append(timed["clone_ms"])
+            with closing(SmartHttpHarness(fg_bin, store_sha1, TENANT_HEX, repo_sha1_id,
                                           "sha1", inc1, pass_dir / f"cold-{i}")) as cold:
                 def reference(*args):
                     return git.backend(src_sha1_git, *args)
@@ -1878,7 +2038,6 @@ def measure_all_targets(
                         git, clients / "warm", exchange, expected_tip, expected_sha1_oids,
                         tags=expected_sha1_tags)
                 cold.expected_requests = served["requests"] + adv_reqs + record.get("fg_warm", {}).get("requests", 0)
-                bucket["PERF-001"].append(served["clone_ms"])
                 bucket["PERF-002"].append(record["same_request_ratio_pct"])
             record["fg_drain"] = cold.drain
             extra["PERF-002"].setdefault("observations", []).append(record)
@@ -2045,121 +2204,23 @@ def measure_all_targets(
                     "pass": pass_idx, "clone": client, "fsck": audit, "fsck_ms": fsck_ms, "drain": server.drain,
                 })
 
-        # PERF-007: Forge issue + PR read latency within current finite bounds + paired over-bound refusals.
-        issue_count = size.issues
-        pr_branches = list(expected_branches.items())
-        pr_count = size.pull_requests
-        if len(pr_branches) < pr_count:
+        # Keep the registered SHA-1 workload separate from the larger dual-hash traversal.
+        if len(expected_branches) < size.pull_requests:
             raise transport.Incomplete("too few distinct branches for declared PR corpus")
-        for n in range(1, issue_count + 1):
-            run_cmd(
-                [
-                    str(fg_bin),
-                    "issue",
-                    "open",
-                    str(store_sha1),
-                    TENANT_HEX,
-                    repo_sha1_id,
-                    str(n),
-                    "--trusted-local",
-                    "--principal",
-                    PRINCIPAL_HEX,
-                    "--idempotency-key",
-                    f"perf7-issue-{n}",
-                    "--expected-version",
-                    "0",
-                    "--title",
-                    f"Perf Issue {n}",
-                    "--body",
-                    f"Bounded canonical forge event {n} under 16384 state-entry ceiling.",
-                ]
-            )
-        for idx in range(pr_count):
-            branch, branch_tip = pr_branches[idx]
-            pr_num = idx + 1
-            run_cmd(
-                [
-                    str(fg_bin),
-                    "pr",
-                    "open",
-                    str(store_sha1),
-                    TENANT_HEX,
-                    repo_sha1_id,
-                    str(pr_num),
-                    "--trusted-local",
-                    "--principal",
-                    PRINCIPAL_HEX,
-                    "--idempotency-key",
-                    f"perf7-pr-{pr_num}",
-                    "--source-ref",
-                    f"refs/heads/{branch}",
-                    "--expected-source",
-                    branch_tip,
-                    "--target-ref",
-                    "refs/heads/main",
-                    "--expected-target",
-                    push_tip,
-                    "--expected-version",
-                    "0",
-                    "--title",
-                    f"Perf PR {pr_num}",
-                    "--body",
-                    f"Bounded canonical PR {pr_num} from {branch} to main.",
-                ]
-            )
-        # Paired over-bound refusal twins: --limit 101 must refuse cleanly with exit 2 and documented reason!
-        expected_issues = expected_perf007_issues(issue_count, PRINCIPAL_HEX)
-        expected_prs = expected_perf007_prs(pr_branches, pr_count, push_tip, PRINCIPAL_HEX)
-        over_issue_rc, over_issue_out, over_issue_err, _ = run_cmd(
-            [str(fg_bin), "issue", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "101"],
-            check=False,
-        )
-        over_pr_rc, over_pr_out, over_pr_err, _ = run_cmd(
-            [str(fg_bin), "pr", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "101"],
-            check=False,
-        )
-        for err in (
-            verify_perf007_limit_refusal("issue list", over_issue_rc, over_issue_out, over_issue_err)
-            + verify_perf007_limit_refusal("pr list", over_pr_rc, over_pr_out, over_pr_err)
-        ):
-            oracle_ok["PERF-007"] = False
-            discrepancies["PERF-007"].append(f"A{pass_idx}: {err}")
-        for q_idx in range(iters):
-            _, list_out, _, issue_ms = run_cmd(
-                [str(fg_bin), "issue", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "100"]
-            )
-            _, pr_out, _, pr_ms = run_cmd(
-                [str(fg_bin), "pr", "list", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--limit", "100"]
-            )
-            bucket["PERF-007"].append(issue_ms)
-            bucket["PERF-007"].append(pr_ms)
-            list_doc = parse_json_line(list_out, "issue list")
-            pr_doc = parse_json_line(pr_out, "pr list")
-            p7_errs = (
-                verify_perf007_issue_page(
-                    list_doc,
-                    expected_issues,
-                    tenant_id=TENANT_HEX,
-                    repo_id=repo_sha1_id,
-                    object_format="sha1",
-                    limit=100,
-                )
-                + verify_perf007_pr_page(
-                    pr_doc,
-                    expected_prs,
-                    tenant_id=TENANT_HEX,
-                    repo_id=repo_sha1_id,
-                    object_format="sha1",
-                    limit=100,
-                )
-            )
-            if p7_errs:
-                oracle_ok["PERF-007"] = False
-                discrepancies["PERF-007"].extend(f"A{pass_idx} iter={q_idx}: {e}" for e in p7_errs)
-        oracle_detail["PERF-007"] = (
-            f"{issue_count} ordered issues + {pr_count} ordered PRs verified (identities, versions, state, tips); "
-            f"paired 100/101 limit refusal verified (issue_rc={over_issue_rc}, pr_rc={over_pr_rc})"
-        )
+        fixture = seed_forge(fg_bin, store_sha1, repo_sha1_id, "sha1", expected_branches,
+                             push_tip, size.issues, size.pull_requests)
+        for kind in ("issue", "pr"):
+            rc, out, err, _ = run_cmd([str(fg_bin), kind, "list", str(store_sha1), TENANT_HEX,
+                                       repo_sha1_id, "--trusted-local", "--limit", "101"], check=False)
+            for error in verify_perf007_limit_refusal(f"{kind} list", rc, out, err):
+                discrepancies["PERF-007"].append(f"A{pass_idx}: {error}")
+        for i in range(iters):
+            before = read_forge(fg_bin, store_sha1, fixture, limit=100)
+            extra["PERF-007"].setdefault("registered", []).append({
+                "pass": pass_idx, "iteration": i, **before,
+            })
+            # One worst-surface value per paired observation. Never pool unlike requests.
+            bucket["PERF-007"].append(max(before["issue_page_ms"][0], before["pr_page_ms"][0]))
 
         # PERF-009: Backup export + verify + clean restore RTO (runs before derived index heads are added,
         # capturing all imported Git objects, concurrent writer refs, and canonical issues + PRs).
@@ -2168,43 +2229,60 @@ def measure_all_targets(
             try:
                 sample = measure_restore(fg_bin, git, store_sha1, repo_sha1_id, inc1, clients, pass_idx, i,
                                          push_tip, expected_branches, expected_post_push_oids,
-                                         tags=expected_sha1_tags)
+                                         fixture=fixture, before=before, tags=expected_sha1_tags)
             except transport.Incomplete as error:
                 raise transport.Incomplete(f"PERF-009 restore A{pass_idx} iteration {i}: {error}") from error
             restores.append(sample)
             bucket["PERF-009"].append(sample["rto_ms"])
             extra["PERF-009"]["archive_bytes"] = sample["archive_bytes"]
+
+        # Add a SHA-256 PR source only after finishing the registered SHA-256 push oracle.
+        writers256 = {"agent-lane-0": expected_tip256}
+        with closing(SmartHttpHarness(fg_bin, store_sha256, TENANT_HEX, repo_sha256_id, "sha256",
+                                      inc2, pass_dir / "forge-sha256")) as server:
+            git.run(["remote", "set-url", "origin", server.url], cwd=clone256)
+            git.run(["push", "--quiet", "origin", f"{expected_tip256}:refs/heads/agent-lane-0"],
+                    cwd=clone256, authenticated=True, env=git_env())
+        for idx, (fmt, node, repo, inc, tip, writers, oids, tags, previous) in enumerate((
+            ("sha1", store_sha1, repo_sha1_id, inc1, push_tip, expected_branches,
+             expected_post_push_oids, expected_sha1_tags, fixture),
+            ("sha256", store_sha256, repo_sha256_id, inc2, tip256, writers256,
+             oids256, expected_sha256_tags, None),
+        )):
+            # Both collections cross the page boundary, including the smaller PR population.
+            large = seed_forge(fg_bin, node, repo, fmt, writers, tip, 128, 26, previous=previous)
+            pages = read_forge(fg_bin, node, large)
+            extra["PERF-007"].setdefault("paginated", []).append({
+                "pass": pass_idx, **pages,
+                "issue_stats_ms": summarize_samples(pages["issue_page_ms"]),
+                "pr_stats_ms": summarize_samples(pages["pr_page_ms"]),
+            })
+            sample = measure_restore(fg_bin, git, node, repo, inc, clients, pass_idx, iters + idx,
+                                     tip, writers, oids, fixture=large, before=pages, tags=tags)
+            extra["PERF-009"].setdefault("paginated_restores", []).append(sample)
+
+        oracle_detail["PERF-007"] = (
+            f"Worst of {size.issues}-issue and {size.pull_requests}-PR reads, paired 100/101 limit checks. "
+            "Separate pinned 25-row pages over 128 issues and 26 PRs per object format."
+        )
         oracle_detail["PERF-009"] = (
-            f"{len(restores)} restored nodes checked by native fsck and fresh Smart HTTP clones, "
-            f"each matching all {len(expected_post_push_oids)} OIDs and the exact writer refs"
+            "Fresh destination fsck, exact clone refs and OIDs, pinned issue and PR readback. "
+            "Supplemental SHA-1 and SHA-256 restores excluded from registered RTO."
         )
 
-        # PERF-008: Search freshness lag (fg index + fg symbol-index) + context query latency.
-        _, lex_out, _, lex_ms = run_cmd(
-            [str(fg_bin), "index", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1", "refs/heads/main", "build", "genesis"]
-        )
-        _, sym_out, _, sym_ms = run_cmd(
-            [str(fg_bin), "symbol-index", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1", "refs/heads/main", "build", "genesis"]
-        )
-        lag_ms = lex_ms + sym_ms
-        extra["PERF-008"].setdefault("index_lag_samples_ms", []).append(lag_ms)
-        # Derive independent expected root tree, raw blobs, and current generation pins outside timed queries.
+        # PERF-008: each prior restore supplies an independent index-free node and client.
         expected_root_tree, expected_blobs = git_commit_blobs(git, last_clone / ".git", push_tip)
-        lex_gen, lex_errs = parse_index_activation(
-            parse_json_line(lex_out, "fg index"),
-            expected_type="index_activation",
-            expected_commit=push_tip,
-            expected_root_tree=expected_root_tree,
-        )
-        sym_gen, sym_errs = parse_index_activation(
-            parse_json_line(sym_out, "fg symbol-index"),
-            expected_type="symbol_index_activation",
-            expected_commit=push_tip,
-            expected_root_tree=expected_root_tree,
-        )
-        for err in lex_errs + sym_errs:
-            oracle_ok["PERF-008"] = False
-            discrepancies["PERF-008"].append(f"A{pass_idx}: {err}")
+        index = extra["PERF-008"]
+        for i in range(iters):
+            pair = measure_index_pair(fg_bin, git, pass_dir / f"restored-{i}", repo_sha1_id,
+                                      inc1, clients / f"restored-verify-clone-{i}", push_tip, expected_root_tree)
+            index.setdefault("index_pairs", []).append({"pass": pass_idx, "iteration": i, **pair})
+            index.setdefault("index_lag_samples_ms", []).append(pair["genesis"]["lag_ms"])
+            index.setdefault("refresh_lag_samples_ms", []).append(pair["refresh"]["lag_ms"])
+
+        # Keep the original search-context oracle on the original, unadvanced source.
+        activation = activate_indexes(fg_bin, store_sha1, repo_sha1_id, push_tip, expected_root_tree)
+        lex_gen, sym_gen = activation["index"], activation["symbol-index"]
         term_bytes = b"GraphGenerationId"
         term_hex = term_bytes.hex()
         prev_ctx: str | None = None
@@ -2252,7 +2330,7 @@ def measure_all_targets(
                     discrepancies["PERF-008"].extend(f"A{pass_idx} iter={q_idx}: {e}" for e in p8_errs)
             prev_ctx = ctx_out
         oracle_detail["PERF-008"] = (
-            f"lexical+symbol index lag={lag_ms}ms; exact blob, path, raw byte spans, "
+            "Paired genesis and one-commit incremental refresh, exact blob, path, raw byte spans, "
             "current generation pins, and packet repeatability verified"
         )
 
@@ -2268,9 +2346,12 @@ def measure_all_targets(
     if aa_tips[0] != aa_tips[1]:
         raise transport.Incomplete("A/A writer histories diverged")
     extra["PERF-006"]["aa_tips"] = aa_tips
-    # Compute p95 index freshness lag for PERF-008 across both A-A passes.
-    lag_samples = extra["PERF-008"]["index_lag_samples_ms"]
-    extra["PERF-008"]["index_freshness_lag_p95_ms"] = percentile_int(lag_samples, 95)
+    # Either population can violate the registered freshness budget.
+    index = extra["PERF-008"]
+    index["genesis_stats_ms"] = summarize_samples(index["index_lag_samples_ms"])
+    index["refresh_stats_ms"] = summarize_samples(index["refresh_lag_samples_ms"])
+    index["index_freshness_lag_p95_ms"] = max(index["genesis_stats_ms"]["p95"],
+                                               index["refresh_stats_ms"]["p95"])
 
     return [
         RowMeasurement(
@@ -2408,9 +2489,14 @@ def run_campaign(args: argparse.Namespace) -> int:
         failures = [dict(id=row_id, verdict="INCOMPLETE", oracle_ok=False,
                          threshold_ok=None, reason=reason) for row_id in WORKLOADS]
         report = dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0, oracle_failures=len(failures), rows=failures)
-        publish_report(args, report, "".join(json.dumps(r) + "\n" for r in failures))
+        cancelled = isinstance(error, KeyboardInterrupt)
+        records = list(failures)
+        if cancelled:
+            report["status"] = "cancelled"
+            records.append({"type": "terminal", "status": "cancelled", "rows_measured": 0})
+        publish_report(args, report, "".join(json.dumps(r) + "\n" for r in records))
         print(f"Measurement incomplete: {reason}", file=sys.stderr)
-        return 1
+        return 130 if cancelled else 1
     # A publication error (including replacement by another writer) must
     # never trigger a second write over the other writer's results.
     publish_report(args, report, samples)
@@ -2569,7 +2655,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "fg_sha256": fg_sha256,
         "git_provenance": git_identity,
         "git_version": version,
-        "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
+        "clone_boundary": ("Direct fresh client and listener for PERF-001. Separate metered PERF-002 clone "
+                           "counts HTTP response octets including headers and transfer framing, TCP retransmits unmeasured."),
         "fetch_boundary": ("Direct warm fetch for PERF-003 latency. Separate retained clients measure HTTP "
                            "response octets for matched SHA-1 and SHA-256 one-commit updates outside the "
                            "PERF-003 fetch and PERF-005 push timers."),
@@ -2579,6 +2666,12 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "corpus_commits": (SMOKE if args.smoke else FULL).commits,
         "hardware": hw,
         "smoke_mode": args.smoke,
+        "gzl_smoke_mode": args.smoke,
+        "threshold_enforcement_state": (
+            "enforced_active" if args.strict_thresholds or any(
+                m.row.status in ("active", "verified") for m in measurements
+            ) else "advisory_specified"
+        ),
         "rows_measured": len(row_reports),
         "oracle_failures": oracle_failures,
         "active_threshold_failures": active_threshold_failures,
@@ -2591,6 +2684,12 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
 
 def print_report(report: dict) -> None:
     sha, fg_sha256, hw = report["sha"], report["fg_sha256"], report["hardware"]
+    print(json.dumps({k: report[k] for k in (
+        "gzl_smoke_mode", "threshold_enforcement_state", "specified_threshold_exceeded",
+        "active_threshold_failures", "oracle_failures",
+    )}, sort_keys=True))
+    if report["specified_threshold_exceeded"]:
+        print("WARNING: specified performance targets exceeded in advisory mode", file=sys.stderr)
     print(
         f"FrankenGit single-node perf targets at {sha[:12]} "
         f"(fg sha256={fg_sha256[:12]}, git={transport.PIN}, hw={hw['cpu_cores']}c/{hw['ram_gib']}GiB):"
@@ -2639,5 +2738,6 @@ def print_report(report: dict) -> None:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     sys.exit(main())
