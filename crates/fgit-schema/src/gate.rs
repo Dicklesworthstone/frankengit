@@ -17,6 +17,7 @@ use std::path::Path;
 
 use crate::emit::{Artifact, artifacts};
 use crate::error::SchemaRefusal;
+use crate::ts_sdk::{TS_SDK_RELATIVE_DIR, ts_sdk_artifacts};
 
 /// Byte offset of the first difference between two strings.
 ///
@@ -39,16 +40,50 @@ pub fn first_difference(left: &str, right: &str) -> Option<usize> {
     }
 }
 
+fn write_artifact_set(directory: &Path, generated: &[Artifact]) -> std::io::Result<usize> {
+    fs::create_dir_all(directory)?;
+    for artifact in generated {
+        fs::write(directory.join(artifact.name), artifact.contents.as_bytes())?;
+    }
+    Ok(generated.len())
+}
+
+fn check_artifact_set(
+    directory: &Path,
+    generated: &[Artifact],
+    prefix: &str,
+) -> Result<usize, SchemaRefusal> {
+    for artifact in generated {
+        let path = directory.join(artifact.name);
+        let label = if prefix.is_empty() {
+            artifact.name.to_owned()
+        } else {
+            format!("{prefix}/{}", artifact.name)
+        };
+        let committed = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err(SchemaRefusal::ArtifactMissing {
+                    artifact: label.into(),
+                });
+            }
+        };
+        if let Some(offset) = first_difference(&committed, &artifact.contents) {
+            return Err(SchemaRefusal::ArtifactStale {
+                artifact: label.into(),
+                offset,
+            });
+        }
+    }
+    Ok(generated.len())
+}
+
 /// Writes every artifact into `directory`, creating it if needed.
 ///
 /// Returns the number of files written.
 pub fn write(directory: &Path) -> std::io::Result<usize> {
-    fs::create_dir_all(directory)?;
     let generated = artifacts();
-    for artifact in &generated {
-        fs::write(directory.join(artifact.name), artifact.contents.as_bytes())?;
-    }
-    Ok(generated.len())
+    write_artifact_set(directory, &generated)
 }
 
 /// Refuses if any committed artifact differs from what the descriptors produce.
@@ -59,24 +94,29 @@ pub fn write(directory: &Path) -> std::io::Result<usize> {
 /// cannot fail.
 pub fn check(directory: &Path) -> Result<usize, SchemaRefusal> {
     let generated = artifacts();
-    for artifact in &generated {
-        let path = directory.join(artifact.name);
-        let committed = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(_) => {
-                return Err(SchemaRefusal::ArtifactMissing {
-                    artifact: artifact.name.into(),
-                });
-            }
-        };
-        if let Some(offset) = first_difference(&committed, &artifact.contents) {
-            return Err(SchemaRefusal::ArtifactStale {
-                artifact: artifact.name.into(),
-                offset,
-            });
-        }
-    }
-    Ok(generated.len())
+    check_artifact_set(directory, &generated, "")
+}
+
+/// Writes the generated TypeScript SDK artifacts into `directory`.
+pub fn write_ts_sdk_dir(directory: &Path) -> std::io::Result<usize> {
+    let generated = ts_sdk_artifacts();
+    write_artifact_set(directory, &generated)
+}
+
+/// Writes the generated TypeScript SDK artifacts into `<workspace_root>/web/sdk/generated`.
+pub fn write_ts_sdk(workspace_root: &Path) -> std::io::Result<usize> {
+    write_ts_sdk_dir(&workspace_root.join(TS_SDK_RELATIVE_DIR))
+}
+
+/// Checks the generated TypeScript SDK artifacts in `directory` byte-for-byte (read-only).
+pub fn check_ts_sdk_dir(directory: &Path) -> Result<usize, SchemaRefusal> {
+    let generated = ts_sdk_artifacts();
+    check_artifact_set(directory, &generated, TS_SDK_RELATIVE_DIR)
+}
+
+/// Checks `<workspace_root>/web/sdk/generated` byte-for-byte without writing.
+pub fn check_ts_sdk(workspace_root: &Path) -> Result<usize, SchemaRefusal> {
+    check_ts_sdk_dir(&workspace_root.join(TS_SDK_RELATIVE_DIR))
 }
 
 /// The artifacts the gate covers, for a caller that wants to list them.

@@ -56,6 +56,7 @@ pub mod gate;
 pub mod json;
 pub mod mcp;
 pub mod registry;
+pub mod ts_sdk;
 pub mod workflow;
 pub mod workspace_bodies;
 

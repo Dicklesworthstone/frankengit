@@ -32,10 +32,12 @@ fn default_directory() -> PathBuf {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: fgit-schema-gen <generate|check> [directory] [--workspace-root directory]");
+    eprintln!(
+        "usage: fgit-schema-gen <generate|check> [directory] [--workspace-root directory] [--ts-sdk-dir directory]"
+    );
     eprintln!();
-    eprintln!("  generate   write the schema artifacts, creating the directory if needed");
-    eprintln!("  check      refuse if any committed artifact differs from the descriptors");
+    eprintln!("  generate   write the schema and TypeScript SDK artifacts");
+    eprintln!("  check      refuse if any committed schema or TypeScript SDK artifact differs");
     eprintln!("             canonical-body descriptions are checked at the workspace root");
     eprintln!();
     eprintln!("exit 0 clean, 1 stale or missing, 2 usage");
@@ -47,21 +49,38 @@ fn main() -> ExitCode {
     let Some(mode) = arguments.next() else {
         return usage();
     };
-    let mut directory = None;
-    let mut workspace_root = None;
+    let mut explicit_directory = None;
+    let mut explicit_workspace_root = None;
+    let mut explicit_ts_sdk_dir = None;
     while let Some(argument) = arguments.next() {
         if argument == "--workspace-root" {
             let Some(root) = arguments.next() else {
                 return usage();
             };
-            if workspace_root.replace(PathBuf::from(root)).is_some() {
+            if explicit_workspace_root
+                .replace(PathBuf::from(root))
+                .is_some()
+            {
                 return usage();
             }
-        } else if directory.replace(PathBuf::from(argument)).is_some() {
+        } else if argument == "--ts-sdk-dir" {
+            let Some(dir) = arguments.next() else {
+                return usage();
+            };
+            if explicit_ts_sdk_dir.replace(PathBuf::from(dir)).is_some() {
+                return usage();
+            }
+        } else if explicit_directory
+            .replace(PathBuf::from(argument))
+            .is_some()
+        {
             return usage();
         }
     }
-    let directory = directory.unwrap_or_else(default_directory);
+    let custom_dir_only = explicit_directory.is_some()
+        && explicit_workspace_root.is_none()
+        && explicit_ts_sdk_dir.is_none();
+    let directory = explicit_directory.unwrap_or_else(default_directory);
 
     // A duplicate family would make descriptor resolution depend on slice
     // order, so it is refused before anything is written or compared rather
@@ -79,44 +98,79 @@ fn main() -> ExitCode {
         eprintln!("fgit-schema-gen: {refusal}");
         return ExitCode::from(1);
     }
-    let workspace_root = workspace_root.unwrap_or_else(workspace_bodies::default_workspace_root);
+    let workspace_root =
+        explicit_workspace_root.unwrap_or_else(workspace_bodies::default_workspace_root);
     if let Err(refusal) = workspace_bodies::check_workspace_descriptions(&workspace_root) {
         eprintln!("fgit-schema-gen: {refusal}");
         return ExitCode::from(1);
     }
 
     match mode.as_str() {
-        "generate" => match gate::write(&directory) {
-            Ok(count) => {
-                println!(
-                    "fgit-schema-gen: wrote {count} artifact(s) to {}",
-                    directory.display()
-                );
-                ExitCode::SUCCESS
+        "generate" => {
+            let count = match gate::write(&directory) {
+                Ok(count) => count,
+                Err(error) => {
+                    eprintln!(
+                        "fgit-schema-gen: could not write to {}: {error}",
+                        directory.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            println!(
+                "fgit-schema-gen: wrote {count} artifact(s) to {}",
+                directory.display()
+            );
+            if !custom_dir_only {
+                let ts_dir = explicit_ts_sdk_dir.unwrap_or_else(|| {
+                    workspace_root.join(fgit_schema::ts_sdk::TS_SDK_RELATIVE_DIR)
+                });
+                match gate::write_ts_sdk_dir(&ts_dir) {
+                    Ok(ts_count) => {
+                        println!(
+                            "fgit-schema-gen: wrote {ts_count} TypeScript SDK artifact(s) to {}",
+                            ts_dir.display()
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "fgit-schema-gen: could not write TypeScript SDK to {}: {error}",
+                            ts_dir.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "fgit-schema-gen: could not write to {}: {error}",
-                    directory.display()
-                );
-                ExitCode::from(1)
-            }
-        },
-        "check" => match gate::check(&directory) {
-            Ok(count) => {
-                println!(
-                    "fgit-schema-gen: {count} artifact(s) are byte-identical to the descriptors"
-                );
-                ExitCode::SUCCESS
-            }
-            Err(refusal) => {
-                eprintln!("fgit-schema-gen: {refusal}");
-                eprintln!(
-                    "fgit-schema-gen: run `cargo run -p fgit-schema --bin fgit-schema-gen -- generate` and commit the result"
-                );
-                ExitCode::from(1)
-            }
-        },
+            ExitCode::SUCCESS
+        }
+        "check" => {
+            let count = match gate::check(&directory) {
+                Ok(count) => count,
+                Err(refusal) => {
+                    eprintln!("fgit-schema-gen: {refusal}");
+                    eprintln!(
+                        "fgit-schema-gen: run `cargo run -p fgit-schema --bin fgit-schema-gen -- generate` and commit the result"
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let ts_dir = explicit_ts_sdk_dir
+                .unwrap_or_else(|| workspace_root.join(fgit_schema::ts_sdk::TS_SDK_RELATIVE_DIR));
+            let ts_count = match gate::check_ts_sdk_dir(&ts_dir) {
+                Ok(ts_count) => ts_count,
+                Err(refusal) => {
+                    eprintln!("fgit-schema-gen: {refusal}");
+                    eprintln!(
+                        "fgit-schema-gen: run `cargo run -p fgit-schema --bin fgit-schema-gen -- generate` and commit the result"
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            println!(
+                "fgit-schema-gen: {count} artifact(s) and {ts_count} TypeScript SDK artifact(s) are byte-identical to the descriptors"
+            );
+            ExitCode::SUCCESS
+        }
         _ => usage(),
     }
 }

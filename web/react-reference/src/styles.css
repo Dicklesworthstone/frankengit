@@ -1,0 +1,120 @@
+:root {
+  color-scheme: light dark;
+  --fg-bg: #0f1419;
+  --fg-surface: #171e26;
+  --fg-border: #2a3542;
+  --fg-text: #e7edf3;
+  --fg-muted: #8ea0b5;
+  --fg-accent: #4aa3ff;
+  --fg-ok: #2ecc71;
+  --fg-warn: #f1c40f;
+  --fg-err: #ff6b6b;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: var(--fg-bg);
+  color: var(--fg-text);
+  line-height: 1.5;
+}
+
+.fg-shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+
+.fg-banner,
+.fg-card {
+  background: var(--fg-surface);
+  border: 1px solid var(--fg-border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+
+.fg-watermark {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.5rem 1rem;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.85rem;
+}
+
+.fg-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  border-radius: 6px;
+  border: 1px solid var(--fg-border);
+  background: #0b1015;
+  color: var(--fg-text);
+  padding: 0.45rem 0.65rem;
+}
+
+button {
+  cursor: pointer;
+  background: #1f2b38;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.fg-badge {
+  display: inline-block;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.fg-badge-ok {
+  background: rgba(46, 204, 113, 0.16);
+  color: var(--fg-ok);
+  border: 1px solid var(--fg-ok);
+}
+
+.fg-badge-err {
+  background: rgba(255, 107, 107, 0.16);
+  color: var(--fg-err);
+  border: 1px solid var(--fg-err);
+}
+
+.fg-badge-warn {
+  background: rgba(241, 196, 15, 0.16);
+  color: var(--fg-warn);
+  border: 1px solid var(--fg-warn);
+}
+
+.fg-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0a0f14;
+  padding: 0.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--fg-border);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.85rem;
+}
+
+.fg-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+}
+
+.fg-list li {
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--fg-border);
+}
