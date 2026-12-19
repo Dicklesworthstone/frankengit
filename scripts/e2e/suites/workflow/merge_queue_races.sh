@@ -20,7 +20,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-fg083b-merge-queue-races-ipfh
 fge_context evidence_class fault_merge_queue_invalidation_and_races
 fge_context rust_race_matrix crates/fgit-admission/tests/merge_queue_races.rs
-fge_context non_claim 'Drives the real compiled fg binary across SHA-1 and SHA-256 through concurrent enqueue races, target-branch and policy-epoch candidate invalidation, queue reordering, dequeue cancellation, reply-loss idempotency recovery, and stock-git pack fsck verification; companion deterministic fgit-lab schedule permutations and FlatCombiner queue-head contention tests live in crates/fgit-admission/tests/merge_queue_races.rs and run in cargo test / ./scripts/verify.sh fast rather than spawning nested cargo builds inside this e2e-binary suite.'
+fge_context non_claim 'Single-node trusted fixture execution only. Rust lab schedules and FlatCombiner contention run separately in fgit-admission.'
 
 fge_phase setup
 : "${FG_BIN:?FG_BIN must name an executable compiled native fg binary}"
@@ -83,6 +83,14 @@ def check(row):
     if sys.argv[2] == "recovery":
         return (row["wasted_checks_or_preparations"] >= 2 and row["reply_loss_recovered"] is True
                 and row["key_reuse_refused"] is True and row["direct_bypass_refused"] is True)
+    if sys.argv[2] == "checks":
+        spec, ff, fresh, old, rotated = row["workflow_checks"]
+        land7, land9, land11 = row["landed_transactions"]
+        return (spec["commit"] != fresh["commit"] == land9["target_after"]
+                and ff["commit"] == land7["target_after"] == fresh["target_before"]
+                and old["commit"] == rotated["commit"] == land11["target_after"]
+                and old["publisher"] != rotated["publisher"]
+                and old["policy_epoch"] < rotated["policy_epoch"])
     return sys.argv[2] == "export" and row["export_oracle"]["git_fsck_verified"] is True
 sys.exit(0 if all(check(report["formats"][fmt]) for fmt in ("sha1", "sha256")) else 1)
 PY
@@ -96,6 +104,9 @@ PY
   fge_assert_cmd FG-083B-024 \
     'exported canonical packs verified via stock git fsck --full --strict in both SHA-1 and SHA-256' \
     check_report export
+  fge_assert_cmd FG-083B-025 \
+    'the changed base requires a distinct tested merge and publisher rotation requires a new check on the same commit' \
+    check_report checks
 fi
 
 fge_phase teardown

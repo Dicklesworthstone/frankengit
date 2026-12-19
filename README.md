@@ -1318,6 +1318,38 @@ See [Native merge queues](docs/NATIVE_MERGE_QUEUE.md) for exact commands,
 [branch protection](docs/MANDATORY_REVIEW_PROTECTION.md) for queue-required
 policies, and the HTTP guide for upload limits and recovery.
 
+#### Why a queued change can need another check
+
+Consider two pull requests that both start at the same commit. PR 9 runs
+first and its merge candidate passes CI. A maintainer then puts PR 7 first.
+Once PR 7 lands, the source tip of PR 9 still has the same object ID. Its
+prospective merge now has a different first parent and can contain different
+files. Reusing the old result would skip testing the two changes together.
+
+The [merge queue race campaign](scripts/e2e/merge_queue_races.sh) makes this
+observable. The fixture workflow reads a directory from the executed tree.
+On its first run for PR 9 it sees only the change from PR 9. After a target
+refresh it must see both changes. The queue driver independently prepares the
+merge with the same author, timestamp and message, then compares its commit
+ID with the one the watcher executed. The driver tries to land once before
+publishing the new check. Protection refuses that attempt. A restarted
+watcher publishes the retained result without running the job again, and a
+new landing request can proceed.
+
+PR 11 exercises a different failure. The commit stays fixed while the
+required reviewer and check publisher change. An approval from the new
+reviewer still leaves the check from the old publisher insufficient. The
+queue needs evidence from the identities in the current policy.
+
+On Linux with a prebuilt `fg` and the [pinned Git oracle](scripts/e2e/oracle/),
+run `FG_BIN=/absolute/path/to/fg scripts/e2e/merge_queue_races.sh`.
+In the printed artifact directory, compare `workflow_checks` with
+`landed_transactions` in `merge_queue_races_report.json`. Each check used
+for a landing must precede it in repository decision order. Compare sequence
+numbers within one hash format at a time. This campaign exercises a single
+node and trusted fixture scripts. The [Rust schedule tests](crates/fgit-admission/tests/merge_queue_races.rs)
+separately exercise competing enqueues and flat combining.
+
 ### Release-tag workflows
 
 Native trusted-local workflows can follow an explicit `refs/tags/*` release tag,

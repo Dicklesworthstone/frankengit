@@ -26,17 +26,78 @@ def _clean_report() -> dict[str, object]:
         "direct_bypass_refused": True,
         "landed_transactions": [
             {"pr": 7, "tx_id": "tx1", "decision_sequence": 10},
-            {"pr": 9, "tx_id": "tx2", "decision_sequence": 15},
-            {"pr": 11, "tx_id": "tx3", "decision_sequence": 21},
+            {"pr": 9, "tx_id": "tx2", "decision_sequence": 16},
+            {"pr": 11, "tx_id": "tx3", "decision_sequence": 22},
         ],
     }
-    return {
-        "schema": "frankengit.merge-queue-races.v1",
-        "formats": {"sha1": copy.deepcopy(row), "sha256": copy.deepcopy(row)},
-    }
+    formats = {}
+    for fmt, size in (("sha1", 40), ("sha256", 64)):
+        case = copy.deepcopy(row)
+        t0, t1, t2, t3, stale = [digit * size for digit in "12345"]
+        case["initial_target_oid"] = t0
+        case["final_target_oid"] = t3
+        for tx, oid in zip(case["landed_transactions"], (t1, t2, t3), strict=True):
+            tx["target_after"] = oid
+        case["workflow_checks"] = [
+            {
+                "pr": pr, "target_before": base, "commit": commit,
+                "policy_epoch": epoch, "decision_sequence": seq,
+                "publisher": wmqr.PUBLISHER_2 if epoch == 4 else wmqr.PUBLISHER_1,
+                "graph_sha256": "ab" * 32, "check_id": f"check-{seq}",
+            }
+            for pr, base, commit, epoch, seq in (
+                (9, t0, stale, 2, 7), (7, t0, t1, 2, 9),
+                (9, t1, t2, 3, 15), (11, t2, t3, 3, 17), (11, t2, t3, 4, 21),
+            )
+        ]
+        case["refused_landings"] = [
+            {"pr": pr, "decision_sequence": seq, "refusal_code": code, "refs_changed": False}
+            for pr, seq, code in (
+                (9, 11, "TargetRefMoved"), (9, 12, "EvidenceStale"),
+                (9, 13, "EvidenceMissing"), (9, 14, "ProtectedRefTransitionDenied"),
+                (11, 18, "EvidenceStale"), (11, 19, "EvidenceMissing"),
+                (11, 20, "ProtectedRefTransitionDenied"),
+            )
+        ]
+        formats[fmt] = case
+    return {"schema": "frankengit.merge-queue-races.v1", "formats": formats}
 
 
 class TestMergeQueueRaceOracle(unittest.TestCase):
+    def test_stale_or_misattributed_execution_cannot_explain_a_landing(self) -> None:
+        for position, key, replacement in (
+            (0, "commit", "3" * 40),       # no distinct speculative candidate
+            (2, "target_before", "1" * 40),  # still testing on T0
+            (2, "commit", "5" * 40),       # old success on the wrong commit
+            (2, "decision_sequence", 17),  # published after landing
+            (2, "graph_sha256", "cd" * 32),
+            (4, "policy_epoch", 3),
+            (4, "publisher", wmqr.PUBLISHER_1),
+            (4, "check_id", "check-17"),
+        ):
+            with self.subTest(position=position, key=key):
+                case = _clean_report()
+                case["formats"]["sha1"]["workflow_checks"][position][key] = replacement
+                self.assertIn("workflow_check_drift:sha1", wmqr.evaluate_race_report(case))
+
+    def test_missing_check_and_duplicate_or_reordered_landings_fail(self) -> None:
+        for field, value in (("tx_id", "tx1"), ("pr", 7), ("target_after", "5" * 64)):
+            with self.subTest(field=field):
+                case = _clean_report()
+                case["formats"]["sha256"]["landed_transactions"][1][field] = value
+                self.assertTrue(wmqr.evaluate_race_report(case))
+        case = _clean_report()
+        case["formats"]["sha1"]["workflow_checks"].pop(0)
+        self.assertIn("workflow_check_drift:sha1", wmqr.evaluate_race_report(case))
+
+    def test_refusals_need_unchanged_refs_and_the_expected_decision_order(self) -> None:
+        for field, value in (("refs_changed", True), ("refusal_code", "EvidenceMissing"),
+                             ("decision_sequence", 22)):
+            with self.subTest(field=field):
+                case = _clean_report()
+                case["formats"]["sha256"]["refused_landings"][-1][field] = value
+                self.assertTrue(wmqr.evaluate_race_report(case))
+
     def test_clean_report_passes_and_planted_regressions_fail_closed(self) -> None:
         clean = _clean_report()
         self.assertEqual(wmqr.evaluate_race_report(clean), [])

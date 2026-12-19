@@ -29,12 +29,15 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import zlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +47,16 @@ OWNER = "33" * 16
 REVIEWER_1 = "44" * 16
 REVIEWER_2 = "55" * 16
 TARGET = "refs/heads/main"
+CI_REF = "refs/heads/ci/queue"
+PUBLISHER_1 = "66" * 16
+PUBLISHER_2 = "77" * 16
+AUTHOR = "Queue <queue@example.invalid>"
+# Use identical, immutable metadata for independent queue prepare and workflow watch.
+MERGE_METADATA = {
+    3: (1_700_000_100, "PR 9 candidate on T0\n"),
+    6: (1_700_000_200, "PR 9 candidate on T1\n"),
+    8: (1_700_000_300, "PR 11 candidate on T2\n"),
+}
 
 
 class RaceCampaignError(RuntimeError):
@@ -99,32 +112,28 @@ def build_source_repo(source: Path, algorithm: str) -> dict[str, str]:
     b_pr11 = _write_loose(source, algorithm, "blob", b"pr11-div\n")
     b_pr13 = _write_loose(source, algorithm, "blob", b"pr13-cancel\n")
 
-    t_base = _make_tree(source, algorithm, [("100644", "base.txt", b_base)])
-    target_t0 = _make_commit(source, algorithm, t_base, [], "base target T0", 1_700_000_000)
+    workflow = _write_loose(source, algorithm, "blob", (
+        "name: queue-race\non: pull_request\njobs:\n  build:\n"
+        "    runs-on: fgit-trusted-local\n    steps:\n"
+        '      - run: test "$(cat data/base.txt)" = base-v0 && cat data/pr*.txt\n'
+    ).encode("ascii"))
+    ci = _make_tree(source, algorithm, [("100644", "build.yml", workflow)])
+    # Always materialize the entire data directory. Selecting individual files
+    # from the expected merge result could hide an unexpected extra PR.
+    def tree(*changes: tuple[str, str, str]) -> str:
+        data = _make_tree(source, algorithm, [("100644", "base.txt", b_base), *changes])
+        return _make_tree(source, algorithm, [("40000", "ci", ci), ("40000", "data", data)])
 
-    t_pr7 = _make_tree(
-        source, algorithm, [("100644", "base.txt", b_base), ("100644", "pr7.txt", b_pr7)]
-    )
+    target_t0 = _make_commit(source, algorithm, tree(), [], "base target T0", 1_700_000_000)
+    t_pr7 = tree(("100644", "pr7.txt", b_pr7))
     pr7_tip = _make_commit(source, algorithm, t_pr7, [target_t0], "PR 7 fast-forward", 1_700_000_010)
-
-    t_pr9 = _make_tree(
-        source, algorithm, [("100644", "base.txt", b_base), ("100644", "pr9.txt", b_pr9)]
-    )
+    t_pr9 = tree(("100644", "pr9.txt", b_pr9))
     pr9_tip = _make_commit(source, algorithm, t_pr9, [target_t0], "PR 9 divergent", 1_700_000_020)
-
-    t_pr11 = _make_tree(
-        source, algorithm, [("100644", "base.txt", b_base), ("100644", "pr11.txt", b_pr11)]
-    )
+    t_pr11 = tree(("100644", "pr11.txt", b_pr11))
     pr11_tip = _make_commit(source, algorithm, t_pr11, [target_t0], "PR 11 divergent", 1_700_000_030)
-
-    t_pr13 = _make_tree(
-        source, algorithm, [("100644", "base.txt", b_base), ("100644", "pr13.txt", b_pr13)]
-    )
+    t_pr13 = tree(("100644", "pr13.txt", b_pr13))
     pr13_tip = _make_commit(source, algorithm, t_pr13, [target_t0], "PR 13 cancel", 1_700_000_040)
-
-    t_direct = _make_tree(
-        source, algorithm, [("100644", "base.txt", b_base), ("100644", "direct.txt", b_pr7)]
-    )
+    t_direct = tree(("100644", "direct.txt", b_pr7))
     direct_tip = _make_commit(
         source, algorithm, t_direct, [target_t0], "direct bypass attempt", 1_700_000_050
     )
@@ -217,6 +226,7 @@ class FgDriver:
         self.incarnation: str | None = None
         self._lock = threading.Lock()
         self.calls = 0
+        self.refused_landings: dict[str, dict[str, Any]] = {}
 
     def run_raw(self, arguments: list[Any], timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
         args = [str(self.binary), *[str(a) for a in arguments]]
@@ -304,7 +314,114 @@ class FgDriver:
             doc["refusal_code"] == expected_code,
             f"expected refusal_code={expected_code!r}, got {doc['refusal_code']!r} ({doc})",
         )
+        if action in ("land", "land-candidate"):
+            require(doc["refs_changed"] is doc["committed"] and doc["cleanup_error"] is None,
+                    f"inconsistent landing: {doc}")
+            if not doc["committed"]:
+                # An exact retry observes the original decision once.
+                self.refused_landings[key] = {
+                    "pr": doc["proposed_action"]["pull_request"],
+                    "decision_sequence": doc["decision_sequence"],
+                    "refusal_code": doc["refusal_code"], "refs_changed": doc["refs_changed"],
+                }
         return doc
+
+    def check_head(
+        self, pr: int, version: int, epoch: int, base: str, tip: str, commit: str,
+        *, before_publish: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run one trusted fixture and correlate its exact execution with native check admission."""
+        parent = self.root / f"watch-{version}-{epoch}"
+        parent.mkdir(mode=0o700)
+        source = f"refs/heads/pr{pr}"
+        publisher = PUBLISHER_2 if epoch == 4 else PUBLISHER_1
+        watch = [
+            "workflow", "watch", self.node, TENANT, REPOSITORY, source if pr == 7 else TARGET,
+            "--trusted-local", "--expected-incarnation", self.incarnation,
+            "--object-format", self.algorithm, "--run-parent", parent,
+            "--workflow", "ci", "--input", "ci", "--input", "data",
+        ]
+        if pr == 7:
+            # A fast-forward lands the exact source, without a synthetic merge.
+            watch += ["--pull-request", pr]
+        else:
+            timestamp, message = MERGE_METADATA[version]
+            watch += [
+                "--merge-queue", 1, "--merge-candidate-ref", CI_REF, "--merge-principal", OWNER,
+                "--merge-author", AUTHOR, "--merge-committer", AUTHOR,
+                "--merge-timestamp", timestamp, "--merge-message", message,
+                "--merge-profile", "path", "--merge-method", "merge-commit",
+            ]
+
+        def observe(args: list[Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            rows = [json.loads(line) for line in self.run(args).stdout.splitlines()]
+            require(rows[-1]["node_closed"] is True, "watch did not close")
+            poll, = [row["poll"] for row in rows if row["type"] == "workflow_watch_poll"]
+            return poll, rows
+
+        publish = [*watch, "--publish-checks", "--principal-id", publisher]
+        poll, rows = observe(watch if before_publish else publish)
+        require(poll["state"] == "dispatched" and poll["execution_settled"], "missing fresh CI run")
+        event, dispatch = poll["event"], poll["dispatch"]
+        pull = event["pull_request"]
+        require(
+            event["repository_incarnation"] == self.incarnation
+            and event["ref_hex"] == source.encode().hex()
+            and pull["number"] == str(pr) and pull["version"] == ("1" if version < 6 else "2")
+            and pull["target_ref_hex"] == TARGET.encode().hex()
+            and pull["observed_target_commit"] == pull["recorded_target_commit"] == base
+            and event["commit"] == pull["recorded_source_commit"] == tip,
+            f"wrong PR observation: {pull}",
+        )
+        if pr != 7:
+            queue = event["merge_queue"]
+            require(
+                queue["number"] == "1" and queue["version"] == str(version)
+                and queue["pull_request"] == str(pr) and queue["pull_request_version"] == pull["version"]
+                and queue["target_ref_hex"] == pull["target_ref_hex"] and queue["policy_epoch"] == str(epoch)
+                and event["merge_candidate"]["parents"] == [base, tip]
+                and event["merge_candidate"]["commit"] == commit,
+                f"wrong queue observation: {queue}",
+            )
+        require(dispatch["succeeded"] and dispatch["matched_count"] == dispatch["executed_count"] == 1,
+                "fixture workflow did not succeed")
+        run, = dispatch["runs"]
+        selected, = [item for item in dispatch["plan"]["workflows"] if item["selected"]]
+        expected = {
+            3: b"pr9-div\n", 4: b"pr7-ff\n", 6: b"pr7-ff\npr9-div\n",
+            8: b"pr11-div\npr7-ff\npr9-div\n",
+        }
+        require(
+            selected["path_hex"] == b"ci/build.yml".hex() and run["input_kind"] == "canonical"
+            and run["workspaces_closed"] and run["executed_commit"] == commit
+            and run["execution"]["jobs"][0]["steps"][0]["stdout_hex"]
+            == expected[version].hex(),
+            f"wrong execution for PR {pr} at epoch {epoch}",
+        )
+        if before_publish:
+            require(rows[-1]["committed_check_decisions"] == 0, "unexpected early publication")
+            before_publish()
+            resumed, rows = observe(publish)
+            require(resumed["state"] == "previously_settled", "publication reran CI")
+        plan, = [row for row in rows if row["type"] == "workflow_check_set"]
+        decision, = [row for row in rows if row["type"] == "workflow_check_set_decision"]
+        check, = plan["checks"]
+        require(
+            rows[-1]["committed_check_decisions"] == 1 and plan["principal_id"] == publisher
+            and plan["repository_incarnation"] == self.incarnation
+            and check["source_ref_hex"] == (source if pr == 7 else CI_REF).encode().hex()
+            and check["source_commit"] == commit and check["job"] == decision["job"] == "build"
+            and check["check_id"] == decision["check_id"] and decision["command_committed"] is True
+            and decision["execution_retried"] is False and decision["refs_changed"] is False
+            and check["conclusion"] == decision["conclusion"] == "success",
+            f"wrong canonical check for PR {pr}: {decision}",
+        )
+        return {
+            "pr": pr, "target_before": pull["observed_target_commit"], "commit": check["source_commit"],
+            "policy_epoch": epoch, "graph_sha256": selected["graph_sha256"],
+            "publisher": plan["principal_id"], "check_id": decision["check_id"],
+            "decision_sequence": int(decision["decision_sequence"]),
+        }
 
     def refs_map(self) -> dict[str, str]:
         raw = self.run(["at", self.node, TENANT, REPOSITORY, "latest", "refs"]).stdout.decode("utf-8")
@@ -516,18 +633,21 @@ def run_format_campaign(
             "--pull-request", 9, "--expected-pull-version", 1,
             "--source-ref", "refs/heads/pr9", "--expected-source-tip", tips["pr9"],
             "--expected-target-tip", t0, "--expected-policy-epoch", 2,
-            "--profile", "path-v1", "--author", "Queue <queue@example.invalid>",
-            "--timestamp", 1_700_000_100, "--message", "PR 9 candidate on T0\n",
+            "--profile", "path-v1", "--author", AUTHOR,
+            "--timestamp", MERGE_METADATA[3][0], "--message", MERGE_METADATA[3][1],
             "--output-bundle", c9_t0_bundle,
         ]
     )
     c9_on_t0 = prep9_t0["candidate_commit"]
+    checks = [d.check_head(9, 3, 2, t0, tips["pr9"], c9_on_t0)]
+    graph = checks[0]["graph_sha256"]
 
     # Reorder queue to put PR #7 ahead of PR #9 ([7, 9, 11]), queue v3 -> v4.
     d.queue_mutate("reorder", 3, "reorder-7-head", ["--entry", 7, "--entry", 9, "--entry", 11])
     require(d.queue_show(1)["queue"]["order"] == [7, 9, 11], "reorder [7, 9, 11]")
 
     # Land PR #7 (fast-forward T0 -> T1), queue v4 -> v6.
+    checks.append(d.check_head(7, 4, 2, t0, tips["pr7"], tips["pr7"]))
     land7 = d.queue_mutate(
         "land",
         4,
@@ -556,11 +676,7 @@ def run_format_campaign(
         ],
         expected_code="TargetRefMoved",
     )
-    wasted_checks_or_preparations = 1
-    stale_lands = 0
-    if d.refs_map()[TARGET] != t1:
-        stale_lands += 1
-    require(stale_lands == 0, "stale candidate moved target ref!")
+    require(d.refs_map()[TARGET] == t1, "stale candidate moved target ref!")
 
     # ------------------------------------------------------------------
     # 3. Advance protection policy to require REVIEWER_1 with exact-candidate
@@ -574,6 +690,7 @@ def run_format_campaign(
             "--idempotency-key", "pol-rev1", "--expected-version", 1,
             "--expected-epoch", 2, "--admin", OWNER,
             "--require-merge-queue", TARGET,
+            "--require-check", f"{TARGET}:{CI_REF}:{PUBLISHER_1}:{graph}:build",
             "--require-reviewer", f"{TARGET}:{REVIEWER_1}",
             "--require-approvals", f"{TARGET}:1",
             "--approval-survival", f"{TARGET}:exact-candidate",
@@ -605,8 +722,8 @@ def run_format_campaign(
             "--pull-request", 9, "--expected-pull-version", 2,
             "--source-ref", "refs/heads/pr9", "--expected-source-tip", tips["pr9"],
             "--expected-target-tip", t1, "--expected-policy-epoch", 3,
-            "--profile", "path-v1", "--author", "Queue <queue@example.invalid>",
-            "--timestamp", 1_700_000_200, "--message", "PR 9 candidate on T1\n",
+            "--profile", "path-v1", "--author", AUTHOR,
+            "--timestamp", MERGE_METADATA[6][0], "--message", MERGE_METADATA[6][1],
             "--output-bundle", c9_t1_bundle,
         ]
     )
@@ -643,7 +760,7 @@ def run_format_campaign(
     )
     require(d.refs_map()[TARGET] == t1, "unapproved landing moved target!")
 
-    # Record REVIEWER_1 approval bound to exact candidate C9_on_T1 at policy_epoch=3 -> lands cleanly!
+    # Approve the new candidate before exercising the separate check requirement.
     rev9 = d.json_cmd(
         [
             "pr", "review", d.node, TENANT, REPOSITORY, 9, "--trusted-local",
@@ -668,6 +785,17 @@ def run_format_campaign(
         "--merge-base", prep9_t1["merge_base"],
         "--expected-commit", c9_on_t1, "--bundle", c9_t1_bundle,
     ]
+
+    def deny_unpublished() -> None:
+        # The exact combined tree succeeded locally and its CI ref now points to T1's
+        # candidate. Only T0's check has been committed for this publisher and ref.
+        refs = d.refs_map()
+        require(refs[CI_REF] == c9_on_t1 and refs[TARGET] == t1, "incorrect refs before publication")
+        d.queue_mutate("land-candidate", 6, "land-pr9-unpublished", land9_flags,
+                       expected_code="ProtectedRefTransitionDenied")
+        require(d.refs_map() == refs, "local-only check moved refs")
+
+    checks.append(d.check_head(9, 6, 3, t1, tips["pr9"], c9_on_t1, before_publish=deny_unpublished))
     land9 = d.queue_mutate("land-candidate", 6, "land-pr9-fresh", land9_flags)
     t2 = c9_on_t1
     require(d.refs_map()[TARGET] == t2, "PR 9 fresh candidate did not advance target to T2")
@@ -701,12 +829,13 @@ def run_format_campaign(
             "--pull-request", 11, "--expected-pull-version", 2,
             "--source-ref", "refs/heads/pr11", "--expected-source-tip", tips["pr11"],
             "--expected-target-tip", t2, "--expected-policy-epoch", 3,
-            "--profile", "path-v1", "--author", "Queue <queue@example.invalid>",
-            "--timestamp", 1_700_000_300, "--message", "PR 11 candidate on T2\n",
+            "--profile", "path-v1", "--author", AUTHOR,
+            "--timestamp", MERGE_METADATA[8][0], "--message", MERGE_METADATA[8][1],
             "--output-bundle", c11_bundle,
         ]
     )
     c11_oid = prep11["candidate_commit"]
+    checks.append(d.check_head(11, 8, 3, t2, tips["pr11"], c11_oid))
 
     # REVIEWER_1 approves PR #11 at policy_epoch=3.
     rev11_old = d.json_cmd(
@@ -735,6 +864,7 @@ def run_format_campaign(
             "--idempotency-key", "pol-rev2", "--expected-version", 2,
             "--expected-epoch", 3, "--admin", OWNER,
             "--require-merge-queue", TARGET,
+            "--require-check", f"{TARGET}:{CI_REF}:{PUBLISHER_2}:{graph}:build",
             "--require-reviewer", f"{TARGET}:{REVIEWER_2}",
             "--require-approvals", f"{TARGET}:1",
             "--approval-survival", f"{TARGET}:exact-candidate",
@@ -770,12 +900,9 @@ def run_format_campaign(
         ],
         expected_code="EvidenceMissing",
     )
-    wasted_checks_or_preparations += 1
-    if d.refs_map()[TARGET] != t2:
-        stale_lands += 1
-    require(stale_lands == 0, "stale policy/approval moved target!")
+    require(d.refs_map()[TARGET] == t2, "stale policy/approval moved target!")
 
-    # Fresh REVIEWER_2 approval at policy_epoch=4 -> lands cleanly!
+    # At epoch 4, first supply only the new review.
     rev11_new = d.json_cmd(
         [
             "pr", "review", d.node, TENANT, REPOSITORY, 11, "--trusted-local",
@@ -793,18 +920,20 @@ def run_format_campaign(
         and rev11_new.get("published_to_repository") is True,
         f"rev11 new: {rev11_new}",
     )
-    land11 = d.queue_mutate(
-        "land-candidate",
-        8,
-        "land-pr11-fresh",
-        [
-            "--pull-request", 11, "--expected-pull-version", 2,
-            "--source-ref", "refs/heads/pr11", "--expected-source-tip", tips["pr11"],
-            "--expected-target-tip", t2, "--expected-policy-epoch", 4,
-            "--merge-base", prep11["merge_base"],
-            "--expected-commit", c11_oid, "--bundle", c11_bundle,
-        ],
-    )
+    land11_flags = [
+        "--pull-request", 11, "--expected-pull-version", 2,
+        "--source-ref", "refs/heads/pr11", "--expected-source-tip", tips["pr11"],
+        "--expected-target-tip", t2, "--expected-policy-epoch", 4,
+        "--merge-base", prep11["merge_base"],
+        "--expected-commit", c11_oid, "--bundle", c11_bundle,
+    ]
+    # The commit and CI ref are unchanged. Only the newly required publisher can
+    # satisfy the rotated check policy, even after the new reviewer approves.
+    d.queue_mutate("land-candidate", 8, "land-pr11-old-publisher", land11_flags,
+                   expected_code="ProtectedRefTransitionDenied")
+    require(d.refs_map()[TARGET] == t2, "old publisher moved target")
+    checks.append(d.check_head(11, 8, 4, t2, tips["pr11"], c11_oid))
+    land11 = d.queue_mutate("land-candidate", 8, "land-pr11-fresh", land11_flags)
     t3 = c11_oid
     require(d.refs_map()[TARGET] == t3, "PR 11 did not advance target to T3")
     require(d.queue_show(1)["queue"]["order"] == [], "queue must be empty after PR 11")
@@ -867,7 +996,13 @@ def run_format_campaign(
             ],
             expected=exp_exit,
         )
-        require(out_doc["transaction"]["tx_id"] == orig["tx_id"], f"outcome mismatch for {key}")
+        require(
+            out_doc["transaction"]["tx_id"] == orig["tx_id"]
+            and out_doc["decision"]["decision_sequence"] == orig["decision_sequence"]
+            and out_doc["decision"]["kind"] == orig["outcome"]
+            and out_doc["request_reexecuted"] is False,
+            f"outcome mismatch for {key}",
+        )
 
     # Reusing committed key with altered expected-commit MUST fail closed (exit 2).
     altered_flags = list(land9_flags)
@@ -883,6 +1018,28 @@ def run_format_campaign(
     require(d.queue_show(1) == final_queue, "reply-loss/key-reuse altered queue state!")
     require(d.refs_map()[TARGET] == t3, "reply-loss/key-reuse altered target ref!")
 
+    # Join each admitted action to its actual check and independent target readback.
+    landed = []
+    for receipt, check, after in ((land7, checks[1], t1), (land9, checks[2], t2), (land11, checks[4], t3)):
+        action = receipt["proposed_action"]
+        require(
+            action["pull_request"] == check["pr"] and action["expected_policy_epoch"] == check["policy_epoch"]
+            and action["expected_target_tip"] == check["target_before"]
+            and action.get("candidate_commit", action["head_tip"]) == check["commit"] == after,
+            f"landing does not match checked subject: {receipt}",
+        )
+        landed.append({
+            "pr": action["pull_request"], "tx_id": receipt["tx_id"],
+            "decision_sequence": receipt["decision_sequence"], "target_after": after,
+        })
+    for policy, check in ((pol2, checks[2]), (pol3, checks[4])):
+        branch, = policy["proposed_policy"]["branches"]
+        require(branch["ref"] == TARGET and branch["require_merge_queue"] is True
+                and branch["required_checks"] == [{
+                    "source_ref_hex": CI_REF.encode().hex(), "publisher": check["publisher"],
+                    "graph_root": check["graph_sha256"], "job": "build",
+                }], f"wrong check policy: {branch}")
+
     export_check = verify_export_with_stock_git(fg_bin, d.node, algorithm, root, git_bin)
 
     return {
@@ -892,15 +1049,14 @@ def run_format_campaign(
         "concurrent_enqueue_loser_pr": loser["pr"],
         "concurrent_enqueue_loser_refusal": loser["doc"]["refusal_code"],
         "tie_break_order": q_after_enq["order"],
-        "stale_lands": stale_lands,
-        "wasted_checks_or_preparations": wasted_checks_or_preparations,
+        "refused_landings": list(d.refused_landings.values()),
+        "stale_lands": sum(r["refs_changed"] for r in d.refused_landings.values()),
+        "wasted_checks_or_preparations": len(checks) - len(landed),
         "queue_final_version": final_queue["version"],
+        "initial_target_oid": t0,
         "final_target_oid": t3,
-        "landed_transactions": [
-            {"pr": 7, "tx_id": land7["tx_id"], "decision_sequence": land7["decision_sequence"], "target_after": t1},
-            {"pr": 9, "tx_id": land9["tx_id"], "decision_sequence": land9["decision_sequence"], "target_after": t2},
-            {"pr": 11, "tx_id": land11["tx_id"], "decision_sequence": land11["decision_sequence"], "target_after": t3},
-        ],
+        "workflow_checks": checks,
+        "landed_transactions": landed,
         "reply_loss_recovered": True,
         "key_reuse_refused": True,
         "direct_bypass_refused": True,
@@ -908,34 +1064,98 @@ def run_format_campaign(
     }
 
 
+def checks_match_landings(row: dict[str, Any], fmt: str) -> bool:
+    """Reconcile the speculative run, fast-forward, retest and policy rotation in decision order."""
+    checks = row.get("workflow_checks")
+    if not isinstance(checks, list) or len(checks) != 5 or not all(isinstance(c, dict) for c in checks):
+        return False
+    txs = row["landed_transactions"]
+    t0 = row.get("initial_target_oid")
+    t1, t2, t3 = (tx.get("target_after") for tx in txs)
+    speculative = checks[0].get("commit")
+    oids = (t0, t1, t2, t3, speculative)
+    hex_oid = re.compile(r"[0-9a-f]{40}" if fmt == "sha1" else r"[0-9a-f]{64}")
+    if not all(isinstance(oid, str) and hex_oid.fullmatch(oid) for oid in oids):
+        return False
+    if len(set(oids)) != 5 or row.get("final_target_oid") != t3:
+        return False
+    graph = checks[0].get("graph_sha256")
+    if not isinstance(graph, str) or not re.fullmatch(r"[0-9a-f]{64}", graph):
+        return False
+    expected = [
+        (9, t0, speculative, 2, PUBLISHER_1),
+        (7, t0, t1, 2, PUBLISHER_1),
+        (9, t1, t2, 3, PUBLISHER_1),
+        (11, t2, t3, 3, PUBLISHER_1),
+        (11, t2, t3, 4, PUBLISHER_2),
+    ]
+    for check, subject in zip(checks, expected, strict=True):
+        if check.get("graph_sha256") != graph or (
+            check.get("pr"), check.get("target_before"), check.get("commit"),
+            check.get("policy_epoch"), check.get("publisher"),
+        ) != subject:
+            return False
+    ids = [check.get("check_id") for check in checks]
+    if not all(isinstance(cid, str) and cid for cid in ids) or len(set(ids)) != 5:
+        return False
+    refused = row.get("refused_landings")
+    if not isinstance(refused, list) or len(refused) != 7:
+        return False
+    reasons = ("EvidenceStale", "EvidenceMissing", "ProtectedRefTransitionDenied")
+    expected_refusals = [(9, "TargetRefMoved"), *((pr, code) for pr in (9, 11) for code in reasons)]
+    for refusal, (pr, code) in zip(refused, expected_refusals, strict=True):
+        if (not isinstance(refusal, dict) or refusal.get("refs_changed") is not False
+                or refusal.get("pr") != pr or refusal.get("refusal_code") != code):
+            return False
+    events = [
+        checks[0], checks[1], txs[0], *refused[:4], checks[2], txs[1],
+        checks[3], *refused[4:], checks[4], txs[2],
+    ]
+    sequence = [event.get("decision_sequence") for event in events]
+    return all(type(s) is int and s > 0 for s in sequence) and all(a < b for a, b in pairwise(sequence))
+
+
 def evaluate_race_report(report: dict[str, Any]) -> list[str]:
     """Independent oracle checking FG-083b acceptance invariants over a campaign report."""
     errors: list[str] = []
-    formats = report.get("formats", {})
+    formats = report.get("formats")
+    if not isinstance(formats, dict):
+        return ["missing_formats"]
     for fmt in ("sha1", "sha256"):
         row = formats.get(fmt)
         if not isinstance(row, dict):
             errors.append(f"missing_format:{fmt}")
             continue
-        if row.get("stale_lands") != 0:
+        if type(row.get("stale_lands")) is not int or row["stale_lands"] != 0:
             errors.append(f"stale_land_detected:{fmt}:{row.get('stale_lands')}")
         if row.get("tie_break_order") != [9, 7, 11]:
             errors.append(f"tie_break_drift:{fmt}:{row.get('tie_break_order')}")
-        if row.get("concurrent_enqueue_loser_refusal") not in ("EvidenceStale", "VersionConflict"):
+        race = (row.get("concurrent_enqueue_winner_pr"), row.get("concurrent_enqueue_loser_pr"))
+        if race not in ((7, 9), (9, 7)) or row.get("concurrent_enqueue_loser_refusal") not in (
+            "EvidenceStale", "VersionConflict",
+        ):
             errors.append(f"missing_enqueue_race_refusal:{fmt}")
-        if int(row.get("wasted_checks_or_preparations", 0)) < 2:
+        wasted = row.get("wasted_checks_or_preparations")
+        if type(wasted) is not int or wasted != 2:
             errors.append(f"invalidation_not_exercised:{fmt}")
-        if not row.get("reply_loss_recovered") or not row.get("key_reuse_refused"):
+        if (row.get("reply_loss_recovered") is not True or row.get("key_reuse_refused") is not True
+                or row.get("queue_final_version") != 12):
             errors.append(f"reply_loss_check_failed:{fmt}")
-        if not row.get("direct_bypass_refused"):
+        if row.get("direct_bypass_refused") is not True:
             errors.append(f"queue_protection_bypass:{fmt}")
-        txs = row.get("landed_transactions", [])
-        if len(txs) != 3:
-            errors.append(f"missing_landed_rcrs:{fmt}:{len(txs)}")
-        else:
-            seqs = [int(t["decision_sequence"]) for t in txs]
-            if seqs != sorted(seqs) or len(set(seqs)) != 3:
-                errors.append(f"non_monotonic_decision_sequences:{fmt}:{seqs}")
+        txs = row.get("landed_transactions")
+        if not isinstance(txs, list) or len(txs) != 3 or not all(isinstance(tx, dict) for tx in txs):
+            errors.append(f"missing_landed_rcrs:{fmt}")
+            continue
+        ids = [tx.get("tx_id") for tx in txs]
+        if ([tx.get("pr") for tx in txs] != [7, 9, 11]
+                or not all(isinstance(tid, str) and tid for tid in ids) or len(set(ids)) != 3):
+            errors.append(f"wrong_landed_rcrs:{fmt}")
+        seqs = [tx.get("decision_sequence") for tx in txs]
+        if not all(type(s) is int and s > 0 for s in seqs) or not all(a < b for a, b in pairwise(seqs)):
+            errors.append(f"non_monotonic_decision_sequences:{fmt}:{seqs}")
+        if not checks_match_landings(row, fmt):
+            errors.append(f"workflow_check_drift:{fmt}")
     return errors
 
 
@@ -953,11 +1173,13 @@ def main(argv: list[str] | None = None) -> int:
     for fmt in ("sha1", "sha256"):
         formats[fmt] = run_format_campaign(fg_bin, work / fmt, fmt, args.git)
 
+    with fg_bin.open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
     report = {
         "schema": "frankengit.merge-queue-races.v1",
         "schema_version": 1,
         "bead": "frankengit-fg083b-merge-queue-races-ipfh",
-        "fg_sha256": hashlib.sha256(fg_bin.read_bytes()).hexdigest(),
+        "fg_sha256": digest,
         "formats": formats,
     }
     errors = evaluate_race_report(report)
