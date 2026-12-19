@@ -46,6 +46,7 @@ pub mod authority_diff;
 pub mod emit;
 pub mod gate;
 pub mod inventory;
+pub mod ldfi_export;
 pub mod project;
 
 pub use authority_diff::{
@@ -60,6 +61,10 @@ pub use inventory::{
     COVERAGE_CATALOG, CoverageDisposition, HistoryCoverageClass, INVENTORY_ARTIFACT,
     MAX_BEADS_JSONL_BYTES, OperationCensus, OrphanBeadCitation, check_inventory,
     check_inventory_with_beads, check_planned_owner_beads, render_inventory, write_inventory,
+};
+pub use ldfi_export::{
+    project_ldfi_counterexample, project_ldfi_steps, render_ldfi_lean_vectors,
+    render_ldfi_rust_regression_fixture,
 };
 pub use project::{
     AbstractOp, AbstractOutcome, MAX_EFFECTS_PER_PUBLISH, MAX_OPS_PER_STEP, MAX_PROJECTED_STEPS,

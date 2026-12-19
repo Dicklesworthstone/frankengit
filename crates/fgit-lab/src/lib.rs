@@ -59,6 +59,8 @@ pub mod crashpack;
 pub mod harness;
 pub mod hazard;
 pub mod journal;
+pub mod ldfi;
+pub mod lineage;
 pub mod minimize;
 pub mod pct;
 pub mod plan;
@@ -80,9 +82,21 @@ pub use hazard::{
     CancelPhase, ExecutionFault, HazardScript, ObjectStoreFault, PacketFault, ScheduledHazard,
 };
 pub use journal::{LogicalTrace, ReplayMismatch, TraceEvent, TraceFingerprint};
+pub use ldfi::{
+    BaselineObservation, DEFAULT_MAX_CUT_SIZE, DEFAULT_SHRINK_ORACLE_BUDGET, FaultRunOutcome,
+    LdfiCampaignReport, LdfiConfig, LdfiMode, LdfiProtocolStep, LdfiSubject, LdfiViolation,
+    MAX_HITTING_SETS, MAX_SOLVER_STEPS, RankedFaultCut, ShrunkLdfiCounterexample,
+    compute_minimal_hitting_sets, formula_to_support_clauses, run_ldfi_campaign,
+};
+pub use lineage::{
+    DependencyEdge, FaultHook, FaultKind, InvariantId, LineageFormula, LineageGraph,
+    LineageNodeId, LineageOpKind, LineageRefusal, MAX_HOOKS_PER_NODE, MAX_LINEAGE_EDGES,
+    MAX_LINEAGE_NODES, TraceNode,
+};
 pub use minimize::{
-    CausalSignature, FailureOracle, Reduction, ReductionStep, RejectionReason, minimize,
-    minimize_counterexample,
+    CausalSignature, DeltaDebugReduction, FailureOracle, HierarchicalPairReduction, Reduction,
+    ReductionStep, RejectionReason, ddmin_slice, minimize, minimize_counterexample,
+    minimize_hierarchical_pair,
 };
 pub use pct::{
     PctConfig, PctConfigRefusal, PctDenominator, PctFaultKind, PctFaultPlan, PctScheduler,

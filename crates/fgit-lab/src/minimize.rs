@@ -389,6 +389,213 @@ pub fn minimize_counterexample<O: FailureOracle>(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Hierarchical Delta Debugging (`ddmin`, `alien_cs_graveyard §6.15`,
+// `frankengit-pqhf`): deterministic 1-minimal reduction for LDFI
+// `(fault_set, op_sequence)` counterexamples under explicit oracle budgets.
+// ---------------------------------------------------------------------------
+
+/// Outcome of a single-level deterministic `ddmin` slice minimization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaDebugReduction<T> {
+    pub original_len: usize,
+    pub minimized: Vec<T>,
+    pub oracle_calls: usize,
+    pub budget_exhausted: bool,
+}
+
+impl<T> DeltaDebugReduction<T> {
+    /// Number of items stripped by delta debugging.
+    #[must_use]
+    pub const fn removed_count(&self) -> usize {
+        self.original_len.saturating_sub(self.minimized.len())
+    }
+}
+
+/// Classic Zeller/Hildebrandt `ddmin` algorithm with deterministic partition
+/// order and an explicit `max_oracle_calls` ceiling.
+///
+/// Guarantees **1-minimality** whenever `budget_exhausted == false` and the
+/// oracle is monotone: removing ANY single remaining element causes `oracle`
+/// to return `false`.
+pub fn ddmin_slice<T: Clone, F>(
+    items: &[T],
+    max_oracle_calls: usize,
+    oracle: &mut F,
+) -> DeltaDebugReduction<T>
+where
+    F: FnMut(&[T]) -> bool,
+{
+    let original_len = items.len();
+    let mut current = items.to_vec();
+    let mut oracle_calls = 0_usize;
+    let mut budget_exhausted = false;
+
+    if current.len() <= 1 || max_oracle_calls == 0 {
+        return DeltaDebugReduction {
+            original_len,
+            minimized: current,
+            oracle_calls,
+            budget_exhausted: max_oracle_calls == 0 && original_len > 1,
+        };
+    }
+
+    let mut granularity: usize = 2;
+
+    'outer: loop {
+        let len = current.len();
+        if len <= 1 {
+            break;
+        }
+        let n = granularity.min(len);
+        let base_size = len / n;
+        let remainder = len % n;
+
+        // Build deterministic disjoint chunk ranges [start..end).
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(n);
+        let mut cursor = 0_usize;
+        for idx in 0..n {
+            let chunk_len = base_size + usize::from(idx < remainder);
+            let next = cursor + chunk_len;
+            chunks.push((cursor, next));
+            cursor = next;
+        }
+
+        // Phase A (reduce to subset): if any single chunk still reproduces the
+        // failure, jump straight to that chunk and reset granularity to 2.
+        if n > 1 {
+            for &(start, end) in &chunks {
+                if oracle_calls >= max_oracle_calls {
+                    budget_exhausted = true;
+                    break 'outer;
+                }
+                oracle_calls += 1;
+                let subset = &current[start..end];
+                if oracle(subset) {
+                    current = subset.to_vec();
+                    granularity = 2;
+                    continue 'outer;
+                }
+            }
+        }
+
+        // Phase B (reduce to complement): try removing each chunk in turn.
+        let mut reduced = false;
+        for &(start, end) in &chunks {
+            if oracle_calls >= max_oracle_calls {
+                budget_exhausted = true;
+                break 'outer;
+            }
+            let mut complement = Vec::with_capacity(len.saturating_sub(end - start));
+            complement.extend_from_slice(&current[..start]);
+            complement.extend_from_slice(&current[end..]);
+            oracle_calls += 1;
+            if oracle(&complement) {
+                current = complement;
+                granularity = (n.saturating_sub(1)).max(2);
+                reduced = true;
+                break;
+            }
+        }
+        if reduced {
+            continue;
+        }
+
+        if n >= len {
+            break;
+        }
+        granularity = n.saturating_mul(2).min(len);
+    }
+
+    DeltaDebugReduction {
+        original_len,
+        minimized: current,
+        oracle_calls,
+        budget_exhausted,
+    }
+}
+
+/// Joint two-level Hierarchical Delta Debugging reduction over a coarse
+/// fault-cut set `A` and a fine operation trace `B`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HierarchicalPairReduction<A, B> {
+    pub original_coarse_len: usize,
+    pub original_fine_len: usize,
+    pub minimized_coarse: Vec<A>,
+    pub minimized_fine: Vec<B>,
+    pub total_oracle_calls: usize,
+    pub fixpoint_rounds: usize,
+    pub budget_exhausted: bool,
+}
+
+/// Runs deterministic Hierarchical Delta Debugging (`§6.15`):
+/// 1. Shrinks the coarse level (e.g. injected `FaultHook` cut) via `ddmin_slice`.
+/// 2. Shrinks the fine level (e.g. protocol `op` sequence) under the shrunk coarse level.
+/// 3. Repeats until fixpoint (no further reduction on either level) or budget exhaustion.
+pub fn minimize_hierarchical_pair<A, B, F>(
+    coarse: &[A],
+    fine: &[B],
+    max_oracle_calls: usize,
+    oracle: &mut F,
+) -> HierarchicalPairReduction<A, B>
+where
+    A: Clone,
+    B: Clone,
+    F: FnMut(&[A], &[B]) -> bool,
+{
+    let original_coarse_len = coarse.len();
+    let original_fine_len = fine.len();
+    let mut cur_coarse = coarse.to_vec();
+    let mut cur_fine = fine.to_vec();
+    let mut total_oracle_calls = 0_usize;
+    let mut fixpoint_rounds = 0_usize;
+    let mut budget_exhausted = false;
+
+    loop {
+        fixpoint_rounds += 1;
+        let prev_coarse_len = cur_coarse.len();
+        let prev_fine_len = cur_fine.len();
+
+        let rem_coarse = max_oracle_calls.saturating_sub(total_oracle_calls);
+        let fine_snapshot = cur_fine.clone();
+        let red_coarse = ddmin_slice(&cur_coarse, rem_coarse, &mut |cand_coarse| {
+            oracle(cand_coarse, &fine_snapshot)
+        });
+        total_oracle_calls += red_coarse.oracle_calls;
+        cur_coarse = red_coarse.minimized;
+        if red_coarse.budget_exhausted {
+            budget_exhausted = true;
+            break;
+        }
+
+        let rem_fine = max_oracle_calls.saturating_sub(total_oracle_calls);
+        let coarse_snapshot = cur_coarse.clone();
+        let red_fine = ddmin_slice(&cur_fine, rem_fine, &mut |cand_fine| {
+            oracle(&coarse_snapshot, cand_fine)
+        });
+        total_oracle_calls += red_fine.oracle_calls;
+        cur_fine = red_fine.minimized;
+        if red_fine.budget_exhausted {
+            budget_exhausted = true;
+            break;
+        }
+
+        if cur_coarse.len() == prev_coarse_len && cur_fine.len() == prev_fine_len {
+            break;
+        }
+    }
+
+    HierarchicalPairReduction {
+        original_coarse_len,
+        original_fine_len,
+        minimized_coarse: cur_coarse,
+        minimized_fine: cur_fine,
+        total_oracle_calls,
+        fixpoint_rounds,
+        budget_exhausted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +817,43 @@ mod tests {
         assert_ne!(left, right);
         assert_eq!(left.constraint_count(), 1, "a write and a read conflict");
         assert_eq!(right.constraint_count(), 0, "two reads commute");
+    }
+
+    #[test]
+    fn hierarchical_ddmin_converges_to_strict_1_minimal_fault_and_op_pair() {
+        let faults: Vec<u32> = (0..12).collect();
+        let ops: Vec<u32> = (100..130).collect();
+
+        // Violation requires BOTH faults {3, 9} AND ops [104, 117, 125] in order.
+        let mut oracle = |f: &[u32], o: &[u32]| -> bool {
+            let has_faults = f.contains(&3) && f.contains(&9);
+            let p1 = o.iter().position(|&x| x == 104);
+            let p2 = o.iter().position(|&x| x == 117);
+            let p3 = o.iter().position(|&x| x == 125);
+            has_faults && matches!((p1, p2, p3), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        };
+
+        let reduced = minimize_hierarchical_pair(&faults, &ops, 500, &mut oracle);
+        assert!(!reduced.budget_exhausted);
+        assert_eq!(reduced.minimized_coarse, vec![3, 9]);
+        assert_eq!(reduced.minimized_fine, vec![104, 117, 125]);
+        assert!(oracle(&reduced.minimized_coarse, &reduced.minimized_fine));
+
+        // Prove strict 1-minimality: dropping ANY single fault or ANY single op clears violation!
+        for idx in 0..reduced.minimized_coarse.len() {
+            let mut one_less = reduced.minimized_coarse.clone();
+            one_less.remove(idx);
+            assert!(!oracle(&one_less, &reduced.minimized_fine));
+        }
+        for idx in 0..reduced.minimized_fine.len() {
+            let mut one_less = reduced.minimized_fine.clone();
+            one_less.remove(idx);
+            assert!(!oracle(&reduced.minimized_coarse, &one_less));
+        }
+
+        // Strict budget enforcement: budget=3 stops cleanly without exceeding 3 calls.
+        let bounded = minimize_hierarchical_pair(&faults, &ops, 3, &mut oracle);
+        assert!(bounded.budget_exhausted);
+        assert!(bounded.total_oracle_calls <= 3);
     }
 }

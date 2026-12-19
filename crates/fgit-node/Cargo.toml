@@ -28,10 +28,12 @@ fgit-forge.workspace = true
 fgit-git-object.workspace = true
 fgit-graph.workspace = true
 fgit-identity.workspace = true
+fgit-lab.workspace = true
 fgit-object-fabric.workspace = true
 fgit-pack.workspace = true
 fgit-policy.workspace = true
 fgit-projection.workspace = true
+fgit-proof-bridge.workspace = true
 fgit-raptorq.workspace = true
 fgit-repair.workspace = true
 fgit-resource.workspace = true
@@ -58,8 +60,11 @@ rustix.workspace = true
 
 [dev-dependencies]
 fgit-identity = { workspace = true, features = ["test-root"] }
-fgit-lab.workspace = true
 fgit-release.workspace = true
+
+[[bin]]
+name = "fg-lab-ldfi"
+path = "src/bin/fg_lab_ldfi.rs"
 
 [lints]
 workspace = true
