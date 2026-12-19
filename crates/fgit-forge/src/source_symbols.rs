@@ -2,9 +2,9 @@
 //! tree. This is the `rust-declaration-heads-v1` initial retrieval channel, not a
 //! compiler symbol graph or authorization authority. `index` owns the
 //! separately selected persistent declaration-table profile.
-mod engine;
+pub(crate) mod engine;
 pub mod index;
-mod table;
+pub(crate) mod table;
 use crate::source_search::{
     Discovery, DiscoveryContext, SearchCase, SearchCompletion, SearchError, SearchLimits,
     SourceMatch, SourceQuery, SourceSearchReport, discover,

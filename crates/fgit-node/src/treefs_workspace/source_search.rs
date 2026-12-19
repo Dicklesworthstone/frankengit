@@ -4,6 +4,7 @@
 mod context;
 mod index;
 mod regex;
+pub mod sharded_cold;
 mod symbols;
 
 use super::{NodeTreeSource, NodeWorkspaceRefusal, workspace_request_live};

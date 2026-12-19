@@ -6,6 +6,7 @@
 
 pub mod batch;
 pub mod regex;
+pub mod sharded_cold;
 
 use std::collections::BTreeMap;
 

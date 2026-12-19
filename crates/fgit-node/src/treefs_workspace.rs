@@ -65,7 +65,7 @@ pub use queue::{
 mod session_state;
 mod sessions;
 mod source_browse;
-mod source_search;
+pub(crate) mod source_search;
 use fgit_forge::source_browse::SourceBrowseError;
 mod transaction_recovery;
 pub use session_state::WorkspaceSessionRefusal;

@@ -113,7 +113,7 @@ impl Budget {
             declarations: 0,
         })
     }
-    pub(super) const fn for_index_build() -> Self {
+    pub(crate) const fn for_index_build() -> Self {
         Self {
             maximum: MAX_INDEX_BUILD_WORK,
             maximum_declarations: MAX_INDEX_DECLARATIONS,

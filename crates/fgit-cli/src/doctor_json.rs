@@ -8,6 +8,8 @@
 //! patterns before serialization.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use fgit_identity::entitlement::json_quote;
 use fgit_node::{
@@ -155,8 +157,12 @@ pub fn run_repo_doctor_json(arguments: &[String]) -> (u8, String) {
     if json_count > 1 {
         return (2, render_repo_doctor_refusal_json(&CliRefusal::Usage));
     }
+    let storage_root = filtered
+        .get(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(Path::new);
     match run(&filtered) {
-        Ok(outcome) => render_repo_doctor_outcome_json(&outcome),
+        Ok(outcome) => render_repo_doctor_outcome_json_with_root(&outcome, storage_root),
         Err(refusal) => {
             let exit_code = refusal_exit_code(&refusal);
             (exit_code, render_repo_doctor_refusal_json(&refusal))
@@ -167,6 +173,61 @@ pub fn run_repo_doctor_json(arguments: &[String]) -> (u8, String) {
 /// Renders a successful `CliOutcome::Doctor*` variant into `(exit_code, json)`.
 #[must_use]
 pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
+    render_repo_doctor_outcome_json_with_root(outcome, None)
+}
+
+fn cold_index_skipped_paths_finding(storage_root: &Path) -> Option<RepoDoctorFinding> {
+    const MAX_MANIFESTS: usize = 64;
+    const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+    let store_dir = storage_root.join("derived-index-store");
+    let entries = fs::read_dir(&store_dir).ok()?;
+    let mut manifests_checked = 0usize;
+    let mut total_oversized = 0usize;
+    let mut total_decl_limit = 0usize;
+    let mut manifest_names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("cold_manifest_") && name.ends_with(".json"))
+        .collect();
+    manifest_names.sort();
+    for name in manifest_names.into_iter().take(MAX_MANIFESTS) {
+        let path = store_dir.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(&path) else {
+            continue;
+        };
+        manifests_checked += 1;
+        total_oversized += body.matches("\"skipped_oversized_blob\"").count();
+        total_decl_limit += body.matches("\"skipped_declaration_limit\"").count();
+    }
+    let total_skipped = total_oversized + total_decl_limit;
+    if total_skipped == 0 {
+        return None;
+    }
+    Some(RepoDoctorFinding {
+        code: "FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS",
+        domain: "cold_index_provenance",
+        severity: "info",
+        claim_class: "CLAIM-006",
+        observed_basis: format!(
+            "sharded cold index manifests inspected={manifests_checked}; skipped_paths={total_skipped} (skipped_oversized_blob={total_oversized}; skipped_declaration_limit={total_decl_limit}); excluded paths are NOT silently pretended indexed"
+        ),
+        auto_repaired: false,
+        remediation: "Inspect the persisted derived-index-store/cold_manifest_*.json skipped_paths provenance or raise --max-file-bytes within configured bounds if desired.",
+        non_claim: "Skipped paths are explicitly excluded from derived search/symbol coverage and are never silently pretended indexed.",
+        passed: true,
+    })
+}
+
+fn render_repo_doctor_outcome_json_with_root(
+    outcome: &CliOutcome,
+    storage_root: Option<&Path>,
+) -> (u8, String) {
     match outcome {
         CliOutcome::Doctor(report) => {
             let repo_finding = healthy_repo_finding(report);
@@ -213,6 +274,12 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
             if let Some(ckpt_finding) = outcome_checkpoint_finding(report) {
                 top_basis = format!("{top_basis}; {}", ckpt_finding.observed_basis);
                 findings.push(ckpt_finding);
+            }
+            if let Some(root) = storage_root
+                && let Some(cold_finding) = cold_index_skipped_paths_finding(root)
+            {
+                top_basis = format!("{top_basis}; {}", cold_finding.observed_basis);
+                findings.push(cold_finding);
             }
             let json = render_envelope(&EnvelopeParams {
                 overall_status: "ok",

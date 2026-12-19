@@ -754,6 +754,9 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .is_some_and(|argument| argument == "index")
     {
         match arguments.get(1).map(String::as_str) {
+            Some("cold") => {
+                return fgit_cli::cold_index_cli::run_cold_index_cli(&arguments[2..]);
+            }
             Some("maintain") => {
                 return fgit_node::source_retrieval::index_maintain::run_cli_with_timeout(
                     &arguments[2..],
