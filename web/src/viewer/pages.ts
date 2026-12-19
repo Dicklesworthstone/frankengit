@@ -262,6 +262,11 @@ export function pageSources(r: Repo) {
       ]);
       return digest("records-v1", ISSUES_PER_PAGE, counts, items.length, heading, rows);
     },
+    files() {
+      // The verified root fixes the set of blob paths. The whole-tree
+      // reader enforces their component byte order before we get here.
+      return digest("file-finder-v1", r.tip?.tree);
+    },
     directory(dir: TreeEntry | undefined, readme?: TreeEntry) {
       // The tree commits to the child names, modes and IDs. The last-change
       // window supplies the history displayed on the directory and each row.

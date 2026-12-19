@@ -403,8 +403,8 @@ let chrome: Chrome;
     const readme = readmeOf(repo, path);
     const pages = directoryPages(repo, path);
     const first = path ? pathPage("tree", path) : "";
-    const cacheable = pages > 1 || (path !== "" && readme !== undefined);
-    const source = cacheable ? sources.directory(byPath.get(path), readme) : undefined;
+    // Only the home page itself always needs fresh publication data.
+    const source = path !== "" || pages > 1 ? sources.directory(byPath.get(path), readme) : undefined;
     // A reusable first page says nothing about a missing continuation.
     // Select or rebuild every page before deferring the README blob read.
     if (source) {
@@ -510,11 +510,13 @@ let chrome: Chrome;
   }
   step(`home and ${children.size - 1} directories`);
 
-  await store.put({
-    key: filesKey(scope),
-    value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map(({ path }) =>
-      hasBytePath(path) ? { label: pathLabel(path), hex: pathHex(path) } : path))),
-  });
+  const finderKey = filesKey(scope);
+  const finderSource = sources.files();
+  if (!store.current(finderKey, finderSource)) {
+    const paths = entries.filter((e) => e.type === "blob").map(({ path }) =>
+      hasBytePath(path) ? { label: pathLabel(path), hex: pathHex(path) } : path);
+    await store.put({ key: finderKey, source: finderSource, value: Bun.gzipSync(JSON.stringify(paths)) });
+  }
 
   /* ---------------------------------------------------------------- history */
 

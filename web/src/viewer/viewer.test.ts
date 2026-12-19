@@ -957,6 +957,20 @@ test("a sibling insertion moves parent links and invalidates descendant breadcru
   expect(render()).toContain('href="/forge/demo/tree/main/docs/?page=2" data-fg-select>docs</a>');
 });
 
+test("the file finder follows the tree even when the commit or discussion selection changes", () => {
+  const r = repo([A, B]);
+  const key = () => pageSources(r).files();
+  r.tip = { ...commit(A), tree: C };
+  const original = key();
+  r.tip = { ...commit(B), tree: C };
+  r.numbers.clear();
+  expect(key()).toBe(original);
+  r.tip = { ...commit(B), tree: A };
+  expect(key()).not.toBe(original);
+  r.tip = null;
+  expect(key()).not.toBe(original);
+});
+
 test("cached directory READMEs depend on the displayed tree, history and link destinations", () => {
   const r = repo([A, B]);
   const dir = { path: "docs", type: "tree", mode: "040000", size: -1, oid: C } as const;
@@ -4364,7 +4378,7 @@ describe("native Forge Source API viewer client", () => {
     if (extra.length) {
       const oid = runGit(workRepo, ["rev-parse", ":README.md"]);
       runGit(workRepo, ["update-index", "-z", "--index-info"],
-        Buffer.from(extra.map(path => `100644 ${oid}\t${path}\0`).join("")));
+        Buffer.from([...extra, "examples/demo.txt"].map(path => `100644 ${oid}\t${path}\0`).join("")));
     }
     if (byteName) {
       const oid = runGit(workRepo, ["rev-parse", ":README.md"]);
@@ -4411,6 +4425,10 @@ describe("native Forge Source API viewer client", () => {
       { path_hex: strToHex("docs"), mode: "040000", kind: "directory", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs"]), size: null },
       { path_hex: docPath, mode: "100644", kind: "file", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs/README.md"]), size: 7 },
       ...extra.map(path => ({ path_hex: strToHex(path), mode: "100644", kind: "file", object_id: blobOid, size: 7 })),
+      ...(extra.length ? [
+        { path_hex: strToHex("examples"), mode: "040000", kind: "directory", object_id: runGit(workRepo, ["rev-parse", "HEAD:examples"]), size: null },
+        { path_hex: strToHex("examples/demo.txt"), mode: "100644", kind: "file", object_id: blobOid, size: 7 },
+      ] : []),
     ] : [];
     const hugeOid = runGit(workRepo, ["rev-parse", "HEAD:huge.jsonl"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
@@ -4891,13 +4909,29 @@ describe("native Forge Source API viewer client", () => {
         const key = await pageKey(scope, "directory/2/tree/docs");
         const file = join(nativeOut, hash(manifest.entries[key].physical));
         const saved = readFileSync(file);
+        const small = manifest.entries[await pageKey(scope, "tree/examples")];
+        const index = manifest.entries[filesKey(scope)];
+        for (const row of [small, index]) expect(row.s).toMatch(/^[0-9a-f]{64}$/);
+        const sidecar = join(nativeOut, hash(small.physical) + ".json");
+        const finder = join(nativeOut, hash(index.physical));
+        const names = ["README.md", "docs/README.md", ...extra, "examples/demo.txt", "huge.jsonl"];
+        const examples = "/forge/demo/tree/main/examples/";
+        const files = "/forge/demo/_files.json";
+        expect(JSON.parse(await read("", 200, files))).toEqual(names);
+        expect(await read("", 200, examples)).toContain(">demo.txt</span>");
+        writeFileSync(sidecar, "{}");
+        truncateSync(finder, 1);
         truncateSync(file, 1);
+        await read("", 404, examples);
+        await read("", 404, files);
         expect(await read(next, 404)).not.toContain(">n249</span>");
         blobPaths.length = 0;
         const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
         const repair = await run();
         expect(repair.exitCode, repair.stderr).toBe(0);
         expect(readFileSync(file)).toEqual(saved);
+        expect(JSON.parse(await read("", 200, files))).toEqual(names);
+        expect(await read("", 200, examples)).toContain(">demo.txt</span>");
         expect(blobPaths).not.toContain(docPath);
         expect(await read(next)).toContain(">n249</span>");
         snap = "alg:1:" + "1".repeat(64);
@@ -4906,9 +4940,20 @@ describe("native Forge Source API viewer client", () => {
         const pin = await navigationSource(scope, frame());
         expect(pin).not.toBe(initial);
         expect(await read(next, 409)).not.toContain(">n249</span>");
+        expect(JSON.parse(await read("?fg_source=" + pin, 200, files))).toEqual(names);
+        expect(await read("", 200, examples)).toContain(`href="/forge/demo/blob/main/examples/demo.txt?fg_source=${pin}"`);
         expect(await read("")).toContain(`href="${path}?page=2&amp;fg_source=${pin}" rel="next"`);
         expect(await read("?page=2&fg_source=" + pin)).toContain(`href="${path}?fg_source=${pin}" rel="prev"`);
         expect(blobPaths).not.toContain(docPath);
+        // An unchanged directory can gain a link in its last-change bar.
+        expect(await read("", 200, examples)).not.toContain("/issues/7?");
+        issueVisible = true;
+        snap = "alg:1:" + "2".repeat(64);
+        const linked = await run();
+        expect(linked.exitCode, linked.stderr).toBe(0);
+        const updated = await navigationSource(scope, frame());
+        expect(await read("", 200, examples)).toContain(`href="/forge/demo/issues/7?fg_source=${updated}"`);
+        expect(JSON.parse(await read("?fg_source=" + updated, 200, files))).toEqual(names);
         return;
       }
       if (scenario === "metadata") {
@@ -5089,6 +5134,8 @@ describe("native Forge Source API viewer client", () => {
         const populated = JSON.parse(current().toString());
         expect(populated.tip).toBe(tipOid);
         expect(populated.snapshot).toBe(snap);
+        expect(JSON.parse((await read(populated, "_files.json")).text)).toEqual(["README.md", "huge.jsonl"]);
+        expect(await read(initial, "_files.json")).toEqual({ status: 200, text: "[]" });
         expect((await read({ ...populated, objectFormat: "sha256" }, "issues/7")).status).toBe(404);
         expect((await read({ ...populated, objectFormat: undefined }, "issues/7")).status).toBe(200);
         expect((await read(populated, `milestones/?state=closed&page=2&fg_source=${pin}`)).status).toBe(409);

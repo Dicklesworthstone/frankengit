@@ -341,6 +341,22 @@ page before publishing the frame. A cached first page cannot hide a
 missing later one. A discussion edit can reuse the same listing bytes
 while the Worker binds outgoing links to the new snapshot.
 
+### What a repeat publication can skip
+
+A directory with three files and no README can use the same reuse check
+as a large directory. The tree ID covers names, modes and object IDs.
+The directory page also displays commit information and links. For
+example, if the last commit says `Fix #7` and issue 7 becomes visible,
+the next publication must add a link even when every file is unchanged.
+
+**Go to file** only needs the list of paths. The generator checks the
+whole tree against the selected commit and verifies component byte order
+across native replies. When the root tree ID stays the same, it can
+reuse the compressed path list even after a new commit. The Worker
+checks the current publication and visibility for each request. Local
+previews also check the stored bytes and metadata before reusing them.
+The home page still gets fresh totals and a publication time.
+
 ### Open a matching file from a diff
 
 In **Commits** or **Pull requests**, select a filename in a patch header
