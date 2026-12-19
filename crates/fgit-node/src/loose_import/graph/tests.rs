@@ -41,7 +41,7 @@ impl Drop for Scratch {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Objects(BTreeMap<GitOid, LooseObject>);
 impl Objects {
     fn put(&mut self, format: GitHashAlgorithm, kind: ObjectType, body: Vec<u8>) -> GitOid {
@@ -897,14 +897,34 @@ fn uppercase_and_mixed_case_commit_edges_import_preserve_bytes_and_refuse_malfor
             GitHashAlgorithm::Sha1 => 64,
             GitHashAlgorithm::Sha256 => 40,
         });
-        let sample_tree = git_object_id(format, ObjectType::Tree, b"");
+        let mut base = Objects::default();
+        let sample_tree = base.put(format, ObjectType::Tree, Vec::new());
         let upper_tree = sample_tree.to_string().to_ascii_uppercase();
         let short_hex = &upper_tree[..upper_tree.len() - 1];
         let long_hex = format!("{upper_tree}A");
         let non_hex = format!("G{}", &upper_tree[1..]);
         let padded_hex = format!(" {upper_tree}");
 
-        let invalid_cases: [(&str, String, bool); 11] = [
+        let parent_id = base.commit(format, sample_tree, &[], "real parent");
+        let parent_hex = parent_id.to_string().to_ascii_uppercase();
+        let invalid_cases = [
+            (
+                "late_parent",
+                format!(
+                    "tree {upper_tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nparent {parent_hex}\n\nmsg"
+                ),
+                false,
+            ),
+            (
+                "parent_before_tree",
+                format!("parent {parent_hex}\ntree {upper_tree}\n\nmsg"),
+                false,
+            ),
+            (
+                "late_tree",
+                format!("author A <a@b> 1 +0000\ntree {upper_tree}\n\nmsg"),
+                false,
+            ),
             (
                 "malformed_non_hex_tree",
                 format!("tree {non_hex}\n\nmsg"),
@@ -956,8 +976,7 @@ fn uppercase_and_mixed_case_commit_edges_import_preserve_bytes_and_refuse_malfor
 
         for (label, body, expect_missing_tree) in invalid_cases {
             let scratch = Scratch::new();
-            let mut objects = Objects::default();
-            let _ = objects.put(format, ObjectType::Tree, Vec::new());
+            let mut objects = base.clone();
             let bad = objects.put(format, ObjectType::Commit, body.into_bytes());
             let path = scratch.0.join("source");
             source(&path, format, &objects, &[("refs/heads/main", bad)], false);

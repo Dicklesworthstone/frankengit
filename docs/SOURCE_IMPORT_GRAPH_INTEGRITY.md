@@ -31,6 +31,12 @@ read once, but all edges and their constraints are checked.
 Commits require exactly one unambiguous tree reference to a tree and parent
 references to commits. Continuations on those structural headers and duplicate
 tree headers cannot be discarded in favor of a convenient interpretation.
+The tree must come first. Parent headers form a contiguous block immediately
+after it. Pinned Git 2.54.0 stops following parents at the first metadata
+header. For example, moving the only parent line below the committer makes
+Git walk the resulting commit as a root. Import and receive refuse such ambiguous
+edges with `ObjectHeaderInvalid` before publication. This is a graph admission
+rule. The raw object parser can still preserve unusual metadata and messages.
 Directories require trees; regular files and symlinks require blobs. Annotated
 tags use the existing typed `parse_annotated_tag` view and require their declared
 blob, tree, commit, or tag target. Zero required local references and unknown

@@ -107,8 +107,8 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
 
     who = "Fixture <fixture@example.invalid> 1700000001 +0000"
 
-    def commit(headers: str) -> tuple[str, bytes]:
-        raw = f"{headers}\nauthor {who}\ncommitter {who}\n\nMerge fixture\n".encode()
+    def commit(headers: str, extension: str = "") -> tuple[str, bytes]:
+        raw = f"{headers}\nauthor {who}\ncommitter {who}\n{extension}\nMerge fixture\n".encode()
         oid = git(source, "hash-object", "--literally", "-t", "commit", "-w",
                   "--stdin", data=raw).decode().strip()
         expected = hashlib.new(fmt, f"commit {len(raw)}\0".encode() + raw).hexdigest()
@@ -148,24 +148,32 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
         "long-parent": valid + "A",
         "zero-tree": f"tree {zero}",
         "zero-parent": f"tree {tree}\nparent {zero}",
+        "late-parent": f"tree {tree.upper()}",
     }
     # Directly write this private loose ref so even invalid objects reach fg.
     ref_file = source / ".git" / control
     for label, headers in invalid.items():
-        oid, _ = commit(headers)
+        late = label == "late-parent"
+        oid, _ = commit(headers, f"parent {initial.upper()}\n" if late else "")
+        if late:
+            require(git(source, "rev-list", "--parents", "-1", oid).split() == [oid.encode()],
+                    f"{fmt} Git unexpectedly followed a parent after the committer")
         ref_file.write_text(oid + "\n", encoding="ascii")
         refused = subprocess.run([fg, "import", *scope, PRINCIPAL, label, source],
                                  env=commands.env, capture_output=True, text=True, timeout=commands.timeout)
         reason = (f"reachable commit {oid} has no tree edge" if label == "missing" else
                   f"source object {oid} has an invalid native graph: ObjectHeaderInvalid")
+        status, reply = submit(oid)
         require(refused.returncode == 2 and reason in refused.stderr,
-                f"{fmt} {label} import refusal differs: {refused.stderr[:400]}")
+                f"{fmt} {label} import exit {refused.returncode}, HTTP {status}: {refused.stderr[:400]}")
         require(commands.run(inspect) == empty, f"{fmt} {label} import changed refs")
-        require(submit(oid) == (400, b"Smart HTTP request refused\n"),
-                f"{fmt} {label} unexpected receive reply")
+        require((status, reply) == (400, b"Smart HTTP request refused\n"),
+                f"{fmt} {label} unexpected receive reply (HTTP {status})")
         require(read_refs(commands, token, url) == before, f"{fmt} {label} receive changed refs")
 
     good, control_body = commit(valid)
+    require(git(source, "rev-list", "--parents", "-1", good).split() ==
+            [good.encode(), initial.encode()], f"{fmt} Git missed the leading parent")
     ref_file.write_text(good + "\n", encoding="ascii")
     status, reply = submit(good)
     require(status == 200 and b"unpack ok\n" in reply and f"ok {control}\n".encode() in reply

@@ -371,18 +371,25 @@ pub fn references(
             }
         }
         ParsedObject::Commit(commit) => {
-            let mut trees = 0_usize;
+            // Git stops walking parents at the first metadata header. A
+            // later parent would give the node ancestry absent from Git.
+            let mut have_tree = false;
+            let mut metadata = false;
             for header in commit.headers() {
                 checkpoint(deadline)?;
-                let kind = if header.name == b"tree" {
-                    trees += 1;
-                    ObjectType::Tree
-                } else if header.name == b"parent" {
-                    ObjectType::Commit
-                } else {
-                    continue;
+                let kind = match header.name.as_slice() {
+                    b"tree" if !have_tree && !metadata => {
+                        have_tree = true;
+                        ObjectType::Tree
+                    }
+                    b"parent" if have_tree && !metadata => ObjectType::Commit,
+                    b"tree" | b"parent" => return Err(RefusalCode::ObjectHeaderInvalid),
+                    _ => {
+                        metadata = true;
+                        continue;
+                    }
                 };
-                if !header.continuations.is_empty() || trees > 1 {
+                if !header.continuations.is_empty() {
                     return Err(RefusalCode::ObjectHeaderInvalid);
                 }
                 charge_edge(edges_left)?;
@@ -390,7 +397,7 @@ pub fn references(
                     .ok_or(RefusalCode::ObjectHeaderInvalid)?;
                 push(&mut edges, id, kind)?;
             }
-            if trees != 1 {
+            if !have_tree {
                 return Err(RefusalCode::ObjectHeaderInvalid);
             }
         }

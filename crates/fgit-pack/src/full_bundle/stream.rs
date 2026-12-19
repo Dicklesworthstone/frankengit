@@ -859,18 +859,27 @@ impl Graph {
                     }
                 }
                 ParsedObject::Commit(commit) => {
-                    let mut trees = 0_usize;
+                    // Match Git's leading tree and contiguous parent block.
+                    // Metadata cannot add objects to the transferred closure.
+                    let mut have_tree = false;
+                    let mut metadata = false;
                     for field in commit.headers() {
                         checkpoint(control)?;
                         let required = match field.name.as_slice() {
-                            b"tree" => {
-                                trees += 1;
+                            b"tree" if !have_tree && !metadata => {
+                                have_tree = true;
                                 ObjectType::Tree
                             }
-                            b"parent" => ObjectType::Commit,
-                            _ => continue,
+                            b"parent" if have_tree && !metadata => ObjectType::Commit,
+                            b"tree" | b"parent" => {
+                                return Err(FullBundleError::Invalid("commit graph headers"));
+                            }
+                            _ => {
+                                metadata = true;
+                                continue;
+                            }
                         };
-                        if trees > 1 || !field.continuations.is_empty() {
+                        if !field.continuations.is_empty() {
                             return Err(FullBundleError::Invalid("commit graph headers"));
                         }
                         self.charge_edge()?;
@@ -881,7 +890,7 @@ impl Graph {
                             external,
                         )?;
                     }
-                    if trees != 1 {
+                    if !have_tree {
                         return Err(FullBundleError::Invalid("commit tree"));
                     }
                 }
