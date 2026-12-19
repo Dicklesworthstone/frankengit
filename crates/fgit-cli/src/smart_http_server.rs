@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use fgit_crypto::sha256_digest;
 use fgit_node::index_maintenance::{IndexKind, MaintenanceConfig, MaintenanceGroup};
+use fgit_node::outcome_checkpoint::{
+    AutoOutcomeCheckpointConfig, AutoOutcomeCheckpointService, DEFAULT_AUTO_CHECKPOINT_POLL_MS,
+    DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD, DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD,
+    MAX_REPLAY_BATCHES_LIMIT, OutcomeCheckpointLimits,
+};
 use fgit_node::{
     AuthorityRetryPolicy, GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits,
     GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
@@ -42,6 +47,9 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--idle-timeout-secs <1..86400>] [--session-timeout-secs <1..3600>]
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
+  [--auto-checkpoint-threshold <1..65535>] [--auto-checkpoint-priority <1..65535>]
+  [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
+  [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
@@ -519,6 +527,7 @@ struct Options {
     limits: GitDaemonServerLimits,
     idle_timeout: Duration,
     stop_file: Option<PathBuf>,
+    auto_checkpoint: AutoOutcomeCheckpointConfig,
     index_maintenance: Option<MaintenanceGroup>,
     #[cfg(target_os = "linux")]
     workflow_service: Option<fgit_node::workflow_watch::WorkflowWatchConfig>,
@@ -604,6 +613,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 | "--enable-object-info"
                 | "--no-upload-visibility-warmup"
                 | "--no-persistent-upload-visibility"
+                | "--disable-auto-checkpoint"
         );
         if !boolean
             && !matches!(
@@ -649,6 +659,10 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--metrics-address"
                     | "--import-receipts-dir"
                     | "--backup-receipt-file"
+                    | "--auto-checkpoint-threshold"
+                    | "--auto-checkpoint-priority"
+                    | "--auto-checkpoint-poll-ms"
+                    | "--auto-checkpoint-max-decisions"
                     | "--index-state-dir"
                     | "--index-symbol-state-dir"
                     | "--index-state"
@@ -1167,6 +1181,61 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 .map_err(|_| "invalid repository incarnation")?,
         );
     }
+    let disable_auto_checkpoint = flags.contains_key("--disable-auto-checkpoint");
+    let has_auto_checkpoint_tuning = flags.contains_key("--auto-checkpoint-threshold")
+        || flags.contains_key("--auto-checkpoint-priority")
+        || flags.contains_key("--auto-checkpoint-poll-ms")
+        || flags.contains_key("--auto-checkpoint-max-decisions");
+    if disable_auto_checkpoint && has_auto_checkpoint_tuning {
+        return Err(
+            "--disable-auto-checkpoint cannot be combined with --auto-checkpoint-* options".into(),
+        );
+    }
+    if has_auto_checkpoint_tuning && stop_file.is_none() {
+        return Err("--auto-checkpoint-* options require --continuous --stop-file".into());
+    }
+    let auto_soft = number(
+        &flags,
+        "--auto-checkpoint-threshold",
+        DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD,
+        MAX_REPLAY_BATCHES_LIMIT - 1,
+    )?;
+    let default_priority = DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD.max(auto_soft);
+    let auto_priority = number(
+        &flags,
+        "--auto-checkpoint-priority",
+        default_priority,
+        MAX_REPLAY_BATCHES_LIMIT - 1,
+    )?;
+    let auto_poll_ms = number(
+        &flags,
+        "--auto-checkpoint-poll-ms",
+        DEFAULT_AUTO_CHECKPOINT_POLL_MS,
+        60_000,
+    )?;
+    let auto_max_decisions = usize::try_from(number(
+        &flags,
+        "--auto-checkpoint-max-decisions",
+        MAX_REPLAY_BATCHES_LIMIT,
+        MAX_REPLAY_BATCHES_LIMIT,
+    )?)
+    .map_err(|_| "--auto-checkpoint-max-decisions out of range".to_owned())?;
+    let auto_checkpoint = AutoOutcomeCheckpointConfig {
+        enabled: stop_file.is_some() && !disable_auto_checkpoint,
+        soft_threshold_decisions: auto_soft,
+        priority_threshold_decisions: auto_priority,
+        poll_interval_ms: auto_poll_ms,
+        limits: OutcomeCheckpointLimits {
+            max_decisions: auto_max_decisions,
+            ..OutcomeCheckpointLimits::default()
+        },
+        ..AutoOutcomeCheckpointConfig::default()
+    };
+    if auto_checkpoint.enabled {
+        auto_checkpoint
+            .validate()
+            .map_err(|e| format!("invalid auto-checkpoint configuration: {e}"))?;
+    }
     Ok(Options {
         config,
         tenant,
@@ -1186,6 +1255,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         limits,
         idle_timeout,
         stop_file,
+        auto_checkpoint,
         index_maintenance,
         #[cfg(target_os = "linux")]
         workflow_service,
@@ -1324,6 +1394,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
         return Ok(0);
     }
+    let mut auto_checkpoint_worker: Option<AutoOutcomeCheckpointService> = None;
     let serving = (|| -> Result<GitDaemonServerReceipt, String> {
         if let CredentialInput::Reloadable(path) = &options.credentials {
             node.validate_smart_http_credentials_file(path)
@@ -1344,6 +1415,12 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|e| e.to_string())?;
+        if stop.is_some() && options.auto_checkpoint.enabled {
+            auto_checkpoint_worker = Some(
+                AutoOutcomeCheckpointService::start(&node, options.auto_checkpoint)
+                    .map_err(|e| format!("cannot start auto outcome checkpoint worker: {e}"))?,
+            );
+        }
         let listener = TcpListener::bind(options.listen)
             .map_err(|e| format!("cannot bind HTTP listener: {e}"))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -1525,6 +1602,11 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         }
         .map_err(|e| e.to_string())
     })();
+    let auto_checkpoint_drain = auto_checkpoint_worker
+        .take()
+        .map(AutoOutcomeCheckpointService::finish)
+        .transpose()
+        .map_err(|e| e.to_string());
     let retry_snapshot = node.authority_retry_snapshot();
     let cleanup = node.shutdown().map_err(|e| e.to_string());
     {
@@ -1535,15 +1617,30 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         let _ = writeln!(diag, "{}", retry_snapshot.summary_json_line());
         let _ = diag.flush();
     }
-    let receipt = match (serving, cleanup) {
-        (Ok(receipt), Ok(())) => receipt,
-        (Err(error), Ok(())) => return Err(error),
-        (Ok(_), Err(error)) => {
+    let receipt = match (serving, auto_checkpoint_drain, cleanup) {
+        (Ok(receipt), Ok(_), Ok(())) => receipt,
+        (Err(error), Ok(_), Ok(())) => return Err(error),
+        (Ok(_), Err(error), Ok(())) => {
+            return Err(format!(
+                "HTTP service drained but auto outcome checkpoint worker failed: {error}"
+            ));
+        }
+        (Ok(_), Ok(_), Err(error)) => {
             return Err(format!(
                 "HTTP service drained but node shutdown failed: {error}"
             ));
         }
-        (Err(error), Err(cleanup)) => {
+        (Err(error), Err(auto_err), Ok(())) => {
+            return Err(format!(
+                "HTTP service failed ({error}); auto outcome checkpoint drain also failed ({auto_err})"
+            ));
+        }
+        (Ok(_), Err(auto_err), Err(cleanup)) => {
+            return Err(format!(
+                "auto outcome checkpoint drain failed ({auto_err}); node shutdown also failed ({cleanup})"
+            ));
+        }
+        (Err(error), _, Err(cleanup)) => {
             return Err(format!(
                 "HTTP service failed ({error}); node shutdown also failed ({cleanup})"
             ));

@@ -177,6 +177,11 @@ pub use node_lanes::{
 };
 pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
+pub use outcome_checkpoint::{
+    AutoCheckpointRefusalClass, AutoCheckpointTickOutcome, AutoOutcomeCheckpointConfig,
+    AutoOutcomeCheckpointReceipt, AutoOutcomeCheckpointService, AutoOutcomeCheckpointState,
+    OutcomeCheckpointHealthSnapshot,
+};
 mod outcome_collection;
 pub mod source_retrieval;
 pub mod storage_maintenance;
@@ -10673,6 +10678,7 @@ pub struct DoctorReport {
     sampled_object: Option<GitOid>,
     joint_budget: JointBudgetSnapshot,
     derived_projection_health: DerivedProjectionHealth,
+    outcome_checkpoint_health: OutcomeCheckpointHealthSnapshot,
 }
 
 /// Request-owned authority context for one node operation.
@@ -10754,6 +10760,13 @@ impl DoctorReport {
     #[must_use]
     pub const fn derived_projection_health(&self) -> DerivedProjectionHealth {
         self.derived_projection_health
+    }
+
+    /// Read-only outcome-checkpoint depth, headroom before `65_536`, newest-checkpoint
+    /// integrity, debt age, and per-head backoff telemetry (`frankengit-sv9k`).
+    #[must_use]
+    pub const fn outcome_checkpoint_health(&self) -> &OutcomeCheckpointHealthSnapshot {
+        &self.outcome_checkpoint_health
     }
 }
 
@@ -15193,6 +15206,7 @@ impl OneNode {
                 ),
             );
         }
+        let outcome_checkpoint_health = self.inspect_outcome_checkpoint_health_in(request).await;
         Ok(DoctorReport {
             authority_head,
             repository_incarnation_id: self.repository_incarnation_id(),
@@ -15200,6 +15214,7 @@ impl OneNode {
             sampled_object,
             joint_budget: self.joint_budget_diagnostics(),
             derived_projection_health,
+            outcome_checkpoint_health,
         })
     }
 

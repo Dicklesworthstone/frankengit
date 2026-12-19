@@ -8,6 +8,16 @@
 
 use std::collections::BTreeSet;
 
+pub mod auto_scheduler;
+pub use auto_scheduler::{
+    AutoCheckpointRefusalClass, AutoCheckpointTickOutcome, AutoOutcomeCheckpointConfig,
+    AutoOutcomeCheckpointReceipt, AutoOutcomeCheckpointService, AutoOutcomeCheckpointState,
+    DEFAULT_AUTO_CHECKPOINT_INITIAL_BACKOFF_MS, DEFAULT_AUTO_CHECKPOINT_MAX_BACKOFF_MS,
+    DEFAULT_AUTO_CHECKPOINT_POLL_MS, DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD,
+    DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD, MAX_REPLAY_BATCHES_LIMIT,
+    OutcomeCheckpointHealthSnapshot, classify_checkpoint_refusal,
+};
+
 use fgit_authority::{
     AsyncAuthorityStore, AuthorityFailure, CumulativeOutcomes, HeadRead, ImmutableRead,
     OutcomeFailure, body_key_for_id, collect_cumulative_outcomes_from_checkpoint_async,
@@ -48,7 +58,7 @@ pub const MAX_REPOSITORY_CHECKPOINT_BYTES: u64 = 1_099_511_627_776;
 
 /// Limits for the existing single-manifest retained-leaf profile. Limits may
 /// be narrowed; a larger archive needs a separately admitted segmented profile.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutcomeCheckpointLimits {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub max_decisions: usize,

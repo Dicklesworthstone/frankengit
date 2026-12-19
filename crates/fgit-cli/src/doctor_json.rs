@@ -169,7 +169,7 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
         CliOutcome::Doctor(report) => {
             let repo_finding = healthy_repo_finding(report);
             let mut findings = vec![repo_finding.clone()];
-            let (degradation, top_basis) = match report.derived_projection_health() {
+            let (degradation, mut top_basis) = match report.derived_projection_health() {
                 DerivedProjectionHealth::MissingOrWiped {
                     live_index_heads,
                     present_payload_files,
@@ -208,6 +208,10 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
                     (None, repo_finding.observed_basis.clone())
                 }
             };
+            if let Some(ckpt_finding) = outcome_checkpoint_finding(report) {
+                top_basis = format!("{top_basis}; {}", ckpt_finding.observed_basis);
+                findings.push(ckpt_finding);
+            }
             let json = render_envelope(&EnvelopeParams {
                 overall_status: "ok",
                 code: repo_finding.code,
@@ -590,6 +594,65 @@ fn classify_refusal(
     }
 }
 
+fn outcome_checkpoint_finding(report: &DoctorReport) -> Option<RepoDoctorFinding> {
+    let ckpt = report.outcome_checkpoint_health();
+    if ckpt.newest_checkpoint_corrupt_or_missing {
+        return Some(RepoDoctorFinding {
+            code: "FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT",
+            domain: "outcome_checkpoint",
+            severity: "high",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "newest acknowledged outcome checkpoint evidence is missing or corrupt at head generation {}; uncheckpointed_depth={}; remaining_headroom_before_65536={}",
+                ckpt.head_generation, ckpt.uncheckpointed_depth, ckpt.remaining_headroom_before_65536
+            ),
+            auto_repaired: false,
+            remediation: "Do not silently roll back to an older checkpoint root; restore verified checkpoint/leaf custody from backup or RaptorQ repair before resuming checkpoint publication.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: false,
+        });
+    }
+    if let Some(refusal_class) = ckpt.backoff_refusal_class {
+        return Some(RepoDoctorFinding {
+            code: "FG_DOCTOR_OUTCOME_CHECKPOINT_BACKOFF",
+            domain: "outcome_checkpoint",
+            severity: "warn",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "auto outcome checkpoint paused/backed off on head_generation={:?} class={} attempts_on_head={} uncheckpointed_depth={} remaining_headroom_before_65536={}",
+                ckpt.backoff_head_generation,
+                refusal_class.as_str(),
+                ckpt.backoff_attempts_on_head,
+                ckpt.uncheckpointed_depth,
+                ckpt.remaining_headroom_before_65536,
+            ),
+            auto_repaired: false,
+            remediation: "Inspect the refusal class and checkpoint limits/budget; scheduler stays paused on unchanged head without spinning until head advances or fault is cleared.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: false,
+        });
+    }
+    if ckpt.priority_escalated() {
+        return Some(RepoDoctorFinding {
+            code: "FG_DOCTOR_OUTCOME_CHECKPOINT_HEADROOM_LOW",
+            domain: "outcome_checkpoint",
+            severity: "warn",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "uncheckpointed_depth={} remaining_headroom_before_65536={} debt_age_secs={}",
+                ckpt.uncheckpointed_depth,
+                ckpt.remaining_headroom_before_65536,
+                ckpt.debt_age_secs,
+            ),
+            auto_repaired: false,
+            remediation: "Ensure background auto-checkpointing or `fg checkpoint outcomes` completes before uncheckpointed depth reaches 65536.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: false,
+        });
+    }
+    None
+}
+
 struct EnvelopeParams<'a> {
     overall_status: &'a str,
     code: &'a str,
@@ -668,8 +731,36 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             ",\"derived_projection_status\":{}",
             json_quote(rep.derived_projection_health().tag())
         );
+        let ckpt = rep.outcome_checkpoint_health();
+        let last_gen = ckpt
+            .last_checkpoint_generation
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let backoff_gen = ckpt
+            .backoff_head_generation
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let backoff_class = ckpt
+            .backoff_refusal_class
+            .map_or_else(|| "null".to_owned(), |c| json_quote(c.as_str()));
+        let last_pub_gen = ckpt
+            .last_published_head_generation
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let _ = write!(
+            out,
+            ",\"outcome_checkpoint\":{{\"latest_decision_sequence\":{},\"last_checkpoint_sequence\":{},\"last_checkpoint_generation\":{last_gen},\"uncheckpointed_depth\":{},\"remaining_headroom_before_65536\":{},\"newest_checkpoint_corrupt_or_missing\":{},\"debt_age_secs\":{},\"backoff_head_generation\":{backoff_gen},\"backoff_refusal_class\":{backoff_class},\"backoff_attempts_on_head\":{},\"backoff_next_retry_ms\":{},\"auto_checkpoints_published\":{},\"last_published_head_generation\":{last_pub_gen},\"cas_conflicts_yielded\":{},\"priority_escalated\":{}}}",
+            ckpt.latest_decision_sequence,
+            ckpt.last_checkpoint_sequence,
+            ckpt.uncheckpointed_depth,
+            ckpt.remaining_headroom_before_65536,
+            ckpt.newest_checkpoint_corrupt_or_missing,
+            ckpt.debt_age_secs,
+            ckpt.backoff_attempts_on_head,
+            ckpt.backoff_next_retry_ms,
+            ckpt.auto_checkpoints_published,
+            ckpt.cas_conflicts_yielded,
+            ckpt.priority_escalated(),
+        );
     } else {
-        out.push_str(",\"derived_projection_status\":null");
+        out.push_str(",\"derived_projection_status\":null,\"outcome_checkpoint\":null");
     }
     match params.degradation {
         Some(receipt) => {

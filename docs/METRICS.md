@@ -82,6 +82,43 @@ Per-repository, per-tenant, per-account, and per-principal metrics are
 intentionally **out of scope** on shared listeners because any label naming a
 route, repository, tenant, or principal would become an existence oracle.
 
+## Repository outcome-checkpoint headroom & auto-scheduler (`fg doctor --json`, `frankengit-sv9k`)
+
+Long-lived `fg serve-http --continuous` nodes run an Asupersync region-owned
+automatic `DecisionHistoryWithAdmissionClosureV1` outcome-checkpoint scheduler
+under `fgit-resource` conserved joint foreground/maintenance budgets so
+pre-layout-6 repositories never stall at `MAX_REPLAY_BATCHES = 65_536`.
+
+Operator tuning flags on `fg serve-http --continuous --stop-file <path>`:
+
+- `--auto-checkpoint-threshold <1..65535>`: soft uncheckpointed decision depth watermark (default `8192`).
+- `--auto-checkpoint-priority <1..65535>`: priority-escalation watermark (default `max(32768, threshold)`).
+- `--auto-checkpoint-poll-ms <10..60000>`: idle poll interval in ms (default `250`).
+- `--auto-checkpoint-max-decisions <1..65536>`: retained decision ceiling per automatic pass (default `65536`).
+- `--disable-auto-checkpoint`: opt out to manual `fg checkpoint outcomes` only.
+
+Per-repository checkpoint health is exposed strictly via local trusted
+`fg doctor <storage-root> <tenant> <repo> --json` (under the
+`"outcome_checkpoint"` object in `frankengit.repo-doctor.v1`, never disclosed on
+unauthenticated HTTP `/metrics`):
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `latest_decision_sequence` | integer | Latest canonical terminal decision sequence at authority head. |
+| `last_checkpoint_sequence` | integer | Latest terminal decision sequence covered by the newest verified checkpoint capsule. |
+| `last_checkpoint_generation` | integer \| null | Authority head generation of the newest verified checkpoint capsule. |
+| `uncheckpointed_depth` | integer | Current uncheckpointed decision depth (`latest_decision_sequence - last_checkpoint_sequence`). |
+| `remaining_headroom_before_65536` | integer | Remaining terminal decisions before `MAX_REPLAY_BATCHES = 65_536`. |
+| `newest_checkpoint_corrupt_or_missing` | boolean | `true` when the newest acknowledged checkpoint capsule or retained leaf evidence fails verification (fail-closed; never silently rolls back). |
+| `debt_age_secs` | integer | Whole seconds elapsed since uncheckpointed depth first became non-zero (`0` when clean). |
+| `backoff_head_generation` | integer \| null | Authority head generation currently cached in deterministic refusal pause or joint-budget backoff. |
+| `backoff_refusal_class` | string \| null | Closed refusal class (`corrupt_newest_checkpoint`, `limit_exceeded`, `joint_budget_pressure`, `authority_or_selection_fault`). Deterministic classes pause at `<= 1` attempt per unchanged head generation (zero CPU spin / zero fsync storm) until head advances or operator clears the fault. |
+| `backoff_attempts_on_head` | integer | Attempts performed on `backoff_head_generation`. |
+| `backoff_next_retry_ms` | integer | Next exponential backoff delay in ms (`0` when paused on an unchanged deterministic head or clean). |
+| `auto_checkpoints_published` | integer | Cumulative automatic outcome checkpoints published root-last. |
+| `cas_conflicts_yielded` | integer | Transient head-CAS / publication-custody conflicts yielded cleanly to foreground pushes. |
+| `priority_escalated` | boolean | `true` when `uncheckpointed_depth >= 32_768`. |
+
 ## Alert rules (`ops/metrics/alerts.yml`)
 
 | Alert | Severity | Condition | Duration |

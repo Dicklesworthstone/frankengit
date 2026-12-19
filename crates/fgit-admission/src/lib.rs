@@ -238,10 +238,16 @@ impl ReceiveValidationAuthority {
 
     /// Commits to one basis's permitted closure root and visible ref roots,
     /// together with every head field that interprets them or could change
-    /// admission policy: the configuration and retention roots, the policy
-    /// and format-registry epochs, and the latest checkpoint. These are the
-    /// fields a receive continuation already requires to be unchanged before
-    /// it treats a successor head as its own.
+    /// admission policy: the configuration and retention roots, and the policy
+    /// and format-registry epochs.
+    ///
+    /// Pure `DecisionHistoryWithAdmissionClosureV1` checkpoint advances
+    /// update only `last_checkpoint_id` while leaving all of these inputs
+    /// identical; excluding `last_checkpoint_id` lets in-flight foreground
+    /// receives revalidate cleanly across concurrent background outcome
+    /// checkpointing (normative contract section 5.2, `frankengit-sv9k`)
+    /// while `snapshot_async` still verifies the new checkpoint capsule and
+    /// its cumulative `closure_root` before comparing commitments.
     #[must_use]
     pub fn new(
         basis: &PublicationBasis,
@@ -262,15 +268,6 @@ impl ReceiveValidationAuthority {
         digest(&mut preimage, &head.retention_root);
         preimage.extend_from_slice(&head.policy_epoch.get().to_be_bytes());
         preimage.extend_from_slice(&head.format_registry_epoch.get().to_be_bytes());
-        match &head.last_checkpoint_id {
-            None => preimage.push(0),
-            Some(checkpoint) => {
-                preimage.push(1);
-                let id = checkpoint.as_internal_object_id().digest().as_bytes();
-                preimage.extend_from_slice(&(id.len() as u64).to_be_bytes());
-                preimage.extend_from_slice(id);
-            }
-        }
         preimage.extend_from_slice(&(visible_roots.len() as u64).to_be_bytes());
         for id in visible_roots {
             preimage.push(match id.algorithm() {
@@ -6630,5 +6627,89 @@ mod tests {
 
         let permitted = completion(vec![create(b"refs/heads/one", 28)], true);
         assert!(admit_validated_receive(&store, &context, &permitted, one, &projection,).is_ok());
+    }
+
+    #[test]
+    fn receive_validation_authority_survives_pure_checkpoint_advance_and_detects_policy_or_closure_changes()
+    {
+        let context = context();
+        let store = store_with_genesis(&context);
+        let HeadRead::Present(receipt) = store.read_head(&context.head_key).unwrap() else {
+            panic!("genesis head missing");
+        };
+        let authenticated = store.authenticate_head_receipt(&receipt).unwrap();
+        let base_body = authenticated.body().unwrap();
+        let base_id = RepositoryAuthorityHeadId::from_internal_object_id(
+            body_id(&CryptoBodyIdentity, &base_body).unwrap(),
+        )
+        .unwrap();
+        let base_basis = PublicationBasis::new(base_id, base_body.clone());
+        let closure_root = digest(7);
+        let mut visible_roots = BTreeSet::new();
+        visible_roots.insert(oid(11));
+
+        let baseline = ReceiveValidationAuthority::new(&base_basis, &closure_root, &visible_roots);
+
+        // Pure outcome-checkpoint advance changes only generation/predecessor/last_checkpoint_id.
+        let mut checkpointed_body = base_body.clone();
+        checkpointed_body.generation = checkpointed_body.generation.next().unwrap();
+        checkpointed_body.predecessor_head_id = Some(base_id);
+        checkpointed_body.last_checkpoint_id = Some(fgit_codec::harness::capsule_id());
+        let checkpointed_id = RepositoryAuthorityHeadId::from_internal_object_id(
+            body_id(&CryptoBodyIdentity, &checkpointed_body).unwrap(),
+        )
+        .unwrap();
+        let checkpointed_basis = PublicationBasis::new(checkpointed_id, checkpointed_body);
+        assert_eq!(
+            ReceiveValidationAuthority::new(&checkpointed_basis, &closure_root, &visible_roots),
+            baseline,
+            "pure outcome-checkpoint advance must preserve ReceiveValidationAuthority for concurrent pushes"
+        );
+
+        // Every authoritative input still invalidates the commitment.
+        assert_ne!(
+            ReceiveValidationAuthority::new(&base_basis, &digest(8), &visible_roots),
+            baseline,
+            "closure_root change must invalidate ReceiveValidationAuthority"
+        );
+        let mut alt_visible = visible_roots.clone();
+        alt_visible.insert(oid(12));
+        assert_ne!(
+            ReceiveValidationAuthority::new(&base_basis, &closure_root, &alt_visible),
+            baseline,
+            "visible_roots change must invalidate ReceiveValidationAuthority"
+        );
+        let mut cfg_changed = base_body.clone();
+        cfg_changed.configuration_root = digest(99);
+        let cfg_basis = PublicationBasis::new(base_id, cfg_changed);
+        assert_ne!(
+            ReceiveValidationAuthority::new(&cfg_basis, &closure_root, &visible_roots),
+            baseline,
+            "configuration_root change must invalidate ReceiveValidationAuthority"
+        );
+        let mut ret_changed = base_body.clone();
+        ret_changed.retention_root = digest(98);
+        let ret_basis = PublicationBasis::new(base_id, ret_changed);
+        assert_ne!(
+            ReceiveValidationAuthority::new(&ret_basis, &closure_root, &visible_roots),
+            baseline,
+            "retention_root change must invalidate ReceiveValidationAuthority"
+        );
+        let mut pol_changed = base_body.clone();
+        pol_changed.policy_epoch = pol_changed.policy_epoch.next().unwrap();
+        let pol_basis = PublicationBasis::new(base_id, pol_changed);
+        assert_ne!(
+            ReceiveValidationAuthority::new(&pol_basis, &closure_root, &visible_roots),
+            baseline,
+            "policy_epoch change must invalidate ReceiveValidationAuthority"
+        );
+        let mut fmt_changed = base_body;
+        fmt_changed.format_registry_epoch = fmt_changed.format_registry_epoch.next().unwrap();
+        let fmt_basis = PublicationBasis::new(base_id, fmt_changed);
+        assert_ne!(
+            ReceiveValidationAuthority::new(&fmt_basis, &closure_root, &visible_roots),
+            baseline,
+            "format_registry_epoch change must invalidate ReceiveValidationAuthority"
+        );
     }
 }
