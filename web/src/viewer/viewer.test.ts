@@ -3659,6 +3659,82 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("commit comparisons stage only verified replies and await the writer before continuing", async () => {
+    const ids = Array.from({ length: 257 }, (_, i) => (i + 1).toString(16).padStart(40, "0"));
+    const history = new Map(ids.map((id, i) => [id, { ...commit(id), tree: C, parents: ids.slice(i + 1, i + 2) }]));
+    const head = "alg:1:" + "c".repeat(64);
+    const params = { ref: "refs/heads/main", expectedRefTip: ids[0]!, expectedHead: head, history, format: "sha1" } as const;
+    const requests: string[][] = [];
+    const staged: string[] = [];
+    let fault = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const form = new URLSearchParams(await req.text());
+        const requested = form.getAll("commit");
+        requests.push(requested);
+        if (form.get("ref_hex") !== strToHex(params.ref) || form.get("expected_head") !== head ||
+            form.get("expected_ref_tip") !== ids[0] || form.get("fallback_paths_only") !== "true") {
+          return new Response("missing pin", { status: 400 });
+        }
+        if (fault === "size" && requested.length > 1) return Response.json({ code: "resource_limit" }, { status: 413 });
+        const commits = requested.slice(0, 100).map((id, i) => {
+          if (fault === "malformed" && i === 99) return null;
+          const parent = history.get(id)!.parents[0] ?? null;
+          return { commit: id, first_parent: parent, before_tree: parent ? C : null,
+            after_tree: fault === "invalid" && i === 99 ? B : C, paths_only: false,
+            listed_only: false, too_many_paths: false, entries: [] };
+        });
+        return Response.json({
+          ...browseHeaders("source_commit_diffs"),
+          snapshot_token: fault === "moved" && requests.length === 2 ? "changed" : head,
+          source_ref_tip: ids[0], commits,
+          next_index: requested.length > commits.length ? commits.length : null,
+        });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const stage = (commits = ids) => {
+        requests.length = staged.length = 0;
+        return commitDiffs(forge, { ...params, commits }, async batch => {
+          const position = requests.length;
+          await Bun.sleep(1);
+          expect(requests).toHaveLength(position);
+          if (fault === "writer") throw new Error("staging interrupted");
+          staged.push(...batch.map(item => item.oid));
+        });
+      };
+      await stage([]);
+      expect(requests).toEqual([]);
+      await stage();
+      expect(requests).toEqual([ids.slice(0, 256), ids.slice(100, 256), ids.slice(200, 256), ids.slice(256)]);
+      expect(staged).toEqual(ids);
+      expect((await commitDiffs(forge, { ...params, commits: ids })).map(item => item.oid)).toEqual(ids);
+      fault = "invalid";
+      await expect(stage()).rejects.toThrow("mismatched commit comparison trees");
+      expect(staged).toEqual([]);
+      expect(requests).toHaveLength(1);
+      fault = "malformed";
+      await expect(stage()).rejects.toThrow("invalid batch response order or continuation");
+      expect(staged).toEqual([]);
+      expect(requests).toHaveLength(1);
+      fault = "writer";
+      await expect(stage()).rejects.toThrow("staging interrupted");
+      expect(requests).toHaveLength(1);
+      fault = "moved";
+      await expect(stage()).rejects.toThrow(/snapshot/);
+      expect(staged).toEqual(ids.slice(0, 100));
+      expect(requests).toHaveLength(2);
+      fault = "size";
+      await stage(ids.slice(0, 2));
+      expect(staged).toEqual(ids.slice(0, 2));
+      expect(requests).toEqual([ids.slice(0, 2), ids.slice(0, 1), ids.slice(1, 2)]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("complete blob checks use native bytes and reject gaps against an empty side", async () => {
     const snapshot_token = "alg:1:" + "c".repeat(64);
     for (const format of ["sha1", "sha256"] as const) {
@@ -4724,14 +4800,18 @@ describe("native Forge Source API viewer client", () => {
           }
           if (p === "/api/v1/source/commit-diffs") {
             diffBatches++;
+            const requested = form.getAll("commit");
+            const split = fault === "split" || fault === "split-moved";
+            const first = split && requested[0] === tipOid;
+            const returned = first ? requested.slice(0, 2) : requested;
             return Response.json({
               ...browseHeaders("source_commit_diffs"),
               ...(fault === "diff-head" ? { source_head: "d".repeat(64) } : {}),
               ...(fault === "diff-type" ? { type: "source_commit_range" } : {}),
-              snapshot_token: snap,
+              snapshot_token: fault === "split-moved" && !first ? "changed" : snap,
               source_ref_tip: tipOid,
-              next_index: null,
-              commits: form.getAll("commit").map((c) => ({
+              next_index: returned.length < requested.length ? returned.length : null,
+              commits: returned.map((c) => ({
                 commit: c,
                 first_parent: fault === "parent" ? A : parents.get(c)?.[0] ?? null,
                 before_tree: parents.has(c) ? treeOid : null,
@@ -5030,6 +5110,33 @@ describe("native Forge Source API viewer client", () => {
         const retry = await run();
         expect(retry.exitCode).toBe(0);
         expect(retry.stdout).toContain("0 commit pages to render (6 unchanged)");
+        // Force a cold writer over an existing publication. The first
+        // response is valid, but the next one belongs to a different head.
+        const held = frame();
+        const cfg = JSON.parse(readFileSync(nativeCfg, "utf8"));
+        writeFileSync(nativeCfg, JSON.stringify({ ...cfg, state: join(dir, "state-split") }));
+        snap = "alg:1:" + "5".repeat(64);
+        fault = "split-moved";
+        diffBatches = 0;
+        const interrupted = await run();
+        expect(interrupted.exitCode).not.toBe(0);
+        expect(interrupted.stderr).toContain("mismatched snapshot token");
+        expect(diffBatches).toBe(2);
+        expect(frame()).toEqual(held);
+        expect(await (await read("commit/" + tipOid + "?fg_source=" + pin)).text()).toContain("Three parents");
+        fault = "split";
+        const recovered = await run();
+        expect(recovered.exitCode, recovered.stderr).toBe(0);
+        expect(diffBatches).toBe(4);
+        expect(JSON.parse(frame().toString()).snapshot).toBe(snap);
+        await read("commit/" + tipOid + "?fg_source=" + pin, 409);
+        for (const id of [rootOid, ...parents.keys()]) {
+          expect(await (await read("commit/" + id)).text()).toContain(`<code class="sha">${id}</code>`);
+        }
+        const repeated = await run();
+        expect(repeated.exitCode, repeated.stderr).toBe(0);
+        expect(repeated.stdout).toContain("0 commit pages to render (6 unchanged)");
+        expect(diffBatches).toBe(4);
         expect(credentialOnDataRequest).toBe(false);
         return;
       }

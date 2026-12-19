@@ -2499,31 +2499,37 @@ interface CommitDiff {
   listedOnly: boolean;
 }
 
-const MAX_BATCH_COMMIT_DIFFS = 128;
+export const MAX_BATCH_COMMIT_DIFFS = 256;
+
+interface CommitDiffRequest {
+  ref: SourceRef;
+  selection?: SourceSelection;
+  commits: readonly string[];
+  history: ReadonlyMap<string, Commit>;
+  format: ObjectFormat;
+  expectedHead: string;
+  expectedRefTip: string;
+  maxFileLines?: number;
+  maxTotalLines?: number;
+  maxBatchOutputBytes?: number;
+  maxBatchDiffLines?: number;
+}
+
+type ComparedCommit = CommitDiff & { oid: string };
+type StageComparisons = (batch: readonly ComparedCommit[]) => Promise<void>;
 
 /**
- * Fetches bounded first-parent diffs for many commits in batches via `POST /api/v1/source/commit-diffs`.
- * Automatically slices >128 commits, continues cleanly on commit-boundary `next_index` stops, and
- * uses the server's in-batch `fallback_paths_only=true` so oversized commits require zero extra round-trips.
+ * Read first-parent diffs in native batches. The generator stages one
+ * validated response at a time, including paths-only omissions. A later
+ * continuation can still fail, so only the caller can publish the frame.
+ * Callers without a writer receive the complete ordered result.
  */
+export function commitDiffs(forge: Forge, params: CommitDiffRequest): Promise<ComparedCommit[]>;
+export function commitDiffs(forge: Forge, params: CommitDiffRequest, stage: StageComparisons): Promise<void>;
 export async function commitDiffs(
-  forge: Forge,
-  params: {
-    ref: SourceRef;
-    selection?: SourceSelection;
-    commits: readonly string[];
-    history: ReadonlyMap<string, Commit>;
-    format: ObjectFormat;
-    expectedHead: string;
-    expectedRefTip: string;
-    maxFileLines?: number;
-    maxTotalLines?: number;
-    maxBatchOutputBytes?: number;
-    maxBatchDiffLines?: number;
-  },
-): Promise<(CommitDiff & { oid: string })[]> {
-  const out: (CommitDiff & { oid: string })[] = [];
-  if (params.commits.length === 0) return out;
+  forge: Forge, params: CommitDiffRequest, stage?: StageComparisons,
+): Promise<ComparedCommit[] | void> {
+  const out: ComparedCommit[] = [];
   let selection = params.selection;
   const refHex = refHexOf(params.ref);
   const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
@@ -2567,7 +2573,8 @@ export async function commitDiffs(
       selection = browseSelection(page, "source_commit_diffs", params, selection);
       limit = requested.length;
       if (!Array.isArray(page.commits)) throw new ForgePageError("missing commit diff batch");
-      checkBatch(requested, page.commits.map(item => item.commit), page.next_index);
+      checkBatch(requested, page.commits.map(item => item?.commit), page.next_index);
+      const verified: ComparedCommit[] = [];
       for (const item of page.commits) {
         const commit = params.history.get(item.commit);
         const parent = commit?.parents[0] ?? null;
@@ -2579,23 +2586,27 @@ export async function commitDiffs(
           if (!item.listed_only || item.entries.length || item.before_tree !== null || item.after_tree !== null) {
             throw new ForgePageError("inconsistent commit comparison omission");
           }
-          out.push({ oid: item.commit, listedOnly: true, files: null });
+          verified.push({ oid: item.commit, listedOnly: true, files: null });
         } else {
           const before = parent === null ? null : params.history.get(parent)?.tree;
           if (before === undefined || item.before_tree !== before || item.after_tree !== commit.tree) {
             throw new ForgePageError("mismatched commit comparison trees");
           }
-          out.push({
+          verified.push({
             oid: item.commit,
             listedOnly: item.listed_only,
             files: reviewFiles(item.entries, params.format, item.listed_only ? why : undefined),
           });
         }
       }
+      // A bad last item invalidates this entire response. Wait for all
+      // its writes before reading a suffix under the same selection.
+      if (stage) await stage(verified);
+      else out.push(...verified);
       offset += page.commits.length;
     }
   }
-  return out;
+  if (!stage) return out;
 }
 
 export type PullDiff =

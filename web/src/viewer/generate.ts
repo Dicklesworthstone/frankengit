@@ -28,6 +28,7 @@ import {
   ForgePageError,
   issues as forgeIssues,
   MAX_BATCH_BLOBS,
+  MAX_BATCH_COMMIT_DIFFS,
   type Milestone,
   milestoneCatalog,
   pullDiff,
@@ -553,7 +554,6 @@ let chrome: Chrome;
     let n = 0;
     let oversized = 0;
     {
-      const COMMIT_BATCH = 128;
       let idx = 0;
       while (idx < todo.length) {
         const firstOid = todo[idx]!;
@@ -561,14 +561,14 @@ let chrome: Chrome;
         if (!anchor) throw new ForgePageError("missing commit ref");
         const group: string[] = [firstOid];
         idx++;
-        while (idx < todo.length && group.length < COMMIT_BATCH) {
+        while (idx < todo.length && group.length < MAX_BATCH_COMMIT_DIFFS) {
           const nextOid = todo[idx]!;
           const nextAnchor = commitAnchor.get(nextOid);
           if (nextAnchor?.ref !== anchor.ref || nextAnchor.tip !== anchor.tip) break;
           group.push(nextOid);
           idx++;
         }
-        const batch = await commitDiffs(forge, {
+        await commitDiffs(forge, {
           ref: anchor.ref,
           selection,
           commits: group,
@@ -576,13 +576,14 @@ let chrome: Chrome;
           format,
           expectedHead: snapshotHead,
           expectedRefTip: anchor.tip,
+        }, async batch => {
+          for (const item of batch) {
+            if (item.listedOnly) oversized++;
+            const commit = commits.get(item.oid)!;
+            await putPage(`commit/${commit.oid}`, commitPage(repo, commit, item.files), sources.commit(commit));
+            if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+          }
         });
-        for (const item of batch) {
-          if (item.listedOnly) oversized++;
-          const commit = commits.get(item.oid)!;
-          await putPage(`commit/${commit.oid}`, commitPage(repo, commit, item.files), sources.commit(commit));
-          if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
-        }
       }
     }
     step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits` : ""}`);

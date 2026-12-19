@@ -207,6 +207,23 @@ commit must be the first parent of the last one returned. For a tree
 the cursor must name the last path returned. A change of source head
 or an inconsistent continuation stops publication.
 
+### How commit pages handle a short comparison reply
+
+The generator asks for up to 256 missing comparisons at a time under
+one ref and tip. The [native batch endpoint](../docs/HTTP_SOURCE_API.md#batch-first-parent-commit-diffs-post-repo_urlapiv1sourcecommit-diffs)
+can stop between commits when it reaches its output, line or read
+budget. The returned IDs must match a prefix of the request and
+`next_index` must point to its first unanswered commit. A complete
+response ends with `null`.
+
+The [reader](src/viewer/forge.ts) checks the whole reply before
+handing any of it to the page writer. It waits for the writer to stage
+the compressed pages before asking for the next group. This keeps
+decoded patches from earlier replies out of the remaining work. A
+writer failure stops further reads. A paths-only result still produces
+a page, and a change too large even to list gets an explicit notice.
+Neither case requires an extra request for the same commit.
+
 ### Retrying a discussion page
 
 The generator reads issues, pull requests and milestones in number order. It starts each list or history at a limit of 100. The size of a request can change independently of the point where reading resumes.

@@ -797,6 +797,22 @@ per request. You still see the same newest-first history. If the forge
 moves to another snapshot during the walk, generation stops and the
 previous publication stays selected.
 
+### When a commit comparison takes several replies
+
+The history list and the patches on individual commit pages have
+different costs. A hundred short commit messages might fit easily in
+one reply even if the first change rewrites a large file. The
+[generator](web/src/viewer/generate.ts) groups missing comparisons by
+the ref and tip through which it reached each commit. This lets the
+native reader reuse the same repository selection and tree cache.
+
+Suppose the generator asks for 100 comparisons and receives the first
+12. It checks the IDs, their order, the first parents and the tree
+identities against the history it already read. It can now render those
+12 pages and request the remaining 88. If the forge reports a different
+source on that second request, readers still see the previous
+publication. Only the final frame selects the new set of pages.
+
 ### Reading a tag without guessing what it names
 
 Suppose a release has a tag on the release commit and a separate tag on
