@@ -591,7 +591,7 @@ function issueExcerpt(events: IssueEvent[], version: number, anchor: IssueAnchor
 
 // Reconcile the discussion with the selected snapshot before rendering it.
 // A title-only edit preserves the description, while an explicit empty body clears it.
-function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: ObjectFormat, memberships: Map<number, Memberships>) {
+function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: ObjectFormat) {
   let title: string | undefined;
   let body: string | undefined;
   let labels = new Set<string>();
@@ -683,8 +683,6 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: Obj
         }
         milestone = action.milestone;
         lastSelected.set(milestone, selected);
-        if (!memberships.has(milestone)) memberships.set(milestone, { selected: new Set(), open: 0, closed: 0 });
-        memberships.get(milestone)!.selected.add(selected);
         break;
       }
       case "clear-milestone": milestone = null; break;
@@ -700,12 +698,10 @@ function checkIssueHistory(issue: IssueRecord, events: IssueEvent[], format: Obj
       issue.locked !== locked || issue.milestone !== milestone) {
     throw new ForgePageError("inconsistent issue history");
   }
-  if (milestone !== null) memberships.get(milestone)![issue.state]++;
   return excerpts;
 }
 
 interface Memberships {
-  selected: Set<number>;
   open: number;
   closed: number;
 }
@@ -751,8 +747,9 @@ function milestoneSummary(row: Milestone, number: number, open: number, closed: 
 
 // Only the versions selected by set-milestone have to be open. The milestone
 // can subsequently close, even while some of its issues are still open.
-async function readMilestone(forge: Forge, expected: SourceSelection, number: number, members: Memberships): Promise<Milestone> {
+async function readMilestone(forge: Forge, expected: SourceSelection, number: number, members: Memberships) {
   let summary: Milestone | undefined;
+  let openVersions: Uint8Array | undefined;
   let title: string | undefined, body: string | undefined, due: number | null | undefined;
   let closed = false;
   await numberedPages<IssuePage & { scope: string; found: boolean; milestone: Milestone; events: MilestoneEvent[] }>(
@@ -766,6 +763,9 @@ async function readMilestone(forge: Forge, expected: SourceSelection, number: nu
       const row = milestoneSummary(page.milestone, number, members.open, members.closed, summary);
       summary = row;
       checkHistory(page.events, row.version, window);
+      // Later issues can select earlier versions of the same plan. Keep one
+      // byte per validated version, at most 65,536, without retaining events.
+      openVersions ??= new Uint8Array(row.version);
       for (const { version, actor, action } of page.events) {
         if (!validPrincipal(actor) || !action || (version === 1) !== (action.name === "open") ||
             (version === 1 && actor !== row.opened_by) || (version === row.version && actor !== row.last_actor)) {
@@ -788,21 +788,30 @@ async function readMilestone(forge: Forge, expected: SourceSelection, number: nu
           }
           closed = !closed;
         }
-        if (!closed) members.selected.delete(version);
+        if (!closed) openVersions[version - 1] = 1;
       }
       return { lastVersion: row.version };
     }, "after_version",
   );
-  if (!summary || members.selected.size || summary.title !== title || summary.body !== body ||
+  if (!summary || !openVersions || summary.title !== title || summary.body !== body ||
       summary.due_at !== due || summary.state !== (closed ? "closed" : "open")) {
     throw new ForgePageError("inconsistent milestone history or membership");
   }
-  return summary;
+  return { summary, openVersions };
 }
 
-/** Every issue at one forge snapshot, ascending by number, with its full event history. */
-export async function issues(forge: Forge, snapshot: string, expected: SourceSelection) {
+// A list snapshot can itself carry a 64 KiB description. Release each
+// private row as we go, in ascending order, without shifting the whole array.
+function* consumeInventory<T>(rows: T[]) {
+  rows.reverse();
+  while (rows.length) yield rows.pop()!;
+}
+
+/** Resolve links and membership counts from the complete numbered inventory.
+ * Each history brings its verified current and historical milestones with it. */
+export async function issueInventory(forge: Forge, snapshot: string, expected: SourceSelection) {
   const all: IssueRecord[] = [];
+  const memberships = new Map<number, Memberships>();
   await numberedPages<IssuePage & { issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
     checkIssuePage(page, expected, "issue_page");
     checkList(page.issues, window);
@@ -810,12 +819,28 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
       // Historical JSON before milestone support omitted this field (§20.2.4).
       if (!Object.hasOwn(row, "milestone")) row.milestone = null;
       checkIssue(row, expected.object_format);
+      if (row.milestone !== null) {
+        const counts = memberships.get(row.milestone) ?? { open: 0, closed: 0 };
+        counts[row.state]++;
+        memberships.set(row.milestone, counts);
+      }
     }
     all.push(...page.issues);
   });
-  const out: IssueHistory[] = [];
-  const memberships = new Map<number, Memberships>();
-  for (const issue of all) {
+  const milestones = new Map<number, Milestone>();
+  return {
+    issues: all.map(({ number, state }) => ({ number, state })),
+    histories: issueHistories(forge, snapshot, expected, all, memberships, milestones),
+    milestones,
+  };
+}
+
+async function* issueHistories(
+  forge: Forge, snapshot: string, expected: SourceSelection, all: IssueRecord[],
+  memberships: ReadonlyMap<number, Memberships>, milestones: Map<number, Milestone>,
+): AsyncGenerator<IssueHistory, void> {
+  const openVersions = new Map<number, Uint8Array>();
+  for (const issue of consumeInventory(all)) {
     const events: IssueEvent[] = [];
     await numberedPages<IssuePage & { found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
       forge, `/api/v1/issues/${issue.number}`, snapshot, (page, window) => {
@@ -828,14 +853,31 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
         return { lastVersion: issue.version };
       }, "after_version",
     );
-    const excerpts = checkIssueHistory(issue, events, expected.object_format, memberships);
-    out.push({ issue, events, excerpts });
+    const excerpts = checkIssueHistory(issue, events, expected.object_format);
+    for (const { action } of events) {
+      if (action.name !== "set-milestone") continue;
+      const number = action.milestone!;
+      let versions = openVersions.get(number);
+      if (!versions) {
+        // The last member can have left this milestone before the selected head.
+        const counts = memberships.get(number) ?? { open: 0, closed: 0 };
+        const plan = await readMilestone(forge, expected, number, counts);
+        milestones.set(number, plan.summary);
+        versions = plan.openVersions;
+        openVersions.set(number, versions);
+      }
+      if (!versions[action.expected_milestone_version! - 1]) {
+        throw new ForgePageError("inconsistent milestone history or membership");
+      }
+    }
+    yield { issue, events, excerpts };
   }
-  const milestones = new Map<number, Milestone>();
-  for (const [number, members] of memberships) {
-    milestones.set(number, await readMilestone(forge, expected, number, members));
-  }
-  return { snapshot, issues: out, milestones };
+}
+
+/** Collect all histories for callers that need a materialized discussion. */
+export async function issues(forge: Forge, snapshot: string, expected: SourceSelection) {
+  const { histories, milestones } = await issueInventory(forge, snapshot, expected);
+  return { snapshot, issues: await Array.fromAsync(histories), milestones };
 }
 
 /** Issue history identifies every past assignment, but cannot discover plans that
@@ -1022,8 +1064,8 @@ function sourceSelection(page: SourceSelection, previous: SourceSelection | unde
   return selected;
 }
 
-/** A merge-only receipt has no native PR and therefore no conversation endpoint. */
-export async function pulls(forge: Forge, snapshot: string, expected?: SourceSelection) {
+/** Resolve all visible numbers before fetching any pull conversation. */
+export async function pullInventory(forge: Forge, snapshot: string, expected?: SourceSelection) {
   const all: PullRecord[] = [];
   let selection: SourceSelection | undefined;
   await numberedPages<SourceSelection & { type: string; labels: string[]; pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
@@ -1036,11 +1078,19 @@ export async function pulls(forge: Forge, snapshot: string, expected?: SourceSel
     all.push(...page.pull_requests);
   });
   if (!selection) throw new ForgePageError("missing pull selection");
-  const out: PullHistory[] = [];
-  for (const pull of all) {
+  return {
+    selection,
+    pulls: all.map(({ number, state, merge_only }) => ({ number, state, merge_only })),
+    histories: pullHistories(forge, selection, all),
+  };
+}
+
+async function* pullHistories(forge: Forge, selection: SourceSelection, all: PullRecord[]): AsyncGenerator<PullHistory, void> {
+  for (const pull of consumeInventory(all)) {
     const comments: PullComment[] = [];
+    // A merge-only receipt has no native PR and therefore no conversation endpoint.
     if (pull.merge_only) {
-      out.push({ pull, comments });
+      yield { pull, comments };
       continue;
     }
     let version: number | undefined;
@@ -1048,7 +1098,7 @@ export async function pulls(forge: Forge, snapshot: string, expected?: SourceSel
       type: string; found: boolean; number: number; comments: PullComment[]; discussion_version: number;
       complete: boolean; merge_permission: null; transaction_created: boolean;
     }>(
-      forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, (page, window) => {
+      forge, `/api/v1/pulls/${pull.number}/comments`, selection.snapshot_token, (page, window) => {
         sourceSelection(page, selection, "pull");
         version ??= page.discussion_version;
         if (page.type !== "pull_request_comments" || page.merge_permission !== null || page.transaction_created !== false ||
@@ -1061,9 +1111,13 @@ export async function pulls(forge: Forge, snapshot: string, expected?: SourceSel
         return { lastVersion: version };
       },
     );
-    out.push({ pull, comments });
+    yield { pull, comments };
   }
-  return { snapshot, selection, pulls: out };
+}
+
+export async function pulls(forge: Forge, snapshot: string, expected?: SourceSelection) {
+  const { selection, histories } = await pullInventory(forge, snapshot, expected);
+  return { snapshot, selection, pulls: await Array.fromAsync(histories) };
 }
 
 /**

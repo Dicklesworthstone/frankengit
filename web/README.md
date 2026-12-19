@@ -253,6 +253,28 @@ The generator reads issues, pull requests and milestones in number order. It sta
 
 For example, an issue with 101 versions can return versions 1 through 25 after two size refusals. The next request uses `after_version=25` and a limit of 50. If it succeeds, only 26 versions remain. The generator keeps the limit at 50 and asks for everything after version 75. A persistent size limit costs occasional extra probes. The generator never skips a record to make a page fit.
 
+### How the generator checks one discussion at a time
+
+The [native reader](src/viewer/forge.ts) first finishes the issue and
+pull request lists. These establish visible link targets and the number
+of open and closed issues assigned to each milestone. It then yields
+one verified history at a time in ascending number order. The generator
+stages or reuses the detail page before requesting another history.
+Pull requests get their comparison at this point. A merge receipt with
+no native pull request has no conversation to fetch.
+
+A milestone can close after an assignment, or lose every member before
+the current snapshot. On first use, the reader checks its event history
+and remembers which versions were open. Every assignment must select
+an open version, including an assignment that a later edit cleared.
+Issues that refer to the same milestone share this check. The generator
+still reconciles the milestone list before publishing the frame.
+
+This limits how many decoded conversations the generator keeps at once.
+The numbered inventories, list rows, referenced milestone summaries and
+pending output batches still take space. A single long thread must also
+fit in memory, including the events needed to check quoted replies.
+
 ### Reusing discussion details
 
 The generator reports how many issue and pull request pages it rendered

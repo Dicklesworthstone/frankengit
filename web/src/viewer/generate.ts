@@ -26,13 +26,13 @@ import {
   type Forge,
   forgeLastChanges,
   ForgePageError,
-  issues as forgeIssues,
+  issueInventory,
   MAX_BATCH_BLOBS,
   MAX_BATCH_COMMIT_DIFFS,
   type Milestone,
   milestoneCatalog,
   pullDiff,
-  pulls as forgePulls,
+  pullInventory,
   readBlobs,
   refStartsWith,
   resolveForgeRefs,
@@ -190,6 +190,11 @@ async function renderIfChanged(page: string, source: string, render: () => Fragm
   return true;
 }
 
+// Lists display the import's attribution but never need the imported body.
+function listAttribution(prov: ListItem["prov"]) {
+  return prov && { login: prov.login, createdAt: prov.createdAt };
+}
+
 /* ---------------------------------------------------------------- read everything */
 
 step(`reading the ref advertisement from ${cfg.forge.replace(/\/[0-9a-f]{32}\.git$/, "/<repository>.git")}`);
@@ -305,8 +310,8 @@ let chrome: Chrome;
   step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
 
   const [issueData, pullData] = await Promise.all([
-    forgeIssues(forge, snapshotHead, selection),
-    forgePulls(forge, snapshotHead, selection),
+    issueInventory(forge, snapshotHead, selection),
+    pullInventory(forge, snapshotHead, selection),
   ]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
@@ -314,13 +319,13 @@ let chrome: Chrome;
   // Explicit references name a kind, so retain both destinations for a
   // shared number. A merge-only receipt is not a native PR target.
   const issueTargets = new Set<string>();
-  for (const { issue } of issueData.issues) {
+  for (const issue of issueData.issues) {
     numbers.set(issue.number, "issues");
     issueTargets.add(`issues/${issue.number}`);
   }
   // Each listing is strictly increasing, but the two namespaces can overlap.
   // A bare #number has no unique destination in that case.
-  for (const { pull } of pullData.pulls) {
+  for (const pull of pullData.pulls) {
     if (!pull.merge_only) issueTargets.add(`pulls/${pull.number}`);
     if (numbers.has(pull.number)) numbers.delete(pull.number);
     else numbers.set(pull.number, "pulls");
@@ -352,9 +357,9 @@ let chrome: Chrome;
   };
 
   const sources = pageSources(repo);
-  const issueCounts = { open: issueData.issues.filter((h) => h.issue.state === "open").length, closed: 0 };
+  const issueCounts = { open: issueData.issues.filter((row) => row.state === "open").length, closed: 0 };
   issueCounts.closed = issueData.issues.length - issueCounts.open;
-  const pullCounts = { open: pullData.pulls.filter((h) => h.pull.state === "open").length, closed: 0 };
+  const pullCounts = { open: pullData.pulls.filter((row) => row.state === "open").length, closed: 0 };
   pullCounts.closed = pullData.pulls.length - pullCounts.open;
 
   chrome = {
@@ -614,11 +619,16 @@ let chrome: Chrome;
 
   async function writeIssues() {
     const groups = new Map<number, ListItem[]>();
-    const issueItems = issueData.issues.map(({ issue, events }) => {
-      const open = events[0]!;
+    const issueItems: ListItem[] = [];
+    let rendered = 0;
+    // Every number is already known. Stage each checked discussion before
+    // reading the next one. A later failure still prevents frame publication.
+    for await (const h of issueData.histories) {
+      const issue = h.issue;
+      const open = h.events[0]!;
       const item: ListItem = {
         number: issue.number, title: issue.title, state: issue.state, labels: issue.labels,
-        comments: issue.comments, principal: open.actor, prov: provenance(repo, open.actor, open.action.body),
+        comments: issue.comments, principal: open.actor, prov: listAttribution(provenance(repo, open.actor, open.action.body)),
         milestone: issue.milestone === null ? undefined : issueData.milestones.get(issue.milestone),
       };
       if (item.milestone) {
@@ -626,8 +636,11 @@ let chrome: Chrome;
         members.push(item);
         groups.set(item.milestone.number, members);
       }
-      return item;
-    });
+      issueItems.push(item);
+      const source = sources.issue(h, issueTargets, issueData.milestones);
+      if (await renderIfChanged(`issues/${issue.number}`, source,
+        () => issuePage(repo, h, issueTargets, issueData.milestones))) rendered++;
+    }
 
     // Stage both member filters before reading the next batch. Only the list
     // fields of never-assigned milestones need to outlive a batch.
@@ -652,19 +665,13 @@ let chrome: Chrome;
     }
 
     await lists("issues", issueItems, issueCounts);
-    let rendered = 0;
-    for (const h of issueData.issues) {
-      const source = sources.issue(h, issueTargets, issueData.milestones);
-      if (await renderIfChanged(`issues/${h.issue.number}`, source,
-        () => issuePage(repo, h, issueTargets, issueData.milestones))) rendered++;
-    }
     step(`${rendered} issue pages rendered (${issueData.issues.length - rendered} unchanged)`);
     return totals.open + totals.closed;
   }
 
   const pullItems: ListItem[] = [];
   let renderedPulls = 0;
-  for (const h of pullData.pulls) {
+  for await (const h of pullData.histories) {
     // Reassemble imported records once per PR. Keep only the list item
     // after rendering so decoded multipart replies can be released.
     const seen = pullRecords(repo, h);
@@ -676,7 +683,7 @@ let chrome: Chrome;
       labels: h.pull.labels,
       comments: pullCommentCount(repo, h, seen),
       principal: h.pull.opened_by,
-      prov: pullImport(repo, h, seen)?.prov,
+      prov: listAttribution(pullImport(repo, h, seen)?.prov),
     });
     // A previously unavailable comparison can become readable at the same PR version.
     const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits, h.comments) : undefined;

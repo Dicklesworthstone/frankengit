@@ -17,6 +17,7 @@ import {
   type Forge,
   ForgeHttpError,
   forgeLastChanges,
+  issueInventory,
   isRetryableTransportError,
   type IssueHistory,
   issues,
@@ -28,6 +29,7 @@ import {
   type PullComment,
   type PullDiff,
   pullDiff,
+  pullInventory,
   type PullHistory,
   type PullRecord,
   pulls,
@@ -2941,6 +2943,7 @@ describe("native Forge Source API viewer client", () => {
     const shared = { ...issueScope, snapshot_token, limit: 100 };
     const requests: string[] = [];
     let version: unknown = 1, fault = "";
+    const details: number[] = [];
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
       const url = new URL(req.url);
       if (url.searchParams.get("expected_head") !== snapshot_token || req.headers.has("authorization")) return new Response(null, { status: 403 });
@@ -2949,11 +2952,12 @@ describe("native Forge Source API viewer client", () => {
       const rows = cleared ? [{ ...first, version: 3, milestone: null }] : [repeated ? { ...first, version: 3 } : first, second];
       if (url.pathname === "/api/v1/issues") return Response.json({ ...shared, type: "issue_page", after: 0, next_after: null, issues: rows });
       const issue = rows.find(row => url.pathname === "/api/v1/issues/" + row.number);
+      if (issue) details.push(issue.number);
       if (issue) return Response.json({ ...shared, type: "issue_history", found: true, issue, after_version: 0, next_after_version: null,
         events: [
           { version: 1, actor: issueAuthor, action: { name: "open", title: issue.title, body: issue.body, labels: [] } },
           { version: 2, actor: issueAuthor, action: { name: "set-milestone", milestone: 23,
-            expected_milestone_version: issue.number === 7 ? version : 99 } },
+            expected_milestone_version: issue.number === 7 ? version : fault === "late-closed" ? 100 : 99 } },
           ...(issue.version === 3 ? [{ version: 3, actor: issueAuthor, action: repeated && issue.number === 7
             ? { name: "set-milestone", milestone: 23, expected_milestone_version: 3 }
             : { name: cleared ? "clear-milestone" : "close" } }] : []),
@@ -2983,6 +2987,25 @@ describe("native Forge Source API viewer client", () => {
     } });
     try {
       const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, selection);
+      const inventory = () => issueInventory({ url: server.url.origin, token: "" }, snapshot_token, selection);
+      const stopped = await inventory();
+      expect(stopped.issues.map(row => row.number)).toEqual([7, 8]);
+      expect(details).toEqual([]);
+      for await (const h of stopped.histories) {
+        expect(h.issue.number).toBe(7);
+        expect(stopped.milestones.get(23)).toEqual(milestone);
+        break;
+      }
+      expect(details).toEqual([7]);
+      expect(requests).toEqual(["0/100", "100/100"]);
+      requests.length = 0;
+      fault = "late-closed";
+      const invalid = await inventory();
+      expect((await invalid.histories.next()).value?.issue.number).toBe(7);
+      await expect(invalid.histories.next()).rejects.toThrow(/milestone/);
+      expect(requests).toEqual(["0/100", "100/100"]);
+      fault = "";
+      requests.length = 0;
       expect((await read()).milestones.get(23)).toEqual(milestone);
       expect(requests).toEqual(["0/100", "100/100"]);
       requests.length = 0;
@@ -3336,6 +3359,17 @@ describe("native Forge Source API viewer client", () => {
     });
     try {
       const forge = { url: server.url.origin, token: "" };
+      const inventory = await pullInventory(forge, snapshot_token);
+      expect(inventory.pulls).toHaveLength(103);
+      expect(paths).toEqual(["/api/v1/pulls", "/api/v1/pulls"]);
+      const seen: number[] = [];
+      for await (const h of inventory.histories) {
+        seen.push(h.pull.number);
+        if (!h.pull.merge_only) break;
+      }
+      expect(seen).toEqual(inventory.pulls.slice(0, 101).map(p => p.number));
+      expect(paths).toEqual(["/api/v1/pulls", "/api/v1/pulls", "/api/v1/pulls/201/comments"]);
+      paths.length = 0;
       const rows = (await pulls(forge, snapshot_token)).pulls;
       expect(rows.length).toBe(103);
       expect(paths).toEqual(["/api/v1/pulls", "/api/v1/pulls", "/api/v1/pulls/201/comments", "/api/v1/pulls/202/comments"]);
@@ -4469,6 +4503,7 @@ describe("native Forge Source API viewer client", () => {
     let unborn = scenario === "unborn";
     let archivedTitle = "Archived plan";
     let issueVisible = unborn || scenario === "details";
+    const discussionReads: string[] = [];
     const readme = "See #7\n";
     const blobPaths: string[] = [];
     let fault = "";
@@ -4619,6 +4654,8 @@ describe("native Forge Source API viewer client", () => {
             headers: { "content-type": "application/x-git-upload-pack-advertisement" },
           });
         }
+        const secondPull = fault === "late-pull" || fault === "two-pulls";
+        if (secondPull && p.startsWith("/api/v1/pulls/")) discussionReads.push(p);
         if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
           listingHeads.push(u.searchParams.get("expected_head"));
           if (unborn && p.endsWith("pulls")) {
@@ -4634,6 +4671,7 @@ describe("native Forge Source API viewer client", () => {
             : { ...pullList, pull_requests: [
               ...(fault === "shared-number" ? [{ ...receipt, number: 7, merge }] : []),
               fault === "label-actor" ? { ...ordinary, labels_actor: null } : ordinary,
+              ...(secondPull ? [{ ...ordinary, number: 10 }] : []),
               { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" },
             ] };
           return Response.json({ ...pullScope, snapshot_token: p === moved ? "changed" : snap, after: 0, limit: 100, next_after: null, ...rows,
@@ -4642,10 +4680,20 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/pulls/9/comments") {
           const anchor = { ...reviewAnchor(), comparison: "direct", compared_base: A, side: "before", path_hex: strToHex("prior.txt") };
-          const comments = [{ version: 1, actor: reviewer, body: "Original line", anchor,
-            anchor_status: fault === "anchor-status" ? "outdated" : "exact" }];
-          return Response.json({ ...conversation, snapshot_token: snap, found: true, number: 9, discussion_version: 1,
+          const comments = [
+            { version: 1, actor: reviewer, body: "Original line", anchor, anchor_status: fault === "anchor-status" ? "outdated" : "exact" },
+            ...(secondPull ? [{ version: 2, actor: reviewer, body: "New line on first pull" }] : []),
+          ];
+          return Response.json({ ...conversation, snapshot_token: snap, found: true, number: 9, discussion_version: comments.length,
             complete: true, comments, after: 0, limit: 100, next_after: null });
+        }
+        if (secondPull && p === "/api/v1/pulls/10/comments") {
+          if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
+          return Response.json({ ...conversation, snapshot_token: fault === "late-pull" ? "changed" : snap,
+            found: true, number: 10, discussion_version: 0, complete: true, comments: [], after: 0, limit: 100, next_after: null });
+        }
+        if (secondPull && p === "/api/v1/pulls/10/diff") {
+          return Response.json(comparison({ ...ordinary, number: 10 }, snap));
         }
         if (p === "/api/v1/pulls/9/diff") {
           comparisonForm = new URLSearchParams(await req.text());
@@ -4969,6 +5017,31 @@ describe("native Forge Source API viewer client", () => {
         expect(html(nativeOut, payload("issues/7"))).toContain("Updated text.");
         expect(html(nativeOut, payload("pulls/9"))).toContain("patch.png");
         await check(0, 0);
+        // The first PR has a new comment. Moving the head on the second
+        // conversation cannot expose that first page through the old frame.
+        const stable = current();
+        snap = "alg:1:" + "6".repeat(64);
+        fault = "late-pull";
+        const late = await run();
+        expect(late.exitCode).not.toBe(0);
+        expect(late.stderr).toContain("snapshot");
+        expect(discussionReads).toEqual(["/api/v1/pulls/9/comments", "/api/v1/pulls/9/diff", "/api/v1/pulls/10/comments"]);
+        expect(current()).toEqual(stable);
+        expect(html(nativeOut, initial[1]!)).toContain("Original line");
+        expect(html(nativeOut, initial[1]!)).not.toContain("New line on first pull");
+        fault = "two-pulls";
+        discussionReads.length = 0;
+        const recovered = await run();
+        expect(recovered.exitCode, recovered.stderr).toBe(0);
+        expect(discussionReads).toEqual(["/api/v1/pulls/9/comments", "/api/v1/pulls/9/diff",
+          "/api/v1/pulls/10/comments", "/api/v1/pulls/10/diff"]);
+        expect(JSON.parse(current().toString()).snapshot).toBe(snap);
+        expect(html(nativeOut, payload("pulls/9"))).toContain("Original line");
+        expect(html(nativeOut, payload("pulls/9"))).toContain("New line on first pull");
+        expect(html(nativeOut, payload("pulls/10"))).not.toContain("New line on first pull");
+        const repeat = await run();
+        expect(repeat.exitCode, repeat.stderr).toBe(0);
+        expect(repeat.stdout).toContain("0 pull request pages rendered (3 unchanged)");
         expect(credentialOnDataRequest).toBe(false);
         return;
       }

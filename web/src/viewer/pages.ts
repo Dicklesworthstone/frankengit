@@ -1023,7 +1023,7 @@ export function provenance(r: Repo, actor: string | null | undefined, body: unkn
 }
 
 /** Who opened a record, for display: the imported GitHub login, or the forge principal. */
-function opener(principal: string | null, prov: Imported | undefined, width = 8) {
+function opener(principal: string | null, prov: Pick<Imported, "login"> | undefined, width = 8) {
   if (prov?.login) return { name: prov.login, html: `<span class="who">${escape(prov.login)}</span>` };
   if (prov) return { name: "unknown", html: `<span class="who">unknown GitHub user</span>` };
   const p = principal ? `principal ${principal.slice(0, width)}` : "unknown";
@@ -1111,7 +1111,7 @@ export interface ListItem {
   labels: string[];
   comments: number;
   principal: string | null;
-  prov?: Imported;
+  prov?: Pick<Imported, "login" | "createdAt">;
   milestone?: Milestone;
 }
 

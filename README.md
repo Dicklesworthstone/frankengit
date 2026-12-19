@@ -764,6 +764,23 @@ accounts share the first eight characters of their IDs, the timeline
 shows enough characters to distinguish them. Author badges still use
 the full account IDs and the original import attribution where applicable.
 
+### Why lists come before conversations
+
+Suppose the first issue mentions `#42`. A later page of the issue
+list contains issue 42, and the pull request list also contains a pull
+request numbered 42. Linking the first match would send readers to an
+arbitrary destination. The [generator](web/src/viewer/generate.ts)
+reads both numbered lists at the same snapshot before it renders any
+discussion. It leaves that bare reference as text. An explicit
+reference to pull request 42 can still link to the right page.
+
+Once the destinations are known, the generator can check and stage
+one conversation at a time. An issue with a long edit history no
+longer has to stay in memory while the generator processes every other
+thread. A later failure can leave new page data on disk, but the
+previous publication still selects its original pages. Retrying with
+the same state directory lets the generator reuse completed writes.
+
 ### From a changed line to the file
 
 Open a commit or a pull request and select a linked filename above the
