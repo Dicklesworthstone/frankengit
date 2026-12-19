@@ -350,7 +350,6 @@ impl IndexKind {
                 .map_err(|e| e.to_string()),
         }
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile(
         self,
         node: &OneNode,
