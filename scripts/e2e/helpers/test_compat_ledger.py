@@ -221,6 +221,21 @@ class NativeCampaign(unittest.TestCase):
         self.run_fg("generate", duplicates, self.work / "duplicate-out", 2,
                     reason="duplicate producer receipt")
 
+        # A consistent label within one run can still disagree with the other
+        # passing runs. Preserve the original NDJSON apart from the changed pin.
+        mixed = self.work / "mixed-binaries"
+        mixed.mkdir()
+        peer = self.receipts / "forge_webhook_delivery.ndjson"
+        shutil.copyfile(peer, mixed / peer.name)
+        pin = events[-1]["fields"]["fg_sha256"].encode()
+        other = hashlib.sha256(b"different candidate").hexdigest().encode()
+        self.assertNotEqual(pin, other)
+        (mixed / source.name).write_bytes(source.read_bytes().replace(pin, other))
+        rejected = self.work / "mixed-out"
+        for operation in ("generate", "verify"):
+            self.run_fg(operation, mixed, rejected, 2, reason="mixed producer binaries")
+            self.assertFalse(rejected.exists())
+
     def check_matrix_and_output(self):
         lines = self.registry.splitlines(keepends=True)
         first = next(line for line in lines if line.startswith(b"GCM-001\t"))
