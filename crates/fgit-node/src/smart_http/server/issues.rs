@@ -196,14 +196,46 @@ pub struct ApiError {
     pub(super) status: Status,
     pub(super) code: &'static str,
     pub(super) outcome_unknown: bool,
+    pub(super) degradation: Option<(crate::degradation_runtime::FailureClass, bool)>,
 }
+
+pub(in super::super) fn evaluate_hosted_degradation_receipt(
+    failure_class: crate::degradation_runtime::FailureClass,
+    refused: bool,
+) -> crate::degradation_runtime::DegradationDecisionReceipt {
+    let policy = crate::degradation_runtime::DegradationPolicy::canonical();
+    let action = if refused {
+        crate::degradation_runtime::ServiceAction::Forbidden(
+            failure_class.required_forbidden_behavior(),
+        )
+    } else {
+        crate::degradation_runtime::ServiceAction::Allowed(failure_class.required_allowed_mode())
+    };
+    match policy.evaluate_decision(
+        failure_class,
+        crate::degradation_runtime::DeploymentProfile::Hosted,
+        action,
+    ) {
+        Ok(receipt) | Err(receipt) => receipt,
+    }
+}
+
 impl ApiError {
     pub(super) const fn new(status: Status, code: &'static str) -> Self {
         Self {
             status,
             code,
             outcome_unknown: false,
+            degradation: None,
         }
+    }
+    pub(super) const fn with_degradation(
+        mut self,
+        failure_class: crate::degradation_runtime::FailureClass,
+        refused: bool,
+    ) -> Self {
+        self.degradation = Some((failure_class, refused));
+        self
     }
     pub(super) const fn bad(code: &'static str) -> Self {
         Self::new(Status::BadRequest, code)
@@ -221,20 +253,28 @@ impl ApiError {
         Self::new(Status::Method, "method_not_allowed")
     }
     pub(super) const fn unavailable() -> Self {
-        Self::new(Status::Unavailable, "repository_unavailable")
+        Self::new(Status::Unavailable, "repository_unavailable").with_degradation(
+            crate::degradation_runtime::FailureClass::AuthorityUnavailable,
+            false,
+        )
     }
     pub(super) const fn snapshot_moved() -> Self {
         Self::new(Status::Conflict, "snapshot_moved")
+            .with_degradation(crate::degradation_runtime::FailureClass::CasLoss, false)
     }
     pub(super) const fn unknown() -> Self {
         Self {
             status: Status::Unavailable,
             code: "outcome_unknown",
             outcome_unknown: true,
+            degradation: Some((
+                crate::degradation_runtime::FailureClass::AuthorityUnavailable,
+                true,
+            )),
         }
     }
 
-    pub(super) fn from_status(status: Status, mutation: bool) -> Self {
+    pub(super) const fn from_status(status: Status, mutation: bool) -> Self {
         let code = match status {
             Status::Unauthorized => "unauthorized",
             Status::Forbidden => "forbidden",
@@ -251,10 +291,19 @@ impl ApiError {
             }
             _ => "invalid_request",
         };
+        let degradation = if matches!(status, Status::Unavailable) {
+            Some((
+                crate::degradation_runtime::FailureClass::AuthorityUnavailable,
+                mutation,
+            ))
+        } else {
+            None
+        };
         Self {
             status,
             code,
-            outcome_unknown: mutation && status == Status::Unavailable,
+            outcome_unknown: mutation && matches!(status, Status::Unavailable),
+            degradation,
         }
     }
     pub(super) fn send(self, writer: &mut impl Write, version: HttpVersion) -> io::Result<()> {
@@ -266,13 +315,31 @@ impl ApiError {
         version: HttpVersion,
         family: &'static str,
     ) -> io::Result<()> {
-        let body = format!(
-            "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{}}}",
-            output::quote(family),
-            output::quote(self.code),
-            self.outcome_unknown
-        );
-        write_json(writer, version, self.status, &body)
+        let evaluated = self
+            .degradation
+            .map(|(class, refused)| evaluate_hosted_degradation_receipt(class, refused));
+        let body = match evaluated {
+            Some(receipt) => format!(
+                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{},{}}}",
+                output::quote(family),
+                output::quote(self.code),
+                self.outcome_unknown,
+                receipt.to_json_fields()
+            ),
+            None => format!(
+                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{}}}",
+                output::quote(family),
+                output::quote(self.code),
+                self.outcome_unknown
+            ),
+        };
+        write_json_with_degradation(
+            writer,
+            version,
+            self.status,
+            &body,
+            evaluated.map(|r| r.degradation_mode.tag()),
+        )
     }
 }
 impl From<IssueReadRefusal> for ApiError {
@@ -310,6 +377,16 @@ fn write_json(
     status: Status,
     body: &str,
 ) -> io::Result<()> {
+    write_json_with_degradation(writer, version, status, body, None)
+}
+
+fn write_json_with_degradation(
+    writer: &mut impl Write,
+    version: HttpVersion,
+    status: Status,
+    body: &str,
+    degradation_mode: Option<&'static str>,
+) -> io::Result<()> {
     let version = match version {
         HttpVersion::Http10 => "HTTP/1.0",
         HttpVersion::Http11 => "HTTP/1.1",
@@ -320,9 +397,13 @@ fn write_json(
         Status::Method => "Allow: GET, POST\r\n",
         _ => "",
     };
+    let deg_header = match degradation_mode {
+        Some(mode) => format!("X-FrankenGit-Degradation-Mode: {mode}\r\n"),
+        None => String::new(),
+    };
     write!(
         writer,
-        "{version} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nVary: Authorization\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{extra}\r\n{body}",
+        "{version} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nVary: Authorization\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{extra}{deg_header}\r\n{body}",
         status.line(),
         body.len()
     )?;

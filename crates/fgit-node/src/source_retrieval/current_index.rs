@@ -152,9 +152,25 @@ impl OneNode {
         request: &NodeRequestContext,
         query: RevalidatedIndexRequest<'_>,
     ) -> Result<RevalidatedIndexReport, NodeWorkspaceRefusal> {
-        let (current_source, selected_index, _pin) = self
+        let (current_source, selected_index, _pin) = match self
             .select_current_lexical_index_in(request, &query)
-            .await?;
+            .await
+        {
+            Ok(selected) => selected,
+            Err(
+                err @ (NodeWorkspaceRefusal::SourceIndexStale
+                | NodeWorkspaceRefusal::SourceIndex(_)),
+            ) => {
+                let _ = self.evaluate_degradation(
+                    crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                    crate::degradation_runtime::ServiceAction::Forbidden(
+                        crate::degradation_runtime::ForbiddenBehavior::ClaimFreshGenerationOrPromoteProjection,
+                    ),
+                );
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let derived_store = self.derived_index_store();
         let store = LexicalIndexStore::new(
             &derived_store,
@@ -178,7 +194,15 @@ impl OneNode {
                 &mut request_live,
             )
             .await
-            .map_err(index_error)?;
+            .map_err(|err| {
+                let _ = self.evaluate_degradation(
+                    crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                    crate::degradation_runtime::ServiceAction::Forbidden(
+                        crate::degradation_runtime::ForbiddenBehavior::ClaimFreshGenerationOrPromoteProjection,
+                    ),
+                );
+                index_error(err)
+            })?;
         live(request)?;
         Ok(RevalidatedIndexReport {
             current_source,

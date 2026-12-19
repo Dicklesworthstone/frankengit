@@ -33,6 +33,7 @@ fgit-identity.workspace = true
 fgit-node.workspace = true
 fgit-object-fabric.workspace = true
 fgit-pack.workspace = true
+fgit-policy.workspace = true
 fgit-raptorq.workspace = true
 fgit-release.workspace = true
 fgit-repair.workspace = true

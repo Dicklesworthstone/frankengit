@@ -759,6 +759,7 @@ dependencies = [
  "fgit-node",
  "fgit-object-fabric",
  "fgit-pack",
+ "fgit-policy",
  "fgit-raptorq",
  "fgit-release",
  "fgit-repair",
@@ -830,6 +831,7 @@ dependencies = [
  "fgit-claim",
  "fgit-codec",
  "fgit-crypto",
+ "fgit-statistics",
  "fgit-types",
 ]
 
@@ -878,6 +880,7 @@ dependencies = [
  "fgit-authority",
  "fgit-codec",
  "fgit-crypto",
+ "fgit-pack",
  "fgit-statistics",
  "fgit-types",
 ]
@@ -932,9 +935,11 @@ dependencies = [
  "fgit-lab",
  "fgit-object-fabric",
  "fgit-pack",
+ "fgit-policy",
  "fgit-projection",
  "fgit-raptorq",
  "fgit-reference",
+ "fgit-release",
  "fgit-repair",
  "fgit-resource",
  "fgit-runner",
@@ -1146,6 +1151,7 @@ name = "fgit-statistics"
 version = "0.0.1"
 dependencies = [
  "fgit-codec",
+ "fgit-crypto",
  "fgit-types",
 ]
 

@@ -218,8 +218,12 @@ impl OneNode {
             });
         }
 
+        let semantic_disabled = matches!(
+            config.semantic_policy,
+            SemanticModelPolicy::LexicalFirstNoModel | SemanticModelPolicy::Disabled
+        );
         let mut live_or_cancelled = |point| !read.is_live() || cancelled_at(point);
-        RefinementPipeline::execute(
+        let execution = RefinementPipeline::execute(
             RefinementRequest {
                 identity,
                 initial_candidates: &initial_candidates,
@@ -231,7 +235,21 @@ impl OneNode {
             cache,
             &mut live_or_cancelled,
         )
-        .map_err(|_| RetrievalError::Invalid("progressive refinement protocol"))
+        .map_err(|_| RetrievalError::Invalid("progressive refinement protocol"))?;
+        if semantic_disabled
+            || matches!(
+                execution.stream.terminal(),
+                Some(fgit_graph::refinement::RefinementTerminal::RefinementFailed(_))
+            )
+        {
+            let _ = self.evaluate_degradation(
+                crate::degradation_runtime::FailureClass::SemanticRefinementUnavailable,
+                crate::degradation_runtime::ServiceAction::Allowed(
+                    crate::degradation_runtime::AllowedServiceMode::ConservativeConflictOrRetryUnchangedCorrectness,
+                ),
+            );
+        }
+        Ok(execution)
     }
 }
 

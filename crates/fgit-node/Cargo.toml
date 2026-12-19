@@ -30,6 +30,7 @@ fgit-graph.workspace = true
 fgit-identity.workspace = true
 fgit-object-fabric.workspace = true
 fgit-pack.workspace = true
+fgit-policy.workspace = true
 fgit-projection.workspace = true
 fgit-raptorq.workspace = true
 fgit-repair.workspace = true

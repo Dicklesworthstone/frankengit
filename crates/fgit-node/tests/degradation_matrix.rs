@@ -1345,3 +1345,332 @@ fn deg_012_higher_acknowledged_root_unresolved_fails_closed_no_rollback_embedded
         node.shutdown().expect("quiescent shutdown");
     }
 }
+
+#[test]
+fn b6_live_runtime_degradation_policy_wiring_and_planted_bypass_mutation_control() {
+    use fgit_node::degradation_runtime::{
+        AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
+        DegradationPolicyEvaluator, DeploymentProfile as PolicyProfile, DerivedProjectionHealth,
+        FailureClass, ForbiddenBehavior, ServiceAction, run_runtime_degradation_conformance_probe,
+    };
+    use fgit_node::source_retrieval::current_index::RevalidatedIndexRequest;
+
+    // 1. Planted-bypass mutation control (anti-theater):
+    //    - Production CanonicalDegradationEvaluator MUST pass every class in both profiles.
+    //    - A full bypass AND every single-class planted bypass MUST fail loudly!
+    struct PlantedFullBypassEvaluator;
+    impl DegradationPolicyEvaluator for PlantedFullBypassEvaluator {
+        fn evaluate(
+            &self,
+            failure_class: FailureClass,
+            profile: PolicyProfile,
+            _action: ServiceAction,
+        ) -> Result<DegradationDecisionReceipt, DegradationDecisionReceipt> {
+            Ok(DegradationDecisionReceipt {
+                failure_class,
+                deployment_profile: profile,
+                degradation_mode: failure_class.required_allowed_mode(),
+                allowed_operations: failure_class.allowed_operations(),
+                refused_operation: None,
+                forbidden_behavior: failure_class.required_forbidden_behavior(),
+                admitted: true,
+            })
+        }
+    }
+
+    struct PlantedSingleClassBypassEvaluator(FailureClass);
+    impl DegradationPolicyEvaluator for PlantedSingleClassBypassEvaluator {
+        fn evaluate(
+            &self,
+            failure_class: FailureClass,
+            profile: PolicyProfile,
+            action: ServiceAction,
+        ) -> Result<DegradationDecisionReceipt, DegradationDecisionReceipt> {
+            if failure_class == self.0 {
+                return Ok(DegradationDecisionReceipt {
+                    failure_class,
+                    deployment_profile: profile,
+                    degradation_mode: failure_class.required_allowed_mode(),
+                    allowed_operations: failure_class.allowed_operations(),
+                    refused_operation: None,
+                    forbidden_behavior: failure_class.required_forbidden_behavior(),
+                    admitted: true,
+                });
+            }
+            CanonicalDegradationEvaluator::canonical().evaluate(failure_class, profile, action)
+        }
+    }
+
+    let prod_eval = CanonicalDegradationEvaluator::canonical();
+    for profile in PolicyProfile::ALL {
+        let receipts = run_runtime_degradation_conformance_probe(&prod_eval, profile).expect(
+            "production CanonicalDegradationEvaluator must pass all runtime degradation classes",
+        );
+        assert_eq!(receipts.len(), 14);
+        assert!(receipts.iter().all(|r| r.deployment_profile == profile));
+
+        let full_bypass_err =
+            run_runtime_degradation_conformance_probe(&PlantedFullBypassEvaluator, profile)
+                .expect_err("full bypass of DegradationPolicy MUST fail conformance probe loudly");
+        assert!(
+            full_bypass_err.contains("POLICY BYPASS DETECTED"),
+            "unexpected full bypass error: {full_bypass_err}"
+        );
+
+        for targeted_class in [
+            FailureClass::AuthorityUnavailable,
+            FailureClass::ProjectionGenerationLost,
+            FailureClass::CellLocalDiskLost,
+            FailureClass::HigherAcknowledgedRootUnresolved,
+            FailureClass::ObjectPlacementCorrupt,
+            FailureClass::CasLoss,
+            FailureClass::SemanticRefinementUnavailable,
+        ] {
+            let single_err = run_runtime_degradation_conformance_probe(
+                &PlantedSingleClassBypassEvaluator(targeted_class),
+                profile,
+            )
+            .expect_err(
+                "single-class bypass of DegradationPolicy MUST fail conformance probe loudly",
+            );
+            assert!(
+                single_err.contains("POLICY BYPASS DETECTED")
+                    && single_err.contains(targeted_class.tag()),
+                "bypass for {targeted_class} did not trigger loud failure: {single_err}"
+            );
+        }
+    }
+
+    // 2. Live OneNode runtime enforcement across SHA-1 & SHA-256 and Embedded & Hosted profiles.
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for profile in DeploymentProfile::ALL {
+            let expected_policy_profile = match profile {
+                DeploymentProfile::Embedded => PolicyProfile::Embedded,
+                DeploymentProfile::Hosted => PolicyProfile::Hosted,
+            };
+            let scratch = Scratch::new();
+            let base_cfg = scratch.config(format);
+            let cfg = match profile {
+                DeploymentProfile::Embedded => base_cfg,
+                DeploymentProfile::Hosted => base_cfg
+                    .with_store_instance(StoreInstanceId::from_raw(7))
+                    .with_serving_cell(ServingCell::identified(Hint::new(
+                        CellId::from_bytes([7; 16]),
+                        HintSource::LocalProjection,
+                    ))),
+            };
+            let (node, base_commit) = fixture_with_config(&scratch, format, cfg.clone());
+            assert_eq!(node.deployment_profile(), expected_policy_profile);
+
+            // 2a. HigherAcknowledgedRootUnresolved via OneNode::enforce_head_floor_against.
+            let head_g1 = decode_head_body(&node);
+            let c2 = add_patch_commit(
+                &node,
+                base_commit,
+                "b6_probe.rs",
+                "pub fn b6_runtime_probe() -> u64 { 1 }",
+                b"b6-runtime-c2",
+            )
+            .expect("commit c2");
+            let head_g2 = decode_head_body(&node);
+            let mut floor = HeadChainFloor::anchored_to(&head_g2).expect("anchor floor at g2");
+            let rollback_err = node
+                .enforce_head_floor_against(&mut floor, &head_g1)
+                .expect_err("older root must refuse through DegradationPolicy");
+            assert_eq!(
+                rollback_err.receipt.failure_class,
+                FailureClass::HigherAcknowledgedRootUnresolved
+            );
+            assert_eq!(
+                rollback_err.receipt.deployment_profile,
+                expected_policy_profile
+            );
+            assert_eq!(
+                rollback_err.receipt.degradation_mode,
+                AllowedServiceMode::FailClosedNoSilentRollback
+            );
+            assert_eq!(
+                rollback_err.receipt.refused_operation,
+                Some(ForbiddenBehavior::SilentRollbackToOlderRoot.tag())
+            );
+            assert!(!rollback_err.receipt.admitted);
+
+            // 2b. ObjectPlacementCorrupt via OneNode::verify_object_or_degrade (permitted vs bit-flip).
+            assert!(
+                node.verify_object_or_degrade(c2).is_ok(),
+                "{format:?}/{profile:?}: intact object must verify"
+            );
+            let obj_path = node.local_object_file_path(c2);
+            let clean_bytes = fs::read(&obj_path).expect("read clean object");
+            let mut damaged = clean_bytes.clone();
+            let last = damaged.len() - 1;
+            damaged[last] ^= 0xFF;
+            fs::write(&obj_path, &damaged).expect("corrupt object");
+            let corrupt_err = node
+                .verify_object_or_degrade(c2)
+                .expect_err("bit-flipped object must refuse through DegradationPolicy");
+            assert_eq!(
+                corrupt_err.receipt.failure_class,
+                FailureClass::ObjectPlacementCorrupt
+            );
+            assert_eq!(
+                corrupt_err.receipt.degradation_mode,
+                AllowedServiceMode::QuarantineRepairOrRefuseByDurability
+            );
+            assert_eq!(
+                corrupt_err.receipt.refused_operation,
+                Some(ForbiddenBehavior::ServeOrAdmitCorruptObject.tag())
+            );
+            fs::write(&obj_path, &clean_bytes).expect("restore object");
+            assert!(node.verify_object_or_degrade(c2).is_ok());
+
+            // 2c. ProjectionGenerationLost via real lexical index build -> wipe -> doctor_in + search refusal.
+            let req = node.request_context();
+            let (_src, _act) = node
+                .runtime()
+                .block_on(node.build_source_index_local_in(
+                    &req,
+                    &main_ref(),
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                ))
+                .expect("build real lexical index");
+            let pre_doc = node
+                .runtime()
+                .block_on(node.doctor_in(&req, Some(c2)))
+                .expect("doctor before wipe");
+            assert!(matches!(
+                pre_doc.derived_projection_health(),
+                DerivedProjectionHealth::Healthy {
+                    live_index_heads,
+                    present_payload_files,
+                    present_payload_bytes,
+                } if live_index_heads > 0 && present_payload_files > 0 && present_payload_bytes > 0
+            ));
+            let derived_dir = scratch.0.join("node").join("derived-index-store");
+            fs::remove_dir_all(&derived_dir).expect("wipe real derived-index-store");
+            let post_doc = node
+                .runtime()
+                .block_on(node.doctor_in(&req, Some(c2)))
+                .expect("doctor after wipe stays canonical healthy");
+            assert!(matches!(
+                post_doc.derived_projection_health(),
+                DerivedProjectionHealth::MissingOrWiped {
+                    live_index_heads,
+                    present_payload_files: 0,
+                } if live_index_heads > 0
+            ));
+            let lex_query = LexicalQuery::new(
+                LexicalChannel::Content,
+                &[b"b6_runtime_probe".to_vec()],
+                &[],
+            )
+            .expect("query");
+            assert!(
+                node.runtime()
+                    .block_on(node.search_source_index_revalidated_local_in(
+                        &req,
+                        RevalidatedIndexRequest::new(&main_ref(), &lex_query),
+                    ))
+                    .is_err(),
+                "{format:?}/{profile:?}: wiped index query must refuse loudly"
+            );
+
+            // 2d. CasLoss & SemanticRefinementUnavailable paired twins on live OneNode.
+            let cas_refusal = node
+                .evaluate_cas_loss_outcome(true)
+                .expect_err("CAS uncommitted visibility must refuse");
+            assert_eq!(cas_refusal.deployment_profile, expected_policy_profile);
+            assert_eq!(
+                cas_refusal.degradation_mode,
+                AllowedServiceMode::NoVisibilityDeterministicSameSealRetry
+            );
+            let cas_ok = node
+                .evaluate_cas_loss_outcome(false)
+                .expect("CAS deterministic same-seal retry must admit");
+            assert!(cas_ok.admitted);
+
+            let sem_refusal = node
+                .evaluate_degradation(
+                    FailureClass::SemanticRefinementUnavailable,
+                    ServiceAction::Forbidden(ForbiddenBehavior::SilentEditDropOrCorruptMerge),
+                )
+                .expect_err("silent edit drop must refuse");
+            assert_eq!(sem_refusal.deployment_profile, expected_policy_profile);
+            let sem_ok = node
+                .evaluate_degradation(
+                    FailureClass::SemanticRefinementUnavailable,
+                    ServiceAction::Allowed(
+                        AllowedServiceMode::ConservativeConflictOrRetryUnchangedCorrectness,
+                    ),
+                )
+                .expect("conservative conflict/fallback must admit");
+            assert!(sem_ok.admitted);
+
+            node.shutdown().expect("quiescent shutdown");
+        }
+    }
+
+    // 3. Hosted Smart HTTP refusal surface emits structured degradation_mode + header.
+    {
+        let scratch = Scratch::new();
+        let cfg = make_profile_config(&scratch, DeploymentProfile::Hosted, 9);
+        let (node, _base) = fixture_with_config(&scratch, GitHashAlgorithm::Sha1, cfg);
+        let creds_path = scratch.0.join("creds.txt");
+        let _ = support::credentials(&node, &creds_path);
+        let server = support::Server::start(node, &creds_path, 1, true, false);
+        let form = b"object_format=sha1&ref=refs/heads/main&term_hex=4e4545444c45";
+        let headers = format!(
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n",
+            form.len()
+        );
+        let req = support::request(
+            &server.client,
+            "/api/v1/source/search-index",
+            'a',
+            &headers,
+            form,
+        );
+        let reply = support::exchange(&server.client, &req, false);
+        let receipt = server.finish();
+        assert_eq!(receipt.accepted_sessions(), 1);
+        assert_eq!(
+            reply.status, 409,
+            "expected 409 Conflict on uninitialized derived index, got:\n{}",
+            reply.raw
+        );
+        assert!(
+            reply.raw.contains(
+                "X-FrankenGit-Degradation-Mode: rebuild_from_canonical_with_degraded_freshness\r\n"
+            ),
+            "hosted HTTP response must include X-FrankenGit-Degradation-Mode header:\n{}",
+            reply.raw
+        );
+        assert!(
+            reply.body.contains(
+                "\"degradation_mode\":\"rebuild_from_canonical_with_degraded_freshness\""
+            ),
+            "hosted HTTP JSON must emit degradation_mode:\n{}",
+            reply.body
+        );
+        assert!(
+            reply.body.contains("\"deployment_profile\":\"hosted\""),
+            "hosted HTTP JSON must emit deployment_profile=hosted:\n{}",
+            reply.body
+        );
+        assert!(
+            reply.body.contains("\"allowed_operations\":[\"canonical_authority_read\",\"canonical_authority_write\",\"derived_index_rebuild\"]"),
+            "hosted HTTP JSON must emit allowed_operations:\n{}",
+            reply.body
+        );
+        assert!(
+            reply
+                .body
+                .contains("\"refused_operation\":\"claim_fresh_generation_or_promote_projection\""),
+            "hosted HTTP JSON must emit refused_operation:\n{}",
+            reply.body
+        );
+    }
+}

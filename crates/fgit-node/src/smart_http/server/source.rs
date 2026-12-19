@@ -848,6 +848,7 @@ fn read_error(error: NodeWorkspaceRefusal) -> ApiError {
             SourceBrowseError::InvalidRequest(_) => ApiError::bad("invalid_browse_query"),
             SourceBrowseError::SnapshotMoved => {
                 ApiError::new(Status::Conflict, "source_snapshot_moved")
+                    .with_degradation(crate::degradation_runtime::FailureClass::CasLoss, false)
             }
             SourceBrowseError::CommitMoved => {
                 ApiError::new(Status::Conflict, "source_commit_moved")

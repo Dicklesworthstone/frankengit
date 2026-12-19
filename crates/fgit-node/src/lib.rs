@@ -73,6 +73,13 @@ pub use agent_situation::{
 };
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod degradation_runtime;
+pub use degradation_runtime::{
+    AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
+    DegradationMatrix, DegradationPolicy, DegradationPolicyEvaluator, DeploymentProfile,
+    DerivedProjectionHealth, FailureClass, ForbiddenBehavior, RuntimeDegradationRefusal,
+    ServiceAction, run_runtime_degradation_conformance_probe,
+};
 pub mod evidence_exchange;
 pub use account_records::{
     AccountOperationRefusal, AuthenticatedAccountSession, CreateAccountAgentCredentialRequest,
@@ -10372,6 +10379,7 @@ pub struct DoctorReport {
     object_format: GitHashAlgorithm,
     sampled_object: Option<GitOid>,
     joint_budget: JointBudgetSnapshot,
+    derived_projection_health: DerivedProjectionHealth,
 }
 
 /// Request-owned authority context for one node operation.
@@ -10446,6 +10454,13 @@ impl DoctorReport {
     #[must_use]
     pub const fn joint_budget(&self) -> &JointBudgetSnapshot {
         &self.joint_budget
+    }
+
+    /// Read-only derived lexical/symbol projection health relative to canonical
+    /// authority heads.
+    #[must_use]
+    pub const fn derived_projection_health(&self) -> DerivedProjectionHealth {
+        self.derived_projection_health
     }
 }
 
@@ -11218,6 +11233,12 @@ impl OneNode {
     /// client to re-send bytes the cell already has.
     fn receive_publication_admitted(&self) -> Result<(), NodeReceiveTransportRefusal> {
         let state = self.cell_state();
+        if state == CellState::DegradedRead {
+            let _ = self.evaluate_degradation(
+                FailureClass::AuthorityUnavailable,
+                ServiceAction::Forbidden(ForbiddenBehavior::CanonicalMutation),
+            );
+        }
         admits_staging_intake(state).map_err(NodeReceiveTransportRefusal::CellState)?;
         if state == CellState::StagingOnly {
             return Err(NodeReceiveTransportRefusal::StagedWithoutPublication { state });
@@ -11250,6 +11271,22 @@ impl OneNode {
         limits: &WireLimits,
         label: ReadLabel,
     ) -> Result<LabelledAdvertisement, LabelledReadRefusal> {
+        if self.cell_state() == CellState::DegradedRead {
+            let evaluator = CanonicalDegradationEvaluator::canonical();
+            if degradation_runtime::evaluate_degraded_read_mode(
+                &evaluator,
+                self.deployment_profile(),
+                label.mode(),
+            )
+            .is_err()
+            {
+                return Err(LabelledReadRefusal::State(
+                    admits_read(self.cell_state(), label.mode()).expect_err(
+                        "DegradedRead must refuse modes disallowed by DegradationPolicy",
+                    ),
+                ));
+            }
+        }
         admits_read(self.cell_state(), label.mode()).map_err(LabelledReadRefusal::State)?;
         let materialized = self
             .materialize_admission_in(request)
@@ -14823,8 +14860,26 @@ impl OneNode {
         sampled_object: Option<GitOid>,
     ) -> Result<DoctorReport, NodeRefusal> {
         let authority_head = self.authenticate_authority_head_in(request).await?;
-        if let Some(identity) = sampled_object {
-            let _ = self.read_git_object(identity)?;
+        if let Some(identity) = sampled_object
+            && let Err(err) = self.read_git_object(identity)
+        {
+            let _ = self.evaluate_degradation(
+                FailureClass::ObjectPlacementCorrupt,
+                ServiceAction::Forbidden(ForbiddenBehavior::ServeOrAdmitCorruptObject),
+            );
+            return Err(err);
+        }
+        let derived_projection_health = self.inspect_derived_projection_health_in(request).await;
+        if matches!(
+            derived_projection_health,
+            DerivedProjectionHealth::MissingOrWiped { .. }
+        ) {
+            let _ = self.evaluate_degradation(
+                FailureClass::ProjectionGenerationLost,
+                ServiceAction::Allowed(
+                    AllowedServiceMode::RebuildFromCanonicalWithDegradedFreshness,
+                ),
+            );
         }
         Ok(DoctorReport {
             authority_head,
@@ -14832,6 +14887,7 @@ impl OneNode {
             object_format: self.object_format(),
             sampled_object,
             joint_budget: self.joint_budget_diagnostics(),
+            derived_projection_health,
         })
     }
 

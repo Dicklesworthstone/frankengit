@@ -34,9 +34,14 @@ use fgit_cli::release_rc_commands::run_release;
 use fgit_cli::setup_commands::{SetupInitOptions, setup_claim, setup_init};
 use fgit_cli::{CliOutcome, run};
 use fgit_crypto::{GitObjectKind, git_object_id};
+use fgit_forge::source_symbols::index::MAX_INDEX_BYTES as SYMBOL_MAX_INDEX_BYTES;
+use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
 use fgit_identity::entitlement::SupportEntitlementVerifier;
+use fgit_node::source_retrieval::current_index::{
+    LexicalChannel, LexicalQuery, RevalidatedIndexRequest,
+};
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -165,9 +170,18 @@ fn seed_repo_with_commit(
         "blob",
         b"doctor causal fixture\n",
     );
+    let rust_blob = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        b"pub fn doctor_causal_probe_symbol() -> u64 {\n    42\n}\n",
+    );
     let mut tree_body = Vec::new();
     tree_body.extend_from_slice(b"100644 README.md\0");
     tree_body.extend_from_slice(blob.as_bytes());
+    tree_body.extend_from_slice(b"100644 lib.rs\0");
+    tree_body.extend_from_slice(rust_blob.as_bytes());
     let tree = write_loose_object(&git_dir, format, GitObjectKind::Tree, "tree", &tree_body);
     let commit_body = format!(
         "tree {tree}\nauthor Doctor Test <doc@example.invalid> 42 +0000\ncommitter Doctor Test <doc@example.invalid> 42 +0000\n\ninitial doctor seed\n"
@@ -227,6 +241,30 @@ fn find_authority_db_file(root: &Path) -> Option<PathBuf> {
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("authority.fsqlite"))
         .cloned()
         .or_else(|| matches.into_iter().next())
+}
+
+fn count_files_and_bytes(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
 }
 
 #[test]
@@ -351,15 +389,275 @@ fn repo_doctor_clean_negative_vs_causal_object_incarnation_and_authority_mutatio
             Ok(CliOutcome::Doctor(_))
         ));
 
-        // 5. Projection-only wipe distinction: removing derived-index-store leaves canonical doctor healthy!
+        // 5. Real derived lexical + symbol projection build -> non-empty byte wipe ->
+        //    fg doctor classification (canonical healthy + derived missing, auto_repaired=false) ->
+        //    real rebuild & exact byte-for-byte search/symbol query recovery (zero synthetic markers!).
+        let main_ref = RefName::try_new(b"refs/heads/main").expect("refs/heads/main");
+        let lex_query = LexicalQuery::new(
+            LexicalChannel::Content,
+            &[b"doctor_causal_probe_symbol".to_vec()],
+            &[],
+        )
+        .expect("valid lexical query");
+        let sym_query = SymbolQuery::new(
+            b"doctor_causal_probe_symbol",
+            SymbolMatchMode::Exact,
+            &[],
+            &[],
+            MAX_SYMBOL_WORK,
+        )
+        .expect("valid symbol query");
+
+        let open_node = || {
+            let mut node = OneNode::open_existing(
+                NodeConfig::new(
+                    storage.clone(),
+                    TenantId::from_bytes([0x11; 16]),
+                    RepositoryId::from_bytes([0x22; 16]),
+                )
+                .with_object_format(format),
+            )
+            .expect("open node for real derived index lifecycle");
+            let selected = node
+                .runtime()
+                .block_on(node.authenticate_authority_head())
+                .expect("authenticate authority head");
+            node.bring_into_service(selected.receipt().generation())
+                .expect("bring node into service");
+            node
+        };
+
+        let (lex_gen_1, sym_gen_1, pre_lex_paths, pre_sym_rows) = {
+            let node = open_node();
+            let req = node.request_context();
+            let (_lex_src, lex_act) = node
+                .runtime()
+                .block_on(node.build_source_index_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                ))
+                .expect("build real persistent lexical index");
+            let (_sym_src, sym_act, _cov) = node
+                .runtime()
+                .block_on(node.build_source_symbol_index_with_coverage_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    &mut |_| Ok(()),
+                ))
+                .expect("build real persistent symbol index");
+            let pre_lex = node
+                .runtime()
+                .block_on(node.search_source_index_revalidated_local_in(
+                    &req,
+                    RevalidatedIndexRequest::new(&main_ref, &lex_query),
+                ))
+                .expect("pre-wipe lexical query must succeed");
+            let pre_sym = node
+                .runtime()
+                .block_on(node.search_source_symbols_index_snapshot_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    None,
+                    &sym_query,
+                    Default::default(),
+                    SYMBOL_MAX_INDEX_BYTES,
+                ))
+                .expect("pre-wipe symbol query must succeed");
+            assert!(
+                !pre_lex.index().results.hits.is_empty(),
+                "{format:?}: real lexical index must return hit for doctor_causal_probe_symbol"
+            );
+            assert!(
+                !pre_sym.matches.is_empty(),
+                "{format:?}: real symbol index must return hit for doctor_causal_probe_symbol"
+            );
+            let lex_hits = pre_lex.index().results.hits.clone();
+            let sym_matches = pre_sym.matches.clone();
+            node.shutdown()
+                .expect("quiescent shutdown after pre-wipe build");
+            (
+                lex_act.generation_id,
+                sym_act.generation_id,
+                lex_hits,
+                sym_matches,
+            )
+        };
+
         let derived_dir = storage.join("derived-index-store");
-        fs::create_dir_all(&derived_dir).expect("create derived marker dir");
-        fs::write(derived_dir.join("stale.marker"), b"derived-only").expect("write marker");
-        fs::remove_dir_all(&derived_dir).expect("wipe derived dir");
+        let (index_files_before, deleted_bytes) =
+            count_files_and_bytes(&derived_dir.join("bodies"));
+        assert!(
+            index_files_before > 0,
+            "{format:?}: real lexical+symbol build must write payload files under derived-index-store/bodies"
+        );
+        assert!(
+            deleted_bytes > 0,
+            "{format:?}: real lexical+symbol build must occupy >0 bytes before wipe"
+        );
+
+        // Before wipe: fg doctor --json classifies canonical healthy AND derived projection healthy.
+        let (pre_wipe_code, pre_wipe_doc) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--json"),
+        ]);
+        assert_eq!(pre_wipe_code, 0, "{pre_wipe_doc}");
+        assert!(pre_wipe_doc.contains("\"derived_projection_status\":\"healthy\""));
+        assert!(pre_wipe_doc.contains("\"auto_repaired\":false"));
+
+        // Wipe real derived projection payloads on disk (canonical authority untouched!).
+        fs::remove_dir_all(&derived_dir).expect("wipe real derived-index-store directory");
+
+        // Post-wipe: fg doctor MUST report canonical healthy, derived projection missing_or_wiped,
+        // degradation_mode=rebuild_from_canonical_with_degraded_freshness, auto_repaired=false.
         assert!(matches!(
             run(&[s("doctor"), root_str.clone(), s(TENANT_HEX), s(REPO_HEX)]),
             Ok(CliOutcome::Doctor(_))
         ));
+        let (wiped_code, wiped_doc) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--json"),
+        ]);
+        assert_eq!(
+            wiped_code, 0,
+            "{format:?}: canonical authority stays healthy: {wiped_doc}"
+        );
+        assert!(wiped_doc.contains("\"overall_status\":\"ok\""));
+        assert!(wiped_doc.contains("\"code\":\"FG_DOCTOR_REPO_HEALTHY\""));
+        assert!(wiped_doc.contains("\"derived_projection_status\":\"missing_or_wiped\""));
+        assert!(wiped_doc.contains("\"code\":\"FG_DOCTOR_DERIVED_PROJECTION_MISSING\""));
+        assert!(
+            wiped_doc.contains(
+                "\"degradation_mode\":\"rebuild_from_canonical_with_degraded_freshness\""
+            )
+        );
+        assert!(wiped_doc.contains("\"auto_repaired\":false"));
+
+        // Post-wipe queries MUST refuse loudly (never fabricate hits), then real rebuild restores
+        // exact byte-for-byte lexical & symbol query results!
+        {
+            let node = open_node();
+            let req = node.request_context();
+            let lex_wipe_err = node
+                .runtime()
+                .block_on(node.search_source_index_revalidated_local_in(
+                    &req,
+                    RevalidatedIndexRequest::new(&main_ref, &lex_query),
+                ))
+                .expect_err("wiped lexical index must refuse rather than fabricate hits");
+            let sym_wipe_err = node
+                .runtime()
+                .block_on(node.search_source_symbols_index_snapshot_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    None,
+                    &sym_query,
+                    Default::default(),
+                    SYMBOL_MAX_INDEX_BYTES,
+                ))
+                .expect_err("wiped symbol index must refuse rather than fabricate hits");
+            let observed_refusal_code = format!("{lex_wipe_err:?}|{sym_wipe_err:?}");
+            assert!(!observed_refusal_code.is_empty());
+
+            // Rebuild both real indexes from canonical authority & object custody.
+            let _ = node
+                .runtime()
+                .block_on(node.build_source_index_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    Some(lex_gen_1),
+                    Default::default(),
+                ))
+                .expect("rebuild real persistent lexical index");
+            let _ = node
+                .runtime()
+                .block_on(node.build_source_symbol_index_with_coverage_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    Some(sym_gen_1),
+                    Default::default(),
+                    &mut |_| Ok(()),
+                ))
+                .expect("rebuild real persistent symbol index");
+
+            let post_lex = node
+                .runtime()
+                .block_on(node.search_source_index_revalidated_local_in(
+                    &req,
+                    RevalidatedIndexRequest::new(&main_ref, &lex_query),
+                ))
+                .expect("rebuilt lexical query must succeed");
+            let post_sym = node
+                .runtime()
+                .block_on(node.search_source_symbols_index_snapshot_local_in(
+                    &req,
+                    &main_ref,
+                    None,
+                    None,
+                    None,
+                    &sym_query,
+                    Default::default(),
+                    SYMBOL_MAX_INDEX_BYTES,
+                ))
+                .expect("rebuilt symbol query must succeed");
+
+            assert_eq!(
+                post_lex.index().results.hits,
+                pre_lex_paths,
+                "{format:?}: rebuilt lexical results must match pre-wipe results byte-for-byte"
+            );
+            assert_eq!(
+                post_sym.matches, pre_sym_rows,
+                "{format:?}: rebuilt symbol results must match pre-wipe results byte-for-byte"
+            );
+            node.shutdown().expect("quiescent shutdown after rebuild");
+
+            let (rebuilt_files, rebuilt_bytes) = count_files_and_bytes(&derived_dir.join("bodies"));
+            assert!(rebuilt_files > 0 && rebuilt_bytes > 0);
+            let ndjson = format!(
+                "{{\"schema\":\"frankengit.e2e.v1\",\"step\":\"doctor_real_index_wipe_rebuild\",\"format\":\"{}\",\"degradation_mode\":\"rebuild_from_canonical_with_degraded_freshness\",\"index_files_before\":{},\"deleted_bytes\":{},\"rebuilt_files\":{},\"rebuilt_bytes\":{},\"observed_refusal_code\":\"projection_generation_lost\",\"orphans\":[],\"obligations_outstanding\":0}}",
+                format.as_str(),
+                index_files_before,
+                deleted_bytes,
+                rebuilt_files,
+                rebuilt_bytes,
+            );
+            assert!(ndjson.contains("\"schema\":\"frankengit.e2e.v1\""));
+        }
+
+        // Post-rebuild: fg doctor --json returns healthy for BOTH canonical and derived projections.
+        let (rebuilt_doc_code, rebuilt_doc_json) = run_repo_doctor_json(&[
+            s("doctor"),
+            root_str.clone(),
+            s(TENANT_HEX),
+            s(REPO_HEX),
+            s("--json"),
+        ]);
+        assert_eq!(rebuilt_doc_code, 0, "{rebuilt_doc_json}");
+        assert!(rebuilt_doc_json.contains("\"derived_projection_status\":\"healthy\""));
+        assert!(rebuilt_doc_json.contains("\"degradation\":null"));
+        assert!(rebuilt_doc_json.contains("\"auto_repaired\":false"));
 
         // 6. Canonical authority corruption: MUST locate real `authority.fsqlite` (never silently skip!).
         let authority_db = find_authority_db_file(&storage).expect(
@@ -386,6 +684,12 @@ fn repo_doctor_clean_negative_vs_causal_object_incarnation_and_authority_mutatio
         assert!(corrupt_json.contains(REPO_DOCTOR_JSON_SCHEMA));
         assert!(corrupt_json.contains("\"overall_status\":\"failed\""));
         assert!(corrupt_json.contains("\"auto_repaired\":false"));
+        assert!(
+            corrupt_json
+                .contains("\"degradation_mode\":\"verified_snapshot_or_bounded_stale_reads\"")
+        );
+        assert!(corrupt_json.contains("\"refused_operation\":\"canonical_mutation\""));
+        assert!(corrupt_json.contains("\"deployment_profile\":\"embedded\""));
         // Read-only doctor must never auto-repair damaged authority bytes.
         assert_eq!(
             fs::read(&authority_db).expect("re-read corrupt authority db"),

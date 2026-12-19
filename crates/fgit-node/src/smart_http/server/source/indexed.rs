@@ -325,11 +325,17 @@ fn command_fields(
 pub(super) fn failure(error: NodeWorkspaceRefusal) -> ApiError {
     match error {
         NodeWorkspaceRefusal::SourceIndexStale => {
-            ApiError::new(Status::Conflict, "source_index_stale")
+            ApiError::new(Status::Conflict, "source_index_stale").with_degradation(
+                crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                true,
+            )
         }
         NodeWorkspaceRefusal::SourceIndex(error) => match *error {
             IndexError::Uninitialized => {
-                ApiError::new(Status::Conflict, "source_index_uninitialized")
+                ApiError::new(Status::Conflict, "source_index_uninitialized").with_degradation(
+                    crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                    true,
+                )
             }
             IndexError::Lexical(LexicalError::Invalid(_)) => ApiError::bad("invalid_index_query"),
             IndexError::Lexical(LexicalError::Limit(_)) => ApiError::too_large(),

@@ -10,7 +10,13 @@
 use std::fmt::Write as _;
 
 use fgit_identity::entitlement::json_quote;
-use fgit_node::{DoctorReport, Grade, JointBudgetLedgerRecovery, ServiceClass};
+use fgit_node::{
+    DerivedProjectionHealth, DoctorReport, Grade, JointBudgetLedgerRecovery, ServiceClass,
+};
+use fgit_policy::degradation::{
+    AllowedServiceMode, DegradationDecisionReceipt, DegradationPolicy, DeploymentProfile,
+    FailureClass, ForbiddenBehavior, ServiceAction,
+};
 
 use crate::{CliOutcome, CliRefusal, run};
 
@@ -161,18 +167,59 @@ pub fn run_repo_doctor_json(arguments: &[String]) -> (u8, String) {
 pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
     match outcome {
         CliOutcome::Doctor(report) => {
-            let finding = healthy_repo_finding(report);
+            let repo_finding = healthy_repo_finding(report);
+            let mut findings = vec![repo_finding.clone()];
+            let (degradation, top_basis) = match report.derived_projection_health() {
+                DerivedProjectionHealth::MissingOrWiped {
+                    live_index_heads,
+                    present_payload_files,
+                } => {
+                    let receipt = match DegradationPolicy::canonical().evaluate_decision(
+                        FailureClass::ProjectionGenerationLost,
+                        DeploymentProfile::Embedded,
+                        ServiceAction::Allowed(
+                            AllowedServiceMode::RebuildFromCanonicalWithDegradedFreshness,
+                        ),
+                    ) {
+                        Ok(r) | Err(r) => r,
+                    };
+                    let derived_finding = RepoDoctorFinding {
+                        code: "FG_DOCTOR_DERIVED_PROJECTION_MISSING",
+                        domain: "derived_projection",
+                        severity: "warn",
+                        claim_class: "CLAIM-006",
+                        observed_basis: format!(
+                            "canonical authority healthy; derived projection missing/wiped (live_index_heads={live_index_heads}; present_payload_files={present_payload_files}; degradation_mode={})",
+                            receipt.degradation_mode,
+                        ),
+                        auto_repaired: false,
+                        remediation: "Rebuild derived lexical/symbol projections from canonical storage (`fg index build` / `fg symbol-index build`); canonical state is intact.",
+                        non_claim: REPO_DOCTOR_NON_CLAIM,
+                        passed: false,
+                    };
+                    let combined = format!(
+                        "{}; {}",
+                        repo_finding.observed_basis, derived_finding.observed_basis
+                    );
+                    findings.push(derived_finding);
+                    (Some(receipt), combined)
+                }
+                DerivedProjectionHealth::Healthy { .. } | DerivedProjectionHealth::Unbuilt => {
+                    (None, repo_finding.observed_basis.clone())
+                }
+            };
             let json = render_envelope(&EnvelopeParams {
                 overall_status: "ok",
-                code: finding.code,
-                severity: finding.severity,
-                observed_basis: &finding.observed_basis,
+                code: repo_finding.code,
+                severity: repo_finding.severity,
+                observed_basis: &top_basis,
                 auto_repaired: false,
-                remediation: finding.remediation,
+                remediation: repo_finding.remediation,
                 report: Some(report),
                 include_joint_budget: false,
                 recovery_status: None,
-                findings: std::slice::from_ref(&finding),
+                degradation,
+                findings: &findings,
             });
             (0, json)
         }
@@ -239,6 +286,7 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
                 report: Some(report),
                 include_joint_budget: true,
                 recovery_status: None,
+                degradation: None,
                 findings: &findings,
             });
             (exit_code, json)
@@ -297,6 +345,7 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
                 report: Some(report),
                 include_joint_budget: true,
                 recovery_status: Some(recovery_status),
+                degradation: None,
                 findings: &findings,
             });
             (0, json)
@@ -323,6 +372,7 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
                 report: None,
                 include_joint_budget: false,
                 recovery_status: None,
+                degradation: None,
                 findings: std::slice::from_ref(&finding),
             });
             (2, json)
@@ -335,6 +385,7 @@ pub fn render_repo_doctor_outcome_json(outcome: &CliOutcome) -> (u8, String) {
 pub fn render_repo_doctor_refusal_json(refusal: &CliRefusal) -> String {
     let raw_message = redact_doctor_secrets(&refusal.to_string());
     let (code, domain, severity, remediation) = classify_refusal(refusal, &raw_message);
+    let degradation = evaluate_embedded_refusal_degradation(code, &raw_message);
     let finding = RepoDoctorFinding {
         code,
         domain,
@@ -356,8 +407,57 @@ pub fn render_repo_doctor_refusal_json(refusal: &CliRefusal) -> String {
         report: None,
         include_joint_budget: false,
         recovery_status: None,
+        degradation,
         findings: std::slice::from_ref(&finding),
     })
+}
+
+/// Evaluates embedded CLI doctor refusals through [`DegradationPolicy`] so
+/// every operator refusal carries structured `degradation_mode`,
+/// `allowed_operations`, and `refused_operation` fields.
+#[must_use]
+pub fn evaluate_embedded_refusal_degradation(
+    code: &str,
+    message: &str,
+) -> Option<DegradationDecisionReceipt> {
+    let policy = DegradationPolicy::canonical();
+    let lower = message.to_ascii_lowercase();
+    let (class, action) = match code {
+        "FG_DOCTOR_AUTHORITY_UNAVAILABLE_OR_CORRUPT" => (
+            FailureClass::AuthorityUnavailable,
+            ServiceAction::Forbidden(ForbiddenBehavior::CanonicalMutation),
+        ),
+        "FG_DOCTOR_HIGHER_UNRESOLVED_ROOT" => (
+            FailureClass::HigherAcknowledgedRootUnresolved,
+            ServiceAction::Forbidden(ForbiddenBehavior::SilentRollbackToOlderRoot),
+        ),
+        "FG_DOCTOR_OBJECT_CORRUPT_OR_MISSING" => (
+            FailureClass::ObjectPlacementCorrupt,
+            ServiceAction::Forbidden(ForbiddenBehavior::ServeOrAdmitCorruptObject),
+        ),
+        "FG_DOCTOR_NODE_REFUSAL"
+            if lower.contains("cas")
+                || lower.contains("predecessor")
+                || lower.contains("conflict") =>
+        {
+            (
+                FailureClass::CasLoss,
+                ServiceAction::Forbidden(ForbiddenBehavior::UncommittedVisibilityOrSealRewrite),
+            )
+        }
+        "FG_DOCTOR_NODE_REFUSAL" if lower.contains("semantic") || lower.contains("refinement") => (
+            FailureClass::SemanticRefinementUnavailable,
+            ServiceAction::Allowed(
+                AllowedServiceMode::ConservativeConflictOrRetryUnchangedCorrectness,
+            ),
+        ),
+        _ => return None,
+    };
+    Some(
+        match policy.evaluate_decision(class, DeploymentProfile::Embedded, action) {
+            Ok(receipt) | Err(receipt) => receipt,
+        },
+    )
 }
 
 fn healthy_repo_finding(report: &DoctorReport) -> RepoDoctorFinding {
@@ -500,6 +600,7 @@ struct EnvelopeParams<'a> {
     report: Option<&'a DoctorReport>,
     include_joint_budget: bool,
     recovery_status: Option<&'a str>,
+    degradation: Option<DegradationDecisionReceipt>,
     findings: &'a [RepoDoctorFinding],
 }
 
@@ -560,6 +661,28 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             let _ = write!(out, ",\"recovery_status\":{}", json_quote(status));
         }
         None => out.push_str(",\"recovery_status\":null"),
+    }
+    if let Some(rep) = params.report {
+        let _ = write!(
+            out,
+            ",\"derived_projection_status\":{}",
+            json_quote(rep.derived_projection_health().tag())
+        );
+    } else {
+        out.push_str(",\"derived_projection_status\":null");
+    }
+    match params.degradation {
+        Some(receipt) => {
+            let _ = write!(
+                out,
+                ",\"degradation\":{{{}}},\"degradation_mode\":{}",
+                receipt.to_json_fields(),
+                json_quote(receipt.degradation_mode.tag()),
+            );
+        }
+        None => {
+            out.push_str(",\"degradation\":null,\"degradation_mode\":null");
+        }
     }
     out.push_str(",\"findings\":[");
     for (idx, finding) in params.findings.iter().enumerate() {

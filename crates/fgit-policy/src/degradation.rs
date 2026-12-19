@@ -215,6 +215,37 @@ impl FailureClass {
         }
     }
 
+    /// Exact list of canonical safe operations permitted under this failure class.
+    #[must_use]
+    pub const fn allowed_operations(self) -> &'static [&'static str] {
+        match self {
+            Self::AuthorityUnavailable => &["verified_snapshot_read", "bounded_stale_read"],
+            Self::CasLoss => &["same_seal_revalidation", "deterministic_retry"],
+            Self::CellLocalDiskLost => {
+                &["rebuild_from_authority_head", "rebuild_from_object_fabric"]
+            }
+            Self::GossipLost => &["direct_authority_verification"],
+            Self::ObjectPlacementCorrupt => {
+                &["quarantine_corrupt_placement", "verified_raptorq_repair"]
+            }
+            Self::ProjectionGenerationLost => &[
+                "canonical_authority_read",
+                "canonical_authority_write",
+                "derived_index_rebuild",
+            ],
+            Self::AtpUnavailable => &["ordinary_verified_git_transfer"],
+            Self::SemanticRefinementUnavailable => {
+                &["conservative_conflict_refusal", "lexical_fallback_search"]
+            }
+            Self::ModelStatisticalEvidenceUnavailable => &["deterministic_fallback_policy"],
+            Self::RunnerCompromised => {
+                &["contain_and_revoke_runner", "preserve_canonical_authority"]
+            }
+            Self::ReleaseHostUnavailable => &["mark_target_incomplete"],
+            Self::HigherAcknowledgedRootUnresolved => &["fail_closed_diagnostic"],
+        }
+    }
+
     /// Parses a `failure_class` tag from `registries/degradation_modes.tsv`.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
@@ -899,6 +930,210 @@ impl DegradationMatrix {
                     forbidden,
                     allowed: rule.allowed_service_mode,
                 })
+            }
+        }
+    }
+}
+
+/// Structured runtime receipt emitted when [`DegradationMatrix`] evaluates an
+/// operation under an active [`FailureClass`] and [`DeploymentProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DegradationDecisionReceipt {
+    pub failure_class: FailureClass,
+    pub deployment_profile: DeploymentProfile,
+    pub degradation_mode: AllowedServiceMode,
+    pub allowed_operations: &'static [&'static str],
+    pub refused_operation: Option<&'static str>,
+    pub forbidden_behavior: ForbiddenBehavior,
+    pub admitted: bool,
+}
+
+impl DegradationDecisionReceipt {
+    /// Serializes canonical JSON object fields (without enclosing braces) so
+    /// embedded CLI and hosted HTTP refusal/diagnostic envelopes can embed
+    /// exact machine-readable degradation metadata.
+    #[must_use]
+    pub fn to_json_fields(&self) -> String {
+        let mut out = String::with_capacity(256);
+        out.push_str("\"failure_class\":\"");
+        out.push_str(self.failure_class.tag());
+        out.push_str("\",\"deployment_profile\":\"");
+        out.push_str(self.deployment_profile.tag());
+        out.push_str("\",\"degradation_mode\":\"");
+        out.push_str(self.degradation_mode.tag());
+        out.push_str("\",\"allowed_operations\":[");
+        for (idx, op) in self.allowed_operations.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(op);
+            out.push('"');
+        }
+        out.push_str("],\"refused_operation\":");
+        match self.refused_operation {
+            Some(op) => {
+                out.push('"');
+                out.push_str(op);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"forbidden_behavior\":\"");
+        out.push_str(self.forbidden_behavior.tag());
+        out.push_str("\",\"admitted\":");
+        out.push_str(if self.admitted { "true" } else { "false" });
+        out
+    }
+
+    /// Serializes this receipt as a standalone canonical JSON object.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        format!("{{{}}}", self.to_json_fields())
+    }
+}
+
+/// Alias emphasizing the load-bearing runtime policy role of [`DegradationMatrix`].
+pub type DegradationPolicy = DegradationMatrix;
+
+impl DegradationMatrix {
+    /// Constructs the normative twelve-row `ARCHITECTURE.md` §20 degradation
+    /// policy directly from the closed typed vocabulary without filesystem I/O.
+    ///
+    /// Verified by unit test to match `registries/degradation_modes.tsv`
+    /// rule-for-rule across every failure class and deployment profile.
+    #[must_use]
+    pub fn canonical() -> Self {
+        let mut rules = BTreeMap::new();
+        for (idx, failure_class) in FailureClass::ALL.into_iter().enumerate() {
+            let mut profiles = BTreeSet::new();
+            for profile in DeploymentProfile::ALL {
+                profiles.insert(profile);
+            }
+            rules.insert(
+                failure_class,
+                DegradationRule {
+                    id: format!("DEG-{:03}", idx + 1),
+                    failure_class,
+                    architecture_failure: failure_class.architecture_failure().to_owned(),
+                    allowed_service_mode: failure_class.required_allowed_mode(),
+                    forbidden_behavior: failure_class.required_forbidden_behavior(),
+                    profiles,
+                    owning_subsystem: "canonical-runtime".to_owned(),
+                    owning_bead: "frankengit-fg088-degradation-matrix-3rvu".to_owned(),
+                    owning_suites: vec!["crates/fgit-node/tests/degradation_matrix.rs".to_owned()],
+                    status: "active".to_owned(),
+                },
+            );
+        }
+        Self { rules }
+    }
+
+    /// Evaluates `(failure_class, profile, action)` and returns a structured
+    /// [`DegradationDecisionReceipt`] on both admission (`Ok`) and refusal (`Err`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(DegradationDecisionReceipt)` with `admitted: false` and a
+    /// populated `refused_operation` whenever `action` violates the active rule.
+    pub fn evaluate_decision(
+        &self,
+        failure_class: FailureClass,
+        profile: DeploymentProfile,
+        action: ServiceAction,
+    ) -> Result<DegradationDecisionReceipt, DegradationDecisionReceipt> {
+        let rule = self.rule(failure_class);
+        match self.admit_action(failure_class, profile, action) {
+            Ok(mode) => Ok(DegradationDecisionReceipt {
+                failure_class,
+                deployment_profile: profile,
+                degradation_mode: mode,
+                allowed_operations: failure_class.allowed_operations(),
+                refused_operation: None,
+                forbidden_behavior: rule.forbidden_behavior,
+                admitted: true,
+            }),
+            Err(DegradationActionRefusal::ForbiddenBehavior {
+                forbidden, allowed, ..
+            }) => Err(DegradationDecisionReceipt {
+                failure_class,
+                deployment_profile: profile,
+                degradation_mode: allowed,
+                allowed_operations: failure_class.allowed_operations(),
+                refused_operation: Some(forbidden.tag()),
+                forbidden_behavior: rule.forbidden_behavior,
+                admitted: false,
+            }),
+            Err(DegradationActionRefusal::MismatchedServiceMode {
+                attempted,
+                required,
+                ..
+            }) => Err(DegradationDecisionReceipt {
+                failure_class,
+                deployment_profile: profile,
+                degradation_mode: required,
+                allowed_operations: failure_class.allowed_operations(),
+                refused_operation: Some(attempted.tag()),
+                forbidden_behavior: rule.forbidden_behavior,
+                admitted: false,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_matrix_matches_registry_tsv_and_emits_structured_receipts() {
+        let canonical = DegradationPolicy::canonical();
+        let tsv = include_str!("../../../registries/degradation_modes.tsv");
+        let parsed = DegradationMatrix::parse_tsv(tsv).expect("parse degradation_modes.tsv");
+
+        for class in FailureClass::ALL {
+            let c_rule = canonical.rule(class);
+            let p_rule = parsed.rule(class);
+            assert_eq!(c_rule.id, p_rule.id);
+            assert_eq!(c_rule.failure_class, p_rule.failure_class);
+            assert_eq!(c_rule.architecture_failure, p_rule.architecture_failure);
+            assert_eq!(c_rule.allowed_service_mode, p_rule.allowed_service_mode);
+            assert_eq!(c_rule.forbidden_behavior, p_rule.forbidden_behavior);
+            assert_eq!(c_rule.profiles, p_rule.profiles);
+            assert!(!class.allowed_operations().is_empty());
+
+            for profile in DeploymentProfile::ALL {
+                let ok = canonical
+                    .evaluate_decision(
+                        class,
+                        profile,
+                        ServiceAction::Allowed(class.required_allowed_mode()),
+                    )
+                    .expect("required allowed mode must be admitted");
+                assert!(ok.admitted);
+                assert_eq!(ok.refused_operation, None);
+                assert_eq!(ok.degradation_mode, class.required_allowed_mode());
+                let ok_json = ok.to_json();
+                assert!(ok_json.contains(class.tag()));
+                assert!(ok_json.contains(profile.tag()));
+                assert!(ok_json.contains(class.required_allowed_mode().tag()));
+                assert!(ok_json.contains("\"refused_operation\":null"));
+
+                let err = canonical
+                    .evaluate_decision(
+                        class,
+                        profile,
+                        ServiceAction::Forbidden(class.required_forbidden_behavior()),
+                    )
+                    .expect_err("required forbidden behavior must be refused");
+                assert!(!err.admitted);
+                assert_eq!(
+                    err.refused_operation,
+                    Some(class.required_forbidden_behavior().tag())
+                );
+                let err_json = err.to_json();
+                assert!(err_json.contains("\"admitted\":false"));
+                assert!(err_json.contains(class.required_forbidden_behavior().tag()));
             }
         }
     }

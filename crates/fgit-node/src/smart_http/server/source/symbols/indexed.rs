@@ -18,8 +18,16 @@ type Failure = AccessError<NodeWorkspaceRefusal, GenerationAuthorityError>;
 pub(in super::super) fn refusal(error: Failure) -> ApiError {
     match error {
         AccessError::Source(error) => read_error(error),
-        AccessError::Uninitialized => ApiError::new(Status::Conflict, "symbol_index_uninitialized"),
-        AccessError::Stale => ApiError::new(Status::Conflict, "symbol_index_stale"),
+        AccessError::Uninitialized => ApiError::new(Status::Conflict, "symbol_index_uninitialized")
+            .with_degradation(
+                crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                true,
+            ),
+        AccessError::Stale => ApiError::new(Status::Conflict, "symbol_index_stale")
+            .with_degradation(
+                crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                true,
+            ),
         AccessError::Index(data::Error::Cancelled | data::Error::Table(TableError::Cancelled))
         | AccessError::Generation(GenerationAuthorityError::ReadCancelled) => {
             ApiError::from_status(Status::Timeout, false)
@@ -29,7 +37,10 @@ pub(in super::super) fn refusal(error: Failure) -> ApiError {
             ApiError::too_large()
         }
         AccessError::Generation(GenerationAuthorityError::CheckpointUnresolved) => {
-            ApiError::new(Status::Conflict, "index_checkpoint_unavailable")
+            ApiError::new(Status::Conflict, "index_checkpoint_unavailable").with_degradation(
+                crate::degradation_runtime::FailureClass::ProjectionGenerationLost,
+                true,
+            )
         }
         // This is read-only: no storage failure becomes publication ambiguity.
         _ => ApiError::unavailable(),
