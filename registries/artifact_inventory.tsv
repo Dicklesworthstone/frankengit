@@ -45,3 +45,4 @@ ART-042	tools/shallow-work.py	transport_debris	remove	patch-transport shallow sc
 ART-043	tools/source-browse-work/**	transport_debris	remove	patch-transport base64 parts and apply scripts removed with owner approval under frankengit-root-doctrine-x2mv.4.16 (6 files)	rejected
 ART-044	tools/workflow-core.patch.b64	transport_debris	remove	patch-transport base64 patch bundle removed with owner approval under frankengit-root-doctrine-x2mv.4.16 (1 file)	rejected
 ART-045	work/stage-fgit-ssh/**	transport_debris	remove	patch-transport SSH staging scratch directory prohibited in repository source	rejected
+ART-046	ops/forge/slot_canary.py	product_input	keep	atomic deploy-slot canary and E-Process martingale helper invoked by ops/forge/deploy-slot.sh under frankengit-decouple-live-forge-deploy-slot-85na	active
