@@ -10,6 +10,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init fg020b-microsegment-adversarial
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg020b-microsegment-evidence-664
 fge_context evidence_class E1+E4+benchmark
@@ -33,7 +34,7 @@ source_tree="revision_dirty=${FGE_REVISION_DIRTY:-unknown}"
 fge_phase action
 test_exit=0
 fge_run FG-020B-E2E-003-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   FGIT_MICROSEGMENT_CORPUS_SEED="${FGIT_MICROSEGMENT_CORPUS_SEED:-2002}" \
   FGIT_MICROSEGMENT_BENCHMARK_OUT="$benchmark_evidence" \
   FGIT_MICROSEGMENT_SOURCE_REVISION="$source_revision" \

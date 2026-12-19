@@ -19,6 +19,7 @@ REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd -P)"
 . "${REPOSITORY_ROOT}/scripts/e2e/lib.sh"
 
 fge_init fg056-quota-admission
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 run_drill() {
@@ -26,7 +27,7 @@ run_drill() {
   local exit_code=0
 
   fge_capture "${id}-out" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     cargo test -p "${package}" --lib -- "${filter}" || exit_code=$?
 
   if [[ "${exit_code}" -ne 0 ]]; then

@@ -41,6 +41,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/security/principal_identity_binding.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -51,7 +52,7 @@ fge_kind e2e-binary
 fge_context bead "frankengit-root-doctrine-x2mv.4.13"
 fge_context evidence_class "e2e_binary_principal_identity_binding"
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-node loopback fg serve-http (--canonical-credentials), fg serve-ssh (--canonical-deploy-keys), and local fg CLI on one Linux host. Proves live canonical token/deploy-key revocation with admitted twins, authenticated-reviewer merge enforcement, per-head RCR principal/auth evidence, immediate org/team ref-policy membership effect and fg at history, and reopened readiness-audit generation > 1; external OIDC/SAML federation and multi-node replication are out of scope."
 
 fge_phase setup
@@ -64,7 +65,7 @@ fge_assert_cmd PID-003 "git is available for real fixture/SSH transport tests" \
   command -v git
 fge_assert_cmd PID-004 "ssh and ssh-keygen are available for real SSH deploy-key tests" \
   bash -c 'command -v ssh >/dev/null && command -v ssh-keygen >/dev/null'
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir security-principal-identity-binding)"
 SUMMARY_JSON="$WORK/summary.json"

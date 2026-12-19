@@ -7,6 +7,7 @@
 # Drives ONLY the prebuilt `fg` binary ($FG_BIN) and stock `git`.
 
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -35,7 +36,7 @@ for tool in node git; do
     exit 1
   fi
 done
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context host_fs "$(stat -f -c '%T' "$ROOT" 2>/dev/null || echo unknown)"
 fge_pass TREEFS-SHM-002 'node and stock git are available'
 

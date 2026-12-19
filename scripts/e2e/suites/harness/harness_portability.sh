@@ -10,11 +10,31 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
+fge__detect_digest_tool
+fg_hash=unavailable
+git_hash=unavailable
+if [[ -n ${FG_BIN:-} && -x $FG_BIN ]]; then fg_hash=$(fge_digest_file "$FG_BIN"); fi
+oracle_root=${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}
+if [[ -f $oracle_root/installs/git-2.54.0/receipt.tsv ]]; then
+  "$E2E_ROOT/oracle/oracle.sh" verify git-2.54.0
+  git_hash=$(fge_digest_file "$oracle_root/installs/git-2.54.0/bin/git")
+fi
+fge_context fg_sha256 "$fg_hash"
+fge_context git_oracle_sha256 "$git_hash"
 fge_init
+FGE_DISCARD_INTERRUPTED_SCRATCH=1
 fge_kind static-check
 
 fge_phase setup
 work=$(fge_tempdir portability)
+sig_pid=''
+finish_signal_probe() {
+  if [[ -n $sig_pid ]]; then
+    kill -TERM "$sig_pid" 2>/dev/null || true
+    wait "$sig_pid" || true
+  fi
+}
+fge_cleanup_register finish_signal_probe
 
 # ---------------------------------------------------------------------------
 # concurrent log writers
@@ -68,7 +88,7 @@ fge_phase assert
 fge_assert_eq SIGNAL-TARGET-001 ok ok 'an assertion lands before the signal'
 fge_phase action
 touch "$sig_dir/ready"
-sleep 60
+for ((tick=0; tick<200; tick++)); do sleep 0.05; done
 SIGEOF
 chmod +x "$sig_script"
 
@@ -82,6 +102,7 @@ done
 kill -TERM "$sig_pid" 2>/dev/null || true
 sig_exit=0
 wait "$sig_pid" || sig_exit=$?
+sig_pid=''
 
 sig_log="$sig_dir/e2e.ndjson"
 sig_terminal_lines=0
@@ -209,64 +230,64 @@ done < <(find "$E2E_ROOT/suites" -type f -name '*.sh' -print0 | LC_ALL=C sort -z
 #
 # Both detectors are then run against a planted violation and a near-identical
 # permitted file, so the narrowing above cannot quietly become a loophole.
-CMD_START='(^|[;&|(])[[:space:]]*'
-
-# Comment lines are dropped, then quoted spans are removed so a tool NAME
-# appearing inside a string is not mistaken for an invocation. That distinction
-# is not cosmetic: a peer suite printing a JSON receipt whose prose read
-# "...fgit arm is in-process; git arm is a sandboxed process spawn" was reported
-# as shelling out to git, because the `; git ` inside its printf format matched
-# CMD_START. That file invokes nothing.
-#
-# Ignoring string CONTENTS makes the detector more accurate, not weaker: text in
-# a literal cannot execute. The single exception is `eval`, which executes its
-# string argument, so any line mentioning `eval` is left intact and searched in
-# full. FG-000A-PORT-032/033/034 pin both halves through these very functions.
-detect__strip() {
-  grep -v '^[[:space:]]*#' "$1" |
-    sed -E "/eval/! { s/'[^']*'//g; s/\"[^\"]*\"//g; }"
-}
-
-# `eval` lines are matched PERMISSIVELY -- any occurrence of the tool name, not
-# just one at a command start. `eval "git rev-parse HEAD"` invokes git, but the
-# character before `git` is a quote, so CMD_START never matched it. That hole
-# predates the string-stripping above; it was verified against the previous
-# detector before this was written, so it is a hole being closed, not one being
-# introduced. Over-eagerness on `eval` lines is the right trade: `eval` is rare
-# in a harness and suspicious when present, so a false positive there costs one
-# justification and a miss costs the whole gate.
-detect__eval_lines() {
-  grep -v '^[[:space:]]*#' "$1" | grep 'eval'
+# Match commands, including substitutions inside double quotes. Single
+# quotes contain inert data except in shell/eval arguments. Keep the original
+# permissive eval check. Consume the complete stream under pipefail.
+CMD_START='(^|[;&|({])[[:space:]]*((if|then|else|do|while|until|!|env|command|exec|time)[[:space:]]+|[[:alnum:]_]+=[^[:space:](]*[[:space:]]+|fge_(capture|run|run_ok)[[:space:]]+[^[:space:]]+[[:space:]]+|fge_run_timeout[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)*'
+detect_command() {
+  local pattern=$2
+  sed -E '/^[[:space:]]*#/d
+    /(^|[;&|(])[[:space:]]*eval[[:space:]]/b
+    s/'"'"'[^'"'"']*'"'"'/ /g
+    s/"([^"$]|\$[^{(])*"/ /g' "$1" |
+    grep -E "${CMD_START}(/[^[:space:]]*/)?($pattern)([[:space:];)|&]|$)|(^|[;&|(])[[:space:]]*eval[[:space:]].*\\b($pattern)\\b" >/dev/null
 }
 
 detect_forbidden_tool() {
-  detect__strip "$1" |
-    grep -qE "${CMD_START}(jq|python3?|perl|g?awk|mawk)([[:space:]]|\$)" && return 0
-  detect__eval_lines "$1" |
-    grep -qE "(jq|python3?|perl|g?awk|mawk)([[:space:]]|\$)"
+  local disallowed='jq|python|perl|g?awk|mawk'
+  if [[ ${2:-core} == core ]] || ! grep -Eq '^[[:space:]]*fge_context[[:space:]]+helper_runtime[[:space:]]+python3[[:space:]]*$' "$1"; then
+    disallowed+='|python3'
+  fi
+  detect_command "$1" "$disallowed"
 }
 
 detect_git_subprocess() {
-  detect__strip "$1" |
-    grep -qE "${CMD_START}git([[:space:]]|\$)" && return 0
-  detect__eval_lines "$1" | grep -qE "git([[:space:]]|\$)"
+  detect_command "$1" git && return 0
+  if grep -Eq '[$]\{?GIT_ORACLE_BIN\b' "$1" && ! grep -Eq '^[[:space:]]*\. .*[/]oracle/suite\.sh"' "$1"; then
+    return 0
+  fi
+  grep -Ev '^[[:space:]]*#' "$1" |
+    grep -E '[$][{]GIT_ORACLE_BIN:-git}|command -v git\)|(^|[[:space:]])timeout[[:space:]].*[[:space:]]git[[:space:]]' >/dev/null
 }
 
-# This file is excluded from its own sweep because the planted-violation
-# heredocs below contain, by construction, exactly the invocations the
-# detectors look for. The exclusion is not a loophole: the same two detectors
-# are exercised against a planted violation and a permitted near-twin
-# immediately afterwards, so a detector that stopped working would fail here
-# rather than pass quietly.
-self_basename=$(basename "${BASH_SOURCE[0]}")
+detect_build_override() {
+  grep -Ev '^[[:space:]]*#' "$1" |
+    sed -E 's/CARGO_TARGET_DIR:-\$([A-Z_]*WORK|work)\/target\}//g' |
+    grep -E 'RCH_CARGO_WRAPPER_BYPASS=["'"'"']?1\b|\$\{?[A-Z_]*REPO(SITORY)?(_ROOT)?\}?/target([}"[:space:]]|/(debug|release)|$)|CARGO_TARGET_DIR:-[^}]+/target\}' >/dev/null
+}
+
+# Inspect our own executable code too. Only the explicitly delimited data
+# in the planted control heredocs is exempt from the sweep.
+self="$E2E_ROOT/suites/harness/harness_portability.sh"
+sed '/^cat .*<<.PLANTEDEOF./,/^PLANTEDEOF$/d' "$self" >"$work/portability-source"
 forbidden_tools=''
 git_subprocess=''
+build_overrides=''
 swept=0
 for p in "${harness_scripts[@]}"; do
-  [ "$(basename "$p")" = "$self_basename" ] && continue
+  source_file=$p
+  [[ $p != "$self" ]] || source_file="$work/portability-source"
+  layer=core
+  case ${p#"$E2E_ROOT"/} in
+    suites/harness/*) ;;
+    suites/*|live/*|cross_tenant_*.sh|distributed_fault_matrix.sh) layer=suite ;;
+  esac
   swept=$((swept + 1))
-  detect_forbidden_tool "$p" && forbidden_tools+="$(basename "$p") "
-  detect_git_subprocess "$p" && git_subprocess+="$(basename "$p") "
+  detect_forbidden_tool "$source_file" "$layer" && forbidden_tools+="${p#"$E2E_ROOT"/} "
+  detect_git_subprocess "$source_file" && git_subprocess+="${p#"$E2E_ROOT"/} "
+  if [[ $layer == suite ]] && detect_build_override "$source_file"; then
+    build_overrides+="${p#"$E2E_ROOT"/} "
+  fi
 done
 
 # Planted controls for the two detectors.
@@ -552,58 +573,113 @@ fge_assert_eq FG-000A-PORT-034 yes "$eval_git_fired" \
   'eval of a quoted git command is still an invocation and still fires'
 
 # ---------------------------------------------------------------------------
-# MEASURED, NOT GATED: suites whose failing step would lose its own attribution
-#
-# fge_run and fge_capture return the command's exit status, so under
-# `set -euo pipefail` a bare call that fails kills the script before
-# FGE_LAST_EXIT is read and before the assertion meant to report it can run. The
-# run is still caught -- it is not a false green -- but it reports
-# `status=fail failed=0` with the remaining assertions never executed, so the
-# operator learns the suite died rather than which check broke.
-#
-# Emitted as a field rather than an assertion, on purpose. Asserting today would
-# red this gate for every affected suite at once and block the sweep, which is
-# not a call I get to make for ten other agents' files. Documented the trap in
-# lib.sh's header instead (8bee060); this measures whether that worked.
-#
-# §16.3 justification for carrying a process artifact at all:
-#   consumer          GoldLotus, for dispatch -- who still has the pattern.
-#   gate it feeds     FG-000A-PORT-035, once the count is zero.
-#   defect class      a failing step deleting itself from the evidence record.
-#   deletion condition when bare_exit_reads reaches 0, convert to that assertion
-#                     and remove this block. If the count is still climbing a day
-#                     from now, documentation was the wrong instrument and the
-#                     gate should land with a grace period instead.
+# A failing bare call exits under errexit before the intended assertion.
+# Associate a guard with the logical command, not an unrelated later line.
+bare_exit_lines() {
+  local line start=0 remaining=0 number=0 statement=''
+  while IFS= read -r line; do
+    number=$((number + 1))
+    if [[ -z $statement && $line =~ ^[[:space:]]*fge_(run|capture)[[:space:]] ]]; then
+      start=$number
+      remaining=5
+    fi
+    ((remaining)) || continue
+    if [[ $number == "$start" || -n $statement ]]; then
+      statement+=$line
+      [[ $line == *\\ ]] && continue
+      if [[ $statement == *'||'* || $statement == *'&&'* ]]; then remaining=0; fi
+      statement=''
+      ((remaining)) || continue
+    fi
+    if [[ $line == *FGE_LAST_EXIT* && ! $line =~ ^[[:space:]]*# ]]; then
+      printf '%s\n' "$start"
+      remaining=0
+    else
+      remaining=$((remaining - 1))
+    fi
+  done < "$1"
+}
+
 bare_exit_reads=0
-for p in "${harness_scripts[@]}"; do
-  [ "$(basename "$p")" = "$self_basename" ] && continue
-  # A statement is suspect when it is an unguarded fge_run/fge_capture whose
-  # next few lines read FGE_LAST_EXIT: that combination says "I intend to report
-  # this failure" while guaranteeing it cannot.
+bare_sites=''
+while IFS= read -r p; do
+  [[ $p != "$self" ]] || p="$work/portability-source"
   while IFS= read -r hit; do
     bare_exit_reads=$((bare_exit_reads + 1))
-  done < <(
-    grep -nE "^[[:space:]]*fge_(run|capture)[[:space:]]" "$p" |
-      cut -d: -f1 |
-      while IFS= read -r ln; do
-        stmt=$(sed -n "${ln},$((ln + 4))p" "$p" | tr '\n' ' ')
-        case $stmt in
-          *"||"* | *"&&"*) continue ;;
-        esac
-        case $stmt in
-          *FGE_LAST_EXIT*) printf '%s\n' "$ln" ;;
-        esac
-      done
-  )
-done
+    bare_sites+="${p#"$E2E_ROOT"/}:$hit "
+  done < <(bare_exit_lines "$p")
+done < <(grep -lE '^[[:space:]]*fge_(run|capture)[[:space:]]' "${harness_scripts[@]}")
 fge_field bare_exit_reads "$bare_exit_reads"
-fge_note bare-exit-read-debt \
-  "$bare_exit_reads unguarded fge_run/fge_capture call sites read FGE_LAST_EXIT; each would lose its failing assertion under set -e. Measured, not gated -- see FG-000A-PORT-035 deletion condition."
+fge_assert_eq FG-000A-PORT-035 0 "$bare_exit_reads" "guard failed commands before reading their exit codes $bare_sites"
+
+# A declaration in a core file cannot opt it out of the core tool policy.
+cat >"$work/declared" <<'PLANTEDEOF'
+fge_context helper_runtime python3
+python3 -IB helper.py
+PLANTEDEOF
+cat >"$work/undeclared" <<'PLANTEDEOF'
+value="$(python3 -c 'print(123)')"
+PLANTEDEOF
+cat >"$work/bare" <<'PLANTEDEOF'
+fge_run attempt false
+status=$FGE_LAST_EXIT
+PLANTEDEOF
+cat >"$work/forced" <<'PLANTEDEOF'
+export RCH_CARGO_WRAPPER_BYPASS=1
+PLANTEDEOF
+cat >"$work/shared" <<'PLANTEDEOF'
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+PLANTEDEOF
+sed 's/false$/false || true/' "$work/bare" >"$work/guarded"
+fge_assert_cmd FG-000A-PORT-057 'core rejects even declared Python' detect_forbidden_tool "$work/declared" core
+fge_assert_cmd FG-000A-PORT-058 'suite rejects undeclared Python in a substitution' detect_forbidden_tool "$work/undeclared" suite
+fge_assert_cmd FG-000A-PORT-059 'suite rejects jq' detect_forbidden_tool "$planted_tool" suite
+declared_ok=yes
+detect_forbidden_tool "$work/declared" suite && declared_ok=no
+fge_assert_eq FG-000A-PORT-060 yes "$declared_ok" 'suite accepts declared Python'
+fge_assert_eq FG-000A-PORT-061 1 "$(bare_exit_lines "$work/bare")" 'unguarded call loses attribution'
+fge_assert_eq FG-000A-PORT-062 '' "$(bare_exit_lines "$work/guarded")" 'guarded failure can be inspected'
+fge_assert_eq FG-000A-PORT-063 '' "$build_overrides" 'suites inherit offload policy and avoid shared Cargo targets'
+fge_assert_cmd FG-000A-PORT-064 'forced local build is caught' detect_build_override "$work/forced"
+fge_assert_cmd FG-000A-PORT-065 'shared target default is caught' detect_build_override "$work/shared"
+cat >"$work/unverified" <<'PLANTEDEOF'
+fge_context helper_runtime python3
+"$GIT_ORACLE_BIN" --version
+PLANTEDEOF
+fge_assert_cmd FG-000A-PORT-067 'a client path alone supplies no receipt' detect_git_subprocess "$work/unverified"
+cat >"$work/ambient" <<'PLANTEDEOF'
+fge_context helper_runtime python3
+fge_capture version git --version
+PLANTEDEOF
+fge_assert_cmd FG-000A-PORT-068 'capture cannot run ambient Git in a Python suite' detect_git_subprocess "$work/ambient"
+
+mkdir -p "$work/build/target" "$work/build/private"
+ln -s target "$work/build/alias"
+target_probe() (
+  FGE_REPO_ROOT="$work/build"
+  CARGO_TARGET_DIR=$1
+  fge_cargo_target
+  printf '%s' "$CARGO_TARGET_DIR"
+)
+target_rc=0
+target_probe "$work/build/alias" >"$work/target.out" 2>"$work/target.err" || target_rc=$?
+fge_assert_eq FG-000A-PORT-069 1 "$target_rc" 'shared Cargo target through a symlink is refused'
+fge_assert_contains FG-000A-PORT-070 "$(<"$work/target.err")" 'must be private' 'shared-target refusal states the remedy'
+fge_assert_eq FG-000A-PORT-071 "$(cd "$work/build/private" && pwd -P)" \
+  "$(target_probe "$work/build/private")" 'preserve a private target supplied by the caller'
+allocated=$(target_probe '')
+fge_assert_dir FG-000A-PORT-072 "$allocated" 'standalone allocation creates a run-owned private target'
+fge_assert_eq FG-000A-PORT-073 "$(cd "$FGE_ARTIFACT_DIR/work" && pwd -P)" \
+  "$(dirname "$allocated")" 'standalone target stays under the private run'
+for tool in perl awk; do
+  printf '%s program\n' "$tool" >"$work/disallowed"
+  fge_assert_cmd "FG-000A-PORT-066-$tool" "suite rejects $tool" detect_forbidden_tool "$work/disallowed" suite
+done
 
 fge_assert_eq FG-000A-PORT-019 '' "$forbidden_tools" \
-  'no harness script invokes jq, python, perl or awk'
+  'core stays shell-only and suites declare Python and avoid jq, Perl and awk'
 fge_assert_eq FG-000A-PORT-020 '' "$git_subprocess" \
-  'no harness script shells out to git'
+  'no harness script invokes ambient Git'
 fge_assert_eq FG-000A-PORT-024 yes "$tool_detector_fires" \
   'the forbidden-tool detector fires on a planted jq invocation'
 fge_assert_eq FG-000A-PORT-025 yes "$tool_detector_quiet" \
@@ -614,8 +690,8 @@ fge_assert_eq FG-000A-PORT-027 yes "$git_detector_quiet" \
   'the git detector ignores a git argv that is only digested, never run'
 fge_assert_cmd FG-000A-PORT-021 'the static checks covered a real file set' \
   test "$harness_script_count" -ge 10
-fge_assert_cmd FG-000A-PORT-028 'the tooling sweep covered every harness script but this one' \
-  test "$swept" -eq "$((harness_script_count - 1))"
+fge_assert_cmd FG-000A-PORT-028 'the tooling sweep covered every harness script' \
+  test "$swept" -eq "$harness_script_count"
 fge_assert_eq FG-000A-PORT-029 '' "$uninitialised_state" \
   'every RA_V_* in run_all.sh has an initializer, so set -u cannot abort the runner'
 fge_assert_eq FG-000A-PORT-030 'RA_V_TIMEOUTS ' "$planted_uninit_found" \

@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init release-single-node-profile
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.56
 fge_context evidence_class e2e_release_profile_gate

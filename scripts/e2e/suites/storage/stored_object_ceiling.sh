@@ -10,16 +10,18 @@
 # frankengit-3w73 pairs real trees and blobs across both object formats at
 # smaller selectable bounds so the input fits the native import ceiling.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init storage-stored-object-ceiling
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-ryqh
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'One host, loopback HTTP and local export. The tree and blob twins use 1 and 2 MiB limits. No live tree above 32 MiB, git:// or SSH claim.'
 
 fge_phase setup
@@ -181,7 +183,7 @@ def selected_limit(fg, git, work, env, fmt, kind):
 
 def main() -> int:
     fg, work, summary_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-    git = os.environ.get("GIT_ORACLE_BIN", "git")
+    git_bin = os.environ["GIT_ORACLE_BIN"]
     work.mkdir(parents=True, exist_ok=True)
     home = work / "home"
     home.mkdir(exist_ok=True)
@@ -202,7 +204,7 @@ def main() -> int:
     if os.environ.get("GIT_EXEC_PATH"):
         env["GIT_EXEC_PATH"] = os.environ["GIT_EXEC_PATH"]
     facts = {}
-    record = {"git_version": checked([git, "--version"], env).stdout.strip()}
+    record = {"git_version": checked([git_bin, "--version"], env).stdout.strip()}
 
     node_dir = work / "fg-node"
     checked([fg, "init", str(node_dir), TENANT, REPOSITORY, "sha1"], env)
@@ -218,7 +220,7 @@ def main() -> int:
     )
 
     client = work / "client"
-    checked([git, "init", "-q", "-b", "main", str(client)], env)
+    checked([git_bin, "init", "-q", "-b", "main", str(client)], env)
     line = b"stored object ceiling line %08d\n"
     body = bytearray()
     index = 0
@@ -228,10 +230,10 @@ def main() -> int:
     del body[BLOB_BYTES:]
     (client / "big.bin").write_bytes(body)
     (client / "README.txt").write_text("small\n")
-    checked([git, "-C", str(client), "add", "big.bin", "README.txt"], env)
-    checked([git, "-C", str(client), "commit", "-qm", "one blob over 32 MiB"], env)
-    tip = checked([git, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
-    big = checked([git, "-C", str(client), "rev-parse", "HEAD:big.bin"], env).stdout.strip()
+    checked([git_bin, "-C", str(client), "add", "big.bin", "README.txt"], env)
+    checked([git_bin, "-C", str(client), "commit", "-qm", "one blob over 32 MiB"], env)
+    tip = checked([git_bin, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
+    big = checked([git_bin, "-C", str(client), "rev-parse", "HEAD:big.bin"], env).stdout.strip()
     record.update(tip=tip, big_blob=big, big_blob_bytes=BLOB_BYTES)
 
     # 1. Written under a 64 MiB receive and pack blob ceiling.
@@ -240,7 +242,7 @@ def main() -> int:
         "--receive-max-blob-mib", "64", "--pack-max-blob-mib", "64", "--pack-max-expanded-mib", "256",
     ])
     try:
-        pushed, ms = run([git, "-C", str(client), "push", url, "main"], client_env(env, url, token))
+        pushed, ms = run([git_bin, "-C", str(client), "push", url, "main"], client_env(env, url, token))
         record["push"] = {"exit": pushed.returncode, "ms": ms, "stderr": pushed.stderr[-2000:]}
         facts["push_under_64_mib_ceiling_exits_0"] = pushed.returncode == 0
     finally:
@@ -250,8 +252,8 @@ def main() -> int:
     proc, stop, err_log, url = serve(fg, node_dir, cred_file, "default", work, env, [])
     try:
         client_settings = client_env(env, url, token)
-        listed, ms = run([git, "ls-remote", url], client_settings)
-        cloned, clone_ms = run([git, "clone", "-q", url, str(work / "refused-clone")], client_settings)
+        listed, ms = run([git_bin, "ls-remote", url], client_settings)
+        cloned, clone_ms = run([git_bin, "clone", "-q", url, str(work / "refused-clone")], client_settings)
     finally:
         facts["default_server_drains_0"] = drain(proc, stop) == 0
     operator_log = err_log.read_text()
@@ -282,17 +284,17 @@ def main() -> int:
     ])
     clone = work / "clone"
     try:
-        cloned, clone_ms = run([git, "clone", "-q", url, str(clone)], client_env(env, url, token))
+        cloned, clone_ms = run([git_bin, "clone", "-q", url, str(clone)], client_env(env, url, token))
     finally:
         facts["admitting_server_drains_0"] = drain(proc, stop) == 0
     record["admitting"] = {"clone_exit": cloned.returncode, "clone_ms": clone_ms, "clone_stderr": cloned.stderr[-2000:]}
     facts["admitting_clone_exits_0"] = cloned.returncode == 0
     if cloned.returncode == 0:
-        fsck, _ = run([git, "-C", str(clone), "fsck", "--full", "--strict"], env)
+        fsck, _ = run([git_bin, "-C", str(clone), "fsck", "--full", "--strict"], env)
         facts["admitting_clone_fsck_clean"] = fsck.returncode == 0
         facts["admitting_clone_has_the_tip_and_blob"] = (
-            checked([git, "-C", str(clone), "rev-parse", "HEAD"], env).stdout.strip() == tip
-            and checked([git, "-C", str(clone), "rev-parse", "HEAD:big.bin"], env).stdout.strip() == big
+            checked([git_bin, "-C", str(clone), "rev-parse", "HEAD"], env).stdout.strip() == tip
+            and checked([git_bin, "-C", str(clone), "rev-parse", "HEAD:big.bin"], env).stdout.strip() == big
             and (clone / "big.bin").read_bytes() == bytes(body)
         )
     else:
@@ -302,7 +304,7 @@ def main() -> int:
     for fmt in ("sha1", "sha256"):
         for kind in ("tree", "blob"):
             key = f"{fmt}_{kind}"
-            record[key] = selected_limit(fg, git, work / key, env, fmt, kind)
+            record[key] = selected_limit(fg, git_bin, work / key, env, fmt, kind)
             facts[key] = all(row["ok"] for row in record[key]["cases"])
     summary = {"type": "stored_object_ceiling_summary", "record": record, "facts": facts,
                "all_passed": all(facts.values())}

@@ -15,6 +15,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/security/principal_deprovision.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -24,8 +25,8 @@ fge_init security-principal-deprovision
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.69"
 fge_context evidence_class "e2e_binary_principal_deprovision"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Single-node loopback fg principal CLI, fg serve-http (--repositories-file + --identity-storage-root), and fg serve-ssh (--canonical-deploy-keys + --deploy-keys-file) with real stock git and OpenSSH on one Linux host. Verifies canonical 1:1 external-subject link table, single-operation deprovision fan-out across every credential & membership kind (including planted orphan canonical and file-only credentials), immediate refusal on the very next HTTP/SSH/agent request paired with an unaffected control principal, idempotent receipt replay, typed containment failure on unwritable derived file, and membership-only reactivation. External SCIM/OIDC/SAML sidecars belong to frankengit-epic-zy8q.63 and frankengit-epic-zy8q.64."
 
 fge_phase setup
@@ -38,13 +39,13 @@ fge_assert_cmd PD-003 "git is available for stock git ls-remote over HTTP and SS
   command -v git
 fge_assert_cmd PD-004 "ssh and ssh-keygen are available for OpenSSH verification" \
   bash -c 'command -v ssh >/dev/null && command -v ssh-keygen >/dev/null'
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir security-principal-deprovision)"
 PROBES_NDJSON="$WORK/probes.ndjson"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 fge_phase action
 set +e

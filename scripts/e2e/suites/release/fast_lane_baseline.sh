@@ -11,6 +11,8 @@ FLB_REPO=$(cd "$FLB_DIR/../../../.." && pwd)
 . "${FGE_LIB:-$FLB_REPO/scripts/e2e/lib.sh}"
 
 fge_init release-fast-lane-baseline
+fge_context helper_runtime python3
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.82
 fge_context checker fgit-registry-check
@@ -25,7 +27,7 @@ flb_resolve_tool() {
   local pkg=$2
   local bin=$3
   local env_val="${!env_var:-}"
-  local target_dir="${CARGO_TARGET_DIR:-$FLB_REPO/target}"
+  local target_dir="${CARGO_TARGET_DIR}"
   local fg_dir=""
   if [[ -n "${FG_BIN:-}" ]]; then
     fg_dir=$(dirname "$FG_BIN")

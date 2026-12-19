@@ -29,6 +29,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/storage/account_close_retention.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -38,8 +39,8 @@ fge_init storage-account-close-retention
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.40"
 fge_context evidence_class "e2e_binary_account_close_retention"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Single-host loopback verification using real prebuilt fg binary, real fg serve-http, and real stock git. Verifies canonical account lifecycle states (active, read_only, closing, deleted), write refusals paired with read/clone/UI/export, canonical close notice without outbound calls, deletion-date enforcement, authenticated retention purge, paginated fg gc --apply, regenerated credential files, and raw byte scan confirming marker_hits == 0. Generated edge KV pages and encrypted backups remain outside fg and are explicitly cited in the deletion receipt."
 
 fge_phase setup
@@ -50,14 +51,14 @@ fge_assert_cmd ACR-002 "node is available for E2E orchestration and HTTP checks"
   command -v node
 fge_assert_cmd ACR-003 "git is available for real push and clone checks" \
   command -v git
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir storage-account-close-retention)"
 chmod 0700 "$WORK"
 NDJSON_LOG="$FGE_ARTIFACT_DIR/account_close.ndjson"
 SUMMARY_JSON="$FGE_ARTIFACT_DIR/summary.json"
 DRIVER_LOG="$FGE_ARTIFACT_DIR/driver.log"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 fge_phase action
 set +e

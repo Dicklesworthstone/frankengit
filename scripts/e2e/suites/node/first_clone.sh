@@ -22,8 +22,7 @@
 #     fresh serve still produces a byte-identical clone.
 #   - The empty-repository genesis lane keeps working (regression twin).
 #
-# CLIENT PROVENANCE: plain `git` is the ordinary client whose compatibility
-# FG-028b claims; this is not the pinned differential oracle lane.
+# The stock client and the node share only the sandbox's loopback interface.
 #
 # PROTOCOL: the assertions above pin v1 explicitly so that a v2 regression can
 # never be mistaken for a v1 one, and CLONE-013/014 then clone the same node
@@ -33,6 +32,10 @@
 # serving is a separate bead" -- described a boundary that no longer exists.
 # Pinning v1 is now a deliberate control, not a limitation.
 set -euo pipefail
+if [[ ! -x ${FG_BIN:-} ]]; then
+  printf 'FG_BIN must name a prebuilt executable\n' >&2
+fi
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
@@ -59,9 +62,9 @@ SRC="$WORK/src"
 
 # Deterministic fixture: three commits, nested dirs, twin branch + lightweight
 # tag sharing main's tip, annotated tag on main~1.
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email first-clone@invalid.example
-git -C "$SRC" config user.name 'FG-028B fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email first-clone@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'FG-028B fixture'
 for i in 1 2 3; do
   mkdir -p "$SRC/dir$i"
   seq 1 $((i * 64)) > "$SRC/dir$i/file$i.txt"
@@ -73,12 +76,12 @@ for i in 1 2 3; do
     seq 1 300000 > "$SRC/dir$i/large-transport.txt"
   fi
   printf 'rev %s\n' "$i" > "$SRC/root.txt"
-  git -C "$SRC" add -A
-  git -C "$SRC" commit -qm "commit $i"
+  "$GIT_ORACLE_BIN" -C "$SRC" add -A
+  "$GIT_ORACLE_BIN" -C "$SRC" commit -qm "commit $i"
 done
-git -C "$SRC" branch twin main
-git -C "$SRC" tag light main
-git -C "$SRC" tag -a v1.0 -m 'annotated' main~1
+"$GIT_ORACLE_BIN" -C "$SRC" branch twin main
+"$GIT_ORACLE_BIN" -C "$SRC" tag light main
+"$GIT_ORACLE_BIN" -C "$SRC" tag -a v1.0 -m 'annotated' main~1
 
 STORAGE="$WORK/storage"
 INIT_RC=0
@@ -117,20 +120,20 @@ fge_assert_cmd FG-028B-CLONE-005 'a serve session is listening' test -n "$CLONE_
 
 CLONE_RC=0
 CLONE="$WORK/clone"
-GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
   "git://127.0.0.1:$CLONE_PORT/$REPOID.git" "$CLONE" >"$WORK/clone.out" 2>&1 || CLONE_RC=$?
 fge_reap "$CLONE_NAME"
 fge_assert_eq FG-028B-CLONE-006 0 "$CLONE_RC" 'a real git clone exits zero'
 fge_assert_file FG-028B-CLONE-007 "$CLONE/.git/HEAD" 'the clone materialized a repository'
 
 FSCK_RC=0
-fge_capture first-fsck git -C "$CLONE" fsck --strict || FSCK_RC=$?
+fge_capture first-fsck "$GIT_ORACLE_BIN" -C "$CLONE" fsck --strict || FSCK_RC=$?
 fge_assert_eq FG-028B-CLONE-008 0 "$FSCK_RC" 'every transferred object passes strict fsck'
 
 CHECKOUT_RC=0
 # `-B` (not `-b`): the node now advertises symref=HEAD:refs/heads/main, so the
 # clone already created local main; `-b` would fail with "already exists" (128).
-fge_capture first-checkout git -C "$CLONE" checkout -q -B main origin/main || CHECKOUT_RC=$?
+fge_capture first-checkout "$GIT_ORACLE_BIN" -C "$CLONE" checkout -q -B main origin/main || CHECKOUT_RC=$?
 fge_assert_eq FG-028B-CLONE-009 0 "$CHECKOUT_RC" 'main checks out from the transferred refs'
 
 DIFF_RC=0
@@ -138,8 +141,8 @@ fge_capture first-diff diff -r --exclude=.git "$SRC" "$CLONE" || DIFF_RC=$?
 # Every advertised tip identity must arrive exactly: compared as sorted OID
 # sets over BOTH ref universes, which covers branches, the twin, and both tag
 # kinds without depending on remote-tracking name mapping.
-git -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids.txt"
-git -C "$CLONE" show-ref --hash | sort -u >"$WORK/clone-oids.txt"
+"$GIT_ORACLE_BIN" -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids.txt"
+"$GIT_ORACLE_BIN" -C "$CLONE" show-ref --hash | sort -u >"$WORK/clone-oids.txt"
 OID_SRC=$(cat "$WORK/src-oids.txt")
 OID_CLONE=$(cat "$WORK/clone-oids.txt")
 fge_assert_eq FG-028B-CLONE-011 "$OID_SRC" "$OID_CLONE" 'advertised ref tip identities transferred exactly'
@@ -159,7 +162,7 @@ V2_RC=9
 V2_CLONE="$WORK/clone-v2"
 if [ "$SERVE_STATE" = ok ]; then
   V2_RC=0
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=2 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=2 clone \
     "git://127.0.0.1:$V2_PORT/$REPOID.git" "$V2_CLONE" \
     >"$WORK/clone-v2.out" 2>&1 || V2_RC=$?
 fi
@@ -171,7 +174,7 @@ fge_assert_eq FG-028B-CLONE-018 0 "$V2_RC" \
 # a v2-only ref-selection defect would show up exactly here.
 V2_OIDS=''
 if [ -d "$V2_CLONE/.git" ]; then
-  V2_OIDS=$(git -C "$V2_CLONE" show-ref --hash | sort -u)
+  V2_OIDS=$("$GIT_ORACLE_BIN" -C "$V2_CLONE" show-ref --hash | sort -u)
 fi
 fge_assert_eq FG-028B-CLONE-019 "$OID_SRC" "$V2_OIDS" \
   'protocol v2 transfers the same advertised ref tip identities as v1'
@@ -185,7 +188,7 @@ KILL_NAME="serve-k$KILL_PORT"
 START_SERVE "$KILL_NAME" "$STORAGE" "$KILL_PORT"
 if [ "$SERVE_STATE" = ok ]; then
   VICTIM="$WORK/victim"
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$KILL_PORT/$REPOID.git" "$VICTIM" >"$WORK/victim.out" 2>&1 &
   VPID=$!
   sleep 0.4
@@ -203,7 +206,7 @@ START_SERVE "$RETRY_NAME" "$STORAGE" "$RETRY_PORT"
 RETRY_RC=9
 if [ "$SERVE_STATE" = ok ]; then
   rm -rf "$WORK/retry"
-  if GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  if GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$RETRY_PORT/$REPOID.git" "$WORK/retry" >"$WORK/retry.out" 2>&1; then
     RETRY_RC=0
   else
@@ -214,7 +217,7 @@ fge_reap "$RETRY_NAME"
 fge_assert_eq FG-028B-CLONE-013 0 "$RETRY_RC" 'node still serves completely after an aborted session'
 CO2_RC=0
 # Same `-B` rationale as FG-028B-CLONE-009 above.
-fge_capture retry-checkout git -C "$WORK/retry" checkout -q -B main origin/main || CO2_RC=$?
+fge_capture retry-checkout "$GIT_ORACLE_BIN" -C "$WORK/retry" checkout -q -B main origin/main || CO2_RC=$?
 fge_assert_eq FG-028B-CLONE-017 0 "$CO2_RC" 'post-abort clone checks main out from transferred refs'
 DIFF2_RC=0
 fge_capture retry-diff diff -r --exclude=.git "$SRC" "$WORK/retry" || DIFF2_RC=$?
@@ -231,7 +234,7 @@ START_SERVE "$EMPTY_NAME" "$EMPTY_STORE" "$EMPTY_PORT"
 EMPTY_RC=9
 if [ "$SERVE_STATE" = ok ]; then
   rm -rf "$WORK/empty-clone"
-  if GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  if GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$EMPTY_PORT/$REPOID.git" "$WORK/empty-clone" >"$WORK/empty-clone.out" 2>&1; then
     EMPTY_RC=0
   else

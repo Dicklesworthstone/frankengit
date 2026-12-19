@@ -29,6 +29,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init sha256-repo-roundtrip
+fge_cargo_target
 fge_kind e2e-binary
 
 TENANT=11111111111111111111111111111111
@@ -49,7 +50,7 @@ if [ -n "${FG_BIN:-}" ]; then
 else
   BUILD_RC=0
   fge_run sha256-repo-roundtrip-build-fg \
-    env RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="$BUILD_TARGET" \
+    env CARGO_TARGET_DIR="$BUILD_TARGET" \
     cargo build --locked -p fgit-cli \
     || BUILD_RC=$?
   fge_assert_eq FG-058-SHA256-001 0 "$BUILD_RC" \
@@ -111,9 +112,21 @@ done
 fge_assert_cmd FG-058-SHA256-010 'a separate fg serve process is listening for the SHA-256 repository' \
   test -n "$SHA256_SERVE_PORT"
 
+ORACLE="$E2E_ROOT/oracle/oracle.sh"
+ORACLE_PIN=git-2.54.0
+
+VERIFY_RC=0
+"$ORACLE" verify "$ORACLE_PIN" || VERIFY_RC=$?
+fge_assert_eq FG-058-SHA256-013 0 "$VERIFY_RC" \
+  'the pinned oracle git is built and its source and binary digests match'
+
+if (( VERIFY_RC != 0 )); then exit "$VERIFY_RC"; fi
+RUN_DIR=$("$ORACLE" create-run "$ORACLE_PIN" sha256differential)
+fge_assert_cmd FG-058-SHA256-014 'the oracle run directory exists' test -d "$RUN_DIR/work"
+
 SHA256_SERVE_RC=0
-GIT_TERMINAL_PROMPT=0 GIT_TRACE_PACKET=1 git -c protocol.version=1 ls-remote \
-  "git://127.0.0.1:$SHA256_SERVE_PORT/$REPOID.git" >"$WORK/sha256-ls-remote.out" 2>"$WORK/sha256-packet-trace.out" \
+"$ORACLE" ls-remote-trace-loopback "$ORACLE_PIN" "$RUN_DIR" \
+  "127.0.0.1:$SHA256_SERVE_PORT" "/$REPOID.git" >"$WORK/sha256-ls-remote.out" 2>"$WORK/sha256-packet-trace.out" \
   || SHA256_SERVE_RC=$?
 [ -z "$SHA256_SERVE_NAME" ] || fge_reap "$SHA256_SERVE_NAME"
 fge_assert_eq FG-058-SHA256-011 0 "$SHA256_SERVE_RC" 'git reaches the separate-process SHA-256 serve endpoint'
@@ -123,28 +136,13 @@ fge_assert_cmd FG-058-SHA256-012 'the served protocol advertises SHA-256 from ca
 # ---------------------------------------------------------------------------
 # Acceptance line 4: the clone/fetch DIFFERENTIAL against the pinned oracle.
 #
-# Distinct from the check above, which uses the ordinary `git` on PATH as the
-# client whose compatibility this bead claims. This block instead drives the
-# pinned, sandboxed oracle binary (AGENTS.md 3.1) and performs a real clone, so
-# what is pinned here is that a pinned upstream Git can materialize a working
-# repository from our SHA-256 wire output -- not merely that some client reads
-# the advertisement.
+# The trace above checks the advertisement. Cloning with the same pinned
+# client also checks that the transferred objects form a working repository.
 #
 # The fixture is built BY the pinned binary rather than by system git, and that
 # is forced rather than stylistic: D3 forbids inventing cross-format mappings,
 # so importing a SHA-256 repository requires a source that already IS one.
 # ---------------------------------------------------------------------------
-
-ORACLE="$E2E_ROOT/oracle/oracle.sh"
-ORACLE_PIN=git-2.54.0
-
-VERIFY_RC=0
-"$ORACLE" verify "$ORACLE_PIN" >/dev/null 2>&1 || VERIFY_RC=$?
-fge_assert_eq FG-058-SHA256-013 0 "$VERIFY_RC" \
-  'the pinned oracle git is built and its source and binary digests match'
-
-RUN_DIR=$("$ORACLE" create-run "$ORACLE_PIN" sha256differential)
-fge_assert_cmd FG-058-SHA256-014 'the oracle run directory exists' test -d "$RUN_DIR/work"
 
 "$ORACLE" run "$ORACLE_PIN" "$RUN_DIR" . -- init --object-format=sha256 -b main fixture \
   >/dev/null 2>&1

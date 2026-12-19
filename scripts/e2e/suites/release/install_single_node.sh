@@ -10,6 +10,7 @@
 # fields (sha, artifact_sha256, target, step, elapsed_ms, doctor_check, status,
 # outcome, refusal_cause).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 export GIT_TERMINAL_PROMPT=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,24 +19,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 source "${REPO_ROOT}/scripts/e2e/lib.sh"
 
 fge_init release-install-single-node
+fge_context helper_runtime python3
 fge_kind e2e-binary
 
 FG_BIN="${FG_BIN:-}"
-if [[ -z "$FG_BIN" ]]; then
-  for candidate in \
-    "${CARGO_TARGET_DIR:-}/debug/fg" \
-    "${REPO_ROOT}/target/debug/fg"
-  do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-      FG_BIN="$candidate"
-      break
-    fi
-  done
-fi
-
-GIT_VERSION="$(git --version 2>/dev/null || echo unavailable)"
+GIT_VERSION="$("$GIT_ORACLE_BIN" --version 2>/dev/null || echo unavailable)"
 SYSTEMD_ANALYZE_VERSION="$(systemd-analyze --version 2>/dev/null | head -n 1 || echo unavailable)"
-HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+HEAD_SHA="$(fge__git_revision "$REPO_ROOT")"
 ARCH_NAME="$(uname -m)"
 TARGET_ALIAS="linux/amd64"
 FG_ASSET="fg-linux-amd64"
@@ -59,7 +49,7 @@ fge_assert_cmd PKG-001 "FG_BIN names an executable prebuilt fg binary" \
 fge_assert_cmd PKG-002 "stock git is available" command -v git
 fge_assert_cmd PKG-003 "systemd-analyze is available" command -v systemd-analyze
 
-FG_SHA256="$(sha256sum "$FG_BIN" | awk '{print $1}')"
+FG_SHA256="$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 fge_context binary_sha256 "$FG_SHA256"
 
 WORK_ROOT="$(fge_tempdir release-install-single-node)"
@@ -328,21 +318,21 @@ done
 
 CLIENT_WORK="${WORK_ROOT}/client-push"
 mkdir -p "$CLIENT_WORK"
-git -C "$CLIENT_WORK" init -q -b main
-git -C "$CLIENT_WORK" config user.name "SingleNodeOperator"
-git -C "$CLIENT_WORK" config user.email "operator@example.test"
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" init -q -b main
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" config user.name "SingleNodeOperator"
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" config user.email "operator@example.test"
 printf 'frankengit single-node live push\n' > "${CLIENT_WORK}/README.md"
-git -C "$CLIENT_WORK" add README.md
-git -C "$CLIENT_WORK" commit -q -m "initial single-node push"
-PUSHED_OID="$(git -C "$CLIENT_WORK" rev-parse HEAD)"
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" add README.md
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" commit -q -m "initial single-node push"
+PUSHED_OID="$("$GIT_ORACLE_BIN" -C "$CLIENT_WORK" rev-parse HEAD)"
 
-git -C "$CLIENT_WORK" -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" \
+"$GIT_ORACLE_BIN" -C "$CLIENT_WORK" -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" \
   push -q "$SRV1_URL" main:refs/heads/main
 
 CLONE_DIR="${WORK_ROOT}/client-clone"
-git -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" \
+"$GIT_ORACLE_BIN" -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" \
   clone -q "$SRV1_URL" "$CLONE_DIR"
-CLONED_OID="$(git -C "$CLONE_DIR" rev-parse HEAD)"
+CLONED_OID="$("$GIT_ORACLE_BIN" -C "$CLONE_DIR" rev-parse HEAD)"
 
 "${REPO_ROOT}/ops/packaging/single-node/frankengit-http-stop.sh" "$STOP1" "$SRV1_PID"
 wait "$SRV1_PID"
@@ -389,7 +379,7 @@ for ln in open(sys.argv[1]):
 done
 [[ "$SRV3_URL" == */default/initial.git ]] || SRV3_URL="${SRV3_URL%/}/default/initial.git"
 
-LS_OUT="$(git -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" ls-remote "$SRV3_URL" refs/heads/main)"
+LS_OUT="$("$GIT_ORACLE_BIN" -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" ls-remote "$SRV3_URL" refs/heads/main)"
 RESTART_OID="${LS_OUT%%[[:space:]]*}"
 
 "${REPO_ROOT}/ops/packaging/single-node/frankengit-http-stop.sh" "$STOP3" "$SRV3_PID"
@@ -446,7 +436,7 @@ for ln in open(sys.argv[1]):
   sleep 0.1
 done
 [[ "$SRV4_URL" == */default/initial.git ]] || SRV4_URL="${SRV4_URL%/}/default/initial.git"
-LS_RESTORED="$(git -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" ls-remote "$SRV4_URL" refs/heads/main)"
+LS_RESTORED="$("$GIT_ORACLE_BIN" -c "http.extraHeader=Authorization: Bearer ${OPERATOR_TOKEN}" ls-remote "$SRV4_URL" refs/heads/main)"
 RESTORE_REF_OID="${LS_RESTORED%%[[:space:]]*}"
 "${REPO_ROOT}/ops/packaging/single-node/frankengit-http-stop.sh" "$STOP4" "$SRV4_PID"
 wait "$SRV4_PID"

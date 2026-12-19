@@ -12,12 +12,14 @@
 # this suite checks stock-client compatibility, not hits or performance.
 # FG_BIN must name an already-built binary. No build is performed here.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init received-pack-reuse
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-1tl9
 fge_context evidence_class e2e_binary_stock_client
@@ -29,7 +31,7 @@ FG_BIN="${FG_BIN:-}"
 for tool in git ssh ssh-keygen python3 timeout; do
   command -v "$tool" >/dev/null || fge_die "required stock-client tool is missing: $tool"
 done
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context ssh_version "$(ssh -V 2>&1)"
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 WORK="$(fge_tempdir received-pack-reuse)"

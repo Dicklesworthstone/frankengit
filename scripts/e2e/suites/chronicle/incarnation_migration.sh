@@ -13,6 +13,7 @@ IM_REPO=$(cd "$IM_DIR/../../../.." && pwd)
 . "$IM_REPO/scripts/e2e/lib.sh"
 
 fge_init fg059-incarnation-migration
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg059-incarnations-migration-v6f
 fge_context crate fgit-chronicle
@@ -28,7 +29,7 @@ fge_assert_file FG-059-E2E-002 "$IM_REPO/crates/fgit-chronicle/tests/incarnation
 
 fge_phase action
 fge_run fg059-incarnation-migration-tests \
-  env RCH_CARGO_WRAPPER_BYPASS=1 cargo test --locked -p fgit-chronicle --test incarnation_migration || true
+  env cargo test --locked -p fgit-chronicle --test incarnation_migration || true
 im_exit=$FGE_LAST_EXIT
 
 fge_phase assert

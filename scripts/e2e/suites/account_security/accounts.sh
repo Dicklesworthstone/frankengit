@@ -26,6 +26,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/account_security/accounts.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -36,7 +37,7 @@ fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.26"
 fge_context evidence_class "e2e_binary_accounts_principals"
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-node loopback fg account CLI, fg serve-http (--canonical-credentials), and fg serve-ssh (--canonical-deploy-keys) on one Linux host with stock git and OpenSSH. Hosted product-plane channel intents (zy8q.68), private repository visibility (zy8q.28), and external IdP OIDC/SAML sign-in (zy8q.63) are out of scope."
 
 fge_phase setup
@@ -49,9 +50,9 @@ fge_assert_cmd ACCT-003 "git is available for real Smart HTTP and SSH push/clone
   command -v git
 fge_assert_cmd ACCT-004 "ssh and ssh-keygen are available for real OpenSSH tests" \
   bash -c 'command -v ssh >/dev/null && command -v ssh-keygen >/dev/null'
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT" | cut -c1-12)"
 WORK="$(fge_tempdir account_security-accounts)"
 SUMMARY_JSON="$WORK/summary.json"
 SECRETS_FILE="$WORK/secrets.txt"

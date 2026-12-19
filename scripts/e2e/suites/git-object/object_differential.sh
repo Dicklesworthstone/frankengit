@@ -79,7 +79,7 @@ run_algorithm() {
     "the ${algorithm} corpus receipt declares a positive denominator"
 
   fge_capture "${algorithm}-differential" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     "FGIT_OBJECT_DIFFERENTIAL_CORPUS=${corpus_directory}" \
     "FGIT_OBJECT_DIFFERENTIAL_ARTIFACT_DIR=${finding_root}" \
     cargo test --locked -p fgit-git-object --test differential_oracle -- --ignored || \
@@ -106,6 +106,7 @@ run_algorithm() {
 }
 
 fge_init fg015b-object-differential
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg015b-object-differential-nsf
 fge_context evidence_class E3

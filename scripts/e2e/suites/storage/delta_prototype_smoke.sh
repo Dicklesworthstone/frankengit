@@ -20,6 +20,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init storage-delta-prototype-smoke
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-epic-zy8q.50"
 fge_context evidence_class "benchmark_delta_prototype_smoke"
@@ -40,8 +41,8 @@ fge_assert_cmd DPROTO-001 "FG_BIN names an executable prebuilt fg binary" \
 fge_assert_cmd DPROTO-002 "FG_BENCH_BIN names an executable prebuilt fgit-benchmark binary" \
   test -n "$FG_BENCH_BIN" -a -x "$FG_BENCH_BIN"
 
-fge_context fg_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
-fge_context bench_sha256 "$(sha256sum "$FG_BENCH_BIN" | awk '{print $1}')"
+fge_context fg_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
+fge_context bench_sha256 "$(sha256sum "$FG_BENCH_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir storage-delta-prototype-smoke)"
 MIRROR_ROOT="${DELTA_PROTO_MIRROR_ROOT:-$WORK/mirrors}"

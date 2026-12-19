@@ -27,19 +27,32 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init fg093c-projection-substrate
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 constellation_version() {
   local pkg=$1
-  awk -F'\t' -v p="$pkg" '$1 == p { print $3; exit }' "$REPOSITORY_ROOT/constellation.lock"
+  local line
+  while IFS= read -r line; do
+    if [[ ${line%$'\t'*} == "$pkg" ]]; then
+      cut -f3 <<< "$line"
+      return
+    fi
+  done < "$REPOSITORY_ROOT/constellation.lock"
 }
 
 constellation_features() {
   local pkg=$1
-  awk -F'\t' -v p="$pkg" '$1 == p { print $6; exit }' "$REPOSITORY_ROOT/constellation.lock"
+  local line
+  while IFS= read -r line; do
+    if [[ ${line%$'\t'*} == "$pkg" ]]; then
+      cut -f6 <<< "$line"
+      return
+    fi
+  done < "$REPOSITORY_ROOT/constellation.lock"
 }
 
-TOOLCHAIN_CHANNEL="$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' "$REPOSITORY_ROOT/rust-toolchain.toml")"
+TOOLCHAIN_CHANNEL="$(sed -n '/^channel[[:space:]]*=/{s/^[^"]*"//;s/".*//;p;q;}' "$REPOSITORY_ROOT/rust-toolchain.toml")"
 SQLMODEL_CORE_VER="$(constellation_version sqlmodel-core)"
 SQLMODEL_FSQLITE_VER="$(constellation_version sqlmodel-frankensqlite)"
 FSQLITE_VER="$(constellation_version fsqlite)"
@@ -47,7 +60,7 @@ FSQLITE_FEATS="$(constellation_features fsqlite)"
 ASUPERSYNC_VER="$(constellation_version asupersync)"
 CONSTELLATION_DIGEST="$(fge_digest_file "$REPOSITORY_ROOT/constellation.lock")"
 CARGO_LOCK_DIGEST="$(fge_digest_file "$REPOSITORY_ROOT/Cargo.lock")"
-SOURCE_COMMIT="$(git -C "$REPOSITORY_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
+SOURCE_COMMIT="$(fge__git_revision "$REPOSITORY_ROOT")"
 
 fge_context bead frankengit-fg093c-projection-evidence-5qky
 fge_context suite projection-substrate
@@ -67,7 +80,6 @@ fge_context schedules 'genesis_1x,chunked_11x,checkpoint_23_overlap_suffix,schem
 fge_context replay_command 'bash scripts/e2e/projection_substrate.sh'
 fge_context non_claim 'Verifies local file-backed FrankenSQLite projection substrate determinism, watermark isolation, bounded 4r/1w matrix, zero-leak close, and planted-defect detection on this host target; does not claim multi-host replication or non-Linux FD inspection.'
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPOSITORY_ROOT/target}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
 read_captured_output() {

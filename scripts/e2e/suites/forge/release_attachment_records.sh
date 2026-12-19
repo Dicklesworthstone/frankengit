@@ -46,7 +46,7 @@ fge_assert_cmd RELATT-002 "node is available as HTTP client/verification driver"
   command -v node
 fge_assert_cmd RELATT-003 "git is available to seed standard Git tags in a fixture repository" \
   command -v git
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir forge-release-attachment-records)"
 SUMMARY_JSON="$WORK/summary.json"

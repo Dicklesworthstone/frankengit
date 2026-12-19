@@ -111,7 +111,7 @@ main() {
     'pinned Git strict fsck accepts the bare epoch-zero timestamp commit'
   fge_artifact "${run_directory}/transcripts/epoch-zero-fsck/receipt.tsv" object-fuzz-oracle-receipt
 
-  fge_capture deterministic-object-fuzz env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture deterministic-object-fuzz env \
     cargo test --locked -p fgit-git-object --test adversarial_refusal -- --nocapture || fuzz_exit=$?
   fge_assert_exit 'FG-015C-E2E-012' 0 "${fuzz_exit}" \
     'the bounded deterministic parser campaign completes without a panic'
@@ -125,6 +125,7 @@ main() {
 }
 
 fge_init fg015c-object-fuzz-smoke
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg015c-object-fuzz-4zf
 fge_context oracle_pin "${PIN_ID}"

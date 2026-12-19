@@ -21,6 +21,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/forge/account_export_reimport.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -30,8 +31,8 @@ fge_init forge-account-export-reimport
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.41"
 fge_context evidence_class "e2e_binary_account_export_reimport"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Single-host loopback verification using real prebuilt fg binary, real fg serve-http (including read-only serving without --allow-receive), real stock git, and real Node archive/migrate oracle scripts. Verifies Git bundles, issue archive v2 (with milestones), PR archive (with reviews and comments), discussion archive, and release/attachment sidecar plus custody payloads via fresh-node re-import. Does not claim multi-region replication, cryptographic remote signatures, or hardware power-loss durability."
 
 fge_phase setup
@@ -42,14 +43,14 @@ fge_assert_cmd AE-002 "node is available for E2E orchestration and archive/migra
   command -v node
 fge_assert_cmd AE-003 "git is available for real push, bundle verify, and clone checks" \
   command -v git
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir forge-account-export-reimport)"
 chmod 0700 "$WORK"
 NDJSON_LOG="$FGE_ARTIFACT_DIR/account_export.ndjson"
 SUMMARY_JSON="$FGE_ARTIFACT_DIR/summary.json"
 DRIVER_LOG="$FGE_ARTIFACT_DIR/driver.log"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 fge_phase action
 set +e

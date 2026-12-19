@@ -35,7 +35,6 @@ main() {
   fge_obligation_open "$CAMPAIGN_RUN_OBLIGATION" RunnerSlot
   fge_capture obligation-quiescence-campaign \
     env \
-      "RCH_CARGO_WRAPPER_BYPASS=1" \
       "FGIT_OBLIGATION_CAMPAIGN_ARTIFACT_DIR=$artifacts" \
       "FGIT_OBLIGATION_CAMPAIGN_SEED=0x$seed" \
       cargo test --locked -p fgit-lab --test "$TEST_NAME" -- --nocapture || campaign_exit=$?
@@ -91,6 +90,7 @@ main() {
 }
 
 fge_init fg012b-obligation-quiescence
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg012b-quiescence-oracle-jp5
 main

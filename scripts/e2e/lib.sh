@@ -381,6 +381,7 @@ FGE_LOG_FD=''
 FGE_STATE_DIR=''
 FGE_ARTIFACT_DIR=''
 FGE_REPO_ROOT=''
+FGE_DISCARD_INTERRUPTED_SCRATCH=0
 FGE_DIGEST_TOOL=''
 FGE_TIME_RES='s'
 FGE_TIMEOUT_IMPL='bash'
@@ -1171,6 +1172,13 @@ fge__build_replay() {
   out+=" FGE_FAILPOINT=$FGE__Q"
   fge__quote_v "${FGE_ATTEMPT:-1}"
   out+=" FGE_ATTEMPT=$FGE__Q"
+  local name
+  for name in FG_BIN FGIT_ORACLE_ROOT CARGO_TARGET_DIR; do
+    if [[ -n ${!name:-} ]]; then
+      fge__quote_v "${!name}"
+      out+=" $name=$FGE__Q"
+    fi
+  done
   fge__quote_v "$FGE_SCRIPT"
   out+=" $FGE__Q"
   FGE_REPLAY_CMD=$out
@@ -1668,6 +1676,12 @@ fge_init() {
     FGE_TICK_KIND=sleep
   fi
 
+  if [[ -n ${FGE_ORACLE_SHA256:-} && -f /run/fgit-oracle/receipt.tsv ]]; then
+    fge_context git_oracle_sha256 "$FGE_ORACLE_SHA256"
+    if [[ -x ${FG_BIN:-} ]]; then
+      fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
+    fi
+  fi
   fge__build_env_json
   FGE_INITIALIZED=1
 
@@ -1695,6 +1709,21 @@ fge_phase() {
 fge_context() {
   FGE_CONTEXT_FIELDS[${1-}]=${2-}
   return 0
+}
+
+# Suites inherit the caller's offload policy. A standalone suite gets a
+# private target owned by this run, with the usual evidence retention rules.
+fge_cargo_target() {
+  if [[ -z ${CARGO_TARGET_DIR:-} ]]; then
+    CARGO_TARGET_DIR=$(fge_tempdir cargo-target) || fge_die 'cannot allocate a private Cargo target'
+  fi
+  mkdir -p -- "$CARGO_TARGET_DIR" || fge_die 'cannot create Cargo target directory'
+  CARGO_TARGET_DIR=$(cd -- "$CARGO_TARGET_DIR" && pwd -P) || fge_die 'cannot resolve Cargo target directory'
+  if [[ $CARGO_TARGET_DIR -ef $FGE_REPO_ROOT/target ]]; then
+    printf 'CARGO_TARGET_DIR must be private to the caller or suite\n' >&2
+    exit 1
+  fi
+  export CARGO_TARGET_DIR
 }
 
 # What kind of evidence this script produces, from a closed set. It rides on
@@ -2646,6 +2675,11 @@ fge__on_exit() {
   # assertion set FGE_FAILED. Its evidence must survive too.
   local d keep=0
   [ "$status" = pass ] || keep=1
+  # The portability probe only creates disposable fixtures. Its interrupted
+  # run keeps the log and all registered evidence, just as a success does.
+  if [[ ${FGE_DISCARD_INTERRUPTED_SCRATCH:-0} == 1 && ( $incoming == 130 || $incoming == 143 ) ]]; then
+    keep=0
+  fi
   [ -n "${FGE_KEEP_TEMP:-}" ] && keep=1
   if [ "$keep" -eq 0 ]; then
     for d in "${FGE_TEMPDIRS[@]+"${FGE_TEMPDIRS[@]}"}"; do

@@ -19,13 +19,13 @@ DSR_REPO=$(cd "$DSR_DIR/../../../.." && pwd)
 . "$DSR_REPO/scripts/e2e/lib.sh"
 
 fge_init fg035b-dsr-release-contract
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg035b-dsr-evidence-c6l
 fge_context crate fgit-release
 fge_context campaign asset_contract_resume_and_manifest_withholding
 fge_context non_claim 'no external target executor, publication, or TOCTOU-resistant filesystem containment claim'
 
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 readonly DSR_TEST="$DSR_REPO/crates/fgit-release/tests/release_attempt_runner.rs"
 readonly DSR_SOURCE_KEY_TEST="$DSR_REPO/crates/fgit-release/tests/source_and_key_boundary.rs"

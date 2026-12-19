@@ -19,32 +19,24 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/cross_tenant_timing.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=lib.sh
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init cross_tenant_timing
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-fg071-cross-tenant-oracle-nrpg"
 fge_context invariant "INV-017"
 fge_context proof_class "statistical"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
-fge_context git_version "$(git --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Bounded single-host loopback statistical timing campaign for the recorded hardware, topology, load, sample window, estimator, thresholds, power, Holm-Bonferroni correction, and seed. A null result means only 'not detected above threshold in this campaign' and does not establish electromagnetic, global scheduler, co-resident microarchitectural, Internet-scale, or future-hardware timing noninterference."
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
-if [ -z "$FG_BIN" ]; then
-  for cand in \
-    "$REPO_ROOT/target/debug/fg" \
-    "$REPO_ROOT/target/release/fg"; do
-    if [ -x "$cand" ]; then
-      FG_BIN="$cand"
-      break
-    fi
-  done
-fi
 
 fge_assert_cmd FG071-T-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"

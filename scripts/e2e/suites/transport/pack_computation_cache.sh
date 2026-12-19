@@ -16,12 +16,14 @@
 #   GRVL_SOAK_CACHE_MIB      Listener-wide --pack-cache-mib during RSS soak (default: 8)
 #   GRVL_SOAK_WORKERS        Concurrent stock-git clone workers during soak (default: 4)
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init pack-computation-cache
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-grvl
 fge_context evidence_class e2e_binary_stock_client
@@ -44,7 +46,7 @@ GRVL_SOAK_CLONES="${GRVL_SOAK_CLONES:-40}"
 GRVL_SOAK_CACHE_MIB="${GRVL_SOAK_CACHE_MIB:-8}"
 GRVL_SOAK_WORKERS="${GRVL_SOAK_WORKERS:-4}"
 
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 fge_context random_mib "$GRVL_RANDOM_MIB"
 fge_context perf_rounds "$GRVL_PERF_ROUNDS"

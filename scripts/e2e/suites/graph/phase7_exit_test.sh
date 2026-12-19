@@ -40,6 +40,7 @@
 # Bead: frankengit-root-doctrine-x2mv.4.64.
 # Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
@@ -50,7 +51,7 @@ fge_init phase7-exit-test
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.64
 fge_context evidence_class "e2e_binary_phase7_exit_dogfood"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-node real-binary dogfood Phase 7 exit campaign over real Rust source files from this repository (crates/fgit-graph/src/) proving reproducible, generation-pinned, authority-safe context packet (fg search --context + HTTP context-initial), impact set (GRAPH-004 + GRAPH-003 + GRAPH-001), and reviewer suggestion (GRAPH-005) decisions with pre-disclosure authorization, deprovisioning exclusion, stale-head refusal, and HTTP non-mutation. Hidden-ref policy filtering with planted RefVisibility rules is covered by crates/fgit-node/tests/phase7_exit.rs. Does not claim multi-region replication or external runner sandboxing."
 
 fge_phase setup

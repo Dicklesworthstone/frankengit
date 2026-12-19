@@ -35,6 +35,7 @@ SM_REPO=$(cd "$SM_DIR/../../../.." && pwd)
 . "$SM_REPO/scripts/e2e/lib.sh"
 
 fge_init fg093a-sqlmodel-admission-gate
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg093a-sqlmodel-admission-cm7y
 fge_context checker fgit-registry-check
@@ -85,7 +86,7 @@ EOF
 sm_resolve() {
   local root=$1 label=$2
   fge_capture "resolve-$label" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 cargo metadata \
+    env cargo metadata \
     --manifest-path "$root/Cargo.toml" --offline --format-version=1 >/dev/null || true
   SM_RESOLVE_EXIT=$FGE_LAST_EXIT
 }
@@ -101,7 +102,7 @@ sm_gate() {
   fge_field expected_diagnostic "$expected"
   fge_field cargo_lock_digest "$(fge_digest_file "$fixture/Cargo.lock")"
   fge_capture "sqlmodel-$case_name" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 cargo run --quiet \
+    env cargo run --quiet \
     --manifest-path "$SM_REPO/tools/registry-check/Cargo.toml" \
     -- constellation --root "$fixture" || true
   SM_EXIT=$FGE_LAST_EXIT

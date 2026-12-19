@@ -441,6 +441,8 @@ main() {
 }
 
 fge_init fg044c-merge-evidence
+fge_context helper_runtime python3
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg044c-merge-evidence-utkg
 fge_context evidence_class E3

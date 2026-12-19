@@ -28,7 +28,6 @@ main() {
 
   # Run the unit and integration suites in fgit-object-fabric
   fge_capture 'artifact-conformance-worker' env \
-    "RCH_CARGO_WRAPPER_BYPASS=1" \
     cargo test --locked -p fgit-object-fabric --test artifact_provenance_conformance \
     || worker_exit=$?
 
@@ -36,7 +35,6 @@ main() {
 
   worker_exit=0
   fge_capture 'artifact-planted-negatives-worker' env \
-    "RCH_CARGO_WRAPPER_BYPASS=1" \
     cargo test --locked -p fgit-object-fabric --test artifact_planted_negatives \
     || worker_exit=$?
 
@@ -62,6 +60,7 @@ main() {
 # `mkdir -p /artifact-provenance` before any assertion, both directly and
 # under run_all.sh (missing_terminal).
 fge_init artifact-provenance
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 main "$@"

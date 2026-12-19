@@ -77,6 +77,7 @@ prepare_oracle_repositories() {
 
 export FGE_SEED="${CORPUS_SEED}"
 fge_init fg085b-submodule-nondelegation
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg085b-submodule-nondelegation-s87u
 fge_context evidence_class 'E1 differential oracle + E3 pure-Rust negative control'
@@ -151,7 +152,7 @@ fge_assert_eq FG-085B-E2E-006 "${expected_clone_index}" "${clone_index}" \
 
 treefs_exit=0
 fge_capture pure-rust-nondelegation \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-treefs --test submodule_nondelegation -- --nocapture || treefs_exit=$?
 fge_assert_exit FG-085B-E2E-007 0 "${treefs_exit}" \
   'the pure-Rust TreeFS corpus passes without Git, a transport client, or credential delegation'

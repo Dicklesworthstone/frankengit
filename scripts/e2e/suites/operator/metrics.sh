@@ -3,12 +3,14 @@
 # off-path storage/disk/import/backup sampling, non-disclosure privacy scan,
 # Prometheus alert rules via promtool, and external status_probe.py.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init operator-metrics
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.66
 fge_context evidence_class e2e_binary_stock_client
@@ -18,8 +20,8 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd MET-001 'FG_BIN names an executable prebuilt fg binary' \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
-fge_context git_version "$(git --version)"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 
 WORK="$(fge_tempdir operator-metrics)"
 SUMMARY_JSON="$WORK/summary.json"

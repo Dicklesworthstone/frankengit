@@ -4,6 +4,7 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init import-stage-kill
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-pc9g
 fge_context non_claim 'Eight observed segment-placement, head-CAS write/sync, and lost-response stages; no power-loss, complete CAS/SQLite instruction-boundary matrix, pinned-Git differential, or throughput claim.'

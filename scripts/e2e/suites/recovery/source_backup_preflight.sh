@@ -4,6 +4,7 @@
 # Stock Git constructs only the deterministic input fixture. All backup,
 # verification, restoration, ref writes and outcome recovery use the real fg.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ]]; then
   printf '%s\n' 'FG_BIN must name a prebuilt native fg executable; no build or emulation is performed' >&2
@@ -17,7 +18,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.11
 fge_context evidence_class e2e_native_source_recovery
 fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Source metadata and selected Git objects only; not external artifacts, newest checkpoint, signatures, hostile filesystem, power-loss or network service recovery.'
 
 TENANT=11111111111111111111111111111111
@@ -36,12 +37,12 @@ export GIT_AUTHOR_DATE='2001-01-01T00:00:00+0000' GIT_COMMITTER_DATE='2001-01-01
 
 fixture() {
   local format=$1 source=$2
-  git init -q --object-format="$format" -b main "$source"
+  "$GIT_ORACLE_BIN" init -q --object-format="$format" -b main "$source"
   printf 'source recovery fixture\n' > "$source/README"
-  git -C "$source" -c core.hooksPath=/dev/null add README
-  git -C "$source" -c core.hooksPath=/dev/null -c gc.auto=0 commit -qm 'source recovery'
-  git -C "$source" branch topic
-  git -C "$source" fsck --strict
+  "$GIT_ORACLE_BIN" -C "$source" -c core.hooksPath=/dev/null add README
+  "$GIT_ORACLE_BIN" -C "$source" -c core.hooksPath=/dev/null -c gc.auto=0 commit -qm 'source recovery'
+  "$GIT_ORACLE_BIN" -C "$source" branch topic
+  "$GIT_ORACLE_BIN" -C "$source" fsck --strict
 }
 export -f fixture
 
@@ -67,7 +68,7 @@ for format in sha1 sha256; do
   scratch="$WORK/check-$format"
   key="backup-original-$format"
   fge_run_ok "fixture-$format" bash -euo pipefail -c 'fixture "$@"' _ "$format" "$source"
-  tip="$(git -C "$source" rev-parse refs/heads/main)"
+  tip="$("$GIT_ORACLE_BIN" -C "$source" rev-parse refs/heads/main)"
   run_expected "BACKUP-$domain-001" 0 "init-$format" "$FG_BIN" init "$node" "$TENANT" "$REPOSITORY" "$format"
   run_expected "BACKUP-$domain-002" 0 "import-$format" "$FG_BIN" import "$node" "$TENANT" "$REPOSITORY" "$PRINCIPAL" "$key" "$source" --json
   json_receipt

@@ -29,11 +29,12 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init operator-interrupted-issue-backup-recovery
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-arji
 fge_context related_bead frankengit-root-doctrine-x2mv.4.59
 fge_context evidence_class joint_interrupted_issue_and_backup_native_recovery
-SOURCE_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+SOURCE_SHA="$(fge__git_revision "$REPO_ROOT")"
 fge_context git_sha "$SOURCE_SHA"
 fge_context non_claim 'Joint interrupted issue and backup recovery against one real disposable native fg binary and loopback TLS fixture in SHA-1 and SHA-256. Live admission and native evidence are kept strictly separate from fixture/unit discovery calibration. No independent-host durability or release-profile credit.'
 

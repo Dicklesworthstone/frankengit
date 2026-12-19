@@ -5,6 +5,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init operator-backup-jobs
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.59
 fge_context non_claim 'Real signed native archives and canonical restores; retained diagnostic originals and local copies, not independent storage, destructive crash/power-loss, full capsule, HTTPS, current-main native or whole operator qualification.'

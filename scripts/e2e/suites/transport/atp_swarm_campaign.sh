@@ -25,6 +25,7 @@ readonly ATP_TESTS="$ATP_REPO/crates/fgit-atp-git/tests"
 readonly ATP_SOURCE="$ATP_REPO/crates/fgit-atp-git/src"
 
 fge_init fg023b-atp-swarm-campaign
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg023b-atp-paths-evidence-t3h
 fge_context crate fgit-atp-git
@@ -32,7 +33,6 @@ fge_context evidence_class bounded_logical_trace_campaign
 fge_context non_claim 'This SANS-I/O crate has no socket, packet codec, async runtime, or wall-clock budget. The campaign does not claim live loss/reordering/slow-peer behavior or deadline enforcement.'
 fge_context non_claim 'The GitPackFallback path receipt is a selected path candidate. Plan-level FullFallbackReason behavior remains covered by fallback_reasons.rs; this does not claim a controller evidence-gap API that the crate does not expose.'
 
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 fge_phase setup
 fge_assert_file FG-023B-E2E-001 "$ATP_TESTS/path_swarm_campaign.rs" \

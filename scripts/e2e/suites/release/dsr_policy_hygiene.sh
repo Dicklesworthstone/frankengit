@@ -11,6 +11,7 @@ DWP_REPO=$(cd "$DWP_DIR/../../../.." && pwd)
 . "${FGE_LIB:-$DWP_REPO/scripts/e2e/lib.sh}"
 
 fge_init release-dsr-policy-hygiene
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-fg035-dsr-release-crz.1
 fge_context checker fgit-registry-check
@@ -21,7 +22,7 @@ fge_phase setup
 DWP_WORK=$(fge_tempdir release-dsr-policy-hygiene)
 
 dwp_resolve_checker() {
-  local target_dir="${CARGO_TARGET_DIR:-$DWP_REPO/target}"
+  local target_dir="${CARGO_TARGET_DIR}"
   local fg_dir=""
   if [[ -n "${FG_BIN:-}" ]]; then
     fg_dir=$(dirname "$FG_BIN")

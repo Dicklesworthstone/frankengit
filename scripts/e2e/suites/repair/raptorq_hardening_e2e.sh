@@ -25,6 +25,7 @@ REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd -P)"
 . "${FGE_LIB:-${REPOSITORY_ROOT}/scripts/e2e/lib.sh}"
 
 fge_init fg-2zav1-raptorq-hardening
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg077-raptorq-permeation-2zav.1
 fge_context evidence_class e2e_binary_raptorq_failure_domain_hardening

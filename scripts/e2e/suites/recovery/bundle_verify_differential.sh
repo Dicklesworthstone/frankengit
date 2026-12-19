@@ -6,13 +6,14 @@
 # Bead: frankengit-root-doctrine-x2mv.4.44 (acceptance 2)
 #
 # scripts/e2e/helpers/bundle_verify_differential.py builds the corpus with stock
-# git (the pinned oracle when installed) plus byte-assembled packs, runs all
+# the verified pinned Git client plus byte-assembled packs, runs all
 # three verifiers per bundle, and records one check per verdict, agreement and
 # accepted-bundle facts. Checks the helper marks as a known divergence (pending
 # the owner's ruling on the JavaScript engine, x2mv.4.14 D2/D10) are reported as
 # unsupported while they still diverge, and fail once they stop diverging, so
 # the list cannot go stale. Every other check must pass.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
@@ -20,6 +21,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init bundle-verify-differential
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.44
 fge_context evidence_class differential_two_implementations_plus_upstream_oracle
@@ -33,14 +35,7 @@ fge_assert_cmd BUNDLE-DIFF-001 'FG_BIN names a prebuilt fg binary' test -n "$FG_
 fge_assert_cmd BUNDLE-DIFF-002 'a node executable runs the JavaScript verifier' test -n "$NODE"
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 fge_context node_version "$("$NODE" --version 2>&1)"
-ORACLE_ROOT=${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}
-PINNED="$ORACLE_ROOT/installs/git-2.54.0"
-GIT_ARGS=()
-if [ -x "$PINNED/bin/git" ]; then
-  GIT_ARGS=(--git-bin "$PINNED/bin" --git-exec-path "$PINNED/libexec/git-core")
-else
-  fge_note BUNDLE-DIFF-pinned "pinned oracle not installed at $PINNED; the host git is the oracle"
-fi
+GIT_ARGS=(--git-bin /run/fgit-oracle/bin --git-exec-path "$GIT_EXEC_PATH")
 
 fge_phase action
 WORK="$(fge_tempdir bundle-verify-differential)"

@@ -26,6 +26,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPOSITORY_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -49,7 +50,7 @@ fge_phase action
 # failure. The run would then report far fewer assertions than it discovered,
 # which is a truncated record rather than a damning one.
 fge_run FG-076-MATRIX-001-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-treefs --test crash_matrix -- --nocapture || true
 matrix_exit=$FGE_LAST_EXIT
 

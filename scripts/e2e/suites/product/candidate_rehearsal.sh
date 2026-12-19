@@ -25,10 +25,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init product-candidate-rehearsal
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-fxol"
 fge_context evidence_class "e2e_binary_candidate_rehearsal"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Independent single-node candidate rehearsal driving real verify_release_single_node.py with real first_clone.sh and compaction_e2e.sh suites using an unpacked candidate archive and zero inherited FG_BIN. Never signs or publishes a candidate. Does not amend the approved release owner set; the clean-VM signed-artifact installation trial (frankengit-epic-zy8q.57) and full C19 release execution remain owed and blocked until every required campaign exists."
 
 fge_phase setup
@@ -39,7 +40,7 @@ fge_assert_cmd FXOL-002 "python3 is available" command -v python3
 fge_assert_cmd FXOL-003 "python3 tarfile stdlib is available for portable candidate packaging" \
   python3 -c "import tarfile"
 
-CANDIDATE_SHA="$(sha256sum "$CANDIDATE_FG" | awk '{print $1}')"
+CANDIDATE_SHA="$(sha256sum "$CANDIDATE_FG" | cut -d' ' -f1)"
 fge_context binary_sha256 "$CANDIDATE_SHA"
 
 WORK="$(fge_tempdir product-candidate-rehearsal)"

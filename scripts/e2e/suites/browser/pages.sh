@@ -6,11 +6,13 @@
 # an installed Chrome through each page's own controls; not a cargo-test
 # wrapper. Every write is read back through the HTTP API and a stock git clone.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init browser-pages
+fge_context helper_runtime python3
 fge_kind real-browser
 fge_context bead frankengit-root-doctrine-x2mv.4.46
 fge_context evidence_class e2e_binary_real_browser
@@ -27,7 +29,7 @@ if [ -z "$CHROME" ] || [ -z "$NODE" ]; then
   exit 0
 fi
 fge_context browser "$("$CHROME" --version 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context git_role 'Host Git client for fixture creation and HTTP clone readback'
 
 fge_phase action

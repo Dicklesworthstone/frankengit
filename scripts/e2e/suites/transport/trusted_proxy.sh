@@ -9,12 +9,14 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/transport/trusted_proxy.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init transport-trusted-proxy
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.58"
 fge_context evidence_class "e2e_binary_trusted_proxy"
@@ -24,8 +26,8 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd TP-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
-fge_context git_version "$(git --version)"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 
 WORK="$(fge_tempdir transport-trusted-proxy)"
 SUMMARY_JSON="$WORK/summary.json"

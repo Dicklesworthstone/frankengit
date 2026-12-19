@@ -132,12 +132,12 @@ run_corpus() {
   local status=0 output='' passed=0
 
   if [ -n "$filter" ]; then
-    fge_capture "$id" env RCH_CARGO_WRAPPER_BYPASS=1 \
+    fge_capture "$id" env \
       FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
       cargo test --locked -p "$package" --test "$target" -- "$filter" \
       || status=$?
   else
-    fge_capture "$id" env RCH_CARGO_WRAPPER_BYPASS=1 \
+    fge_capture "$id" env \
       FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
       cargo test --locked -p "$package" --test "$target" \
       || status=$?
@@ -154,6 +154,7 @@ run_corpus() {
 }
 
 fge_init fg066b-resource-ceilings
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg066b-resource-ceilings-n221
 fge_context evidence_class E1+E4

@@ -15,6 +15,7 @@
 # FG_E2E_SSH_PUSH_BYTES for larger envelopes (use a release FG_BIN: a debug
 # fg import of large incompressible data can exceed its wall-clock deadline).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -25,7 +26,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.4
 fge_context crate fgit-ssh
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context evidence_class e2e_binary_stock_client
 fge_context non_claim 'Stock OpenSSH and git clients against one local fg serve-ssh; not a throughput, multi-client or hostile-network claim.'
 
@@ -44,13 +45,13 @@ fge_assert_cmd SSH-LARGE-002 'the supplied fg binary is executable' test -x "$FG
 WORK="$(fge_tempdir ssh-large)"
 STORAGE="$WORK/storage"
 SRC="$WORK/src"
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email ssh-large@invalid.example
-git -C "$SRC" config user.name 'SSH large fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email ssh-large@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'SSH large fixture'
 # Incompressible content: the pack cannot shrink below one channel window.
 head -c "$CLONE_BYTES" /dev/urandom > "$SRC/large.bin"
-git -C "$SRC" add -A
-git -C "$SRC" commit -qm 'large base'
+"$GIT_ORACLE_BIN" -C "$SRC" add -A
+"$GIT_ORACLE_BIN" -C "$SRC" commit -qm 'large base'
 
 INIT_RC=0
 "$FG_BIN" init "$STORAGE" "$TENANT" "$REPOID" >/dev/null 2>&1 || INIT_RC=$?
@@ -91,35 +92,35 @@ ssh_command() {
 REMOTE="ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git"
 
 CLONE_RC=0
-GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 git clone -q "$REMOTE" "$WORK/clone" 2>"$WORK/clone.err" || CLONE_RC=$?
+GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 "$GIT_ORACLE_BIN" clone -q "$REMOTE" "$WORK/clone" 2>"$WORK/clone.err" || CLONE_RC=$?
 fge_assert_eq SSH-LARGE-006 0 "$CLONE_RC" 'clone larger than one channel window completes'
 fge_assert_cmd SSH-LARGE-007 'cloned large blob is byte-identical to the source' cmp -s "$WORK/clone/large.bin" "$SRC/large.bin"
 FSCK_RC=0
-git -C "$WORK/clone" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
+"$GIT_ORACLE_BIN" -C "$WORK/clone" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
 fge_assert_eq SSH-LARGE-008 0 "$FSCK_RC" 'cloned objects pass strict fsck'
 
-git -C "$WORK/clone" config user.email ssh-large@invalid.example
-git -C "$WORK/clone" config user.name 'SSH large fixture'
+"$GIT_ORACLE_BIN" -C "$WORK/clone" config user.email ssh-large@invalid.example
+"$GIT_ORACLE_BIN" -C "$WORK/clone" config user.name 'SSH large fixture'
 head -c "$PUSH_BYTES" /dev/urandom > "$WORK/clone/pushed.bin"
-git -C "$WORK/clone" add -A
-git -C "$WORK/clone" commit -qm 'large push'
-PUSHED_TIP="$(git -C "$WORK/clone" rev-parse HEAD)"
+"$GIT_ORACLE_BIN" -C "$WORK/clone" add -A
+"$GIT_ORACLE_BIN" -C "$WORK/clone" commit -qm 'large push'
+PUSHED_TIP="$("$GIT_ORACLE_BIN" -C "$WORK/clone" rev-parse HEAD)"
 
 # Refusal twin first: the read-only key must not publish the same push.
 RO_RC=0
-GIT_SSH_COMMAND="$(ssh_command "$WORK/client_ro")" timeout 300 git -C "$WORK/clone" push -q origin main 2>"$WORK/ro_push.err" || RO_RC=$?
+GIT_SSH_COMMAND="$(ssh_command "$WORK/client_ro")" timeout 300 "$GIT_ORACLE_BIN" -C "$WORK/clone" push -q origin main 2>"$WORK/ro_push.err" || RO_RC=$?
 fge_assert_cmd SSH-LARGE-009 'read-only key push is refused' test "$RO_RC" -ne 0
 
 PUSH_RC=0
-GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 git -C "$WORK/clone" push -q origin main 2>"$WORK/push.err" || PUSH_RC=$?
+GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 "$GIT_ORACLE_BIN" -C "$WORK/clone" push -q origin main 2>"$WORK/push.err" || PUSH_RC=$?
 fge_assert_eq SSH-LARGE-010 0 "$PUSH_RC" 'push larger than the receive window completes'
 
 RECLONE_RC=0
-GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 git clone -q "$REMOTE" "$WORK/reclone" 2>"$WORK/reclone.err" || RECLONE_RC=$?
+GIT_SSH_COMMAND="$(ssh_command "$WORK/client_rw")" timeout 600 "$GIT_ORACLE_BIN" clone -q "$REMOTE" "$WORK/reclone" 2>"$WORK/reclone.err" || RECLONE_RC=$?
 fge_assert_eq SSH-LARGE-011 0 "$RECLONE_RC" 'fresh clone after the push completes'
 
 fge_phase assert
-fge_assert_eq SSH-LARGE-012 "$PUSHED_TIP" "$(git -C "$WORK/reclone" rev-parse HEAD 2>/dev/null || echo missing)" 'fresh clone observes the pushed tip'
+fge_assert_eq SSH-LARGE-012 "$PUSHED_TIP" "$("$GIT_ORACLE_BIN" -C "$WORK/reclone" rev-parse HEAD 2>/dev/null || echo missing)" 'fresh clone observes the pushed tip'
 fge_assert_cmd SSH-LARGE-013 'pushed blob round-trips byte-identically' cmp -s "$WORK/reclone/pushed.bin" "$WORK/clone/pushed.bin"
 
 fge_phase teardown

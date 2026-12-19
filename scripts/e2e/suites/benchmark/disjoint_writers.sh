@@ -11,6 +11,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 # shellcheck source=../../lib.sh
 source "$root/lib.sh"
 fge_init disjoint-writers
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead frankengit-root-doctrine-x2mv.4.9
 fge_phase setup

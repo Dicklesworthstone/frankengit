@@ -13,6 +13,7 @@ root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 source "$root/scripts/e2e/lib.sh"
 
 fge_init visibility-scaling
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead frankengit-cr3p
 profile="${VISIBILITY_PROFILE:-full}"

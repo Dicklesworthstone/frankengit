@@ -14,16 +14,18 @@
 # retries on a persisted node, and (acceptance 2) that a reply lost after a
 # successful CAS is recovered by `fg outcome` from its key alone.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init concurrent-writers
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.27
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'One node, one host: 16 writers on two contested targets followed by 8 concurrent comments and 8 concurrent additive label additions on the same issue; not a throughput, multi-node or hostile-network claim.'
 
 fge_phase setup

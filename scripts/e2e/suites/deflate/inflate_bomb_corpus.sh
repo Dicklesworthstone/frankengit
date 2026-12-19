@@ -179,7 +179,7 @@ main() {
   fge_assert_match 'FG-092-E2E-007' "$object_count" '^[1-9][0-9]*$' \
     'the source-derived corpus has at least one materialized loose object'
 
-  fge_capture 'owned-codec-worker' env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture 'owned-codec-worker' env \
     "FGIT_DEFLATE_LOOSE_MANIFEST=$worker_manifest" \
     "FGIT_DEFLATE_DIFFERENTIAL_ARTIFACT_DIR=$worker_artifacts" \
     cargo test --locked -p fgit-deflate --test "$TEST_NAME" -- --ignored || worker_exit=$?
@@ -211,6 +211,7 @@ main() {
 }
 
 fge_init fg092-inflate-bomb-corpus
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg092-inflate-codec-ff3u
 fge_context evidence_class E3

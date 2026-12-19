@@ -19,6 +19,7 @@
 # 5. Proves AC3 (`fg` binary directly executes `fgit-exchange` in production).
 
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -46,7 +47,7 @@ for tool in node git; do
     exit 1
   fi
 done
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_pass EVEX-E2E-002 'node and stock git are available'
 
 WORK="$(fge_tempdir evidence-economy-import)"

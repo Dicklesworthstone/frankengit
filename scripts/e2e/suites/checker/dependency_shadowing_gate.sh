@@ -11,6 +11,7 @@ DWP_REPO=$(cd "$DWP_DIR/../../../.." && pwd)
 . "${FGE_LIB:-$DWP_REPO/scripts/e2e/lib.sh}"
 
 fge_init checker-dependency-shadowing-gate
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.83
 fge_context checker fgit-registry-check
@@ -21,7 +22,7 @@ fge_phase setup
 DWP_WORK=$(fge_tempdir checker-dependency-shadowing-gate)
 
 dwp_resolve_checker() {
-  local target_dir="${CARGO_TARGET_DIR:-$DWP_REPO/target}"
+  local target_dir="${CARGO_TARGET_DIR}"
   local fg_dir=""
   if [[ -n "${FG_BIN:-}" ]]; then
     fg_dir=$(dirname "$FG_BIN")

@@ -39,6 +39,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init
+fge_cargo_target
 fge_kind static-check
 
 fge_phase setup
@@ -79,7 +80,7 @@ expanded="$(fge_artifact_path expansion/fgit-types.expanded.rs)"
 # same shape cost the treefs suite 14 of its 16 assertions when a peer's
 # transient workspace breakage stopped the crate compiling.
 fge_capture expand-fgit-types \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo rustc --manifest-path "$REPO_ROOT/Cargo.toml" -p fgit-types --lib -- \
   -Zunpretty=expanded || true
 expand_exit=$FGE_LAST_EXIT

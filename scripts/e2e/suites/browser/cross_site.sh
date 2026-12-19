@@ -9,6 +9,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init browser-cross-site
+fge_context helper_runtime python3
 fge_kind real-browser
 fge_context bead frankengit-root-doctrine-x2mv.4.31
 fge_context evidence_class e2e_binary_real_browser

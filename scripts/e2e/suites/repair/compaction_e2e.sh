@@ -10,6 +10,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init compaction-e2e
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.87
 fge_context evidence_class e2e_binary_root_last_compaction

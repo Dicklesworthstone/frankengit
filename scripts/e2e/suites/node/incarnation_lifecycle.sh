@@ -9,6 +9,7 @@ IL_REPO=$(cd "$IL_DIR/../../../.." && pwd)
 . "$IL_REPO/scripts/e2e/lib.sh"
 
 fge_init fg059-incarnation-lifecycle
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-fg059-incarnations-migration-v6f
 fge_context crate fgit-cli
@@ -31,7 +32,7 @@ if [ -n "${FG_BIN:-}" ]; then
 else
   BUILD_RC=0
   fge_run fg059-incarnation-build-fg \
-    env RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="$BUILD_TARGET" \
+    env CARGO_TARGET_DIR="$BUILD_TARGET" \
     cargo build --locked -p fgit-cli \
     || BUILD_RC=$?
   fge_assert_eq FG-059-E2E-030 0 "$BUILD_RC" \

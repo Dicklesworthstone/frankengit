@@ -14,6 +14,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init admission-pct-simulation
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-root-doctrine-x2mv.4.47
 fge_context evidence_class deterministic_pct_simulation

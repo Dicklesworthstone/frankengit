@@ -27,6 +27,7 @@
 # with a client-visible message. A successful run is compatibility evidence
 # for exactly the cells exercised.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -42,15 +43,6 @@ PRINCIPAL=55555555555555555555555555555555
 fge_phase action
 
 FG_BIN=${FG_BIN:-}
-if [ -z "$FG_BIN" ]; then
-  ALT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/fg"
-  CAND="$REPO_ROOT/target/debug/fg"
-  if command -v cargo >/dev/null 2>&1; then
-    RCH_CARGO_WRAPPER_BYPASS=1 cargo build -q -p fgit-cli >&2 || true
-  fi
-  [ -x "$ALT" ] && FG_BIN=$ALT
-  [ -z "$FG_BIN" ] && [ -x "$CAND" ] && FG_BIN=$CAND
-fi
 fge_assert_cmd FG-HH37-PUSH-001 'an fg node binary is available' test -n "$FG_BIN"
 fge_assert_cmd FG-HH37-PUSH-002 'the node binary is executable' test -x "$FG_BIN"
 
@@ -60,15 +52,15 @@ WORK=$(fge_tempdir first-push-work)
 SRC="$WORK/src"
 
 # Deterministic fixture: two commits with nested content the push must carry.
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email first-push@invalid.example
-git -C "$SRC" config user.name 'FG-HH37 fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email first-push@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'FG-HH37 fixture'
 for i in 1 2; do
   mkdir -p "$SRC/dir$i"
   seq 1 $((i * 64)) > "$SRC/dir$i/file$i.txt"
   printf 'rev %s\n' "$i" > "$SRC/root.txt"
-  git -C "$SRC" add -A
-  git -C "$SRC" commit -qm "commit $i"
+  "$GIT_ORACLE_BIN" -C "$SRC" add -A
+  "$GIT_ORACLE_BIN" -C "$SRC" commit -qm "commit $i"
 done
 
 STORAGE="$WORK/storage"
@@ -106,7 +98,7 @@ FIND_PORT_AND_SERVE() { # NAME_PREFIX EXTRA...
 FIND_PORT_AND_SERVE closed
 fge_assert_cmd FG-HH37-PUSH-004 'a principal-less serve session is listening' test -n "$FOUND_PORT"
 CLOSED_RC=0
-GIT_TERMINAL_PROMPT=0 git -C "$SRC" -c protocol.version=1 push \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$SRC" -c protocol.version=1 push \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" main >"$WORK/closed-push.out" 2>&1 || CLOSED_RC=$?
 fge_reap "$FOUND_NAME"
 fge_assert_cmd FG-HH37-PUSH-005 'a push without a configured receive principal fails' \
@@ -118,7 +110,7 @@ fge_assert_cmd FG-HH37-PUSH-005 'a push without a configured receive principal f
 FIND_PORT_AND_SERVE open --receive-principal "$PRINCIPAL" --max-sessions 1 --max-in-flight 1
 fge_assert_cmd FG-HH37-PUSH-006 'a receive-enabled serve session is listening' test -n "$FOUND_PORT"
 PUSH_RC=0
-GIT_TERMINAL_PROMPT=0 git -C "$SRC" -c protocol.version=1 push \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$SRC" -c protocol.version=1 push \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" main >"$WORK/push.out" 2>&1 || PUSH_RC=$?
 for _ in $(seq 1 50); do kill -0 "$FGE_LAST_PID" 2>/dev/null || break; sleep 0.2; done
 fge_reap "$FOUND_NAME"
@@ -139,19 +131,19 @@ FIND_PORT_AND_SERVE verify
 fge_assert_cmd FG-HH37-PUSH-009 'a verification serve session is listening' test -n "$FOUND_PORT"
 CLONE="$WORK/clone"
 CLONE_RC=0
-GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" "$CLONE" >"$WORK/clone.out" 2>&1 || CLONE_RC=$?
 fge_reap "$FOUND_NAME"
 fge_assert_eq FG-HH37-PUSH-010 0 "$CLONE_RC" 'a clone of the pushed repository exits zero'
 FSCK_RC=0
-git -C "$CLONE" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
+"$GIT_ORACLE_BIN" -C "$CLONE" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
 fge_assert_eq FG-HH37-PUSH-011 0 "$FSCK_RC" 'every pushed object passes strict fsck after re-transfer'
-git -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids.txt"
-git -C "$CLONE" show-ref --hash | sort -u >"$WORK/clone-oids.txt"
+"$GIT_ORACLE_BIN" -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids.txt"
+"$GIT_ORACLE_BIN" -C "$CLONE" show-ref --hash | sort -u >"$WORK/clone-oids.txt"
 OID_SRC=$(cat "$WORK/src-oids.txt")
 OID_CLONE=$(cat "$WORK/clone-oids.txt")
 fge_assert_eq FG-HH37-PUSH-012 "$OID_SRC" "$OID_CLONE" 'pushed ref tip identities round-trip exactly'
-git -C "$CLONE" checkout -q -B main origin/main 2>/dev/null || true
+"$GIT_ORACLE_BIN" -C "$CLONE" checkout -q -B main origin/main 2>/dev/null || true
 DIFF_RC=0
 diff -r --exclude=.git "$SRC" "$CLONE" >/dev/null 2>&1 || DIFF_RC=$?
 fge_assert_eq FG-HH37-PUSH-013 0 "$DIFF_RC" 'the re-cloned worktree is byte-identical to the pusher'
@@ -160,7 +152,7 @@ fge_assert_eq FG-HH37-PUSH-013 0 "$DIFF_RC" 'the re-cloned worktree is byte-iden
 FIND_PORT_AND_SERVE retry --receive-principal "$PRINCIPAL"
 fge_assert_cmd FG-HH37-PUSH-014 'a retry serve session is listening' test -n "$FOUND_PORT"
 RETRY_RC=0
-GIT_TERMINAL_PROMPT=0 git -C "$SRC" -c protocol.version=1 push \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$SRC" -c protocol.version=1 push \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" main >"$WORK/retry.out" 2>&1 || RETRY_RC=$?
 fge_reap "$FOUND_NAME"
 fge_assert_eq FG-HH37-PUSH-015 0 "$RETRY_RC" 'an identical re-push exits zero'
@@ -170,12 +162,12 @@ fge_assert_eq FG-HH37-PUSH-016 0 "$UPTODATE_RC" 'the client sees the repository 
 
 # --- An incremental push of one further commit.
 printf 'rev 3\n' > "$SRC/root.txt"
-git -C "$SRC" add -A
-git -C "$SRC" commit -qm 'commit 3'
+"$GIT_ORACLE_BIN" -C "$SRC" add -A
+"$GIT_ORACLE_BIN" -C "$SRC" commit -qm 'commit 3'
 FIND_PORT_AND_SERVE incr --receive-principal "$PRINCIPAL"
 fge_assert_cmd FG-HH37-PUSH-017 'an incremental serve session is listening' test -n "$FOUND_PORT"
 INCR_RC=0
-GIT_TERMINAL_PROMPT=0 git -C "$SRC" -c protocol.version=1 push \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$SRC" -c protocol.version=1 push \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" main >"$WORK/incr.out" 2>&1 || INCR_RC=$?
 fge_reap "$FOUND_NAME"
 fge_assert_eq FG-HH37-PUSH-018 0 "$INCR_RC" 'an incremental push of one further commit exits zero'
@@ -184,12 +176,12 @@ FIND_PORT_AND_SERVE verify2
 fge_assert_cmd FG-HH37-PUSH-019 'a second verification serve session is listening' test -n "$FOUND_PORT"
 CLONE2="$WORK/clone2"
 CLONE2_RC=0
-GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
   "git://127.0.0.1:$FOUND_PORT/$REPOID.git" "$CLONE2" >"$WORK/clone2.out" 2>&1 || CLONE2_RC=$?
 fge_reap "$FOUND_NAME"
 fge_assert_eq FG-HH37-PUSH-020 0 "$CLONE2_RC" 'a clone after the incremental push exits zero'
-git -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids2.txt"
-git -C "$CLONE2" show-ref --hash | sort -u >"$WORK/clone2-oids.txt"
+"$GIT_ORACLE_BIN" -C "$SRC" show-ref --hash | sort -u >"$WORK/src-oids2.txt"
+"$GIT_ORACLE_BIN" -C "$CLONE2" show-ref --hash | sort -u >"$WORK/clone2-oids.txt"
 OID_SRC2=$(cat "$WORK/src-oids2.txt")
 OID_CLONE2=$(cat "$WORK/clone2-oids.txt")
 fge_assert_eq FG-HH37-PUSH-021 "$OID_SRC2" "$OID_CLONE2" 'the incremental tip identity round-trips exactly'
@@ -216,15 +208,15 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   STORAGE_LARGE="$WORK/storage-large"
   LSRC="$WORK/large-src"
 
-  git init -q -b main "$LSRC"
-  git -C "$LSRC" config user.email first-push-large@invalid.example
-  git -C "$LSRC" config user.name 'FG-HH37 large fixture'
+  "$GIT_ORACLE_BIN" init -q -b main "$LSRC"
+  "$GIT_ORACLE_BIN" -C "$LSRC" config user.email first-push-large@invalid.example
+  "$GIT_ORACLE_BIN" -C "$LSRC" config user.name 'FG-HH37 large fixture'
   for c in 1 2 3 4; do
     for f in a b c d; do
       seq "$c" $((c + 300000)) | sed "s/^/file-$f line /" > "$LSRC/$f.txt"
     done
-    git -C "$LSRC" add -A
-    git -C "$LSRC" commit -qm "large commit $c"
+    "$GIT_ORACLE_BIN" -C "$LSRC" add -A
+    "$GIT_ORACLE_BIN" -C "$LSRC" commit -qm "large commit $c"
   done
 
   LINIT_RC=0
@@ -254,7 +246,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_LARGE large --receive-principal "$PRINCIPAL"
   fge_assert_cmd FG-HH37-PUSH-023 'a large-push serve session is listening' test -n "$FOUND_PORT"
   LPUSH_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$LSRC" -c protocol.version=1 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$LSRC" -c protocol.version=1 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_LARGE.git" main >"$WORK/large-push.out" 2>&1 || LPUSH_RC=$?
   fge_reap "$FOUND_NAME"
   LPUSH_OUT=$(cat "$WORK/large-push.out")
@@ -270,11 +262,11 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_LARGE large-verify
   fge_assert_cmd FG-HH37-PUSH-028 'a large-verify serve session is listening' test -n "$FOUND_PORT"
   LCLONE="$WORK/large-clone"
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_LARGE.git" "$LCLONE" >"$WORK/large-clone.out" 2>&1 || true
   fge_reap "$FOUND_NAME"
-  LSRC_HEAD=$(git -C "$LSRC" rev-parse HEAD 2>/dev/null || echo source-missing)
-  LCLONE_HEAD=$(git -C "$LCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
+  LSRC_HEAD=$("$GIT_ORACLE_BIN" -C "$LSRC" rev-parse HEAD 2>/dev/null || echo source-missing)
+  LCLONE_HEAD=$("$GIT_ORACLE_BIN" -C "$LCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
   fge_assert_eq FG-HH37-PUSH-029 "$LSRC_HEAD" "$LCLONE_HEAD" 'the published head round-trips identically'
 
   # --- XL case (frankengit-asb8): a >= 300 MB inflated first push under a
@@ -291,14 +283,14 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   #      an identical retry under a sufficient envelope resolves the unknown
   #      outcome idempotently (section 5.2).
   XL_SRC="$WORK/xl-src"
-  git init -q -b main "$XL_SRC"
-  git -C "$XL_SRC" config user.email first-push-xl@invalid.example
-  git -C "$XL_SRC" config user.name 'FG-ASB8 XL fixture'
+  "$GIT_ORACLE_BIN" init -q -b main "$XL_SRC"
+  "$GIT_ORACLE_BIN" -C "$XL_SRC" config user.email first-push-xl@invalid.example
+  "$GIT_ORACLE_BIN" -C "$XL_SRC" config user.name 'FG-ASB8 XL fixture'
   for f in $(seq 1 24); do
     seq 1 600000 | sed "s/^/xl-file-$f line /" > "$XL_SRC/xl$f.txt"
   done
-  git -C "$XL_SRC" add -A
-  git -C "$XL_SRC" commit -qm 'XL commit: ~330 MB inflated unique content'
+  "$GIT_ORACLE_BIN" -C "$XL_SRC" add -A
+  "$GIT_ORACLE_BIN" -C "$XL_SRC" commit -qm 'XL commit: ~330 MB inflated unique content'
 
   START_SERVE_XL() { # NAME PORT STORAGE REPOID EXTRA...
     local name=$1 port=$2 storage=$3 repoid=$4
@@ -329,7 +321,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl1 "$STORAGE_XL1" "$REPOID_XL1" --receive-principal "$PRINCIPAL" --receive-max-input-mib 256 --receive-max-expanded-mib 512
   fge_assert_cmd FG-HH37-PUSH-031 'an XL serve session with the explicit size envelope is listening' test -n "$FOUND_PORT"
   XL1_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" main >"$WORK/xl1-push.out" 2>&1 || XL1_RC=$?
   fge_reap "$FOUND_NAME"
   XL1_OUT=$(cat "$WORK/xl1-push.out")
@@ -346,13 +338,13 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl1-verify "$STORAGE_XL1" "$REPOID_XL1"
   fge_assert_cmd FG-HH37-PUSH-035 'an XL verification serve session with the default envelope is listening' test -n "$FOUND_PORT"
   XLCLONE="$WORK/xl-clone"
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" "$XLCLONE" >"$WORK/xl-clone.out" 2>&1 || true
   fge_reap "$FOUND_NAME"
-  XLSRC_HEAD=$(git -C "$XL_SRC" rev-parse HEAD 2>/dev/null || echo source-missing)
-  XLCLONE_HEAD=$(git -C "$XLCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
+  XLSRC_HEAD=$("$GIT_ORACLE_BIN" -C "$XL_SRC" rev-parse HEAD 2>/dev/null || echo source-missing)
+  XLCLONE_HEAD=$("$GIT_ORACLE_BIN" -C "$XLCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
   fge_assert_eq FG-HH37-PUSH-036 "$XLSRC_HEAD" "$XLCLONE_HEAD" 'the published XL head round-trips identically under the default envelope'
-  XL_BLOB_OID=$(git -C "$XL_SRC" ls-tree HEAD xl1.txt | awk '{print $3}')
+  XL_BLOB_OID=$("$GIT_ORACLE_BIN" -C "$XL_SRC" ls-tree HEAD xl1.txt | cut -f1 | cut -d' ' -f3)
   XL_DOCTOR_RC=0
   "$FG_BIN" doctor "$STORAGE_XL1" "$TENANT" "$REPOID_XL1" "$XL_BLOB_OID" >"$WORK/xl-doctor.out" 2>&1 || XL_DOCTOR_RC=$?
   fge_assert_eq FG-HH37-PUSH-046 0 "$XL_DOCTOR_RC" 'the doctor path re-verifies one named XL blob against the authenticated head'
@@ -361,14 +353,14 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   # fetch below needs only a small pack from a repository far larger than
   # the envelope.
   XLFOLLOW_RC=0
-  git -C "$XLCLONE" -c user.name=FG -c user.email=fg@example.invalid \
+  "$GIT_ORACLE_BIN" -C "$XLCLONE" -c user.name=FG -c user.email=fg@example.invalid \
     commit -q --allow-empty -m 'small follow-up' >/dev/null 2>&1 || XLFOLLOW_RC=$?
   FIND_PORT_AND_SERVE_XL xl1-follow "$STORAGE_XL1" "$REPOID_XL1" --receive-principal "$PRINCIPAL"
-  GIT_TERMINAL_PROMPT=0 git -C "$XLCLONE" -c protocol.version=1 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XLCLONE" -c protocol.version=1 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" main >"$WORK/xl-follow-push.out" 2>&1 || XLFOLLOW_RC=$?
   fge_reap "$FOUND_NAME"
   fge_assert_eq FG-HH37-PUSH-053 0 "$XLFOLLOW_RC" 'a small follow-up commit is pushed on top of the XL head'
-  XLFOLLOW_HEAD=$(git -C "$XLCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
+  XLFOLLOW_HEAD=$("$GIT_ORACLE_BIN" -C "$XLCLONE" rev-parse HEAD 2>/dev/null || echo clone-missing)
 
   # The DEFAULT envelope under a session cap (frankengit-8xyq). The disclosure
   # walk reads blob headers, not bodies, so advertising the XL repository is
@@ -377,22 +369,22 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl1-default "$STORAGE_XL1" "$REPOID_XL1" --max-sessions 3 --max-in-flight 1
   fge_assert_cmd FG-HH37-PUSH-047 'a default-envelope XL serve session is listening' test -n "$FOUND_PORT"
   XLLS_RC=0
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 ls-remote \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 ls-remote \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" >"$WORK/xl-ls-default.out" 2>&1 || XLLS_RC=$?
   fge_assert_eq FG-HH37-PUSH-054 0 "$XLLS_RC" 'the default envelope advertises a repository far larger than itself'
   fge_assert_contains FG-HH37-PUSH-055 "$(cat "$WORK/xl-ls-default.out")" "$XLFOLLOW_HEAD	refs/heads/main" 'the advertisement names the current XL head'
   XLFETCH_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$XL_SRC" -c protocol.version=1 fetch -q \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XL_SRC" -c protocol.version=1 fetch -q \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" main >"$WORK/xl-fetch-default.out" 2>&1 || XLFETCH_RC=$?
   fge_assert_eq FG-HH37-PUSH-056 0 "$XLFETCH_RC" 'an incremental fetch from the XL repository succeeds under the default envelope'
-  fge_assert_eq FG-HH37-PUSH-057 "$XLFOLLOW_HEAD" "$(git -C "$XL_SRC" rev-parse FETCH_HEAD 2>/dev/null || echo fetch-missing)" 'the incremental fetch delivers the follow-up head'
+  fge_assert_eq FG-HH37-PUSH-057 "$XLFOLLOW_HEAD" "$("$GIT_ORACLE_BIN" -C "$XL_SRC" rev-parse FETCH_HEAD 2>/dev/null || echo fetch-missing)" 'the incremental fetch delivers the follow-up head'
   XLCLONE_DEFAULT="$WORK/xl-clone-default"
   XLDEFAULT_RC=0
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" "$XLCLONE_DEFAULT" >"$WORK/xl-clone-default.out" 2>&1 || XLDEFAULT_RC=$?
   fge_reap "$FOUND_NAME"
   fge_assert_eq FG-HH37-PUSH-058 0 "$XLDEFAULT_RC" 'a full clone of the XL repository succeeds under the default envelope'
-  fge_assert_eq FG-HH37-PUSH-059 "$XLFOLLOW_HEAD" "$(git -C "$XLCLONE_DEFAULT" rev-parse HEAD 2>/dev/null || echo clone-missing)" 'the default-envelope clone checks out the follow-up head'
+  fge_assert_eq FG-HH37-PUSH-059 "$XLFOLLOW_HEAD" "$("$GIT_ORACLE_BIN" -C "$XLCLONE_DEFAULT" rev-parse HEAD 2>/dev/null || echo clone-missing)" 'the default-envelope clone checks out the follow-up head'
 
   # Planted negative: an envelope narrowed to 128 MiB, the old default. A
   # request whose pack is over the envelope is refused after the
@@ -402,7 +394,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl1-narrow "$STORAGE_XL1" "$REPOID_XL1" --pack-max-expanded-mib 128
   fge_assert_cmd FG-HH37-PUSH-060 'a narrowed-envelope XL serve session is listening' test -n "$FOUND_PORT"
   XLNARROW_RC=0
-  GIT_TERMINAL_PROMPT=0 git -c protocol.version=1 clone \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -c protocol.version=1 clone \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL1.git" "$WORK/xl-clone-narrow" >"$WORK/xl-clone-narrow.out" 2>&1 || XLNARROW_RC=$?
   fge_reap "$FOUND_NAME"
   XLNARROW_OUT=$(cat "$WORK/xl-clone-narrow.out")
@@ -420,7 +412,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl2 "$STORAGE_XL2" "$REPOID_XL2" --receive-principal "$PRINCIPAL" --receive-max-input-mib 256 --receive-max-expanded-mib 512 --session-timeout-secs 5 --session-secs-per-mib 4
   fge_assert_cmd FG-HH37-PUSH-037 'a scaled-envelope XL serve session is listening' test -n "$FOUND_PORT"
   XL2_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL2.git" main >"$WORK/xl2-push.out" 2>&1 || XL2_RC=$?
   fge_reap "$FOUND_NAME"
   XL2_OUT=$(cat "$WORK/xl2-push.out")
@@ -440,7 +432,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl3 "$STORAGE_XL3" "$REPOID_XL3" --receive-principal "$PRINCIPAL" --receive-max-input-mib 256 --receive-max-expanded-mib 512 --processing-timeout-secs 2
   fge_assert_cmd FG-HH37-PUSH-040 'a flat-envelope XL serve session is listening' test -n "$FOUND_PORT"
   XL3_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL3.git" main >"$WORK/xl3-push.out" 2>&1 || XL3_RC=$?
   fge_reap "$FOUND_NAME"
   XL3_OUT=$(cat "$WORK/xl3-push.out")
@@ -454,7 +446,7 @@ if [ "${FG_E2E_LARGE_PUSH:-0}" = "1" ]; then
   FIND_PORT_AND_SERVE_XL xl3-retry "$STORAGE_XL3" "$REPOID_XL3" --receive-principal "$PRINCIPAL" --receive-max-input-mib 256 --receive-max-expanded-mib 512 --session-timeout-secs 60
   fge_assert_cmd FG-HH37-PUSH-044 'the retry serve session is listening' test -n "$FOUND_PORT"
   XL3_RETRY_RC=0
-  GIT_TERMINAL_PROMPT=0 git -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
+  GIT_TERMINAL_PROMPT=0 "$GIT_ORACLE_BIN" -C "$XL_SRC" -c protocol.version=1 -c pack.window=0 push \
     "git://127.0.0.1:$FOUND_PORT/$REPOID_XL3.git" main >"$WORK/xl3-retry.out" 2>&1 || XL3_RETRY_RC=$?
   fge_reap "$FOUND_NAME"
   fge_assert_eq FG-HH37-PUSH-045 0 "$XL3_RETRY_RC" 'the identical retried push resolves the unknown outcome'

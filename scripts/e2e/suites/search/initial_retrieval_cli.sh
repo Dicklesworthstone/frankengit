@@ -8,6 +8,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init search-initial-retrieval-cli
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg096-mcp-surface-h3f4.2
 fge_context scope 'Trusted local indexed retrieval, byte positions, finite work and original label membership.'

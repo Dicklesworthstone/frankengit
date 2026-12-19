@@ -7,6 +7,7 @@ set -euo pipefail
 . "${FGE_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/lib.sh}"
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_phase setup
 fge_context suite authority-faults
@@ -16,7 +17,7 @@ fge_step configure "FG_AUTHORITY_FAULT_SEED=$seed"
 
 fge_phase action
 fge_capture authority-fault-campaign \
-  env "FG_AUTHORITY_FAULT_SEED=0x$seed" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env "FG_AUTHORITY_FAULT_SEED=0x$seed" \
   cargo test -p fgit-authority --test fault_campaign -- --nocapture || true
 campaign_exit=$FGE_LAST_EXIT
 # `FGE_LAST_STDOUT` is intentionally capped for harness NDJSON records.  The

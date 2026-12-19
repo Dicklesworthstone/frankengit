@@ -24,7 +24,9 @@ MS_REPO=$(cd "$MS_DIR/../../../.." && pwd)
 # shellcheck source=/dev/null
 . "$MS_REPO/scripts/e2e/lib.sh"
 
+"$MS_REPO/scripts/e2e/oracle/oracle.sh" verify git-2.54.0
 fge_init fg036c-multicell-slo
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg036c-slo-economics-v6n
 fge_context crate fgit-slo
@@ -48,14 +50,14 @@ fge_assert_file FG-036C-E2E-001 "$MS_REPO/crates/fgit-slo/src/lib.rs" \
 
 # The measured binary's provenance. An evidence artifact that cannot name the
 # revision it measured is not evidence.
-SOURCE_REVISION=$(cd "$MS_REPO" && git rev-parse HEAD)
+SOURCE_REVISION=$(fge__git_revision "$MS_REPO")
 fge_context source_revision "$SOURCE_REVISION"
 fge_context host_cores "$(nproc 2>/dev/null || echo unknown)"
 
 fge_phase action
 # Guarded: fge_run returns the command's status and the suite trap would die
 # here on a nonzero exit before the assertions below could classify it.
-fge_run slo-measure env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_run slo-measure env \
   cargo run -q --release -p fgit-slo -- multicell >"$ARTIFACT" || true
 MEASURE_EXIT=$FGE_LAST_EXIT
 
@@ -116,7 +118,7 @@ fge_phase action
 # point is where adding concurrency stops adding throughput, which no
 # single-threaded sample can show.
 SAT_ARTIFACT="$artifact_dir/saturation.ndjson"
-fge_run slo-saturation env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_run slo-saturation env \
   cargo run -q --release -p fgit-slo -- saturation >"$SAT_ARTIFACT" || true
 SAT_EXIT=$FGE_LAST_EXIT
 

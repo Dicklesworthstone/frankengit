@@ -37,7 +37,6 @@ main() {
   fge_phase action
   fge_capture witness-refinement-campaign \
     env \
-      RCH_CARGO_WRAPPER_BYPASS=1 \
       "FGIT_WITNESS_CAMPAIGN_ARTIFACT_DIR=${artifacts}" \
       "FGIT_WITNESS_CAMPAIGN_SEED=${CAMPAIGN_SEED}" \
       cargo test --locked -p fgit-witness --test "${TEST_NAME}" -- --nocapture || campaign_exit=$?
@@ -48,7 +47,7 @@ main() {
     fge_artifact "${FGE_LAST_STDERR_FILE}" witness-refinement-worker-stderr
   fi
   fge_capture witness-sketch-type-control \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     cargo test --locked -p fgit-witness --doc || doctest_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" witness-sketch-type-control-stdout
@@ -91,6 +90,7 @@ main() {
 }
 
 fge_init fg025b-witness-refinement
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg025b-witness-evidence-zm8
 main

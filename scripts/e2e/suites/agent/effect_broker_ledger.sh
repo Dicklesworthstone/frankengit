@@ -24,7 +24,7 @@ main() {
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
   fge_capture effect-broker-ledger-tests \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     cargo test --locked -p fgit-agent --test "$TEST_NAME" -- --nocapture || test_exit=$?
   fge_obligation_close "$RUN_OBLIGATION"
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
@@ -50,5 +50,6 @@ main() {
 }
 
 fge_init fg073-effect-broker-ledger
+fge_cargo_target
 fge_kind cargo-test-wrapper
 main

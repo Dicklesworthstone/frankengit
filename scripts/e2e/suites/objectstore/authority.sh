@@ -20,6 +20,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -44,7 +45,7 @@ fge_phase action
 # 16696c6 earlier tonight, which is how the vacuous pass was visible at all
 # rather than sitting green in the receipt.
 fge_capture FG-006B-E2E-001-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-object-store --test authority_campaign -- --nocapture || true
 campaign_exit=$FGE_LAST_EXIT
 campaign_output="$FGE_LAST_STDOUT"

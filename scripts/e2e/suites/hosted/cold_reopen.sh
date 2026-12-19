@@ -197,6 +197,7 @@ main() {
 }
 
 fge_init fg-t82l-cold-reopen
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-t82l
 fge_context crates 'fgit-node,fgit-cli'

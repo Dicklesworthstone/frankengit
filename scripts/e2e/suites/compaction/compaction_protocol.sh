@@ -15,6 +15,7 @@ CP_REPO=$(cd "$CP_DIR/../../../.." && pwd)
 readonly CP_TEST="$CP_REPO/crates/fgit-compaction/tests/compaction_protocol.rs"
 
 fge_init fg079-compaction-protocol
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg079-compaction-protocol-8v5g
 fge_context crate fgit-compaction
@@ -24,7 +25,6 @@ fge_context non_claim 'This reference drill proves protocol behavior only. It do
 
 # Builds must stay in this checkout so the harness records artifacts created by
 # the target it actually invoked (AGENTS.md 16.2).
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 fge_phase setup
 fge_assert_file FG-079-E2E-001 "$CP_TEST" 'the compaction protocol drill is present'

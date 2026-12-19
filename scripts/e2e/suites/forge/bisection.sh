@@ -8,6 +8,7 @@ fi
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init forge-bisection
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg038b-bisect-evidence-vnr
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"

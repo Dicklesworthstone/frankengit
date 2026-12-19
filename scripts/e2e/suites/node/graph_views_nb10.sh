@@ -24,6 +24,7 @@
 # Bead: frankengit-fg064-context-routing-6hmx.1 (NB-10).
 # Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -33,7 +34,7 @@ fge_init graph-views-nb10
 fge_kind e2e-binary
 fge_context bead frankengit-fg064-context-routing-6hmx.1
 fge_context evidence_class "e2e_binary_graph_views_nb10"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-node local CLI (fg graph view), loopback Smart HTTP (fg serve-http GET /api/v1/graph/views/<view>), and stdio MCP (fg mcp --allow-source frankengit_graph_view) verification across all five NB-10 registered views (GRAPH-002, GRAPH-006..009) with real imported multi-commit Git history, canonical issues/cross-references, RaptorQ microsegment protection, and canonical private-repository authorization. Does not claim multi-region replication or external runner sandboxing."
 
 fge_phase setup

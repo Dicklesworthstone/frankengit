@@ -30,6 +30,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init verified-reads-tamper
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 # crate : target : expected case count
@@ -89,7 +90,6 @@ LOAD_BEARING=(
 
 fge_phase setup
 fge_context suite verify-verified-reads-tamper
-fge_note tooling "RCH_CARGO_WRAPPER_BYPASS=1 per AGENTS.md 16.2 so the rch offload wrapper is bypassed"
 
 fge_phase action
 
@@ -103,7 +103,7 @@ for entry in "${TARGETS[@]}"; do
   crate=${entry%%:*}
   rest=${entry#*:}
   target=${rest%%:*}
-  fge_capture "run-$target" env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture "run-$target" env \
     cargo test -p "$crate" --test "$target" -- --nocapture --test-threads=1 || true
   EXIT_OF[$target]=$FGE_LAST_EXIT
   OUT_OF[$target]=$FGE_LAST_STDOUT_FILE

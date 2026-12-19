@@ -210,6 +210,7 @@ main() {
 }
 
 fge_init fg-6cyf-joint-debt
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-6cyf
 fge_context crates 'fgit-resource,fgit-repair,fgit-node,fgit-cli'

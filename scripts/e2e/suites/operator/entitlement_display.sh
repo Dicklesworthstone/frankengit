@@ -8,15 +8,17 @@
 # absent, expired-signed, and tampered entitlement file, proving outcomes are
 # identical and no outbound network connection is attempted.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init operator-entitlement-display
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.65
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Production fg binaries carry PINNED_SUPPORT_ENTITLEMENT_ROOT=None until the owner supplies the production root key, so well-formed signed files report root_not_configured on real fg while structurally malformed files report malformed and missing files report absent. All nine statuses with a test root are proven by Rust unit/integration tests.'
 
 fge_phase setup
@@ -280,7 +282,7 @@ def main() -> int:
     fg = sys.argv[1]
     summary_path = Path(sys.argv[2])
     work = Path(sys.argv[3])
-    git = os.environ.get("GIT_ORACLE_BIN", "git")
+    git_bin = os.environ["GIT_ORACLE_BIN"]
     home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
     env = {
@@ -305,7 +307,7 @@ def main() -> int:
     }
     results = {}
     for name, payload in cases.items():
-        results[name] = run_case(fg, git, work, name, payload, env)
+        results[name] = run_case(fg, git_bin, work, name, payload, env)
 
     # Confirm no outbound connection attempt by fg entitlement show / doctor
     # when strace is available (optional host capability).

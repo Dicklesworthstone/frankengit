@@ -5,6 +5,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$ROOT/scripts/e2e/lib.sh}"
 fge_init settled-decisions
+fge_context helper_runtime python3
 fge_kind static-check
 fge_context bead frankengit-root-doctrine-x2mv.4.85
 fge_context evidence_class document_and_dependency_consistency

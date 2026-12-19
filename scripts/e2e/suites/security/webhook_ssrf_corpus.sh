@@ -19,10 +19,9 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 # The worktree's own target directory, never another pane's (AGENTS.md 16.2).
-readonly DEFAULT_TARGET_DIR="$REPOSITORY_ROOT/target"
 
 main() {
-  local target_dir="${CARGO_TARGET_DIR:-$DEFAULT_TARGET_DIR}"
+  local target_dir="${CARGO_TARGET_DIR}"
   local artifact_dir
   local verdict_ndjson
   local test_exit=0
@@ -49,7 +48,7 @@ main() {
   # one from the current workspace crates.
   local fg_bin="${FG_BIN:-}"
   if [[ -z "$fg_bin" ]]; then
-    fge_run_ok fg-build env CARGO_TARGET_DIR="$target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+    fge_run_ok fg-build env CARGO_TARGET_DIR="$target_dir" \
       cargo build --locked -p fgit-cli --bin fg
     fg_bin="$target_dir/debug/fg"
   fi
@@ -58,7 +57,7 @@ main() {
 
   # 1. Run fgit-forge integration test target: webhook_ssrf_corpus
   fge_capture webhook-ssrf-rust-corpus \
-    env CARGO_TARGET_DIR="$target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+    env CARGO_TARGET_DIR="$target_dir" \
     cargo test --locked -p fgit-forge --test webhook_ssrf_corpus -- --nocapture || test_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "$FGE_LAST_STDOUT_FILE" webhook-ssrf-corpus-stdout
@@ -251,7 +250,7 @@ main() {
   local node_test_exit=0
   local node_test_output=''
   fge_capture webhook-node-delivery-tests \
-    env CARGO_TARGET_DIR="$target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+    env CARGO_TARGET_DIR="$target_dir" \
     cargo test --locked -p fgit-node --lib webhook -- --nocapture || node_test_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     node_test_output="$(<"$FGE_LAST_STDOUT_FILE")"
@@ -376,6 +375,7 @@ main() {
 }
 
 fge_init webhook_ssrf_corpus
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg046b-webhook-ssrf-rdro
 fge_context suite webhook-ssrf-corpus

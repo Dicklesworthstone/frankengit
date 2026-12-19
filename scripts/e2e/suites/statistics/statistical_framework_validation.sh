@@ -61,7 +61,6 @@ main() {
   fge_phase action
   fge_capture statistics-validation-campaign \
     env \
-      RCH_CARGO_WRAPPER_BYPASS=1 \
       "FGIT_STATISTICS_CAMPAIGN_ARTIFACT_DIR=${artifacts}" \
       cargo test --locked -p fgit-statistics --test validation_campaign || campaign_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
@@ -118,6 +117,7 @@ main() {
 }
 
 fge_init fg054b-statistical-validation
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-un75
 main

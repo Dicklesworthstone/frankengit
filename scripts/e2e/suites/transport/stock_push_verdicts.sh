@@ -5,15 +5,17 @@
 # frankengit-root-doctrine-x2mv.4.49 (acceptance 3, git daemon).
 # Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init stock-push-verdicts
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead 'frankengit-87c7 frankengit-root-doctrine-x2mv.4.49'
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'One SHA-1 node per transport over loopback and one refused graph class (a file-mode entry naming a tree, EvidenceInvalid). Stock git cannot push a ref at a missing object; the other verdict codes share the same classification and are covered by unit and in-process HTTP tests, not pushed here.'
 
 fge_phase setup
@@ -25,7 +27,7 @@ fge_phase action
 WORK="$(fge_tempdir stock-push-verdicts)"
 SUMMARY="$WORK/summary.json"
 fge_run_timeout 900 campaign python3 "$E2E_ROOT/stock_push_verdicts.py" \
-  --fg "$FG_BIN" --git "${GIT_ORACLE_BIN:-git}" --summary "$SUMMARY" || true
+  --fg "$FG_BIN" --git "$GIT_ORACLE_BIN" --summary "$SUMMARY" || true
 fge_assert_exit PUSH-VERDICT-002 0 "$FGE_LAST_EXIT" 'the campaign ran to completion'
 field() {
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' \

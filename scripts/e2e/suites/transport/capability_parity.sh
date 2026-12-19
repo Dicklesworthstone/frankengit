@@ -9,16 +9,18 @@
 # receive-pack capability list (git push --dry-run). Any capability one
 # transport advertises and another does not fails its assertion by name.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init capability-parity
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.8
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context ssh_version "$(ssh -V 2>&1)"
 fge_context non_claim 'One SHA-1 node, loopback, stock git and OpenSSH; compares advertised capability sets only, not the behaviour behind each capability.'
 

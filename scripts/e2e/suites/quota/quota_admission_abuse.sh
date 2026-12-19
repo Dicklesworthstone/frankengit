@@ -16,6 +16,7 @@ REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd -P)"
 . "${REPOSITORY_ROOT}/scripts/e2e/lib.sh"
 
 fge_init fg056b-quota-admission-abuse
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -31,7 +32,7 @@ fge_phase action
 run_test_step() {
   local step="$1"
   local filter="$2"
-  fge_capture "${step}" env RCH_CARGO_WRAPPER_BYPASS=1 cargo test --locked -p fgit-resource --test quota_admission_abuse "${filter}" -- --exact || true
+  fge_capture "${step}" env cargo test --locked -p fgit-resource --test quota_admission_abuse "${filter}" -- --exact || true
 }
 
 run_test_step step-cross-tenant-isolation test_cross_tenant_quota_isolation_under_abuse

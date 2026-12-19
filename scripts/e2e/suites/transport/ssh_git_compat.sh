@@ -27,6 +27,7 @@
 # `fg serve` takes. For the acceptance envelope use a RELEASE FG_BIN and
 # >= 209715200 bytes.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -38,7 +39,7 @@ fge_context bead frankengit-root-doctrine-x2mv.4.4
 fge_context crate fgit-ssh
 fge_context evidence_class e2e_binary_stock_client
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Host Git and OpenSSH interoperability with one local fg serve-ssh worker and fg serve-http on the same node. No oracle, throughput, multi-client or hostile-network claim.'
 export GIT_HTTP_USER_AGENT='frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)'
 
@@ -74,24 +75,24 @@ fge_assert_cmd SSH-COMPAT-002 'the supplied fg binary is executable' test -x "$F
 WORK="$(fge_tempdir ssh-compat)"
 STORAGE="$WORK/storage"
 SRC="$WORK/src"
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email ssh-compat@invalid.example
-git -C "$SRC" config user.name 'SSH compat fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email ssh-compat@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'SSH compat fixture'
 FILE_BYTES=$(( BASE_BYTES < 8000000 ? BASE_BYTES : 8000000 ))
 FILES=$(( (BASE_BYTES + FILE_BYTES - 1) / FILE_BYTES ))
 fge_context base_files "$FILES"
 for file in $(seq 1 "$FILES"); do
   head -c "$FILE_BYTES" /dev/urandom > "$SRC/data-$file.bin"
 done
-git -C "$SRC" add -A
-git -C "$SRC" commit -qm 'base'
+"$GIT_ORACLE_BIN" -C "$SRC" add -A
+"$GIT_ORACLE_BIN" -C "$SRC" commit -qm 'base'
 for version in $(seq 1 "$VERSIONS"); do
   # Rewrite 4 KiB of one file in place: it deltas cheaply against the last.
   target=$(( (version - 1) % FILES + 1 ))
   head -c 4096 /dev/urandom | dd of="$SRC/data-$target.bin" bs=4096 seek="$version" conv=notrunc status=none
   printf 'version %s\n' "$version" > "$SRC/VERSION"
-  git -C "$SRC" add -A
-  git -C "$SRC" commit -qm "version $version"
+  "$GIT_ORACLE_BIN" -C "$SRC" add -A
+  "$GIT_ORACLE_BIN" -C "$SRC" commit -qm "version $version"
 done
 
 INIT_RC=0
@@ -134,11 +135,11 @@ SSH_REST="-p $SSH_PORT -i $WORK/client_rw -o StrictHostKeyChecking=no -o UserKno
 SSH_CMD="ssh -o ConnectTimeout=5 $SSH_REST"
 SSH_PATIENT="ssh -o ConnectTimeout=150 $SSH_REST"
 REMOTE="ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git"
-git -C "$SRC" remote add fg "$REMOTE"
+"$GIT_ORACLE_BIN" -C "$SRC" remote add fg "$REMOTE"
 
 # 1. Initial push of the whole delta-bearing history into the empty node.
 INITIAL_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" git -C "$SRC" push -q fg main 2>"$WORK/initial.err" || INITIAL_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" -C "$SRC" push -q fg main 2>"$WORK/initial.err" || INITIAL_RC=$?
 fge_assert_eq SSH-COMPAT-005 0 "$INITIAL_RC" 'initial push of the full history into an empty node succeeds'
 
 # 2. Clones over protocol v0 and v2 are exact. A packet trace first proves
@@ -148,7 +149,7 @@ fge_assert_eq SSH-COMPAT-005 0 "$INITIAL_RC" 'initial push of the full history i
 for version in 0 2; do
   NEGOTIATE_RC=0
   GIT_TRACE_PACKET="$WORK/trace-v$version" GIT_SSH_COMMAND="$SSH_CMD" timeout 300 \
-    git -c protocol.version="$version" ls-remote "$REMOTE" >/dev/null 2>"$WORK/ls-remote-v$version.err" || NEGOTIATE_RC=$?
+    "$GIT_ORACLE_BIN" -c protocol.version="$version" ls-remote "$REMOTE" >/dev/null 2>"$WORK/ls-remote-v$version.err" || NEGOTIATE_RC=$?
   fge_assert_eq "SSH-COMPAT-11$version" 0 "$NEGOTIATE_RC" "protocol v$version ls-remote succeeds"
   if [ "$version" = 2 ]; then
     fge_assert_cmd SSH-COMPAT-122 'the server answers a v2 client with a protocol v2 capability advertisement' \
@@ -158,41 +159,41 @@ for version in 0 2; do
       bash -c '! grep -Eq "< version 2$" "$1"' _ "$WORK/trace-v0"
   fi
   CLONE_RC=0
-  GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" git -c protocol.version="$version" clone -q "$REMOTE" "$WORK/clone-v$version" 2>"$WORK/clone-v$version.err" || CLONE_RC=$?
+  GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" -c protocol.version="$version" clone -q "$REMOTE" "$WORK/clone-v$version" 2>"$WORK/clone-v$version.err" || CLONE_RC=$?
   fge_assert_eq "SSH-COMPAT-01$version" 0 "$CLONE_RC" "protocol v$version clone succeeds"
-  fge_assert_eq "SSH-COMPAT-02$version" "$(git -C "$SRC" rev-parse main)" \
-    "$(git -C "$WORK/clone-v$version" rev-parse HEAD 2>/dev/null || echo missing)" "protocol v$version clone observes the pushed tip"
+  fge_assert_eq "SSH-COMPAT-02$version" "$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)" \
+    "$("$GIT_ORACLE_BIN" -C "$WORK/clone-v$version" rev-parse HEAD 2>/dev/null || echo missing)" "protocol v$version clone observes the pushed tip"
   FSCK_RC=0
-  git -C "$WORK/clone-v$version" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
+  "$GIT_ORACLE_BIN" -C "$WORK/clone-v$version" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
   fge_assert_eq "SSH-COMPAT-03$version" 0 "$FSCK_RC" "protocol v$version clone passes strict fsck"
   fge_assert_cmd "SSH-COMPAT-04$version" "protocol v$version clone content is byte-identical" diff -rq -x .git "$WORK/clone-v$version" "$SRC"
 done
 
 # 3. Incremental push, then a v2 fetch into the earlier clone sees it exactly.
 printf 'incremental\n' > "$SRC/INCREMENTAL"
-git -C "$SRC" add -A
-git -C "$SRC" commit -qm 'incremental'
+"$GIT_ORACLE_BIN" -C "$SRC" add -A
+"$GIT_ORACLE_BIN" -C "$SRC" commit -qm 'incremental'
 INCR_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" git -C "$SRC" push -q fg main 2>"$WORK/incremental.err" || INCR_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" -C "$SRC" push -q fg main 2>"$WORK/incremental.err" || INCR_RC=$?
 fge_assert_eq SSH-COMPAT-050 0 "$INCR_RC" 'incremental push succeeds'
 FETCH_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" git -C "$WORK/clone-v2" -c protocol.version=2 fetch -q origin 2>"$WORK/fetch-v2.err" || FETCH_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" -C "$WORK/clone-v2" -c protocol.version=2 fetch -q origin 2>"$WORK/fetch-v2.err" || FETCH_RC=$?
 fge_assert_eq SSH-COMPAT-051 0 "$FETCH_RC" 'protocol v2 fetch after the incremental push succeeds'
-fge_assert_eq SSH-COMPAT-052 "$(git -C "$SRC" rev-parse main)" \
-  "$(git -C "$WORK/clone-v2" rev-parse origin/main 2>/dev/null || echo missing)" 'the v2 fetch observes the incremental tip'
+fge_assert_eq SSH-COMPAT-052 "$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)" \
+  "$("$GIT_ORACLE_BIN" -C "$WORK/clone-v2" rev-parse origin/main 2>/dev/null || echo missing)" 'the v2 fetch observes the incremental tip'
 
 # 4. A direct push to the review-protected ref is refused by admission and
 #    reported through report-status; the ref is not created.
 REFUSED_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout 300 git -C "$SRC" push fg main:refs/heads/protected >"$WORK/refused.out" 2>"$WORK/refused.err" || REFUSED_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout 300 "$GIT_ORACLE_BIN" -C "$SRC" push fg main:refs/heads/protected >"$WORK/refused.out" 2>"$WORK/refused.err" || REFUSED_RC=$?
 fge_assert_cmd SSH-COMPAT-060 'a direct push to a review-protected ref is refused' test "$REFUSED_RC" -ne 0
 fge_assert_cmd SSH-COMPAT-061 'the refusal arrives through report-status' grep -Eq 'remote rejected|\[rejected\]' "$WORK/refused.err"
 AFTER_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout 300 git ls-remote "$REMOTE" >"$WORK/after.refs" 2>"$WORK/after.err" || AFTER_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout 300 "$GIT_ORACLE_BIN" ls-remote "$REMOTE" >"$WORK/after.refs" 2>"$WORK/after.err" || AFTER_RC=$?
 fge_assert_eq SSH-COMPAT-062 0 "$AFTER_RC" 'ls-remote after the refusal succeeds'
 fge_assert_cmd SSH-COMPAT-063 'the refused ref was not created' bash -c '! grep -q "refs/heads/protected" "$1"' _ "$WORK/after.refs"
-fge_assert_eq SSH-COMPAT-064 "$(git -C "$SRC" rev-parse main)" \
-  "$(awk '$2 == "refs/heads/main" {print $1}' "$WORK/after.refs")" 'main is unchanged by the refused push'
+fge_assert_eq SSH-COMPAT-064 "$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)" \
+  "$(sed -nE 's|^([^[:space:]]+)[[:space:]]+refs/heads/main$|\1|p' "$WORK/after.refs")" 'main is unchanged by the refused push'
 
 # 4b. Once an authenticated command runs, client silence is bounded by the
 #     session timeout (default 300 s), not the 60 s pre-command bound: git
@@ -208,7 +209,7 @@ QUIET_WAIT=$(( $(date +%s) - QUIET_START ))
 fge_context quiet_command_wait_s "$QUIET_WAIT"
 fge_assert_eq SSH-COMPAT-065 0 "$QUIET_RC" 'an upload-pack session whose client is silent for 75 s after the advertisement ends cleanly'
 fge_assert_cmd SSH-COMPAT-066 'premise: the quiet session advertised main and its client really stayed silent for >= 75 s' \
-  bash -c 'grep -aq "$1 refs/heads/main" "$2" && test "$3" -ge 75' _ "$(git -C "$SRC" rev-parse main)" "$WORK/quiet.out" "$QUIET_WAIT"
+  bash -c 'grep -aq "$1 refs/heads/main" "$2" && test "$3" -ge 75' _ "$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)" "$WORK/quiet.out" "$QUIET_WAIT"
 
 # 5. A silent client holds the only worker until the session read timeout
 #    (60 s) releases it; a real clone queued behind it then succeeds.
@@ -216,7 +217,7 @@ exec 7<>"/dev/tcp/127.0.0.1/$SSH_PORT"
 sleep 1
 SILENT_START=$(date +%s)
 SILENT_RC=0
-GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" git clone -q "$REMOTE" "$WORK/after-silent" 2>"$WORK/after-silent.err" || SILENT_RC=$?
+GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" clone -q "$REMOTE" "$WORK/after-silent" 2>"$WORK/after-silent.err" || SILENT_RC=$?
 SILENT_WAIT=$(( $(date +%s) - SILENT_START ))
 exec 7<&- 7>&- || true
 fge_context silent_client_wait_s "$SILENT_WAIT"
@@ -225,13 +226,13 @@ fge_assert_cmd SSH-COMPAT-071 'the queued clone waited for the session read time
 
 # 6. A clone killed mid-transfer does not wedge the server.
 CANCEL_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout -s KILL 1 git clone -q "$REMOTE" "$WORK/cancelled" 2>/dev/null || CANCEL_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout -s KILL 1 "$GIT_ORACLE_BIN" clone -q "$REMOTE" "$WORK/cancelled" 2>/dev/null || CANCEL_RC=$?
 fge_context cancelled_clone_rc "$CANCEL_RC"
 sleep 2
 fge_assert_cmd SSH-COMPAT-080 'the server is still running after a cancelled clone' kill -0 "$FGE_LAST_PID"
 RESUME_RC=0
 RESUME_START=$(date +%s)
-GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" git clone -q "$REMOTE" "$WORK/after-cancel" 2>"$WORK/after-cancel.err" || RESUME_RC=$?
+GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" clone -q "$REMOTE" "$WORK/after-cancel" 2>"$WORK/after-cancel.err" || RESUME_RC=$?
 # With one worker, this includes any time the server kept working for the
 # killed client; a disconnect should stop pack planning promptly.
 fge_context after_cancel_clone_s "$(( $(date +%s) - RESUME_START ))"
@@ -241,11 +242,11 @@ fge_assert_cmd SSH-COMPAT-082 'the post-cancellation clone content is byte-ident
 # 7. HTTP-vs-SSH differential: the refs and the complete object set a mirror
 #    clone receives over SSH equal those `fg serve-http` returns from the same
 #    node. The SSH listener is reaped first, so one process owns the node.
-objects() { git -C "$1" cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype) %(objectsize)' | sort; }
+objects() { "$GIT_ORACLE_BIN" -C "$1" cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype) %(objectsize)' | sort; }
 SSH_REFS_RC=0
-GIT_SSH_COMMAND="$SSH_CMD" timeout 300 git ls-remote "$REMOTE" >"$WORK/ssh.refs" 2>"$WORK/ssh-refs.err" || SSH_REFS_RC=$?
+GIT_SSH_COMMAND="$SSH_CMD" timeout 300 "$GIT_ORACLE_BIN" ls-remote "$REMOTE" >"$WORK/ssh.refs" 2>"$WORK/ssh-refs.err" || SSH_REFS_RC=$?
 SSH_MIRROR_RC=0
-GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" git clone -q --mirror "$REMOTE" "$WORK/ssh-mirror" 2>"$WORK/ssh-mirror.err" || SSH_MIRROR_RC=$?
+GIT_SSH_COMMAND="$SSH_PATIENT" timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" clone -q --mirror "$REMOTE" "$WORK/ssh-mirror" 2>"$WORK/ssh-mirror.err" || SSH_MIRROR_RC=$?
 fge_assert_eq SSH-COMPAT-090 0 "$((SSH_REFS_RC + SSH_MIRROR_RC))" 'ls-remote and a mirror clone over SSH succeed'
 fge_reap "$SSH_NAME"
 
@@ -265,18 +266,18 @@ done
 fge_assert_cmd SSH-COMPAT-091 'fg serve-http serves the same node on loopback' test -n "$HTTP_URL"
 HTTP_AUTH="Authorization: Bearer $(cat "$WORK/http.token")"
 HTTP_REFS_RC=0
-timeout 300 git -c http.extraHeader="$HTTP_AUTH" ls-remote "$HTTP_URL" >"$WORK/http.refs" 2>"$WORK/http-refs.err" || HTTP_REFS_RC=$?
+timeout 300 "$GIT_ORACLE_BIN" -c http.extraHeader="$HTTP_AUTH" ls-remote "$HTTP_URL" >"$WORK/http.refs" 2>"$WORK/http-refs.err" || HTTP_REFS_RC=$?
 HTTP_MIRROR_RC=0
-timeout "$TRANSFER_SECS" git -c http.extraHeader="$HTTP_AUTH" clone -q --mirror "$HTTP_URL" "$WORK/http-mirror" 2>"$WORK/http-mirror.err" || HTTP_MIRROR_RC=$?
+timeout "$TRANSFER_SECS" "$GIT_ORACLE_BIN" -c http.extraHeader="$HTTP_AUTH" clone -q --mirror "$HTTP_URL" "$WORK/http-mirror" 2>"$WORK/http-mirror.err" || HTTP_MIRROR_RC=$?
 fge_assert_eq SSH-COMPAT-092 0 "$((HTTP_REFS_RC + HTTP_MIRROR_RC))" 'ls-remote and a mirror clone over HTTP succeed'
 fge_assert_cmd SSH-COMPAT-093 'the SSH ref advertisement names main at the pushed tip' \
-  grep -q "^$(git -C "$SRC" rev-parse main)[[:space:]]refs/heads/main\$" "$WORK/ssh.refs"
+  grep -q "^$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)[[:space:]]refs/heads/main\$" "$WORK/ssh.refs"
 fge_assert_cmd SSH-COMPAT-094 'HTTP and SSH advertise identical refs' diff -q "$WORK/ssh.refs" "$WORK/http.refs"
 objects "$WORK/ssh-mirror" >"$WORK/ssh.objects"
 objects "$WORK/http-mirror" >"$WORK/http.objects"
 fge_context differential_objects "$(wc -l <"$WORK/ssh.objects" | tr -d ' ')"
 fge_assert_cmd SSH-COMPAT-095 'the SSH mirror holds the whole pushed history' \
-  test "$(wc -l <"$WORK/ssh.objects")" -ge "$(git -C "$SRC" rev-list --objects --all | wc -l)"
+  test "$(wc -l <"$WORK/ssh.objects")" -ge "$("$GIT_ORACLE_BIN" -C "$SRC" rev-list --objects --all | wc -l)"
 fge_assert_cmd SSH-COMPAT-096 'HTTP and SSH mirror clones hold the identical object set' diff -q "$WORK/ssh.objects" "$WORK/http.objects"
 
 fge_phase teardown

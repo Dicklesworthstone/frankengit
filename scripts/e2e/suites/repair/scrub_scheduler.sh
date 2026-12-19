@@ -26,7 +26,6 @@ main() {
 
   fge_phase action
   fge_capture 'scrub-scheduler-worker' env \
-    'RCH_CARGO_WRAPPER_BYPASS=1' \
     cargo test --locked -p fgit-repair --test "$TEST_NAME" \
     || worker_exit=$?
 
@@ -62,6 +61,7 @@ main() {
 }
 
 fge_init fg078-scrub-scheduler
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg078-scrub-scheduler-k57b
 fge_context crate fgit-repair

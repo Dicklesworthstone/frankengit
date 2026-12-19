@@ -45,6 +45,7 @@ readonly PIN_ID="${FGIT_TREEFS_ORACLE_PIN:-git-2.54.0}"
 readonly CORPUS_SCHEMA="frankengit.treefs-export-corpus.v1"
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -407,7 +408,7 @@ else
   # Capturing the exit and asserting on it is the whole point; letting `set -e`
   # pre-empt that turns a reportable failure into a missing report.
   fge_run FG-026D-DIFF-003-run \
-    env RCH_CARGO_WRAPPER_BYPASS=1 FGIT_TREEFS_EXPORT_CORPUS="$CORPUS" \
+    env FGIT_TREEFS_EXPORT_CORPUS="$CORPUS" \
     cargo test --locked -p fgit-treefs --test export_differential -- --ignored --nocapture || true
   differential_exit=$FGE_LAST_EXIT
 
@@ -436,7 +437,7 @@ mkdir -p "$CRASH_DIR"
 
 crash_driver() {
   local phase=$1 out=$2
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     FGIT_TREEFS_CRASH_AT="$phase" \
     FGIT_TREEFS_CRASH_OUT="$out" \
     cargo test --locked -p fgit-treefs --test export_crash_driver -- --ignored >/dev/null 2>&1
@@ -511,7 +512,7 @@ probe_out="$CRASH_DIR/probe.fingerprint"
 # work: cargo runs test binaries with the current directory set to the package
 # root, so the export would run in crates/fgit-treefs while this checked an
 # empty directory nothing was going to touch -- an assertion that cannot fail.
-env RCH_CARGO_WRAPPER_BYPASS=1 \
+env \
   FGIT_TREEFS_CRASH_AT="" \
   FGIT_TREEFS_CRASH_OUT="$probe_out" \
   FGIT_TREEFS_PROBE_DIR="$probe_dir" \

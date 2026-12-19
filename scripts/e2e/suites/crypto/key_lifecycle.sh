@@ -27,6 +27,8 @@ KL_REPO=$(cd "$KL_DIR/../../../.." && pwd)
 . "$KL_REPO/scripts/e2e/lib.sh"
 
 fge_init fg057-key-lifecycle
+fge_context helper_runtime python3
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg057-crypto-keys-q04
 fge_context crate fgit-crypto
@@ -60,27 +62,27 @@ fge_assert_file FG-057-E2E-006 "$KL_GOLDENS/seal.py" \
 fge_phase action
 
 fge_run crypto-keyed-vectors \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --test keyed_vectors || true
 kl_vectors_exit=$FGE_LAST_EXIT
 
 fge_run crypto-key-purposes \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --test key_purposes || true
 kl_purposes_exit=$FGE_LAST_EXIT
 
 fge_run crypto-key-lifecycle \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --test key_lifecycle || true
 kl_lifecycle_exit=$FGE_LAST_EXIT
 
 fge_run crypto-signing \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --test signing || true
 kl_signing_exit=$FGE_LAST_EXIT
 
 fge_run crypto-sealing \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --test sealing || true
 kl_sealing_exit=$FGE_LAST_EXIT
 
@@ -88,7 +90,7 @@ kl_sealing_exit=$FGE_LAST_EXIT
 # doctests, which only a doc-test run executes. Skipping it here would leave
 # "cross-purpose use is unrepresentable" untested by this suite.
 fge_run crypto-doctests \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-crypto --doc || true
 kl_doctests_exit=$FGE_LAST_EXIT
 
@@ -141,9 +143,13 @@ fge_note 'external dependencies declared by fgit-crypto' "$(echo "$kl_external" 
 
 kl_unadmitted=""
 for kl_dep in $kl_external; do
-  if ! awk -F'\t' -v dep="$kl_dep" \
-      '$2 == dep && $4 == "allow_direct_first_party" && $10 == "active" { found = 1 }
-       END { exit !found }' "$kl_policy"; then
+  if ! python3 -IB -c '
+import sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    rows = (line.rstrip("\n").split("\t") for line in stream)
+    sys.exit(0 if any(len(r) >= 10 and r[1] == sys.argv[2] and
+                      r[3] == "allow_direct_first_party" and r[9] == "active"
+                      for r in rows) else 1)' "$kl_policy" "$kl_dep"; then
     kl_unadmitted="$kl_unadmitted $kl_dep"
   fi
 done

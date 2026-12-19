@@ -20,6 +20,7 @@ RQ_REPO=$(cd "$RQ_DIR/../../../.." && pwd)
 . "$RQ_REPO/scripts/e2e/lib.sh"
 
 fge_init fg024b-raptorq-drill
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg024b-raptorq-campaigns-kp1
 fge_context crate fgit-raptorq
@@ -39,14 +40,14 @@ fge_assert_file FG-024b-E2E-001 \
 fge_phase action
 
 fge_run raptorq-adversarial \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-raptorq --test raptorq_adversarial || true
 rq_adversarial_exit=$FGE_LAST_EXIT
 
 # fg024a's own inline tests reach private state this campaign cannot. They are
 # the implementer's half of the coverage and must stay green beside it.
 fge_run raptorq-implementer-tests \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-raptorq --lib || true
 rq_lib_exit=$FGE_LAST_EXIT
 

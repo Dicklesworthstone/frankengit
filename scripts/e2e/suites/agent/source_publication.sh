@@ -3,6 +3,7 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init agent-source-publication
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context suite sponsored-source-publication
 [[ -n "${FG_BIN:-}" && -x "$FG_BIN" ]] || { echo 'native prebuilt FG_BIN required' >&2; exit 2; }

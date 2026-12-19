@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # e2e: real stock git-lfs basic upload/download, native identity, restart and refusals.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init git-lfs-basic-transfer
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg053-lfs-i3h
 fge_context evidence_class e2e_binary_stock_client
@@ -13,11 +15,11 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd LFS-BASIC-001 'FG_BIN names an already-built executable' test -x "$FG_BIN"
 [[ -x "$FG_BIN" ]] || fge_die 'Git LFS requires a prebuilt FG_BIN; no build or substitute server is run'
-fge_assert_cmd LFS-BASIC-002 'stock git-lfs is installed' "${GIT_ORACLE_BIN:-git}" lfs version
+fge_assert_cmd LFS-BASIC-002 'stock git-lfs is installed' "$GIT_ORACLE_BIN" lfs version
 WORK="$(fge_tempdir git-lfs-basic)"
 fge_phase action
 fge_capture roundtrip python3 "$E2E_ROOT/lfs_roundtrip.py" --fg "$FG_BIN" \
-    --git "${GIT_ORACLE_BIN:-git}" --artifact-dir "$WORK/run" || true
+    --git "$GIT_ORACLE_BIN" --artifact-dir "$WORK/run" || true
 RC=$FGE_LAST_EXIT
 OUTPUT=$FGE_LAST_STDOUT
 fge_phase assert

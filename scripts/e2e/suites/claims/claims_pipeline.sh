@@ -10,6 +10,7 @@ CP_REPO=$(cd "$CP_DIR/../../../.." && pwd)
 . "$CP_REPO/scripts/e2e/lib.sh"
 
 fge_init fg055-claims-pipeline
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg055-claims-evidence-eu7
 fge_context checker fgit-registry-check
@@ -40,7 +41,7 @@ write_claim() {
 run_claims_gate() {
   local label=$1
   fge_capture "claims-$label" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 cargo run --quiet \
+    env cargo run --quiet \
     --manifest-path "$CP_REPO/tools/registry-check/Cargo.toml" -- \
     claims --root "$CP_FIXTURE" || true
   CP_GATE_EXIT=$FGE_LAST_EXIT
@@ -58,7 +59,7 @@ CP_WEAK_OUTPUT=$CP_GATE_OUTPUT
 
 write_claim CLAIM-004
 fge_capture claims-status \
-  env RCH_CARGO_WRAPPER_BYPASS=1 cargo run --quiet \
+  env cargo run --quiet \
   --manifest-path "$CP_REPO/tools/registry-check/Cargo.toml" -- \
   claims-status --root "$CP_FIXTURE"
 CP_STATUS_OUTPUT=$FGE_LAST_STDOUT

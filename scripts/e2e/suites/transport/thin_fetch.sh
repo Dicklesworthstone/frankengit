@@ -5,15 +5,17 @@
 # gets a self-contained pack. Bead: frankengit-pazc (acceptance 2; served half
 # of 3). Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init thin-fetch
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-pazc
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'One synthetic SHA-1 corpus (a 60,000-line file shifted by a few lines) per transport and protocol, over loopback; not the FG-028c performance harness, not SSH, not a claim of upstream byte parity.'
 # The thin fetch must receive at most this share of the clone pack's bytes.
 # Declared here, not in prose: a thin fetch of a small shift carries a delta,
@@ -30,7 +32,7 @@ fge_phase action
 WORK="$(fge_tempdir thin-fetch)"
 SUMMARY="$WORK/summary.json"
 fge_run_timeout 1200 campaign python3 "$E2E_ROOT/thin_fetch_smoke.py" \
-  --fg "$FG_BIN" --git "${GIT_ORACLE_BIN:-git}" --summary "$SUMMARY" || true
+  --fg "$FG_BIN" --git "$GIT_ORACLE_BIN" --summary "$SUMMARY" || true
 fge_assert_exit THIN-FETCH-002 0 "$FGE_LAST_EXIT" 'the campaign ran to completion'
 field() {
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' \

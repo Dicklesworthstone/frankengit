@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 # shellcheck source=../../lib.sh
@@ -24,13 +25,13 @@ REPOSITORY=22222222222222222222222222222222
 PRINCIPAL=44444444444444444444444444444444
 
 mkdir -p "${SRC}"
-git -C "${SRC}" init -q -b main
-git -C "${SRC}" config user.email fg038@invalid.example
-git -C "${SRC}" config user.name 'FrankenGit FG-038 E2E'
+"$GIT_ORACLE_BIN" -C "${SRC}" init -q -b main
+"$GIT_ORACLE_BIN" -C "${SRC}" config user.email fg038@invalid.example
+"$GIT_ORACLE_BIN" -C "${SRC}" config user.name 'FrankenGit FG-038 E2E'
 printf 'authenticated history\n' > "${SRC}/README"
-git -C "${SRC}" add README
-git -C "${SRC}" commit -qm 'historical fixture'
-TIP="$(git -C "${SRC}" rev-parse HEAD)"
+"$GIT_ORACLE_BIN" -C "${SRC}" add README
+"$GIT_ORACLE_BIN" -C "${SRC}" commit -qm 'historical fixture'
+TIP="$("$GIT_ORACLE_BIN" -C "${SRC}" rev-parse HEAD)"
 
 fge_phase action
 init_exit=0

@@ -55,6 +55,7 @@ if [[ "${1:-}" == "--list-cases" ]]; then
 fi
 
 fge_init
+fge_cargo_target
 fge_kind pinned-oracle
 if [[ -z "${FGIT_NOTES_ORACLE_RUN_DIR:-}" ]]; then
   fge_skip FG084A-E2E-oracle-000 \

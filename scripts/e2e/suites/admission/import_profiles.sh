@@ -2,6 +2,7 @@
 # e2e: explicit import byte limits preserve native admission and retry identity.
 # Git is an isolated fixture oracle, never a production dependency.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ]]; then
     printf '%s\n' 'import profiles requires a prebuilt FG_BIN' >&2
     exit 2
@@ -9,11 +10,12 @@ fi
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init import-profiles
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.28
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
-fge_context git_version "$(git --version)"
-fge_context git_digest "$(fge_digest_file "$(command -v git)")"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_digest "$(fge_digest_file "$GIT_ORACLE_BIN")"
 fge_context non_claim 'Bounded binary profile/refusal/retry coverage, not a throughput or hostile-host isolation claim.'
 WORK="$(fge_tempdir import-profiles)"
 fge_phase action

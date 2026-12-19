@@ -5,6 +5,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init operator-remote-pull
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.59
 fge_context non_claim 'Ten PR actions and binary-conflict resolution in both hash domains and merge methods; not every operator, TLS, deployment or same-source native qualification.'

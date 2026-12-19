@@ -29,14 +29,10 @@ ATP_REPO=$(cd "$ATP_DIR/../../../.." && pwd)
 . "$ATP_REPO/scripts/e2e/lib.sh"
 
 fge_init fg022b-atp-delta-campaign
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg022b-atp-delta-evidence-a4z
 fge_context crate fgit-atp-git
-
-# Builds run locally (AGENTS.md §16.2). Without this the rch wrapper offloads
-# the build to a remote worker, which passes there while any artifact it writes
-# stays on the remote host.
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 readonly ATP_TESTS="$ATP_REPO/crates/fgit-atp-git/tests"
 

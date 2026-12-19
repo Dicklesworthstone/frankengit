@@ -8,20 +8,20 @@
 #
 # scripts/e2e/helpers/stock_transport_capabilities.py imports one source into
 # a fresh node per transport and records one check per capability; this suite
-# asserts every check id. It runs once with the host git and, when the pinned
-# oracle is installed, again with that git (the oracle is relocated out of its
-# build prefix, so its exec path is passed explicitly).
+# Both the stock run and the upstream comparison use the verified client.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init stock-transport-capabilities
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead 'frankengit-root-doctrine-x2mv.4.33 frankengit-l6mb frankengit-aitq'
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context ssh_version "$(ssh -V 2>&1)"
 fge_context non_claim 'One node per transport, loopback, stock git and OpenSSH; filters are checked by omission and lazy-fetch content, not by pack bytes; fg serves no sparse filter, and its refusal is the claim.'
 
@@ -30,9 +30,7 @@ FG_BIN="${FG_BIN:-}"
 fge_assert_cmd TCAP-001 'FG_BIN names a prebuilt fg binary' test -n "$FG_BIN"
 [ -x "$FG_BIN" ] || fge_die 'FG_BIN must name a prebuilt executable'
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
-ORACLE_ROOT=${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}
-PIN=git-2.54.0
-PINNED="$ORACLE_ROOT/installs/$PIN"
+PINNED=/run/fgit-oracle
 FOCUS="${FGIT_STOCK_TRANSPORT_FOCUS:-all}"
 fge_context focus "$FOCUS"
 
@@ -85,21 +83,11 @@ for check in sorted(required | checks.keys()):
 }
 
 campaign host "$WORK/host.json"
-if [ -x "$PINNED/bin/git" ]; then
-  FGIT_ORACLE_ROOT="$ORACLE_ROOT" fge_run verify-stock-client "$E2E_ROOT/oracle/oracle.sh" verify "$PIN" || true
-  pin_status=$FGE_LAST_EXIT
-  fge_assert_exit TCAP-pinned-identity 0 "$pin_status" 'source and binary match the pinned Git'
-  if [ "$pin_status" -ne 0 ]; then
-    exit "$pin_status"
-  fi
-  campaign pinned "$WORK/pinned.json" --git-bin "$PINNED/bin" \
-    --git-exec-path "$PINNED/libexec/git-core" --compare-upstream-v0
-  fge_artifact "$WORK/pinned.json" json
-elif [ "$FOCUS" = unreachable-wants ] || [ "$FOCUS" = ref-errors ]; then
-  fge_assert_cmd TCAP-pinned-required 'the focused refusal campaign requires pinned Git' test -x "$PINNED/bin/git"
-else
-  fge_note TCAP-pinned "pinned oracle $PIN not installed at $PINNED; only the host git ran"
-fi
+fge_assert_eq TCAP-pinned-identity "$FGE_ORACLE_SHA256" "$(fge_digest_file "$GIT_ORACLE_BIN")" \
+  'the stock client matches the verified oracle'
+campaign pinned "$WORK/pinned.json" --git-bin "$PINNED/bin" \
+  --git-exec-path "$PINNED/libexec/git-core" --compare-upstream-v0
+fge_artifact "$WORK/pinned.json" json
 fge_artifact "$WORK/host.json" json
 
 fge_phase teardown

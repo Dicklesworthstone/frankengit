@@ -29,16 +29,12 @@ SC_REPO=$(cd "$SC_DIR/../../../.." && pwd)
 . "$SC_REPO/scripts/e2e/lib.sh"
 
 fge_init fg048a-schema-codegen
+fge_context helper_runtime python3
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg048a-schema-codegen-ske
 fge_context crate fgit-schema
 fge_context generator fgit-schema-gen
-
-# Builds run locally (AGENTS.md §16.2). Without this the rch wrapper offloads
-# the build and any artifact the worker writes lands on the remote host, so a
-# suite that compares generated files fails for a reason that has nothing to do
-# with the generator.
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 readonly SC_GENERATED="$SC_REPO/crates/fgit-schema/generated"
 readonly SC_JSON="canonical-bodies.schema.json"

@@ -5,6 +5,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 # shellcheck source=../../lib.sh
 source "$root/lib.sh"
 fge_init search-scattered-omissions
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-aq57
 fge_phase setup

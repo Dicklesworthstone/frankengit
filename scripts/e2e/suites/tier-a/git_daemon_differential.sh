@@ -10,6 +10,7 @@ REPOSITORY_ROOT="$(cd "${E2E_ROOT}/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init tier-a-git-daemon-differential
+fge_context helper_runtime python3
 fge_kind pinned-oracle
 fge_context bead frankengit-root-doctrine-x2mv.4.60
 fge_context non_claim 'Tier A covers git:// loopback service only: no smart HTTP, SSH, partial clone, LFS, signed push or general Git-compatibility claim.'
@@ -31,7 +32,13 @@ ROWS=(
 )
 
 fge_phase setup
-declared=$(awk -F'\t' -v suite="${SUITE_PATH}" '!/^#/ && $10 == suite { print $1 }' \
+declared=$(python3 -IB -c '
+import sys
+with open(sys.argv[2], encoding="utf-8") as lines:
+    for line in lines:
+        fields = line.rstrip("\n").split("\t")
+        if not line.startswith("#") and len(fields) >= 10 and fields[9] == sys.argv[1]:
+            print(fields[0])' "$SUITE_PATH" \
   "${REPOSITORY_ROOT}/registries/compatibility_tiers.tsv" | LC_ALL=C sort | tr '\n' ' ')
 listed=$(printf '%s\n' "${ROWS[@]}" | LC_ALL=C sort | tr '\n' ' ')
 fge_assert_eq TIER-A-DECLARATION "${declared}" "${listed}" 'the suite asserts exactly the registry rows it owns'
@@ -79,7 +86,9 @@ for row_id in sys.argv[2:]:
     print(row_id, row["status"], detail, sep="\t")
 ' "${WORK}/results.json" "${ROWS[@]}")
 for row in "${ROWS[@]}"; do
-  line=$(printf '%s\n' "${summary}" | awk -F'\t' -v id="${row}" '$1 == id')
+  line=$(printf '%s\n' "${summary}" | while IFS= read -r record; do
+    if [[ ${record%%$'\t'*} == "$row" ]]; then printf '%s\n' "$record"; fi
+  done)
   status=$(printf '%s' "${line}" | cut -f2)
   detail=$(printf '%s' "${line}" | cut -f3)
   fge_assert_eq "${row}" pass "${status:-missing}" "${row}: ${detail:-no result}"

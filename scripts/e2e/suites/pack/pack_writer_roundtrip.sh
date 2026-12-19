@@ -75,7 +75,6 @@ main() {
   fge_phase action
   fge_capture produce \
     env "FGIT_PACK_WRITER_ARTIFACT_DIR=${artifacts}" \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test -p fgit-pack --test writer_roundtrip -- --ignored --nocapture \
     || producer_exit=$?
   producer_exit=${producer_exit:-0}
@@ -258,6 +257,7 @@ main() {
 }
 
 fge_init fg017b-pack-writer-roundtrip
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg017b-pack-writer-evidence-evd
 fge_context evidence_class differential

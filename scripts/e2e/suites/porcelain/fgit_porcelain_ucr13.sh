@@ -27,6 +27,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 cd "$REPO_ROOT"
+. "$REPO_ROOT/scripts/e2e/lib.sh"
 
 ORACLE="$REPO_ROOT/scripts/e2e/oracle/oracle.sh"
 PIN_ID="${FGIT_ORACLE_PIN:-git-2.54.0}"
@@ -74,13 +75,14 @@ WORK_ROOT="$ORACLE_RUN_DIR/work"
 PINNED_GIT_VERSION="$("$ORACLE" run "$PIN_ID" "$ORACLE_RUN_DIR" . -- version)"
 PINNED_GIT_VERSION="${PINNED_GIT_VERSION//$'\r'/}"
 
-REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-TARGET_TRIPLE="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}' || echo unknown)"
+REVISION="$(fge__git_revision "$REPO_ROOT")"
+TARGET_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || echo unknown)"
 FEATURES="default"
 FIXTURE_FILE="crates/fgit-porcelain/examples/ucr13_consumer.rs"
-FIXTURE_DIGEST="$(sha256sum "$FIXTURE_FILE" | awk '{print $1}')"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/frankengit-targets/fgit_porcelain_ucr13}"
-export CARGO_TARGET_DIR
+FIXTURE_DIGEST="$(sha256sum "$FIXTURE_FILE" | cut -d' ' -f1)"
+FGE_REPO_ROOT=$REPO_ROOT
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/cargo-target}
+fge_cargo_target
 
 echo "=== UCR-13 Qualification Run (frankengit-fos-ucr-13-d7z) ==="
 echo "revision=$REVISION"
@@ -102,8 +104,13 @@ if [ "${UCR13_SKIP_CARGO_TEST:-0}" != "1" ]; then
   if [ "$TEST_STATUS" -ne 0 ]; then
     exit "$TEST_STATUS"
   fi
-  FOCUSED_PASSED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }')"
-  FOCUSED_FAILED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result:/ { sum += $6 } END { print sum + 0 }')"
+  FOCUSED_PASSED=0
+  FOCUSED_FAILED=0
+  while read -r test result verdict passed _ failed _; do
+    [[ $test == test && $result == result: && $passed =~ ^[0-9]+$ && $failed =~ ^[0-9]+$ ]] || continue
+    if [[ $verdict == ok. ]]; then FOCUSED_PASSED=$((FOCUSED_PASSED + passed)); fi
+    FOCUSED_FAILED=$((FOCUSED_FAILED + failed))
+  done <<< "$TEST_OUT"
   if [ "$FOCUSED_PASSED" -le 0 ] || [ "$FOCUSED_FAILED" -ne 0 ]; then
     echo "ERROR: unexpected focused test tally (passed=$FOCUSED_PASSED failed=$FOCUSED_FAILED)" >&2
     exit 1
@@ -122,7 +129,7 @@ if [ ! -x "$CONSUMER_BIN" ]; then
   echo "ERROR: ucr13_consumer binary not executable: $CONSUMER_BIN" >&2
   exit 1
 fi
-CONSUMER_DIGEST="$(sha256sum "$CONSUMER_BIN" | awk '{print $1}')"
+CONSUMER_DIGEST="$(sha256sum "$CONSUMER_BIN" | cut -d' ' -f1)"
 
 oracle_git() {
   local rel_workdir="$1"

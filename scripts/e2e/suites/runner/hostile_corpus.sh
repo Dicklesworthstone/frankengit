@@ -20,7 +20,7 @@ main() {
   fge_context runner_corpus_seed "$(fge_seed)"
 
   fge_phase action
-  fge_capture runner-hostile-worker env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture runner-hostile-worker env \
     cargo test --locked -p fgit-runner --test "$TEST_NAME" -- --nocapture \
     || worker_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
@@ -59,6 +59,7 @@ main() {
 }
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg034b-ci-corpus-kzi
 fge_context evidence_class adversarial_public_surface_corpus

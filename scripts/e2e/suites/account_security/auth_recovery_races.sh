@@ -13,6 +13,7 @@ AR_REPO=$(cd "$AR_DIR/../../../.." && pwd)
 . "$AR_REPO/scripts/e2e/lib.sh"
 
 fge_init fg042c-auth-recovery-races
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg042c-account-security-evidence-9xq9
 fge_context crate fgit-identity
@@ -26,17 +27,17 @@ fge_assert_file FG-042C-RACES-FILE \
 fge_phase action
 
 fge_run "recovery-races" \
-  env RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$AR_REPO/target}" \
+  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
   cargo test --locked -p fgit-identity --test auth_adversarial_recovery || true
 recovery_rc=$FGE_LAST_EXIT
 
 fge_run "reauth-races" \
-  env RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$AR_REPO/target}" \
+  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
   cargo test --locked -p fgit-identity --lib reauth:: -- --list >/dev/null || true
 reauth_list_rc=$FGE_LAST_EXIT
 
 fge_run "reauth-lifecycle" \
-  env RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$AR_REPO/target}" \
+  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
   cargo test --locked -p fgit-identity --test auth_adversarial_rate_limit elevation || true
 elevation_rc=$FGE_LAST_EXIT
 

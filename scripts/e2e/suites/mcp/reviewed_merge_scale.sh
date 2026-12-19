@@ -4,6 +4,7 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init mcp-reviewed-merge-scale
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-t0iw
 fge_context inherited_files 100000

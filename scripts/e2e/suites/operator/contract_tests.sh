@@ -6,6 +6,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init operator-contract-tests
+fge_context helper_runtime python3
 fge_kind js-unit
 fge_context bead frankengit-root-doctrine-x2mv.4.59
 fge_context non_claim 'Existing module/schema-peer tests plus explicitly enabled native child cases; not every operator entrypoint against fg serve-http, a real browser, Git differential parity, D10 ratification or full/release evidence. TAP skips earn no coverage credit.'

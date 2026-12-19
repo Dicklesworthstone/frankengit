@@ -33,6 +33,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init clone-ladder
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead frankengit-epic-zy8q.53
 fge_context evidence_class benchmark_release_binary_pinned_oracle

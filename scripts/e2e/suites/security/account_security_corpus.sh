@@ -26,7 +26,7 @@ main() {
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
   fge_capture account-security-corpus-tests \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     cargo test --locked -p fgit-identity --test "$TEST_NAME" -- --nocapture || test_exit=$?
   fge_obligation_close "$RUN_OBLIGATION"
 
@@ -68,5 +68,6 @@ main() {
 }
 
 fge_init fg042c-account-security-corpus
+fge_cargo_target
 fge_kind cargo-test-wrapper
 main

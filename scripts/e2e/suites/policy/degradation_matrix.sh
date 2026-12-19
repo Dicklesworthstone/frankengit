@@ -8,6 +8,7 @@
 # and proves a seeded over-permissive rule (`canonical_mutation` under
 # `authority_unavailable`) is caught.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
@@ -15,6 +16,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init policy-degradation-matrix
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg088-degradation-matrix-3rvu
 fge_context evidence_class degradation_matrix_conformance
@@ -29,13 +31,7 @@ if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ]]; then
 fi
 fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
 
-GIT_BIN="${GIT_ORACLE_BIN:-}"
-if [[ -z "$GIT_BIN" && -n "${FGIT_ORACLE_ROOT:-}" && -x "$FGIT_ORACLE_ROOT/installs/git-2.54.0/bin/git" ]]; then
-    GIT_BIN="$FGIT_ORACLE_ROOT/installs/git-2.54.0/bin/git"
-fi
-if [[ -z "$GIT_BIN" ]]; then
-    GIT_BIN="$(command -v git)"
-fi
+GIT_BIN="$GIT_ORACLE_BIN"
 fge_context git_version "$("$GIT_BIN" --version)"
 
 fge_assert_file FG-088-REGISTRY "$REPO_ROOT/registries/degradation_modes.tsv"

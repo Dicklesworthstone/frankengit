@@ -9,6 +9,7 @@ CG_REPO=$(cd "$CG_DIR/../../../.." && pwd)
 . "$CG_REPO/scripts/e2e/lib.sh"
 
 fge_init fg001b-constellation-gate
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg001b-checker-version-universe-hcs
 fge_context checker fgit-registry-check
@@ -74,7 +75,7 @@ cg_gate() {
   fge_field cargo_lock_digest "$(fge_digest_file "$fixture/Cargo.lock")"
   fge_field constellation_digest "$(fge_digest_file "$fixture/constellation.lock")"
   fge_capture "constellation-$case_name" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 cargo run --quiet \
+    env cargo run --quiet \
     --manifest-path "$CG_REPO/tools/registry-check/Cargo.toml" \
     -- constellation --root "$fixture" || true
   CG_GATE_EXIT=$FGE_LAST_EXIT

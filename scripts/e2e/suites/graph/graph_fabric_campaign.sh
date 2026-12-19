@@ -12,13 +12,13 @@ GRAPH_REPO=$(cd "$GRAPH_DIR/../../../.." && pwd)
 . "$GRAPH_REPO/scripts/e2e/lib.sh"
 
 fge_init fg031b-graph-fabric-campaign
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg031b-graph-evidence-ndf
 fge_context crate fgit-graph
 fge_context campaign deterministic_public_graph_surface
 fge_context non_claim 'bounded public-surface campaign; no performance or unbounded-proof claim'
 
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 readonly GRAPH_TEST="$GRAPH_REPO/crates/fgit-graph/tests/graph_fabric_campaign.rs"
 readonly GRAPH_SUITE='suites-graph-graph_fabric_campaign'

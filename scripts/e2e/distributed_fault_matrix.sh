@@ -29,6 +29,8 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init distributed_fault_matrix
+fge_context helper_runtime python3
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-fg036b-distributed-faults-3ab
 fge_context evidence_class multiprocess_durable_fsqlite_and_live_fg
@@ -77,14 +79,14 @@ mkdir -p "$(dirname "$PROD_SUMMARY_A")"
 # ---------------------------------------------------------------------------
 fge_phase action
 
-fge_run_timeout 300 product-seed-a python3 -B "$E2E_ROOT/helpers/distributed_fault_matrix.py" \
+FGE_RUN_DIR="$FGE_ARTIFACT_DIR" fge_run_timeout 300 product-seed-a bash "$E2E_ROOT/oracle/suite.sh" distributed-faults \
   --fg "$FG_BIN" --seed "$SEED_A" --summary "$PROD_SUMMARY_A" || true
 PROD_RC_A=$FGE_LAST_EXIT
 if [[ -f "$PROD_SUMMARY_A" ]]; then
   fge_artifact "$PROD_SUMMARY_A"
 fi
 
-fge_run_timeout 300 product-seed-b python3 -B "$E2E_ROOT/helpers/distributed_fault_matrix.py" \
+FGE_RUN_DIR="$FGE_ARTIFACT_DIR" fge_run_timeout 300 product-seed-b bash "$E2E_ROOT/oracle/suite.sh" distributed-faults \
   --fg "$FG_BIN" --seed "$SEED_B" --summary "$PROD_SUMMARY_B" || true
 PROD_RC_B=$FGE_LAST_EXIT
 if [[ -f "$PROD_SUMMARY_B" ]]; then

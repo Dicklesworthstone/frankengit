@@ -63,5 +63,6 @@ main() {
 }
 
 fge_init agent-situation-collectors
+fge_cargo_target
 fge_kind cargo-test-wrapper
 main

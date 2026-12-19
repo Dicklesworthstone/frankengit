@@ -21,17 +21,19 @@
 # Bead: frankengit-hzfk.
 # Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init ssh-deploy-key-identity-guard
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-hzfk
 fge_context evidence_class "e2e_binary_ssh_deploy_key_identity_guard"
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-host loopback fg serve-ssh (single-repo and --repositories-file) with real stock git and OpenSSH. Proves Option 1 fail-closed startup refusal when identity configuration is omitted for an owned repository, owner ReadOnly push refusal on canonical and file deploy keys when configured, single-node local-ownership enforcement, and the standalone --unowned-repositories permitted twin."
 
 fge_phase setup

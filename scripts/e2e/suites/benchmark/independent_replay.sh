@@ -24,10 +24,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-independent-replay
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-gzlq"
 fge_context evidence_class "independent_benchmark_semantic_and_cost_replay"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Independent single-node consumer replay over perf_targets.py with pinned sandboxed Git 2.54.0 and disposable fg. Separates fixture, live, and benchmark evidence. Does not promote smoke runs or modify registries/performance_targets.tsv or NEG-058."
 
 fge_phase setup
@@ -40,7 +41,7 @@ fge_assert_cmd GZL-002 "python3 is available" \
   command -v python3
 fge_assert_cmd GZL-003 "bwrap is available for sandboxed pinned Git 2.54.0" \
   command -v bwrap
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 fge_context smoke_mode "$GZL_SMOKE"
 
 WORK="$(fge_tempdir benchmark-independent-replay)"

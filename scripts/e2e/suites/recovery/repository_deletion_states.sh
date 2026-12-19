@@ -8,6 +8,7 @@ RD_REPO=$(cd "$RD_DIR/../../../.." && pwd)
 . "$RD_REPO/scripts/e2e/lib.sh"
 
 fge_init fg059-repository-deletion-states
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg059-incarnations-migration-v6f
 fge_context crate fgit-repair
@@ -22,7 +23,7 @@ fge_assert_file FG-059-E2E-021 "$RD_REPO/crates/fgit-repair/tests/repository_del
 
 fge_phase action
 fge_run fg059-repository-deletion-tests \
-  env RCH_CARGO_WRAPPER_BYPASS=1 cargo test --locked -p fgit-repair --test repository_deletion || true
+  env cargo test --locked -p fgit-repair --test repository_deletion || true
 rd_exit=$FGE_LAST_EXIT
 
 fge_phase assert

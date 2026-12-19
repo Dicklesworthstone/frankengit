@@ -929,6 +929,11 @@ oracle_run_loopback_clone() {
 }
 
 oracle_run_loopback_tag_refs() {
+    local -a options=(--tags) trace=()
+    if [[ ${5:-} == trace ]]; then
+        options=()
+        trace=(--setenv GIT_TRACE_PACKET 1)
+    fi
     local requested_id="$1"
     local supplied_run_directory="$2"
     local endpoint="$3"
@@ -979,7 +984,7 @@ oracle_run_loopback_tag_refs() {
         --setenv GIT_CONFIG_VALUE_1 '' \
         --setenv GIT_ASKPASS /bin/false \
         --setenv GIT_TERMINAL_PROMPT 0 \
-        -- /oracle/bin/git -c protocol.version=1 ls-remote --tags "${remote_url}"
+        "${trace[@]}" -- /oracle/bin/git -c protocol.version=1 ls-remote "${options[@]}" "${remote_url}"
 }
 
 oracle_run_loopback_fetch() {
@@ -1413,7 +1418,7 @@ oracle_compare() {
 }
 
 usage() {
-    printf 'usage: %s {fetch-source|build|record-installed|verify|create-run|run|capture|clone-loopback|clone-v1-loopback|ls-remote-tags-loopback|fetch-loopback|push-loopback|compare} ...\n' "$0" >&2
+    printf 'usage: %s {fetch-source|build|record-installed|verify|create-run|run|capture|clone-loopback|clone-v1-loopback|ls-remote-tags-loopback|ls-remote-trace-loopback|fetch-loopback|push-loopback|compare} ...\n' "$0" >&2
     exit "${ORACLE_REFUSED}"
 }
 
@@ -1456,6 +1461,10 @@ main() {
         clone-v1-loopback)
             [[ "$#" -eq 6 ]] || usage
             oracle_clone_loopback "$@" v1
+            ;;
+        ls-remote-trace-loopback)
+            [[ "$#" -eq 4 ]] || usage
+            oracle_run_loopback_tag_refs "$@" trace
             ;;
         ls-remote-tags-loopback)
             [[ "$#" -eq 5 ]] || usage

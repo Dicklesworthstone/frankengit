@@ -11,6 +11,7 @@ AA_REPO=$(cd "$AA_DIR/../../../.." && pwd)
 . "$AA_REPO/scripts/e2e/lib.sh"
 
 fge_init fg081-architecture-analysis
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg081-architecture-analysis-zees
 fge_context crate fgit-graph
@@ -25,7 +26,7 @@ fge_assert_file FG-081-E2E-002 "$AA_REPO/crates/fgit-graph/tests/architecture_an
 
 fge_phase action
 fge_capture architecture-analysis-known-answers \
-  env RCH_CARGO_WRAPPER_BYPASS=1 cargo test --locked -p fgit-graph --test architecture_analysis || true
+  env cargo test --locked -p fgit-graph --test architecture_analysis || true
 aa_exit=$FGE_LAST_EXIT
 aa_output="$FGE_LAST_STDOUT"$'\n'"$FGE_LAST_STDERR"
 

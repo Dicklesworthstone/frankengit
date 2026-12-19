@@ -28,6 +28,7 @@ CP_VECTORS="$CP_REPO/crates/fgit-raptorq/goldens/checkpoint_vectors.tsv"
 CP_ORACLE="$CP_REPO/crates/fgit-raptorq/goldens/checkpoint_identity.py"
 
 fge_init fg077a-checkpoint-profile
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg077a-raptorq-microsegment-checkpoint-ko1i
 fge_context profile checkpoint_segment_v1
@@ -47,14 +48,14 @@ fge_assert_file FG-077A-E2E-003 "$CP_ORACLE" \
 fge_phase action
 
 fge_run checkpoint-profile-tests \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-raptorq --lib checkpoint || true
 cp_tests_exit=$FGE_LAST_EXIT
 
 # The DUR-016 microsegment profile shares this crate's symbol pool and decode
 # budget. Extending the crate must not regress it.
 fge_run raptorq-lib-regression \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-raptorq --lib || true
 cp_lib_exit=$FGE_LAST_EXIT
 

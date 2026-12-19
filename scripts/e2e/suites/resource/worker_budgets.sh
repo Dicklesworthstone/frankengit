@@ -49,18 +49,7 @@ main() {
 
   fge_phase action
 
-  # RCH_CARGO_WRAPPER_BYPASS is not optional (AGENTS.md §16.2). Without it the
-  # rch offload wrapper intercepts cargo and produces a green worker whose
-  # artifacts never appear locally, so assertions fail on MISSING output rather
-  # than wrong output. Set from the first line rather than retrofitted.
-  #
-  # The only form that tests the unset case:
-  #   env -u RCH_CARGO_WRAPPER_BYPASS bash scripts/e2e/suites/resource/worker_budgets.sh
-  #
-  # `fge_capture`, not `fge_run_ok`: the latter calls `fge_die` and would abort
-  # before a single assertion ran, discarding the output this suite reads.
   fge_capture 'worker-budget-worker' env \
-    "RCH_CARGO_WRAPPER_BYPASS=1" \
     cargo test --locked -p fgit-resource --test "$TEST_NAME" \
     || worker_exit=$?
 
@@ -158,6 +147,7 @@ main() {
 }
 
 fge_init fg089-worker-budgets
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg089-worker-budgets-m2f1
 fge_context evidence_class determinism_property

@@ -69,7 +69,7 @@ main() {
 
   fge_phase action
   fge_capture statistics-tests \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     cargo test --locked -p fgit-statistics --all-targets || tests_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" statistics-tests-stdout
@@ -156,6 +156,7 @@ main() {
 }
 
 fge_init fg054-statistical-framework
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg054-statistical-framework-t3l
 main

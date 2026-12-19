@@ -4,16 +4,18 @@
 # `fg protection`, `fg workflow`, `fg mfa-proof`, `fg outcome`) and stock `git`
 # against a persisted on-disk node surviving restarts/reopens.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=/dev/null
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init policy-integrity
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.6
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Installed local Git client against loopback fg serve/serve-http and persisted file-backed OneNode; not a multi-host network or throughput benchmark.'
 
 fge_phase setup
@@ -27,7 +29,7 @@ fge_preserve "$WORK" 'persisted node storage, server logs, policy frames, and ca
 
 fge_phase action
 fge_run_timeout 600 POLICY-INT-CAMPAIGN python3 "$E2E_ROOT/helpers/policy_integrity.py" \
-    --fg "$FG_BIN" --git "${GIT_ORACLE_BIN:-git}" --work "$WORK" || true
+    --fg "$FG_BIN" --git "$GIT_ORACLE_BIN" --work "$WORK" || true
 fge_assert_exit POLICY-INT-EXIT 0 "$FGE_LAST_EXIT"
 
 fge_phase assert

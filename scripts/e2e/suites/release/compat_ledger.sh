@@ -21,6 +21,7 @@ REPO_ROOT="$(cd "${E2E_ROOT}/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init release-compat-ledger
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg090-compat-ledger-u9y9
 fge_context evidence_class compatibility_ledger_gate

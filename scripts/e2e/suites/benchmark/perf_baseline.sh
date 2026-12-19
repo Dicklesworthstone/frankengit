@@ -12,11 +12,8 @@
 # executable scripts under `suites/`, so this registers as
 # `suites-benchmark-perf_baseline` without a hand-maintained list.
 #
-# GRANT: GoldLotus 2026-08-24 permits, for fg028c only, one release build of
-# fgit-cli plus repeated measurement runs. The benchmark driver is frozen
-# before measurement from FG_BENCH_DRIVER_BINARY when supplied; otherwise this
-# historical harness still builds it once. It is a no-build lane only when
-# both executable inputs are supplied, and it caps the sample count either way.
+# Supply prebuilt FG_BENCH_FG_BINARY and FG_BENCH_DRIVER_BINARY or use the
+# caller's private release directory. Freeze both before the capped run.
 #
 # ================== HOW TO USE THIS AS A REGRESSION ANCHOR ==================
 #
@@ -66,6 +63,7 @@
 # stops being reproducible the moment the fix lands.
 # ============================================================================
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 PB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PB_REPO=$(cd "$PB_DIR/../../../.." && pwd)
@@ -73,6 +71,7 @@ PB_REPO=$(cd "$PB_DIR/../../../.." && pwd)
 . "$PB_REPO/scripts/e2e/lib.sh"
 
 fge_init fg028c-perf-baseline
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead frankengit-fg028c-perf-baseline-adh
 fge_context crate fgit-benchmark
@@ -135,7 +134,7 @@ if [ -z "$SHA256_BIN" ] || [ ! -x "$SHA256_BIN" ]; then
   exit 0
 fi
 sha256_file() { # PATH
-  "$SHA256_BIN" "$1" | awk '{print $1}'
+  "$SHA256_BIN" "$1" | cut -d' ' -f1
 }
 copy_run_image() { # SOURCE DESTINATION
   cp -- "$1" "$2"
@@ -151,53 +150,19 @@ copy_run_image() { # SOURCE DESTINATION
 # refuses a root inside the source tree. It is also relocated out of its
 # configure-time prefix, so GIT_EXEC_PATH must be set explicitly or `git daemon`
 # resolves to "not a git command" and the baseline arm silently has no server.
-ORACLE_ROOT=${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}
 PIN=git-2.54.0
-PINNED_GIT="$ORACLE_ROOT/installs/$PIN/bin/git"
-GIT_BIN=${FG_BENCH_GIT_BINARY:-}
-GIT_EXEC=${FG_BENCH_GIT_EXEC_PATH:-}
-if [ -z "$GIT_BIN" ]; then
-  if [ -x "$PINNED_GIT" ]; then
-    GIT_BIN="$PINNED_GIT"
-    GIT_EXEC="$ORACLE_ROOT/installs/$PIN/libexec/git-core"
-  else
-    # Ambient git is a documented fallback, not the preferred path: it makes
-    # the differential unpinned. The run records which of the two it used so a
-    # later reader can tell an unpinned anchor from a pinned one.
-    GIT_BIN=$(command -v git || true)
-    [ -n "$GIT_BIN" ] && GIT_EXEC=$("$GIT_BIN" --exec-path 2>/dev/null || true)
-  fi
-fi
-
-# A missing upstream Git is UNSUPPORTED, never a pass. An anchor artifact with
-# no differential in it would satisfy no acceptance line while looking green.
-if [ -z "$GIT_BIN" ] || [ ! -x "$GIT_BIN" ]; then
-  fge_unsupported FG-028C-E2E-002 \
-    'no upstream git binary is available, so the required differential cannot be measured'
-  fge_note 'perf baseline requires an upstream git for both the client and the reference server'
-  exit 0
-fi
-fge_pass FG-028C-E2E-002 'an upstream git binary is available for the client and reference server'
+GIT_BIN=$GIT_ORACLE_BIN
+GIT_EXEC=$GIT_EXEC_PATH
+GIT_PROVENANCE="pinned-oracle-$PIN"
+fge_assert_cmd FG-028C-E2E-002 'verified Git client is executable' test -x "$GIT_BIN"
 fge_context git_binary "$GIT_BIN"
 fge_context git_exec_path "$GIT_EXEC"
-if [ -x "$PINNED_GIT" ]; then
-  GIT_PROVENANCE="pinned-oracle-$PIN"
-else
-  GIT_PROVENANCE='ambient-path-git-UNPINNED'
-  fge_note 'the pinned oracle install is absent; this differential used an ambient git and is UNPINNED'
-fi
 GIT_BINARY_SHA256=$(sha256_file "$GIT_BIN")
 fge_context git_provenance "$GIT_PROVENANCE"
 fge_context git_binary_sha256 "$GIT_BINARY_SHA256"
 
-# A numeric matched-clone/fetch predicate is a pinned-upstream differential.
-# Ambient Git remains a diagnostic fallback for explicitly selected one-arm
-# runs, but it cannot establish E2E-029/E2E-030.
-if [ "$OPERATION" = matched ] && [ "$GIT_PROVENANCE" != "pinned-oracle-$PIN" ]; then
-  fge_unsupported FG-028C-E2E-035 \
-    'the matched clone/fetch gate requires the pinned upstream Git oracle; ambient Git is diagnostic only'
-  exit 0
-fi
+fge_assert_eq FG-028C-E2E-035 "$FGE_ORACLE_SHA256" "$GIT_BINARY_SHA256" \
+  'both arms use the verified pinned client'
 
 # `git daemon` is a separate executable in git-core; a git that cannot resolve
 # it has no baseline server. Checked with the exec path this run will actually
@@ -209,19 +174,7 @@ if ! GIT_EXEC_PATH="$GIT_EXEC" "$GIT_BIN" daemon --help >/dev/null 2>&1; then
 fi
 fge_pass FG-028C-E2E-003 'the upstream git provides the daemon used as the baseline server'
 
-FG_BIN=${FG_BENCH_FG_BINARY:-}
-if [ -z "$FG_BIN" ]; then
-  if command -v cargo >/dev/null 2>&1; then
-    RCH_CARGO_WRAPPER_BYPASS=1 cargo build -q --release -p fgit-cli >&2 || true
-  fi
-  for cand in \
-    "${CARGO_TARGET_DIR:-$PB_REPO/target}/release/fg" \
-    "$PB_REPO/target/release/fg" \
-    "${CARGO_TARGET_DIR:-$PB_REPO/target}/debug/fg" \
-    "$PB_REPO/target/debug/fg"; do
-    [ -x "$cand" ] && FG_BIN=$cand && break
-  done
-fi
+FG_BIN=${FG_BENCH_FG_BINARY:-${FG_BIN:-}}
 if [ -z "$FG_BIN" ] || [ ! -x "$FG_BIN" ]; then
   fge_unsupported FG-028C-E2E-004 'no fg binary is available to serve the candidate arm'
   exit 0
@@ -239,21 +192,8 @@ FG_BIN="$RUN_FG_BIN"
 fge_context fg_binary_copy "$FG_BIN"
 fge_context fg_binary_sha256 "$FG_BINARY_SHA256"
 
-# Resolve/build the benchmark driver once, then copy it next to the candidate.
-# In particular, do not use `cargo run` separately for clone and fetch: Cargo
-# may rebuild its driver in the interval. Supplying FG_BENCH_DRIVER_BINARY
-# makes this a no-build lane.
+# Freeze the prebuilt driver across both arms.
 BENCH_DRIVER=${FG_BENCH_DRIVER_BINARY:-}
-if [ -z "$BENCH_DRIVER" ]; then
-  if command -v cargo >/dev/null 2>&1; then
-    RCH_CARGO_WRAPPER_BYPASS=1 cargo build -q --release -p fgit-benchmark >&2 || true
-  fi
-  for cand in \
-    "${CARGO_TARGET_DIR:-$PB_REPO/target}/release/fgit-benchmark" \
-    "$PB_REPO/target/release/fgit-benchmark"; do
-    [ -x "$cand" ] && BENCH_DRIVER=$cand && break
-  done
-fi
 if [ -z "$BENCH_DRIVER" ] || [ ! -x "$BENCH_DRIVER" ]; then
   fge_unsupported FG-028C-E2E-034 \
     'no fgit-benchmark driver is available to freeze across matched transport arms'
@@ -280,11 +220,11 @@ fi
 # and a fingerprint naming the wrong revision would send a later regression
 # bead diffing against source the anchor never executed. FG_BENCH_SOURCE_REVISION
 # is therefore an input a caller who built out-of-band must supply.
-SOURCE_REVISION=${FG_BENCH_SOURCE_REVISION:-$(cd "$PB_REPO" && git rev-parse HEAD)}
-SOURCE_TREE=${FG_BENCH_SOURCE_TREE:-$(cd "$PB_REPO" && { git diff --quiet && git diff --cached --quiet && echo clean || echo dirty; })}
+SOURCE_REVISION=${FG_BENCH_SOURCE_REVISION:-$(cd "$PB_REPO" && fge__git_revision "$PB_REPO")}
+SOURCE_TREE=${FG_BENCH_SOURCE_TREE:-$(cd "$PB_REPO" && { "$GIT_BIN" diff --quiet && "$GIT_BIN" diff --cached --quiet && echo clean || echo dirty; })}
 fge_context source_revision "$SOURCE_REVISION"
 fge_context source_tree "$SOURCE_TREE"
-HEAD_NOW=$(cd "$PB_REPO" && git rev-parse HEAD)
+HEAD_NOW=$(cd "$PB_REPO" && fge__git_revision "$PB_REPO")
 if [ "$SOURCE_REVISION" != "$HEAD_NOW" ]; then
   fge_note "measured binary was built at $SOURCE_REVISION; HEAD has since moved to $HEAD_NOW"
 fi
@@ -348,11 +288,19 @@ EXPECTED_COMMITS=$("$GIT_BIN" -C "$SRC" rev-list --count HEAD)
 # makes the ratio a tautology -- an earlier run reported exactly 1000000 ppm for
 # all fifteen samples in both arms, which is what a metric that cannot come out
 # any other way looks like.
+sum_sizes() {
+  local bytes total=0
+  while read -r bytes; do
+    [[ $bytes =~ ^[0-9]+$ ]] || return 1
+    total=$((total + bytes))
+  done
+  printf '%s\\n' "$total"
+}
 LOGICAL_BYTES=$(
   "$GIT_BIN" -C "$SRC" rev-list --objects HEAD |
     cut -d' ' -f1 |
     "$GIT_BIN" -C "$SRC" cat-file --batch-check='%(objectsize)' |
-    awk '{ total += $1 } END { print total + 0 }'
+    sum_sizes
 )
 fge_context logical_reachable_bytes "$LOGICAL_BYTES"
 fge_context expected_head "$EXPECTED_HEAD"
@@ -403,7 +351,7 @@ if [ "$OPERATION" = fetch ] || [ "$OPERATION" = matched ]; then
     "$GIT_BIN" -C "$SRC" rev-list --objects "$STALE_AT..HEAD" |
       cut -d' ' -f1 |
       "$GIT_BIN" -C "$SRC" cat-file --batch-check='%(objectsize)' |
-      awk '{ total += $1 } END { print total + 0 }'
+      sum_sizes
   )
   fge_context fetch_delta_logical_bytes "$LOGICAL_FOR_RUN"
   # BARE, deliberately. A non-bare repo refuses the setup fetch with
@@ -483,7 +431,6 @@ run_transport_operation() {
   fi
   fge_run "perf-baseline-${operation}-experiment" \
     env \
-      RCH_CARGO_WRAPPER_BYPASS=1 \
       FG_BENCH_FG_BINARY="$FG_BIN" \
       FG_BENCH_FG_BINARY_SHA256="$FG_BINARY_SHA256" \
       FG_BENCH_DRIVER_BINARY="$RUN_BENCH_DRIVER" \
@@ -738,7 +685,6 @@ fge_context authority_artifact_directory "$authority_dir"
 
 fge_run perf-baseline-authority-experiment \
   env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     FG_BENCH_AUTHORITY_STORE_ROOT="$authority_store" \
     FG_BENCH_AUTHORITY_DECISIONS="${FG_BENCH_AUTHORITY_DECISIONS:-8}" \
     FG_BENCH_SAMPLES="$SAMPLES" \

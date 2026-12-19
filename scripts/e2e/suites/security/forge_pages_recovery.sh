@@ -18,6 +18,7 @@
 #   FG_BIN=/abs/path/to/fg [OLD_FG_BIN=/abs/path/to/legacy-fg] \
 #     bash scripts/e2e/suites/security/forge_pages_recovery.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -27,8 +28,8 @@ fge_init security-forge-pages-recovery
 fge_kind e2e-binary
 fge_context bead "frankengit-ztev"
 fge_context evidence_class "e2e_binary_forge_pages_recovery"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Disposable local single-node rehearsal using real fg serve-http, real historical pre-visibility fg when present (or explicit blocker record when absent), real generate.ts, real web/worker.js via web/scripts/site.sh serve, and real recovery_probe.ts on loopback. Never contacts live frankengit.com services, Cloudflare KV, or production credentials. Does not claim recovery of deployed host services (tracked separately on frankengit-br5r)."
 
 fge_phase setup
@@ -45,10 +46,10 @@ fge_assert_cmd FPR-002 "bun is available to run generate.ts, site.sh serve, and 
 fge_assert_cmd FPR-003 "git is available for seeding local repository commits" \
   command -v git
 
-FG_SHA256="$(sha256sum "$FG_BIN" | awk '{print $1}')"
+FG_SHA256="$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 OLD_FG_SHA256=""
 if [ -n "$OLD_FG_BIN" ] && [ -x "$OLD_FG_BIN" ]; then
-  OLD_FG_SHA256="$(sha256sum "$OLD_FG_BIN" | awk '{print $1}')"
+  OLD_FG_SHA256="$(sha256sum "$OLD_FG_BIN" | cut -d' ' -f1)"
 fi
 fge_context binary_sha256 "$FG_SHA256"
 fge_context old_binary_sha256 "${OLD_FG_SHA256:-missing}"
@@ -59,7 +60,7 @@ EVENTS_NDJSON="$WORK/recovery_events.ndjson"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
 DRIVER_TS="$WORK/driver.ts"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 cat >"$DRIVER_TS" <<'TS'
 import assert from "node:assert/strict";

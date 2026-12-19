@@ -17,6 +17,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/security/private_read_surfaces.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -26,8 +27,8 @@ fge_init security-private-read-surfaces
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.28"
 fge_context evidence_class "e2e_binary_private_read_surfaces"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Single-node loopback fg serve-http catalog with shared canonical identity authority, stock git client, and HTTP APIs on one Linux host. Verifies exact status/header/body equivalence between private-unauthorized and absent routes, anonymous public read twin, immediate collaborator revocation across Git/UI/source/search/issues/events/discovery/agent credentials, same-publication public->private flip on /api/v1/visibility and /api/v1/repositories/public, and zero canary disclosure in responses and /metrics. Timing side-channel measurements belong to FG-071 (frankengit-fg071-cross-tenant-oracle-nrpg), and edge Worker/KV surfaces belong to frankengit-epic-zy8q.70."
 
 fge_phase setup
@@ -38,13 +39,13 @@ fge_assert_cmd PRS-002 "node is available as HTTP/JSON verification driver" \
   command -v node
 fge_assert_cmd PRS-003 "git is available for stock git ls-remote/clone/push verification" \
   command -v git
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir security-private-read-surfaces)"
 PROBES_NDJSON="$WORK/probes.ndjson"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 fge_phase action
 set +e

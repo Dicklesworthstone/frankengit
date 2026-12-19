@@ -18,6 +18,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "${FGE_LIB:-$REPO_ROOT/scripts/e2e/lib.sh}"
 
 fge_init fgit-ssh-ucr22
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fos-ucr-22-0ht
 fge_context crates 'fgit-ssh'
@@ -26,8 +27,8 @@ fge_context non_claim 'Cargo-level exported fgit-ssh UCR-22 library/consumer qua
 cd "$REPO_ROOT"
 
 fge_phase setup
-REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-TARGET_TRIPLE="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}' || echo unknown)"
+REVISION="$(fge__git_revision "$REPO_ROOT")"
+TARGET_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || echo unknown)"
 FEATURES="default"
 FIXTURE_FILE="crates/fgit-ssh/examples/ucr22_consumer.rs"
 fge_assert_file UCR22-SETUP-001 "$REPO_ROOT/$FIXTURE_FILE" \
@@ -38,17 +39,17 @@ fge_context features "$FEATURES"
 fge_context fixture_file "$FIXTURE_FILE"
 fge_context fixture_sha256 "$FIXTURE_DIGEST"
 
-if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
-  CARGO_TARGET_DIR="/data/frankengit-targets/fgit_ssh_ucr22"
-  export CARGO_TARGET_DIR
-fi
-
 fge_phase action
 TEST_STATUS=0
 fge_capture fgit-ssh-tests cargo test --locked -j 2 -p fgit-ssh --all-targets || TEST_STATUS=$?
 TEST_OUT="$(cat "${FGE_LAST_STDOUT_FILE:-/dev/null}" "${FGE_LAST_STDERR_FILE:-/dev/null}")"
-FOCUSED_PASSED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }')"
-FOCUSED_FAILED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result:/ { sum += $6 } END { print sum + 0 }')"
+FOCUSED_PASSED=0
+FOCUSED_FAILED=0
+while read -r test result verdict passed _ failed _; do
+  [[ $test == test && $result == result: && $passed =~ ^[0-9]+$ && $failed =~ ^[0-9]+$ ]] || continue
+  if [[ $verdict == ok. ]]; then FOCUSED_PASSED=$((FOCUSED_PASSED + passed)); fi
+  FOCUSED_FAILED=$((FOCUSED_FAILED + failed))
+done <<< "$TEST_OUT"
 
 POS_STATUS=0
 fge_capture ucr22-consumer-positive cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer || POS_STATUS=$?

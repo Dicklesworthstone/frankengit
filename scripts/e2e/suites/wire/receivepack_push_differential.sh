@@ -174,7 +174,7 @@ main() {
   write_oids "${corpus}" "${first}" "${second}"
 
   # Phase 1: Rust writes the payloads, because a NUL cannot survive the shell.
-  fge_capture bridge-emit env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture bridge-emit env \
     "${CORPUS_ENV}=${corpus}" "${OUTPUT_ENV}=${output}" \
     cargo test --locked -p fgit-wire --test receivepack_push_differential \
     -- --ignored --exact emit_push_payloads_for_the_oracle || emit_exit=$?
@@ -200,7 +200,7 @@ main() {
   fi
 
   # Phase 2: compare.
-  fge_capture bridge-compare env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture bridge-compare env \
     "${CORPUS_ENV}=${corpus}" "${OUTPUT_ENV}=${output}" \
     cargo test --locked -p fgit-wire --test receivepack_push_differential \
     -- --ignored --exact our_report_status_frames_what_git_frames || compare_exit=$?
@@ -274,6 +274,7 @@ main() {
 }
 
 fge_init fg019c-receivepack-push-differential
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class differential

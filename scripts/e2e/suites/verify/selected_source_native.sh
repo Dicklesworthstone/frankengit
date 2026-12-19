@@ -29,13 +29,22 @@ RC=$FGE_LAST_EXIT
 OUTPUT=$FGE_LAST_STDOUT_FILE
 fge_phase assert
 fge_assert_eq NATIVE-PACKAGE-003 0 "$RC" 'Actual native capture/refusal/cancellation scenarios and owned server drains complete'
-tap_count() { awk -v key="$1" '$1 == "#" && $2 == key && NF == 3 {print $3}' "$OUTPUT"; }
+tap_count() {
+  local marker key value rest
+  while read -r marker key value rest; do
+    if [[ $marker == '#' && $key == "$1" && -n $value && -z $rest ]]; then printf '%s\n' "$value"; fi
+  done < "$OUTPUT"
+}
 fge_assert_eq NATIVE-PACKAGE-004 14 "$(tap_count pass)" 'All fourteen declared scenarios passed'
 fge_assert_eq NATIVE-PACKAGE-005 0 "$(tap_count fail)" 'No test scenario failed'
 fge_assert_eq NATIVE-PACKAGE-006 0 "$(tap_count skipped)" 'Every native scenario executed'
 require_case() {
-  local passed
-  passed=$(awk -v name="$2" 'sub(/^ok [0-9]+ - /, "") && $0 == name {n++} END {print n+0}' "$OUTPUT")
+  local passed=0 line
+  while IFS= read -r line; do
+    if [[ $line =~ ^ok\ [0-9]+\ -\ (.*)$ && ${BASH_REMATCH[1]} == "$2" ]]; then
+      passed=$((passed + 1))
+    fi
+  done < "$OUTPUT"
   fge_assert_eq "$1" 1 "$passed" "$2"
 }
 require_case NATIVE-PACKAGE-007 'sha1: real native proofs gate package publication and offline interchange'

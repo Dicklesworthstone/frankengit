@@ -2034,6 +2034,49 @@ stale vector or a changed claim artifact is refused. [FG-041 inputs and toolchai
 
 The documentation/constitution/fast bootstrap lanes exist today. `full` and `release` deliberately return a typed exit-3 refusal until real conformance, fault, native-target, and artifact gates land; a dormant gate never reports success.
 
+### Reproducing a stock-client failure
+
+When a clone fails on one machine, the first question is which two binaries
+actually spoke to one another. The [first-clone suite](scripts/e2e/suites/node/first_clone.sh)
+uses an explicit prebuilt `FG_BIN`. Its [launcher](scripts/e2e/oracle/suite.sh)
+checks the local Git installation against the [pin and receipt](scripts/e2e/oracle/oracle.sh)
+before starting the client or the server. A missing receipt yields
+`FGIT_ORACLE_UNAVAILABLE` and exit 69. Installing a newer Git on `PATH` has
+no effect on that prerequisite.
+
+With a receipted Git 2.54.0 installation and a matching Linux build of `fg`,
+run the following from the repository root.
+
+```bash
+export FG_BIN="$CARGO_TARGET_DIR/debug/fg"
+export FGIT_ORACLE_ROOT="$HOME/.cache/frankengit/git-oracle"
+scripts/e2e/suites/harness/harness_portability.sh
+scripts/e2e/suites/node/first_clone.sh
+```
+
+The launcher uses Bubblewrap to put the node, the client and any helper
+processes on the same private loopback interface. The source tree and client
+installation are read-only. A run directory carries the output back to the
+host. This lets the suite exercise protocol negotiation, compare transferred
+refs, run a strict object check and compare the checked-out files. Each check
+answers a different question. Two clones can have the same files at the tip
+even if one lost a tag or failed to transfer part of the history.
+
+Use the artifact path printed at exit to open `e2e.ndjson`. Compare
+`fields.fg_sha256` and `fields.git_oracle_sha256` before replaying a result.
+The replay command restores the seed, schedule, failpoint, attempt and
+selected paths. Rebuilding a binary in place can change its bytes without
+changing that command. The terminal record reports failed assertion IDs,
+outstanding obligations and any children that required forced cleanup.
+
+The portability checks also distinguish two kinds of scripts. The core
+harness runs with Bash and standard system utilities. Suites that call
+Python 3 declare `fge_context helper_runtime python3` so the requirement is
+visible in run records. Cargo wrappers inherit the caller's offload settings
+and private target directory. A standalone wrapper can allocate a private
+target under its own run directory. A target resolving to the shared
+repository `target/` is refused.
+
 ### Single-node release profile (`single-node`)
 
 Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv).

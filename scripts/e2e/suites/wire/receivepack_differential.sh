@@ -177,10 +177,7 @@ main() {
     return
   fi
 
-  # RCH_CARGO_WRAPPER_BYPASS is pinned HERE rather than inherited: without it
-  # the wrapper offloads the build, the bridge runs and passes remotely, and its
-  # artifacts land on the wrong host while this suite fails on a missing file.
-  fge_capture fgit-wire-bridge env RCH_CARGO_WRAPPER_BYPASS=1 \
+  fge_capture fgit-wire-bridge env \
     "${CORPUS_ENV}=${corpus_directory}" \
     "${OUTPUT_ENV}=${output_directory}" \
     cargo test --locked -p fgit-wire --test receivepack_differential -- --ignored --nocapture \
@@ -225,6 +222,7 @@ main() {
 }
 
 fge_init fg019c-receivepack-differential
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class differential

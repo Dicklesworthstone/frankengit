@@ -16,6 +16,7 @@ readonly PACK_ROOT="$E2E_ROOT/../../crates/fgit-pack"
 readonly TREEFS_ROOT="$E2E_ROOT/../../crates/fgit-treefs"
 
 fge_init fg052-materializers-equivalence
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg052-materializers-gy4
 fge_context evidence_class E1
@@ -45,7 +46,7 @@ fge_assert_file FG-052-E2E-008 "$TREEFS_ROOT/tests/sparse.rs" \
 fge_phase action
 pack_materializers_exit=0
 fge_run FG-052-E2E-010-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-pack \
     --test commit_graph \
     --test bitmap \
@@ -54,7 +55,7 @@ fge_run FG-052-E2E-010-run \
   || pack_materializers_exit=$?
 treefs_materializers_exit=0
 fge_run FG-052-E2E-011-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-treefs \
     --test archive \
     --test sparse \

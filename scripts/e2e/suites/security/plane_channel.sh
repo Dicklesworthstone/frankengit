@@ -18,6 +18,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init security-plane-channel
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.25"
 fge_context evidence_class "e2e_binary_plane_channel_security"
@@ -29,7 +30,7 @@ fge_assert_cmd PLANE-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 fge_assert_cmd PLANE-002 "node is available for Ed25519 key generation and DSSE signing" \
   command -v node
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir security-plane-channel)"
 SUMMARY_JSON="$WORK/summary.json"

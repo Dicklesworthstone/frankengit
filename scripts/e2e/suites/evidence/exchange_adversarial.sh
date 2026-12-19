@@ -30,42 +30,36 @@ main() {
 
   fge_phase action
   fge_capture forged-provenance env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::forged_provenance_with_an_unregistered_key_is_refused -- --exact \
     || forged_exit=$?
   forged_out="$FGE_LAST_STDOUT"
 
   fge_capture artifact-replay env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::replay_against_newer_artifacts_is_refused_on_commitment_mismatch -- --exact \
     || replay_exit=$?
   replay_out="$FGE_LAST_STDOUT"
 
   fge_capture trust-domain-confusion env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::trust_domain_confusion_is_refused_even_for_the_same_signing_key -- --exact \
     || domain_exit=$?
   domain_out="$FGE_LAST_STDOUT"
 
   fge_capture claim-inflation env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::re_signed_claim_upgrade_label_is_refused_against_the_immutable_record -- --exact \
     || inflation_exit=$?
   inflation_out="$FGE_LAST_STDOUT"
 
   fge_capture equivocation env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::equivocation_retains_both_signed_successors_and_refuses_later_use -- --exact \
     || equivocation_exit=$?
   equivocation_out="$FGE_LAST_STDOUT"
 
   fge_capture key-rotation env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p "$EXCHANGE_CRATE" --lib \
     tests::key_rotation_retains_historical_verification_and_refuses_retired_or_revoked_issuance -- --exact \
     || rotation_exit=$?
@@ -105,6 +99,7 @@ main() {
 }
 
 fge_init fg039b-exchange-adversarial
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg039b-exchange-adversarial-jlp
 fge_context evidence_class adversarial

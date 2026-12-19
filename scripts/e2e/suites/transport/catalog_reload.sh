@@ -18,12 +18,14 @@
 #   - zero route paths, filesystem paths, or identities in any reload JSON event
 
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init transport-catalog-reload
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.67,frankengit-mdbx"
 fge_context evidence_class "e2e_binary_stock_client"
@@ -33,8 +35,8 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd RELOAD-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
-fge_context git_version "$(git --version)"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 
 WORK_DIR="$(fge_tempdir catalog-reload)"
 SUMMARY_JSON="$WORK_DIR/summary.json"

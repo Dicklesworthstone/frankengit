@@ -9,16 +9,18 @@
 # smart HTTP, and `fg export`) passing with refs, object set and fsck --strict
 # checked. The full ladder is scripts/e2e/suites/transport/clone_ladder.sh.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init clone-ladder-smoke
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.53
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(${GIT_ORACLE_BIN:-git} --version)"
+fge_context git_version "$($GIT_ORACLE_BIN --version)"
 fge_context non_claim 'One generated repository of a few hundred MiB on loopback; exercises the ladder harness, not the size limit the full ladder measures.'
 
 fge_phase setup
@@ -26,7 +28,7 @@ FG_BIN="${FG_BIN:-}"
 fge_assert_cmd LADDER-SMOKE-001 'FG_BIN names a prebuilt fg binary' test -x "$FG_BIN"
 [ -x "$FG_BIN" ] || fge_die 'FG_BIN must name a prebuilt executable'
 LADDER="$E2E_ROOT/helpers/clone_ladder.py"
-GIT="${GIT_ORACLE_BIN:-git}"
+GIT="$GIT_ORACLE_BIN"
 WORK="$(fge_tempdir clone-ladder-smoke)"
 fge_preserve "$WORK" 'generated repository, rung storage, transcripts and NDJSON records'
 export TMPDIR="$WORK"

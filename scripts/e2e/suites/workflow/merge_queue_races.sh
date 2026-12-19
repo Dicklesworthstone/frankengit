@@ -7,6 +7,7 @@
 # Companion Rust Lab + FlatCombiner race matrix:
 #   `crates/fgit-admission/tests/merge_queue_races.rs`
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
@@ -14,6 +15,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init workflow-merge-queue-races
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg083b-merge-queue-races-ipfh
 fge_context evidence_class fault_merge_queue_invalidation_and_races
@@ -27,15 +29,8 @@ fge_context fg_sha256 "$(fge_digest_file "$FG_BIN")"
 fge_assert_file FG-083B-002 "$REPO_ROOT/crates/fgit-admission/tests/merge_queue_races.rs" \
   'companion Rust Lab + FlatCombiner merge-queue race matrix test file is present'
 
-GIT_BIN=""
-if [[ -n "${FGIT_ORACLE_ROOT:-}" && -x "${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git" ]]; then
-  GIT_BIN="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git"
-elif command -v git >/dev/null 2>&1; then
-  GIT_BIN="$(command -v git)"
-fi
-if [[ -n "$GIT_BIN" ]]; then
-  fge_context git_version "$("$GIT_BIN" --version)"
-fi
+GIT_BIN="$GIT_ORACLE_BIN"
+fge_context git_version "$("$GIT_BIN" --version)"
 
 WORK="$(fge_tempdir merge-queue-races)"
 REPORT_JSON="$FGE_ARTIFACT_DIR/merge_queue_races_report.json"
@@ -57,9 +52,7 @@ race_args=(
   --work "$WORK/live"
   --out "$REPORT_JSON"
 )
-if [[ -n "$GIT_BIN" ]]; then
-  race_args+=(--git "$GIT_BIN")
-fi
+race_args+=(--git "$GIT_BIN")
 race_rc=0
 fge_capture merge-queue-races-live-campaign "${race_args[@]}" || race_rc=$?
 if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
@@ -78,18 +71,31 @@ fge_assert_file FG-083B-021 "$REPORT_JSON" \
 
 if [[ -f "$REPORT_JSON" ]]; then
   fge_artifact "$REPORT_JSON" merge-queue-races-report
+  check_report() {
+    python3 -IB - "$REPORT_JSON" "$1" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    report = json.load(stream)
+def check(row):
+    if sys.argv[2] == "order":
+        return (report["oracle_ok"] is True and type(row["stale_lands"]) is int
+                and row["stale_lands"] == 0 and row["tie_break_order"] == [9, 7, 11])
+    if sys.argv[2] == "recovery":
+        return (row["wasted_checks_or_preparations"] >= 2 and row["reply_loss_recovered"] is True
+                and row["key_reuse_refused"] is True and row["direct_bypass_refused"] is True)
+    return sys.argv[2] == "export" and row["export_oracle"]["git_fsck_verified"] is True
+sys.exit(0 if all(check(report["formats"][fmt]) for fmt in ("sha1", "sha256")) else 1)
+PY
+  }
   fge_assert_cmd FG-083B-022 \
     'zero stale lands and exact named tie-break order [9, 7, 11] across SHA-1 and SHA-256' \
-    jq -e '.oracle_ok == true and .formats.sha1.stale_lands == 0 and .formats.sha256.stale_lands == 0 and .formats.sha1.tie_break_order == [9,7,11] and .formats.sha256.tie_break_order == [9,7,11]' \
-    "$REPORT_JSON"
+    check_report order
   fge_assert_cmd FG-083B-023 \
     'concurrent enqueue race, target/policy invalidation, queue-only protection, and reply-loss recovery verified in both hash domains' \
-    jq -e '.formats.sha1.wasted_checks_or_preparations >= 2 and .formats.sha256.wasted_checks_or_preparations >= 2 and .formats.sha1.reply_loss_recovered == true and .formats.sha256.reply_loss_recovered == true and .formats.sha1.key_reuse_refused == true and .formats.sha256.key_reuse_refused == true and .formats.sha1.direct_bypass_refused == true and .formats.sha256.direct_bypass_refused == true' \
-    "$REPORT_JSON"
+    check_report recovery
   fge_assert_cmd FG-083B-024 \
     'exported canonical packs verified via stock git fsck --full --strict in both SHA-1 and SHA-256' \
-    jq -e '.formats.sha1.export_oracle.git_fsck_verified == true and .formats.sha256.export_oracle.git_fsck_verified == true' \
-    "$REPORT_JSON"
+    check_report export
 fi
 
 fge_phase teardown

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Deliberately outside suites/ because this opt-in benchmark writes to an
+# external test repository. Discovery must never start it automatically.
 # On-demand operator-host GitHub capped push comparison (`frankengit-epic-zy8q.72`).
 #
 # NEVER runs on GitHub Actions (DSR-only policy). Reads credentials strictly
@@ -38,18 +40,17 @@ for arg in "$@"; do
 done
 
 fge_init live-push-bench-github
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-epic-zy8q.72"
 fge_context evidence_class "capped_github_push_comparison"
 fge_context non_claim "Compares stock-git push workload at a capped offered rate against a dedicated operator GitHub test organization, stopping at the first throttle signal; results are a capped comparison and NOT GitHub's capacity."
 
 fge_phase setup
-GIT_BIN="${GIT_ORACLE_BIN:-git}"
-if [[ -n "${FGIT_ORACLE_ROOT:-}" && -x "${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git" ]]; then
-  GIT_BIN="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/libexec/git-core/git"
-  [[ -x "$GIT_BIN" ]] || GIT_BIN="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git"
-  export GIT_EXEC_PATH="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/libexec/git-core"
-fi
+"$REPO_ROOT/scripts/e2e/oracle/oracle.sh" verify git-2.54.0
+pin="${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}/installs/git-2.54.0"
+GIT_BIN="$pin/bin/git"
+export GIT_EXEC_PATH="$pin/libexec/git-core"
 fge_context git_version "$("$GIT_BIN" --version)"
 
 fge_phase action

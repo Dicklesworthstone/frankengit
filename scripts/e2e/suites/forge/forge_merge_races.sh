@@ -24,9 +24,10 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init fg029b-forge-merge-races
+fge_cargo_target
 fge_kind cargo-test-wrapper
 seed=$(fge_seed)
-fg029b_target_dir="${CARGO_TARGET_DIR:-$E2E_ROOT/../../target}"
+fg029b_target_dir="${CARGO_TARGET_DIR}"
 fge_context bead frankengit-fg029b-forge-evidence-bkk
 fge_context evidence_class E1
 fge_context composed_merge_race crates/fgit-admission/tests/forge_merge_races.rs
@@ -57,25 +58,25 @@ fge_assert_file FG-029B-E2E-004 \
 
 fge_phase action
 fge_capture forge-composed-merge-race \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env CARGO_TARGET_DIR="$fg029b_target_dir" \
   cargo test --locked -p fgit-admission --test forge_merge_races -- --nocapture || true
 merge_exit=$FGE_LAST_EXIT
 merge_output=$(<"$FGE_LAST_STDOUT_FILE")
 
 fge_capture forge-lab-cas-schedules \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env CARGO_TARGET_DIR="$fg029b_target_dir" \
   cargo test --locked -p fgit-lab --test dpor_authority -- --nocapture || true
 lab_exit=$FGE_LAST_EXIT
 lab_output=$(<"$FGE_LAST_STDOUT_FILE")
 
 fge_capture forge-mixed-generation-admission \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env CARGO_TARGET_DIR="$fg029b_target_dir" \
   cargo test --locked -p fgit-admission --test pinned_snapshot_toctou -- --nocapture || true
 admission_exit=$FGE_LAST_EXIT
 admission_output=$(<"$FGE_LAST_STDOUT_FILE")
 
 fge_capture forge-planted-double-winner-checker \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env CARGO_TARGET_DIR="$fg029b_target_dir" \
   "FG_AUTHORITY_FAULT_SEED=0x$seed" \
   cargo test --locked -p fgit-authority --test fault_campaign \
     seeded_double_success_bug_is_caught_by_the_same_checker -- --nocapture || true

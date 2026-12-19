@@ -186,6 +186,7 @@ assemble_corpus() {
 }
 
 fge_init fg018c-uploadpack-differential
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg018c-uploadpack-differential-ehn
 fge_context evidence_class E3
@@ -268,7 +269,7 @@ if [[ "${corpus_exit}" -ne 0 ]]; then
 fi
 
 bridge_exit=0
-fge_capture fgit-wire-bridge env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_capture fgit-wire-bridge env \
   "${CORPUS_ENV}=${corpus_directory}" \
   "${OUTPUT_ENV}=${output_directory}" \
   cargo test --locked -p fgit-wire --test uploadpack_differential -- --ignored --nocapture || bridge_exit=$?

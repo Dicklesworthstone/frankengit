@@ -28,6 +28,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-cold-under-load
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-rqe2
 fge_context plan_refs "Goal-45,Goal-48,A4,A6,O2"

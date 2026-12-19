@@ -14,6 +14,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init fg026b-treefs-path-security
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg026b-treefs-pathsec-37z
 fge_context evidence_class E1+E4
@@ -29,7 +30,7 @@ fge_assert_file FG-026B-E2E-001 \
 fge_phase action
 test_exit=0
 fge_run FG-026B-E2E-002-run \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   FGIT_TREEFS_PATHSEC_SEED="${FGIT_TREEFS_PATHSEC_SEED:-2602}" \
   cargo test --locked -p fgit-treefs --test path_security_adversarial \
   || test_exit=$?

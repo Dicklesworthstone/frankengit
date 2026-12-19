@@ -246,7 +246,7 @@ run_case() {
 
   mkdir -p -- "${artifact_directory}"
   fge_capture "differential-${algorithm}-${delta_kind}" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
     cargo test --locked -p fgit-pack --test differential_oracle \
@@ -289,7 +289,7 @@ run_thin_case() {
   fi
   mkdir -p -- "${artifact_directory}"
   fge_capture "differential-${algorithm}-thin" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
     cargo test --locked -p fgit-pack --test differential_oracle \
@@ -310,7 +310,7 @@ run_large_offset_case() {
 
   mkdir -p -- "${artifact_directory}"
   fge_capture "differential-${algorithm}-large-offset" \
-    env RCH_CARGO_WRAPPER_BYPASS=1 \
+    env \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
     cargo test --locked -p fgit-pack --test differential_oracle \
@@ -329,6 +329,7 @@ run_large_offset_case() {
 }
 
 fge_init fg016c-pack-differential
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg016c-pack-differential-md7
 fge_context evidence_class E3
@@ -349,7 +350,7 @@ run_large_offset_case sha256 "${work_root}/sha256-ofs" "${work_root}"
 
 fuzz_exit=0
 fge_capture deterministic-pack-fuzz \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   cargo test --locked -p fgit-pack --test fuzz_deterministic -- --nocapture || fuzz_exit=$?
 
 fge_phase assert

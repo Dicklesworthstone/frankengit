@@ -15,13 +15,6 @@
 # Assertion counts are checked as NUMBERS, not merely as a zero exit, because a
 # suite that stopped running probes would still exit zero.
 #
-# TWO TRAPS THIS SUITE DELIBERATELY AVOIDS, both paid for elsewhere today:
-#
-#   * `RCH_CARGO_WRAPPER_BYPASS=1` is pinned HERE rather than inherited from the
-#     caller (AGENTS.md 16.2). Without it the rch wrapper offloads the build to a
-#     remote host; the worker RUNS AND PASSES there but any artifact it writes
-#     lands remotely, so a suite fails on a missing file while its worker reports
-#     success. That misattributes itself to whichever crate was last touched.
 #   * `fge_capture`, never `fge_run_ok`. `fge_run_ok` calls `fge_die` on a
 #     non-zero exit, which would abort before a single assertion ran and discard
 #     the evidence of WHICH probe failed.
@@ -67,7 +60,6 @@ main() {
   # ---- wire layer: quarantine, disconnect matrix, quota bounds -------------
   fge_phase action
   fge_capture wire-probes env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p fgit-wire --test receivepack_adversarial \
     || wire_exit=$?
   wire_exit=${wire_exit:-0}
@@ -75,7 +67,6 @@ main() {
 
   # ---- admission layer: pre-seal refusal boundary ---------------------------
   fge_capture admission-probes env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p fgit-admission --test receive_admission_adversarial \
     || admission_exit=$?
   admission_exit=${admission_exit:-0}
@@ -83,7 +74,6 @@ main() {
 
   # ---- authority layer: disconnect matrix and the racing-push corpus -------
   fge_capture race-probes env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p fgit-admission --test receive_disconnect_and_race \
     || race_exit=$?
   race_exit=${race_exit:-0}
@@ -91,7 +81,6 @@ main() {
 
   # ---- composition: do the session's configured pack bounds reach the reader?
   fge_capture propagation-probes env \
-    RCH_CARGO_WRAPPER_BYPASS=1 \
     cargo test --locked -p fgit-wire --test receivepack_limits_propagation \
     || propagation_exit=$?
   propagation_exit=${propagation_exit:-0}
@@ -189,6 +178,7 @@ main() {
 }
 
 fge_init fg019c-receivepack-adversarial
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class adversarial

@@ -16,6 +16,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/benchmark/push_bench_hosted.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
@@ -23,6 +24,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-push-hosted
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-epic-zy8q.55"
 fge_context evidence_class "benchmark_push_throughput_hosted_topology"
@@ -34,11 +36,7 @@ fge_assert_cmd PUSH-HOSTED-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 fge_context binary_sha256 "$(fge_digest_file "$FG_BIN")"
 
-GIT_BIN="${GIT_ORACLE_BIN:-git}"
-if [[ -n "${FGIT_ORACLE_ROOT:-}" && -x "${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git" ]]; then
-  GIT_BIN="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/bin/git"
-  export GIT_EXEC_PATH="${FGIT_ORACLE_ROOT}/installs/git-2.54.0/libexec/git-core"
-fi
+GIT_BIN="$GIT_ORACLE_BIN"
 fge_context git_version "$("$GIT_BIN" --version)"
 
 AGENTS="${HOSTED_PUSH_AGENTS:-2}"

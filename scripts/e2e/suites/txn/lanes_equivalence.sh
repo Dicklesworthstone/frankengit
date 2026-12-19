@@ -25,6 +25,7 @@ LE_REPO=$(cd "$LE_DIR/../../../.." && pwd)
 . "$LE_REPO/scripts/e2e/lib.sh"
 
 fge_init fg014b-lanes-equivalence
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg014b-lanes-evidence-j1n
 fge_context crate fgit-txn
@@ -45,19 +46,19 @@ fge_assert_file FG-014b-E2E-002 "$LE_REPO/crates/fgit-txn/tests/lanes_economics.
 fge_phase action
 
 fge_run txn-lanes-equivalence \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-txn --test lanes_equivalence || true
 le_equivalence_exit=$FGE_LAST_EXIT
 
 fge_run txn-lanes-economics \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-txn --test lanes_economics || true
 le_economics_exit=$FGE_LAST_EXIT
 
 # fg014a's determinism suite is the foundation this campaign extends. If it
 # regresses, the extension is resting on a broken anchor.
 fge_run txn-combiner-determinism \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-txn --test combiner_determinism || true
 le_determinism_exit=$FGE_LAST_EXIT
 

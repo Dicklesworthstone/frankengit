@@ -8,12 +8,14 @@
 # Override defaults for smoke vs full steady-state holds:
 #   PUSH_BENCH_AGENTS=16 PUSH_BENCH_STEPS=15,30,60,120 PUSH_BENCH_STEP_SECONDS=600
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-push-throughput
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-epic-zy8q.54"
 fge_context evidence_class "benchmark_push_throughput_loopback"
@@ -23,8 +25,8 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd PUSH-BENCH-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
-fge_context git_version "$(git --version)"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 
 AGENTS="${PUSH_BENCH_AGENTS:-4}"
 STEPS="${PUSH_BENCH_STEPS:-20,40}"
@@ -47,7 +49,7 @@ PYTHONDONTWRITEBYTECODE=1 FG_BIN="$FG_BIN" \
     --mode loopback \
     --principal-mode "$PRINCIPAL_MODE" \
     --fg "$FG_BIN" \
-    --git "${GIT_ORACLE_BIN:-git}" \
+    --git "$GIT_ORACLE_BIN" \
     --agents "$AGENTS" \
     --steps "$STEPS" \
     --step-seconds "$STEP_SECONDS" \

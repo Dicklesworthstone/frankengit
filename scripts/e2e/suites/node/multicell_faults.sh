@@ -42,6 +42,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init multicell-faults
+fge_cargo_target
 fge_kind cargo-test-wrapper
 
 # The campaign's own env knob, so a failure here replays exactly by exporting the
@@ -74,7 +75,6 @@ SCENARIOS=(
 fge_phase setup
 fge_context suite node-multicell-faults
 fge_step seeds "campaign seeds: primary=$SEED_A alternate=$SEED_B"
-fge_note tooling "RCH_CARGO_WRAPPER_BYPASS=1 per AGENTS.md 16.2 so the rch offload wrapper is bypassed"
 
 # Every evidence record the campaign emitted, sorted. Pure bash + coreutils: no
 # jq, no python, per the lib.sh tooling contract.
@@ -124,14 +124,14 @@ RUN_B=$(fge_artifact_path "evidence/seed-b.ndjson")
 CELLS_A=$(fge_artifact_path "evidence/cell-scenarios-seed-a.txt")
 CELLS_B=$(fge_artifact_path "evidence/cell-scenarios-seed-b.txt")
 
-fge_capture campaign-seed-a env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_capture campaign-seed-a env \
   FG_AUTHORITY_FAULT_SEED="$SEED_A" "${CAMPAIGN[@]}" || true
 RC_A=$FGE_LAST_EXIT
 OUT_A=$FGE_LAST_STDOUT_FILE
 DIGEST_A=$(evidence_digest "$OUT_A" "$RUN_A")
 CELL_DIGEST_A=$(cell_scenario_digest "$OUT_A" "$CELLS_A")
 
-fge_capture campaign-seed-b env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_capture campaign-seed-b env \
   FG_AUTHORITY_FAULT_SEED="$SEED_B" "${CAMPAIGN[@]}" || true
 RC_B=$FGE_LAST_EXIT
 DIGEST_B=$(evidence_digest "$FGE_LAST_STDOUT_FILE" "$RUN_B")
@@ -273,13 +273,13 @@ missing_case_names() {
   printf '%s' "$missing"
 }
 
-fge_capture "run-$STAGING_TARGET" env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_capture "run-$STAGING_TARGET" env \
   cargo test -p fgit-node --test "$STAGING_TARGET" -- --nocapture --test-threads=1 || true
 RC_STAGING=$FGE_LAST_EXIT
 OUT_STAGING=$FGE_LAST_STDOUT_FILE
 fge_artifact "$OUT_STAGING"
 
-fge_capture "run-$TRANSPORT_TARGET" env RCH_CARGO_WRAPPER_BYPASS=1 \
+fge_capture "run-$TRANSPORT_TARGET" env \
   cargo test -p fgit-node --test "$TRANSPORT_TARGET" -- --nocapture --test-threads=1 || true
 RC_TRANSPORT=$FGE_LAST_EXIT
 OUT_TRANSPORT=$FGE_LAST_STDOUT_FILE

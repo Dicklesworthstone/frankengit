@@ -30,6 +30,7 @@ REPO_ROOT=$(cd "$SUITE_DIR/../../../.." && pwd)
 . "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init adr-adr0010-reconciliation
+fge_context helper_runtime python3
 fge_kind static-check
 fge_context bead frankengit-root-doctrine-x2mv.4.84
 fge_context evidence_class adr0010_reconciliation

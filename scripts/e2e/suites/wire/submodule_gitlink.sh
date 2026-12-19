@@ -79,6 +79,7 @@ prepare_oracle_repositories() {
 }
 
 fge_init fg085-submodule-gitlink
+fge_cargo_target
 fge_kind pinned-oracle
 fge_context bead frankengit-fg085-submodules-w2q9
 fge_context evidence_class differential
@@ -150,7 +151,7 @@ fge_assert_cmd FG-085-E2E-007 'the raw parent tree bytes are available for the p
 
 bridge_exit=0
 fge_capture pure-rust-gitlink-bridge \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
   "FGIT_SUBMODULE_GITLINK_TREE_BODY_HEX=${tree_body_hex}" \
   "FGIT_SUBMODULE_GITLINK_TREE_OID=${parent_tree}" \
   "FGIT_SUBMODULE_GITLINK_OID=${private_oid}" \

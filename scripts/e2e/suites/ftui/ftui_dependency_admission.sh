@@ -38,6 +38,7 @@ FT_REPO=$(cd "$FT_DIR/../../../.." && pwd)
 . "$FT_REPO/scripts/e2e/lib.sh"
 
 fge_init fg094a-ftui-dependency-admission
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg094a-ftui-admission-xxnu
 fge_context checker fgit-registry-check
@@ -120,7 +121,7 @@ live_diagnostic=$FT_DIAGNOSTIC
 admitted=$(ft_fixture admitted-shape 'asupersync = { version = "0.5.0", default-features = false }
 ftui-a11y = { version = "0.10.0", default-features = false }
 ftui-runtime = { version = "0.10.0", features = ["asupersync-executor", "native-backend"], default-features = false }')
-awk -F'\t' 'BEGIN{OFS="\t"} /^DEP-(23[6-9]|24[0-9]|25[0-6])\t/{$10="active"} {print}' \
+sed -E 's/^(DEP-(23[6-9]|24[0-9]|25[0-6])\t([^\t]*\t){8})[^\t]*/\1active/' \
   "$admitted/registries/dependency_policy.tsv" > "$admitted/registries/dependency_policy.tsv.active"
 mv "$admitted/registries/dependency_policy.tsv.active" "$admitted/registries/dependency_policy.tsv"
 ft_resolve "$admitted" admitted-shape
@@ -132,7 +133,7 @@ admitted_resolve_exit=$FT_RESOLVE_EXIT
 fge_capture "constellation-regen-admitted" \
   "$FT_CHECKER" ledger-constellation --root "$admitted" || true
 admitted_regen_exit=$FGE_LAST_EXIT
-awk '/^(#|state)/{print; next} /^package\t/{print; exit}' "$FT_REPO/constellation.lock" \
+sed -nE '/^(#|state)/p; /^package\t/{p;q;}' "$FT_REPO/constellation.lock" \
   > "$admitted/constellation.lock"
 cat "$FGE_LAST_STDOUT_FILE" >> "$admitted/constellation.lock"
 fge_capture "single-asupersync-universe" \
@@ -151,7 +152,7 @@ admitted_diagnostic=$FT_DIAGNOSTIC
 # refusals and the diagnostic must say why.
 second_major=$(ft_fixture second-major 'asupersync = { version = "0.5.0", default-features = false }
 ftui-runtime = { version = "=0.6.0", features = ["asupersync-executor"], default-features = false }')
-awk -F'\t' 'BEGIN{OFS="\t"} /^DEP-(23[6-9]|24[0-9]|25[0-6])\t/{$10="active"} {print}' \
+sed -E 's/^(DEP-(23[6-9]|24[0-9]|25[0-6])\t([^\t]*\t){8})[^\t]*/\1active/' \
   "$second_major/registries/dependency_policy.tsv" > "$second_major/registries/dependency_policy.tsv.active"
 mv "$second_major/registries/dependency_policy.tsv.active" "$second_major/registries/dependency_policy.tsv"
 ft_resolve "$second_major" second-major

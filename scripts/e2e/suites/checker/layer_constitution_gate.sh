@@ -5,6 +5,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$ROOT/scripts/e2e/lib.sh}"
 fge_init layer-constitution
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg087-layer-checker-m1fv
 fge_context evidence_class layer_report_and_build_dag

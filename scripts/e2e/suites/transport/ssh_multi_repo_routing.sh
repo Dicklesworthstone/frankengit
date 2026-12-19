@@ -20,6 +20,7 @@
 # Bead: frankengit-root-doctrine-x2mv.1.3 (NB-08).
 # Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -30,7 +31,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.1.3
 fge_context evidence_class "e2e_binary_ssh_multi_repo_routing_nb08"
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim "Single-host loopback fg serve-ssh --repositories-file (frankengit-ssh-repositories-v2 with pure canonical '-' keys) using real stock git and OpenSSH across 2 tenants, 3 repositories (SHA-1 + SHA-256, shared RepositoryId across tenants), canonical org Owner/Maintainer/Member roles, outsider zero-disclosure refusal, live key/member/ReadOnly revocation without restart, and startup guards. Dynamic rename/discovery routing is intentionally deferred per frankengit-b5ph Option C."
 
 fge_phase setup

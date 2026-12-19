@@ -12,6 +12,7 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/quota/capacity_caps.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -21,8 +22,8 @@ fge_init quota-capacity-caps
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.38"
 fge_context evidence_class "e2e_binary_capacity_caps"
-fge_context git_version "$(git --version)"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Single-host loopback verification using real prebuilt fg binary, real stock git push, and two separate live fg serve-http OS processes sharing one --capacity-state-dir. Exercises all four hard per-account caps (account_stored_bytes, repository_size, write_ceiling shared across account and sponsored agent credentials, active_agent_credentials), concurrent two-process push race without cap overshoot, exact zero-drift fg quota reconcile, 80%/100% warning hysteresis, strict-CSP /ui/usage and /api/v1/{account/,}usage views with private-repo 401 non-disclosure, private 0600 daily-usage NDJSON records, and /metrics non-disclosure. Multi-host distributed quota coordination is outside the single-node edition."
 
 fge_phase setup
@@ -33,13 +34,13 @@ fge_assert_cmd CC-002 "node is available as E2E orchestration driver" \
   command -v node
 fge_assert_cmd CC-003 "git is available for real stock git push verification" \
   command -v git
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir quota-capacity-caps)"
 PROBES_NDJSON="$FGE_ARTIFACT_DIR/probes.ndjson"
 SUMMARY_JSON="$FGE_ARTIFACT_DIR/summary.json"
 DRIVER_LOG="$FGE_ARTIFACT_DIR/driver.log"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+GIT_SHA="$(fge__git_revision "$REPO_ROOT")"
 
 fge_phase action
 set +e

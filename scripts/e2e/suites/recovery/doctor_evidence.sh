@@ -20,6 +20,7 @@ REPO_ROOT="$(cd "${E2E_ROOT}/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init recovery-doctor-evidence
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg051b-doctor-evidence-hpw5
 fge_context evidence_class doctor_causal_matrix

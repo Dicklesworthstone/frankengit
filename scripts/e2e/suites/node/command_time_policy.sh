@@ -13,12 +13,14 @@
 #   retry returns the same decision with exactly one branch created;
 # - malformed global timeouts are refused before any work.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init command-time-policy
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.50
 fge_context non_claim 'One local file-backed node and fg branch writes; the tiny timeout proves the typed non-terminal path, not a latency profile.'
@@ -37,13 +39,13 @@ WORK="$(fge_tempdir command-time-policy)"
 STORAGE="$WORK/node"
 SRC="$WORK/src"
 
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email command-time@invalid.example
-git -C "$SRC" config user.name 'command time fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email command-time@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'command time fixture'
 printf 'one\n' > "$SRC/file.txt"
-git -C "$SRC" add file.txt
-git -C "$SRC" commit -qm 'base'
-TIP=$(git -C "$SRC" rev-parse HEAD)
+"$GIT_ORACLE_BIN" -C "$SRC" add file.txt
+"$GIT_ORACLE_BIN" -C "$SRC" commit -qm 'base'
+TIP=$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse HEAD)
 
 INIT_RC=0
 "$FG_BIN" init "$STORAGE" "$TENANT" "$REPOID" sha1 >"$WORK/init.out" 2>"$WORK/init.err" || INIT_RC=$?

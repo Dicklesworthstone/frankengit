@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init fg038c-forge-bisect
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg038c-bisection-evidence-mtpu
 fge_context evidence_class e2e_binary_bisection_evidence
@@ -20,7 +21,7 @@ fge_assert_cmd FG038C-BISECT-001 'FG_BIN is set to a prebuilt fg executable' tes
 fge_assert_cmd FG038C-BISECT-002 'python3 is available for oracle cross-check and NDJSON emission' command -v python3
 
 FG_SHA256="$(fge_digest_file "$FG_BIN")"
-SOURCE_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
+SOURCE_SHA="$(fge__git_revision "$REPO_ROOT")"
 TOOLCHAIN="$(rustc --version 2>/dev/null || printf 'unknown')"
 WORK="$(fge_tempdir fg038c-forge-bisect)"
 EVIDENCE_NDJSON="$WORK/bisect-evidence.ndjson"

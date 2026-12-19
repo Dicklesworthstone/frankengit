@@ -4,12 +4,14 @@
 # Acceptance 4 here is the real permitted twin; owning-crate unit tests cover
 # the lifetime state machine. This suite drives FG_BIN and never builds Rust.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init continuous-git-transports
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.32
 fge_context evidence_class e2e_binary_stock_client_native_signals
@@ -26,7 +28,7 @@ fge_preserve "$WORK" 'stock-client transcripts, packet barriers, canonical resta
 
 fge_phase action
 fge_run_timeout 2400 campaign python3 "$E2E_ROOT/continuous_git_transports_smoke.py" \
-  --fg "$FG_BIN" --git "${GIT_ORACLE_BIN:-git}" --artifacts "$WORK" \
+  --fg "$FG_BIN" --git "$GIT_ORACLE_BIN" --artifacts "$WORK" \
   --summary "$SUMMARY" || true
 campaign_rc=$FGE_LAST_EXIT
 

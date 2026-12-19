@@ -17,6 +17,7 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init org-impact-e2e
+fge_cargo_target
 fge_kind e2e-binary
 fge_context bead frankengit-9zbb
 fge_context crate fgit-node,fgit-cli,fgit-graph
@@ -31,7 +32,7 @@ resolve_fg_bin() {
     return 0
   fi
   local host_triple
-  host_triple="$(rustc -vV | awk '/^host:/{print $2}')"
+  host_triple="$(rustc -vV | sed -n 's/^host: //p')"
   local target_dir="${CARGO_TARGET_DIR:-/data/frankengit-targets/fgit_cli_org_impact}"
   if [[ -x "$target_dir/$host_triple/debug/fg" ]]; then
     printf '%s\n' "$target_dir/$host_triple/debug/fg"

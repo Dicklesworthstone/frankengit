@@ -9,6 +9,7 @@
 # 4. HTTP vs SSH differential clone equivalence
 # 5. Live deploy-key revocation, rotation, scope downgrade, and fail-closed repair
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/.." && pwd)"
@@ -20,7 +21,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-fg047b-ssh-security-m9rr
 fge_context crate fgit-ssh
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context evidence_class security_adversarial_campaign
 fge_context non_claim 'This tests SSH protocol security and authentication boundaries; it does not claim multi-tenant cluster isolation or network-layer DDoS mitigation.'
 
@@ -33,15 +34,6 @@ fge_phase setup
 
 # Locate fg binary
 FG_BIN=${FG_BIN:-}
-if [ -z "$FG_BIN" ]; then
-  ALT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/fg"
-  CAND="$REPO_ROOT/target/debug/fg"
-  if command -v cargo >/dev/null 2>&1 && [ ! -x "${ALT:-}" ] && [ ! -x "${CAND:-}" ]; then
-    RCH_CARGO_WRAPPER_BYPASS=1 cargo build -q -p fgit-cli >&2 || true
-  fi
-  [ -x "$ALT" ] && FG_BIN=$ALT
-  [ -z "$FG_BIN" ] && [ -x "$CAND" ] && FG_BIN=$CAND
-fi
 fge_assert_cmd FG-047B-SEC-001 'fg binary is available' test -n "$FG_BIN"
 fge_assert_cmd FG-047B-SEC-002 'fg binary is executable' test -x "$FG_BIN"
 
@@ -50,18 +42,18 @@ STORAGE="$WORK/storage"
 SRC="$WORK/src"
 
 # Deterministic git fixture
-git init -q -b main "$SRC"
-git -C "$SRC" config user.email ssh-sec@invalid.example
-git -C "$SRC" config user.name 'FG-047B Fixture'
+"$GIT_ORACLE_BIN" init -q -b main "$SRC"
+"$GIT_ORACLE_BIN" -C "$SRC" config user.email ssh-sec@invalid.example
+"$GIT_ORACLE_BIN" -C "$SRC" config user.name 'FG-047B Fixture'
 for i in 1 2 3; do
   mkdir -p "$SRC/dir$i"
   seq 1 $((i * 32)) > "$SRC/dir$i/file$i.txt"
   printf 'revision %s\n' "$i" > "$SRC/version.txt"
-  git -C "$SRC" add -A
-  git -C "$SRC" commit -qm "commit $i"
+  "$GIT_ORACLE_BIN" -C "$SRC" add -A
+  "$GIT_ORACLE_BIN" -C "$SRC" commit -qm "commit $i"
 done
-git -C "$SRC" tag light-tag main
-git -C "$SRC" tag -a v1.0 -m "annotated release 1.0" main~1
+"$GIT_ORACLE_BIN" -C "$SRC" tag light-tag main
+"$GIT_ORACLE_BIN" -C "$SRC" tag -a v1.0 -m "annotated release 1.0" main~1
 
 # Initialize and import repository into FrankenGit node
 INIT_RC=0
@@ -137,7 +129,12 @@ SSH_COMMON_OPTS="-p $SSH_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=
 #    different key for the same address refuses, so a server that cannot
 #    sign the exchange hash with the pinned key cannot impersonate it.
 SCAN_RC=0
-ssh-keyscan -T 5 -t ed25519 -p "$SSH_PORT" 127.0.0.1 >"$WORK/known_hosts_pinned" 2>"$WORK/keyscan.err" || SCAN_RC=$?
+# Keep the client on pipes. A confined OpenSSH process may lose inherited
+# file descriptors pointing outside its profile when exec starts.
+{
+  ssh-keyscan -T 5 -t ed25519 -p "$SSH_PORT" 127.0.0.1 | cat >"$WORK/known_hosts_pinned"
+} 2>&1 | cat >"$WORK/keyscan.err" || SCAN_RC=$?
+fge_assert_exit FG-047B-SEC-KEYSCAN 0 "$SCAN_RC" 'the host key query completed successfully'
 fge_assert_cmd FG-047B-SEC-030 'ssh-keyscan obtains the server ed25519 host key' \
   grep -q 'ssh-ed25519 ' "$WORK/known_hosts_pinned"
 ssh-keygen -t ed25519 -N "" -f "$WORK/forged_host" -C forged-host -q
@@ -145,11 +142,11 @@ printf '[127.0.0.1]:%s %s\n' "$SSH_PORT" "$(cut -d' ' -f1,2 "$WORK/forged_host.p
 STRICT_BASE="-p $SSH_PORT -i $WORK/client_rw -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR"
 PINNED_RC=0
 GIT_SSH_COMMAND="ssh $STRICT_BASE -o UserKnownHostsFile=$WORK/known_hosts_pinned" timeout 120 \
-  git ls-remote "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" >"$WORK/pinned.refs" 2>"$WORK/pinned.err" || PINNED_RC=$?
+  "$GIT_ORACLE_BIN" ls-remote "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" >"$WORK/pinned.refs" 2>"$WORK/pinned.err" || PINNED_RC=$?
 fge_assert_eq FG-047B-SEC-031 0 "$PINNED_RC" 'a strict client pinned to the real host key connects'
 FORGED_RC=0
 GIT_SSH_COMMAND="ssh $STRICT_BASE -o UserKnownHostsFile=$WORK/known_hosts_forged" timeout 120 \
-  git ls-remote "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" >"$WORK/forged.refs" 2>"$WORK/forged.err" || FORGED_RC=$?
+  "$GIT_ORACLE_BIN" ls-remote "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" >"$WORK/forged.refs" 2>"$WORK/forged.err" || FORGED_RC=$?
 fge_assert_cmd FG-047B-SEC-032 'a strict client pinned to a different host key refuses the server' test "$FORGED_RC" -ne 0
 fge_assert_cmd FG-047B-SEC-033 'the refusal is host key verification, not another failure' \
   grep -Eq 'Host key verification failed|IDENTIFICATION HAS CHANGED' "$WORK/forged.err"
@@ -203,7 +200,7 @@ fge_assert_cmd FG-047B-SEC-017 'directory traversal command refused' test "$cmd_
 CLONE="$WORK/ssh-clone"
 CLONE_RC=0
 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh $SSH_COMMON_OPTS -i $WORK/client_ro" \
-  git clone "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" "$CLONE" >"$WORK/clone.out" 2>&1 || CLONE_RC=$?
+  "$GIT_ORACLE_BIN" clone "ssh://git@127.0.0.1:$SSH_PORT/$REPOID.git" "$CLONE" >"$WORK/clone.out" 2>&1 || CLONE_RC=$?
 fge_assert_eq FG-047B-SEC-018 0 "$CLONE_RC" 'real git clone over SSH with authorized deploy key succeeds'
 
 fge_phase assert
@@ -212,12 +209,12 @@ fge_phase assert
 fge_assert_file FG-047B-SEC-019 "$CLONE/.git/HEAD" 'SSH clone materialized valid git repository'
 
 FSCK_RC=0
-git -C "$CLONE" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
+"$GIT_ORACLE_BIN" -C "$CLONE" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
 fge_assert_eq FG-047B-SEC-020 0 "$FSCK_RC" 'transferred objects pass strict git fsck'
 
 # HTTP-vs-SSH differential equivalence check
-git -C "$SRC" show-ref --hash | sort -u > "$WORK/src-oids.txt"
-git -C "$CLONE" show-ref --hash | sort -u > "$WORK/clone-oids.txt"
+"$GIT_ORACLE_BIN" -C "$SRC" show-ref --hash | sort -u > "$WORK/src-oids.txt"
+"$GIT_ORACLE_BIN" -C "$CLONE" show-ref --hash | sort -u > "$WORK/clone-oids.txt"
 OID_SRC=$(cat "$WORK/src-oids.txt")
 OID_CLONE=$(cat "$WORK/clone-oids.txt")
 fge_assert_eq FG-047B-SEC-021 "$OID_SRC" "$OID_CLONE" 'SSH transferred ref identities match source identically'
@@ -249,14 +246,14 @@ live_ls_remote() {
   local key=$1 label=$2
   LIVE_RC=0
   LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$LIVE_SSH -i $WORK/$key" \
-    timeout -k 5 "$LIVE_COMMAND_TIMEOUT" git ls-remote "$LIVE_REMOTE" \
+    timeout -k 5 "$LIVE_COMMAND_TIMEOUT" "$GIT_ORACLE_BIN" ls-remote "$LIVE_REMOTE" \
     >"$WORK/$label.refs" 2>"$WORK/$label.err" || LIVE_RC=$?
 }
 live_push() {
   local key=$1 label=$2 ref=$3
   LIVE_RC=0
   LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$LIVE_SSH -i $WORK/$key" \
-    timeout -k 5 "$LIVE_COMMAND_TIMEOUT" git -C "$SRC" push "$LIVE_REMOTE" "main:$ref" \
+    timeout -k 5 "$LIVE_COMMAND_TIMEOUT" "$GIT_ORACLE_BIN" -C "$SRC" push "$LIVE_REMOTE" "main:$ref" \
     >"$WORK/$label.out" 2>"$WORK/$label.err" || LIVE_RC=$?
 }
 refused_before_deadline() {
@@ -277,7 +274,7 @@ refused_before_deadline() {
 live_ls_remote client_rw live-initial
 fge_assert_eq FG-047B-SEC-040 0 "$LIVE_RC" 'the initial write-capable key can read on the existing listener'
 fge_assert_cmd FG-047B-SEC-041 'the initial live-key read returns the imported main ref' \
-  grep -q "^$(git -C "$SRC" rev-parse main)[[:space:]]refs/heads/main\$" "$WORK/live-initial.refs"
+  grep -q "^$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)[[:space:]]refs/heads/main\$" "$WORK/live-initial.refs"
 live_ls_remote client_unknown live-unknown
 fge_assert_cmd FG-047B-SEC-042 'the future rotation key is refused before it is granted' refused_before_deadline "$LIVE_RC" "$WORK/live-unknown.err"
 fge_assert_cmd FG-047B-SEC-043 'the unknown key receives no ref advertisement' test ! -s "$WORK/live-unknown.refs"
@@ -306,7 +303,7 @@ fge_assert_eq FG-047B-SEC-050 0 "$LIVE_RC" 'the rotated read-write key can publi
 live_ls_remote client_unknown live-before-downgrade
 fge_assert_eq FG-047B-SEC-051 0 "$LIVE_RC" 'the newly published branch can be read before downgrade'
 fge_assert_cmd FG-047B-SEC-052 'the granted write published the expected branch tip' \
-  grep -q "^$(git -C "$SRC" rev-parse main)[[:space:]]$LIVE_GRANTED_REF\$" "$WORK/live-before-downgrade.refs"
+  grep -q "^$("$GIT_ORACLE_BIN" -C "$SRC" rev-parse main)[[:space:]]$LIVE_GRANTED_REF\$" "$WORK/live-before-downgrade.refs"
 
 replace_deploy_keys <<EOF
 $RO_HEX $PRINCIPAL read

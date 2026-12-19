@@ -29,6 +29,7 @@ CD_REPO=$(cd "$CD_DIR/../../../.." && pwd)
 . "$CD_REPO/scripts/e2e/lib.sh"
 
 fge_init fg010b-capsule-drills
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg010b-capsule-drills-doa
 fge_context crate fgit-chronicle
@@ -48,14 +49,14 @@ fge_assert_file FG-010b-E2E-002 "$CD_REPO/crates/fgit-chronicle/tests/capsule_dr
 fge_phase action
 
 fge_run chronicle-capsule-drills \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-chronicle --test capsule_drills || true
 cd_drills_exit=$FGE_LAST_EXIT
 
 # The drills sit on top of fg010a's recovery rules; if those regress the
 # masquerade assertion above is resting on a broken foundation.
 fge_run chronicle-recovery-rules \
-  env RCH_CARGO_WRAPPER_BYPASS=1 \
+  env \
     cargo test --locked -p fgit-chronicle --test recovery_rules || true
 cd_recovery_exit=$FGE_LAST_EXIT
 

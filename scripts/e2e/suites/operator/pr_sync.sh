@@ -4,6 +4,7 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init operator-pr-sync
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.59
 fge_context non_claim 'Nine shipped PR sync/watch actions over actual native HTTP and canonical Rust reads; not current-source native qualification, every operator, review validity, TLS, deployment or the full negative matrix.'

@@ -6,6 +6,7 @@ set -euo pipefail
 . "${FGE_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/lib.sh}"
 
 fge_init
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_phase setup
 fge_context suite pack-bombs
@@ -15,19 +16,19 @@ fge_step configure "FG_PACK_BOMB_SEED=$seed"
 
 fge_phase action
 fge_capture pack-bombs-reader \
-  env "FG_PACK_BOMB_SEED=0x$seed" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env "FG_PACK_BOMB_SEED=0x$seed" \
   cargo test -p fgit-pack --test bombs_reader -- --nocapture || true
 reader_exit=$FGE_LAST_EXIT
 reader_output=$FGE_LAST_STDOUT$'\n'$FGE_LAST_STDERR
 
 fge_capture pack-bombs-resolver \
-  env "FG_PACK_BOMB_SEED=0x$seed" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env "FG_PACK_BOMB_SEED=0x$seed" \
   cargo test -p fgit-pack --test bombs_resolver -- --nocapture || true
 resolver_exit=$FGE_LAST_EXIT
 resolver_output=$FGE_LAST_STDOUT$'\n'$FGE_LAST_STDERR
 
 fge_capture pack-bombs-idx \
-  env "FG_PACK_BOMB_SEED=0x$seed" RCH_CARGO_WRAPPER_BYPASS=1 \
+  env "FG_PACK_BOMB_SEED=0x$seed" \
   cargo test -p fgit-pack --test bombs_idx -- --nocapture || true
 idx_exit=$FGE_LAST_EXIT
 idx_output=$FGE_LAST_STDOUT$'\n'$FGE_LAST_STDERR

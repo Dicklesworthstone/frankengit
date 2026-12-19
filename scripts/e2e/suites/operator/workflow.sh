@@ -4,6 +4,7 @@ set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init operator-workflow
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.59
 fge_context non_claim 'Fixed trusted-host scripts, actual output/input/log custody and read-only artifact downloads through two JS entrypoints; not hostile isolation, all operators, current-source native qualification, TLS, retention enforcement or required-check policy.'

@@ -42,19 +42,7 @@ main() {
 
   fge_phase action
 
-  # RCH_CARGO_WRAPPER_BYPASS is not optional (AGENTS.md §16.2). Without it the
-  # rch offload wrapper intercepts cargo and produces a green worker whose
-  # artifacts never appear locally, so assertions fail on MISSING output rather
-  # than wrong output and the blame lands on whichever crate was last edited.
-  # Set here from the first line rather than added after an audit.
-  #
-  # The only form that tests the unset case:
-  #   env -u RCH_CARGO_WRAPPER_BYPASS bash scripts/e2e/suites/fabric/fabric_fault_suite.sh
-  #
-  # `fge_capture`, not `fge_run_ok`: the latter calls `fge_die` and would abort
-  # before a single assertion ran, discarding the very output this suite reads.
   fge_capture 'fabric-fault-worker' env \
-    "RCH_CARGO_WRAPPER_BYPASS=1" \
     cargo test --locked -p fgit-object-fabric --test "$TEST_NAME" \
     || worker_exit=$?
 
@@ -116,6 +104,7 @@ main() {
 }
 
 fge_init fg021b-fabric-faults
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg021b-fabric-faults-c8p
 fge_context evidence_class fault_injection

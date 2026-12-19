@@ -4,6 +4,7 @@
 # the real `fg` binary (`fg serve-http`, `fg search`, `fg issue`, `fg gc`).
 # Bead: frankengit-root-doctrine-x2mv.4.19. Not a cargo-test wrapper.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
@@ -11,10 +12,11 @@ REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init search-active-repo-index
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.19
 fge_context evidence_class e2e_binary_active_search_and_self_index
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Drives the real fg serve-http, fg search, fg issue, and fg gc binaries over loopback on one host; latency p50/p99 are observed debug/release samples on this machine, not cross-host SLA guarantees.'
 
 fge_phase setup
@@ -27,7 +29,7 @@ SUMMARY="$FGE_ARTIFACT_DIR/$SUMMARY_REL"
 
 fge_phase action
 fge_run_timeout 600 active-repo-index python3 "$E2E_ROOT/helpers/active_repo_index.py" \
-  --fg "$FG_BIN" --git "${GIT_ORACLE_BIN:-git}" \
+  --fg "$FG_BIN" --git "$GIT_ORACLE_BIN" \
   --repo-root "$REPO_ROOT" --work "$WORK/run" --summary "$SUMMARY" || true
 fge_assert_exit SEARCH-ACTIVE-002 0 "$FGE_LAST_EXIT" 'active-repository search, self-index, and index GC campaign exited 0'
 if [ -f "$SUMMARY" ]; then

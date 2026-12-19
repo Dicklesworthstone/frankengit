@@ -5,6 +5,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/e2e/lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init native-issues-notifications
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg045-issues-notifications-n70
 fge_phase setup

@@ -27,6 +27,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init operator-hosted-topology
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.44"
 fge_context evidence_class "e2e_binary_hosted_placement_supervisor"
@@ -38,7 +39,7 @@ fge_assert_cmd HTOP-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 fge_assert_cmd HTOP-002 "git and node are available" \
   bash -c 'command -v git >/dev/null && command -v node >/dev/null'
-fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
+fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir operator-hosted-topology)"
 SUMMARY_JSON="$WORK/summary.json"

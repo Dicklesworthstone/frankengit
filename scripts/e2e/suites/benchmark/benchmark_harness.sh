@@ -14,6 +14,7 @@ BH_REPO=$(cd "$BH_DIR/../../../.." && pwd)
 . "$BH_REPO/scripts/e2e/lib.sh"
 
 fge_init fg067-benchmark-harness
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg067-benchmark-harness-fvut
 fge_context crate fgit-benchmark
@@ -50,7 +51,7 @@ fge_assert_file FG-067-E2E-002 "$BH_REPO/crates/fgit-benchmark/src/main.rs" \
 
 fge_phase action
 fge_run benchmark-harness-self-test \
-  env RCH_CARGO_WRAPPER_BYPASS=1 cargo run -p fgit-benchmark -- self-test --out "$artifact_dir" || true
+  env cargo run -p fgit-benchmark -- self-test --out "$artifact_dir" || true
 
 fge_phase assert
 fge_assert_exit FG-067-E2E-003 0 "$FGE_LAST_EXIT" \

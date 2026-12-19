@@ -46,6 +46,7 @@ PRF_REPO=$(cd "$PRF_DIR/../../../.." && pwd)
 . "$PRF_REPO/scripts/e2e/lib.sh"
 
 fge_init fg041-proof-lane
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg041c-proof-refinement-wuy
 fge_context scope 'ordered-residue model, registered reference vectors and both winner orders for distinct and shared refs'
@@ -257,7 +258,7 @@ else
   # Restore the bridge, then axis two: the same rows, honest artifacts, but one
   # row claiming proof strength on bounded-model evidence.
   cp "$PRF_REPO/proofs/fg041/OrderedResidue.lean" "$prf_sb/proofs/fg041/"
-  awk -F'\t' 'BEGIN{OFS="\t"} $1=="CLM-002"{$6="CLAIM-003"} {print}' \
+  sed -E 's/^(CLM-002\t([^\t]*\t){4})[^\t]*/\1CLAIM-003/' \
     "$prf_sb/registries/claims.tsv" >"$prf_sb/registries/claims.rank.tsv"
   mv "$prf_sb/registries/claims.rank.tsv" "$prf_sb/registries/claims.tsv"
   prf_rank_exit=0

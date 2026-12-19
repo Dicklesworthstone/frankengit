@@ -11,13 +11,13 @@ GRAPH_REPO=$(cd "$GRAPH_DIR/../../../.." && pwd)
 . "$GRAPH_REPO/scripts/e2e/lib.sh"
 
 fge_init fg082-graph-algorithms-wave2
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg082-graph-algorithms-wave2-nuft
 fge_context crate fgit-graph
 fge_context campaign wave_two_public_scalar_parity
 fge_context non_claim 'bounded deterministic algorithm fixtures; no unbounded performance or authorization claim'
 
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 readonly GRAPH_TEST="$GRAPH_REPO/crates/fgit-graph/tests/graph_algorithms_wave2.rs"
 readonly GRAPH_SUITE='suites-graph-graph_algorithms_wave2'

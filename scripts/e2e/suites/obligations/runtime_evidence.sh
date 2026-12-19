@@ -5,6 +5,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$ROOT/scripts/e2e/lib.sh}"
 fge_init runtime-evidence
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg011b-runtime-evidence-ng0l
 fge_context evidence_class runtime_lifecycle_mechanism
@@ -31,8 +32,13 @@ fge_artifact "$stderr" runtime-build-output
 fge_phase assert
 fge_assert_exit RUNTIME-CX-001 0 "$rc" 'fgit-runtime all targets complete'
 require_case() {
-  local id=$1 name=$2 detail=$3 count
-  count=$(awk -v name="$name" -f "$ROOT/scripts/e2e/helpers/runtime_lifecycle.awk" "$stdout" "$stderr")
+  local id=$1 name=$2 detail=$3 count capture result
+  count=0
+  for capture in "$stdout" "$stderr"; do
+    while IFS= read -r result || [[ -n $result ]]; do
+      if [[ $result == "test $name ... ok" ]]; then count=$((count + 1)); fi
+    done < "$capture"
+  done
   fge_assert_eq "$id" 1 "$count" "$detail"
 }
 require_case RUNTIME-CX-002 live_ledger_service_drains_before_its_long_work_completes \

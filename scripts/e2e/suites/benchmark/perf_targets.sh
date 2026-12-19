@@ -17,6 +17,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init perf-targets
+fge_context helper_runtime python3
 fge_kind benchmark
 fge_context bead "frankengit-root-doctrine-x2mv.4.63"
 fge_context evidence_class "benchmark_single_node_targets_aa"

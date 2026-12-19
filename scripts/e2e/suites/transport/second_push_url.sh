@@ -4,16 +4,18 @@
 # divergence detection and explicit `--force-with-lease=<ref>:<old-oid>`
 # recovery in both rejection directions, plus doc/snippet parity check.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_ROOT="$(cd "$E2E_ROOT/../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init transport-second-push-url
+fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.37
 fge_context evidence_class e2e_binary_stock_client
-fge_context git_version "$(git --version)"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Local bare Git repository stands in for GitHub and real fg serve-http runs on loopback; no external network or GitHub API is contacted.'
 
 fge_phase setup
@@ -163,7 +165,7 @@ def main() -> int:
     work = Path(sys.argv[3])
     summary_path = Path(sys.argv[4])
     step_log_path = Path(sys.argv[5])
-    git = os.environ.get("GIT_ORACLE_BIN", "git")
+    git_bin = os.environ["GIT_ORACLE_BIN"]
 
     home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -179,14 +181,14 @@ def main() -> int:
         "GIT_COMMITTER_DATE": "1700000000 +0000",
         "NO_PROXY": "127.0.0.1,localhost",
     }
-    git_version = checked([git, "--version"], env).stdout.strip()
-    sha = checked([git, "-C", str(repo_root), "rev-parse", "HEAD"], env).stdout.strip()
+    git_version = checked([git_bin, "--version"], env).stdout.strip()
+    sha = checked([git_bin, "-C", str(repo_root), "rev-parse", "HEAD"], env).stdout.strip()
 
     doc_check = check_doc_parity(repo_root)
 
     # Set up GitHub stand-in bare repo + real fg node.
     github_bare = work / "github-standin.git"
-    checked([git, "init", "--bare", "-q", "-b", "main", str(github_bare)], env)
+    checked([git_bin, "init", "--bare", "-q", "-b", "main", str(github_bare)], env)
     github_url = str(github_bare)
 
     node_dir = work / "fg-node"
@@ -204,11 +206,11 @@ def main() -> int:
     )
 
     client = work / "client"
-    checked([git, "init", "-q", "-b", "main", str(client)], env)
+    checked([git_bin, "init", "-q", "-b", "main", str(client)], env)
     (client / "README.txt").write_text("v1\n")
-    checked([git, "-C", str(client), "add", "README.txt"], env)
-    checked([git, "-C", str(client), "commit", "-qm", "c1"], env)
-    c1 = checked([git, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
+    checked([git_bin, "-C", str(client), "add", "README.txt"], env)
+    checked([git_bin, "-C", str(client), "commit", "-qm", "c1"], env)
+    c1 = checked([git_bin, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
 
     facts: dict = {}
     with step_log_path.open("w", encoding="utf-8") as log_fh:
@@ -216,13 +218,13 @@ def main() -> int:
         stop1 = work / "stop1"
         proc1, fg_url1 = start_fg_http(fg, node_dir, cred_file, stop1, work / "h1.out", work / "h1.err", token, env)
         try:
-            checked([git, "-C", str(client), "remote", "add", "origin", github_url], env)
-            checked([git, "-C", str(client), "remote", "set-url", "--add", "--push", "origin", github_url], env)
-            checked([git, "-C", str(client), "remote", "set-url", "--add", "--push", "origin", fg_url1], env)
+            checked([git_bin, "-C", str(client), "remote", "add", "origin", github_url], env)
+            checked([git_bin, "-C", str(client), "remote", "set-url", "--add", "--push", "origin", github_url], env)
+            checked([git_bin, "-C", str(client), "remote", "set-url", "--add", "--push", "origin", fg_url1], env)
 
-            p1, ms1 = run_cmd([git, "-C", str(client), "push", "origin", "main"], env)
-            gh1 = ls_remote_tip(git, github_url, "refs/heads/main", env)
-            fg1 = ls_remote_tip(git, fg_url1, "refs/heads/main", env)
+            p1, ms1 = run_cmd([git_bin, "-C", str(client), "push", "origin", "main"], env)
+            gh1 = ls_remote_tip(git_bin, github_url, "refs/heads/main", env)
+            fg1 = ls_remote_tip(git_bin, fg_url1, "refs/heads/main", env)
             log_step(log_fh, sha=sha, git_version=git_version, step="dual_push_success",
                      remote="origin", ref="refs/heads/main", old_oid="0"*40, new_oid=c1,
                      exit_code=p1.returncode, outcome="pass" if p1.returncode == 0 else "fail",
@@ -243,17 +245,17 @@ def main() -> int:
         ], env)
 
         (client / "README.txt").write_text("v2-fg-protected\n")
-        checked([git, "-C", str(client), "add", "README.txt"], env)
-        checked([git, "-C", str(client), "commit", "-qm", "c2"], env)
-        c2 = checked([git, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
+        checked([git_bin, "-C", str(client), "add", "README.txt"], env)
+        checked([git_bin, "-C", str(client), "commit", "-qm", "c2"], env)
+        c2 = checked([git_bin, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
 
         stop2 = work / "stop2"
         proc2, fg_url2 = start_fg_http(fg, node_dir, cred_file, stop2, work / "h2.out", work / "h2.err", token, env)
         try:
-            checked([git, "-C", str(client), "remote", "set-url", "--push", "origin", fg_url2, fg_url1], env)
-            p2, ms2 = run_cmd([git, "-C", str(client), "push", "origin", "main"], env)
-            gh2 = ls_remote_tip(git, github_url, "refs/heads/main", env)
-            fg2 = ls_remote_tip(git, fg_url2, "refs/heads/main", env)
+            checked([git_bin, "-C", str(client), "remote", "set-url", "--push", "origin", fg_url2, fg_url1], env)
+            p2, ms2 = run_cmd([git_bin, "-C", str(client), "push", "origin", "main"], env)
+            gh2 = ls_remote_tip(git_bin, github_url, "refs/heads/main", env)
+            fg2 = ls_remote_tip(git_bin, fg_url2, "refs/heads/main", env)
             log_step(log_fh, sha=sha, git_version=git_version, step="fg_rejects_github_accepts",
                      remote="origin", ref="refs/heads/main", old_oid=c1, new_oid=c2,
                      exit_code=p2.returncode, outcome="diverged_as_documented" if (p2.returncode != 0 and gh2 == c2 and fg2 == c1) else "unexpected",
@@ -275,13 +277,13 @@ def main() -> int:
         stop3 = work / "stop3"
         proc3, fg_url3 = start_fg_http(fg, node_dir, cred_file, stop3, work / "h3.out", work / "h3.err", token, env)
         try:
-            checked([git, "-C", str(client), "remote", "set-url", "--push", "origin", fg_url3, fg_url2], env)
+            checked([git_bin, "-C", str(client), "remote", "set-url", "--push", "origin", fg_url3, fg_url2], env)
             rec2, ms_rec2 = run_cmd([
-                git, "-C", str(client), "push",
+                git_bin, "-C", str(client), "push",
                 f"--force-with-lease=refs/heads/main:{fg2}",
                 fg_url3, f"{gh2}:refs/heads/main",
             ], env)
-            fg2_after = ls_remote_tip(git, fg_url3, "refs/heads/main", env)
+            fg2_after = ls_remote_tip(git_bin, fg_url3, "refs/heads/main", env)
             log_step(log_fh, sha=sha, git_version=git_version, step="recover_after_fg_reject",
                      remote="frankengit", ref="refs/heads/main", old_oid=fg2 or "", new_oid=gh2 or "",
                      exit_code=rec2.returncode, outcome="reconciled" if (rec2.returncode == 0 and fg2_after == gh2) else "fail",
@@ -294,13 +296,13 @@ def main() -> int:
             os.chmod(hook, 0o755)
 
             (client / "README.txt").write_text("v3-github-rejected\n")
-            checked([git, "-C", str(client), "add", "README.txt"], env)
-            checked([git, "-C", str(client), "commit", "-qm", "c3"], env)
-            c3 = checked([git, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
+            checked([git_bin, "-C", str(client), "add", "README.txt"], env)
+            checked([git_bin, "-C", str(client), "commit", "-qm", "c3"], env)
+            c3 = checked([git_bin, "-C", str(client), "rev-parse", "HEAD"], env).stdout.strip()
 
-            p3, ms3 = run_cmd([git, "-C", str(client), "push", "origin", "main"], env)
-            gh3 = ls_remote_tip(git, github_url, "refs/heads/main", env)
-            fg3 = ls_remote_tip(git, fg_url3, "refs/heads/main", env)
+            p3, ms3 = run_cmd([git_bin, "-C", str(client), "push", "origin", "main"], env)
+            gh3 = ls_remote_tip(git_bin, github_url, "refs/heads/main", env)
+            fg3 = ls_remote_tip(git_bin, fg_url3, "refs/heads/main", env)
             log_step(log_fh, sha=sha, git_version=git_version, step="github_rejects_fg_accepts",
                      remote="origin", ref="refs/heads/main", old_oid=c2, new_oid=c3,
                      exit_code=p3.returncode, outcome="diverged_as_documented" if (p3.returncode != 0 and gh3 == c2 and fg3 == c3) else "unexpected",
@@ -310,7 +312,7 @@ def main() -> int:
 
             # Wrong expected-old-oid lease must fail closed (proving lease safety, never blind force).
             bad_lease, ms_bad = run_cmd([
-                git, "-C", str(client), "push",
+                git_bin, "-C", str(client), "push",
                 f"--force-with-lease=refs/heads/main:{c1}",
                 fg_url3, f"{gh3}:refs/heads/main",
             ], env)
@@ -318,16 +320,16 @@ def main() -> int:
                      remote="frankengit", ref="refs/heads/main", old_oid=c1, new_oid=gh3 or "",
                      exit_code=bad_lease.returncode, outcome="refused_stale_lease" if bad_lease.returncode != 0 else "fail",
                      refusal_cause="stale_lease", elapsed_ms=ms_bad)
-            facts["stale_lease_refused"] = (bad_lease.returncode != 0 and ls_remote_tip(git, fg_url3, "refs/heads/main", env) == c3)
+            facts["stale_lease_refused"] = (bad_lease.returncode != 0 and ls_remote_tip(git_bin, fg_url3, "refs/heads/main", env) == c3)
 
             # Documented exact --force-with-lease recovery rewinds fg back to GitHub's tip c2.
             rec3, ms_rec3 = run_cmd([
-                git, "-C", str(client), "push",
+                git_bin, "-C", str(client), "push",
                 f"--force-with-lease=refs/heads/main:{fg3}",
                 fg_url3, f"{gh3}:refs/heads/main",
             ], env)
-            fg3_after = ls_remote_tip(git, fg_url3, "refs/heads/main", env)
-            gh3_after = ls_remote_tip(git, github_url, "refs/heads/main", env)
+            fg3_after = ls_remote_tip(git_bin, fg_url3, "refs/heads/main", env)
+            gh3_after = ls_remote_tip(git_bin, github_url, "refs/heads/main", env)
             log_step(log_fh, sha=sha, git_version=git_version, step="recover_after_github_reject",
                      remote="frankengit", ref="refs/heads/main", old_oid=fg3 or "", new_oid=gh3 or "",
                      exit_code=rec3.returncode, outcome="reconciled" if (rec3.returncode == 0 and fg3_after == gh3_after == c2) else "fail",

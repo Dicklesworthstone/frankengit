@@ -18,13 +18,13 @@ readonly TC_TEST="$TC_REPO/crates/fgit-atp-git/tests/trust_scoped_cache.rs"
 readonly TC_SOURCE="$TC_REPO/crates/fgit-atp-git/src/cache.rs"
 
 fge_init fg075-atp-trust-cache
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg075-atp-trust-cache-5myo
 fge_context crate fgit-atp-git
 fge_context evidence_class bounded_local_cache_policy_campaign
 fge_context non_claim 'This suite does not claim durable cache replication, hosted key management, or live transport behavior; it exercises the bounded local policy engine through its public API.'
 
-export RCH_CARGO_WRAPPER_BYPASS=1
 
 fge_phase setup
 fge_assert_file FG-075-E2E-001 "$TC_SOURCE" \

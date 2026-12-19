@@ -11,10 +11,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init suites-agent-execution_orchestrator
+fge_cargo_target
 fge_kind cargo-test-wrapper
 fge_context bead "frankengit-audit-agent-execution-p7sa"
 fge_context profile "frankengit-agent-execution-trusted-local-v1"
-fge_context git_sha "$(git -C "$REPO_ROOT" rev-parse HEAD)"
+fge_context git_sha "$(fge__git_revision "$REPO_ROOT")"
 fge_context non_claim "Trusted-local host execution profile; hostile-code sandboxing remains separate from this proof."
 
 fge_phase setup
