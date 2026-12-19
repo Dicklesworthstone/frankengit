@@ -59,15 +59,23 @@ function decode(segment: string) {
 }
 
 function pageNumber(query: URLSearchParams) {
-  const raw = query.get("page");
-  if (raw === null) return 1;
-  return /^[1-9][0-9]{0,5}$/.test(raw) ? Number(raw) : undefined;
+  const pages = query.getAll("page");
+  if (!pages.length) return 1;
+  const raw = pages[0]!;
+  return pages.length === 1 && /^[1-9][0-9]{0,5}$/.test(raw) ? Number(raw) : undefined;
+}
+
+function listState(query: URLSearchParams) {
+  const states = query.getAll("state");
+  if (!states.length) return "open";
+  const state = states[0];
+  return states.length === 1 && (state === "open" || state === "closed") ? state : undefined;
 }
 
 function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: string): Route {
   const directory = (first: string): Route => {
     const n = pageNumber(query);
-    if (!n || query.getAll("page").length > 1 || (n > 1 && !chrome.pageIndex)) {
+    if (!n || (n > 1 && !chrome.pageIndex)) {
       return { kind: "missing", why: "That directory page is not available." };
     }
     return { kind: "page", page: directoryPage(first, n), immutable: false,
@@ -138,10 +146,9 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       if (!chrome.pageIndex) break;
       if (rest === head) return slashed("milestones/");
       const id = segs[1] ?? "";
-      const state = query.get("state") ?? "open";
+      const state = listState(query);
       const n = pageNumber(query);
-      if (segs.length !== 2 || !n || query.getAll("page").length > 1 || query.getAll("state").length > 1 ||
-          (state !== "open" && state !== "closed")) break;
+      if (segs.length !== 2 || !n || !state) break;
       if (!id) return { kind: "page", page: milestonePage(null, state, n), immutable: false, retryLabel: "View latest milestones" };
       if (!/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id))) break;
       return { kind: "page", page: milestonePage(Number(id), state, n), immutable: false, retryLabel: `View milestone #${id}` };
@@ -150,7 +157,8 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     case "pulls": {
       if (rest === head) return slashed(`${head}/`);
       if (rest === `${head}/`) {
-        const state = query.get("state") === "closed" ? "closed" : "open";
+        const state = listState(query);
+        if (!state) return { kind: "missing", why: "Choose one issue or pull request state, open or closed." };
         const n = pageNumber(query);
         return n ? { kind: "page", page: `${head}/${state}/${n}`, immutable: false } : { kind: "missing", why: "That is not a page number." };
       }
@@ -324,7 +332,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     }
     const tab = suffix.startsWith("/issues/") || suffix.startsWith("/milestones/") ? "issues" : suffix.startsWith("/pulls/") ? "pulls"
       : suffix === "/commits/" || suffix.startsWith("/commit/") ? "commits" : "code";
-    const closed = (tab === "issues" || tab === "pulls") && url.searchParams.get("state") === "closed";
+    const closed = (tab === "issues" || tab === "pulls") && listState(url.searchParams) === "closed";
     const title = "Repository changed";
     // Keep the validated filter on its original list. A closed milestone
     // can still have open issues, so never apply its state to All issues.

@@ -801,7 +801,8 @@ function bindSelections(fragment: string, base: string, source: string) {
     const query = path.indexOf("?");
     if (query >= 0) {
       const search = path.slice(query);
-      if (search !== "?state=closed" && !/^\?page=[1-9][0-9]{0,5}$/.test(search)) return match;
+      // Pager arguments are serialized by URLSearchParams, then HTML escaped.
+      if (search !== "?state=closed" && !/^\?(?:state=closed&amp;)?page=[1-9][0-9]{0,5}$/.test(search)) return match;
     }
     return ` href="${path}${query < 0 ? "?" : "&amp;"}fg_source=${source}${anchor}"`;
   });

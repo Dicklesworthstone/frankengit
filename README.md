@@ -616,6 +616,27 @@ checks current public visibility before reading stored content and again
 before returning it. See [generated repository pages](web/README.md#generated-repository-pages)
 for local previews, deployment order and retry behavior.
 
+### Why an issue edit can leave every history page in place
+
+Suppose you browse the second page of commits while someone edits an
+issue. The publication now has a different source, even if the branch
+has stayed put. The commit IDs, their order and the neighboring pages
+can all be identical.
+
+FrankenGit stores the list with destinations for **Newer** and **Older**.
+When the Worker serves that list, it adds the current publication's
+source to those links and to each row. Two publications can therefore
+share the same stored bytes while giving readers different links. If you
+follow a link from the earlier publication after the change, the viewer
+offers to restart the list. This also works with JavaScript disabled.
+
+The generator checks each page separately. Editing an issue title can
+change its row on page two while leaving page one alone. Editing just
+the description can leave both lists intact and still update the issue
+itself. Adding an issue can move rows between pages and change the
+totals on every page. The [list reuse rules](web/README.md#reusing-lists-across-publications)
+explain what the generator checks before skipping any work.
+
 ### Opening a file from a diagnostic
 
 In a generated repository view, press **t** and paste a path such as

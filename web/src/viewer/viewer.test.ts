@@ -49,6 +49,7 @@ import {
 import { pageMetadata, Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
 import { viewer } from "./route";
+import { page as viewerPage } from "./shell";
 import {
   checkPublicRepositoryVisibility,
   formatVisibilityRefusal,
@@ -949,22 +950,73 @@ describe("Document selections", () => {
   });
 });
 
+function serveList(fragment: string, source: string) {
+  return viewerPage({
+    chrome: {
+      slug: "demo", owner: "o", name: "demo", description: "", branch: "main", tip: A, source,
+      generatedAt: "2026-01-01T00:00:00Z",
+      counts: { commits: 101, branches: 1, tags: 0, issuesOpen: 0, issuesClosed: 51, pullsOpen: 0, pullsClosed: 0, files: 0 },
+    },
+    title: "List", tab: "issues", fragment,
+  });
+}
+
+test("list reuse follows history order, displayed rows, group headings and counts", () => {
+  const r = repo([A, B, C]);
+  const sources = pageSources(r);
+  const history = sources.history([A, B]);
+  expect(sources.history([B, A])).not.toBe(history);
+  expect(pageSources({ ...r, branch: "other" }).history([A, B])).not.toBe(history);
+  expect(pageSources(repo([A, B])).history([A, B])).not.toBe(history);
+  expect(pageSources({ ...r, numbers: new Map() }).history([A, B])).toBe(history);
+
+  const group = { ...milestoneHistory("head").milestone, state: "open" as const, open_issues: 51 };
+  const counts = { open: 51, closed: 0 };
+  const rows = Array.from({ length: 51 }, (_, i) => ({
+    number: 51 - i, title: "Topic", state: "open", labels: ["one", "two"], comments: 0, principal: issueAuthor,
+    prov: { login: "author", createdAt: "2026-12-01T00:00:00Z", url: "https://example.org", body: "detail" },
+    milestone: group,
+  }));
+  const second = sources.records(rows, 2, counts);
+  const last = rows[50]!;
+  const edit = (fields: Partial<typeof last>) => sources.records([...rows.slice(0, 50), { ...last, ...fields }], 2, counts);
+  expect(edit({ comments: 1 })).not.toBe(second);
+  expect(edit({ labels: ["two", "one"] })).not.toBe(second);
+  expect(edit({ prov: { ...last.prov, login: "other" } })).not.toBe(second);
+  expect(edit({ milestone: { ...group, title: "New name" } })).not.toBe(second);
+  expect(edit({ prov: { ...last.prov, body: "new detail" } })).toBe(second);
+  expect(sources.records(rows, 2, { ...counts, closed: 1 })).not.toBe(second);
+  const renamed = [{ ...rows[0]!, title: "Changed" }, ...rows.slice(1)];
+  expect(sources.records(renamed, 2, counts)).toBe(second);
+  expect(sources.records(renamed, 1, counts)).not.toBe(sources.records(rows, 1, counts));
+  const edited = { ...group, body: "New description" };
+  expect(sources.records(rows, 1, counts, edited)).not.toBe(sources.records(rows, 1, counts, group));
+  expect(sources.records(rows, 2, counts, edited)).toBe(sources.records(rows, 2, counts, group));
+  const plans = sources.milestones([group], 1, counts);
+  expect(sources.milestones([{ ...group, due_at: null }], 1, counts)).not.toBe(plans);
+  expect(sources.milestones([{ ...group, closed_issues: 2 }], 1, counts)).not.toBe(plans);
+});
+
 test("Older and Newer retain the source and discussion filter, including the return to page one", () => {
   const r = repo([A]);
-  const source = "a".repeat(64);
-  const links = (html: string, path: string, closed = false) => {
+  const links = (fragment: string, path: string, closed = false) => {
     const base = `/forge/demo/${path}/?${closed ? "state=closed&amp;" : ""}`;
-    expect(html).toContain(`href="${base}fg_source=${source}" rel="prev"`);
-    expect(html).toContain(`href="${base}page=3&amp;fg_source=${source}" rel="next"`);
+    expect(fragment).not.toContain("fg_source=");
+    for (const source of ["a".repeat(64), "b".repeat(64)]) {
+      const html = serveList(fragment, source);
+      expect(html).not.toContain("data-fg-select");
+      expect(html).toContain(`href="${base}fg_source=${source}" rel="prev"`);
+      expect(html).toContain(`href="${base}page=3&amp;fg_source=${source}" rel="next"`);
+    }
   };
-  links(commitList(r, [commit(A)], 2, 3, source).html, "commits");
+  links(commitList(r, [commit(A)], 2, 3).html, "commits");
   for (const kind of ["issues", "pulls"] as const) {
     for (const state of ["open", "closed"] as const) {
       const items = Array.from({ length: 101 }, (_, i) => ({
         number: 101 - i, title: "Topic", state, labels: [], comments: 0, principal: null,
       }));
       const counts = { open: 0, closed: 0, [state]: items.length };
-      links(recordList(r, kind, items, state, 2, counts, source).html, kind, state === "closed");
+      links(recordList(r, kind, items, state, 2, counts).html, kind, state === "closed");
     }
   }
 });
@@ -2700,9 +2752,9 @@ describe("native Forge Source API viewer client", () => {
     const items = Array.from({ length: 51 }, (_, i) => ({
       number: 51 - i, title: "Done", comments: 0, state: "closed", labels: [], principal: issueAuthor, milestone: group,
     }));
-    const page = (n: number) => recordList(repo([]), "issues", items, "closed", n, { open: 0, closed: 51 }, "pinned", group).html;
-    expect(page(1)).toContain('href="/forge/demo/milestones/23?state=closed&amp;page=2&amp;fg_source=pinned"');
-    expect(page(2)).toContain('href="/forge/demo/milestones/23?state=closed&amp;fg_source=pinned"');
+    const page = (n: number) => recordList(repo([]), "issues", items, "closed", n, { open: 0, closed: 51 }, group).html;
+    expect(serveList(page(1), "pinned")).toContain('href="/forge/demo/milestones/23?state=closed&amp;page=2&amp;fg_source=pinned"');
+    expect(serveList(page(2), "pinned")).toContain('href="/forge/demo/milestones/23?state=closed&amp;fg_source=pinned"');
     expect(page(1)).not.toContain('href="/forge/demo/issues/1"');
     expect(page(2)).toContain('href="/forge/demo/issues/1" data-fg-select');
     expect(page(1)).toContain("51 of 51 issues closed");
@@ -3955,6 +4007,7 @@ describe("native Forge Source API viewer client", () => {
       })),
     };
     let unborn = scenario === "unborn";
+    let archivedTitle = "Archived plan";
     let issueVisible = unborn;
     const readme = "See #7\n";
     const blobPaths: string[] = [];
@@ -4129,7 +4182,7 @@ describe("native Forge Source API viewer client", () => {
           }
           const { milestone } = milestoneHistory(snap);
           const planned = { ...milestone, number: 41, title: "Next <release>", body: "<b>goals</b>", open_issues: 0 };
-          const done = { ...planned, number: 83, state: "closed", version: 2, title: "Archived plan" };
+          const done = { ...planned, number: 83, state: "closed", version: 2, title: archivedTitle };
           const rows = issueVisible && fault !== "unlisted" ? [milestone] : [];
           if (fault === "catalog-title") milestone.title = "Inconsistent title";
           if (scenario === "publication" || scenario === "unborn") rows.push(planned, done);
@@ -4566,6 +4619,18 @@ describe("native Forge Source API viewer client", () => {
         }
         expect((await read(initial, "issues/7")).text).toContain("Updated text.");
         const pin = await navigationSource(scope, initial);
+        // Keep the actual selected addresses. The same two fragments must
+        // work behind both frames, even after rebuilding the default branch.
+        const catalog = () => {
+          const manifest = JSON.parse(readFileSync(join(dir, "state-native", "manifest-local.json"), "utf8"));
+          return [1, 2].map(n => {
+            const row = manifest.entries[`p:${scope}:milestones/closed/${n}`];
+            expect(row.s).toMatch(/^[0-9a-f]{64}$/);
+            return row.physical;
+          });
+        };
+        const originalCatalog = catalog();
+        expect(new Set(originalCatalog).size).toBe(2);
         const first = await read(initial, `milestones/?state=closed&fg_source=${pin}`);
         const second = await read(initial, `milestones/?state=closed&page=2&fg_source=${pin}`);
         expect(first.status).toBe(200);
@@ -4597,12 +4662,39 @@ describe("native Forge Source API viewer client", () => {
         expect((await read({ ...populated, objectFormat: "sha256" }, "issues/7")).status).toBe(404);
         expect((await read({ ...populated, objectFormat: undefined }, "issues/7")).status).toBe(200);
         expect((await read(populated, `milestones/?state=closed&page=2&fg_source=${pin}`)).status).toBe(409);
+        expect(catalog()).toEqual(originalCatalog);
+        const updated = await navigationSource(scope, populated);
+        expect(updated).not.toBe(pin);
+        const forward = await read(populated, `milestones/?state=closed&fg_source=${updated}`);
+        const back = await read(populated, `milestones/?state=closed&page=2&fg_source=${updated}`);
+        expect(forward.status).toBe(200);
+        expect(back.status).toBe(200);
+        expect(forward.text).toContain(`href="/forge/demo/milestones/?state=closed&amp;page=2&amp;fg_source=${updated}" rel="next"`);
+        expect(back.text).toContain(`href="/forge/demo/milestones/?state=closed&amp;fg_source=${updated}" rel="prev"`);
+        expect((await read(initial, `milestones/?state=closed&fg_source=${pin}`)).text).toEqual(first.text);
         for (const path of ["commit/" + tipOid, "blob/main/README.md", "raw/" + blobOid + "/README.md"]) {
           expect((await read(populated, path)).status).toBe(200);
           expect((await read(initial, path)).status).toBe(404);
         }
         expect((await read(initial, "issues/7")).text).toContain("Updated text.");
         expect((await read(populated, "issues/7")).text).toContain("Updated text.");
+        // The last title belongs only to the second catalog page. Neither a
+        // constant row count nor a stable branch tip proves it is unchanged.
+        archivedTitle = "Revised plan";
+        snap = "alg:1:" + "8".repeat(64);
+        expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
+        const revised = JSON.parse(current().toString());
+        const [same, changed] = catalog();
+        expect(same).toBe(originalCatalog[0]);
+        expect(changed).not.toBe(originalCatalog[1]);
+        const finalPin = await navigationSource(scope, revised);
+        expect(finalPin).not.toBe(updated);
+        const last = await read(revised, `milestones/?state=closed&page=2&fg_source=${finalPin}`);
+        expect(last.status).toBe(200);
+        expect(last.text).toContain("#83 Revised plan");
+        expect(last.text).not.toContain("#83 Archived plan");
+        expect((await read(revised, "milestones/83")).text).toContain("Revised plan");
+        expect((await read(populated, `milestones/?state=closed&page=2&fg_source=${updated}`)).text).toEqual(back.text);
         expect(credentialOnDataRequest).toBe(false);
         return;
       }

@@ -170,8 +170,8 @@ function lastChange(r: Repo, path: string) {
   return r.commits.get(r.last.get(path) ?? r.tip.oid) ?? r.tip;
 }
 
-/** The key already names the file path or commit. Include the inputs that can change
- * its rendered links while the underlying Git object stays exactly the same. */
+/** The key names the file, commit or list (including filter and page number).
+ * Include the inputs that can change the fragment behind that key. */
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // A sibling outside a cached subtree can move any ancestor onto another
@@ -203,7 +203,26 @@ export function pageSources(r: Repo) {
     else byCommit.set(id, [entry]);
   }
   const subjectLinks = (c: Commit) => c.subject.includes("#") ? subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`) : null;
+  const plan = (m: MilestoneListItem) => [m.number, m.title, m.state, m.due_at, m.open_issues, m.closed_issues];
   return {
+    history(ids: string[]) {
+      // Verified Git IDs commit to the subjects, author dates and parents.
+      return digest("history-v1", COMMITS_PER_PAGE, r.branch, r.tip !== null, r.counts.commits, ids);
+    },
+    milestones(items: MilestoneListItem[], page: number, counts: ListCounts) {
+      return digest("plans-v1", ISSUES_PER_PAGE, counts, items.length, listRows(items, page).map(plan));
+    },
+    records(items: ListItem[], page: number, counts: ListCounts, milestone?: Milestone) {
+      // Do not copy a discussion body or a shared milestone description
+      // into the digest once per row. Only the first member page shows it.
+      const heading = milestone && [plan(milestone), page === 1 ? milestone.body : null];
+      const rows = listRows(items, page).map(i => [
+        i.number, i.title, i.state, i.mergeOnly, i.labels, i.comments, i.principal,
+        i.prov && [i.prov.login, i.prov.createdAt],
+        !milestone && i.milestone ? [i.milestone.number, i.milestone.title] : null,
+      ]);
+      return digest("records-v1", ISSUES_PER_PAGE, counts, items.length, heading, rows);
+    },
     directory(dir: TreeEntry | undefined, readme?: TreeEntry) {
       // The tree commits to the child names, modes and IDs. The last-change
       // window supplies the history displayed on the directory and each row.
@@ -334,7 +353,7 @@ function fileTable(r: Repo, dir: string, page = 1) {
     const msg = c ? `<a ${commitHref(r, c.oid)} title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
-  const nav = pager(treeUrl(r, dir), page, directoryPages(r, dir), null, undefined, ["Previous", "Next"]);
+  const nav = pager(treeUrl(r, dir), page, directoryPages(r, dir), undefined, ["Previous", "Next"]);
   return `${nav}<table class="files" aria-label="Files in ${escape(pathLabel(dir) || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
 }
 
@@ -612,17 +631,16 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
 
 export const COMMITS_PER_PAGE = 50;
 
-function pager(base: string, page: number, pages: number, source: string | null, state?: "open" | "closed",
+function pager(base: string, page: number, pages: number, state?: "open" | "closed",
   [previous, following]: ["Newer", "Older"] | ["Previous", "Next"] = ["Newer", "Older"]) {
   if (pages <= 1) return "";
   const href = (p: number) => {
     const query = new URLSearchParams();
     if (state === "closed") query.set("state", state);
     if (p > 1) query.set("page", String(p));
-    // Cached directory pages follow the frame that serves them.
-    if (source === null) return selectionHref(base + (query.size ? "?" + query : ""));
-    query.set("fg_source", source);
-    return `href="${escape(base + "?" + query)}"`;
+    // A stored list can belong to several frames. Bind its continuations
+    // alongside the row links when the Worker serves the selected frame.
+    return selectionHref(base + (query.size ? "?" + query : ""));
   };
   const prev = page > 1 ? `<a class="btn" ${href(page - 1)} rel="prev">${previous}</a>` : `<span class="btn" aria-disabled="true">${previous}</span>`;
   const next = page < pages ? `<a class="btn" ${href(page + 1)} rel="next">${following}</a>` : `<span class="btn" aria-disabled="true">${following}</span>`;
@@ -633,7 +651,7 @@ function personLine(p: Person, verb: string) {
   return `${avatar(p.name, " sm")}<span class="who">${escape(p.name)}</span> ${verb} ${date(p.time)}`;
 }
 
-export function commitList(r: Repo, list: Commit[], page: number, pages: number, source: string): Fragment {
+export function commitList(r: Repo, list: Commit[], page: number, pages: number): Fragment {
   const days: [string, Commit[]][] = [];
   for (const c of list) {
     const key = dayKey(c.committer.time);
@@ -656,7 +674,7 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number,
   return {
     title: page > 1 ? `Commits on ${r.branch}, page ${page}` : `Commits on ${r.branch}`,
     tab: "commits",
-    html: head + (r.tip ? html + pager(`${r.base}/commits/`, page, pages, source)
+    html: head + (r.tip ? html + pager(`${r.base}/commits/`, page, pages)
       : `<p class="note">The default branch has no commits yet.</p>`),
   };
 }
@@ -881,6 +899,11 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): F
 /* ---------------------------------------------------------------- issues and pull requests */
 
 export const ISSUES_PER_PAGE = 50;
+type ListCounts = { open: number; closed: number };
+
+function listRows<T>(items: T[], page: number): T[] {
+  return items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
+}
 
 /**
  * The GitHub import's attribution block of a record, when the record is the import's own: the
@@ -997,7 +1020,7 @@ function milestoneProgress(m: MilestoneListItem) {
   return `<div class="milestone-progress">${status}${m.due_at === null ? "" : ` · Due ${date(m.due_at, false)}`}${meter}<span>${label}</span></div>`;
 }
 
-function stateLinks(path: string, state: "open" | "closed", counts: { open: number; closed: number },
+function stateLinks(path: string, state: "open" | "closed", counts: ListCounts,
   kind: "issues" | "pulls" | "milestones") {
   const open = kind === "milestones" ? ICON.milestone : stateIcon(kind, "open");
   const closed = kind === "pulls" ? ICON.merged : ICON.issueClosed;
@@ -1005,10 +1028,10 @@ function stateLinks(path: string, state: "open" | "closed", counts: { open: numb
 }
 
 export function milestoneList(r: Repo, items: MilestoneListItem[], state: "open" | "closed", page: number,
-  counts: { open: number; closed: number }, source: string): Fragment {
+  counts: ListCounts): Fragment {
   const path = r.base + "/milestones/";
   const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
-  const rows = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE).map(m =>
+  const rows = listRows(items, page).map(m =>
     `<li><div class="main">${milestoneLink(r, m)}${milestoneProgress(m)}</div></li>`).join("");
   const heading = `<div class="ihead milestone"><a ${selectionHref(r.base + "/issues/")}>All issues</a><h1>Milestones</h1></div>`;
   const list = rows ? `<ul class="rows box plans">${rows}</ul>`
@@ -1016,14 +1039,14 @@ export function milestoneList(r: Repo, items: MilestoneListItem[], state: "open"
   return {
     title: `${state === "open" ? "Open" : "Closed"} milestones${page > 1 ? `, page ${page}` : ""}`,
     tab: "issues",
-    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, "milestones")}</div>${list}${pager(path, page, pages, source, state, ["Previous", "Next"])}`,
+    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, "milestones")}</div>${list}${pager(path, page, pages, state, ["Previous", "Next"])}`,
   };
 }
 
 export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number,
-  counts: { open: number; closed: number }, source: string, milestone?: Milestone): Fragment {
+  counts: ListCounts, milestone?: Milestone): Fragment {
   const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
-  const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
+  const shown = listRows(items, page);
   const noun = kind === "issues" ? "issue" : "pull request";
   const path = milestone ? `${r.base}/milestones/${milestone.number}` : `${r.base}/${kind}/`;
   const index = r.base + "/milestones/" + (milestone?.state === "closed" ? "?state=closed" : "");
@@ -1049,7 +1072,7 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   return {
     title: title + (page > 1 ? `, page ${page}` : ""),
     tab: kind,
-    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, kind)}${plans}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(path, page, pages, source, state)}`,
+    html: `${heading}<div class="toolbar">${stateLinks(path, state, counts, kind)}${plans}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(path, page, pages, state)}`,
   };
 }
 

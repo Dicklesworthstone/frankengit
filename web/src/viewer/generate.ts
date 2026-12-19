@@ -41,7 +41,7 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, pageKey, rawKey, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -180,6 +180,12 @@ const base = `/forge/${cfg.slug}`;
 async function putPage(page: string, f: Fragment, source?: string) {
   const metadata = pageMetadata(f.title, f.tab, f.description);
   await store.put({ key: await pageKey(scope, page), value: Bun.gzipSync(f.html, { level: 9 }), metadata, source });
+}
+
+async function putList(page: string, source: string, render: () => Fragment) {
+  // Check each continuation independently. A missing local payload must
+  // still be rebuilt even if its neighbors and source digest are current.
+  if (!store.current(await pageKey(scope, page), source)) await putPage(page, render(), source);
 }
 
 /* ---------------------------------------------------------------- read everything */
@@ -375,7 +381,6 @@ let chrome: Chrome;
     liveUi: cfg.liveUi,
   };
 
-  const source = await navigationSource(scope, chrome);
   const milestoneCount = await writeIssues();
   step(`${milestoneCount} milestones`);
 
@@ -529,8 +534,9 @@ let chrome: Chrome;
   {
     const pages = Math.max(1, Math.ceil(order.length / COMMITS_PER_PAGE));
     for (let p = 1; p <= pages; p++) {
-      const list = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE).map((oid) => commits.get(oid)!);
-      await putPage(`commits/${p}`, commitList(repo, list, p, pages, source));
+      const ids = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE);
+      await putList(`commits/${p}`, sources.history(ids),
+        () => commitList(repo, ids.map(oid => commits.get(oid)!), p, pages));
     }
     step(`${pages} commit list pages`);
   }
@@ -590,7 +596,8 @@ let chrome: Chrome;
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
       for (let p = 1; p <= pages; p++) {
         const path = milestone ? milestonePage(milestone.number, state, p) : `${kind}/${state}/${p}`;
-        await putPage(path, recordList(repo, kind, subset, state, p, counts, source, milestone));
+        await putList(path, sources.records(subset, p, counts, milestone),
+          () => recordList(repo, kind, subset, state, p, counts, milestone));
       }
     }
   }
@@ -629,7 +636,8 @@ let chrome: Chrome;
       const subset = plans[state].reverse();
       const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
       for (let p = 1; p <= pages; p++) {
-        await putPage(milestonePage(null, state, p), milestoneList(repo, subset, state, p, totals, source));
+        await putList(milestonePage(null, state, p), sources.milestones(subset, p, totals),
+          () => milestoneList(repo, subset, state, p, totals));
       }
     }
 

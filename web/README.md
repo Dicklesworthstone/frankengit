@@ -154,6 +154,37 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Reusing lists across publications
+
+The [generator](src/viewer/generate.ts) still reads and checks the
+selected native histories. It can skip rendering, compressing and writing
+an unchanged list page. Its [rendering inputs](src/viewer/pages.ts)
+depend on what the reader sees.
+
+| Page | What can change it |
+|---|---|
+| Commits | Branch name, whether the branch has a tip, total count and ordered commit IDs on this page |
+| Issues and pull requests | Counts, ordered rows, titles, attribution, labels, comment counts, state and linked milestones |
+| Milestones | Counts, titles, status, due dates and progress on this page |
+| Issues in a milestone | The issue rows plus the milestone heading, progress and first-page description |
+
+Each key identifies the list, filter and page. Page size also enters the
+reuse decision. The generator checks local payloads and metadata again
+before reusing them. Damaging one continuation in a preview causes that
+page to be rebuilt on the next run.
+
+For example, the stored destination for the second page of closed issues
+ends in `?state=closed&page=2`. The [Worker](src/viewer/shell.ts) appends
+`fg_source` when serving it. Deploy the updated Worker before running the
+new generator. Earlier Workers cannot attach the source to a link with
+both a state and a page. Keep the existing manifest. Lists without saved
+rendering inputs are rendered once to populate them.
+
+Supply `page` at most once. Issue, pull request and milestone lists accept
+a single `state=open` or `state=closed` and default to open. Repeated
+coordinates and unknown states return HTTP 404. A stale source still
+returns HTTP 409 before the Worker reads the selected list.
+
 ### Using Go to file
 
 Press **t** or **/** outside a text field to open the finder. Type a

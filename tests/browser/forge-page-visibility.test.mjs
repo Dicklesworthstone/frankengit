@@ -200,6 +200,42 @@ test('file searches and page continuations require the displayed source and curr
   assert.equal(state.reads, reads);
 });
 
+test('history and discussion continuations reject ambiguous coordinates before reading a list', async t => {
+  const { chrome, request, values, state } = await fixture(t);
+  const entries = {};
+  chrome.pageIndex = { version: 1, entries };
+  const pin = await navigationSource(SCOPE, chrome);
+  for (const tab of ['commits', 'issues', 'pulls']) {
+    const path = `/forge/demo/${tab}/?fg_source=${pin}`;
+    for (const filter of tab === 'commits' ? [''] : ['open', 'closed']) {
+      const name = filter ? `${tab}/${filter}/1` : `${tab}/1`;
+      const id = await sha256(await pageKey(SCOPE, name));
+      const value = bytes(`<p>Selected ${name}</p>`), metadata = { t: 'List', b: tab };
+      entries[id] = await sha256(payloadIdentity(await sha256(value), metadata));
+      values.set(payloadKey(SCOPE, id, entries[id]), { value, metadata });
+      const valid = path + '&page=1' + (filter ? '&state=' + filter : '');
+      const response = await request(valid);
+      assert.equal(response.status, 200);
+      assert.ok((await response.text()).includes(`Selected ${name}`));
+    }
+    const invalid = ['page=1&page=2', 'page=1&page=1', 'page=1&%70age=2'];
+    if (tab !== 'commits') invalid.push('state=other', 'state=', 'state=open&state=closed', 'state=closed&state=closed');
+    for (const query of invalid) {
+      const { reads, probes } = state;
+      const response = await request(path + '&' + query);
+      assert.equal(response.status, 404, tab + '?' + query);
+      assert.doesNotMatch(await response.text(), /<p>Selected /);
+      assert.equal(state.reads, reads + 1, 'only the frame was read');
+      assert.equal(state.probes, probes + 2);
+    }
+    const reads = state.reads;
+    const stale = await request(`/forge/demo/${tab}/?fg_source=expired&page=1&page=2&state=closed&state=open`);
+    assert.equal(stale.status, 409);
+    assert.ok((await stale.text()).includes(`href="/forge/demo/${tab}/">Start at page one</a>`));
+    assert.equal(state.reads, reads + 1);
+  }
+});
+
 test('directory continuations select distinct indexed pages and bind links to the serving frame', async t => {
   const { chrome, request, values, state } = await fixture(t);
   const entries = {};
