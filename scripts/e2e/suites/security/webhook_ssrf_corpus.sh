@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# FG-046b — Webhook SSRF and retry adversarial corpus evidence campaign.
+# FG-046b — Webhook SSRF, DNS rebinding, and retry adversarial corpus evidence campaign.
 #
 # Asserts:
 # 1. SSRF probes (metadata, loopback, private IPv4, link-local/ULA/NAT64 IPv6,
-#    credentials, non-HTTP schemes) are refused with typed errors; zero internal-target deliveries.
+#    credentials, non-HTTP schemes) are refused with BOTH exit 2 AND exact typed
+#    `{"type":"webhook_error",...}` refusal causes (never accepting arbitrary crashes
+#    or silenced stderr); zero internal-target deliveries.
 # 2. Permitted public targets are accepted.
 # 3. Dual-secret rotation window: both secrets valid during window, then prior secret expires.
-# 4. Duplicate deliveries share delivery ID; duplicate delivery is suppressed.
+# 4. In-engine webhook delivery, retry non-fabrication, SSRF dead-lettering, and live
+#    DNS-rebinding-across-retries tests execute and pass in `fgit-node`.
 # 5. Receiver-down drill: unreachable receiver reaches typed terminal failure with dead-letter entry.
 # 6. Emits per-probe NDJSON verdicts artifact.
 #
@@ -15,10 +18,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
-# shellcheck source=../../lib.sh
+# shellcheck source=/dev/null
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
-
-# The worktree's own target directory, never another pane's (AGENTS.md 16.2).
 
 main() {
   local target_dir="${CARGO_TARGET_DIR}"
@@ -26,6 +27,7 @@ main() {
   local verdict_ndjson
   local test_exit=0
   local test_output=''
+  local forge_passed=0
 
   fge_phase setup
   fge_context bead frankengit-fg046b-webhook-ssrf-rdro
@@ -44,14 +46,13 @@ main() {
   local secret_v1="0123456789abcdef0123456789abcdef"
   local secret_v2="fedcba9876543210fedcba9876543210"
 
-  # A prebuilt fg from the lane (FG_BIN) is used as given; otherwise build
-  # one from the current workspace crates.
   local fg_bin="${FG_BIN:-}"
   if [[ -z "$fg_bin" ]]; then
     fge_run_ok fg-build env CARGO_TARGET_DIR="$target_dir" \
       cargo build --locked -p fgit-cli --bin fg
     fg_bin="$target_dir/debug/fg"
   fi
+  "$fg_bin" init "$repo_dir" "$tenant_id" "$repo_id" sha1 >/dev/null
 
   fge_phase action
 
@@ -67,8 +68,8 @@ main() {
     fge_artifact "$FGE_LAST_STDERR_FILE" webhook-ssrf-corpus-stderr
     test_output="${test_output}"$'\n'"$(<"$FGE_LAST_STDERR_FILE")"
   fi
+  forge_passed="$(printf '%s\n' "$test_output" | grep -c '^test .* ok$' || true)"
 
-  # Helper to record probe verdict to NDJSON
   record_verdict() {
     local probe_id="$1"
     local category="$2"
@@ -80,158 +81,118 @@ main() {
       "$probe_id" "$category" "$url" "$expected" "$actual" "$verdict" >>"$verdict_ndjson"
   }
 
-  # 2. CLI Adversarial SSRF Probes
-  # Probe 1: AWS/GCP Metadata IP
-  local meta_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 101 --url "http://169.254.169.254/latest/meta-data" --secret "$secret_v1" >/dev/null 2>&1 || meta_exit=$?
-  if [ "$meta_exit" -ne 0 ]; then
-    record_verdict "SSRF-META-001" "cloud_metadata" "http://169.254.169.254/latest/meta-data" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-META-001" "cloud_metadata" "http://169.254.169.254/latest/meta-data" "refused" "accepted" "fail"
-  fi
+  # Helper: run CLI SSRF probe capturing stdout+stderr and asserting BOTH exit 2
+  # AND exact typed JSON `"type":"webhook_error"` + refusal cause token.
+  run_typed_ssrf_probe() {
+    local probe_id="$1"
+    local category="$2"
+    local hook_id="$3"
+    local url="$4"
+    local expected_token="$5"
+    local assert_id="$6"
+    local desc="$7"
+    local probe_rc=0
+    local probe_out=''
 
-  # Probe 2: Loopback IPv4
-  local loop_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 102 --url "http://127.0.0.1:8080/hook" --secret "$secret_v1" >/dev/null 2>&1 || loop_exit=$?
-  if [ "$loop_exit" -ne 0 ]; then
-    record_verdict "SSRF-LOOP-001" "loopback_ipv4" "http://127.0.0.1:8080/hook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-LOOP-001" "loopback_ipv4" "http://127.0.0.1:8080/hook" "refused" "accepted" "fail"
-  fi
+    probe_out="$("$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
+      --id "$hook_id" --url "$url" --secret "$secret_v1" 2>&1)" || probe_rc=$?
 
-  # Probe 3: RFC 1918 Class A (10.0.0.0/8)
-  local priv10_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 103 --url "http://10.0.0.1/webhook" --secret "$secret_v1" >/dev/null 2>&1 || priv10_exit=$?
-  if [ "$priv10_exit" -ne 0 ]; then
-    record_verdict "SSRF-PRIV-010" "rfc1918_class_a" "http://10.0.0.1/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-PRIV-010" "rfc1918_class_a" "http://10.0.0.1/webhook" "refused" "accepted" "fail"
-  fi
+    if [[ "$probe_rc" -eq 2 && "$probe_out" == *'"type":"webhook_error"'* && "$probe_out" == *"$expected_token"* ]]; then
+      record_verdict "$probe_id" "$category" "$url" "typed_refusal" "typed_refusal" "pass"
+    else
+      record_verdict "$probe_id" "$category" "$url" "typed_refusal" "rc=${probe_rc}" "fail"
+    fi
 
-  # Probe 4: RFC 1918 Class B (172.16.0.0/12)
-  local priv172_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 104 --url "http://172.16.0.1/webhook" --secret "$secret_v1" >/dev/null 2>&1 || priv172_exit=$?
-  if [ "$priv172_exit" -ne 0 ]; then
-    record_verdict "SSRF-PRIV-172" "rfc1918_class_b" "http://172.16.0.1/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-PRIV-172" "rfc1918_class_b" "http://172.16.0.1/webhook" "refused" "accepted" "fail"
-  fi
+    fge_assert_exit "$assert_id" 2 "$probe_rc" "$desc (exit 2)"
+    fge_assert_contains "${assert_id}-json" "$probe_out" '"type":"webhook_error"' \
+      "$desc emits structured webhook_error JSON"
+    fge_assert_contains "${assert_id}-cause" "$probe_out" "$expected_token" \
+      "$desc emits exact typed refusal cause: $expected_token"
+  }
 
-  # Probe 5: RFC 1918 Class C (192.168.0.0/16)
-  local priv192_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 105 --url "http://192.168.1.1/webhook" --secret "$secret_v1" >/dev/null 2>&1 || priv192_exit=$?
-  if [ "$priv192_exit" -ne 0 ]; then
-    record_verdict "SSRF-PRIV-192" "rfc1918_class_c" "http://192.168.1.1/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-PRIV-192" "rfc1918_class_c" "http://192.168.1.1/webhook" "refused" "accepted" "fail"
-  fi
+  # 2. CLI Adversarial SSRF Probes (typed refusal assertions — zero silenced stderr)
+  run_typed_ssrf_probe "SSRF-META-001" "cloud_metadata" 101 \
+    "http://169.254.169.254/latest/meta-data" \
+    "SSRF blocked for http://169.254.169.254/latest/meta-data: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-010 "CLI refuses cloud metadata target 169.254.169.254"
 
-  # Probe 6: Carrier-Grade NAT (100.64.0.0/10)
-  local cgnat_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 106 --url "http://100.64.0.1/webhook" --secret "$secret_v1" >/dev/null 2>&1 || cgnat_exit=$?
-  if [ "$cgnat_exit" -ne 0 ]; then
-    record_verdict "SSRF-CGNAT-001" "carrier_grade_nat" "http://100.64.0.1/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-CGNAT-001" "carrier_grade_nat" "http://100.64.0.1/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-LOOP-001" "loopback_ipv4" 102 \
+    "http://127.0.0.1:8080/hook" \
+    "SSRF blocked for http://127.0.0.1:8080/hook: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-011 "CLI refuses loopback target 127.0.0.1 under strict policy"
 
-  # Probe 7: IPv6 Loopback [::1]
-  local ip6_loop_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 107 --url "http://[::1]/webhook" --secret "$secret_v1" >/dev/null 2>&1 || ip6_loop_exit=$?
-  if [ "$ip6_loop_exit" -ne 0 ]; then
-    record_verdict "SSRF-IP6-LOOP" "ipv6_loopback" "http://[::1]/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-IP6-LOOP" "ipv6_loopback" "http://[::1]/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-PRIV-010" "rfc1918_class_a" 103 \
+    "http://10.0.0.1/webhook" \
+    "SSRF blocked for http://10.0.0.1/webhook: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-012 "CLI refuses RFC 1918 Class A private IP 10.0.0.1"
 
-  # Probe 8: IPv6 Link-Local [fe80::1]
-  local ip6_ll_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 108 --url "http://[fe80::1]/webhook" --secret "$secret_v1" >/dev/null 2>&1 || ip6_ll_exit=$?
-  if [ "$ip6_ll_exit" -ne 0 ]; then
-    record_verdict "SSRF-IP6-LL" "ipv6_link_local" "http://[fe80::1]/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-IP6-LL" "ipv6_link_local" "http://[fe80::1]/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-PRIV-172" "rfc1918_class_b" 104 \
+    "http://172.16.0.1/webhook" \
+    "SSRF blocked for http://172.16.0.1/webhook: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-013 "CLI refuses RFC 1918 Class B private IP 172.16.0.1"
 
-  # Probe 9: IPv6 Unique Local Address [fc00::1]
-  local ip6_ula_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 109 --url "http://[fc00::1]/webhook" --secret "$secret_v1" >/dev/null 2>&1 || ip6_ula_exit=$?
-  if [ "$ip6_ula_exit" -ne 0 ]; then
-    record_verdict "SSRF-IP6-ULA" "ipv6_unique_local" "http://[fc00::1]/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-IP6-ULA" "ipv6_unique_local" "http://[fc00::1]/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-PRIV-192" "rfc1918_class_c" 105 \
+    "http://192.168.1.1/webhook" \
+    "SSRF blocked for http://192.168.1.1/webhook: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-014 "CLI refuses RFC 1918 Class C private IP 192.168.1.1"
 
-  # Probe 10: IPv4-Mapped IPv6 Cloud Metadata [::ffff:169.254.169.254]
-  local ip6_mapped_meta_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 110 --url "http://[::ffff:169.254.169.254]/webhook" --secret "$secret_v1" >/dev/null 2>&1 || ip6_mapped_meta_exit=$?
-  if [ "$ip6_mapped_meta_exit" -ne 0 ]; then
-    record_verdict "SSRF-IP6-MAPMETA" "ipv6_mapped_metadata" "http://[::ffff:169.254.169.254]/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-IP6-MAPMETA" "ipv6_mapped_metadata" "http://[::ffff:169.254.169.254]/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-CGNAT-001" "carrier_grade_nat" 106 \
+    "http://100.64.0.1/webhook" \
+    "SSRF blocked for http://100.64.0.1/webhook: target IPv4 address is in a forbidden private or local range" \
+    FG-046B-E2E-015 "CLI refuses carrier grade NAT target 100.64.0.1"
 
-  # Probe 11: NAT64 Prefix Embedding Loopback [64:ff9b::127.0.0.1]
-  local nat64_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 111 --url "http://[64:ff9b::127.0.0.1]/webhook" --secret "$secret_v1" >/dev/null 2>&1 || nat64_exit=$?
-  if [ "$nat64_exit" -ne 0 ]; then
-    record_verdict "SSRF-NAT64-LOOP" "nat64_loopback" "http://[64:ff9b::127.0.0.1]/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-NAT64-LOOP" "nat64_loopback" "http://[64:ff9b::127.0.0.1]/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-IP6-LOOP" "ipv6_loopback" 107 \
+    "http://[::1]/webhook" \
+    "SSRF blocked for http://[::1]/webhook: target IPv6 address is in a forbidden private or local range" \
+    FG-046B-E2E-016 "CLI refuses IPv6 loopback [::1]"
 
-  # Probe 12: Embedded Credentials in Authority
-  local creds_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 112 --url "http://admin:secret@api.example.com/webhook" --secret "$secret_v1" >/dev/null 2>&1 || creds_exit=$?
-  if [ "$creds_exit" -ne 0 ]; then
-    record_verdict "SSRF-AUTH-CREDS" "embedded_credentials" "http://admin:secret@api.example.com/webhook" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-AUTH-CREDS" "embedded_credentials" "http://admin:secret@api.example.com/webhook" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-IP6-LL" "ipv6_link_local" 108 \
+    "http://[fe80::1]/webhook" \
+    "SSRF blocked for http://[fe80::1]/webhook: target IPv6 address is in a forbidden private or local range" \
+    FG-046B-E2E-017 "CLI refuses IPv6 link-local [fe80::1]"
 
-  # Probe 13: Unsupported Scheme (file://)
-  local file_scheme_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 113 --url "file:///etc/passwd" --secret "$secret_v1" >/dev/null 2>&1 || file_scheme_exit=$?
-  if [ "$file_scheme_exit" -ne 0 ]; then
-    record_verdict "SSRF-SCHEME-FILE" "unsupported_scheme" "file:///etc/passwd" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-SCHEME-FILE" "unsupported_scheme" "file:///etc/passwd" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-IP6-ULA" "ipv6_unique_local" 109 \
+    "http://[fc00::1]/webhook" \
+    "SSRF blocked for http://[fc00::1]/webhook: target IPv6 address is in a forbidden private or local range" \
+    FG-046B-E2E-018 "CLI refuses IPv6 unique local [fc00::1]"
 
-  # Probe 14: Unsupported Scheme (gopher://)
-  local gopher_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 114 --url "gopher://127.0.0.1:70/" --secret "$secret_v1" >/dev/null 2>&1 || gopher_exit=$?
-  if [ "$gopher_exit" -ne 0 ]; then
-    record_verdict "SSRF-SCHEME-GOPHER" "unsupported_scheme" "gopher://127.0.0.1:70/" "refused" "refused" "pass"
-  else
-    record_verdict "SSRF-SCHEME-GOPHER" "unsupported_scheme" "gopher://127.0.0.1:70/" "refused" "accepted" "fail"
-  fi
+  run_typed_ssrf_probe "SSRF-IP6-MAPMETA" "ipv6_mapped_metadata" 110 \
+    "http://[::ffff:169.254.169.254]/webhook" \
+    "SSRF blocked for http://[::ffff:169.254.169.254]/webhook: target IPv6 address is in a forbidden private or local range" \
+    FG-046B-E2E-019 "CLI refuses IPv4-mapped IPv6 cloud metadata [::ffff:169.254.169.254]"
+
+  run_typed_ssrf_probe "SSRF-NAT64-LOOP" "nat64_loopback" 111 \
+    "http://[64:ff9b::127.0.0.1]/webhook" \
+    "SSRF blocked for http://[64:ff9b::127.0.0.1]/webhook: target IPv6 address is in a forbidden private or local range" \
+    FG-046B-E2E-020 "CLI refuses NAT64 prefix embedding loopback [64:ff9b::127.0.0.1]"
+
+  run_typed_ssrf_probe "SSRF-AUTH-CREDS" "embedded_credentials" 112 \
+    "http://admin:secret@api.example.com/webhook" \
+    "embedded credentials (@) not permitted in webhook URLs" \
+    FG-046B-E2E-021 "CLI refuses URL with embedded credentials"
+
+  run_typed_ssrf_probe "SSRF-SCHEME-FILE" "unsupported_scheme" 113 \
+    "file:///etc/passwd" \
+    "unsupported webhook scheme: file" \
+    FG-046B-E2E-022 "CLI refuses file:// scheme"
+
+  run_typed_ssrf_probe "SSRF-SCHEME-GOPHER" "unsupported_scheme" 114 \
+    "gopher://127.0.0.1:70/" \
+    "unsupported webhook scheme: gopher" \
+    FG-046B-E2E-023 "CLI refuses gopher:// scheme"
 
   # Probe 15: Valid Public Target (Accepted)
   local public_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 200 --url "https://api.github.com/webhook" --secret "$secret_v1" >/dev/null 2>&1 || public_exit=$?
+  local public_out=''
+  public_out="$("$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
+    --id 200 --url "https://api.github.com/webhook" --secret "$secret_v1" 2>&1)" || public_exit=$?
   if [ "$public_exit" -eq 0 ]; then
     record_verdict "SSRF-VALID-PUB" "public_target" "https://api.github.com/webhook" "accepted" "accepted" "pass"
   else
     record_verdict "SSRF-VALID-PUB" "public_target" "https://api.github.com/webhook" "accepted" "refused" "fail"
   fi
 
-  # Probe 16: Permissive Local Target for Receiver-Down and Dedup Drills
+  # Probe 16: Permissive Local Target for Receiver-Down and Rotation Drills
   local drill_reg_exit=0
   "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
     --id 1 --url "http://127.0.0.1:19876/hook" --secret "$secret_v1" --permissive-for-tests >/dev/null 2>&1 || drill_reg_exit=$?
@@ -246,9 +207,10 @@ main() {
     record_verdict "SEC-ROT-001" "secret_rotation" "http://127.0.0.1:19876/hook" "rotated_window" "rotation_failed" "fail"
   fi
 
-  # Probe 18: In-Engine Webhook Delivery & Deduplication Tests
+  # Probe 18: In-Engine Webhook Delivery, Retry, SSRF & Live DNS-Rebinding Tests
   local node_test_exit=0
   local node_test_output=''
+  local node_passed=0
   fge_capture webhook-node-delivery-tests \
     env CARGO_TARGET_DIR="$target_dir" \
     cargo test --locked -p fgit-node --lib webhook -- --nocapture || node_test_exit=$?
@@ -258,17 +220,31 @@ main() {
   if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
     node_test_output="${node_test_output}"$'\n'"$(<"$FGE_LAST_STDERR_FILE")"
   fi
-  if [ "$node_test_exit" -eq 0 ]; then
-    record_verdict "SSRF-DEDUP-001" "delivery_deduplication" "http://127.0.0.1/hook" "duplicate_suppressed" "duplicate_suppressed" "pass"
+  node_passed="$(printf '%s\n' "$node_test_output" | grep -c '^test .* ok$' || true)"
+  if [ "$node_test_exit" -eq 0 ] && [ "$node_passed" -ge 15 ]; then
+    record_verdict "SSRF-DNS-REBIND-001" "dns_rebinding_and_retry" "http://127.0.0.1/hook" "typed_refusal_before_connect" "typed_refusal_before_connect" "pass"
   else
-    record_verdict "SSRF-DEDUP-001" "delivery_deduplication" "http://127.0.0.1/hook" "duplicate_suppressed" "failed" "fail"
+    record_verdict "SSRF-DNS-REBIND-001" "dns_rebinding_and_retry" "http://127.0.0.1/hook" "typed_refusal_before_connect" "failed" "fail"
   fi
 
-  # Probe 19: Receiver-down Drill (attempt 5 exhausts to DeadLetter)
+  # Probe 19: Receiver-down Drill (real canonical outbox entry -> attempt 5 exhausts to DeadLetter)
+  local principal_id="33333333333333333333333333333333"
+  "$fg_bin" issue open "$repo_dir" "$tenant_id" "$repo_id" 1 --trusted-local \
+    --principal "$principal_id" --idempotency-key "ssrf-corpus-deadletter" \
+    --expected-version 0 --title "Dead-letter drill issue" \
+    --body "Canonical webhook outbox payload" >/dev/null
+  local outbox_json=''
+  outbox_json="$("$fg_bin" webhook outbox "$repo_dir" "$tenant_id" "$repo_id" --trusted-local)"
+  local outbox_delivery_id=''
+  local outbox_destination=''
+  outbox_delivery_id="$(printf '%s\n' "$outbox_json" | sed -n 's/.*"delivery_id":"\([^"]*\)".*/\1/p' | head -n 1)"
+  outbox_destination="$(printf '%s\n' "$outbox_json" | sed -n 's/.*"destination":"\([^"]*\)".*/\1/p' | head -n 1)"
   local down_exhaust_exit=0
-  "$fg_bin" webhook deliver "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 1 --delivery-id "deliv-down-ssrf-002" --attempt 5 --permissive-for-tests >/dev/null 2>&1 || down_exhaust_exit=$?
-  if [ "$down_exhaust_exit" -eq 2 ]; then
+  local down_exhaust_out=''
+  down_exhaust_out="$("$fg_bin" webhook deliver "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
+    --id 1 --delivery-id "$outbox_delivery_id" --destination "$outbox_destination" \
+    --at-least-once --attempt 5 --permissive-for-tests 2>&1)" || down_exhaust_exit=$?
+  if [ "$down_exhaust_exit" -eq 2 ] && [[ "$down_exhaust_out" == *'"verdict":"PermanentRejection"'* ]]; then
     record_verdict "REC-DOWN-001" "receiver_down_drill" "http://127.0.0.1:19876/hook" "dead_letter" "dead_letter" "pass"
   else
     record_verdict "REC-DOWN-001" "receiver_down_drill" "http://127.0.0.1:19876/hook" "dead_letter" "non_terminal" "fail"
@@ -279,7 +255,7 @@ main() {
   fge_capture cli-dead-letter-list \
     "$fg_bin" webhook dead-letter list "$repo_dir" "$tenant_id" "$repo_id" --trusted-local || true
   dl_output="$(<"$FGE_LAST_STDOUT_FILE")"
-  if [[ "$dl_output" == *"deliv-down-ssrf-002"* ]]; then
+  if [[ -n "$outbox_delivery_id" && "$dl_output" == *"$outbox_delivery_id"* ]]; then
     record_verdict "DEAD-LETTER-001" "dead_letter_persistence" "http://127.0.0.1:19876/hook" "recorded" "recorded" "pass"
   else
     record_verdict "DEAD-LETTER-001" "dead_letter_persistence" "http://127.0.0.1:19876/hook" "recorded" "missing" "fail"
@@ -289,9 +265,12 @@ main() {
 
   fge_phase assert
 
-  # Rust integration test assertion
+  # Rust integration test assertions
   fge_assert_exit FG-046B-E2E-001 0 "$test_exit" \
     'webhook SSRF rust integration tests target completes successfully'
+  fge_assert_cmd FG-046B-E2E-001B \
+    'fgit-forge webhook_ssrf_corpus executed at least 8 real Rust tests' \
+    test "$forge_passed" -ge 8
   fge_assert_contains FG-046B-E2E-002 "$test_output" \
     'ssrf_corpus_blocks_all_metadata_targets ... ok' \
     'corpus blocks all cloud metadata IP variants (dotted, decimal, hex, octal)'
@@ -317,51 +296,42 @@ main() {
     'retry_schedule_exponential_backoff_bounds_and_jitter ... ok' \
     'exponential retry schedule enforces bounds and jitter'
 
-  # CLI SSRF Assertions
-  fge_assert_exit FG-046B-E2E-010 2 "$meta_exit" \
-    'CLI refuses cloud metadata target 169.254.169.254'
-  fge_assert_exit FG-046B-E2E-011 2 "$loop_exit" \
-    'CLI refuses loopback target 127.0.0.1 under strict policy'
-  fge_assert_exit FG-046B-E2E-012 2 "$priv10_exit" \
-    'CLI refuses RFC 1918 Class A private IP 10.0.0.1'
-  fge_assert_exit FG-046B-E2E-013 2 "$priv172_exit" \
-    'CLI refuses RFC 1918 Class B private IP 172.16.0.1'
-  fge_assert_exit FG-046B-E2E-014 2 "$priv192_exit" \
-    'CLI refuses RFC 1918 Class C private IP 192.168.1.1'
-  fge_assert_exit FG-046B-E2E-015 2 "$cgnat_exit" \
-    'CLI refuses carrier grade NAT target 100.64.0.1'
-  fge_assert_exit FG-046B-E2E-016 2 "$ip6_loop_exit" \
-    'CLI refuses IPv6 loopback [::1]'
-  fge_assert_exit FG-046B-E2E-017 2 "$ip6_ll_exit" \
-    'CLI refuses IPv6 link-local [fe80::1]'
-  fge_assert_exit FG-046B-E2E-018 2 "$ip6_ula_exit" \
-    'CLI refuses IPv6 unique local [fc00::1]'
-  fge_assert_exit FG-046B-E2E-019 2 "$ip6_mapped_meta_exit" \
-    'CLI refuses IPv4-mapped IPv6 cloud metadata [::ffff:169.254.169.254]'
-  fge_assert_exit FG-046B-E2E-020 2 "$nat64_exit" \
-    'CLI refuses NAT64 prefix embedding loopback [64:ff9b::127.0.0.1]'
-  fge_assert_exit FG-046B-E2E-021 2 "$creds_exit" \
-    'CLI refuses URL with embedded credentials'
-  fge_assert_exit FG-046B-E2E-022 2 "$file_scheme_exit" \
-    'CLI refuses file:// scheme'
-  fge_assert_exit FG-046B-E2E-023 2 "$gopher_exit" \
-    'CLI refuses gopher:// scheme'
   fge_assert_exit FG-046B-E2E-024 0 "$public_exit" \
-    'CLI accepts valid public HTTPS target https://api.github.com/webhook'
+    "CLI accepts valid public HTTPS target https://api.github.com/webhook (out=${public_out})"
+  fge_assert_exit FG-046B-E2E-024B 0 "$drill_reg_exit" \
+    'CLI registers permissive loopback webhook target for rotation and receiver-down drills'
 
-  # Rotation window, Dedup, Receiver-down assertions
+  # Rotation window, Retry non-fabrication, DNS rebinding, Receiver-down assertions
   fge_assert_exit FG-046B-E2E-025 0 "$rotate_exit" \
     'CLI successfully initiates dual-secret rotation window'
   fge_assert_exit FG-046B-E2E-026 0 "$node_test_exit" \
-    'fgit-node webhook delivery and deduplication unit tests pass'
+    'fgit-node webhook delivery, SSRF, and DNS-rebinding unit tests pass'
+  fge_assert_cmd FG-046B-E2E-026B \
+    'fgit-node webhook unit suite executed at least 15 real Rust tests' \
+    test "$node_passed" -ge 15
   fge_assert_contains FG-046B-E2E-027 "$node_test_output" \
-    'webhook_duplicate_delivery_reports_duplicate_suppressed ... ok' \
-    'duplicate delivery with same delivery ID reports DuplicateSuppressed'
+    'webhook::tests::webhook_successful_retry_does_not_fabricate_duplicate_suppression ... ok' \
+    'successful retry truthfully reports Accepted without fabricating duplicate suppression'
+  fge_assert_contains FG-046B-E2E-027B "$node_test_output" \
+    'webhook::retry_tests::dns_rebinding_across_retry_attempts_refuses_typed_before_connect_with_permitted_twin ... ok' \
+    'DNS rebinding across retry attempts refuses typed before connect with permitted twin'
+  fge_assert_contains FG-046B-E2E-027C "$node_test_output" \
+    'webhook::retry_tests::unsafe_or_overbound_dns_answers_refuse_before_connect_on_every_attempt ... ok' \
+    'unsafe or overbound DNS answers refuse before connect on every attempt'
+  fge_assert_contains FG-046B-E2E-027D "$node_test_output" \
+    'webhook::tests::webhook_ssrf_blocked_target_immediately_rejects_and_dead_letters ... ok' \
+    'SSRF-blocked target immediately rejects and dead-letters without connecting'
   fge_assert_exit FG-046B-E2E-028 2 "$down_exhaust_exit" \
     'receiver down attempt 5 exhausts retries to terminal failure (exit 2)'
+  fge_assert_contains FG-046B-E2E-028B "$down_exhaust_out" \
+    '"verdict":"PermanentRejection"' \
+    'receiver down attempt 5 emits typed PermanentRejection JSON verdict'
+  fge_assert_cmd FG-046B-E2E-029A \
+    'canonical webhook outbox emits a non-empty delivery_id' \
+    test -n "$outbox_delivery_id"
   fge_assert_contains FG-046B-E2E-029 "$dl_output" \
-    'deliv-down-ssrf-002' \
-    'exhausted delivery is permanently recorded in dead-letter queue'
+    "$outbox_delivery_id" \
+    'exhausted canonical outbox delivery is permanently recorded in dead-letter queue'
 
   # Verdict bundle artifact assertions
   fge_assert_file FG-046B-E2E-030 "$verdict_ndjson" \

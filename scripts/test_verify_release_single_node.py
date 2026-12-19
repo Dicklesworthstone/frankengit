@@ -1753,6 +1753,131 @@ fge_phase teardown
         self.assertEqual(dep_anom[0]["anomaly_kind"], "transitive_depth_exceeded")
         self.assertEqual(len(dep_anom[0]["blocking_chain"]), 5)
 
+    def test_vacuous_suite_theater_refused_fail_closed(self) -> None:
+        """frankengit-esdx: required suites that only grep source/test files or invoke
+        `cargo test ... -- --list` without executing assertions MUST refuse fail-closed
+        with refusal_cause == 'vacuous_suite_theater', while real executed suites pass."""
+        # 1. Planted `fge_assert_cmd ... grep -qF` theater (policy_rollout_replay pattern).
+        with tempfile.TemporaryDirectory(prefix="fg-esdx-grep-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["suite_a"].write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "fge_init suites-alpha-check_a",
+                        "fge_kind static-check",
+                        "fge_context bead frankengit-owner-a",
+                        "fge_assert_cmd FIX-GREP-1 'hollow grep' \\",
+                        "  grep -qF 'some_rust_test_function_name' crates/fgit-policy/tests/rollout_tests.rs",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text(encoding="utf-8").replace(
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\tstatic-check",
+                ),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 2. Planted `if grep -qF '<snake_case_test_name>'` theater without execution.
+        with tempfile.TemporaryDirectory(prefix="fg-esdx-ifgrep-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["suite_a"].write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "fge_init suites-alpha-check_a",
+                        "fge_kind static-check",
+                        "fge_context bead frankengit-owner-a",
+                        "if grep -qF 'break_glass_self_approval_prohibition' crates/fgit-policy/tests/break_glass_evidence.rs; then",
+                        "  fge_pass FIX-GREP-2 'pretended to run test'",
+                        "fi",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text(encoding="utf-8").replace(
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\tstatic-check",
+                ),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 3. Planted `cargo test ... -- --list` theater (auth_recovery_races pattern).
+        with tempfile.TemporaryDirectory(prefix="fg-esdx-list-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["suite_a"].write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "fge_init suites-alpha-check_a",
+                        "fge_kind cargo-test-wrapper",
+                        "fge_context bead frankengit-owner-a",
+                        "fge_run reauth cargo test --locked -p fgit-identity --lib reauth:: -- --list >/dev/null",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text(encoding="utf-8").replace(
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\tcargo-test-wrapper",
+                ),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 4. Permitted twin: real executed `cargo test` (no `-- --list`) passes cleanly.
+        with tempfile.TemporaryDirectory(prefix="fg-esdx-real-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["suite_a"].write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "fge_init suites-alpha-check_a",
+                        "fge_kind cargo-test-wrapper",
+                        "fge_context bead frankengit-owner-a",
+                        "fge_capture real-test cargo test --locked -p fgit-policy --test rollout_tests -- --nocapture",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text(encoding="utf-8").replace(
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                    "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\tcargo-test-wrapper",
+                ),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", code=0)
+            self.assertEqual(rec["outcome"], "graph_checked")
+
 
 if __name__ == "__main__":
     unittest.main()

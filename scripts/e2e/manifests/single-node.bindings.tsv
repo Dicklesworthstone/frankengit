@@ -43,8 +43,8 @@ suites-node-incremental_fetch	frankengit-fg028b-e2e-campaign-ld7	g2	linux	differ
 suites-node-tag_lifecycle	frankengit-fg097-tags-wsi1	g2	linux	mechanism	e2e-binary	frankengit-fg097-tags-wsi1	direct	-	-
 suites-obligations-runtime_evidence	frankengit-fg011b-runtime-evidence-ng0l	g1	any	mechanism	cargo-test-wrapper	frankengit-fg011b-runtime-evidence-ng0l	direct	-	-
 suites-policy-degradation_matrix	frankengit-fg088-degradation-matrix-3rvu	g6	any	mechanism	cargo-test-wrapper,e2e-binary	frankengit-fg088-degradation-matrix-3rvu	direct	-	-
-suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	static-check	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
-suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	static-check	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
+suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	cargo-test-wrapper	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
+suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	cargo-test-wrapper	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
 suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
 suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
 suites-recovery-doctor_evidence	frankengit-fg051b-doctor-evidence-hpw5	g6	linux	mechanism	e2e-binary,cargo-test-wrapper	frankengit-fg051b-doctor-evidence-hpw5	direct	-	-

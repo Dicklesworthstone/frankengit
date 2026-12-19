@@ -141,6 +141,20 @@ _FGE_KIND_LINE_RE = re.compile(r"^\s*fge_kind\s+(.+?)\s*(?:#.*)?$")
 _FGE_KIND_LITERAL_RE = re.compile(r"^(['\"]?)([a-z0-9-]+)\1$")
 _FGE_BEAD_LINE_RE = re.compile(r"^\s*fge_context\s+bead\s+(.+?)\s*(?:#.*)?$")
 _FGE_BEAD_LITERAL_RE = re.compile(r"^(['\"]?)([^\s'\"$]+)\1$")
+_CARGO_TEST_LIST_RE = re.compile(r"\bcargo\s+test\b[^\n]*--\s+--list\b")
+_FGE_ASSERT_CMD_GREP_RE = re.compile(r"\bfge_assert_cmd\b[^\n]*\bgrep\b")
+_RS_VAR_ASSIGN_RE = re.compile(
+    r"^\s*(?:readonly\s+|local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=.*\.rs['\"]?\s*$"
+)
+_GREP_RUST_TEST_FN_RE = re.compile(
+    r"\bgrep\b[^\n|]*['\"][a-z][a-z0-9]*(?:_[a-z0-9]+){2,}['\"][^\n|]*(?:\.rs\b|\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?)"
+)
+_REAL_EXECUTION_RE = re.compile(
+    r"\bcargo\s+(?:test|run|build)\b"
+    r"|\b(?:python3|bun|node)\b"
+    r"|\bfge_(?:run|run_ok|capture)\b"
+    r"|\$\{?(?:FG_BIN|fg_bin)\b"
+)
 
 
 class ProfileValidationError(Exception):
@@ -760,6 +774,67 @@ def _scan_script_metadata(path: Path) -> tuple[bool, list[str], bool, list[str],
     )
 
 
+def _scan_script_vacuous_theater(path: Path) -> str | None:
+    """Detect vacuous required-suite theater: `-- --list` without execution or grep-only test-name checks."""
+    text = _read_text_bounded(path)
+    heredoc_end: str | None = None
+    heredoc_strip_tabs = False
+    logical_lines: list[str] = []
+    pending = ""
+
+    for raw_line in text.splitlines():
+        if heredoc_end is not None:
+            candidate = raw_line.lstrip("\t") if heredoc_strip_tabs else raw_line
+            if candidate == heredoc_end:
+                heredoc_end = None
+                heredoc_strip_tabs = False
+            continue
+        stripped = raw_line.lstrip()
+        if not pending and stripped.startswith("#"):
+            continue
+        hd = _find_heredoc_delimiter(raw_line)
+        if hd is not None:
+            heredoc_end, heredoc_strip_tabs = hd
+        if raw_line.rstrip().endswith("\\"):
+            pending += raw_line.rstrip()[:-1] + " "
+            continue
+        logical = (pending + raw_line).strip()
+        pending = ""
+        if logical and not logical.startswith("#"):
+            logical_lines.append(logical)
+    if pending.strip():
+        logical_lines.append(pending.strip())
+
+    has_real_execution = False
+    has_grep_assert_cmd = False
+    has_grep_rust_test_name = False
+    rs_vars: set[str] = set()
+    for cmd in logical_lines:
+        rm = _RS_VAR_ASSIGN_RE.match(cmd)
+        if rm:
+            rs_vars.add(rm.group(1))
+        if _CARGO_TEST_LIST_RE.search(cmd):
+            return (
+                "invokes `cargo test ... -- --list` (enumerates tests without executing assertions)"
+            )
+        if _REAL_EXECUTION_RE.search(cmd):
+            has_real_execution = True
+        if _FGE_ASSERT_CMD_GREP_RE.search(cmd):
+            has_grep_assert_cmd = True
+        gm = _GREP_RUST_TEST_FN_RE.search(cmd)
+        if gm:
+            var_name = gm.group(1)
+            if var_name is None or var_name in rs_vars:
+                has_grep_rust_test_name = True
+
+    if not has_real_execution and (has_grep_assert_cmd or has_grep_rust_test_name):
+        return (
+            "relies solely on `grep` source/test-name checks without executing compiled tests, "
+            "the `fg` binary, or an executable verifier"
+        )
+    return None
+
+
 def verify_suite_bindings(
     manifest_rows: list[ManifestRow],
     bindings: dict[str, SuiteBindingRow],
@@ -816,6 +891,12 @@ def verify_suite_bindings(
         script_file = repo_root / row.script_path
         if not script_file.is_file():
             continue
+        theater_reason = _scan_script_vacuous_theater(script_file)
+        if theater_reason is not None:
+            raise ProfileValidationError(
+                "vacuous_suite_theater",
+                f"required suite {sid!r} ({row.script_path}) rejected by anti-theater guard: {theater_reason}",
+            )
         has_init, lit_kinds, dyn_kind, lit_beads, dyn_bead = _scan_script_metadata(script_file)
         allowed_for_proof = ALLOWED_EVIDENCE_KINDS_BY_PROOF[row.proof_class]
         if lit_kinds:
