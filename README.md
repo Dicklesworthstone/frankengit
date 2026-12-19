@@ -803,6 +803,15 @@ thread. A later failure can leave new page data on disk, but the
 previous publication still selects its original pages. Retrying with
 the same state directory lets the generator reuse completed writes.
 
+An issue description can be as large as 64 KiB. Keeping every one of
+them until the last list page arrives would make memory use depend on
+how much everyone wrote. Instead, the generator keeps the issue number,
+state and a digest of the checked snapshot. The history response brings
+back the description when the generator needs it. Each window must agree
+with the list, and the events must reproduce the displayed state. This
+[consistency check](web/README.md#checking-the-issue-inventory) needs no
+extra round trip.
+
 ### From a changed line to the file
 
 Open a commit or a pull request and select a linked filename above the

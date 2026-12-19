@@ -299,6 +299,33 @@ The numbered inventories, list rows, referenced milestone summaries and
 pending output batches still take space. A single long thread must also
 fit in memory, including the events needed to check quoted replies.
 
+### Checking the issue inventory
+
+Both the [issue list and history endpoints](../docs/HTTP_ISSUE_API.md)
+return the current issue at the selected head. The reader validates
+each list row, counts its milestone membership and keeps only the
+number, state and a SHA-256 digest. This trades some CPU time for a
+smaller inventory, especially when many issues have long descriptions.
+Pull requests still need their metadata from the list because the
+comments endpoint does not repeat it.
+
+The reader selects the same fields in the same order on both endpoints.
+It treats an omitted historical milestone as unassigned and ignores
+optional presentation fields. It hashes the metadata followed by the
+UTF-8 description, preserving whitespace and the difference between
+an empty description and any nonempty text. Every history window must
+match. The reader then replays the events before handing the issue to
+the renderer.
+
+The [native event collector](../crates/fgit-admission/src/merge/native/event_history.rs)
+charges the selected versions together for each read. The viewer checks
+that their sum fits the 65,536-event budget on each issue, pull request
+or milestone list page. A new page starts with a fresh budget. A pull
+request's comment history has its own limit, independent of its metadata
+version. An impossible count in a successful reply stops generation.
+An explicit resource refusal can still trigger a smaller request at
+the same cursor.
+
 ### Reusing discussion details
 
 The generator reports how many issue and pull request pages it rendered

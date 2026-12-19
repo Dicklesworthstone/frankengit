@@ -3066,6 +3066,115 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("numbered inventories check the native replay budget per page before fetching histories", async () => {
+    const snapshot_token = "alg:1:" + "3".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    let extra = 0, staged = 0;
+    const calls: string[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const url = new URL(req.url);
+      calls.push(url.pathname);
+      if (url.searchParams.get("expected_head") !== snapshot_token) return new Response(null, { status: 400 });
+      const page = { snapshot_token, after: 0, limit: 100, next_after: null };
+      const rows = (record: object) => [1, 2].map(number => ({
+        ...record, number, version: 32_768 + (number === 2 ? extra : 0),
+      }));
+      switch (url.pathname) {
+        case "/api/v1/issues":
+          return Response.json({ ...page, ...issueScope, type: "issue_page", issues: rows(openedIssue) });
+        case "/api/v1/pulls":
+          return Response.json({ ...page, ...pullList, pull_requests: rows(pull([], reviewer).pull) });
+        case "/api/v1/milestones":
+          return Response.json({ ...page, ...issueScope, type: "milestone_page", scope: "repository_milestones",
+            milestones: rows({ ...milestoneHistory(snapshot_token).milestone, open_issues: 0 }) });
+        default: return new Response(null, { status: 404 });
+      }
+    } });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const plans = () => milestoneCatalog(forge, selection, new Map(), async rows => { staged += rows.length; });
+      expect((await issueInventory(forge, snapshot_token, selection)).issues).toHaveLength(2);
+      expect((await pullInventory(forge, snapshot_token, selection)).pulls).toHaveLength(2);
+      await plans();
+      expect(staged).toBe(2);
+      extra = 1;
+      await expect(issueInventory(forge, snapshot_token, selection)).rejects.toThrow(/replay/);
+      await expect(pullInventory(forge, snapshot_token, selection)).rejects.toThrow(/replay/);
+      await expect(plans()).rejects.toThrow(/replay/);
+      expect(staged).toBe(2);
+      expect(calls).toEqual(Array(2).fill(["/api/v1/issues", "/api/v1/pulls", "/api/v1/milestones"]).flat());
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("pull comments stop at an impossible replay length before requesting another window", async () => {
+    const snapshot_token = "alg:1:" + "5".repeat(64);
+    let high = 65_536;
+    const cursors: number[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/v1/pulls") return Response.json({ ...pullList, snapshot_token,
+        after: 0, limit: 100, next_after: null, pull_requests: [pull([], reviewer).pull] });
+      const after = Number(url.searchParams.get("after"));
+      cursors.push(after);
+      // At the supported boundary the first window is valid. The second read must honor revocation.
+      if (after) return new Response(null, { status: 403 });
+      return Response.json({ ...conversation, snapshot_token, number: 9, found: true, after, limit: 100,
+        next_after: 100, complete: false, discussion_version: high,
+        comments: Array.from({ length: 100 }, (_, i) => ({ version: i + 1, actor: reviewer, body: "Reply" })) });
+    } });
+    try {
+      const read = () => pulls({ url: server.url.origin, token: "" }, snapshot_token, { ...pullScope, snapshot_token });
+      await expect(read()).rejects.toThrow(/403/);
+      expect(cursors).toEqual([0, 100]);
+      cursors.length = 0;
+      high++;
+      await expect(read()).rejects.toThrow(/replay/);
+      expect(cursors).toEqual([0]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("issue inventory matches known fields independently of JSON order and ignores unused presentation fields", async () => {
+    const snapshot_token = "alg:1:" + "a".repeat(64);
+    const body = "雪".repeat(21_845) + "!";
+    const edge = { target_kind: "issue", target_id: "9", note: "Follow up", added_by: reviewer, added_at_version: 2 } as const;
+    const row = { ...openedIssue, body, version: 2, last_actor: reviewer, cross_references: [edge] };
+    const reversed = (record: object) => Object.fromEntries(Object.entries(record).reverse());
+    let changed: object = {};
+    const paths: string[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const path = new URL(req.url).pathname;
+      paths.push(path);
+      const page = { ...issueScope, snapshot_token, limit: 100 };
+      if (path === "/api/v1/issues") return Response.json({ ...page, type: "issue_page", after: 0, next_after: null,
+        issues: [{ ...row, body_rendered: "list-only" }] });
+      return Response.json({ ...page, type: "issue_history", found: true, after_version: 0, next_after_version: null,
+        issue: { ...reversed(row), cross_references: [reversed(edge)], body_rendered: "detail-only", ...changed },
+        events: [
+          { version: 1, actor: issueAuthor, action: { name: "open", title: row.title, body, labels: [] } },
+          { version: 2, actor: reviewer, action: { name: "add-cross-reference", target_kind: "issue", target_id: "9", note: edge.note } },
+        ] });
+    } });
+    try {
+      const inventory = () => issueInventory({ url: server.url.origin, token: "" }, snapshot_token, { ...pullScope, snapshot_token });
+      const listed = await inventory();
+      expect(listed.issues).toEqual([{ number: 7, state: "open" }]);
+      expect(paths).toEqual(["/api/v1/issues"]);
+      const [history] = await Array.fromAsync(listed.histories);
+      expect(history!.issue).toEqual(row);
+      expect(paths).toEqual(["/api/v1/issues", "/api/v1/issues/7"]);
+      for (changed of [{ body: body.slice(0, -1) + "?" }, { labels: ["a", "a"] }, { title: "Another" },
+        { cross_references: [{ ...edge, note: "Changed" }] }, { cross_references: [{ ...edge, added_by: issueAuthor }] }]) {
+        await expect((await inventory()).histories.next()).rejects.toThrow(/issue detail/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("legacy issues without a milestone field stay unassigned and need no milestone endpoint", async () => {
     const snapshot_token = "alg:1:" + "b".repeat(64);
     const { milestone: _missing, ...legacy } = openedIssue;
@@ -3266,6 +3375,8 @@ describe("native Forge Source API viewer client", () => {
       }
       fault = "";
       calls.length = 0;
+      // The second page gets a fresh replay budget despite the first 100 rows.
+      rows[100]!.version = 65_536;
       expect(await read()).toEqual(rows);
       expect(referenced.size).toBe(1);
     } finally {

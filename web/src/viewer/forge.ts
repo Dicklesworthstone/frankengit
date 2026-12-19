@@ -183,6 +183,9 @@ interface PageWindow {
 // Native issues and pulls both cap their uncompressed JSON replies at 48 MiB.
 const MAX_DISCUSSION_REPLY = 48 * 1024 * 1024;
 const MAX_DISCUSSION_ROWS = 100;
+// The native event_history collector charges the sum of selected versions
+// per read. A single history must fit too, even when returned in windows.
+const MAX_REPLAY_EVENTS = 65_536;
 const MAX_PAGES_BETWEEN_PROBES = 64;
 
 // One controller per walk. A refusal changes only the row count, never
@@ -260,17 +263,23 @@ function checkList(rows: readonly { number: number; version: number }[], { after
   // Native lists set next_after only after seeing another matching record.
   if (after && !rows.length) throw new ForgePageError("empty list continuation");
   let last = after;
+  let remaining = MAX_REPLAY_EVENTS;
   for (const row of rows) {
     if (!Number.isSafeInteger(row?.number) || row.number <= last || !Number.isSafeInteger(row.version) || row.version < 1) {
       throw new ForgePageError("invalid list coordinates");
     }
+    if (row.version > remaining) throw new ForgePageError("list coordinates exceed native replay limit");
+    remaining -= row.version;
     last = row.number;
   }
   if (next !== null && (rows.length !== limit || next !== last)) throw new ForgePageError("invalid list continuation");
 }
 
 function checkHistory(rows: readonly { version: number }[], high: number, { after, limit, next }: PageWindow) {
-  if (!Number.isSafeInteger(high) || high < after || !Array.isArray(rows) ||
+  if (!Number.isSafeInteger(high) || high < after || high > MAX_REPLAY_EVENTS) {
+    throw new ForgePageError("invalid detail continuation or replay length");
+  }
+  if (!Array.isArray(rows) ||
       rows.length !== Math.min(high - after, limit) || rows.some((row, i) => row?.version !== after + i + 1) ||
       next !== (high - after > limit ? after + limit : null)) {
     throw new ForgePageError("inconsistent detail continuation");
@@ -530,34 +539,41 @@ function sameReference(a: IssueReference, b: IssueReference | undefined) {
     a.added_by === b.added_by && a.added_at_version === b.added_at_version;
 }
 
-function checkIssue(issue: IssueRecord, format: ObjectFormat) {
-  if (!recordText(issue.title, 256, true) || !recordText(issue.body, 65536) || typeof issue.locked !== "boolean" ||
-      !validPrincipal(issue.opened_by) || !validPrincipal(issue.last_actor) ||
-      (issue.state !== "open" && issue.state !== "closed") ||
-      !Number.isSafeInteger(issue.comments) || issue.comments < 0 || issue.comments >= issue.version ||
-      (issue.milestone !== null && (!Number.isSafeInteger(issue.milestone) || issue.milestone <= 0)) ||
-      !validLabels(issue.labels) || !validAssignees(issue.assignees) ||
-      !Array.isArray(issue.cross_references) || issue.cross_references.length > 64) {
-    throw new ForgePageError("invalid issue snapshot");
+// Project both endpoints onto the same fields in native order. Optional
+// presentation fields and JSON key order must not affect identity or reuse.
+function issueSnapshot(row: IssueRecord, format: ObjectFormat, source: "list" | "detail"): IssueRecord {
+  // Historical JSON before milestone support omitted this field (§20.2.4).
+  const { number, version, title, body, labels, state, opened_by, last_actor, comments, assignees, locked, milestone = null } = row;
+  if (!Number.isSafeInteger(version) || version < 1 || !recordText(title, 256, true) || !recordText(body, 65536) ||
+      typeof locked !== "boolean" || !validPrincipal(opened_by) || !validPrincipal(last_actor) ||
+      (state !== "open" && state !== "closed") ||
+      !Number.isSafeInteger(comments) || comments < 0 || comments >= version ||
+      (milestone !== null && (!Number.isSafeInteger(milestone) || milestone <= 0)) ||
+      !validLabels(labels) || !validAssignees(assignees) ||
+      !Array.isArray(row.cross_references) || row.cross_references.length > 64) {
+    throw new ForgePageError(`invalid issue ${source} snapshot`);
   }
   let previous = "";
-  for (const edge of issue.cross_references) {
-    const key = targetKey(edge, issue.number, format);
+  const cross_references = row.cross_references.map(edge => {
+    const key = targetKey(edge, number, format);
     if (key <= previous || !validNote(edge.note) || !validPrincipal(edge.added_by) ||
-        !Number.isSafeInteger(edge.added_at_version) || edge.added_at_version < 2 || edge.added_at_version > issue.version) {
+        !Number.isSafeInteger(edge.added_at_version) || edge.added_at_version < 2 || edge.added_at_version > version) {
       throw new ForgePageError("invalid issue reference");
     }
     previous = key;
-  }
+    const { target_kind, target_id, note, added_by, added_at_version } = edge;
+    return { target_kind, target_id, note, added_by, added_at_version };
+  });
+  return { number, version, title, body, labels, state, opened_by, last_actor, comments, assignees, locked, milestone, cross_references };
 }
 
-function sameIssue(a: IssueRecord, b: IssueRecord) {
-  const same = (x: string[], y: string[]) => Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
-  return a.number === b?.number && a.version === b.version && a.title === b.title && a.body === b.body &&
-    a.state === b.state && a.locked === b.locked && a.milestone === (b.milestone ?? null) && a.comments === b.comments &&
-    a.opened_by === b.opened_by && a.last_actor === b.last_actor && same(a.labels, b.labels) && same(a.assignees, b.assignees) &&
-    Array.isArray(b.cross_references) && a.cross_references.length === b.cross_references.length &&
-    a.cross_references.every((edge, i) => sameReference(edge, b.cross_references[i]));
+// Retain one local consistency check per issue until its full snapshot
+// returns with the history. This is never a substitute for replay.
+type ListedIssue = Pick<IssueRecord, "number" | "state"> & { digest: string };
+function issueDigest({ body, ...metadata }: IssueRecord) {
+  // A complete JSON object ends before the validated UTF-8 body. Avoid
+  // building an escaped second copy of a description up to 64 KiB long.
+  return createHash("sha256").update(JSON.stringify(metadata)).update(body).digest("hex");
 }
 
 // Admission anchors a reply to the body supplied by a particular event. A
@@ -730,7 +746,7 @@ function validDueDate(value: number | null) {
 }
 
 function milestoneSummary(row: Milestone, number: number, open: number, closed: number, previous?: Milestone): Milestone {
-  if (row?.number !== number || !Number.isSafeInteger(row.version) || row.version < 1 || row.version > 65_536 ||
+  if (row?.number !== number || !Number.isSafeInteger(row.version) || row.version < 1 || row.version > MAX_REPLAY_EVENTS ||
       !recordText(row.title, 256, true) || !recordText(row.body, 65536) || !validDueDate(row.due_at) ||
       !validPrincipal(row.opened_by) || !validPrincipal(row.last_actor) || (row.state !== "open" && row.state !== "closed") ||
       (row.version === 1 && (row.state !== "open" || row.last_actor !== row.opened_by)) ||
@@ -810,22 +826,20 @@ function* consumeInventory<T>(rows: T[]) {
 /** Resolve links and membership counts from the complete numbered inventory.
  * Each history brings its verified current and historical milestones with it. */
 export async function issueInventory(forge: Forge, snapshot: string, expected: SourceSelection) {
-  const all: IssueRecord[] = [];
+  const all: ListedIssue[] = [];
   const memberships = new Map<number, Memberships>();
   await numberedPages<IssuePage & { issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
     checkIssuePage(page, expected, "issue_page");
     checkList(page.issues, window);
-    for (const row of page.issues) {
-      // Historical JSON before milestone support omitted this field (§20.2.4).
-      if (!Object.hasOwn(row, "milestone")) row.milestone = null;
-      checkIssue(row, expected.object_format);
+    for (const item of page.issues) {
+      const row = issueSnapshot(item, expected.object_format, "list");
+      all.push({ number: row.number, state: row.state, digest: issueDigest(row) });
       if (row.milestone !== null) {
         const counts = memberships.get(row.milestone) ?? { open: 0, closed: 0 };
         counts[row.state]++;
         memberships.set(row.milestone, counts);
       }
     }
-    all.push(...page.issues);
   });
   const milestones = new Map<number, Milestone>();
   return {
@@ -836,23 +850,28 @@ export async function issueInventory(forge: Forge, snapshot: string, expected: S
 }
 
 async function* issueHistories(
-  forge: Forge, snapshot: string, expected: SourceSelection, all: IssueRecord[],
+  forge: Forge, snapshot: string, expected: SourceSelection, all: ListedIssue[],
   memberships: ReadonlyMap<number, Memberships>, milestones: Map<number, Milestone>,
 ): AsyncGenerator<IssueHistory, void> {
   const openVersions = new Map<number, Uint8Array>();
-  for (const issue of consumeInventory(all)) {
+  for (const listed of consumeInventory(all)) {
+    let issue: IssueRecord | undefined;
     const events: IssueEvent[] = [];
     await numberedPages<IssuePage & { found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
-      forge, `/api/v1/issues/${issue.number}`, snapshot, (page, window) => {
+      forge, `/api/v1/issues/${listed.number}`, snapshot, (page, window) => {
         checkIssuePage(page, expected, "issue_history");
-        if (page.found !== true || !sameIssue(issue, page.issue)) {
+        if (page.found !== true || page.issue?.number !== listed.number) {
           throw new ForgePageError("missing or mismatched issue detail");
         }
+        const row = issueSnapshot(page.issue, expected.object_format, "detail");
+        if (issueDigest(row) !== listed.digest) throw new ForgePageError("mismatched issue detail");
+        issue ??= row;
         checkHistory(page.events, issue.version, window);
         events.push(...page.events);
         return { lastVersion: issue.version };
       }, "after_version",
     );
+    if (!issue) throw new ForgePageError("missing issue detail");
     const excerpts = checkIssueHistory(issue, events, expected.object_format);
     for (const { action } of events) {
       if (action.name !== "set-milestone") continue;
