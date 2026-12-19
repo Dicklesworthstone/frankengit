@@ -47,10 +47,20 @@ def applyDecision (progress : State × Nat) : FgitBridge.Op → Option (State ×
       return (next, if committed then commits + 1 else commits)
   | _ => none
 
+/-- Strictly ascending canonical tie-break order check for `HIST-06`
+`FlatCombiner` group publications. -/
+def isStrictlyAscending : List Nat → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => (a < b) && isStrictlyAscending (b :: rest)
+
 /-- A retry observes an existing terminal. A fresh decision can only follow
-the winning publication that exposed it. `crash` and `lostResponse` leave the
-visible authority state unchanged so recovery resolves strictly from recorded
-history. Coupled ref+forge batches must carry both effect vectors atomically. -/
+the winning publication that exposed it. `crash`, `lostResponse`, and
+`sigkillReopen` preserve recorded durable history without fabricating or
+rolling back decisions. Coupled ref+forge batches carry both vectors atomically;
+`combinerPublish` enforces canonical strictly-ascending tie-break ordering;
+`gcReclaim` and `repairRepublish` revalidate the current authority generation
+and forbid reclaiming any live-pinned retention root. -/
 def applyStep (genesis : Nat) (state : State) (step : FgitBridge.Step) : Option (State × Nat × Nat) := do
   match step.ops with
   | [] => return (state, 0, 0)
@@ -59,6 +69,14 @@ def applyStep (genesis : Nat) (state : State) (step : FgitBridge.Step) : Option 
       guard (validSuccessor state batch)
       if coupledForgeRequired then
         guard (!refs.isEmpty && !forge.isEmpty)
+      let (next, commits) ← decisions.foldlM applyDecision (apply (.publish batch) state, 0)
+      return (next, decisions.length, commits)
+  | .combinerPublish predecessor generation refs forge policyEpoch tieBreakOrder :: decisions =>
+      let batch ← toBatch genesis predecessor generation refs forge policyEpoch
+      guard (validSuccessor state batch)
+      guard (tieBreakOrder.length ≥ 2)
+      guard (isStrictlyAscending tieBreakOrder)
+      guard (decisions.length == tieBreakOrder.length)
       let (next, commits) ← decisions.foldlM applyDecision (apply (.publish batch) state, 0)
       return (next, decisions.length, commits)
   | [.retry target committed] =>
@@ -71,6 +89,25 @@ def applyStep (genesis : Nat) (state : State) (step : FgitBridge.Step) : Option 
   | [.interruptedPublication predecessor generation] =>
       return (apply (.interruptedPublication
         (← toBatch genesis predecessor generation [] [] state.policyEpoch)) state, 0, 0)
+  | [.markDurable targetGen] =>
+      let g ← rebase genesis targetGen
+      guard (state.durableGeneration ≤ g && g ≤ state.generation)
+      return (apply (.markDurable g) state, 0, 0)
+  | [.sigkillReopen expectedDurableGen] =>
+      let expected ← rebase genesis expectedDurableGen
+      guard (state.durableGeneration == expected && expected ≤ state.generation)
+      return (apply .sigkillReopen state, 0, 0)
+  | [.pinRetentionRoot obj] =>
+      return (apply (.pinRetentionRoot obj) state, 0, 0)
+  | [.gcReclaim expectedGen obj] =>
+      let eg ← rebase genesis expectedGen
+      guard (eg == state.generation)
+      guard (!(state.pinnedObjects.contains obj))
+      return (apply (.gcReclaim eg obj) state, 0, 0)
+  | [.repairRepublish expectedGen obj] =>
+      let eg ← rebase genesis expectedGen
+      guard (eg == state.generation)
+      return (apply (.repairRepublish eg obj) state, 0, 0)
   | _ => none
 
 /-- All four recorded head positions (generation, both sequences, and pinned
@@ -135,6 +172,32 @@ example :
     checkSteps 1 initial 0 0 [seal0, coupledSplit] = false ∧
     checkSteps 1 initial 0 0 [seal0, coupledOk, policyRollback] = false ∧
     checkSteps 1 initial 0 0 [seal0, coupledOk, lostOk, dupAfterLoss] = false := by decide
+
+/-- HIST-06, HIST-07 & HIST-08 kernel guards:
+  - `HIST-06`: `combinerPublish` accepts strictly-ascending tie-break order and
+    rejects swapped tie-break order;
+  - `HIST-07`: `markDurable` + `sigkillReopen` accepts durable recovery and
+    rejects rolled-back durable head after SIGKILL;
+  - `HIST-08`: `pinRetentionRoot` + `gcReclaim` + `repairRepublish` accepts
+    unpinned reclamation at current generation and rejects both live-pinned
+    object reclamation and stale-generation reclamation. -/
+example :
+    let seals := [FgitBridge.Step.mk 0 [.sealRequest 0] 1 0 0 1, ⟨1, [.sealRequest 1], 1, 0, 0, 1⟩]
+    let combOk := FgitBridge.Step.mk 2 [.combinerPublish 1 2 [0, 1] [] 1 [10, 20], .decide 0 true, .decide 1 true] 2 2 2 1
+    let combSwap := FgitBridge.Step.mk 2 [.combinerPublish 1 2 [0, 1] [] 1 [20, 10], .decide 0 true, .decide 1 true] 2 2 2 1
+    let durOk := FgitBridge.Step.mk 3 [.markDurable 2] 2 2 2 1
+    let sigkillOk := FgitBridge.Step.mk 4 [.sigkillReopen 2] 2 2 2 1
+    let sigkillRollback := FgitBridge.Step.mk 4 [.sigkillReopen 1] 1 2 2 1
+    let pinLive := FgitBridge.Step.mk 5 [.pinRetentionRoot 7] 2 2 2 1
+    let gcOrphanOk := FgitBridge.Step.mk 6 [.gcReclaim 2 99] 2 2 2 1
+    let gcPinnedMutant := FgitBridge.Step.mk 6 [.gcReclaim 2 7] 2 2 2 1
+    let gcStaleMutant := FgitBridge.Step.mk 6 [.gcReclaim 1 99] 2 2 2 1
+    let repairOk := FgitBridge.Step.mk 7 [.repairRepublish 2 42] 2 2 2 1
+    checkSteps 1 initial 0 0 (seals ++ [combOk, durOk, sigkillOk, pinLive, gcOrphanOk, repairOk]) = true ∧
+    checkSteps 1 initial 0 0 (seals ++ [combSwap]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [combOk, durOk, sigkillRollback]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [combOk, durOk, sigkillOk, pinLive, gcPinnedMutant]) = false ∧
+    checkSteps 1 initial 0 0 (seals ++ [combOk, durOk, sigkillOk, pinLive, gcStaleMutant]) = false := by decide
 
 /-- Every exported history is a run of the model.
 

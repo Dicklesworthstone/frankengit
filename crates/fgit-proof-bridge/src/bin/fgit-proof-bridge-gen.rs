@@ -24,14 +24,15 @@ const DEFAULT_BEADS_JSONL: &str = ".beads/issues.jsonl";
 
 fn usage() -> ExitCode {
     eprintln!("usage: fgit-proof-bridge-gen <generate|check> [goldens-dir] [out-dir]");
+    eprintln!("       fgit-proof-bridge-gen capabilities");
     eprintln!(
-        "       fgit-proof-bridge-gen <inventory|check-inventory> [goldens-dir] [out-dir] [--beads <issues.jsonl>]"
+        "       fgit-proof-bridge-gen <inventory|check-inventory> [goldens-dir] [out-dir] [--beads <issues.jsonl>] [--planted-planned-owner <bead-id>]"
     );
     eprintln!(
         "       fgit-proof-bridge-gen dpor [--disjoint-only] [competing-cas.fgtrace] > Vectors.lean"
     );
     eprintln!(
-        "       fgit-proof-bridge-gen authority-diff [--planted-divergence <interrupted-advances-gen|retry-flips-outcome|lost-response-fabricates-duplicate-decision|split-ref-without-forge-event>] > Vectors.lean"
+        "       fgit-proof-bridge-gen authority-diff [--planted-divergence <interrupted-advances-gen|retry-flips-outcome|lost-response-fabricates-duplicate-decision|split-ref-without-forge-event|combiner-swaps-tie-break|sigkill-rolls-back-durable-root|gc-reclaims-live-pinned-object>] > Vectors.lean"
     );
     eprintln!("  goldens-dir defaults to {DEFAULT_GOLDENS}");
     eprintln!("  out-dir     defaults to {DEFAULT_OUT}");
@@ -45,6 +46,20 @@ fn main() -> ExitCode {
     let Some(command) = args.next() else {
         return usage();
     };
+    if command == "capabilities" {
+        if args.next().is_some() {
+            return usage();
+        }
+        let mut out = std::io::stdout().lock();
+        if let Err(err) = out
+            .write_all(fgit_proof_bridge::BRIDGE_CAPABILITIES_STAMP.as_bytes())
+            .and_then(|()| out.flush())
+        {
+            eprintln!("fgit-proof-bridge-gen: capability output: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if command == "authority-diff" {
         let planted = if args.next_if(|arg| arg == "--planted-divergence").is_some() {
             let Some(kind) = args
@@ -81,12 +96,18 @@ fn main() -> ExitCode {
     if command == "inventory" || command == "check-inventory" {
         let mut positional = Vec::new();
         let mut beads_jsonl: Option<PathBuf> = None;
+        let mut planted_planned_owner: Option<String> = None;
         while let Some(arg) = args.next() {
             if arg == "--beads" {
                 let Some(path) = args.next() else {
                     return usage();
                 };
                 beads_jsonl = Some(PathBuf::from(path));
+            } else if arg == "--planted-planned-owner" {
+                let Some(owner) = args.next() else {
+                    return usage();
+                };
+                planted_planned_owner = Some(owner);
             } else if arg.starts_with("--") {
                 return usage();
             } else {
@@ -161,7 +182,12 @@ fn main() -> ExitCode {
                 }
             },
             "check-inventory" => {
-                match fgit_proof_bridge::check_inventory_with_beads(&out, &rendered, &beads_path) {
+                match fgit_proof_bridge::check_inventory_with_beads_and_planted_owner(
+                    &out,
+                    &rendered,
+                    &beads_path,
+                    planted_planned_owner.as_deref(),
+                ) {
                     Ok(bytes) => {
                         println!(
                             "fgit-proof-bridge-gen: {}/{} is current ({bytes} bytes, orphan-bead check clean against {})",

@@ -132,6 +132,53 @@ pub enum AbstractOp {
         /// Generation the batch would have taken.
         generation: u64,
     },
+    /// `HIST-06`: `FlatCombiner` multi-transaction group publication in canonical
+    /// strictly-ascending tie-break order.
+    CombinerPublish {
+        /// Generation the batch claims to succeed.
+        predecessor: u64,
+        /// Generation the batch takes.
+        generation: u64,
+        /// Dictionary-encoded ref effects.
+        ref_effects: Vec<u64>,
+        /// Flattened forge effects.
+        forge_effects: Vec<u64>,
+        /// Pinned monotone `policy_epoch`.
+        policy_epoch: u64,
+        /// Strictly ascending deterministic tie-break keys matching the batch decisions.
+        tie_break_order: Vec<u64>,
+    },
+    /// `HIST-07`: WAL checkpoint / fsync promotion to `PublicationEpoch::Durable`.
+    MarkDurable {
+        /// Concrete head generation promoted to `Durable`.
+        generation: u64,
+    },
+    /// `HIST-07`: Process `SIGKILL` and cold reopen verifying `expected_durable_generation` survived.
+    SigkillReopen {
+        /// Concrete durable head generation observed after cold reopen.
+        expected_durable_generation: u64,
+    },
+    /// `HIST-08`: Authenticated retention root pins `object_id`.
+    PinRetentionRoot {
+        /// Dense object identifier pinned by live authority retention roots.
+        object_id: u64,
+    },
+    /// `HIST-08`: GC sweep reclaims `object_id` ONLY after authority generation
+    /// revalidation (`expected_generation == current`) and live-pin exclusion.
+    GcReclaim {
+        /// Authority head generation revalidated before sweeping.
+        expected_generation: u64,
+        /// Dense object identifier reclaimed.
+        object_id: u64,
+    },
+    /// `HIST-08`: Quarantine repair republishes and pins `object_id` ONLY after
+    /// revalidating `expected_generation == current`.
+    RepairRepublish {
+        /// Authority head generation revalidated before republishing.
+        expected_generation: u64,
+        /// Dense repaired object identifier pinned after revalidation.
+        object_id: u64,
+    },
 }
 
 /// One projected step, with the observable the model recorded after it.

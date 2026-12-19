@@ -102,7 +102,10 @@ for theorem in \
   head_policy_epoch_is_monotone \
   unsealed_decision_is_not_fabricated \
   crash_retry_does_not_lose_or_fabricate_decision \
-  interrupted_publication_is_anti_rollback
+  interrupted_publication_is_anti_rollback \
+  deterministic_tie_break_preserves_serial_equivalence \
+  durable_epoch_survives_process_crash \
+  retention_revalidation_forbids_live_object_reclaim
 do
   LC_ALL=C grep -qE "^theorem[[:space:]]+${theorem}\b" "$PRF_MAIN" \
     || prf_missing="$prf_missing $theorem"
@@ -394,8 +397,33 @@ else
     'specified proof bridge is not executable' \
     'a caller can distinguish a missing reference bridge from a Lean toolchain refusal'
 
+  # Planted stale-bridge negative (`frankengit-3wzm`): an older bridge binary
+  # lacking schema=3 capability stamp MUST fail closed with a clear version-mismatch
+  # refusal BEFORE Lean ever runs.
+  prf_stale_bin_dir=$(fge_tempdir fg041-stale-bridge-bin)
+  prf_stale_bin="$prf_stale_bin_dir/stale-fgit-proof-bridge-gen"
+  cat >"$prf_stale_bin" <<'EOF'
+#!/usr/bin/env bash
+echo 'usage: legacy fgit-proof-bridge-gen' >&2
+exit 2
+EOF
+  chmod +x "$prf_stale_bin"
+  prf_stale_bin_exit=0
+  FGIT_PROOF_BRIDGE_BIN="$prf_stale_bin" bash "$PRF_CHECK" --dpor \
+    >"$FGE_ARTIFACT_DIR/fg041-stale-bridge-bin.log" 2>&1 || prf_stale_bin_exit=$?
+  fge_assert_eq fg041-stale-bridge-version-mismatch-refused 2 "$prf_stale_bin_exit" \
+    'stale bridge binary without schema=3 capability stamp must fail closed with exit 2'
+  fge_assert_contains fg041-stale-bridge-version-mismatch-reason \
+    "$(cat "$FGE_ARTIFACT_DIR/fg041-stale-bridge-bin.log")" \
+    'bridge binary version/capability mismatch' \
+    'stale bridge refusal emits explicit version-mismatch diagnostic instead of cryptic Lean errors'
+  fge_assert_not_contains fg041-stale-bridge-no-cryptic-lean-error \
+    "$(cat "$FGE_ARTIFACT_DIR/fg041-stale-bridge-bin.log")" \
+    'Unknown identifier' \
+    'stale bridge refusal stops before Lean compiles DporRace.lean'
+
   # Generated coverage inventory freshness + mechanical orphan-bead gate
-  # (x2mv.4.67, frankengit-lean-proof-bridge-hist04-hist05-l2ft).
+  # (x2mv.4.67, frankengit-lean-proof-bridge-hist04-hist05-l2ft, frankengit-3wzm).
   prf_inv_log=$(fge_artifact_path fg041-inventory-check.log)
   prf_inv_exit=0
   "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
@@ -425,6 +453,7 @@ else
   prf_orphan_exit=0
   "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
     "$PRF_REPO/proofs/fg041/generated" --beads "$prf_orphan_beads" \
+    --planted-planned-owner frankengit-3wzm \
     >"$prf_orphan_log" 2>&1 || prf_orphan_exit=$?
   fge_assert_eq fg041-orphan-bead-refused 1 "$prf_orphan_exit" \
     'check-inventory must fail closed when a planned-* row cites a closed bead'
@@ -434,8 +463,7 @@ else
     'orphan-bead refusal names the closed owner bead'
 
   # Live Rust fgit-authority differential check through Lean 4 Refinement.lean
-  # covering HIST-03, HIST-04 (crash/lostResponse), and HIST-05 (coupled
-  # SHA-1/SHA-256 ref+forge+policy_epoch) plus all 4 planted-divergence controls.
+  # covering HIST-03..HIST-08 across SHA-1 & SHA-256 plus all 7 planted-divergence controls.
   prf_auth_work=$(fge_tempdir fg041-authority-diff)
   cp "$PRF_REPO/proofs/fg041/OrderedResidue.lean" "$PRF_REPO/proofs/fg041/Refinement.lean" \
     "$prf_auth_work/"
@@ -455,13 +483,16 @@ else
   ) >"$prf_auth_log" 2>&1 || prf_auth_exit=$?
   fge_field authority_diff_lean_exit "$prf_auth_exit"
   fge_assert_eq fg041-authority-diff-refinement 0 "$prf_auth_exit" \
-    'Lean kernel Refinement.lean accepts live Rust fgit-authority HIST-03, HIST-04, and HIST-05 histories'
+    'Lean kernel Refinement.lean accepts live Rust fgit-authority HIST-03..HIST-08 histories (SHA-1 & SHA-256)'
 
   for prf_div in \
     interrupted-advances-gen \
     retry-flips-outcome \
     lost-response-fabricates-duplicate-decision \
-    split-ref-without-forge-event
+    split-ref-without-forge-event \
+    combiner-swaps-tie-break \
+    sigkill-rolls-back-durable-root \
+    gc-reclaims-live-pinned-object
   do
     "$FGIT_PROOF_BRIDGE_BIN" authority-diff --planted-divergence "$prf_div" >"$prf_auth_work/Vectors.lean"
     prf_div_vec_log=$(fge_artifact_path "fg041-authority-diff-planted-${prf_div}-vectors.log")

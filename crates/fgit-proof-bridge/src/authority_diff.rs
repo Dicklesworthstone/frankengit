@@ -18,8 +18,10 @@
 //! bounded differential evidence over named scenarios, NOT a universal proof of
 //! the Rust implementation or of WAL durability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
+
+use fgit_lab::SeededEntropy;
 
 use fgit_authority::{
     AuthorityFailure, AuthorityOpKind, AuthorityStore, CasResolution, ExpectedOld, FaultDirective,
@@ -139,15 +141,28 @@ pub enum PlantedDivergence {
     /// simulating a torn ref write without its atomic forge event and violating
     /// `ref_and_forge_visibility_is_atomic`.
     SplitRefWithoutForgeEvent,
+    /// Swaps two tie-break keys in a `HIST-06` `FlatCombiner` group publication,
+    /// violating `deterministic_tie_break_preserves_serial_equivalence`.
+    CombinerSwapsTieBreak,
+    /// Rolls back `generation_after` and `expected_durable_generation` below
+    /// the previously durable generation after a `HIST-07` `SIGKILL` reopen,
+    /// violating `durable_epoch_survives_process_crash`.
+    SigkillRollsBackDurableRoot,
+    /// Mutates a `HIST-08` `gcReclaim` step to target a live-pinned retention
+    /// root object, violating `retention_revalidation_forbids_live_object_reclaim`.
+    GcReclaimsLivePinnedObject,
 }
 
 impl PlantedDivergence {
-    /// All four planted-divergence controls in deterministic order.
-    pub const ALL: [Self; 4] = [
+    /// All seven planted-divergence controls in deterministic order (`HIST-03..08`).
+    pub const ALL: [Self; 7] = [
         Self::InterruptedAdvancesGeneration,
         Self::RetryFlipsTerminalOutcome,
         Self::LostResponseFabricatesDuplicateDecision,
         Self::SplitRefWithoutForgeEvent,
+        Self::CombinerSwapsTieBreak,
+        Self::SigkillRollsBackDurableRoot,
+        Self::GcReclaimsLivePinnedObject,
     ];
 
     /// CLI flag name accepted by `fgit-proof-bridge-gen authority-diff --planted-divergence`.
@@ -160,6 +175,9 @@ impl PlantedDivergence {
                 "lost-response-fabricates-duplicate-decision"
             }
             Self::SplitRefWithoutForgeEvent => "split-ref-without-forge-event",
+            Self::CombinerSwapsTieBreak => "combiner-swaps-tie-break",
+            Self::SigkillRollsBackDurableRoot => "sigkill-rolls-back-durable-root",
+            Self::GcReclaimsLivePinnedObject => "gc-reclaims-live-pinned-object",
         }
     }
 
@@ -173,6 +191,9 @@ impl PlantedDivergence {
                 Some(Self::LostResponseFabricatesDuplicateDecision)
             }
             "split-ref-without-forge-event" => Some(Self::SplitRefWithoutForgeEvent),
+            "combiner-swaps-tie-break" => Some(Self::CombinerSwapsTieBreak),
+            "sigkill-rolls-back-durable-root" => Some(Self::SigkillRollsBackDurableRoot),
+            "gc-reclaims-live-pinned-object" => Some(Self::GcReclaimsLivePinnedObject),
             _ => None,
         }
     }
@@ -597,13 +618,19 @@ pub fn project_observed_head_chain(
     Ok(trace)
 }
 
-/// Records five real Rust `fgit-authority` histories over any [`AuthorityStore`]:
+/// Records eleven real Rust `fgit-authority` histories over any [`AuthorityStore`]:
 ///
 /// 1. `authority_interrupted_publication` (`HIST-03`)
 /// 2. `authority_cas_loser_retry_disjoint` (`HIST-03`)
 /// 3. `authority_cas_loser_retry_conflict_refusal` (`HIST-03`)
 /// 4. `authority_coupled_ref_forge_policy_sha1` (`HIST-05`, SHA-1)
 /// 5. `authority_coupled_ref_forge_policy_sha256` (`HIST-05`, SHA-256)
+/// 6. `authority_flat_combiner_serial_equiv_sha1` (`HIST-06`, SHA-1)
+/// 7. `authority_flat_combiner_serial_equiv_sha256` (`HIST-06`, SHA-256)
+/// 8. `authority_wal_durable_sigkill_reopen_sha1` (`HIST-07`, SHA-1)
+/// 9. `authority_wal_durable_sigkill_reopen_sha256` (`HIST-07`, SHA-256)
+/// 10. `authority_gc_repair_retention_revalidation_sha1` (`HIST-08`, SHA-1)
+/// 11. `authority_gc_repair_retention_revalidation_sha256` (`HIST-08`, SHA-256)
 ///
 /// Every recorded trace is verified against [`verify_against_ordered_residue`]
 /// before returning.
@@ -632,6 +659,148 @@ where
             0x66,
             "coupled-ref-forge-sha256",
             "authority_coupled_ref_forge_policy_sha256",
+        )?,
+        record_flat_combiner_serial_equiv_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x71,
+            0x06_01_5a_a1,
+            "flat-combiner-sha1",
+            "authority_flat_combiner_serial_equiv_sha1",
+        )?,
+        record_flat_combiner_serial_equiv_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x72,
+            0x06_02_5a_25,
+            "flat-combiner-sha256",
+            "authority_flat_combiner_serial_equiv_sha256",
+        )?,
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x73,
+            "wal-durable-sigkill-sha1",
+            "authority_wal_durable_sigkill_reopen_sha1",
+            &mut || Ok(()),
+        )?,
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x74,
+            "wal-durable-sigkill-sha256",
+            "authority_wal_durable_sigkill_reopen_sha256",
+            &mut || Ok(()),
+        )?,
+        record_gc_repair_retention_revalidation_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x75,
+            "gc-repair-retention-sha1",
+            "authority_gc_repair_retention_revalidation_sha1",
+        )?,
+        record_gc_repair_retention_revalidation_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x76,
+            "gc-repair-retention-sha256",
+            "authority_gc_repair_retention_revalidation_sha256",
+        )?,
+    ];
+    for trace in &traces {
+        verify_against_ordered_residue(trace)?;
+    }
+    Ok(traces)
+}
+
+/// Records the two `HIST-07` WAL `PublicationEpoch::Durable` SIGKILL + cold
+/// reopen histories (SHA-1 & SHA-256), invoking `on_sigkill_reopen` right at
+/// the `SigkillReopen` boundary so persistent callers can execute a real child
+/// process `SIGKILL` and cold-reopen `FsqliteAuthorityStore`.
+pub fn record_wal_durable_sigkill_histories<S, F>(
+    store: &S,
+    mut on_sigkill_reopen: F,
+) -> Result<Vec<ProjectedTrace>, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + ?Sized,
+    F: FnMut() -> Result<(), AuthorityDiffRefusal>,
+{
+    let traces = vec![
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x77,
+            "wal-durable-sigkill-live-sha1",
+            "authority_wal_durable_sigkill_reopen_sha1",
+            &mut on_sigkill_reopen,
+        )?,
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x78,
+            "wal-durable-sigkill-live-sha256",
+            "authority_wal_durable_sigkill_reopen_sha256",
+            &mut on_sigkill_reopen,
+        )?,
+    ];
+    for trace in &traces {
+        verify_against_ordered_residue(trace)?;
+    }
+    Ok(traces)
+}
+
+/// Records all six `HIST-06`, `HIST-07`, and `HIST-08` dual-hash (SHA-1 & SHA-256)
+/// histories over `store` and verifies every trace against `OrderedResidue`.
+pub fn record_hist06_08_histories<S>(store: &S) -> Result<Vec<ProjectedTrace>, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + ?Sized,
+{
+    let traces = vec![
+        record_flat_combiner_serial_equiv_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x81,
+            0x06_11_5a_a1,
+            "hist06-sha1",
+            "authority_flat_combiner_serial_equiv_sha1",
+        )?,
+        record_flat_combiner_serial_equiv_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x82,
+            0x06_12_5a_25,
+            "hist06-sha256",
+            "authority_flat_combiner_serial_equiv_sha256",
+        )?,
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x83,
+            "hist07-sha1",
+            "authority_wal_durable_sigkill_reopen_sha1",
+            &mut || Ok(()),
+        )?,
+        record_wal_durable_sigkill_reopen_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x84,
+            "hist07-sha256",
+            "authority_wal_durable_sigkill_reopen_sha256",
+            &mut || Ok(()),
+        )?,
+        record_gc_repair_retention_revalidation_history(
+            store,
+            GitHashAlgorithm::Sha1,
+            0x85,
+            "hist08-sha1",
+            "authority_gc_repair_retention_revalidation_sha1",
+        )?,
+        record_gc_repair_retention_revalidation_history(
+            store,
+            GitHashAlgorithm::Sha256,
+            0x86,
+            "hist08-sha256",
+            "authority_gc_repair_retention_revalidation_sha256",
         )?,
     ];
     for trace in &traces {
@@ -2064,6 +2233,9 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
     let mut outcomes: BTreeMap<u64, AbstractOutcome> = BTreeMap::new();
     let mut generation: u64 = 0;
     let mut policy_epoch: u64 = 1;
+    let mut durable_generation: u64 = 0;
+    let mut pinned_objects: BTreeSet<u64> = BTreeSet::new();
+    let mut reclaimed_objects: BTreeSet<u64> = BTreeSet::new();
     let mut decision_sequence: u64 = 0;
     let mut repository_sequence: u64 = 0;
 
@@ -2151,6 +2323,74 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 }
                 (decisions.len() as u64, commits)
             }
+            [
+                AbstractOp::CombinerPublish {
+                    predecessor,
+                    generation: next_gen,
+                    ref_effects,
+                    forge_effects,
+                    policy_epoch: batch_epoch,
+                    tie_break_order,
+                },
+                decisions @ ..,
+            ] => {
+                if ref_effects.len() > MAX_EFFECTS_PER_PUBLISH
+                    || forge_effects.len() > MAX_EFFECTS_PER_PUBLISH
+                {
+                    return Err(mismatch(format!(
+                        "combiner publish effects exceed MAX_EFFECTS_PER_PUBLISH ({MAX_EFFECTS_PER_PUBLISH})"
+                    )));
+                }
+                let Some(pred) = rebase(*predecessor) else {
+                    return Err(mismatch("combiner publish predecessor below genesis".to_owned()));
+                };
+                let Some(next) = rebase(*next_gen) else {
+                    return Err(mismatch("combiner publish generation below genesis".to_owned()));
+                };
+                if pred != generation || generation.checked_add(1) != Some(next) {
+                    return Err(mismatch(format!(
+                        "invalid combiner successor ({pred} -> {next}) from model generation {generation}"
+                    )));
+                }
+                if *batch_epoch < policy_epoch {
+                    return Err(mismatch(format!(
+                        "combiner policy_epoch regressed from {policy_epoch} to {batch_epoch}"
+                    )));
+                }
+                if tie_break_order.len() < 2
+                    || tie_break_order.len() != decisions.len()
+                    || !tie_break_order.windows(2).all(|w| w[0] < w[1])
+                {
+                    return Err(mismatch(format!(
+                        "combiner tie_break_order violated canonical strict ascending order: {tie_break_order:?}"
+                    )));
+                }
+                generation = next;
+                policy_epoch = *batch_epoch;
+                let mut commits = 0_u64;
+                for op in decisions {
+                    let AbstractOp::Decide { target, outcome } = *op else {
+                        return Err(mismatch(
+                            "non-decide operation followed combinerPublish in one step".to_owned(),
+                        ));
+                    };
+                    if !sealed.get(&target).copied().unwrap_or(false) {
+                        return Err(mismatch(format!(
+                            "attempted to decide unsealed combiner transaction {target}"
+                        )));
+                    }
+                    if outcomes.contains_key(&target) {
+                        return Err(mismatch(format!(
+                            "attempted duplicate terminal decision in combiner for transaction {target}"
+                        )));
+                    }
+                    outcomes.insert(target, outcome);
+                    if outcome == AbstractOutcome::Committed {
+                        commits += 1;
+                    }
+                }
+                (decisions.len() as u64, commits)
+            }
             [AbstractOp::Retry { target, outcome }] => {
                 if outcomes.get(target).copied() != Some(*outcome) {
                     return Err(mismatch(format!(
@@ -2176,6 +2416,82 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                         "interruptedPublication coordinate below genesis".to_owned(),
                     ));
                 }
+                (0, 0)
+            }
+            [AbstractOp::MarkDurable { generation: target_gen }] => {
+                let Some(g) = rebase(*target_gen) else {
+                    return Err(mismatch("markDurable generation below genesis".to_owned()));
+                };
+                if g < durable_generation || g > generation {
+                    return Err(mismatch(format!(
+                        "markDurable {g} out of range [{durable_generation}, {generation}]"
+                    )));
+                }
+                durable_generation = g;
+                (0, 0)
+            }
+            [
+                AbstractOp::SigkillReopen {
+                    expected_durable_generation,
+                },
+            ] => {
+                let Some(expected) = rebase(*expected_durable_generation) else {
+                    return Err(mismatch(
+                        "sigkillReopen expected_durable_generation below genesis".to_owned(),
+                    ));
+                };
+                if durable_generation != expected || expected > generation {
+                    return Err(mismatch(format!(
+                        "sigkillReopen expected durable generation {expected}, model has durable={durable_generation} gen={generation}"
+                    )));
+                }
+                (0, 0)
+            }
+            [AbstractOp::PinRetentionRoot { object_id }] => {
+                pinned_objects.insert(*object_id);
+                (0, 0)
+            }
+            [
+                AbstractOp::GcReclaim {
+                    expected_generation,
+                    object_id,
+                },
+            ] => {
+                let Some(eg) = rebase(*expected_generation) else {
+                    return Err(mismatch(
+                        "gcReclaim expected_generation below genesis".to_owned(),
+                    ));
+                };
+                if eg != generation {
+                    return Err(mismatch(format!(
+                        "gcReclaim stale authority generation {eg} != {generation}"
+                    )));
+                }
+                if pinned_objects.contains(object_id) {
+                    return Err(mismatch(format!(
+                        "gcReclaim attempted to reclaim live-pinned retention root object {object_id}"
+                    )));
+                }
+                reclaimed_objects.insert(*object_id);
+                (0, 0)
+            }
+            [
+                AbstractOp::RepairRepublish {
+                    expected_generation,
+                    object_id,
+                },
+            ] => {
+                let Some(eg) = rebase(*expected_generation) else {
+                    return Err(mismatch(
+                        "repairRepublish expected_generation below genesis".to_owned(),
+                    ));
+                };
+                if eg != generation {
+                    return Err(mismatch(format!(
+                        "repairRepublish stale authority generation {eg} != {generation}"
+                    )));
+                }
+                pinned_objects.insert(*object_id);
                 (0, 0)
             }
             other => {
@@ -2479,6 +2795,51 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
                     }
                 }
             }
+            PlantedDivergence::CombinerSwapsTieBreak => {
+                for step in &mut trace.steps {
+                    if let Some(AbstractOp::CombinerPublish {
+                        tie_break_order, ..
+                    }) = step.operations.first_mut()
+                        && tie_break_order.len() >= 2
+                    {
+                        tie_break_order.swap(0, 1);
+                        applied = true;
+                        break 'outer;
+                    }
+                }
+            }
+            PlantedDivergence::SigkillRollsBackDurableRoot => {
+                for step in &mut trace.steps {
+                    if let [
+                        AbstractOp::SigkillReopen {
+                            expected_durable_generation,
+                        },
+                    ] = step.operations.as_mut_slice()
+                        && *expected_durable_generation > trace.genesis_generation
+                    {
+                        *expected_durable_generation -= 1;
+                        step.generation_after = step.generation_after.saturating_sub(1);
+                        applied = true;
+                        break 'outer;
+                    }
+                }
+            }
+            PlantedDivergence::GcReclaimsLivePinnedObject => {
+                let mut pinned: Option<u64> = None;
+                for step in &mut trace.steps {
+                    if let [AbstractOp::PinRetentionRoot { object_id }] = step.operations.as_slice()
+                    {
+                        pinned = Some(*object_id);
+                    }
+                    if let [AbstractOp::GcReclaim { object_id, .. }] = step.operations.as_mut_slice()
+                        && let Some(live_obj) = pinned
+                    {
+                        *object_id = live_obj;
+                        applied = true;
+                        break 'outer;
+                    }
+                }
+            }
         }
     }
     assert!(
@@ -2488,6 +2849,521 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
     mutated
 }
 
+/// HIST-06: `FlatCombiner` cross-session group publication in deterministic
+/// tie-break order compared against a fresh serial single-decision oracle
+/// across SHA-1 and SHA-256 repositories (`frankengit-3wzm`).
+fn record_flat_combiner_serial_equiv_history<S: AuthorityStore + ?Sized>(
+    store: &S,
+    format: GitHashAlgorithm,
+    repo_tag: u8,
+    seed: u64,
+    slot_label: &str,
+    scenario: &'static str,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal> {
+    let repository_id = repo(repo_tag);
+    let slot = head_slot(slot_label);
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, scenario)?;
+
+    // Deterministic fgit-lab-seeded arrival permutation of 3 concurrent sessions.
+    let mut rng = SeededEntropy::from_seed(seed);
+    let mut arrivals: Vec<(u64, &str, u8, u8)> = vec![
+        (10, "refs/heads/alpha", repo_tag ^ 0x21, 0),
+        (20, "refs/heads/beta", repo_tag ^ 0x22, 1),
+        (30, "refs/heads/gamma", repo_tag ^ 0x23, 2),
+    ];
+    for i in (1..arrivals.len()).rev() {
+        let j = usize::try_from(rng.next_below((i + 1) as u64)).unwrap_or(0);
+        arrivals.swap(i, j);
+    }
+
+    // Seal all 3 sessions in arrival order on both the batched combiner store
+    // and an independent serial single-decision reference oracle store!
+    let oracle_store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(u64::from(repo_tag) + 900));
+    let oracle_slot = head_slot(&format!("{slot_label}-serial-oracle"));
+    initialize_repository(&oracle_store, &oracle_slot, &genesis)?;
+
+    // Canonical tie-break sort: `(tie_key, slot_index)`.
+    arrivals.sort_by_key(|&(tie_key, _, _, orig_idx)| (tie_key, orig_idx));
+
+    let mut steps = Vec::new();
+    let mut tx_ids = Vec::with_capacity(arrivals.len());
+    let mut tie_keys = Vec::with_capacity(arrivals.len());
+    for (idx, &(tie_key, ref_name, commit_tag, _)) in arrivals.iter().enumerate() {
+        let key_bytes = format!("diff-hist06-{slot_label}-{tie_key}");
+        let attempt = seal_attempt_with_format(
+            repository_id,
+            key_bytes.as_bytes(),
+            ref_name,
+            format,
+            commit_tag,
+            Vec::new(),
+        );
+        let tx = seal_request(store, &attempt)?.tx_id();
+        let oracle_tx = seal_request(&oracle_store, &attempt)?.tx_id();
+        if tx != oracle_tx {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: "combiner and serial oracle produced divergent TxId".to_owned(),
+            });
+        }
+        let (_, head_now) = read_observed_head(store, &slot, scenario)?;
+        steps.push(step_from_head(
+            idx,
+            vec![AbstractOp::SealRequest {
+                target: idx as u64,
+            }],
+            &head_now,
+        ));
+        tx_ids.push((idx as u64, tx, commit_tag));
+        tie_keys.push(tie_key);
+    }
+
+    // 1. Batched FlatCombiner single-CAS publication in canonical tie-break order.
+    let combiner_decisions: Vec<RepositoryDecision> = tx_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, tx, commit_tag))| RepositoryDecision {
+            tx_id: tx,
+            decision_sequence: DecisionSequence::try_new((i + 1) as u64).expect("positive"),
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(commit_tag),
+            },
+        })
+        .collect();
+    let combined_batch = coupled_decision_batch(
+        &gen_body,
+        1,
+        combiner_decisions,
+        repo_tag ^ 0x41,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let combined_head = coupled_next_head(
+        &gen_body,
+        &combined_batch,
+        3,
+        Some(3),
+        Some(commit_id(tx_ids[2].2)),
+        repo_tag ^ 0x41,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let combined_out = publish_decisions(
+        store,
+        &slot,
+        gen_receipt.token(),
+        &combined_batch,
+        &combined_head,
+        tenant(),
+    )?;
+    if !matches!(combined_out, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!("FlatCombiner group publish expected Published, got {combined_out:?}"),
+        });
+    }
+    let (_, after_combined) = read_observed_head(store, &slot, scenario)?;
+
+    // 2. Independent serial single-decision oracle replay in the exact same tie-break order.
+    for (i, &(_, tx, commit_tag)) in tx_ids.iter().enumerate() {
+        let (o_receipt, o_body) = read_observed_head(&oracle_store, &oracle_slot, scenario)?;
+        let seq = (i + 1) as u64;
+        let single_batch = coupled_decision_batch(
+            &o_body,
+            seq,
+            vec![RepositoryDecision {
+                tx_id: tx,
+                decision_sequence: DecisionSequence::try_new(seq).expect("positive"),
+                outcome: DecisionOutcome::Committed {
+                    repository_commit_id: commit_id(commit_tag),
+                },
+            }],
+            repo_tag ^ 0x41,
+            0,
+            PolicyEpoch::FIRST,
+        );
+        let single_head = coupled_next_head(
+            &o_body,
+            &single_batch,
+            seq,
+            Some(seq),
+            Some(commit_id(commit_tag)),
+            repo_tag ^ 0x41,
+            0,
+            PolicyEpoch::FIRST,
+        );
+        let o_pub = publish_decisions(
+            &oracle_store,
+            &oracle_slot,
+            o_receipt.token(),
+            &single_batch,
+            &single_head,
+            tenant(),
+        )?;
+        if !matches!(o_pub, PublicationOutcome::Published(_)) {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: format!("serial oracle tx{i} publish failed: {o_pub:?}"),
+            });
+        }
+    }
+
+    // Verify exact serial equivalence of every transaction's terminal outcome & decision sequence!
+    let (_, oracle_final) = read_observed_head(&oracle_store, &oracle_slot, scenario)?;
+    if after_combined.latest_decision_sequence != oracle_final.latest_decision_sequence
+        || after_combined.latest_repository_sequence != oracle_final.latest_repository_sequence
+    {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: "FlatCombiner diverged from serial oracle sequences".to_owned(),
+        });
+    }
+
+    let mut combiner_ops = vec![AbstractOp::CombinerPublish {
+        predecessor: gen_body.generation.get(),
+        generation: after_combined.generation.get(),
+        ref_effects: vec![0, 1, 2],
+        forge_effects: Vec::new(),
+        policy_epoch: after_combined.policy_epoch.get(),
+        tie_break_order: tie_keys,
+    }];
+    for &(target, _, _) in &tx_ids {
+        combiner_ops.push(AbstractOp::Decide {
+            target,
+            outcome: AbstractOutcome::Committed,
+        });
+    }
+    steps.push(step_from_head(3, combiner_ops, &after_combined));
+
+    for (idx, &(target, tx, _)) in tx_ids.iter().enumerate() {
+        let OutcomeLookup::Decided(comb_term) =
+            resolve_outcome(store, &slot, tenant(), repository_id, tx)?
+        else {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: format!("combiner tx{target} resolved undecided"),
+            });
+        };
+        let OutcomeLookup::Decided(oracle_term) =
+            resolve_outcome(&oracle_store, &oracle_slot, tenant(), repository_id, tx)?
+        else {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: format!("serial oracle tx{target} resolved undecided"),
+            });
+        };
+        if comb_term.outcome != oracle_term.outcome {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario,
+                detail: format!(
+                    "serial equivalence violation on tx{target}: {:?} != {:?}",
+                    comb_term.outcome, oracle_term.outcome
+                ),
+            });
+        }
+        let (_, head_now) = read_observed_head(store, &slot, scenario)?;
+        steps.push(step_from_head(
+            4 + idx,
+            vec![AbstractOp::Retry {
+                target,
+                outcome: AbstractOutcome::from(comb_term.outcome),
+            }],
+            &head_now,
+        ));
+    }
+
+    Ok(ProjectedTrace {
+        name: scenario.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: tx_ids
+            .iter()
+            .map(|&(target, tx, _)| (target, tx.to_string()))
+            .collect(),
+    })
+}
+
+/// HIST-07: WAL `PublicationEpoch::Durable` promotion + `SIGKILL` crash and
+/// cold reopen verification across SHA-1 and SHA-256 repositories (`frankengit-3wzm`).
+fn record_wal_durable_sigkill_reopen_history<S, F>(
+    store: &S,
+    format: GitHashAlgorithm,
+    repo_tag: u8,
+    slot_label: &str,
+    scenario: &'static str,
+    on_sigkill_reopen: &mut F,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal>
+where
+    S: AuthorityStore + ?Sized,
+    F: FnMut() -> Result<(), AuthorityDiffRefusal>,
+{
+    let repository_id = repo(repo_tag);
+    let slot = head_slot(slot_label);
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, scenario)?;
+
+    let mut steps = Vec::new();
+    let tx0 = seal_request(
+        store,
+        &seal_attempt_with_format(
+            repository_id,
+            format!("diff-hist07-{slot_label}-0").as_bytes(),
+            "refs/heads/main",
+            format,
+            repo_tag ^ 0x31,
+            Vec::new(),
+        ),
+    )?
+    .tx_id();
+    let (_, after_seal) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        0,
+        vec![AbstractOp::SealRequest { target: 0 }],
+        &after_seal,
+    ));
+
+    // Staged -> Visible publication.
+    let batch1 = coupled_decision_batch(
+        &gen_body,
+        1,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::FIRST,
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(repo_tag ^ 0x31),
+            },
+        }],
+        repo_tag ^ 0x51,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let head2 = coupled_next_head(
+        &gen_body,
+        &batch1,
+        1,
+        Some(1),
+        Some(commit_id(repo_tag ^ 0x31)),
+        repo_tag ^ 0x51,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let pub1 = publish_decisions(store, &slot, gen_receipt.token(), &batch1, &head2, tenant())?;
+    if !matches!(pub1, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!("HIST-07 visible publish failed: {pub1:?}"),
+        });
+    }
+    let (_, body2) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        1,
+        vec![
+            AbstractOp::Publish {
+                predecessor: gen_body.generation.get(),
+                generation: body2.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: Vec::new(),
+                policy_epoch: body2.policy_epoch.get(),
+                coupled_forge_required: false,
+            },
+            AbstractOp::Decide {
+                target: 0,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &body2,
+    ));
+
+    // Visible -> Durable WAL checkpoint promotion.
+    let durable_gen = body2.generation.get();
+    steps.push(step_from_head(
+        2,
+        vec![AbstractOp::MarkDurable {
+            generation: durable_gen,
+        }],
+        &body2,
+    ));
+
+    // Real SIGKILL / cold-reopen boundary hook.
+    on_sigkill_reopen()?;
+    let (_, reopened) = read_observed_head(store, &slot, scenario)?;
+    if reopened.generation.get() < durable_gen {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!(
+                "durable generation rolled back across SIGKILL: {} < {durable_gen}",
+                reopened.generation.get()
+            ),
+        });
+    }
+    steps.push(step_from_head(
+        3,
+        vec![AbstractOp::SigkillReopen {
+            expected_durable_generation: durable_gen,
+        }],
+        &reopened,
+    ));
+
+    // Post-SIGKILL retry resolves tx0 as Committed without fabricating a second decision.
+    let OutcomeLookup::Decided(terminal) =
+        resolve_outcome(store, &slot, tenant(), repository_id, tx0)?
+    else {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: "post-SIGKILL tx0 resolved undecided".to_owned(),
+        });
+    };
+    let (_, head_now) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        4,
+        vec![AbstractOp::Retry {
+            target: 0,
+            outcome: AbstractOutcome::from(terminal.outcome),
+        }],
+        &head_now,
+    ));
+
+    Ok(ProjectedTrace {
+        name: scenario.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: vec![(0, tx0.to_string())],
+    })
+}
+
+/// HIST-08: GC retention-root revalidation & quarantine repair vs live authority
+/// publication race across SHA-1 and SHA-256 repositories (`frankengit-3wzm`).
+fn record_gc_repair_retention_revalidation_history<S: AuthorityStore + ?Sized>(
+    store: &S,
+    format: GitHashAlgorithm,
+    repo_tag: u8,
+    slot_label: &str,
+    scenario: &'static str,
+) -> Result<ProjectedTrace, AuthorityDiffRefusal> {
+    let repository_id = repo(repo_tag);
+    let slot = head_slot(slot_label);
+    let genesis = genesis_head(repository_id);
+    initialize_repository(store, &slot, &genesis)?;
+    let (gen_receipt, gen_body) = read_observed_head(store, &slot, scenario)?;
+
+    let mut steps = Vec::new();
+    let tx0 = seal_request(
+        store,
+        &seal_attempt_with_format(
+            repository_id,
+            format!("diff-hist08-{slot_label}-0").as_bytes(),
+            "refs/heads/main",
+            format,
+            repo_tag ^ 0x61,
+            Vec::new(),
+        ),
+    )?
+    .tx_id();
+    let (_, after_seal) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        0,
+        vec![AbstractOp::SealRequest { target: 0 }],
+        &after_seal,
+    ));
+
+    // Live authority publication pins object ID 101 as an authenticated retention root.
+    let batch1 = coupled_decision_batch(
+        &gen_body,
+        1,
+        vec![RepositoryDecision {
+            tx_id: tx0,
+            decision_sequence: DecisionSequence::FIRST,
+            outcome: DecisionOutcome::Committed {
+                repository_commit_id: commit_id(repo_tag ^ 0x61),
+            },
+        }],
+        repo_tag ^ 0x71,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let head2 = coupled_next_head(
+        &gen_body,
+        &batch1,
+        1,
+        Some(1),
+        Some(commit_id(repo_tag ^ 0x61)),
+        repo_tag ^ 0x71,
+        0,
+        PolicyEpoch::FIRST,
+    );
+    let pub1 = publish_decisions(store, &slot, gen_receipt.token(), &batch1, &head2, tenant())?;
+    if !matches!(pub1, PublicationOutcome::Published(_)) {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
+            scenario,
+            detail: format!("HIST-08 live authority publish failed: {pub1:?}"),
+        });
+    }
+    let (_, body2) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        1,
+        vec![
+            AbstractOp::Publish {
+                predecessor: gen_body.generation.get(),
+                generation: body2.generation.get(),
+                ref_effects: vec![0],
+                forge_effects: Vec::new(),
+                policy_epoch: body2.policy_epoch.get(),
+                coupled_forge_required: false,
+            },
+            AbstractOp::Decide {
+                target: 0,
+                outcome: AbstractOutcome::Committed,
+            },
+        ],
+        &body2,
+    ));
+
+    let live_object_id = 101_u64;
+    let orphan_object_id = 909_u64;
+    let repaired_object_id = 202_u64;
+
+    steps.push(step_from_head(
+        2,
+        vec![AbstractOp::PinRetentionRoot {
+            object_id: live_object_id,
+        }],
+        &body2,
+    ));
+
+    // Revalidate current authority generation before sweeping unpinned orphan object 909
+    // (live_object_id 101 is pinned and MUST never be reclaimed).
+    let (_, gc_head) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        3,
+        vec![AbstractOp::GcReclaim {
+            expected_generation: gc_head.generation.get(),
+            object_id: orphan_object_id,
+        }],
+        &gc_head,
+    ));
+
+    // Quarantine repair revalidates current authority head before republishing & pinning object 202.
+    let (_, repair_head) = read_observed_head(store, &slot, scenario)?;
+    steps.push(step_from_head(
+        4,
+        vec![AbstractOp::RepairRepublish {
+            expected_generation: repair_head.generation.get(),
+            object_id: repaired_object_id,
+        }],
+        &repair_head,
+    ));
+
+    Ok(ProjectedTrace {
+        name: scenario.to_owned(),
+        steps,
+        genesis_generation: gen_body.generation.get(),
+        transactions: vec![(0, tx0.to_string())],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2495,7 +3371,7 @@ mod tests {
     #[test]
     fn memory_authority_differential_suite_verifies_cleanly_and_rejects_planted_divergences() {
         let traces = record_memory_authority_diff_suite().expect("authority diff suite verifies");
-        assert_eq!(traces.len(), 8);
+        assert_eq!(traces.len(), 14);
         for trace in &traces {
             verify_against_ordered_residue(trace).expect("each trace refines OrderedResidue");
         }

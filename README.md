@@ -2244,6 +2244,7 @@ artifact no longer matches its exact digest.
 | CLM-005 | CLAIM-002 | verified | fg041-lean-theorems:unsealed_decision_is_not_fabricated,crash_retry_does_not_lose_or_fabricate_decision | machine-checked-within-the-contained-lean-model-under-three-named-boundary-assumptions-only |
 | CLM-006 | CLAIM-006 | implemented | fg036c-multicell-read-admission-storage-and-capacity-benchmark | reproducible-benchmark-over-one-named-single-host-configuration-only-with-exact-counts-for-storage-and-admission-and-noise-floor-gated-timings |
 | CLM-007 | CLAIM-003 | verified | Git OID equality and argument types in eight compiler checks | At 8c71b850 four matching cases compiled and four crossed cases returned E0308. |
+| CLM-008 | CLAIM-002 | verified | fg041-lean-theorems:deterministic_tie_break_preserves_serial_equivalence,durable_epoch_survives_process_crash,retention_revalidation_forbids_live_object_reclaim | machine-checked-within-the-contained-lean-model-under-three-named-boundary-assumptions-only |
 <!-- franken-claims-status:end -->
 
 The initial local commands are:

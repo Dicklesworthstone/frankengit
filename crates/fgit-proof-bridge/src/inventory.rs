@@ -140,33 +140,33 @@ pub const COVERAGE_CATALOG: &[HistoryCoverageClass] = &[
     },
     HistoryCoverageClass {
         id: "HIST-06",
-        name: "Cross-session flat combiner and multi-transaction group publication under head contention",
-        disposition: CoverageDisposition::PlannedDifferential,
-        planned_owner_beads: &["frankengit-3wzm"],
-        lean_theorem: "terminal_outcome_is_unique, accepted_publish_is_continuous + new deterministic_tie_break_preserves_serial_equivalence theorem",
-        rust_path: "crates/fgit-txn/src/combiner/mod.rs + crates/fgit-txn/src/lanes/mod.rs",
-        gate: "Planned (frankengit-3wzm): randomized differential equivalence vs serial single-decision oracle once flat combiner is wired in production admission",
-        non_claim: "Multi-session combiner is not yet wired into production admission (single-writer gate baseline recorded in NEG-040).",
+        name: "Cross-session flat combiner and multi-transaction group publication in canonical tie-break order (SHA-1 & SHA-256)",
+        disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
+        lean_theorem: "deterministic_tie_break_preserves_serial_equivalence, terminal_outcome_is_unique, accepted_publish_is_continuous",
+        rust_path: "crates/fgit-proof-bridge/src/authority_diff.rs::record_flat_combiner_serial_equiv_history + crates/fgit-txn/src/combiner/mod.rs",
+        gate: "fgit-proof-bridge-gen authority-diff (SHA-1 & SHA-256 fgit-lab-seeded combiner vs serial oracle) -> Lean Refinement.lean + crates/fgit-proof-bridge/tests/hist06_08_projection.rs (with planted combiner-swaps-tie-break control)",
+        non_claim: "Bounded differential equivalence over finite seeded multi-transaction batches in SHA-1/SHA-256; does not prove universal production combiner refinement.",
     },
     HistoryCoverageClass {
         id: "HIST-07",
-        name: "WAL checkpoint durability (PublicationEpoch::Durable) and power-loss / SIGKILL crash recovery",
-        disposition: CoverageDisposition::PlannedDischarge,
-        planned_owner_beads: &["frankengit-3wzm"],
-        lean_theorem: "New durable_epoch_survives_process_crash theorem (discharging publication_epochs_preserve_authenticated_head beyond Staged/Visible)",
-        rust_path: "crates/fgit-authority-fsqlite/src/lib.rs + crates/fgit-authority-fsqlite/tests/publication_epochs.rs",
-        gate: "Planned (frankengit-3wzm): empirical publication_epochs.rs witnesses Staged->Visible only; WAL durability remains outside OrderedResidue.lean",
-        non_claim: "OrderedResidue.lean models Visible authority-head transitions only and makes zero claim about OS/fsync durability.",
+        name: "WAL checkpoint durability (PublicationEpoch::Staged->Visible->Durable) and SIGKILL crash recovery (SHA-1 & SHA-256)",
+        disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
+        lean_theorem: "durable_epoch_survives_process_crash, durable_generation_is_monotone, head_chain_is_continuous_and_monotone",
+        rust_path: "crates/fgit-proof-bridge/src/authority_diff.rs::record_wal_durable_sigkill_reopen_history + crates/fgit-authority-fsqlite/tests/lean_differential.rs",
+        gate: "fgit-proof-bridge-gen authority-diff (Op.markDurable + Op.sigkillReopen) -> Lean Refinement.lean + real child-process SIGKILL + cold reopen in lean_differential.rs (with planted sigkill-rolls-back-durable-root control)",
+        non_claim: "Bounded differential check over finite Staged->Visible->Durable + child-SIGKILL traces; does not prove hardware power-loss or filesystem barrier durability.",
     },
     HistoryCoverageClass {
         id: "HIST-08",
-        name: "GC root revalidation and quarantine repair racing with live authority publication",
-        disposition: CoverageDisposition::PlannedDischarge,
-        planned_owner_beads: &["frankengit-3wzm"],
-        lean_theorem: "New retention_revalidation_forbids_live_object_reclaim theorem",
-        rust_path: "crates/fgit-node/src/storage_maintenance/gc.rs + crates/fgit-repair/src/lib.rs",
-        gate: "Planned (frankengit-3wzm): empirical crates/fgit-node/tests/storage_maintenance.rs concurrent-push race and RaptorQ stale-authority refusal tests",
-        non_claim: "Object-fabric retention and RaptorQ repair live outside the ordered-residue state machine.",
+        name: "GC retention-root revalidation and quarantine repair racing with live authority publication (SHA-1 & SHA-256)",
+        disposition: CoverageDisposition::ClosedDifferentially,
+        planned_owner_beads: &[],
+        lean_theorem: "retention_revalidation_forbids_live_object_reclaim, gc_stale_generation_cannot_reclaim, accepted_publish_is_continuous",
+        rust_path: "crates/fgit-proof-bridge/src/authority_diff.rs::record_gc_repair_retention_revalidation_history + crates/fgit-node/src/storage_maintenance/gc.rs + crates/fgit-repair/src/lib.rs",
+        gate: "fgit-proof-bridge-gen authority-diff (Op.pinRetentionRoot + Op.gcReclaim + Op.repairRepublish) -> Lean Refinement.lean + crates/fgit-proof-bridge/tests/hist06_08_projection.rs (with planted gc-reclaims-live-pinned-object control)",
+        non_claim: "Bounded differential check over finite pinned-root vs unpinned-orphan GC and authority-revalidated repair traces; does not prove full storage-fabric liveness.",
     },
     HistoryCoverageClass {
         id: "HIST-09",
@@ -250,6 +250,11 @@ impl OperationCensus {
                             ref_effects,
                             forge_effects,
                             ..
+                        }
+                        | AbstractOp::CombinerPublish {
+                            ref_effects,
+                            forge_effects,
+                            ..
                         } => {
                             census.publishes += 1;
                             if !ref_effects.is_empty() {
@@ -262,6 +267,13 @@ impl OperationCensus {
                         AbstractOp::InterruptedPublication { .. } => {
                             census.interrupted_publications += 1;
                         }
+                        AbstractOp::SigkillReopen { .. } => {
+                            census.crashes += 1;
+                        }
+                        AbstractOp::MarkDurable { .. }
+                        | AbstractOp::PinRetentionRoot { .. }
+                        | AbstractOp::GcReclaim { .. }
+                        | AbstractOp::RepairRepublish { .. } => {}
                     }
                 }
             }
@@ -460,8 +472,42 @@ pub fn check_inventory_with_beads(
     rendered: &str,
     beads_jsonl_path: &Path,
 ) -> Result<usize, BridgeRefusal> {
+    check_inventory_with_beads_and_planted_owner(directory, rendered, beads_jsonl_path, None)
+}
+
+/// Variant of [`check_inventory_with_beads`] that optionally injects one
+/// synthetic `planned-differential` row citing `planted_owner` so proof-lane
+/// negative tests can mechanically exercise [`BridgeRefusal::OrphanOwnerBeads`]
+/// even when every finite catalog class (`HIST-01..08`) has been discharged.
+pub fn check_inventory_with_beads_and_planted_owner(
+    directory: &Path,
+    rendered: &str,
+    beads_jsonl_path: &Path,
+    planted_owner: Option<&str>,
+) -> Result<usize, BridgeRefusal> {
     let bytes = check_inventory(directory, rendered)?;
-    let violations = check_planned_owner_beads(COVERAGE_CATALOG, beads_jsonl_path)?;
+    let mut violations = check_planned_owner_beads(COVERAGE_CATALOG, beads_jsonl_path)?;
+    if let Some(owner_id) = planted_owner {
+        let statuses = load_beads_statuses(beads_jsonl_path)?;
+        match statuses.get(owner_id).map(String::as_str) {
+            None => violations.push(OrphanBeadCitation {
+                history_id: "HIST-PLANTED-ORPHAN".to_owned(),
+                bead_id: owner_id.to_owned(),
+                observed_status: "missing".to_owned(),
+            }),
+            Some("closed") => violations.push(OrphanBeadCitation {
+                history_id: "HIST-PLANTED-ORPHAN".to_owned(),
+                bead_id: owner_id.to_owned(),
+                observed_status: "closed".to_owned(),
+            }),
+            Some("tombstone") => violations.push(OrphanBeadCitation {
+                history_id: "HIST-PLANTED-ORPHAN".to_owned(),
+                bead_id: owner_id.to_owned(),
+                observed_status: "tombstone".to_owned(),
+            }),
+            Some(_) => {}
+        }
+    }
     if !violations.is_empty() {
         return Err(BridgeRefusal::OrphanOwnerBeads {
             beads_path: beads_jsonl_path.to_path_buf(),

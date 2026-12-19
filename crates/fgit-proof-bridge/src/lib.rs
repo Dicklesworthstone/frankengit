@@ -49,10 +49,20 @@ pub mod inventory;
 pub mod ldfi_export;
 pub mod project;
 
+/// Schema version emitted by `fgit-proof-bridge-gen capabilities` and checked
+/// fail-closed by `proofs/fg041/check.sh` to refuse stale prebuilt bridge binaries
+/// (`frankengit-3wzm`).
+pub const BRIDGE_CAPABILITY_SCHEMA: u32 = 3;
+
+/// Deterministic machine-readable capability stamp printed by
+/// `fgit-proof-bridge-gen capabilities`.
+pub const BRIDGE_CAPABILITIES_STAMP: &str = "fgit-proof-bridge-schema=3\nfeatures=check,generate,inventory,check-inventory,dpor,dpor-conflict,authority-diff,hist04,hist05,hist06,hist07,hist08,sha1,sha256\n";
+
 pub use authority_diff::{
     AuthorityDiffRefusal, ObservedAuthorityTransition, PlantedDivergence, plant_divergence,
     project_observed_head_chain, record_authority_histories, record_crash_lost_response_histories,
-    record_fault_injected_interrupted_publication, record_memory_authority_diff_suite,
+    record_fault_injected_interrupted_publication, record_hist06_08_histories,
+    record_memory_authority_diff_suite, record_wal_durable_sigkill_histories,
     verify_against_ordered_residue, verify_persisted_authority_histories,
 };
 pub use emit::{render, render_authority_diff};
@@ -60,7 +70,8 @@ pub use gate::{ARTIFACT, BridgeRefusal, check, first_difference, write};
 pub use inventory::{
     COVERAGE_CATALOG, CoverageDisposition, HistoryCoverageClass, INVENTORY_ARTIFACT,
     MAX_BEADS_JSONL_BYTES, OperationCensus, OrphanBeadCitation, check_inventory,
-    check_inventory_with_beads, check_planned_owner_beads, render_inventory, write_inventory,
+    check_inventory_with_beads, check_inventory_with_beads_and_planted_owner,
+    check_planned_owner_beads, render_inventory, write_inventory,
 };
 pub use ldfi_export::{
     project_ldfi_counterexample, project_ldfi_steps, render_ldfi_lean_vectors,

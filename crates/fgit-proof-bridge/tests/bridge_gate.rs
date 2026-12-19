@@ -171,6 +171,11 @@ fn the_projected_corpus_exercises_seals_publications_and_outcomes() {
                         ref_effects,
                         forge_effects,
                         ..
+                    }
+                    | AbstractOp::CombinerPublish {
+                        ref_effects,
+                        forge_effects,
+                        ..
                     } => {
                         publishes += 1;
                         if !ref_effects.is_empty() {
@@ -183,7 +188,13 @@ fn the_projected_corpus_exercises_seals_publications_and_outcomes() {
                     // A re-decide against an already-terminal transaction.
                     AbstractOp::Retry { .. } => retries += 1,
                     AbstractOp::InterruptedPublication { .. } => interrupted += 1,
-                    AbstractOp::Crash | AbstractOp::LostResponse => {}
+                    AbstractOp::Crash
+                    | AbstractOp::LostResponse
+                    | AbstractOp::MarkDurable { .. }
+                    | AbstractOp::SigkillReopen { .. }
+                    | AbstractOp::PinRetentionRoot { .. }
+                    | AbstractOp::GcReclaim { .. }
+                    | AbstractOp::RepairRepublish { .. } => {}
                 }
             }
         }
@@ -392,7 +403,7 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
     };
 
     let traces = record_memory_authority_diff_suite().expect("authority differential suite");
-    assert_eq!(traces.len(), 8);
+    assert_eq!(traces.len(), 14);
     for trace in &traces {
         verify_against_ordered_residue(trace).expect("authority trace must refine OrderedResidue");
     }
@@ -403,6 +414,12 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
     assert!(lean.contains("def trace_authority_cas_loser_retry_conflict_refusal"));
     assert!(lean.contains("def trace_authority_coupled_ref_forge_policy_sha1"));
     assert!(lean.contains("def trace_authority_coupled_ref_forge_policy_sha256"));
+    assert!(lean.contains("def trace_authority_flat_combiner_serial_equiv_sha1"));
+    assert!(lean.contains("def trace_authority_flat_combiner_serial_equiv_sha256"));
+    assert!(lean.contains("def trace_authority_wal_durable_sigkill_reopen_sha1"));
+    assert!(lean.contains("def trace_authority_wal_durable_sigkill_reopen_sha256"));
+    assert!(lean.contains("def trace_authority_gc_repair_retention_revalidation_sha1"));
+    assert!(lean.contains("def trace_authority_gc_repair_retention_revalidation_sha256"));
     assert!(lean.contains("def trace_authority_fault_injected_interrupted_publication"));
     assert!(lean.contains("def trace_authority_lost_response_commit_before_loss_crash_retry"));
     assert!(lean.contains("def trace_authority_lost_response_loss_before_commit_crash_retry"));
@@ -476,8 +493,8 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
 #[test]
 fn check_inventory_with_beads_passes_on_live_tracker_and_refuses_planted_closed_owner() {
     use fgit_proof_bridge::{
-        check_inventory_with_beads, record_memory_authority_diff_suite, render_inventory,
-        write_inventory,
+        check_inventory_with_beads, check_inventory_with_beads_and_planted_owner,
+        record_memory_authority_diff_suite, render_inventory, write_inventory,
     };
 
     let reference = project_corpus(&goldens()).expect("corpus projects");
@@ -498,14 +515,20 @@ fn check_inventory_with_beads_passes_on_live_tracker_and_refuses_planted_closed_
         "live .beads/issues.jsonl must satisfy every planned-* owner bead in COVERAGE_CATALOG"
     );
 
-    // Planted negative: mark frankengit-3wzm as closed in a private temp JSONL -> MUST fail closed.
+    // Planted negative: mark frankengit-3wzm as closed in a private temp JSONL and
+    // inject a planted planned owner citation -> MUST fail closed.
     let closed_beads = dir.join("planted_closed.jsonl");
     std::fs::write(
         &closed_beads,
         "{\"id\":\"frankengit-3wzm\",\"title\":\"closed copy\",\"status\":\"closed\"}\n",
     )
     .expect("write planted closed beads");
-    match check_inventory_with_beads(&dir, &rendered, &closed_beads) {
+    match check_inventory_with_beads_and_planted_owner(
+        &dir,
+        &rendered,
+        &closed_beads,
+        Some("frankengit-3wzm"),
+    ) {
         Err(BridgeRefusal::OrphanOwnerBeads { violations, .. }) => {
             assert!(
                 violations
@@ -521,7 +544,12 @@ fn check_inventory_with_beads_passes_on_live_tracker_and_refuses_planted_closed_
     let empty_beads = dir.join("planted_empty.jsonl");
     std::fs::write(&empty_beads, "").expect("write empty beads");
     assert!(matches!(
-        check_inventory_with_beads(&dir, &rendered, &empty_beads),
+        check_inventory_with_beads_and_planted_owner(
+            &dir,
+            &rendered,
+            &empty_beads,
+            Some("frankengit-3wzm"),
+        ),
         Err(BridgeRefusal::OrphanOwnerBeads { .. })
     ));
 

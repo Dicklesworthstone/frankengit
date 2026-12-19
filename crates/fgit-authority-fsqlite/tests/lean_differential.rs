@@ -31,8 +31,8 @@ use fgit_authority::{
 use fgit_authority_fsqlite::{EngineError, FsqliteAuthorityStore};
 use fgit_proof_bridge::{
     AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
-    record_crash_lost_response_histories, render_authority_diff, verify_against_ordered_residue,
-    verify_persisted_authority_histories,
+    record_crash_lost_response_histories, record_wal_durable_sigkill_histories,
+    render_authority_diff, verify_against_ordered_residue, verify_persisted_authority_histories,
 };
 use fgit_runtime::boot::{NodeRuntime, RuntimeProfile};
 use fgit_runtime::meter::BudgetClass;
@@ -545,14 +545,14 @@ fn fsqlite_authority_hist03_hist04_hist05_match_lean_model_and_reject_all_plante
         .build()
         .expect("deterministic runtime builds");
 
-    // 1. HIST-03 + HIST-05 (SHA-1 & SHA-256 coupled ref+forge+policy_epoch) over real file-backed SQLite.
-    let scratch = Scratch::new("fsqlite-lean-diff-hist03-05");
+    // 1. HIST-03 + HIST-05 + HIST-06 + HIST-07 + HIST-08 (SHA-1 & SHA-256) over real file-backed SQLite.
+    let scratch = Scratch::new("fsqlite-lean-diff-hist03-08");
     let persistent =
         BlockingFsqliteAuthority::open(&node, scratch.as_str(), StoreInstanceId::from_raw(41));
 
     let persistent_traces = record_authority_histories(&persistent)
         .expect("file-backed FsqliteAuthorityStore traces must refine OrderedResidue");
-    assert_eq!(persistent_traces.len(), 5);
+    assert_eq!(persistent_traces.len(), 11);
     persistent
         .close()
         .expect("FsqliteAuthorityStore closes cleanly");
@@ -609,7 +609,7 @@ fn fsqlite_authority_hist03_hist04_hist05_match_lean_model_and_reject_all_plante
         "HIST-04 traces must be byte-identical between file-backed FsqliteAuthorityStore and MemoryAuthorityStore"
     );
 
-    // 3. Combined suite across HIST-03 + HIST-04 + HIST-05: all 4 planted divergences MUST fail closed.
+    // 3. Combined suite across HIST-03..HIST-08: all 7 planted divergences MUST fail closed.
     let mut all_persistent = persistent_traces;
     all_persistent.extend(persistent_hist04);
     for kind in PlantedDivergence::ALL {
@@ -628,4 +628,113 @@ fn fsqlite_authority_hist03_hist04_hist05_match_lean_model_and_reject_all_plante
             AuthorityDiffRefusal::LeanOracleMismatch { .. }
         ));
     }
+}
+
+/// HIST-07 real child-process `SIGKILL` + cold reopen differential check over
+/// file-backed `FsqliteAuthorityStore` across SHA-1 & SHA-256 (`frankengit-3wzm`).
+#[test]
+fn hist07_real_child_sigkill_wal_durable_cold_reopen_refines_lean_model() {
+    if let Ok(db_path) = std::env::var("FGIT_HIST07_SIGKILL_CHILD_DB") {
+        // Child worker mode: open real FsqliteAuthorityStore, persist both SHA-1 & SHA-256
+        // HIST-07 durable heads, announce readiness, then pause to receive a real OS SIGKILL.
+        let node = RuntimeProfile::deterministic()
+            .build()
+            .expect("child runtime");
+        let store =
+            BlockingFsqliteAuthority::open(&node, &db_path, StoreInstanceId::from_raw(77));
+        let _ = record_wal_durable_sigkill_histories(&store, || Ok(()))
+            .expect("child publishes durable SHA-1 & SHA-256 heads");
+        println!("FGIT_HIST07_CHILD_DURABLE_READY");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // Wait for parent's SIGKILL (never clean-close!).
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
+    }
+
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let scratch = Scratch::new("fsqlite-hist07-real-sigkill");
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "hist07_real_child_sigkill_wal_durable_cold_reopen_refines_lean_model",
+            "--nocapture",
+        ])
+        .env("FGIT_HIST07_SIGKILL_CHILD_DB", scratch.as_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn HIST-07 SIGKILL child");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while reader.read_line(&mut line).expect("read child stdout") > 0 {
+        if line.contains("FGIT_HIST07_CHILD_DURABLE_READY") {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "child must signal durable WAL persistence before SIGKILL");
+
+    // Deliver REAL SIGKILL (never graceful shutdown!) and reap child.
+    child.kill().expect("deliver OS SIGKILL to child");
+    let status = child.wait().expect("wait reaped SIGKILL child");
+    assert!(
+        !status.success(),
+        "SIGKILL child must terminate abnormally (got {status:?})"
+    );
+
+    // Cold-reopen exact same on-disk FsqliteAuthorityStore file and verify both
+    // SHA-1 and SHA-256 durable heads survived SIGKILL intact!
+    let node = RuntimeProfile::deterministic()
+        .build()
+        .expect("parent runtime");
+    let reopened =
+        BlockingFsqliteAuthority::open(&node, scratch.as_str(), StoreInstanceId::from_raw(77));
+    for (slot_name, expected_gen) in [
+        ("fg/head/v1/diff-wal-durable-sigkill-live-sha1", 2_u64),
+        ("fg/head/v1/diff-wal-durable-sigkill-live-sha256", 2_u64),
+    ] {
+        let key = HeadKey::new(slot_name.as_bytes().to_vec()).expect("key");
+        let HeadRead::Present(receipt) = reopened.read_head(&key).expect("cold reopen read_head")
+        else {
+            panic!("durable head `{slot_name}` lost across SIGKILL!");
+        };
+        assert_eq!(
+            receipt.generation().get(),
+            expected_gen,
+            "durable head `{slot_name}` must survive real SIGKILL at generation {expected_gen}"
+        );
+    }
+    reopened.close().expect("close reopened store");
+
+    // Also run the reopenable wrapper projecting real close+reopen into OrderedResidue
+    // and asserting SigkillRollsBackDurableRoot mutant rejection.
+    let scratch2 = Scratch::new("fsqlite-hist07-trace-reopen");
+    let faulted =
+        ReopenableFaultingFsqlite::open(&node, scratch2.as_str(), StoreInstanceId::from_raw(78));
+    let mut reopens = 0_usize;
+    let traces = record_wal_durable_sigkill_histories(&faulted, || {
+        reopens += 1;
+        faulted.reopen_on_disk()
+    })
+    .expect("HIST-07 WAL durable traces must refine OrderedResidue");
+    faulted.close_final();
+    assert_eq!(reopens, 2);
+    assert_eq!(traces.len(), 2);
+
+    let mutated = plant_divergence(&traces, PlantedDivergence::SigkillRollsBackDurableRoot);
+    let failures = mutated
+        .iter()
+        .filter(|t| verify_against_ordered_residue(t).is_err())
+        .count();
+    assert_eq!(
+        failures, 1,
+        "planted SigkillRollsBackDurableRoot mutant must be rejected"
+    );
 }

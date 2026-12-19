@@ -28,7 +28,15 @@ inductive Op where
   | publish (predecessor : Nat) (generation : Nat)
       (refEffects : List Nat := []) (forgeEffects : List Nat := [])
       (policyEpoch : Nat := 1) (coupledForgeRequired : Bool := false)
+  | combinerPublish (predecessor : Nat) (generation : Nat)
+      (refEffects : List Nat := []) (forgeEffects : List Nat := [])
+      (policyEpoch : Nat := 1) (tieBreakOrder : List Nat := [])
   | interruptedPublication (predecessor : Nat) (generation : Nat)
+  | markDurable (generation : Nat)
+  | sigkillReopen (expectedDurableGeneration : Nat)
+  | pinRetentionRoot (obj : Nat)
+  | gcReclaim (expectedGeneration : Nat) (obj : Nat)
+  | repairRepublish (expectedGeneration : Nat) (obj : Nat)
   deriving Repr
 
 /-- One concrete step's projection, paired with the generation, sequence

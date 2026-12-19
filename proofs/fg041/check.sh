@@ -49,6 +49,20 @@ else
   bridge=$(verified_tool_path fgit-proof-bridge fgit-proof-bridge-gen)
 fi
 
+# Fail-closed bridge schema/capability verification BEFORE invoking Lean
+# (`frankengit-3wzm`): prevents stale prebuilt FGIT_PROOF_BRIDGE_BIN binaries
+# from failing deep inside Lean with cryptic Unknown identifier diagnostics.
+readonly expected_bridge_schema='fgit-proof-bridge-schema=3'
+bridge_caps="$("$bridge" capabilities 2>/dev/null || true)"
+if ! printf '%s\n' "$bridge_caps" | rg -Fx -- "$expected_bridge_schema" >/dev/null \
+    || ! printf '%s\n' "$bridge_caps" | rg -F -- 'dpor-conflict' >/dev/null \
+    || ! printf '%s\n' "$bridge_caps" | rg -F -- 'hist06,hist07,hist08' >/dev/null; then
+  echo 'fg041 proof lane refusal: bridge binary version/capability mismatch (stale FGIT_PROOF_BRIDGE_BIN)' >&2
+  printf 'expected: %s (features: dpor-conflict,hist06,hist07,hist08)\n' "$expected_bridge_schema" >&2
+  printf 'observed: %s\n' "${bridge_caps:-<none/unsupported>}" >&2
+  exit 2
+fi
+
 work=$(mktemp -d)
 cleanup_work() {
   rm -f -- "$work"/{OrderedResidue,Vectors}.{lean,olean} "$work"/{Refinement,DporRace,FalseVariant}.lean "$work/control.log"

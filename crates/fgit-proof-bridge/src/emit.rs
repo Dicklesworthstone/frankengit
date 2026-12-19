@@ -92,7 +92,15 @@ inductive Op where
   | publish (predecessor : Nat) (generation : Nat)
       (refEffects : List Nat := []) (forgeEffects : List Nat := [])
       (policyEpoch : Nat := 1) (coupledForgeRequired : Bool := false)
+  | combinerPublish (predecessor : Nat) (generation : Nat)
+      (refEffects : List Nat := []) (forgeEffects : List Nat := [])
+      (policyEpoch : Nat := 1) (tieBreakOrder : List Nat := [])
   | interruptedPublication (predecessor : Nat) (generation : Nat)
+  | markDurable (generation : Nat)
+  | sigkillReopen (expectedDurableGeneration : Nat)
+  | pinRetentionRoot (obj : Nat)
+  | gcReclaim (expectedGeneration : Nat) (obj : Nat)
+  | repairRepublish (expectedGeneration : Nat) (obj : Nat)
   deriving Repr
 
 /-- One concrete step's projection, paired with the generation, sequence
@@ -211,6 +219,32 @@ fn render_op(op: &AbstractOp) -> String {
             predecessor,
             generation,
         } => format!("Op.interruptedPublication {predecessor} {generation}"),
+        AbstractOp::CombinerPublish {
+            predecessor,
+            generation,
+            ref_effects,
+            forge_effects,
+            policy_epoch,
+            tie_break_order,
+        } => format!(
+            "Op.combinerPublish {predecessor} {generation} [{}] [{}] {policy_epoch} [{}]",
+            nat_list(ref_effects),
+            nat_list(forge_effects),
+            nat_list(tie_break_order),
+        ),
+        AbstractOp::MarkDurable { generation } => format!("Op.markDurable {generation}"),
+        AbstractOp::SigkillReopen {
+            expected_durable_generation,
+        } => format!("Op.sigkillReopen {expected_durable_generation}"),
+        AbstractOp::PinRetentionRoot { object_id } => format!("Op.pinRetentionRoot {object_id}"),
+        AbstractOp::GcReclaim {
+            expected_generation,
+            object_id,
+        } => format!("Op.gcReclaim {expected_generation} {object_id}"),
+        AbstractOp::RepairRepublish {
+            expected_generation,
+            object_id,
+        } => format!("Op.repairRepublish {expected_generation} {object_id}"),
     }
 }
 
