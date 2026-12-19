@@ -634,6 +634,9 @@ pub enum CliOutcome {
         /// Exact recovery outcome (healthy, initialized, or quarantined+rebuilt).
         recovery: JointBudgetLedgerRecovery,
     },
+    /// `fg doctor --check-coherence` evaluated finite cellular sheaf cohomology
+    /// (`H^1`) across all eight subsystem covers strictly read-only.
+    DoctorCoherence(Box<fgit_evidence::sheaf_coherence::CoherenceReport>),
     /// `fg serve` completed one bounded, fully drained git-daemon service run.
     Served {
         /// Socket address actually bound for this bounded service run.
@@ -789,6 +792,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             let mut resolution_input: Option<RepositoryResolutionInput> = None;
             let mut show_joint_budget = false;
             let mut repair_joint_budget = false;
+            let mut check_coherence = false;
             let mut i = 0;
             while i < rest.len() {
                 let token = rest[i].as_str();
@@ -805,6 +809,13 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                             return Err(CliRefusal::Usage);
                         }
                         repair_joint_budget = true;
+                        i += 1;
+                    }
+                    "--check-coherence" => {
+                        if check_coherence {
+                            return Err(CliRefusal::Usage);
+                        }
+                        check_coherence = true;
                         i += 1;
                     }
                     "--expected-incarnation" => {
@@ -826,6 +837,12 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                         i += 1;
                     }
                 }
+            }
+            if check_coherence {
+                if show_joint_budget || repair_joint_budget || sample.is_some() {
+                    return Err(CliRefusal::Usage);
+                }
+                return run_doctor_coherence(storage_root, tenant, repository, resolution_input);
             }
             run_doctor(
                 storage_root,
@@ -2049,6 +2066,25 @@ fn parse_doctor_sample(sample: &str) -> Result<GitOid, CliRefusal> {
         GitHashAlgorithm::Sha1
     };
     GitOid::from_hex(format, sample).map_err(CliRefusal::Object)
+}
+
+fn run_doctor_coherence(
+    storage_root: &str,
+    tenant: &str,
+    repository: &str,
+    resolution_input: Option<RepositoryResolutionInput>,
+) -> Result<CliOutcome, CliRefusal> {
+    let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
+    let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
+    let budget = command_timeout_override_duration().unwrap_or(fgit_node::DEFAULT_COHERENCE_BUDGET);
+    let report = fgit_node::check_repository_sheaf_coherence_at_storage(
+        Path::new(storage_root),
+        tenant_id,
+        repository_id,
+        resolution_input,
+        budget,
+    );
+    Ok(CliOutcome::DoctorCoherence(Box::new(report)))
 }
 
 fn run_doctor(

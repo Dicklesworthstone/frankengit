@@ -136,6 +136,40 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .first()
         .is_some_and(|argument| argument == "doctor")
     {
+        if arguments[1..]
+            .iter()
+            .any(|argument| argument == "--help" || argument == "-h")
+        {
+            println!("{}", fgit_cli::doctor_json::REPO_DOCTOR_USAGE);
+            return ExitCode::SUCCESS;
+        }
+        if arguments[1..]
+            .iter()
+            .any(|argument| argument == "--check-coherence")
+        {
+            let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
+            let as_json = cleaned_args[1..]
+                .iter()
+                .any(|argument| argument == "--json");
+            let (code, body, card) = fgit_cli::doctor_json::run_repo_doctor_coherence_cli(
+                &cleaned_args,
+                as_json,
+                explain,
+            );
+            if as_json {
+                println!("{body}");
+            } else {
+                print!("{body}");
+            }
+            if let Some(rendered_card) = card {
+                if as_json {
+                    eprintln!("{rendered_card}");
+                } else {
+                    println!("{rendered_card}");
+                }
+            }
+            return ExitCode::from(code);
+        }
         let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
         if explain {
             let as_json = cleaned_args[1..]
@@ -1350,6 +1384,10 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         Ok(fgit_cli::CliOutcome::Imported { command_count }) => {
             println!("published {command_count} source-import ref commands");
             ExitCode::SUCCESS
+        }
+        Ok(fgit_cli::CliOutcome::DoctorCoherence(report)) => {
+            print!("{}", fgit_cli::doctor_json::render_coherence_human(&report));
+            ExitCode::from(u8::from(!report.h1_trivial))
         }
         Ok(fgit_cli::CliOutcome::Doctor(report)) => {
             println!(

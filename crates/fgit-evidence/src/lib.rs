@@ -17,6 +17,7 @@ use core::fmt;
 
 pub mod compat_ledger;
 pub mod galaxy_brain;
+pub mod sheaf_coherence;
 
 use fgit_claim::{ClaimRank, ClaimRefusal, ClaimText};
 use fgit_codec::{

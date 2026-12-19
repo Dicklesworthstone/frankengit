@@ -74,6 +74,11 @@ pub use agent_situation::{
 };
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod coherence;
+pub use coherence::{
+    DEFAULT_COHERENCE_BUDGET, MAX_PACK_BITMAP_READ_BYTES, PACK_BITMAP_FILENAME,
+    check_repository_sheaf_coherence_at_storage,
+};
 pub mod degradation_runtime;
 pub use degradation_runtime::{
     AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
