@@ -110,6 +110,8 @@ BINDINGS_COLUMNS = [
 ]
 VALID_ATTRIBUTION_KINDS = frozenset({"direct", "direct_script_unannotated", "shared"})
 MAX_INPUT_BYTES = 64 * 1024 * 1024
+MAX_GRAPH_DEPTH = 128
+MAX_ANOMALIES = 512
 
 _TRIPLE_RE = re.compile(r"^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+){2,3}$")
 VALID_TARGET_ARCHS = frozenset({
@@ -201,6 +203,11 @@ class GraphCheckResult:
     owners_open: list[tuple[str, str]]
     kept_owners: list[str]
     excluded_owners: list[str]
+    transitive_scheduling_anomalies: list[dict] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.transitive_scheduling_anomalies is None:
+            object.__setattr__(self, "transitive_scheduling_anomalies", [])
 
 
 def derive_suite_id(script_path: str) -> str:
@@ -1036,13 +1043,126 @@ def verify_owner_graph(
         if status != "closed":
             owners_open.append((owner, status))
 
+    anomalies = detect_transitive_scheduling_anomalies(
+        sorted(kept_set),
+        sorted(excluded_set),
+        beads,
+    )
+
     return GraphCheckResult(
         owners_expected=len(kept_set),
         owners_reached=len(kept_set & seen_gate_blockers),
         owners_open=owners_open,
         kept_owners=sorted(kept_set),
         excluded_owners=sorted(excluded_set),
+        transitive_scheduling_anomalies=anomalies,
     )
+
+
+def detect_transitive_scheduling_anomalies(
+    kept_owners: Sequence[str],
+    excluded_owners: Sequence[str],
+    beads: dict[str, dict],
+    *,
+    max_depth: int = MAX_GRAPH_DEPTH,
+    max_anomalies: int = MAX_ANOMALIES,
+) -> list[dict]:
+    """Walk transitive `blocks` edges from every kept owner under explicit cycle & depth bounds.
+
+    Emits deterministically sorted anomalies for:
+      - `excluded_owner_transitive_block`: kept owner reaches an unclosed excluded profile owner;
+      - `superseded_blocked_node_transitive_block`: kept owner reaches an unclosed `blocked` node;
+      - `transitive_cycle_detected`: malformed/cyclic `blocks` graph encountered;
+      - `transitive_depth_exceeded`: traversal hit `max_depth` ceiling.
+    """
+    excluded_set = set(excluded_owners)
+    seen_keys: set[tuple[str, str, tuple[str, ...]]] = set()
+    anomalies: list[dict] = []
+
+    def record(kept_owner: str, kind: str, target: str, target_status: str, chain: list[str]) -> None:
+        key = (kept_owner, kind, tuple(chain))
+        if key in seen_keys or len(anomalies) >= max_anomalies:
+            return
+        seen_keys.add(key)
+        anomalies.append(
+            {
+                "kept_owner_id": kept_owner,
+                "anomaly_kind": kind,
+                "blocking_target_id": target,
+                "blocking_target_status": target_status,
+                "blocking_chain": list(chain),
+            }
+        )
+
+    for owner in sorted(kept_owners):
+        if owner not in beads:
+            continue
+        # Explicit iterative DFS using (node, path_list, path_set) with per-root
+        # visited-node pruning for acyclic nodes while preserving exact active-stack
+        # cycle detection (`nxt in path_set`).
+        expanded_non_cycle: set[str] = set()
+        # Stack frame: (current_node, next_dep_index, sorted_blockers)
+        def blockers_of(nid: str) -> list[str]:
+            deps = beads.get(nid, {}).get("dependencies") or []
+            out = sorted(
+                {
+                    str(d.get("depends_on_id", ""))
+                    for d in deps
+                    if d.get("type") == "blocks" and isinstance(d.get("depends_on_id"), str) and d.get("depends_on_id")
+                }
+            )
+            return out
+
+        path: list[str] = [owner]
+        path_set: set[str] = {owner}
+        frames: list[tuple[str, int, list[str]]] = [(owner, 0, blockers_of(owner))]
+
+        while frames and len(anomalies) < max_anomalies:
+            cur, idx, targets = frames[-1]
+            if idx >= len(targets):
+                frames.pop()
+                expanded_non_cycle.add(cur)
+                path.pop()
+                path_set.remove(cur)
+                continue
+            frames[-1] = (cur, idx + 1, targets)
+            nxt = targets[idx]
+            nxt_bead = beads.get(nxt)
+            if nxt_bead is None:
+                continue
+            nxt_status = str(nxt_bead.get("status", ""))
+            if nxt_status == "closed":
+                continue
+
+            if nxt in path_set:
+                record(owner, "transitive_cycle_detected", nxt, nxt_status, path + [nxt])
+                continue
+
+            next_chain = path + [nxt]
+            if nxt in excluded_set:
+                record(owner, "excluded_owner_transitive_block", nxt, nxt_status, next_chain)
+            if nxt_status == "blocked":
+                record(owner, "superseded_blocked_node_transitive_block", nxt, nxt_status, next_chain)
+
+            if len(next_chain) - 1 >= max_depth:
+                record(owner, "transitive_depth_exceeded", nxt, nxt_status, next_chain)
+                continue
+
+            if nxt in expanded_non_cycle:
+                continue
+
+            path.append(nxt)
+            path_set.add(nxt)
+            frames.append((nxt, 0, blockers_of(nxt)))
+
+    anomalies.sort(
+        key=lambda a: (
+            a["kept_owner_id"],
+            a["anomaly_kind"],
+            a["blocking_chain"],
+        )
+    )
+    return anomalies
 
 
 def git_head_sha(repo_root: Path) -> str:
@@ -1077,6 +1197,7 @@ def emit_log(
     elapsed_ms: int,
     mode: str = "preflight",
     campaign: dict | None = None,
+    transitive_scheduling_anomalies: list[dict] | None = None,
 ) -> dict:
     record = {
         "type": "single_node_release_profile",
@@ -1094,6 +1215,11 @@ def emit_log(
         "owners_expected": owners_expected,
         "owners_reached": owners_reached,
         "owners_open": owners_open,
+        "transitive_scheduling_anomalies": (
+            list(transitive_scheduling_anomalies)
+            if transitive_scheduling_anomalies is not None
+            else []
+        ),
         "suites_required": suites_required,
         "suites_passed": suites_passed,
         "suites_missing": suites_missing,
@@ -1390,6 +1516,7 @@ def run_lane(args: argparse.Namespace) -> int:
             owners_expected=graph.owners_expected,
             owners_reached=graph.owners_reached,
             owners_open=open_ids,
+            transitive_scheduling_anomalies=graph.transitive_scheduling_anomalies,
             suites_required=suites_required,
             suites_passed=suites_passed,
             suites_missing=suites_missing,
@@ -1419,6 +1546,7 @@ def run_lane(args: argparse.Namespace) -> int:
             owners_expected=graph.owners_expected,
             owners_reached=graph.owners_reached,
             owners_open=open_ids,
+            transitive_scheduling_anomalies=graph.transitive_scheduling_anomalies,
             suites_required=suites_required,
             suites_passed=suites_passed,
             suites_missing=suites_missing,
@@ -1441,6 +1569,7 @@ def run_lane(args: argparse.Namespace) -> int:
         owners_expected=graph.owners_expected,
         owners_reached=graph.owners_reached,
         owners_open=[],
+        transitive_scheduling_anomalies=graph.transitive_scheduling_anomalies,
         suites_required=suites_required,
         suites_passed=suites_passed,
         suites_missing=0,

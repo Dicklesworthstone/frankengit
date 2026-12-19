@@ -1577,6 +1577,95 @@ fge_phase teardown
         self.assertEqual(lit_beads, ["frankengit-fos-ucr-22-0ht"])
         self.assertFalse(dyn_bead)
 
+    def test_transitive_scheduling_anomalies_detects_excluded_blocked_cycle_depth_and_clean_twin(self) -> None:
+        """B4 (frankengit-retire-stale-od1-fg048c-edges-ffep): transitive blocks walk detects
+        excluded-owner blocks, superseded blocked nodes, cycles, and depth bounds deterministically,
+        while a clean acyclic graph reports transitive_scheduling_anomalies == []."""
+        from verify_release_single_node import detect_transitive_scheduling_anomalies
+
+        # 1. Clean acyclic twin -> empty transitive_scheduling_anomalies and deterministic JSON.
+        with tempfile.TemporaryDirectory(prefix="fg-ffep-clean-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            rec1 = self.diagnostic(root, "--graph-only", code=0)
+            rec2 = self.diagnostic(root, "--graph-only", code=0)
+            self.assertEqual(rec1["owners_expected"], 2)
+            self.assertEqual(rec1["owners_reached"], 2)
+            self.assertEqual(rec1["transitive_scheduling_anomalies"], [])
+            self.assertEqual(rec1["transitive_scheduling_anomalies"], rec2["transitive_scheduling_anomalies"])
+
+        # 2. Planted excluded-owner transitive block + superseded blocked-node transitive block.
+        with tempfile.TemporaryDirectory(prefix="fg-ffep-planted-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            beads = load_beads_jsonl(paths["beads"])
+            beads["frankengit-mid-a"] = {
+                "id": "frankengit-mid-a",
+                "title": "Intermediate A",
+                "status": "open",
+                "dependencies": [
+                    {"type": "blocks", "depends_on_id": "frankengit-owner-excl"},
+                    {"type": "blocks", "depends_on_id": "frankengit-stale-od1-blocked"},
+                ],
+            }
+            beads["frankengit-stale-od1-blocked"] = {
+                "id": "frankengit-stale-od1-blocked",
+                "title": "Superseded OD-1 blocked node",
+                "status": "blocked",
+            }
+            beads["frankengit-owner-excl"]["status"] = "open"
+            beads["frankengit-owner-a"]["status"] = "open"
+            beads["frankengit-owner-a"]["dependencies"] = [
+                {"type": "blocks", "depends_on_id": "frankengit-mid-a"}
+            ]
+            write_beads_jsonl(paths["beads"], list(beads.values()))
+
+            rec = self.diagnostic(root, "--graph-only", code=3)
+            self.assertEqual(rec["outcome"], "dormant_open_owners")
+            self.assertEqual(rec["owners_expected"], 2)
+            self.assertEqual(rec["owners_reached"], 2)
+            anomalies = rec["transitive_scheduling_anomalies"]
+            self.assertEqual(len(anomalies), 2)
+            # Deterministically sorted by (kept_owner_id, anomaly_kind, blocking_chain).
+            self.assertEqual(anomalies[0]["kept_owner_id"], "frankengit-owner-a")
+            self.assertEqual(anomalies[0]["anomaly_kind"], "excluded_owner_transitive_block")
+            self.assertEqual(
+                anomalies[0]["blocking_chain"],
+                ["frankengit-owner-a", "frankengit-mid-a", "frankengit-owner-excl"],
+            )
+            self.assertEqual(anomalies[1]["kept_owner_id"], "frankengit-owner-a")
+            self.assertEqual(anomalies[1]["anomaly_kind"], "superseded_blocked_node_transitive_block")
+            self.assertEqual(
+                anomalies[1]["blocking_chain"],
+                ["frankengit-owner-a", "frankengit-mid-a", "frankengit-stale-od1-blocked"],
+            )
+
+        # 3. Planted cycle -> terminates fail-closed with transitive_cycle_detected (never hangs!).
+        cyclic_beads = {
+            "owner-a": {"id": "owner-a", "status": "open", "dependencies": [{"type": "blocks", "depends_on_id": "c1"}]},
+            "c1": {"id": "c1", "status": "open", "dependencies": [{"type": "blocks", "depends_on_id": "c2"}]},
+            "c2": {"id": "c2", "status": "open", "dependencies": [{"type": "blocks", "depends_on_id": "c1"}]},
+        }
+        cyc = detect_transitive_scheduling_anomalies(["owner-a"], [], cyclic_beads)
+        self.assertEqual(len(cyc), 1)
+        self.assertEqual(cyc[0]["anomaly_kind"], "transitive_cycle_detected")
+        self.assertEqual(cyc[0]["blocking_chain"], ["owner-a", "c1", "c2", "c1"])
+
+        # 4. Planted depth bound overflow -> terminates fail-closed with transitive_depth_exceeded.
+        deep_beads = {
+            f"n{i}": {
+                "id": f"n{i}",
+                "status": "open",
+                "dependencies": [{"type": "blocks", "depends_on_id": f"n{i+1}"}],
+            }
+            for i in range(10)
+        }
+        deep_beads["n10"] = {"id": "n10", "status": "open", "dependencies": []}
+        dep_anom = detect_transitive_scheduling_anomalies(["n0"], [], deep_beads, max_depth=4)
+        self.assertEqual(len(dep_anom), 1)
+        self.assertEqual(dep_anom[0]["anomaly_kind"], "transitive_depth_exceeded")
+        self.assertEqual(len(dep_anom[0]["blocking_chain"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
