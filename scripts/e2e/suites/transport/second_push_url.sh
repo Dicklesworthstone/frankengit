@@ -63,7 +63,9 @@ def run_cmd(cmd: list[str], env: dict[str, str], cwd: Path | None = None) -> tup
 def checked(cmd: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     proc, _ = run_cmd(cmd, env, cwd=cwd)
     if proc.returncode != 0:
-        raise RuntimeError(f"command failed ({proc.returncode}): {cmd}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        # HTTP fixture URLs carry a one-run credential.
+        detail = re.sub(r"(https?://)[^/\s]*@", r"\1", proc.stderr)
+        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode})\n{detail}")
     return proc
 
 
@@ -170,7 +172,9 @@ def main() -> int:
     home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ["PATH"],
+        "GIT_EXEC_PATH": os.environ["GIT_EXEC_PATH"],
+        "GIT_HTTP_USER_AGENT": os.environ["GIT_HTTP_USER_AGENT"],
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Dual Push Tester",

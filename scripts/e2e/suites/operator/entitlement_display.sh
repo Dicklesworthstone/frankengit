@@ -43,7 +43,9 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -140,7 +142,9 @@ def write_private(path: Path, data: bytes) -> None:
 def checked(cmd: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
-        raise RuntimeError(f"command failed ({proc.returncode}): {cmd}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        # HTTP fixture URLs carry a one-run credential.
+        detail = re.sub(r"(https?://)[^/\s]*@", r"\1", proc.stderr)
+        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode})\n{detail}")
     return proc
 
 
@@ -151,6 +155,15 @@ def http_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, str]
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as err:
         return err.code, err.read().decode("utf-8", errors="replace")
+
+
+def observation(log: str, surface: str) -> dict:
+    # Doctor also emits packaging_log records. Require one observation for
+    # the surface exercised, regardless of the order of unrelated records.
+    records = (json.loads(line) for line in log.splitlines() if line.startswith("{"))
+    match, = (row for row in records
+              if row.get("type") == "entitlement_observation" and row.get("surface") == surface)
+    return match
 
 
 def run_case(fg: str, git: str, work: Path, case_name: str, file_bytes: bytes | None, env: dict[str, str]) -> dict:
@@ -166,12 +179,12 @@ def run_case(fg: str, git: str, work: Path, case_name: str, file_bytes: bytes | 
     # 1. fg entitlement show --json
     show_proc = checked([fg, "entitlement", "show", str(ent_path), "--json"], env)
     show_json = json.loads(show_proc.stdout)
-    show_log = json.loads(show_proc.stderr.strip().splitlines()[-1])
+    show_log = observation(show_proc.stderr, "cli_show")
 
     # 2. fg doctor --installation --json
     doc_proc = checked([fg, "doctor", "--installation", str(conf_dir), "--json"], env)
     doc_json = json.loads(doc_proc.stdout)
-    doc_log = json.loads(doc_proc.stderr.strip().splitlines()[-1])
+    doc_log = observation(doc_proc.stderr, "doctor_installation")
 
     # 3. Init node and start fg serve-http with --entitlement-file
     node_dir = case_dir / "node"
@@ -242,17 +255,16 @@ def run_case(fg: str, git: str, work: Path, case_name: str, file_bytes: bytes | 
         stop_file.touch()
         proc.wait(timeout=60)
         drain_exit = proc.returncode
-        http_err_logs = [
-            json.loads(line)
-            for line in err_log.read_text().splitlines()
-            if line.startswith("{") and '"entitlement_observation"' in line
-        ]
+        http_log = observation(err_log.read_text(), "http_api")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
 
     return {
+        "observation_status_matches": (show_log["status"] == show_json["status"]
+                                       and doc_log["status"] == doc_json["checks"][0]["entitlement"]["status"]
+                                       and http_log["status"] == ent_json["status"]),
         "show_status": show_json["status"],
         "show_display_only": show_json["display_only"],
         "show_log_fields_ok": all(
@@ -262,8 +274,8 @@ def run_case(fg: str, git: str, work: Path, case_name: str, file_bytes: bytes | 
         "doctor_log_fields_ok": all(
             k in doc_log for k in ("sha", "file_digest", "status", "key_id", "root_key_id", "surface", "outcome", "elapsed_ms")
         ),
-        "http_log_fields_ok": bool(http_err_logs) and all(
-            k in http_err_logs[-1] for k in ("sha", "file_digest", "status", "key_id", "root_key_id", "surface", "outcome", "elapsed_ms")
+        "http_log_fields_ok": all(
+            k in http_log for k in ("sha", "file_digest", "status", "key_id", "root_key_id", "surface", "outcome", "elapsed_ms")
         ),
         "cloned_matches_pushed": cloned_oid == expected_oid and cloned_text == "entitlement-display-only-check\n",
         "ui_status": ui_status,
@@ -286,7 +298,9 @@ def main() -> int:
     home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ["PATH"],
+        "GIT_EXEC_PATH": os.environ["GIT_EXEC_PATH"],
+        "GIT_HTTP_USER_AGENT": os.environ["GIT_HTTP_USER_AGENT"],
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "E2E Tester",
@@ -312,7 +326,7 @@ def main() -> int:
     # Confirm no outbound connection attempt by fg entitlement show / doctor
     # when strace is available (optional host capability).
     outbound_check = "not_probed"
-    if subprocess.run(["which", "strace"], capture_output=True).returncode == 0:
+    if shutil.which("strace"):
         trace = subprocess.run(
             ["strace", "-e", "trace=connect", fg, "entitlement", "show", str(work / "valid_signed/config/entitlement.json"), "--json"],
             env=env, capture_output=True, text=True, timeout=60,
@@ -334,6 +348,7 @@ def main() -> int:
             and r["api_entitlement_status_code"] == 200
             and r["api_display_only"] is True
             and r["show_display_only"] is True
+            and r["observation_status_matches"] is True
             and r["show_log_fields_ok"] is True
             and r["doctor_log_fields_ok"] is True
             and r["http_log_fields_ok"] is True

@@ -74,6 +74,9 @@ oracle_suite() {
   if node=$(type -P node); then
     args+=(--ro-bind "$node" /run/bin/node)
   fi
+  # Some helpers clear GIT_* when constructing a clean client environment.
+  # Restore the oracle's configure prefix inside the namespace so even
+  # these children can find remote-http and their templates.
   exec bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
     --symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
@@ -83,7 +86,8 @@ oracle_suite() {
     --ro-bind-try /etc/ssh/ssh_config /etc/ssh/ssh_config --dir /etc/ssh/ssh_config.d \
     --ro-bind "$repo" "$repo" --bind "$run" "$run" \
     --ro-bind "$pin" /run/fgit-oracle --ro-bind "$pin/bin/git" /usr/bin/git \
-    --setenv PATH /run/fgit-oracle/bin:/run/bin:/usr/bin:/bin \
+    --symlink /run/fgit-oracle /prefix \
+    --setenv PATH /run/fgit-oracle/bin:/run/fgit-oracle/libexec/git-core:/run/bin:/usr/bin:/bin \
     --setenv HOME /tmp --setenv LC_ALL C.UTF-8 --setenv FGE_RUN_DIR "$run" \
     --setenv FGIT_ORACLE_ROOT "$root" --setenv FGE_ORACLE_SHA256 "$digest" \
     --setenv GIT_ORACLE_BIN /run/fgit-oracle/bin/git \
