@@ -37,6 +37,26 @@ function rawPath(value, maximum) {
     refuse('artifact_selector_invalid');
   }
 }
+// Like retained::source_identity, project only a SHA-256 RCR into the
+// payload identity. The codec components and algorithm are canonical u16s.
+function sourceDigest(value) {
+  const qualified = /^frankengit\/rcr\/v1\/v(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\/alg:([1-9]\d{0,4})\/((?:[0-9a-f]{2}){1,64})$/;
+  const match = typeof value === 'string' && qualified.exec(value);
+  if (!match || match.slice(1, 4).some(n => Number(n) > 65535)) refuse('artifact_identity_invalid');
+  const [, , , algorithm, digest] = match;
+  return algorithm === '2' ? hex(digest, 64) : null;
+}
+// Earlier receipts have no capsule or check binding. An absent pair can
+// only match two null metadata fields.
+function producerDigests(manifest) {
+  const { build_input_capsule_id: capsule, check_receipt_id: check, producer } = manifest;
+  const legacy = (capsule === null && check === null) || (capsule === undefined && check === undefined);
+  return {
+    build_capsule_sha256: legacy ? null : hex(capsule, 64),
+    check_receipt_sha256: legacy ? null : hex(check, 64),
+    source_rcr_sha256: legacy && !Object.hasOwn(producer, 'source_rcr') ? null : sourceDigest(producer.source_rcr),
+  };
+}
 // The independently supplied scope is never learned from the downloaded reply.
 export function selectArtifact(input, receipt) {
   const logs = input && (Object.hasOwn(input, 'step_index') || Object.hasOwn(input, 'stream'));
@@ -59,7 +79,8 @@ export function selectArtifact(input, receipt) {
       p.repository_incarnation !== scope.repository_incarnation_id ||
       m.job_success_asserted !== false || m.cache_reuse_authorized !== false) refuse('artifact_receipt_mismatch');
   if (Buffer.byteLength(JSON.stringify(m)) > MANIFEST_MAX) refuse('artifact_manifest_limit');
-  if (logs) return selectLog(input, receipt, endpoint, scope);
+  const producer = producerDigests(m);
+  if (logs) return selectLog(input, receipt, endpoint, scope, producer);
   if (receipt.type !== 'trusted_workflow_artifact_receipt' || m.type !== 'trusted_workflow_artifact_provenance' ||
       Object.hasOwn(m, 'logs') || !Array.isArray(m.outputs) || !m.outputs.length || m.outputs.length > 64) refuse('artifact_receipt_mismatch');
   const seen = new Set(); let selected;
@@ -71,9 +92,9 @@ export function selectArtifact(input, receipt) {
     seen.add(file.path_hex); if (file.path_hex === input.path_hex) selected = file;
   }
   if (!selected) refuse('artifact_output_not_selected');
-  return { endpoint, scope: { ...scope }, output: { ...selected }, manifest_id_sha256: receipt.manifest_id_sha256 };
+  return { endpoint, scope: { ...scope }, producer, output: { ...selected }, manifest_id_sha256: receipt.manifest_id_sha256 };
 }
-function selectLog(input, receipt, endpoint, scope) {
+function selectLog(input, receipt, endpoint, scope, producer) {
   const m = receipt.manifest;
   if (receipt.type !== 'trusted_workflow_log_receipt' || m.type !== 'trusted_workflow_log_provenance' ||
       Object.hasOwn(m, 'outputs') || !JOB_OUTCOMES.includes(m.observed_job_outcome) ||
@@ -99,7 +120,7 @@ function selectLog(input, receipt, endpoint, scope) {
   }
   if ([...pairs.values()].some(pair => pair.size !== 2)) refuse('artifact_log_pair_incomplete');
   if (!selected) refuse('artifact_output_not_selected');
-  return { endpoint, scope: { ...scope }, output: { ...selected }, manifest_id_sha256: receipt.manifest_id_sha256,
+  return { endpoint, scope: { ...scope }, producer, output: { ...selected }, manifest_id_sha256: receipt.manifest_id_sha256,
     // Retained observations, not authenticated execution or a completeness upgrade.
     log_observation: { step_index: selected.step_index, stream: selected.stream, script_sha256: selected.script_sha256,
       observed_job_outcome: m.observed_job_outcome, observed_step_outcome: selected.observed_step_outcome,
@@ -112,13 +133,13 @@ function metadata(value, selected) {
     'provenance_authenticated', 'canonical_repository_published', 'retention_enforced', 'read_only']);
   if (value.type !== 'artifact_metadata' || value.schema_version !== 1 ||
       Object.keys(selected.scope).some(k => value[k] !== selected.scope[k]) ||
+      Object.keys(selected.producer).some(k => value[k] !== selected.producer[k]) ||
       value.artifact_id !== selected.output.artifact_id_sha256 || value.payload_sha256 !== selected.output.payload_sha256 ||
       value.payload_bytes !== selected.output.payload_bytes || value.kind !== (selected.log_observation ? 'build_log' : 'ci_artifact') ||
       value.payload_verified !== true || value.provenance_authenticated !== false ||
       value.canonical_repository_published !== false || value.retention_enforced !== false || value.read_only !== true ||
       typeof value.media_type !== 'string' || value.media_type.length > 256) refuse('artifact_metadata_mismatch');
   hex(value.scope_sha256, 64);
-  for (const key of ['build_capsule_sha256', 'check_receipt_sha256', 'source_rcr_sha256']) if (value[key] !== null) hex(value[key], 64);
   rawPath(value.retention_canonical_hex, 512);
 }
 async function absent(path) {

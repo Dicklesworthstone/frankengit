@@ -556,6 +556,27 @@ shorter request and YAML deadlines still apply. See
 [workflow budgets](docs/NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits)
 for defaults, exact ranges, an example, and recovery behavior.
 
+### Retrieve a build output or a failed step’s log
+
+Two jobs can write identical bytes. An empty stderr stream is a common
+example. Its content digest alone cannot tell you which step you selected.
+Keep the job’s private `job-NNN-artifacts.json` or `job-NNN-logs.json`
+receipt when you need to inspect the result after workspace cleanup.
+
+`node scripts/fg_workflow_watch.mjs artifact-download` takes a selector,
+that receipt, an artifact-read token file and a new output path. Select a
+file by job and path, or a log by job, step index and stream. The operator
+compares the returned metadata against the expected repository incarnation,
+artifact ID, build capsule, check receipt and source record before requesting
+the bytes. It then streams the body to a private file, checks its length and
+SHA-256, and publishes it without overwriting an existing destination.
+
+If the command loses its reply, `artifact-verify` can compare the saved
+file with the receipt offline. A matching file can still be the truncated
+log of a failed command. Check `log_observation.output_complete` and the
+observed job outcome separately. Neither operation grants cache reuse or
+publishes a check. See the [selector and download examples](docs/TRUSTED_WORKFLOW_ARTIFACTS.md#inspect-or-export-after-cleanup).
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

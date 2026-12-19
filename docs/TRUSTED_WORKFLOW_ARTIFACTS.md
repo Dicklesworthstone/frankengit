@@ -12,8 +12,8 @@ workspaces and producing node are gone.
 This is the trusted local script execution profile. Review every script and
 protect the run parent, artifact root and their ancestors against replacement;
 scripts still run with the host user's privileges. Artifact custody provides
-verified immutable bytes and bound producing-attempt provenance. It does not
-create a BuildInputCapsule, authorize a cache hit, skip execution, or independently
+verified immutable bytes and bound producing-attempt provenance. The recorded
+capsule and check IDs do not authorize a cache hit, skip execution, or independently
 attest that a job succeeded. Explicit artifact-input selectors can deliver verified
 copies to successful producers' direct dependent jobs in the same attempt.
 Separate retained-input selectors can deliver an exactly pinned earlier output
@@ -365,7 +365,9 @@ in provenance; the optional payload identity RCR field is populated only when
 its digest is compatible with the existing store's SHA-256 profile.
 
 The manifest explicitly records `cache_reuse_authorized: false` and
-`job_success_asserted: false`, with no BuildInputCapsule or CheckReceipt ID.
+`job_success_asserted: false`. Current manifests include `build_input_capsule_id`
+and `check_receipt_id`. These identify local records and cannot establish
+process isolation, denied network access or measured resource consumption.
 Files may come from a contained job whose command failed, so a manifest alone
 does not claim success. The final workflow report and existing durable job
 journal own execution outcomes and later explicit check publication.
@@ -422,6 +424,14 @@ and raw SHA-256 before synced create-only publication. Empty and arbitrary binar
 payloads work. The file is private `0600`; the receipt's executable bit is never
 applied and content is never executed. An existing or racing destination is
 preserved.
+
+For both files and logs, the HTTP metadata must agree with the receipt’s
+build capsule and check receipt IDs. Older receipts with both IDs null or
+both absent require null metadata for both. The producer’s qualified
+`source_rcr` supplies `source_rcr_sha256` only for a SHA-256 source record.
+Other digest algorithms require null in that slot, even for a digest of
+the same length. A mismatch stops the download before the content request.
+Offline verification has no server metadata to compare.
 
 Only canonical HTTPS or numeric-loopback HTTP is accepted. TLS certificate and
 hostname checks remain enabled; `--ca-file` may select an explicit private CA

@@ -67,12 +67,16 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
 
     for index, (_, receipt, selector, expected) in enumerate(selections):
         row = selected_row(receipt, selector)
+        manifest = receipt["manifest"]
         metadata = json.loads(c.run("artifact", "inspect", *scope, "--id", row["artifact_id_sha256"]))
         require(metadata["type"] == "artifact_custody_result" and metadata["operation"] == "inspect"
                 and metadata["payload_verified"] is True and metadata["refs_changed"] is False
                 and metadata["artifact_id"] == row["artifact_id_sha256"]
                 and metadata["payload_sha256"] == row["payload_sha256"] == hashlib.sha256(expected).hexdigest()
                 and metadata["payload_bytes"] == row["payload_bytes"] == len(expected)
+                and metadata["build_capsule_sha256"] == manifest["build_input_capsule_id"]
+                and metadata["check_receipt_sha256"] == manifest["check_receipt_id"]
+                and manifest["producer"]["source_rcr"].endswith("/alg:2/" + metadata["source_rcr_sha256"])
                 and metadata["repository_incarnation_id"] == incarnation
                 and metadata["canonical_repository_published"] is metadata["provenance_authenticated"] is False,
                 "native store/receipt differ from independent output or stream bytes")
@@ -149,6 +153,23 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
         rejected = home / "wrong-artifact"
         result = download(server, 0, rejected, 2, wrong_path)
         require(result["code"] == "artifact_metadata_mismatch" and not rejected.exists(), "wrong selected bytes acquired output")
+        # Keep the exact native payload and locator. Change only the expected
+        # producer binding, once per field for a file and a failed step's log.
+        for index, (_, original, selector, _) in enumerate(selections):
+            manifest = original["manifest"]
+            if "stream" in selector and (manifest["observed_job_outcome"] != "failed" or selector["stream"] != "stdout"):
+                continue
+            for field in ("build_input_capsule_id", "check_receipt_id", "source_rcr"):
+                wrong = json.loads(json.dumps(original))
+                target = wrong["manifest"]["producer"] if field == "source_rcr" else wrong["manifest"]
+                value = target[field]
+                target[field] = value[:-1] + ("0" if value[-1] != "0" else "1")
+                path = copies / f"wrong-{index}-{field}.json"
+                path.write_text(json.dumps(wrong))
+                destination = home / f"rejected-{index}-{field}"
+                result = download(server, index, destination, 2, path)
+                require(result["code"] == "artifact_metadata_mismatch" and not destination.exists(),
+                        f"changed {field} admitted a download")
         # Revoke after actual successful reads, then re-enable for restart.
         grants("read")
         refused(server, "revoked-artifact")

@@ -174,6 +174,65 @@ test('CLI selects a retained job/path and publishes the same bytes without a loc
   assert((await readFile(f.output)).equals(f.bytes)); assert.equal(JSON.parse(r.stdout).artifact_id, id);
   assert(!r.stdout.includes(token) && !r.stderr.includes(token));
 });
+function bindProducer(f) {
+  const manifest = f.receipt.manifest;
+  manifest.build_input_capsule_id = f.metadata.build_capsule_sha256 = 'a1'.repeat(32);
+  manifest.check_receipt_id = f.metadata.check_receipt_sha256 = 'b2'.repeat(32);
+  f.metadata.source_rcr_sha256 = 'c3'.repeat(32);
+  manifest.producer.source_rcr = 'frankengit/rcr/v1/v1.0/alg:2/' + f.metadata.source_rcr_sha256;
+}
+for (const [kind, options] of [['file', {}], ['failed log', { log: {} }]]) {
+  test(`${kind} download checks every producer digest before requesting content`, async t => {
+    const f = await fixture(t, options);
+    bindProducer(f);
+    for (const key of ['build_capsule_sha256', 'check_receipt_sha256', 'source_rcr_sha256']) {
+      const original = f.metadata[key];
+      for (const other of [null, 'dd'.repeat(32)]) {
+        const before = f.calls.length;
+        f.metadata[key] = other;
+        await assert.rejects(f.send(), { code: 'artifact_metadata_mismatch' });
+        assert.equal(f.calls.length, before + 1);
+        assert.deepEqual(await readdir(f.dir), []);
+      }
+      f.metadata[key] = original;
+    }
+    const result = await f.send();
+    assert.equal(result.provenance_authenticated, false);
+    assert.deepEqual(await readFile(f.output), f.bytes);
+  });
+}
+test('partial or malformed producer identities refuse before transport', async t => {
+  const f = await fixture(t), m = f.receipt.manifest;
+  for (const bad of [null, 'A'.repeat(64), '00', 1]) {
+    bindProducer(f);
+    m.check_receipt_id = bad;
+    await assert.rejects(f.send(), { code: 'artifact_identity_invalid' });
+  }
+  bindProducer(f);
+  delete m.build_input_capsule_id;
+  await assert.rejects(f.send(), { code: 'artifact_identity_invalid' });
+  bindProducer(f);
+  const rcr = m.producer.source_rcr;
+  for (const value of [undefined, null, rcr.slice(0, -2), rcr.replace('rcr', 'authority-head'),
+    rcr.replace('alg:2', 'alg:02'), rcr.replace('v1.0', 'v65536.0'), rcr.replace('alg:2', 'alg:0')]) {
+    m.producer.source_rcr = value;
+    await assert.rejects(f.send(), { code: 'artifact_identity_invalid' });
+  }
+  assert.equal(f.calls.length, 0);
+});
+test('legacy null custody must match and other source algorithms cannot supply SHA-256', async t => {
+  const f = await fixture(t);
+  f.receipt.manifest.build_input_capsule_id = f.receipt.manifest.check_receipt_id = null;
+  f.receipt.manifest.producer.source_rcr = 'frankengit/rcr/v1/v1.0/alg:1/' + 'de'.repeat(32);
+  f.metadata.source_rcr_sha256 = 'de'.repeat(32);
+  await assert.rejects(f.send(), { code: 'artifact_metadata_mismatch' });
+  f.metadata.source_rcr_sha256 = null;
+  f.metadata.build_capsule_sha256 = 'ab'.repeat(32);
+  await assert.rejects(f.send(), { code: 'artifact_metadata_mismatch' });
+  f.metadata.build_capsule_sha256 = null;
+  await f.send();
+  assert.deepEqual(await readFile(f.output), f.bytes);
+});
 for (const [key, value] of [['tenant_id', '99'.repeat(16)], ['repository_id', '99'.repeat(16)],
   ['repository_incarnation_id', '99'.repeat(16)], ['trust_domain', 'different'], ['artifact_id', '99'.repeat(32)],
   ['payload_sha256', '99'.repeat(32)], ['payload_bytes', 999], ['kind', 'provenance'],
