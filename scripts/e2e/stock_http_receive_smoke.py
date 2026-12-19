@@ -253,6 +253,13 @@ def exercise_commit_edges(fg: str, commands: Commands, root: Path, source: Path,
 def check_merge_history(fg: str, commands: Commands, root: Path, source: Path,
                         fmt: str, tips: dict[str, str]) -> None:
     """Read both stores after server drain. Each merge joins two unrelated roots."""
+    heads = {}
+    for store in ("import", "state"):
+        # Build explicitly so this comparison also covers servers configured
+        # without automatic index refresh after a push.
+        scope = [str(root / store), TENANT, REPOSITORY, "--trusted-local", "--object-format", fmt]
+        built = json.loads(commands.run([fg, "graph", "ancestry", "build", *scope]))
+        heads[store] = built["authority_head"]
     for ref, tip in tips.items():
         lines = commands.local_git("-C", str(source), "rev-list", "--parents", "-1", tip)
         commit, first, second = lines.split()
@@ -265,6 +272,19 @@ def check_merge_history(fg: str, commands: Commands, root: Path, source: Path,
             chain = json.loads(commands.run([*args, "--first-parent", "--expected-head",
                                              dag["snapshot_token"]]))
             context = f"{fmt} {store} {ref}"
+            require(dag["snapshot_token"] == heads[store], context + " changed head after graph build")
+            # A first-parent-only walk would miss this edge. Its reverse
+            # must fail even though both commits belong to the same store.
+            for older, newer, expected in ((second, tip, True), (tip, second, False)):
+                answer = json.loads(commands.run([
+                    fg, "graph", "ancestry", "check-ancestor", str(root / store), TENANT, REPOSITORY,
+                    "--trusted-local", "--object-format", fmt, "--ancestor", older, "--tip", newer,
+                    "--verify-oracle",
+                ]))
+                require(answer["authority_head"] == heads[store] and
+                        answer["path_used"] == "graph_001_index" and answer["oracle_verified"] and
+                        not answer["disagreement_detected"] and answer["is_ancestor"] is expected,
+                        context + f" ancestry disagrees for {older} -> {newer}")
             require(dag["complete"] and dag["total_commits"] == 3 and
                     [row["commit"] for row in dag["commits"]] == [tip, *sorted((first, second))],
                     context + " changed topological history")
@@ -345,7 +365,8 @@ def exercise(fg: str, git: str, root: Path, fmt: str, timeout: int) -> dict[str,
             "checks": ["stock-create-delete-recreate", "independent-discoveries",
                        "per-request-auth", "conflicting-key-refusal", "native-delete",
                        "restart-replay-preserves-newer-state", "atomic-multiref",
-                       "clone-back-fsck", "native-dag-and-first-parent", "readonly-refusal",
+                       "clone-back-fsck", "native-dag-and-first-parent",
+                       "indexed-and-walked-second-parent", "readonly-refusal",
                        "all-listeners-drained"]}
 
 

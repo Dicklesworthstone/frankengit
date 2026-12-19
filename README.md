@@ -454,6 +454,37 @@ To check ancestry, start from the branch tip. Counting entries in a local
 authority-selected set, which can include earlier admitted objects that
 current refs no longer reach.
 
+### Checking the second parent on an embedded node
+
+Suppose you want to know whether the work on `A` reached `M`. A first-parent
+log can omit `A` even when the answer is yes. With the storage root, tenant
+and repository identifiers from `fg init`, set `A` and `M` to their full
+lowercase commit IDs and `FORMAT` to `sha1` or `sha256`. On a trusted local
+copy with the executable on `PATH`, `env fg` bypasses shell job control.
+
+```sh
+env fg graph ancestry build "$STORE" "$TENANT" "$REPO" \
+  --trusted-local --object-format "$FORMAT"
+env fg graph ancestry check-ancestor "$STORE" "$TENANT" "$REPO" \
+  --trusted-local --object-format "$FORMAT" \
+  --ancestor "$A" --tip "$M" --verify-oracle
+```
+
+For the merge above, look for `is_ancestor: true`. Swapping the two IDs
+should give `false`. Compare the `authority_head` in both reports with the
+`snapshot_token` from `fg log` before combining results. A branch may have
+moved between commands.
+
+The [ancestry index](docs/COMMIT_ANCESTRY_INDEX.md) stores a generation
+number for each commit. Roots have generation one. A merge gets one plus
+the largest generation among its parents. This lets the search rule out
+impossible directions quickly. Generation alone cannot establish that one
+commit reaches another. With `--verify-oracle`, an indexed answer is checked
+against a walk over the original commit objects. Look for
+`path_used: "graph_001_index"`, `oracle_verified: true` and
+`disagreement_detected: false`. To run just the object walk, use
+`--skip-index` in place of `--verify-oracle`.
+
 ### Native workflow shells and monorepo defaults
 
 Trusted-local workflows accept explicit `shell: bash` and `shell: sh`, plus
