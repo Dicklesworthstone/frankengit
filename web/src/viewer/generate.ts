@@ -41,7 +41,7 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, pageKey, rawKey, refPage, repositoryScope } from "./keys";
+import { chromeKey, directoryPage, discussionPage, filesKey, idsKey, milestonePage, pageKey, rawKey, refPage, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -53,7 +53,7 @@ import {
   type Fragment,
   home,
   ISSUES_PER_PAGE,
-  issuePage,
+  issuePages,
   isBinary,
   type ListItem,
   MAX_INLINE_TEXT,
@@ -63,7 +63,7 @@ import {
   provenance,
   pullCommentCount,
   pullImport,
-  pullPage,
+  pullPages,
   pullRecords,
   readmeOf,
   type ReadmePreview,
@@ -71,6 +71,7 @@ import {
   recordList,
   refList,
   type Repo,
+  THREAD_ROWS,
   tree as treePage,
 } from "./pages";
 import type { Chrome } from "./shell";
@@ -356,6 +357,7 @@ let chrome: Chrome;
   };
 
   const sources = pageSources(repo);
+  const threadCounts = { issues: { rendered: 0, unchanged: 0 }, pulls: { rendered: 0, unchanged: 0 } };
   const issueCounts = { open: issueData.issues.filter((row) => row.state === "open").length, closed: 0 };
   issueCounts.closed = issueData.issues.length - issueCounts.open;
   const pullCounts = { open: pullData.pulls.filter((row) => row.state === "open").length, closed: 0 };
@@ -616,10 +618,23 @@ let chrome: Chrome;
     }
   }
 
+  async function writeThread(kind: "issues" | "pulls", number: number, source: string, rows: number,
+    prepare: () => { pages: number; render(page: number): Fragment }) {
+    // For a short discussion we know the complete key set without building
+    // a timeline, sorting authors or rendering any shared page chrome.
+    let thread: ReturnType<typeof prepare> | undefined;
+    const plan = () => thread ??= prepare();
+    const pages = rows <= THREAD_ROWS ? 1 : plan().pages;
+    // A current first page does not establish that every continuation is intact.
+    for (let page = 1; page <= pages; page++) {
+      const rendered = await renderIfChanged(discussionPage(kind, number, page), source, () => plan().render(page));
+      threadCounts[kind][rendered ? "rendered" : "unchanged"]++;
+    }
+  }
+
   async function writeIssues() {
     const groups = new Map<number, ListItem[]>();
     const issueItems: ListItem[] = [];
-    let rendered = 0;
     // Every number is already known. Stage each checked discussion before
     // reading the next one. A later failure still prevents frame publication.
     for await (const h of issueData.histories) {
@@ -637,8 +652,8 @@ let chrome: Chrome;
       }
       issueItems.push(item);
       const source = sources.issue(h, issueTargets, issueData.milestones);
-      if (await renderIfChanged(`issues/${issue.number}`, source,
-        () => issuePage(repo, h, issueTargets, issueData.milestones))) rendered++;
+      await writeThread("issues", issue.number, source, h.events.length,
+        () => issuePages(repo, h, issueTargets, issueData.milestones));
     }
 
     // Stage both member filters before reading the next batch. Only the list
@@ -664,12 +679,11 @@ let chrome: Chrome;
     }
 
     await lists("issues", issueItems, issueCounts);
-    step(`${rendered} issue pages rendered (${issueData.issues.length - rendered} unchanged)`);
+    step(`${threadCounts.issues.rendered} issue pages rendered (${threadCounts.issues.unchanged} unchanged)`);
     return totals.open + totals.closed;
   }
 
   const pullItems: ListItem[] = [];
-  let renderedPulls = 0;
   for await (const h of pullData.histories) {
     // Reassemble imported records once per PR. Keep only the list item
     // after rendering so decoded multipart replies can be released.
@@ -686,11 +700,11 @@ let chrome: Chrome;
     });
     // A previously unavailable comparison can become readable at the same PR version.
     const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits, h.comments) : undefined;
-    if (await renderIfChanged(`pulls/${h.pull.number}`, sources.pull(h, comparison),
-      () => pullPage(repo, h, comparison, seen))) renderedPulls++;
+    await writeThread("pulls", h.pull.number, sources.pull(h, comparison), h.comments.length,
+      () => pullPages(repo, h, comparison, seen));
   }
   await lists("pulls", pullItems, pullCounts);
-  step(`${renderedPulls} pull request pages rendered (${pullData.pulls.length - renderedPulls} unchanged)`);
+  step(`${threadCounts.pulls.rendered} pull request pages rendered (${threadCounts.pulls.unchanged} unchanged)`);
 }
 
 // Publish the frame/provenance last, after every content batch and a fresh visibility decision.

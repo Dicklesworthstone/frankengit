@@ -334,6 +334,35 @@ a clean rebuild, use a second state directory and a separate preview
 directory. Compare the selected discussion payloads and their metadata.
 The frame includes a new generation time.
 
+### How discussion pages fit together
+
+The generator gives each issue page up to 50 events. Opening the
+issue, changing a label and posting a comment each take one slot.
+Pull request pages have a budget of 50 native comment parts. A
+migrated review can occupy several parts. If only one slot remains
+and the next review needs two, the whole review starts on the next
+page. The importer’s metadata record supplies attribution and takes
+no space in the conversation.
+
+The [renderer](src/viewer/pages.ts) first reassembles imported records
+and sorts them by time within the positions occupied by imports. Native
+replies keep their positions. Only then does it choose page boundaries.
+It also collects review locations across the entire thread so the diff
+on page one has targets for comments on later pages.
+
+The first page keeps its old key, such as `pulls/9`. The next page
+uses `pulls/9/2`. Each key gets a separate check against the same
+discussion digest. A changed reply can affect ordering or links on
+other pages, so a change invalidates the whole thread. With unchanged
+inputs, the generator can repair a damaged middle page on its own.
+After a thread shrinks, the new frame omits the extra keys even if
+their payloads remain on disk.
+
+The page budget bounds the number of records rendered together. The
+generator still reads a complete history for one discussion at a time,
+and the [store](src/viewer/store.ts) still refuses an individual value
+over 25 MiB. Such a failure leaves the previous frame selected.
+
 ### Reusing lists across publications
 
 The [generator](src/viewer/generate.ts) still reads and checks the

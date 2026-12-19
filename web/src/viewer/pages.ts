@@ -230,7 +230,7 @@ export function pageSources(r: Repo) {
     .update(JSON.stringify([kind, r.base, r.branch, r.importer, markdownLinks, record]));
   return {
     issue(h: IssueHistory, targets: ReadonlySet<string>, milestones: ReadonlyMap<number, Milestone>) {
-      const hash = discussion("issue-v1", h.issue);
+      const hash = discussion(threadLayout("issue", h.events.length), h.issue);
       const current = h.issue.milestone === null ? undefined : milestones.get(h.issue.milestone);
       if (current) hash.update(JSON.stringify(plan(current)));
       for (const event of h.events) {
@@ -245,7 +245,7 @@ export function pageSources(r: Repo) {
     },
     pull(h: PullHistory, comparison: PullDiff | undefined) {
       const { data, merge } = h.pull;
-      const hash = discussion("pull-v1", h.pull);
+      const hash = discussion(threadLayout("pull", h.comments.length), h.pull);
       const diff = comparison && "base" in comparison ? comparison : undefined;
       const ids = merge ? [merge.source_tip, merge.target_tip_before, merge.base_tip, merge.merge_commit] : [];
       if (data) ids.push(data.source_tip, data.target_tip);
@@ -1006,6 +1006,11 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags") {
 /* ---------------------------------------------------------------- issues and pull requests */
 
 export const ISSUES_PER_PAGE = 50;
+export const THREAD_ROWS = 50;
+// Keep single-page cache hits. A previous, unsplit long thread must be
+// rendered again even though its first page still has the original key.
+const threadLayout = (kind: string, rows: number) =>
+  rows > THREAD_ROWS ? `${kind}-paged-v1-${THREAD_ROWS}` : `${kind}-v1`;
 type ListCounts = { open: number; closed: number };
 
 function listRows<T>(items: T[], page: number): T[] {
@@ -1076,8 +1081,12 @@ export function pullCommentCount(r: Repo, h: PullHistory, seen = pullRecords(r, 
   return count;
 }
 
+function importedTime(o: Observation) {
+  return isoSeconds(text(o.kind === "review" ? o.record.submitted_at : o.record.created_at));
+}
+
 /** One imported discussion comment, review or inline review comment, under its GitHub author. */
-function importedPost(r: Repo, o: Observation, authorId: string | undefined): { when?: number; html: string } {
+function importedPost(r: Repo, o: Observation, authorId: string | undefined, when: number | undefined) {
   const x = o.record;
   const name = field(x.user, "login");
   const by = name ? { name, html: `<span class="who">${escape(name)}</span>` } : { name: "unknown", html: `<span class="who">unknown GitHub user</span>` };
@@ -1085,16 +1094,14 @@ function importedPost(r: Repo, o: Observation, authorId: string | undefined): { 
   const badge = name && authorId && field(x.user, "id") === authorId ? ` <span class="badge">author</span>` : "";
   const body = text(x.body) ?? "";
   if (o.kind === "review") {
-    const when = isoSeconds(text(x.submitted_at));
     const state = text(x.state)?.toLowerCase().replace(/_/g, " ");
     const what = `reviewed on GitHub${state ? `: ${escape(state)}` : ""}`;
-    if (body.trim()) return { when, html: post(r, by, when, body, url, `${badge} <span class="badge">${what}</span>`) };
+    if (body.trim()) return post(r, by, when, body, url, `${badge} <span class="badge">${what}</span>`);
     const source = url ? ` · <a class="imported" href="${escape(url)}" rel="nofollow noopener">imported from GitHub</a>` : "";
-    return { when, html: eventLine(ICON.comment, "", `${by.html} ${what}${when ? ` ${date(when)}` : ""}${source}`) };
+    return eventLine(ICON.comment, "", `${by.html} ${what}${when ? ` ${date(when)}` : ""}${source}`);
   }
-  const when = isoSeconds(text(x.created_at));
   const path = o.kind === "inline-review-comment" ? text(x.path) : undefined;
-  return { when, html: post(r, by, when, body, url, `${badge}${path ? ` <span class="meta">on <code>${escape(path)}</code></span>` : ""}`) };
+  return post(r, by, when, body, url, `${badge}${path ? ` <span class="meta">on <code>${escape(path)}</code></span>` : ""}`);
 }
 
 function stateIcon(kind: "issues" | "pulls", state: string) {
@@ -1212,7 +1219,7 @@ function issueReference(r: Repo, targets: ReadonlySet<string> | undefined, kind:
   return targets?.has(page) ? `<a ${selectionHref(`${r.base}/${page}`)}>${label}</a>` : label;
 }
 
-export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>, milestones?: ReadonlyMap<number, Milestone>): Fragment {
+export function issuePages(r: Repo, h: IssueHistory, targets?: ReadonlySet<string>, milestones?: ReadonlyMap<number, Milestone>) {
   const is = h.issue;
   const width = principalWidth(h.events, is.opened_by);
   const actor = (id: string, prov?: Imported) => opener(id, prov, width);
@@ -1226,70 +1233,8 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
   // The importer emits one close for an already closed source issue. Later
   // reopen/close cycles belong to the native history.
   const originalClose = h.events.find(e => e.action.name === "close");
-  const timeline: string[] = [];
-  // A historical span must never bring back a cleared description or
-  // expose an import's attribution envelope as quoted discussion text.
-  const visibleBodies = new Set<number>();
-  if (edit) visibleBodies.add(edit.version);
-  else if (!openProv && openEvent) visibleBodies.add(openEvent.version);
-  for (const e of h.events) {
-    const a = e.action;
-    if (a.name === "open") {
-      timeline.push(edit
-        ? post(r, actor(edit.actor), undefined, is.body, undefined, ` <span class="badge">edited description</span>`)
-        : post(r, who, openedAt, openProv?.body ?? is.body, openProv?.url, ` <span class="badge">author</span>`));
-    } else if (a.name === "comment" || a.name === "comment-anchored") {
-      const prov = provenance(r, e.actor, a.body);
-      const by = actor(e.actor, prov);
-      const sameAuthor = e.actor === is.opened_by &&
-        ((!openProv && !prov) || (openProv?.login && openProv.login === prov?.login));
-      const author = sameAuthor ? ` <span class="badge">author</span>` : "";
-      let location = "";
-      if (a.name === "comment-anchored") {
-        const anchor = a.anchor!;
-        const excerpt = h.excerpts?.get(e.version);
-        const target = h.events[anchor.target_version - 1]!;
-        const description = target.action.name === "open" || target.action.name === "edit";
-        const quote = excerpt && visibleBodies.has(target.version)
-          ? `<code>${escape(excerpt.text)}</code>${excerpt.truncated ? "…" : ""}`
-          : description && edit ? "Previous description" : "Imported text";
-        location = `<div class="review-location">Reply on version ${target.version} · bytes [${anchor.byte_start}, ${anchor.byte_end})<br>${quote}
-          <details><summary>Recorded anchor</summary>Anchor ID <code>${escape(anchor.anchor_id)}</code><br>Parse profile SHA-256 <code>${escape(anchor.parse_profile_sha256)}</code></details></div>`;
-      }
-      if (!prov) visibleBodies.add(e.version);
-      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov?.body ?? a.body!, prov?.url, author, location));
-    } else if (a.name === "close") {
-      const when = e === originalClose && e.actor === is.opened_by ? isoSeconds(openProv?.closedAt) : undefined;
-      const reason = openProv?.stateReason === "not_planned" ? " as not planned" : openProv?.stateReason === "completed" ? " as completed" : "";
-      timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${when !== undefined ? `${reason} ${date(when)}` : ""}`));
-    } else if (a.name === "reopen") {
-      timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
-    } else if (a.name === "set-milestone") {
-      const number = a.milestone!;
-      const target = milestones?.has(number)
-        ? `<a ${selectionHref(`${r.base}/milestones/${number}`)}>#${number}</a>` : `#${number}`;
-      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} set milestone ${target} at version ${a.expected_milestone_version}`));
-    } else if (a.name === "assign" || a.name === "unassign") {
-      const ids = a.assignees!.map(id => `<code>${escape(id)}</code>`).join(", ");
-      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
-    } else if (a.name === "add-cross-reference" || a.name === "remove-cross-reference") {
-      const add = a.name === "add-cross-reference";
-      const target = issueReference(r, targets, a.target_kind!, a.target_id!);
-      const note = add && a.note ? ` — ${escape(a.note)}` : "";
-      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${add ? "linked" : "unlinked"} ${target}${note}`));
-    } else {
-      const changes = [];
-      if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
-      if (a.name === "edit" && a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
-      if ((a.name === "edit" || a.name === "add-labels") && a.labels) changes.push(a.labels.length ? a.labels.map(labelPill).join(" ") : "cleared labels");
-      const action = a.name === "clear-milestone" ? "cleared the milestone"
-        : a.name === "add-labels" ? "added labels"
-        : a.name === "lock" ? "locked the discussion"
-        : a.name === "unlock" ? "unlocked the discussion" : "";
-      const summary = a.name === "edit" ? changes.join(" · ") : [action, ...changes].join(" ");
-      timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${summary}`));
-    }
-  }
+  const visibleDescription = edit ?? (openProv ? undefined : openEvent);
+  const quotable = new Map<number, boolean>();
   const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
   const related = is.cross_references.map(edge =>
     `<p>${issueReference(r, targets, edge.target_kind, edge.target_id)}${edge.note ? `<br>${escape(edge.note)}` : ""}</p>`).join("");
@@ -1298,12 +1243,83 @@ export function issuePage(r: Repo, h: IssueHistory, targets?: ReadonlySet<string
   const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>
     ${plan ? `<section><h2>Milestone</h2>${plan}</section>` : ""}
     ${related ? `<section><h2>Cross-references</h2>${related}</section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
-  return {
-    title: `${is.title} · Issue #${is.number}`,
-    tab: "issues",
-    description: `Issue #${is.number}: ${is.title}`,
-    html: `<div class="ihead"><h1>${escape(is.title)} <span>#${is.number}</span></h1><div class="sub">${state}<span>${who.html} opened this issue${openedAt !== undefined ? ` ${date(openedAt)}` : ""} · ${plural(is.comments, "comment")}</span></div></div><div class="cols"><div class="timeline">${timeline.join("")}</div>${side}</div>`,
-  };
+  const pages = Math.max(1, Math.ceil(h.events.length / THREAD_ROWS));
+  function render(page: number): Fragment {
+    const start = (page - 1) * THREAD_ROWS;
+    const timeline: string[] = [];
+    for (const e of h.events.slice(start, start + THREAD_ROWS)) {
+      const a = e.action;
+      if (a.name === "open") {
+        timeline.push(edit
+          ? post(r, actor(edit.actor), undefined, is.body, undefined, ` <span class="badge">edited description</span>`)
+          : post(r, who, openedAt, openProv?.body ?? is.body, openProv?.url, ` <span class="badge">author</span>`));
+      } else if (a.name === "comment" || a.name === "comment-anchored") {
+        const prov = provenance(r, e.actor, a.body);
+        quotable.set(e.version, !prov);
+        const by = actor(e.actor, prov);
+        const sameAuthor = e.actor === is.opened_by &&
+          ((!openProv && !prov) || (openProv?.login && openProv.login === prov?.login));
+        const author = sameAuthor ? ` <span class="badge">author</span>` : "";
+        let location = "";
+        if (a.name === "comment-anchored") {
+          const anchor = a.anchor!;
+          const excerpt = h.excerpts?.get(e.version);
+          const target = h.events[anchor.target_version - 1]!;
+          const description = target.action.name === "open" || target.action.name === "edit";
+          // A reply can quote an earlier page. Only quote a currently visible
+          // native body, never the import envelope or a replaced description.
+          if (!quotable.has(target.version)) {
+            quotable.set(target.version, description ? target === visibleDescription
+              : !provenance(r, target.actor, target.action.body));
+          }
+          const quote = excerpt && quotable.get(target.version)
+            ? `<code>${escape(excerpt.text)}</code>${excerpt.truncated ? "…" : ""}`
+            : description && edit ? "Previous description" : "Imported text";
+          location = `<div class="review-location">Reply on version ${target.version} · bytes [${anchor.byte_start}, ${anchor.byte_end})<br>${quote}
+            <details><summary>Recorded anchor</summary>Anchor ID <code>${escape(anchor.anchor_id)}</code><br>Parse profile SHA-256 <code>${escape(anchor.parse_profile_sha256)}</code></details></div>`;
+        }
+        timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov?.body ?? a.body!, prov?.url, author, location));
+      } else if (a.name === "close") {
+        const when = e === originalClose && e.actor === is.opened_by ? isoSeconds(openProv?.closedAt) : undefined;
+        const reason = openProv?.stateReason === "not_planned" ? " as not planned" : openProv?.stateReason === "completed" ? " as completed" : "";
+        timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${when !== undefined ? `${reason} ${date(when)}` : ""}`));
+      } else if (a.name === "reopen") {
+        timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
+      } else if (a.name === "set-milestone") {
+        const number = a.milestone!;
+        const target = milestones?.has(number)
+          ? `<a ${selectionHref(`${r.base}/milestones/${number}`)}>#${number}</a>` : `#${number}`;
+        timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} set milestone ${target} at version ${a.expected_milestone_version}`));
+      } else if (a.name === "assign" || a.name === "unassign") {
+        const ids = a.assignees!.map(id => `<code>${escape(id)}</code>`).join(", ");
+        timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${a.name === "assign" ? "assigned" : "unassigned"} ${ids}`));
+      } else if (a.name === "add-cross-reference" || a.name === "remove-cross-reference") {
+        const add = a.name === "add-cross-reference";
+        const target = issueReference(r, targets, a.target_kind!, a.target_id!);
+        const note = add && a.note ? ` — ${escape(a.note)}` : "";
+        timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${add ? "linked" : "unlinked"} ${target}${note}`));
+      } else {
+        const changes = [];
+        if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
+        if (a.name === "edit" && a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
+        if ((a.name === "edit" || a.name === "add-labels") && a.labels) changes.push(a.labels.length ? a.labels.map(labelPill).join(" ") : "cleared labels");
+        const action = a.name === "clear-milestone" ? "cleared the milestone"
+          : a.name === "add-labels" ? "added labels"
+          : a.name === "lock" ? "locked the discussion"
+          : a.name === "unlock" ? "unlocked the discussion" : "";
+        const summary = a.name === "edit" ? changes.join(" · ") : [action, ...changes].join(" ");
+        timeline.push(eventLine(ICON.history, "", `${actor(e.actor).html} ${summary}`));
+      }
+    }
+    const nav = pager(`${r.base}/issues/${is.number}`, page, pages, undefined, ["Previous", "Next"]);
+    return {
+      title: `${is.title} · Issue #${is.number}${page === 1 ? "" : `, page ${page}`}`,
+      tab: "issues",
+      description: `Issue #${is.number}: ${is.title}`,
+      html: `<div class="ihead"><h1>${escape(is.title)} <span>#${is.number}</span></h1><div class="sub">${state}<span>${who.html} opened this issue${openedAt !== undefined ? ` ${date(openedAt)}` : ""} · ${plural(is.comments, "comment")}</span></div></div><div class="cols"><div class="timeline">${timeline.join("")}${nav}</div>${side}</div>`,
+    };
+  }
+  return { pages, render };
 }
 
 const comparisonOmission = {
@@ -1327,17 +1343,20 @@ function pullCommits(r: Repo, source: string, base: string) {
   return { commits: newest.reverse(), complete: next === base };
 }
 
-function reviewLocation(c: PullComment, comparison: PullDiff | undefined, targets: Set<string>) {
+function reviewTarget(c: PullComment, comparison: PullDiff | undefined) {
+  const file = comparison && "base" in comparison ? comparison.fileByComment?.get(c.version) : undefined;
+  if (c.anchor && file !== undefined && file < MAX_DRAWN_FILES) return reviewId(file, c.anchor.side, c.anchor.line_start + 1);
+}
+
+function reviewLocation(c: PullComment, id: string | undefined, first: string) {
   const a = c.anchor;
   if (!a) return "";
-  const file = comparison && "base" in comparison ? comparison.fileByComment?.get(c.version) : undefined;
-  const id = file !== undefined && file < MAX_DRAWN_FILES ? reviewId(file, a.side, a.line_start + 1) : undefined;
-  if (id) targets.add(id);
   const name = pathHtml(pathKey(Buffer.from(a.path_hex, "hex")));
   const lines = `L${a.line_start + 1}${a.line_count > 1 ? "–L" + (a.line_start + a.line_count) : ""}`;
   const label = `<code><bdi>${name}</bdi> ${lines}</code>`;
+  const href = id && (first ? selectionHref(`${first}#${id}`) : `href="#${id}"`);
   return `<div class="review-location"><span class="badge">${c.anchor_status === "exact" ? "Exact" : "Outdated"}</span>
-    ${a.side === "before" ? "Before" : "After"} · ${id ? `<a href="#${id}">${label}</a>` : label}
+    ${a.side === "before" ? "Before" : "After"} · ${href ? `<a ${href}>${label}</a>` : label}
     <details><summary>Original source · PR version ${a.pull_request_version}</summary>
     <div>Blob <code>${a.blob}</code> · mode ${a.mode} · bytes [${a.byte_start}, ${a.byte_end})</div>
     <div>${a.comparison === "direct" ? "Direct comparison" : "Merge base"} · <code>${a.compared_base}</code></div>
@@ -1358,20 +1377,21 @@ function principalWidth(events: readonly { actor: string }[], ...principals: (st
   return width;
 }
 
-export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined, seen = pullRecords(r, h)): Fragment {
+export function pullPages(r: Repo, h: PullHistory, comparison: PullDiff | undefined, seen = pullRecords(r, h)) {
   const p = h.pull;
   const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
   const oid = (id: string) => commitReference(r, id);
   if (p.merge_only && p.merge) {
     const m = p.merge;
     const title = `Merge receipt #${p.number}`;
-    return {
+    const receipt: Fragment = {
       title, tab: "pulls",
       html: `<div class="ihead"><h1>${title}</h1><div class="sub"><span class="state merged">${ICON.merged}Merged</span>
         <span>${ref(m.source_ref, m.source_ref_hex)} into ${ref(m.target_ref, m.target_ref_hex)} as ${oid(m.merge_commit)}</span></div></div>
         <p class="note">The forge recorded this merge without a pull request.</p>
         <ul class="rows box"><li>Source tip ${oid(m.source_tip)}</li><li>Previous target ${oid(m.target_tip_before)}</li><li>Merge base ${oid(m.base_tip)}</li></ul>`,
     };
+    return { pages: 1, render: () => receipt };
   }
   const d = p.data;
   const range = d && comparison && "base" in comparison ? pullCommits(r, d.source_tip, comparison.base) : undefined;
@@ -1385,31 +1405,44 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
     : opener(id, undefined, width).html;
   const title = d?.title ?? `Pull request ${p.number}`;
   const targets = new Set<string>();
-  const entries: { when?: number; html: string; imported: boolean }[] = [];
-  for (const [i, c] of h.comments.entries()) {
-    const o = seen[i];
-    // A later part of a record, or the record of the pull request itself, which the header shows.
-    if (o === null || o?.kind === "pull-metadata") continue;
-    if (o) {
-      entries.push({ ...importedPost(r, o, imp?.authorId), imported: true });
-      continue;
+  // Sort only the imported slots, before pagination. A native reply
+  // between imports stays in place even when the imports change pages.
+  type Row = { comment: PullComment; imported?: Observation; when?: number; parts: number; target?: string };
+  const entries: Row[] = [];
+  const slots: number[] = [];
+  for (let i = 0; i < h.comments.length; i++) {
+    const comment = h.comments[i]!;
+    const imported = seen[i];
+    if (imported === null || imported?.kind === "pull-metadata") continue;
+    if (imported) {
+      let parts = 1;
+      while (seen[i + parts] === null) parts++;
+      slots.push(entries.length);
+      entries.push({ comment, imported, parts, when: importedTime(imported) });
+    } else {
+      // The patch is on page one. Give it targets for later replies too.
+      const target = reviewTarget(comment, comparison);
+      if (target) targets.add(target);
+      entries.push({ comment, target, parts: 1 });
     }
-    // Issue import blocks have no attribution semantics in a PR discussion.
-    const location = reviewLocation(c, comparison, targets);
-    entries.push({ html: post(r, opener(c.actor, undefined, width), undefined, c.body, undefined, "", location), imported: false });
   }
-  // The import wrote discussion comments, reviews and inline comments one kind after another; in
-  // their own slots they read in GitHub's order, by time. The forge's own comments stay put.
-  const slots = entries.flatMap((e, i) => (e.imported ? [i] : []));
-  const byTime = slots.map((i) => entries[i]!).sort((a, b) => (a.when ?? Number.MAX_SAFE_INTEGER) - (b.when ?? Number.MAX_SAFE_INTEGER));
+  const byTime = slots.map(i => entries[i]!).sort((a, b) =>
+    (a.when ?? Number.MAX_SAFE_INTEGER) - (b.when ?? Number.MAX_SAFE_INTEGER));
   for (const [k, slot] of slots.entries()) entries[slot] = byTime[k]!;
-  // A close or retarget can be the last metadata action. The selected PR
-  // row doesn't identify the writer of a replacement description.
-  const description = `<div class="post"><span class="avatar" aria-hidden="true">${ICON.pull}</span><div class="box">
-    <div class="boxhead"><b>Current description</b></div><div class="md">${postBody(r, d?.body ?? "")}</div></div></div>`;
-  const timeline = [description, ...entries.map((e) => e.html)];
-  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${oid(p.merge.merge_commit)}`));
-  else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", "<b>Closed</b>"));
+
+  // Charge all native parts to the same page. The import profile limits
+  // one reassembled observation to at most 33 parts.
+  const starts = [0];
+  let used = 0;
+  for (const [i, row] of entries.entries()) {
+    if (used && used + row.parts > THREAD_ROWS) {
+      starts.push(i);
+      used = 0;
+    }
+    used += row.parts;
+  }
+  const pages = starts.length;
+  const first = `${r.base}/pulls/${p.number}`;
   const state = p.state === "open" ? `<span class="state open">${ICON.pull}Open</span>` : p.state === "merged" ? `<span class="state merged">${ICON.merged}Merged</span>` : `<span class="state declined">${ICON.pullClosed}Closed</span>`;
   const refs = d ? `${ref(d.target_ref, d.target_ref_hex)} ← ${ref(d.source_ref, d.source_ref_hex)}` : "";
   const branches = imp?.base && imp.head ? `<p class="prov">Originally into <code>${escape(imp.base)}</code> from <code>${escape(imp.head)}</code>.</p>` : "";
@@ -1419,30 +1452,58 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const original = prov ? `<section><h2>GitHub snapshot</h2>
     <p class="prov"><a href="${escape(prov.url)}" rel="nofollow noopener">Imported from GitHub</a>${opened !== undefined ? ` · Opened ${date(opened)}` : ""}${outcome ? ` · ${outcome}` : ""}${closed !== undefined ? ` ${date(closed)}` : ""}</p>
     ${branches}<p class="prov">Names and dates in the import are historical attribution.</p></section>` : "";
-  const partial = range && !range.complete;
-  const commitRows = commits.length
-    ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
-        .map((c) => `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${plainSubject(c)}</a><div class="sub">${authorSummary(c)}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
-        .join("")}</ul></section>`
-    : "";
-  let filesHtml = "";
-  if (d && comparison) {
-    const tips = `Recorded target ${oid(d.target_tip)} · Recorded source ${oid(d.source_tip)}`;
-    const detail = "omitted" in comparison
-      ? `<p class="note">${comparisonOmission[comparison.omitted]}</p>`
-      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files, "", targets, { repo: r })}`;
-    const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
-    filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
-  }
   const labels = p.labels.length ? p.labels.map(labelPill).join(" ") : `<p class="meta">${p.labels_version ? "Cleared" : "No labels set"}</p>`;
   const side = `<aside><section><h2>Labels</h2>${labels}
     ${p.labels_actor ? `<p class="prov">Label version ${p.labels_version} by ${actor(p.labels_actor)}</p>` : ""}</section>
     <section><h2>On the forge</h2><p class="prov">Forge record version ${p.version}. Discussion version ${h.comments.at(-1)?.version ?? 0}.</p>
     <p class="prov">Last metadata action by ${actor(p.last_metadata_actor)}</p></section>${original}</aside>`;
-  return {
-    title: `${title} · Pull request #${p.number}`,
-    tab: "pulls",
-    description: `Pull request #${p.number}: ${title}`,
-    html: `<div class="ihead"><h1>${escape(title)} <span>#${p.number}</span></h1><div class="sub">${state}<span>Opened by ${who.html}${prov ? " on GitHub" : ""}</span><span>${refs}</span></div></div><div class="cols"><div class="stack"><div class="timeline">${timeline.join("")}</div>${commitRows}${filesHtml}</div>${side}</div>`,
-  };
+
+  function render(page: number): Fragment {
+    const start = starts[page - 1];
+    if (start === undefined) throw new RangeError("Missing pull discussion page");
+    const timeline: string[] = [];
+    // A close or retarget need not identify the writer of the description.
+    if (page === 1) {
+      timeline.push(`<div class="post"><span class="avatar" aria-hidden="true">${ICON.pull}</span><div class="box">
+    <div class="boxhead"><b>Current description</b></div><div class="md">${postBody(r, d?.body ?? "")}</div></div></div>`);
+    } else {
+      timeline.push(`<a class="btn" ${selectionHref(first)}>View description and changes</a>`);
+    }
+    for (const row of entries.slice(start, starts[page])) {
+      if (row.imported) {
+        timeline.push(importedPost(r, row.imported, imp?.authorId, row.when));
+      } else {
+        const c = row.comment;
+        const location = reviewLocation(c, row.target, page === 1 ? "" : first);
+        timeline.push(post(r, opener(c.actor, undefined, width), undefined, c.body, undefined, "", location));
+      }
+    }
+    if (page === pages) {
+      if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${oid(p.merge.merge_commit)}`));
+      else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", "<b>Closed</b>"));
+    }
+    const nav = pager(first, page, pages, undefined, ["Previous", "Next"]);
+    const partial = range && !range.complete;
+    const commitRows = page === 1 && commits.length
+      ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
+          .map((c) => `<li><div class="main"><a class="title" ${commitHref(r, c.oid)}>${plainSubject(c)}</a><div class="sub">${authorSummary(c)}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
+          .join("")}</ul></section>`
+      : "";
+    let filesHtml = "";
+    if (page === 1 && d && comparison) {
+      const tips = `Recorded target ${oid(d.target_tip)} · Recorded source ${oid(d.source_tip)}`;
+      const detail = "omitted" in comparison
+        ? `<p class="note">${comparisonOmission[comparison.omitted]}</p>`
+        : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files, "", targets, { repo: r })}`;
+      const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
+      filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
+    }
+    return {
+      title: `${title} · Pull request #${p.number}${page === 1 ? "" : `, page ${page}`}`,
+      tab: "pulls",
+      description: `Pull request #${p.number}: ${title}`,
+      html: `<div class="ihead"><h1>${escape(title)} <span>#${p.number}</span></h1><div class="sub">${state}<span>Opened by ${who.html}${prov ? " on GitHub" : ""}</span><span>${refs}</span></div></div><div class="cols"><div class="stack"><div class="timeline">${timeline.join("")}${nav}</div>${commitRows}${filesHtml}</div>${side}</div>`,
+    };
+  }
+  return { pages, render };
 }

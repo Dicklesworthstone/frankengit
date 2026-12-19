@@ -44,7 +44,7 @@ import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
-import { blob, commitList, commitPage, containingPages, diffSection, home, issuePage, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPage, pullRecords, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
+import { blob, commitList, commitPage, containingPages, diffSection, home, issuePages, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPages, pullRecords, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
 import { publicPageStore } from "./publication";
 import {
   createRecoveryCounters,
@@ -152,6 +152,9 @@ function repo(ids: string[], importer?: string): Repo {
     counts: { commits: ids.length, branches: 1, tags: 0 },
   };
 }
+
+const issuePage = (...args: Parameters<typeof issuePages>) => issuePages(...args).render(1);
+const pullPage = (...args: Parameters<typeof pullPages>) => pullPages(...args).render(1);
 
 const A = "abc1234" + "0".repeat(33);
 const B = "abc1299" + "0".repeat(33);
@@ -1385,6 +1388,36 @@ describe("provenance", () => {
     expect(html).toContain(">principal aaaaaaaab</span>");
     expect(html).not.toContain(">principal aaaaaaaa</span>");
   });
+  test("issue replies quote a prior page without exposing a replaced body or imported envelope", () => {
+    const first = { version: 1, actor: issueAuthor, action: { name: "open", body: "Earlier", title: openedIssue.title } };
+    const events: IssueHistory["events"] = [
+      first,
+      { version: 2, actor: reviewer, action: { name: "comment", body: "Useful <line>" } },
+      { version: 3, actor: "importer", action: { name: "comment", body: block(url) } },
+      ...Array.from({ length: 46 }, (_, i) => ({
+        version: i + 4, actor: reviewer, action: { name: "comment", body: "Reply" },
+      })),
+      { version: 50, actor: reviewer, action: { name: "edit", body: "Current" } },
+    ];
+    const excerpts = new Map<number, { text: string; truncated: boolean }>();
+    for (const [index, text] of ["Earlier", "Useful <line>", "Imported GitHub"].entries()) {
+      const version = index + 51;
+      const anchor = { target_version: index + 1, byte_start: 0, byte_end: text.length,
+        anchor_id: "f".repeat(64), parse_profile_sha256: "b".repeat(64) };
+      events.push({ version, actor: reviewer, action: { name: "comment-anchored", body: "Answer", anchor } });
+      excerpts.set(version, { text, truncated: false });
+    }
+    const issue = { ...openedIssue, body: "Current", version: 53, comments: 51, last_actor: reviewer };
+    const thread = issuePages(repo([A], "importer"), { issue, events, excerpts });
+    // Rebuilding a damaged page must work without first rendering its predecessor.
+    const last = thread.render(2).html;
+    expect(last).toContain("Previous description");
+    expect(last).toContain("<code>Useful &lt;line&gt;</code>");
+    expect(last).toContain("Imported text");
+    expect(last).not.toMatch(/Earlier|Imported GitHub/);
+    expect(thread.render(1).html).toContain("Current");
+    expect(thread.render(2).html).toBe(last);
+  });
   test("a source that is not a GitHub issue or pull request URL is refused", () => {
     expect(provenance(repo([A], "importer"), "importer", block("javascript:alert(1)"))).toBeUndefined();
     expect(provenance(repo([A], "importer"), "importer", block("https://evil.example/o/demo/issues/7"))).toBeUndefined();
@@ -1567,6 +1600,37 @@ describe("imported pull request records", () => {
 });
 
 describe("pullPage", () => {
+  test("long threads order imports before splitting, keep native slots and never split one observation", () => {
+    const r = repo([A, B], "importer");
+    const ordinary = (body: string) => ({ version: 1, actor: reviewer, body });
+    const multi = recordComments("discussion-comment",
+      remark("61", "alice", "2026-03-05T01:00:00Z", "First part " + "雪".repeat(12_000) + " Last part"));
+    expect(multi).toHaveLength(2);
+    const h = pull([
+      ...recordComments("pull-metadata", META),
+      ...Array.from({ length: 48 }, (_, i) => ordinary(`Native ${i}`)),
+      ...multi,
+      ordinary("Between imports"),
+      ...recordComments("discussion-comment", remark("62", "bob", "2026-03-04T22:00:00Z", "Earlier import")),
+    ]);
+    const pages = pullPages(r, h, { omitted: "resource_limit" });
+    expect(pages.pages).toBe(2);
+    const first = pages.render(1).html;
+    const second = pages.render(2).html;
+    expect(first.indexOf("Earlier import")).toBeGreaterThan(0);
+    expect(first.indexOf("Between imports")).toBeGreaterThan(first.indexOf("Earlier import"));
+    expect(first).toContain("exceeded the forge’s review limit");
+    expect(first).not.toMatch(/First part|Last part|<b>Closed<\/b>/);
+    expect(second).toContain("First part");
+    expect(second).toContain("Last part");
+    expect(second).toContain("<b>Closed</b>");
+    expect(second).not.toMatch(/Current description|Earlier import|Between imports|Files changed|utf8-json-fragment/);
+    const edge = pull([h.comments[0]!, ...h.comments.slice(1, 49), ordinary("49th native"), ...multi]);
+    const boundary = pullPages(r, edge, undefined);
+    expect(boundary.pages).toBe(2);
+    expect(boundary.render(1).html).not.toContain("First part");
+    expect(boundary.render(2).html).toContain("Last part");
+  });
   test("PR commits stop before the recorded merge base even when the target is another branch", () => {
     const fork = repo([A, B, C]);
     fork.commits.set(C, { ...commit(C), subject: "Shared ancestor" });
@@ -3262,8 +3326,14 @@ describe("native Forge Source API viewer client", () => {
     const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, { ...pullScope, snapshot_token });
     try {
       const h = (await read()).issues[0]!;
-      const html = issuePage(repo([A]), h, new Set(["issues/2", "pulls/2"])).html;
-      expect(html).toContain("unassigned");
+      const thread = issuePages(repo([A]), h, new Set(["issues/2", "pulls/2"]));
+      expect(thread.pages).toBe(3);
+      const html = thread.render(1).html;
+      expect(html).not.toContain("unassigned");
+      expect(thread.render(2).html).not.toContain("unassigned");
+      const lastPage = thread.render(3).html;
+      expect(lastPage.match(/unassigned/g)).toHaveLength(1);
+      expect(lastPage).toContain("unlocked the discussion");
       expect(html).toContain(actor);
       expect(html).toContain("&lt;img src=x&gt; [link](https://example.net)");
       expect(html).not.toContain("<img src=x>");
@@ -3599,6 +3669,18 @@ describe("native Forge Source API viewer client", () => {
       const h = result.pulls[0]!;
       const r = repo([A, B, C], reviewer);
       const linked = await pullDiff(forge, h.pull, result.selection, undefined, h.comments);
+      const long = pull([...Array.from({ length: 50 }, (_, i) => ({ ...plain, body: `Native ${i}` })), ...h.comments], reviewer);
+      const longDiff = await pullDiff(forge, long.pull, result.selection, undefined, long.comments);
+      const thread = pullPages(r, long, longDiff);
+      const pin = "3".repeat(64);
+      const second = serveList(thread.render(2).html, pin);
+      const firstPage = thread.render(1).html;
+      for (const name of ["review:0:before:1", "review:0:after:2"]) {
+        expect(second).toContain(`href="/forge/demo/pulls/9?fg_source=${pin}#${name}"`);
+        expect(firstPage.split(`id="${name}"`)).toHaveLength(2);
+      }
+      expect(second).not.toContain("Files changed");
+      expect(firstPage).not.toContain("Check this range");
       const unlinked = await pullDiff(forge, h.pull, result.selection);
       expect(pullPage(r, h, unlinked).html).not.toContain('href="#review:');
       expect(pageSources(r).pull(h, linked)).not.toBe(pageSources(r).pull(h, unlinked));
@@ -4588,7 +4670,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("details"));
   test("generate.ts end-to-end: branch and tag continuations pin, reuse, repair and retire independently",
     () => exerciseGenerator("refs"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories" | "details" | "refs") {
+  test("generate.ts end-to-end: long threads keep pinned, repairable pages across native windows",
+    () => exerciseGenerator("threads"));
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories" | "details" | "refs" | "threads") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -4607,7 +4691,13 @@ describe("native Forge Source API viewer client", () => {
     };
     let unborn = scenario === "unborn";
     let archivedTitle = "Archived plan";
-    let issueVisible = unborn || scenario === "details";
+    let issueVisible = unborn || scenario === "details" || scenario === "threads";
+    let pullLength = 1;
+    if (scenario === "threads") {
+      issue.comments = 96;
+      issue.version += issue.comments;
+      pullLength = 101;
+    }
     const discussionReads: string[] = [];
     const readme = "See #7\n";
     const blobPaths: string[] = [];
@@ -4784,6 +4874,17 @@ describe("native Forge Source API viewer client", () => {
             ...(fault === "issue-source" && p.endsWith("issues") ? { tenant_id: "f".repeat(32) } : {}) });
         }
         if (p === "/api/v1/pulls/9/comments") {
+          if (scenario === "threads") {
+            if (u.searchParams.get("expected_head") !== snap) return new Response("missing PR pin", { status: 400 });
+            const after = Number(u.searchParams.get("after"));
+            const comments = Array.from({ length: Math.min(100, pullLength - after) }, (_, i) => ({
+              actor: reviewer, version: after + i + 1, body: `Pull reply ${after + i + 1}.`,
+            }));
+            const complete = after + comments.length === pullLength;
+            return Response.json({ ...conversation, snapshot_token: after && fault === "moved-thread" ? "changed" : snap,
+              number: 9, found: true, after, limit: 100, discussion_version: pullLength, comments, complete,
+              next_after: complete ? null : after + comments.length });
+          }
           const anchor = { ...reviewAnchor(), comparison: "direct", compared_base: A, side: "before", path_hex: strToHex("prior.txt") };
           const comments = [
             { version: 1, actor: reviewer, body: "Original line", anchor, anchor_status: fault === "anchor-status" ? "outdated" : "exact" },
@@ -4835,8 +4936,10 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/issues/7" && issueVisible) {
           if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
+          const after = Number(u.searchParams.get("after_version"));
           return Response.json({
-            ...issueScope, type: "issue_history", snapshot_token: snap, found: true, after_version: 0, limit: 100, next_after_version: null,
+            ...issueScope, type: "issue_history", snapshot_token: snap, found: true,
+            after_version: after, limit: 100, next_after_version: issue.version > after + 100 ? after + 100 : null,
             issue: fault === "issue-body" ? { ...issue, body: "Different" } : issue,
             events: [
               { version: 1, actor: issueAuthor, action: { name: "open", title: issue.title, body: "Old text", labels: [] } },
@@ -4846,7 +4949,10 @@ describe("native Forge Source API viewer client", () => {
                 version: added_at_version, actor: added_by,
                 action: { name: "add-cross-reference", target_kind, target_id, note: fault === "issue-link" ? "changed" : note },
               })),
-            ],
+              ...Array.from({ length: issue.comments }, (_, i) => ({
+                version: i + 6, actor: reviewer, action: { name: "comment", body: `Issue reply ${i + 6}.` },
+              })),
+            ].slice(after, after + 100),
           });
         }
         if (mode === "legacy404" && p.startsWith("/api/v1/source/")) {
@@ -5151,7 +5257,7 @@ describe("native Forge Source API viewer client", () => {
         expect(credentialOnDataRequest).toBe(false);
         return;
       }
-      if (scenario === "refs" || scenario === "directories") {
+      if (scenario === "refs" || scenario === "directories" || scenario === "threads") {
         const path = "/forge/demo/tree/main/docs/";
         const frame = () => JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
         const read = async (query: string, status = 200, resource = path, method = "GET") => {
@@ -5165,6 +5271,60 @@ describe("native Forge Source API viewer client", () => {
         };
         const initial = await navigationSource(scope, frame());
         const next = "?page=2&fg_source=" + initial;
+        if (scenario === "threads") {
+          const issues = "/forge/demo/issues/7";
+          const pulls = "/forge/demo/pulls/9";
+          const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+          for (const [url, kind] of [[issues, "Issue"], [pulls, "Pull"]] as const) {
+            const first = await read("", 200, url);
+            expect(first).toContain(`href="${url}?page=2&amp;fg_source=${initial}" rel="next"`);
+            expect(first).toContain(`${kind} reply 50.`);
+            expect(first).not.toContain(`${kind} reply 51.`);
+            const second = await read(next, 200, url);
+            expect(second).toContain(`href="${url}?fg_source=${initial}" rel="prev"`);
+            expect(second).toContain(`${kind} reply 51.`);
+            expect(second).toContain(`${kind} reply 100.`);
+            expect(second).not.toContain(`${kind} reply 101.`);
+            expect(await read(next, 200, url, "HEAD")).toBe("");
+            const last = await read("?page=3&fg_source=" + initial, 200, url);
+            expect(last).toContain(`${kind} reply 101.`);
+            expect(last).not.toContain('rel="next"');
+            for (const q of ["?page=4", "?page=0", "?page=2&page=3", "?page=01"]) await read(q, 404, url);
+          }
+          const warm = await run();
+          expect(warm.exitCode, warm.stderr).toBe(0);
+          expect(warm.stdout).toContain("0 issue pages rendered (3 unchanged)");
+          expect(warm.stdout).toContain("0 pull request pages rendered (4 unchanged)");
+          const manifest = JSON.parse(readFileSync(join(dir, "state-native", "manifest-local.json"), "utf8"));
+          const file = join(nativeOut, hash(manifest.entries[await pageKey(scope, "pulls/9/2")].physical));
+          const saved = readFileSync(file);
+          truncateSync(file, 1);
+          await read(next, 404, pulls);
+          const repaired = await run();
+          expect(repaired.exitCode, repaired.stderr).toBe(0);
+          expect(repaired.stdout).toContain("1 pull request pages rendered (3 unchanged)");
+          expect(readFileSync(file)).toEqual(saved);
+          const prior = frame();
+          snap = "alg:1:" + "3".repeat(64);
+          fault = "moved-thread";
+          expect((await run()).exitCode).not.toBe(0);
+          expect(frame()).toEqual(prior);
+          expect(await read(next, 200, pulls)).toContain("Pull reply 51.");
+          fault = "";
+          pullLength = 50;
+          issue.comments = 45;
+          issue.version = 50;
+          const shorter = await run();
+          expect(shorter.exitCode, shorter.stderr).toBe(0);
+          for (const url of [issues, pulls]) {
+            expect(await read(next, 409, url)).toContain(`href="${url}">View `);
+            expect(await read("", 200, url)).not.toContain('rel="next"');
+            await read("?page=2", 404, url);
+          }
+          expect(readFileSync(file)).toEqual(saved);
+          expect(credentialOnDataRequest).toBe(false);
+          return;
+        }
         if (scenario === "refs") {
           const publish = async (rendered: number, unselected = 0) => {
             const result = await runGen(["--config", nativeCfg, "--local", nativeOut]);

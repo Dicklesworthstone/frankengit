@@ -3,7 +3,7 @@
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
 import {
-  chromeKey, directoryPage, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
+  chromeKey, directoryPage, discussionPage, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
   rawKey, refPage, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
 } from "./keys";
 import { type Chrome, CSS_PATH, type DisplayFrame, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
@@ -166,7 +166,9 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       }
       const number = segs[1] ?? "";
       if (segs.length === 2 && /^[1-9][0-9]{0,15}$/.test(number) && Number.isSafeInteger(Number(number))) {
-        return { kind: "page", page: `${head}/${number}`, immutable: false,
+        const n = pageNumber(query);
+        if (!n || (n > 1 && !chrome.pageIndex)) break;
+        return { kind: "page", page: discussionPage(head, Number(number), n), immutable: false,
           retryLabel: `View ${head === "issues" ? "issue" : "pull request"} #${number}` };
       }
       break;

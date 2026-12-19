@@ -764,6 +764,28 @@ accounts share the first eight characters of their IDs, the timeline
 shows enough characters to distinguish them. Author badges still use
 the full account IDs and the original import attribution where applicable.
 
+### Following a long conversation
+
+Open an issue or pull request at its usual address. **Next** and
+**Previous** take you through the discussion in order. For example,
+`/forge/demo/pulls/9?page=2` opens the second page of pull request 9
+in the current publication. The links in the viewer also carry
+`fg_source` so that a new publication can't silently move replies
+across the boundary while you're reading. If the selection has changed,
+the viewer offers a link back to the start of the current discussion.
+
+The first page of a pull request keeps the description, commits and
+available diff together. A later review comment can link straight back
+to the line it discusses. In an issue, a reply can quote a comment on
+an earlier page. If someone replaced the description that a reply
+refers to, the viewer marks the reference as **Previous description**
+and leaves out the old text.
+
+This matters at publication time too. The generator stores each page
+separately, so a busy thread can span multiple entries. The
+[page boundaries and reuse rules](web/README.md#how-discussion-pages-fit-together)
+explain why a page can contain fewer replies than its neighbours.
+
 ### Why lists come before conversations
 
 Suppose the first issue mentions `#42`. A later page of the issue
