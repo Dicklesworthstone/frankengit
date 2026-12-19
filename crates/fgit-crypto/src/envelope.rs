@@ -291,6 +291,55 @@ impl<P: EncryptionCapable> SecretKey<P> {
     }
 }
 
+/// Detached `XChaCha20`-Poly1305 AEAD encryption for authenticated transport
+/// protocols (`Noise_IK` / ATP-Git) backed by the admitted `DEP-031` primitive.
+///
+/// The caller owns nonce uniqueness per key and associated-data binding.
+#[must_use]
+pub fn xchacha20_poly1305_seal(
+    key: &[u8; TAG_BYTES],
+    nonce: &[u8; NONCE_BYTES],
+    associated_data: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; AEAD_TAG_BYTES]) {
+    let cipher = XChaCha20Poly1305::new_from_slice(key)
+        .expect("a 32-byte key is always valid for XChaCha20-Poly1305");
+    let mut buffer = plaintext.to_vec();
+    let tag = cipher
+        .encrypt_inout_detached(
+            &XNonce::from(*nonce),
+            associated_data,
+            buffer.as_mut_slice().into(),
+        )
+        .expect("sealing a buffer of addressable length cannot fail");
+    (buffer, tag.into())
+}
+
+/// Detached `XChaCha20`-Poly1305 AEAD decryption for authenticated transport
+/// protocols (`Noise_IK` / ATP-Git), failing closed with
+/// [`EnvelopeError::Unauthenticated`] on any key, nonce, AAD, ciphertext, or
+/// tag mismatch.
+pub fn xchacha20_poly1305_open(
+    key: &[u8; TAG_BYTES],
+    nonce: &[u8; NONCE_BYTES],
+    associated_data: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; AEAD_TAG_BYTES],
+) -> Result<Vec<u8>, EnvelopeError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key)
+        .expect("a 32-byte key is always valid for XChaCha20-Poly1305");
+    let mut buffer = ciphertext.to_vec();
+    cipher
+        .decrypt_inout_detached(
+            &XNonce::from(*nonce),
+            associated_data,
+            buffer.as_mut_slice().into(),
+            &Tag::from(*tag),
+        )
+        .map_err(|_| EnvelopeError::Unauthenticated)?;
+    Ok(buffer)
+}
+
 /// The associated data binding a ciphertext to one key domain.
 ///
 /// Length-prefixed for the same reason every other preimage in this crate is:

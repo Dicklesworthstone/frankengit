@@ -2452,18 +2452,15 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
         src.shutdown().expect("close src");
     }
 
-    // 1. Live TCP pre-auth 128 MiB header DoS test + permitted authorized probe twin:
-    //    An unauthenticated client sends ONLY the 45-byte frame header claiming a full
-    //    128 MiB payload and stalls without writing any body. The server must authenticate
-    //    on the 45-byte header BEFORE allocating or reading payload bytes, reply with
-    //    RESP_UNAUTHORIZED promptly (well under the 30s session_timeout), and immediately
-    //    serve a subsequent authorized Probe RPC.
-    let (addr, sd, sn, srv_handle) =
-        spawn_live_atp_server(src_dir, format, "strict-preauth-token-488");
+    // 1a. Default Encrypted (`Noise_IK`) server immediately refuses raw 45-byte
+    //     legacy `FGATPN01` plaintext header on the 8-byte magic without stalling
+    //     for 128 MiB, then immediately serves an authorized encrypted Probe RPC.
+    let (enc_addr, enc_sd, enc_sn, enc_srv_handle) =
+        spawn_live_atp_server(src_dir.clone(), format, "strict-preauth-token-488");
 
-    let started = Instant::now();
-    let mut attacker = std::net::TcpStream::connect(addr).expect("connect attacker");
-    attacker
+    let enc_started = Instant::now();
+    let mut enc_attacker = std::net::TcpStream::connect(enc_addr).expect("connect encrypted");
+    enc_attacker
         .set_read_timeout(Some(Duration::from_secs(3)))
         .expect("read timeout");
     let mut fake_header = Vec::with_capacity(45);
@@ -2471,6 +2468,79 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
     fake_header.push(2); // REQ_EXPORT
     fake_header.extend_from_slice(&[0xEE_u8; 32]); // wrong bearer auth_digest
     fake_header.extend_from_slice(&(MAX_ATP_WIRE_BYTES as u32).to_be_bytes());
+    enc_attacker
+        .write_all(&fake_header)
+        .expect("write 45-byte plaintext header to encrypted server");
+    enc_attacker.flush().expect("flush header");
+    let mut eof_probe = [0_u8; 16];
+    let n_read = enc_attacker.read(&mut eof_probe).unwrap_or(0);
+    let enc_elapsed = enc_started.elapsed();
+    assert_eq!(n_read, 0, "encrypted server must close plaintext connection immediately");
+    assert!(
+        enc_elapsed < Duration::from_secs(2),
+        "encrypted plaintext refusal must not stall (took {enc_elapsed:?})"
+    );
+    drop(enc_attacker);
+
+    let enc_probe_client = open_fresh_node(&scratch.0, "enc-probe-client", format);
+    let good_token = AtpBearerToken::new("strict-preauth-token-488").expect("good token");
+    let enc_sec = fgit_node::atp_transfer::network::AtpClientSecurityConfig::encrypted(REPO, format);
+    let cancel = AtomicBool::new(false);
+    let cancel_notify = Notify::new();
+    let (enc_probe_resp, enc_metrics) = enc_probe_client
+        .runtime()
+        .block_on(fgit_node::atp_transfer::network::atp_rpc_probe_secure(
+            enc_addr,
+            &good_token,
+            &enc_sec,
+            Duration::from_secs(5),
+            &cancel,
+            &cancel_notify,
+        ))
+        .expect("authorized encrypted probe must succeed right after plaintext refusal");
+    assert!(enc_probe_resp.visible_ref_count >= 1);
+    assert!(enc_metrics.bytes_sent > 0 && enc_metrics.bytes_received > 0);
+    enc_probe_client.shutdown().expect("shutdown enc probe client");
+
+    enc_sd.store(true, Ordering::SeqCst);
+    enc_sn.notify_waiters();
+    let enc_stats = enc_srv_handle.join().expect("join encrypted server");
+    assert_eq!(
+        enc_stats.security_policy,
+        fgit_atp_git::secure_channel::AtpTransportSecurityPolicy::Encrypted
+    );
+    assert_eq!(enc_stats.unauthorized_rejections, 1);
+    assert_eq!(enc_stats.noise_auth_failures, 1);
+    assert_eq!(enc_stats.encrypted_sessions, 1);
+    assert_eq!(enc_stats.probe_requests, 1);
+    assert_eq!(
+        enc_stats.bytes_received,
+        8 + enc_metrics.bytes_sent,
+        "encrypted server must read only the 8-byte rejected magic plus the authorized Noise session"
+    );
+
+    // 1b. Explicit `InsecureLoopbackOnly` pre-auth 128 MiB header DoS test +
+    //     permitted authorized loopback Probe twin:
+    //     An unauthenticated client sends ONLY the 45-byte frame header claiming a full
+    //     128 MiB payload and stalls without writing any body. The server must authenticate
+    //     on the 45-byte header BEFORE allocating or reading payload bytes, reply with
+    //     RESP_UNAUTHORIZED promptly (well under the 30s session_timeout), and immediately
+    //     serve a subsequent authorized Probe RPC.
+    let (addr, sd, sn, srv_handle) = spawn_live_atp_server_with_config(
+        src_dir,
+        format,
+        "strict-preauth-token-488",
+        |cfg| {
+            cfg.security_policy =
+                fgit_atp_git::secure_channel::AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+        },
+    );
+
+    let started = Instant::now();
+    let mut attacker = std::net::TcpStream::connect(addr).expect("connect attacker");
+    attacker
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
     attacker
         .write_all(&fake_header)
         .expect("write 45-byte unauthenticated header");
@@ -2491,9 +2561,6 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
 
     // Permitted twin: authorized Probe RPC immediately succeeds on the same server.
     let probe_client = open_fresh_node(&scratch.0, "probe-client", format);
-    let good_token = AtpBearerToken::new("strict-preauth-token-488").expect("good token");
-    let cancel = AtomicBool::new(false);
-    let cancel_notify = Notify::new();
     let (probe_resp, metrics) = probe_client
         .runtime()
         .block_on(atp_rpc_probe(
@@ -2638,4 +2705,810 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
     assert_eq!(wire_overhead_ppm(u64::MAX / 2, u64::MAX / 2), 500_000);
     assert_eq!(wire_overhead_ppm(u64::MAX, u64::MAX / 2), 1_000_000);
     assert_eq!(wire_overhead_ppm(0, u64::MAX), 0);
+}
+
+fn spawn_live_atp_server_with_config(
+    storage_dir: PathBuf,
+    format: GitHashAlgorithm,
+    token: &str,
+    configure: impl FnOnce(&mut fgit_node::atp_transfer::network::AtpTcpServerConfig) + Send + 'static,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<asupersync::sync::Notify>,
+    std::thread::JoinHandle<fgit_node::atp_transfer::network::AtpTcpServerStats>,
+) {
+    use fgit_node::atp_transfer::network::{AtpBearerToken, AtpTcpServerConfig};
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_notify = std::sync::Arc::new(asupersync::sync::Notify::new());
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+    let sd = std::sync::Arc::clone(&shutdown);
+    let sn = std::sync::Arc::clone(&shutdown_notify);
+    let tok = AtpBearerToken::new(token).expect("valid token");
+    let handle = std::thread::spawn(move || {
+        let mut node = OneNode::open_existing(
+            NodeConfig::new(storage_dir, TENANT, REPO)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .expect("open server node");
+        node.bring_into_service_at_current_head()
+            .expect("bring server into service");
+        let mut cfg = AtpTcpServerConfig::new("127.0.0.1:0".parse().expect("loopback"), tok);
+        configure(&mut cfg);
+        let stats = node
+            .runtime()
+            .block_on(node.serve_atp_tcp_in(cfg, sd, sn, Some(bound_tx)))
+            .expect("serve ATP TCP cleanly");
+        node.shutdown().expect("shutdown server node");
+        stats
+    });
+    let addr = bound_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("server bound address");
+    (addr, shutdown, shutdown_notify, handle)
+}
+
+/// Real TCP MITM proxy that forwards connections cleanly before `corrupt_from_conn`
+/// (1-indexed) and flips 1 ciphertext byte in the server->client Noise transport
+/// response stream on connection `>= corrupt_from_conn`.
+fn spawn_mitm_bitflip_proxy(
+    target: std::net::SocketAddr,
+    corrupt_from_conn: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mitm proxy");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let proxy_addr = listener.local_addr().expect("mitm addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let conn_counter = std::sync::Arc::new(AtomicUsize::new(0));
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let conn_num = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let should_corrupt = conn_num >= corrupt_from_conn;
+                    workers.push(std::thread::spawn(move || {
+                        let Ok(mut upstream) = std::net::TcpStream::connect_timeout(
+                            &target,
+                            std::time::Duration::from_secs(2),
+                        ) else {
+                            return;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = upstream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok(mut c_read) = client.try_clone() else {
+                            return;
+                        };
+                        let Ok(mut u_write) = upstream.try_clone() else {
+                            return;
+                        };
+                        let pump = std::thread::spawn(move || {
+                            let mut buf = [0_u8; 8192];
+                            while let Ok(n) = c_read.read(&mut buf) {
+                                if n == 0 || u_write.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = u_write.shutdown(std::net::Shutdown::Write);
+                        });
+                        // Forward server -> client; if corrupting, flip a byte well into
+                        // the encrypted response stream (after msg2 handshake).
+                        let mut total_s2c = 0usize;
+                        let mut flipped = false;
+                        let mut buf = [0_u8; 8192];
+                        while let Ok(n) = upstream.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if should_corrupt && !flipped && total_s2c + n > 120 {
+                                let idx = 120_usize.saturating_sub(total_s2c).min(n - 1);
+                                buf[idx] ^= 0x01;
+                                flipped = true;
+                            }
+                            total_s2c = total_s2c.saturating_add(n);
+                            if client.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = client.shutdown(std::net::Shutdown::Write);
+                        let _ = pump.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (proxy_addr, stop, handle)
+}
+
+/// Real loopback TCP swarm-relay proxy that passes `Probe` cleanly and poisons
+/// `poison_numerator / poison_denominator` of the `AuthenticatedSymbolFrame`
+/// payloads inside every `FGATPF01` fountain response (re-framing the outer
+/// loopback `FGATPN01` checksum so the poisoned symbols reach
+/// `MerkleGuardedRaptorDecoder` verbatim over TCP).
+fn spawn_fountain_pollution_proxy(
+    target: std::net::SocketAddr,
+    poison_numerator: usize,
+    poison_denominator: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use fgit_crypto::sha256_digest;
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind pollution proxy");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let proxy_addr = listener.local_addr().expect("pollution proxy addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    workers.push(std::thread::spawn(move || {
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        // Read client FGATPN01 frame
+                        let mut req_hdr = [0_u8; 45];
+                        if client.read_exact(&mut req_hdr).is_err() || &req_hdr[..8] != b"FGATPN01" {
+                            return;
+                        }
+                        let req_kind = req_hdr[8];
+                        let req_len = u32::from_be_bytes([
+                            req_hdr[41],
+                            req_hdr[42],
+                            req_hdr[43],
+                            req_hdr[44],
+                        ]) as usize;
+                        let mut req_body = vec![0_u8; req_len + 32];
+                        if client.read_exact(&mut req_body).is_err() {
+                            return;
+                        }
+                        let Ok(mut upstream) = std::net::TcpStream::connect_timeout(
+                            &target,
+                            std::time::Duration::from_secs(2),
+                        ) else {
+                            return;
+                        };
+                        let _ = upstream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        if upstream.write_all(&req_hdr).is_err()
+                            || upstream.write_all(&req_body).is_err()
+                            || upstream.flush().is_err()
+                        {
+                            return;
+                        }
+                        let mut resp_hdr = [0_u8; 45];
+                        if upstream.read_exact(&mut resp_hdr).is_err() {
+                            return;
+                        }
+                        let resp_len = u32::from_be_bytes([
+                            resp_hdr[41],
+                            resp_hdr[42],
+                            resp_hdr[43],
+                            resp_hdr[44],
+                        ]) as usize;
+                        let mut resp_payload = vec![0_u8; resp_len];
+                        let mut resp_ck = [0_u8; 32];
+                        if upstream.read_exact(&mut resp_payload).is_err()
+                            || upstream.read_exact(&mut resp_ck).is_err()
+                        {
+                            return;
+                        }
+                        // Poison symbols inside FGATPF01 responses on REQ_EXPORT_FOUNTAIN (5)
+                        if req_kind == 5
+                            && resp_hdr[8] == 128
+                            && resp_payload.len() >= 12
+                            && &resp_payload[..8] == b"FGATPF01"
+                        {
+                            poison_fountain_wire_symbols(
+                                &mut resp_payload,
+                                poison_numerator,
+                                poison_denominator,
+                            );
+                            let mut frame = Vec::with_capacity(45 + resp_payload.len() + 32);
+                            frame.extend_from_slice(&resp_hdr);
+                            frame.extend_from_slice(&resp_payload);
+                            let new_ck = sha256_digest(&frame);
+                            frame.extend_from_slice(&new_ck);
+                            let _ = client.write_all(&frame);
+                            let _ = client.flush();
+                            return;
+                        }
+                        let _ = client.write_all(&resp_hdr);
+                        let _ = client.write_all(&resp_payload);
+                        let _ = client.write_all(&resp_ck);
+                        let _ = client.flush();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (proxy_addr, stop, handle)
+}
+
+fn poison_fountain_wire_symbols(raw: &mut [u8], num: usize, den: usize) {
+    if raw.len() < 12 || &raw[..8] != b"FGATPF01" || den == 0 {
+        return;
+    }
+    let mut pos = 8_usize;
+    let block_count = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+    pos += 4;
+    for _ in 0..block_count {
+        if pos + 4 > raw.len() {
+            return;
+        }
+        let manifest_len =
+            u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        pos += 4 + manifest_len;
+        if pos + 4 > raw.len() {
+            return;
+        }
+        let frame_count =
+            u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        pos += 4;
+        for f_idx in 0..frame_count {
+            if pos + 4 > raw.len() {
+                return;
+            }
+            let frame_len =
+                u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+            pos += 4;
+            if pos + frame_len > raw.len() {
+                return;
+            }
+            // AuthenticatedSymbolFrame layout:
+            // "FGATPS01" (8) + block_id(4) + esi(4) + is_source(1) + leaf_idx(4) + leaf_cnt(4)
+            // + proof_depth(1) + siblings(depth*32) + data_len(4) + data(...)
+            if (f_idx % den) < num && frame_len > 30 {
+                // Flip the last byte of the symbol payload!
+                raw[pos + frame_len - 1] ^= 0xA5;
+            }
+            pos += frame_len;
+        }
+    }
+}
+
+#[test]
+fn networked_atp_noise_ik_mitm_pinning_and_non_loopback_refusal_sha1_and_sha256() {
+    use fgit_atp_git::PathId;
+    use fgit_atp_git::secure_channel::{AtpTransportSecurityPolicy, NoiseError};
+    use fgit_crypto::X25519SecretKey;
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::{AtpBearerToken, AtpNetError, AtpTcpServerConfig};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let scratch = Scratch::new("h12z-noise-mitm");
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fmt_dir = scratch.0.join(format!("{format:?}"));
+        let (base_dir, full_dir, base_tip, _head_tip) =
+            build_shared_history_git_dirs(&fmt_dir, format, 6, 4);
+
+        let src_dir = fmt_dir.join("src");
+        {
+            let node = open_fresh_node(&fmt_dir, "src", format);
+            import_git_dir_into_node(&node, &full_dir, b"seed-src-noise");
+            node.shutdown().expect("close src");
+        }
+        let expected_snapshot = {
+            let mut n = OneNode::open_existing(
+                NodeConfig::new(src_dir.clone(), TENANT, REPO).with_object_format(format),
+            )
+            .expect("open snapshot");
+            n.bring_into_service_at_current_head().expect("serve");
+            let snap = snapshot_refs_and_objects(&n);
+            n.shutdown().expect("close snapshot");
+            snap
+        };
+
+        // 1. Non-loopback plaintext refusal on BOTH server and client!
+        {
+            let non_loopback_ip: std::net::SocketAddr = "203.0.113.10:9418".parse().expect("ip");
+            let tok = AtpBearerToken::new("h12z-token").expect("tok");
+            let srv_node = open_fresh_node(&fmt_dir, "nl-srv", format);
+            let mut bad_cfg = AtpTcpServerConfig::new(non_loopback_ip, tok.clone());
+            bad_cfg.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+            let sd = Arc::new(AtomicBool::new(false));
+            let sn = Arc::new(asupersync::sync::Notify::new());
+            let srv_err = srv_node
+                .runtime()
+                .block_on(srv_node.serve_atp_tcp_in(bad_cfg, sd, sn, None))
+                .expect_err("non-loopback plaintext server must fail closed");
+            assert!(matches!(
+                srv_err,
+                AtpTransferRefusal::Network(AtpNetError::Noise(
+                    NoiseError::NonLoopbackPlaintextRefused { .. }
+                ))
+            ));
+            srv_node.shutdown().expect("close nl-srv");
+
+            let cli_node = open_fresh_node(&fmt_dir, "nl-cli", format);
+            let mut bad_ep = AtpRemoteEndpoint::direct_tcp(
+                PathId::new(1),
+                non_loopback_ip,
+                tok,
+                1,
+                "non-loopback-plain",
+            );
+            bad_ep.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+            let cli_err = cli_node
+                .runtime()
+                .block_on(cli_node.fetch_atp_remote_in(
+                    &cli_node.request_context(),
+                    &session("nl-plain"),
+                    AtpRemoteFetchQuery::new(vec![bad_ep]),
+                ))
+                .expect_err("non-loopback plaintext client must fail closed");
+            assert!(matches!(
+                cli_err,
+                AtpTransferRefusal::Network(AtpNetError::Noise(
+                    NoiseError::NonLoopbackPlaintextRefused { .. }
+                ))
+            ));
+            cli_node.shutdown().expect("close nl-cli");
+        }
+
+        // 2. Explicit Noise_IK static key pinning + allowed client static pubkey allowlist
+        let server_static_bytes = [0x33_u8; 32];
+        let allowed_client_bytes = [0x44_u8; 32];
+        let rogue_client_bytes = [0x55_u8; 32];
+        let manifest_seed = [0x66_u8; 32];
+        let server_pub = X25519SecretKey::from_bytes(server_static_bytes).public_key();
+        let allowed_client_pub = X25519SecretKey::from_bytes(allowed_client_bytes).public_key();
+        let manifest_vk = fgit_crypto::DsseEd25519SigningKey::from_seed(manifest_seed).verifying_key();
+
+        let (srv_addr, sd, sn, srv_handle) = spawn_live_atp_server_with_config(
+            src_dir.clone(),
+            format,
+            "pinned-h12z-token",
+            move |cfg| {
+                cfg.server_static_key = Some(server_static_bytes);
+                cfg.manifest_signing_key = Some(manifest_seed);
+                let mut allow = BTreeSet::new();
+                allow.insert(allowed_client_pub);
+                cfg.allowed_client_static_keys = Some(allow);
+            },
+        );
+        // Spawn a MITM proxy that lets Probe (conn 1) pass and flips 1 ciphertext byte on Export (conn 2+)
+        let (mitm_addr, stop_mitm, mitm_handle) = spawn_mitm_bitflip_proxy(srv_addr, 2);
+
+        let tok = AtpBearerToken::new("pinned-h12z-token").expect("tok");
+        let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+
+        // 2a. Rogue client static key fails closed with Unauthorized!
+        let recv = open_fresh_node(&fmt_dir, "recv-pinned", format);
+        import_git_dir_into_node(&recv, &base_dir, b"seed-recv-pinned");
+        let before_recv = snapshot_refs_and_objects(&recv);
+        let mut rogue_ep =
+            AtpRemoteEndpoint::direct_tcp(PathId::new(1), srv_addr, tok.clone(), 1, "rogue");
+        rogue_ep.client_static_key = Some(rogue_client_bytes);
+        rogue_ep.expected_server_static_pub = Some(server_pub);
+        rogue_ep.manifest_verifying_key = Some(manifest_vk);
+        let rogue_err = recv
+            .runtime()
+            .block_on(recv.fetch_atp_remote_in(
+                &recv.request_context(),
+                &session("rogue-static"),
+                AtpRemoteFetchQuery::new(vec![rogue_ep]),
+            ))
+            .expect_err("unlisted client static key must fail closed");
+        assert!(matches!(
+            rogue_err,
+            AtpTransferRefusal::Network(AtpNetError::Unauthorized)
+        ));
+        assert_eq!(snapshot_refs_and_objects(&recv), before_recv);
+
+        // 2b. Single-path MITM bit-flip fails closed with Noise AEAD refusal & zero mutation!
+        let mut mitm_ep =
+            AtpRemoteEndpoint::direct_tcp(PathId::new(1), mitm_addr, tok.clone(), 1, "mitm");
+        mitm_ep.client_static_key = Some(allowed_client_bytes);
+        mitm_ep.expected_server_static_pub = Some(server_pub);
+        mitm_ep.manifest_verifying_key = Some(manifest_vk);
+        let mitm_err = recv
+            .runtime()
+            .block_on(recv.fetch_atp_remote_in(
+                &recv.request_context(),
+                &session("single-mitm"),
+                AtpRemoteFetchQuery::new(vec![mitm_ep.clone()]),
+            ))
+            .expect_err("MITM ciphertext bit-flip must fail closed");
+        assert!(
+            matches!(
+                mitm_err,
+                AtpTransferRefusal::Network(AtpNetError::Noise(_))
+            ),
+            "expected Noise AEAD refusal on MITM bit-flip, got {mitm_err:?}"
+        );
+        assert_eq!(snapshot_refs_and_objects(&recv), before_recv);
+
+        // 2c. Multipath MITM failover: MITM path-1 fails AEAD and is demoted; clean pinned path-2 succeeds!
+        let (mitm2_addr, stop_mitm2, mitm2_handle) = spawn_mitm_bitflip_proxy(srv_addr, 2);
+        let (slow_clean_addr, stop_slow, _hits, slow_handle) =
+            spawn_delay_tcp_proxy(srv_addr, std::time::Duration::from_millis(180));
+        let mut ep1 =
+            AtpRemoteEndpoint::direct_tcp(PathId::new(1), mitm2_addr, tok.clone(), 1, "mitm-fast");
+        ep1.client_static_key = Some(allowed_client_bytes);
+        ep1.expected_server_static_pub = Some(server_pub);
+        ep1.manifest_verifying_key = Some(manifest_vk);
+        let mut ep2 = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(2),
+            slow_clean_addr,
+            tok,
+            2,
+            "clean-backup",
+        );
+        ep2.client_static_key = Some(allowed_client_bytes);
+        ep2.expected_server_static_pub = Some(server_pub);
+        ep2.manifest_verifying_key = Some(manifest_vk);
+
+        let mut query = AtpRemoteFetchQuery::new(vec![ep1, ep2]);
+        query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
+        let outcome = recv
+            .runtime()
+            .block_on(recv.fetch_atp_remote_in(
+                &recv.request_context(),
+                &session("multipath-mitm-failover"),
+                query,
+            ))
+            .expect("multipath must fail over from MITM path-1 to clean pinned path-2");
+        assert!(matches!(
+            outcome.admission.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(outcome.security_policy, AtpTransportSecurityPolicy::Encrypted);
+        assert!(outcome.merkle_fountain_used);
+        assert!(!outcome.git_http_fallback_used);
+        assert!(
+            outcome.demoted_paths.contains(&PathId::new(1)),
+            "MITM path-1 must be demoted: {:?}",
+            outcome.demoted_paths
+        );
+        assert_eq!(snapshot_refs_and_objects(&recv), expected_snapshot);
+
+        recv.shutdown().expect("close recv");
+        stop_mitm.store(true, Ordering::SeqCst);
+        stop_mitm2.store(true, Ordering::SeqCst);
+        stop_slow.store(true, Ordering::SeqCst);
+        sd.store(true, Ordering::SeqCst);
+        sn.notify_waiters();
+        let stats = srv_handle.join().expect("join server");
+        let _ = mitm_handle.join();
+        let _ = mitm2_handle.join();
+        let _ = slow_handle.join();
+        assert!(stats.encrypted_sessions >= 2);
+        assert!(stats.fountain_export_requests >= 2);
+        assert!(stats.noise_auth_failures >= 1);
+    }
+}
+
+#[test]
+fn networked_atp_merkle_antipollution_smart_http_fallback_and_cancel_sha1_and_sha256() {
+    use fgit_atp_git::PathId;
+    use fgit_atp_git::secure_channel::AtpTransportSecurityPolicy;
+    use fgit_crypto::sha256_digest;
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::{AtpBearerToken, AtpNetError};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let scratch = Scratch::new("h12z-antipollution-fallback");
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fmt_dir = scratch.0.join(format!("{format:?}"));
+        let (base_dir, full_dir, base_tip, _head_tip) =
+            build_shared_history_git_dirs(&fmt_dir, format, 6, 4);
+
+        let src_dir = fmt_dir.join("src");
+        {
+            let node = open_fresh_node(&fmt_dir, "src", format);
+            import_git_dir_into_node(&node, &full_dir, b"seed-src-pollute");
+            node.shutdown().expect("close src");
+        }
+        let expected_snapshot = {
+            let mut n = OneNode::open_existing(
+                NodeConfig::new(src_dir.clone(), TENANT, REPO).with_object_format(format),
+            )
+            .expect("open snapshot");
+            n.bring_into_service_at_current_head().expect("serve");
+            let snap = snapshot_refs_and_objects(&n);
+            n.shutdown().expect("close snapshot");
+            snap
+        };
+
+        // 1. Polluted swarm relays over loopback:
+        //    (a) 50%-polluted relay (1/2 poisoned): every poisoned symbol fails O(log N)
+        //        SHA-256 Merkle verification BEFORE entering RaptorQ, emits
+        //        SymbolPollutionRejected, demotes Path 1, AND RaptorQ still recovers
+        //        the entire repository cleanly from the surviving clean repair symbols!
+        //    (b) 100%-polluted relay (1/1 poisoned): single-path fails closed with
+        //        AtpNetError::SymbolPollution and zero mutation; multipath rejects every
+        //        poisoned symbol, demotes Path 1, and commits cleanly via Path 2.
+        let (plain_srv_addr, sd_p, sn_p, plain_srv_handle) = spawn_live_atp_server_with_config(
+            src_dir.clone(),
+            format,
+            "pollute-token-h12z",
+            |cfg| {
+                cfg.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+            },
+        );
+        let (partial_pol_addr, stop_partial_pol, partial_pol_handle) =
+            spawn_fountain_pollution_proxy(plain_srv_addr, 1, 2);
+        let (polluted_addr, stop_pol, pol_handle) =
+            spawn_fountain_pollution_proxy(plain_srv_addr, 1, 1);
+        let (slow_clean_addr, stop_clean, _hits, clean_handle) =
+            spawn_delay_tcp_proxy(plain_srv_addr, Duration::from_millis(160));
+
+        let tok = AtpBearerToken::new("pollute-token-h12z").expect("tok");
+        let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+
+        // 1a. 75%-polluted relay: RaptorQ erasure-recovers from surviving clean symbols
+        //     while 100% of poisoned symbols are dropped before decode & Path 1 is demoted!
+        let recv_partial = open_fresh_node(&fmt_dir, "recv-partial-pol", format);
+        import_git_dir_into_node(&recv_partial, &base_dir, b"seed-recv-partial");
+        let mut ep_partial = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(1),
+            partial_pol_addr,
+            tok.clone(),
+            1,
+            "partial-polluted-relay",
+        );
+        ep_partial.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+        let mut partial_query = AtpRemoteFetchQuery::new(vec![ep_partial]);
+        partial_query.expectations_override = Some(vec![(main_ref.clone(), Some(base_tip))]);
+        let partial_outcome = recv_partial
+            .runtime()
+            .block_on(recv_partial.fetch_atp_remote_in(
+                &recv_partial.request_context(),
+                &session("partial-polluted-erasure-recovery"),
+                partial_query,
+            ))
+            .expect("RaptorQ must recover cleanly from surviving clean symbols under 75% pollution");
+        assert!(matches!(
+            partial_outcome.admission.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert!(partial_outcome.merkle_fountain_used);
+        assert!(
+            !partial_outcome.polluted_symbols_rejected.is_empty(),
+            "all poisoned symbols must be rejected before entering decoder"
+        );
+        assert!(partial_outcome.demoted_paths.contains(&PathId::new(1)));
+        assert_eq!(snapshot_refs_and_objects(&recv_partial), expected_snapshot);
+        recv_partial.shutdown().expect("close recv-partial");
+
+        let recv = open_fresh_node(&fmt_dir, "recv-pollute", format);
+        import_git_dir_into_node(&recv, &base_dir, b"seed-recv-pollute");
+        let before_recv = snapshot_refs_and_objects(&recv);
+
+        let mut ep_polluted = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(1),
+            polluted_addr,
+            tok.clone(),
+            1,
+            "polluted-relay",
+        );
+        ep_polluted.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+
+        // 1b. Single-path 100%-polluted relay fails closed with SymbolPollution & zero mutation!
+        let pol_err = recv
+            .runtime()
+            .block_on(recv.fetch_atp_remote_in(
+                &recv.request_context(),
+                &session("single-polluted"),
+                AtpRemoteFetchQuery::new(vec![ep_polluted.clone()]),
+            ))
+            .expect_err("100%-polluted single path must fail closed with SymbolPollution");
+        match pol_err {
+            AtpTransferRefusal::Network(AtpNetError::SymbolPollution(events)) => {
+                assert!(
+                    !events.is_empty(),
+                    "must emit concrete SymbolPollutionRejected telemetry"
+                );
+            }
+            other => panic!("expected SymbolPollution, got {other:?}"),
+        }
+        assert_eq!(snapshot_refs_and_objects(&recv), before_recv);
+
+        // 1c. Multipath: fast polluted Path 1 wins probe, fails Merkle anti-pollution,
+        //     is demoted, and clean Path 2 completes transfer with byte-exact parity!
+        let mut ep_clean = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(2),
+            slow_clean_addr,
+            tok.clone(),
+            2,
+            "clean-backup",
+        );
+        ep_clean.security_policy = AtpTransportSecurityPolicy::InsecureLoopbackOnly;
+        let mut mp_query = AtpRemoteFetchQuery::new(vec![ep_polluted.clone(), ep_clean]);
+        mp_query.expectations_override = Some(vec![(main_ref.clone(), Some(base_tip))]);
+        let mp_outcome = recv
+            .runtime()
+            .block_on(recv.fetch_atp_remote_in(
+                &recv.request_context(),
+                &session("multipath-antipollution"),
+                mp_query,
+            ))
+            .expect("multipath must reject polluted Path 1 and commit via clean Path 2");
+        assert!(matches!(
+            mp_outcome.admission.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert!(mp_outcome.merkle_fountain_used);
+        assert!(
+            !mp_outcome.polluted_symbols_rejected.is_empty(),
+            "must record every rejected poisoned symbol before decode"
+        );
+        assert!(
+            mp_outcome.demoted_paths.contains(&PathId::new(1)),
+            "polluted path-1 must be demoted"
+        );
+        assert_eq!(snapshot_refs_and_objects(&recv), expected_snapshot);
+        recv.shutdown().expect("close recv-pollute");
+
+        // 2. All ATP paths polluted -> automatic pure-Rust Git Smart HTTP v2 fallback!
+        let http_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind smart http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let http_stop = Arc::new(AtomicBool::new(false));
+        let http_stop_c = Arc::clone(&http_stop);
+        let http_src_dir = src_dir.clone();
+        let (route_tx, route_rx) = std::sync::mpsc::channel();
+        let http_token = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let http_handle = std::thread::spawn(move || {
+            let mut node = OneNode::open_existing(
+                NodeConfig::new(http_src_dir, TENANT, REPO)
+                    .with_object_format(format)
+                    .with_worker_threads(2),
+            )
+            .expect("open http node");
+            node.bring_into_service_at_current_head().expect("serve http");
+            let route = String::from_utf8(node.git_daemon_repository_path().as_bytes().to_vec())
+                .expect("utf8 route");
+            let _ = route_tx.send(route);
+            let _ = node.serve_smart_http_until_stopped(
+                &http_listener,
+                8,
+                sha256_digest(http_token.as_bytes()),
+                OWNER,
+                false,
+                &|| Ok(http_stop_c.load(Ordering::Acquire)),
+            );
+            node.shutdown().expect("close http node");
+        });
+        let http_route = route_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("http route");
+        let fallback_url = format!("http://{http_addr}{http_route}");
+
+        let recv_fb = open_fresh_node(&fmt_dir, "recv-http-fb", format);
+        import_git_dir_into_node(&recv_fb, &base_dir, b"seed-recv-fb");
+        let mut fb_query = AtpRemoteFetchQuery::new(vec![ep_polluted]);
+        fb_query.git_http_fallback_url = Some(fallback_url);
+        fb_query.git_http_fallback_token = Some(http_token.to_owned());
+        fb_query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
+        let fb_outcome = recv_fb
+            .runtime()
+            .block_on(recv_fb.fetch_atp_remote_in(
+                &recv_fb.request_context(),
+                &session("all-polluted-http-fallback"),
+                fb_query,
+            ))
+            .expect("all-polluted ATP paths must fall back cleanly to pure-Rust Git Smart HTTP v2");
+        assert!(matches!(
+            fb_outcome.admission.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert!(fb_outcome.git_http_fallback_used);
+        assert!(fb_outcome.used_pack_fallback);
+        assert!(!fb_outcome.polluted_symbols_rejected.is_empty());
+        assert!(fb_outcome.demoted_paths.contains(&PathId::new(1)));
+        assert_eq!(snapshot_refs_and_objects(&recv_fb), expected_snapshot);
+        recv_fb.shutdown().expect("close recv-http-fb");
+
+        http_stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(http_addr);
+        let _ = http_handle.join();
+        stop_partial_pol.store(true, Ordering::SeqCst);
+        stop_pol.store(true, Ordering::SeqCst);
+        stop_clean.store(true, Ordering::SeqCst);
+        sd_p.store(true, Ordering::SeqCst);
+        sn_p.notify_waiters();
+        let _ = plain_srv_handle.join();
+        let _ = partial_pol_handle.join();
+        let _ = pol_handle.join();
+        let _ = clean_handle.join();
+
+        // 3. Cooperative mid-handshake cancellation containment:
+        //    A silent stalling listener holds the connection open; cancelling after 80ms
+        //    must return Cancelled promptly with 0 abandoned broker reservations and 0 mutation.
+        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        let stall_addr = stall_listener.local_addr().expect("stall addr");
+        let stall_stop = Arc::new(AtomicBool::new(false));
+        let stall_stop_c = Arc::clone(&stall_stop);
+        let stall_handle = std::thread::spawn(move || {
+            let _ = stall_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stall_stop_c.load(Ordering::SeqCst) {
+                match stall_listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let recv_cancel = open_fresh_node(&fmt_dir, "recv-cancel", format);
+        import_git_dir_into_node(&recv_cancel, &base_dir, b"seed-recv-cancel");
+        let before_cancel = snapshot_refs_and_objects(&recv_cancel);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(asupersync::sync::Notify::new());
+        let cf_bg = Arc::clone(&cancel_flag);
+        let cn_bg = Arc::clone(&cancel_notify);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cf_bg.store(true, Ordering::SeqCst);
+            cn_bg.notify_waiters();
+        });
+        let ep_stall = AtpRemoteEndpoint::direct_tcp(PathId::new(1), stall_addr, tok, 1, "stall");
+        let mut cancel_query = AtpRemoteFetchQuery::new(vec![ep_stall]);
+        cancel_query.probe_timeout = Duration::from_secs(10);
+        cancel_query.transfer_timeout = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let cancel_res = recv_cancel.runtime().block_on(
+            recv_cancel.fetch_atp_remote_controlled_in(
+                &recv_cancel.request_context(),
+                &session("cancel-mid-handshake"),
+                cancel_query,
+                &cancel_flag,
+                &cancel_notify,
+            ),
+        );
+        let cancel_elapsed = t0.elapsed();
+        let _ = trigger.join();
+        stall_stop.store(true, Ordering::SeqCst);
+        let _ = stall_handle.join();
+        assert!(
+            matches!(cancel_res, Err(AtpTransferRefusal::Cancelled { .. })),
+            "expected cooperative cancellation, got {cancel_res:?}"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_secs(3),
+            "cancellation must complete promptly (took {cancel_elapsed:?})"
+        );
+        assert_eq!(
+            recv_cancel.recover_atp_broker().expect("recover broker"),
+            0,
+            "clean cancellation must leave 0 abandoned broker reservations"
+        );
+        assert_eq!(snapshot_refs_and_objects(&recv_cancel), before_cancel);
+        recv_cancel.shutdown().expect("close recv-cancel");
+    }
 }

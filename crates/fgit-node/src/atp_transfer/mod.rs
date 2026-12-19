@@ -41,6 +41,8 @@ use fgit_atp_git::cache::{
     CachePieceCandidate, CacheReaders, CacheRefusal, CacheWriteReceipt, PlaintextShareability,
     ShareableCacheScope, TransferCacheGrant, TransferCacheLimits, TrustScopedTransferCache,
 };
+use fgit_atp_git::secure_channel::{AtpTransportSecurityPolicy, NoiseError};
+use fgit_atp_git::symbol_auth::SymbolPollutionRejected;
 use fgit_atp_git::{
     AtpGitProfile, AtpRefusal, AuthenticatedPeerCapabilities, BloomHaveSummary,
     ControllerFallbackReceipt, ExactRepairRequest, HaveSummary, PathAdmission, PathAttributes,
@@ -76,11 +78,12 @@ use crate::{
 };
 use broker::{PersistedAtpImportReceipt, PersistentTransferEffectBroker};
 use multipath::{
-    AtpLiveRaceReport, AtpRemoteEndpoint, race_network_endpoints_in, rebuild_persisted_path_race,
+    AtpLiveRaceReport, AtpRemoteEndpoint, race_network_endpoints_cancelable_in,
+    rebuild_persisted_path_race,
 };
 use network::{
-    AtpNetError, AtpNetExportRequest, AtpNetRepairRequest, atp_rpc_export, atp_rpc_pack_fallback,
-    atp_rpc_repair,
+    AtpNetError, AtpNetExportRequest, AtpNetRepairRequest, atp_rpc_export, atp_rpc_export_fountain,
+    atp_rpc_pack_fallback, atp_rpc_repair, fetch_git_smart_http_pack_in,
 };
 use reconcile::{
     CompactSegmentInventory, CompactSegmentStats, IbltSummary, MAX_BASIS_TIPS,
@@ -256,8 +259,16 @@ pub struct AtpRemoteFetchQuery {
     pub inventory_mode: AtpInventoryMode,
     /// Prefer compact v2 (`FGATPP02`) delta segment unless fallback fires.
     pub prefer_compact_v2: bool,
+    /// Prefer Ed25519-signed SHA-256 Merkle-authenticated RFC 6330 fountain
+    /// transport (`REQ_EXPORT_FOUNTAIN`, `FGATPF01`) before decoding.
+    pub prefer_merkle_fountain: bool,
     /// Allow DEFLATE compression unless fallback fires.
     pub allow_compression: bool,
+    /// Optional pure-Rust Git Smart HTTP v2 fallback base URL (`http://ip:port/...`)
+    /// invoked ONLY if every ATP-Git path fails or is demoted.
+    pub git_http_fallback_url: Option<String>,
+    /// Optional bearer token sent as `Authorization: Bearer ...` on Smart HTTP fallback.
+    pub git_http_fallback_token: Option<String>,
     /// Initial section 33 policy gate flags.
     pub adaptive_gate: PolicyGate,
     /// Additional live telemetry samples (e.g. external network fault sensors)
@@ -285,7 +296,10 @@ impl AtpRemoteFetchQuery {
             references: Vec::new(),
             inventory_mode: AtpInventoryMode::CompactSegment { iblt_cells: None },
             prefer_compact_v2: true,
+            prefer_merkle_fountain: true,
             allow_compression: true,
+            git_http_fallback_url: None,
+            git_http_fallback_token: None,
             adaptive_gate: PolicyGate::all_clear(),
             extra_telemetry_samples: Vec::new(),
             probe_timeout: Duration::from_secs(10),
@@ -305,7 +319,12 @@ pub struct AtpRemoteFetchOutcome {
     pub receipt: AtpImportReceipt,
     pub race_report: AtpLiveRaceReport,
     pub telemetry: AtpTelemetryReceipt,
+    pub security_policy: AtpTransportSecurityPolicy,
+    pub merkle_fountain_used: bool,
+    pub polluted_symbols_rejected: Vec<SymbolPollutionRejected>,
+    pub demoted_paths: Vec<PathId>,
     pub used_pack_fallback: bool,
+    pub git_http_fallback_used: bool,
     pub repair_rounds: u32,
     pub recovered_abandoned_effects: usize,
     pub inventory_wire_bytes: usize,
@@ -1458,6 +1477,24 @@ impl OneNode {
         session: &LoopbackReceiveSession,
         query: AtpRemoteFetchQuery,
     ) -> Result<AtpRemoteFetchOutcome, AtpTransferRefusal> {
+        let cancel_flag = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        self.fetch_atp_remote_controlled_in(request, session, query, &cancel_flag, &cancel_notify)
+            .await
+    }
+
+    /// Live networked multi-endpoint ATP-Git fetch with explicit cooperative
+    /// cancellation (`cancel_flag` + `cancel_notify`), `Noise_IK` AEAD transport,
+    /// per-symbol Ed25519+Merkle anti-pollution failover, and optional pure-Rust
+    /// Git Smart HTTP v2 fallback when every ATP path fails or is demoted.
+    pub async fn fetch_atp_remote_controlled_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        query: AtpRemoteFetchQuery,
+        cancel_flag: &AtomicBool,
+        cancel_notify: &Notify,
+    ) -> Result<AtpRemoteFetchOutcome, AtpTransferRefusal> {
         if query.transfer_timeout.is_zero() || query.transfer_timeout > Duration::from_secs(3600) {
             return Err(AtpTransferRefusal::InvalidQuery(
                 "transfer timeout must be in (0,3600 seconds]",
@@ -1468,7 +1505,23 @@ impl OneNode {
                 "at least one remote ATP endpoint is required",
             ));
         }
+        // Fail closed immediately if any permitted endpoint attempts plaintext
+        // over a non-loopback address, before opening sockets or running fallback.
+        for ep in &query.endpoints {
+            if ep.admission.is_permitted() {
+                ep.security_policy
+                    .validate_endpoint_ip(ep.addr.ip())
+                    .map_err(|err| AtpTransferRefusal::Network(AtpNetError::Noise(err)))?;
+            }
+        }
         admits_read(self.cell_state(), ReadMode::Current).map_err(AtpTransferRefusal::Cell)?;
+
+        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AtpTransferRefusal::Cancelled {
+                actor: None,
+                cancellation: None,
+            });
+        }
 
         let mut broker = self.open_atp_broker()?;
         let recovered_abandoned_effects = broker
@@ -1490,13 +1543,15 @@ impl OneNode {
 
         let mut race_actor = TransferActor::new(TransferActorLimits::new(32, 256)?);
         race_actor.begin_race()?;
-        let race_report = race_network_endpoints_in(
+        let race_report = race_network_endpoints_cancelable_in(
             &self.runtime.handle(),
             &query.endpoints,
+            self.repository_id,
             self.object_format,
             query.cache_epoch,
             query.probe_timeout,
             input_root_bytes,
+            Some((cancel_flag, cancel_notify)),
             &mut race_actor,
             &mut broker,
         )
@@ -1504,19 +1559,13 @@ impl OneNode {
         race_actor.begin_finalization()?;
         let _ = race_actor.close()?;
 
-        let winner_ep = match race_report.winner_endpoint.clone() {
-            Some(ep) => ep,
-            None => {
-                return Err(AtpTransferRefusal::Network(
-                    race_report
-                        .first_error
-                        .unwrap_or_else(|| AtpNetError::ServerRefused("no usable ATP path".into())),
-                ));
-            }
-        };
+        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AtpTransferRefusal::Cancelled {
+                actor: None,
+                cancellation: None,
+            });
+        }
 
-        // Feed live probe telemetry + caller-supplied live telemetry sensors into
-        // `fgit-statistics` `Cusum` and anytime-valid `EProcess`.
         let mut evaluator = AtpTelemetryEvaluator::new(query.cache_epoch, query.adaptive_gate);
         let mut seq = 0u64;
         for sample in &race_report.telemetry_samples {
@@ -1536,6 +1585,71 @@ impl OneNode {
             });
         }
 
+        let mut polluted_symbols_rejected: Vec<SymbolPollutionRejected> = Vec::new();
+        let mut demoted_paths: Vec<PathId> = Vec::new();
+
+        // Build ordered failover list: race winner first, then remaining admitted
+        // endpoints sorted deterministically by (policy_rank, path_id).
+        let mut candidates: Vec<AtpRemoteEndpoint> = Vec::new();
+        let mut seen_path_ids: BTreeSet<u32> = BTreeSet::new();
+        if let Some(winner) = race_report.winner_endpoint.clone() {
+            seen_path_ids.insert(winner.path_id.get());
+            candidates.push(winner);
+        }
+        let mut backups: Vec<AtpRemoteEndpoint> = query
+            .endpoints
+            .iter()
+            .filter(|ep| ep.admission.is_permitted() && seen_path_ids.insert(ep.path_id.get()))
+            .cloned()
+            .collect();
+        backups.sort_by_key(|ep| (ep.policy_rank, ep.path_id.get()));
+        candidates.extend(backups);
+
+        if race_report.winner_endpoint.is_none() {
+            if let Some(AtpNetError::Noise(
+                err @ NoiseError::NonLoopbackPlaintextRefused { .. },
+            )) = race_report.first_error.clone()
+            {
+                return Err(AtpTransferRefusal::Network(AtpNetError::Noise(err)));
+            }
+            for ep in &candidates {
+                demoted_paths.push(ep.path_id);
+            }
+            if let Some(ref http_url) = query.git_http_fallback_url {
+                seq = seq.saturating_add(1);
+                evaluator.observe(AtpTelemetrySample {
+                    sequence: seq,
+                    overhead_ppm: 1_000_000,
+                    fault_observed: true,
+                });
+                let fallback_telemetry = evaluator.finalize();
+                return self
+                    .complete_git_smart_http_fallback_in(
+                        SmartHttpFallbackInput {
+                            request,
+                            session,
+                            materialized: &materialized,
+                            http_url,
+                            bearer_token: query.git_http_fallback_token.as_deref(),
+                            query: &query,
+                            race_report,
+                            telemetry: fallback_telemetry,
+                            polluted_symbols_rejected,
+                            demoted_paths,
+                            recovered_abandoned_effects,
+                            cancel_flag,
+                            cancel_notify,
+                        },
+                    )
+                    .await;
+            }
+            return Err(AtpTransferRefusal::Network(
+                race_report
+                    .first_error
+                    .unwrap_or_else(|| AtpNetError::ServerRefused("no usable ATP path".into())),
+            ));
+        }
+
         // Build receiver's inventory over currently visible objects.
         let inventory_output = self
             .atp_have_summary_in(
@@ -1548,35 +1662,76 @@ impl OneNode {
         let inventory_wire_bytes = inventory_output.wire_bytes.len();
 
         let pre_verdict = evaluator.finalize();
-        let cancel_flag = AtomicBool::new(false);
-        let cancel_notify = Notify::new();
         let mut used_pack_fallback = false;
+        let mut merkle_fountain_used = false;
         let mut network_bytes_total = race_report.bytes_exchanged;
+        let mut selected_ep: Option<AtpRemoteEndpoint> = None;
+        let mut downloaded_package: Option<Vec<u8>> = None;
+        let mut last_error: Option<AtpNetError> = None;
 
-        let package_bytes = if let PolicySelection::Fallback(trigger) = pre_verdict.selection {
-            used_pack_fallback = true;
-            let fb_req = AtpNetExportRequest {
-                references: query.references.clone(),
-                expected_head: None,
-                prefer_compact_v2: false,
-                allow_compression: false,
-                fallback_trigger: Some(trigger),
-                receiver_inventory: None,
-            };
-            let (bytes, metrics) = atp_rpc_pack_fallback(
-                winner_ep.addr,
-                &winner_ep.bearer_token,
-                &fb_req,
-                query.transfer_timeout,
-                &cancel_flag,
-                &cancel_notify,
-            )
-            .await?;
-            network_bytes_total = network_bytes_total
-                .saturating_add(metrics.bytes_sent)
-                .saturating_add(metrics.bytes_received);
-            bytes
-        } else {
+        for (cand_idx, cand_ep) in candidates.iter().enumerate() {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AtpTransferRefusal::Cancelled {
+                    actor: None,
+                    cancellation: None,
+                });
+            }
+            let security = cand_ep.security_config(self.repository_id, self.object_format);
+            let peer_id = race_report
+                .winner_probe
+                .as_ref()
+                .filter(|_| {
+                    race_report
+                        .winner_endpoint
+                        .as_ref()
+                        .is_some_and(|w| w.path_id == cand_ep.path_id)
+                })
+                .map_or_else(|| self.atp_peer_identity(), |p| p.peer_identity);
+            let has_more_candidates = cand_idx + 1 < candidates.len();
+
+            if let PolicySelection::Fallback(trigger) = pre_verdict.selection {
+                let fb_req = AtpNetExportRequest {
+                    references: query.references.clone(),
+                    expected_head: None,
+                    prefer_compact_v2: false,
+                    allow_compression: false,
+                    fallback_trigger: Some(trigger),
+                    receiver_inventory: None,
+                };
+                match atp_rpc_pack_fallback(
+                    cand_ep.addr,
+                    &cand_ep.bearer_token,
+                    &security,
+                    &fb_req,
+                    query.transfer_timeout,
+                    cancel_flag,
+                    cancel_notify,
+                )
+                .await
+                {
+                    Ok((bytes, metrics)) => {
+                        used_pack_fallback = true;
+                        network_bytes_total = network_bytes_total
+                            .saturating_add(metrics.bytes_sent)
+                            .saturating_add(metrics.bytes_received);
+                        selected_ep = Some(cand_ep.clone());
+                        downloaded_package = Some(bytes);
+                        break;
+                    }
+                    Err(AtpNetError::Cancelled) => {
+                        return Err(AtpTransferRefusal::Cancelled {
+                            actor: None,
+                            cancellation: None,
+                        });
+                    }
+                    Err(err) => {
+                        demoted_paths.push(cand_ep.path_id);
+                        last_error = Some(err);
+                        continue;
+                    }
+                }
+            }
+
             let export_req = AtpNetExportRequest {
                 references: query.references.clone(),
                 expected_head: None,
@@ -1585,72 +1740,288 @@ impl OneNode {
                 fallback_trigger: None,
                 receiver_inventory: Some(inventory_output.wire_bytes.clone()),
             };
-            match atp_rpc_export(
-                winner_ep.addr,
-                &winner_ep.bearer_token,
-                &export_req,
-                query.transfer_timeout,
-                &cancel_flag,
-                &cancel_notify,
-            )
-            .await
-            {
-                Ok((bytes, metrics)) => {
-                    network_bytes_total = network_bytes_total
-                        .saturating_add(metrics.bytes_sent)
-                        .saturating_add(metrics.bytes_received);
-                    seq = seq.saturating_add(1);
-                    evaluator.observe(AtpTelemetrySample {
-                        sequence: seq,
-                        overhead_ppm: 500_000,
-                        fault_observed: false,
-                    });
-                    bytes
+
+            if query.prefer_merkle_fountain {
+                match atp_rpc_export_fountain(
+                    cand_ep.addr,
+                    &cand_ep.bearer_token,
+                    &security,
+                    peer_id,
+                    cand_ep.path_id,
+                    &export_req,
+                    query.transfer_timeout,
+                    cancel_flag,
+                    cancel_notify,
+                )
+                .await
+                {
+                    Ok((bytes, metrics, rejected)) => {
+                        network_bytes_total = network_bytes_total
+                            .saturating_add(metrics.bytes_sent)
+                            .saturating_add(metrics.bytes_received);
+                        if !rejected.is_empty() {
+                            polluted_symbols_rejected.extend(rejected);
+                            if !demoted_paths.contains(&cand_ep.path_id) {
+                                demoted_paths.push(cand_ep.path_id);
+                            }
+                            seq = seq.saturating_add(1);
+                            evaluator.observe(AtpTelemetrySample {
+                                sequence: seq,
+                                overhead_ppm: 900_000,
+                                fault_observed: true,
+                            });
+                        } else {
+                            seq = seq.saturating_add(1);
+                            evaluator.observe(AtpTelemetrySample {
+                                sequence: seq,
+                                overhead_ppm: 500_000,
+                                fault_observed: false,
+                            });
+                        }
+                        merkle_fountain_used = true;
+                        selected_ep = Some(cand_ep.clone());
+                        downloaded_package = Some(bytes);
+                        break;
+                    }
+                    Err(AtpNetError::Cancelled) => {
+                        return Err(AtpTransferRefusal::Cancelled {
+                            actor: None,
+                            cancellation: None,
+                        });
+                    }
+                    Err(AtpNetError::SymbolPollution(events)) => {
+                        polluted_symbols_rejected.extend(events.clone());
+                        if !demoted_paths.contains(&cand_ep.path_id) {
+                            demoted_paths.push(cand_ep.path_id);
+                        }
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 1_000_000,
+                            fault_observed: true,
+                        });
+                        last_error = Some(AtpNetError::SymbolPollution(events));
+                        continue;
+                    }
+                    Err(err @ (AtpNetError::Unauthorized | AtpNetError::Noise(_) | AtpNetError::SymbolAuth(_))) => {
+                        if !demoted_paths.contains(&cand_ep.path_id) {
+                            demoted_paths.push(cand_ep.path_id);
+                        }
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 1_000_000,
+                            fault_observed: true,
+                        });
+                        last_error = Some(err);
+                        continue;
+                    }
+                    Err(err) => {
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 980_000,
+                            fault_observed: true,
+                        });
+                        if has_more_candidates {
+                            if !demoted_paths.contains(&cand_ep.path_id) {
+                                demoted_paths.push(cand_ep.path_id);
+                            }
+                            last_error = Some(err);
+                            continue;
+                        }
+                        let fb_trigger = match evaluator.finalize().selection {
+                            PolicySelection::Fallback(t) => t,
+                            PolicySelection::Candidate => FallbackTrigger::RegimeAlarm,
+                        };
+                        let fb_req = AtpNetExportRequest {
+                            references: query.references.clone(),
+                            expected_head: None,
+                            prefer_compact_v2: false,
+                            allow_compression: false,
+                            fallback_trigger: Some(fb_trigger),
+                            receiver_inventory: None,
+                        };
+                        match atp_rpc_pack_fallback(
+                            cand_ep.addr,
+                            &cand_ep.bearer_token,
+                            &security,
+                            &fb_req,
+                            query.transfer_timeout,
+                            cancel_flag,
+                            cancel_notify,
+                        )
+                        .await
+                        {
+                            Ok((bytes, metrics)) => {
+                                used_pack_fallback = true;
+                                network_bytes_total = network_bytes_total
+                                    .saturating_add(metrics.bytes_sent)
+                                    .saturating_add(metrics.bytes_received);
+                                selected_ep = Some(cand_ep.clone());
+                                downloaded_package = Some(bytes);
+                                break;
+                            }
+                            Err(_) => {
+                                if !demoted_paths.contains(&cand_ep.path_id) {
+                                    demoted_paths.push(cand_ep.path_id);
+                                }
+                                last_error = Some(err);
+                                continue;
+                            }
+                        }
+                    }
                 }
-                Err(AtpNetError::Unauthorized) => {
-                    return Err(AtpTransferRefusal::Network(AtpNetError::Unauthorized));
+            } else {
+                match atp_rpc_export(
+                    cand_ep.addr,
+                    &cand_ep.bearer_token,
+                    &security,
+                    &export_req,
+                    query.transfer_timeout,
+                    cancel_flag,
+                    cancel_notify,
+                )
+                .await
+                {
+                    Ok((bytes, metrics)) => {
+                        network_bytes_total = network_bytes_total
+                            .saturating_add(metrics.bytes_sent)
+                            .saturating_add(metrics.bytes_received);
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 500_000,
+                            fault_observed: false,
+                        });
+                        selected_ep = Some(cand_ep.clone());
+                        downloaded_package = Some(bytes);
+                        break;
+                    }
+                    Err(AtpNetError::Cancelled) => {
+                        return Err(AtpTransferRefusal::Cancelled {
+                            actor: None,
+                            cancellation: None,
+                        });
+                    }
+                    Err(err @ (AtpNetError::Unauthorized | AtpNetError::Noise(_))) => {
+                        if !demoted_paths.contains(&cand_ep.path_id) {
+                            demoted_paths.push(cand_ep.path_id);
+                        }
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 1_000_000,
+                            fault_observed: true,
+                        });
+                        last_error = Some(err);
+                        continue;
+                    }
+                    Err(err) => {
+                        seq = seq.saturating_add(1);
+                        evaluator.observe(AtpTelemetrySample {
+                            sequence: seq,
+                            overhead_ppm: 980_000,
+                            fault_observed: true,
+                        });
+                        if has_more_candidates {
+                            if !demoted_paths.contains(&cand_ep.path_id) {
+                                demoted_paths.push(cand_ep.path_id);
+                            }
+                            last_error = Some(err);
+                            continue;
+                        }
+                        let fb_trigger = match evaluator.finalize().selection {
+                            PolicySelection::Fallback(t) => t,
+                            PolicySelection::Candidate => FallbackTrigger::RegimeAlarm,
+                        };
+                        let fb_req = AtpNetExportRequest {
+                            references: query.references.clone(),
+                            expected_head: None,
+                            prefer_compact_v2: false,
+                            allow_compression: false,
+                            fallback_trigger: Some(fb_trigger),
+                            receiver_inventory: None,
+                        };
+                        match atp_rpc_pack_fallback(
+                            cand_ep.addr,
+                            &cand_ep.bearer_token,
+                            &security,
+                            &fb_req,
+                            query.transfer_timeout,
+                            cancel_flag,
+                            cancel_notify,
+                        )
+                        .await
+                        {
+                            Ok((bytes, metrics)) => {
+                                used_pack_fallback = true;
+                                network_bytes_total = network_bytes_total
+                                    .saturating_add(metrics.bytes_sent)
+                                    .saturating_add(metrics.bytes_received);
+                                selected_ep = Some(cand_ep.clone());
+                                downloaded_package = Some(bytes);
+                                break;
+                            }
+                            Err(_) => {
+                                if !demoted_paths.contains(&cand_ep.path_id) {
+                                    demoted_paths.push(cand_ep.path_id);
+                                }
+                                last_error = Some(err);
+                                continue;
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    // Record transport fault into live CUSUM + e-process and attempt
-                    // automatic deterministic fallback if telemetry alarms.
-                    seq = seq.saturating_add(1);
-                    evaluator.observe(AtpTelemetrySample {
-                        sequence: seq,
-                        overhead_ppm: 980_000,
-                        fault_observed: true,
-                    });
-                    let fb_trigger = match evaluator.finalize().selection {
-                        PolicySelection::Fallback(t) => t,
-                        PolicySelection::Candidate => FallbackTrigger::RegimeAlarm,
-                    };
-                    used_pack_fallback = true;
-                    let fb_req = AtpNetExportRequest {
-                        references: query.references.clone(),
-                        expected_head: None,
-                        prefer_compact_v2: false,
-                        allow_compression: false,
-                        fallback_trigger: Some(fb_trigger),
-                        receiver_inventory: None,
-                    };
-                    let (bytes, metrics) = atp_rpc_pack_fallback(
-                        winner_ep.addr,
-                        &winner_ep.bearer_token,
-                        &fb_req,
-                        query.transfer_timeout,
-                        &cancel_flag,
-                        &cancel_notify,
-                    )
-                    .await
-                    .map_err(|_| AtpTransferRefusal::Network(err))?;
-                    network_bytes_total = network_bytes_total
-                        .saturating_add(metrics.bytes_sent)
-                        .saturating_add(metrics.bytes_received);
-                    bytes
+            }
+        }
+
+        let (active_ep, package_bytes) = match (selected_ep, downloaded_package) {
+            (Some(ep), Some(pkg)) => (ep, pkg),
+            _ => {
+                if let Some(ref http_url) = query.git_http_fallback_url {
+                    let fallback_telemetry = evaluator.finalize();
+                    return self
+                        .complete_git_smart_http_fallback_in(
+                            SmartHttpFallbackInput {
+                                request,
+                                session,
+                                materialized: &materialized,
+                                http_url,
+                                bearer_token: query.git_http_fallback_token.as_deref(),
+                                query: &query,
+                                race_report,
+                                telemetry: fallback_telemetry,
+                                polluted_symbols_rejected,
+                                demoted_paths,
+                                recovered_abandoned_effects,
+                                cancel_flag,
+                                cancel_notify,
+                            },
+                        )
+                        .await;
                 }
+                let final_err = match last_error {
+                    Some(err) if demoted_paths.len() <= 1 => err,
+                    Some(err) => AtpNetError::AllAtpPathsFailed {
+                        demoted_paths: demoted_paths.len(),
+                        polluted_symbols: u64::try_from(polluted_symbols_rejected.len())
+                            .unwrap_or(u64::MAX),
+                        last_error: err.to_string(),
+                    },
+                    None => AtpNetError::AllAtpPathsFailed {
+                        demoted_paths: demoted_paths.len(),
+                        polluted_symbols: u64::try_from(polluted_symbols_rejected.len())
+                            .unwrap_or(u64::MAX),
+                        last_error: "all ATP paths failed".to_owned(),
+                    },
+                };
+                return Err(AtpTransferRefusal::Network(final_err));
             }
         };
 
         let final_telemetry = evaluator.finalize();
+        let active_security_policy = active_ep.security_policy;
         let package_wire_bytes = package_bytes.len();
         let decoded_peek = decode_any_transfer_package(&package_bytes, query.limits)?;
         let advertised_refs = match &decoded_peek {
@@ -1681,13 +2052,14 @@ impl OneNode {
 
         let mut repair_rounds = 0u32;
         let first_attempt = self
-            .import_atp_transfer_durable_in(
+            .import_atp_transfer_controlled_in(
                 request,
                 session,
                 &package_bytes,
                 &expectations,
                 import_query.clone(),
                 query.admission_limits,
+                &mut || !cancel_flag.load(std::sync::atomic::Ordering::SeqCst),
             )
             .await;
 
@@ -1698,7 +2070,12 @@ impl OneNode {
                     receipt,
                     race_report,
                     telemetry: final_telemetry,
+                    security_policy: active_security_policy,
+                    merkle_fountain_used,
+                    polluted_symbols_rejected,
+                    demoted_paths,
                     used_pack_fallback,
+                    git_http_fallback_used: false,
                     repair_rounds,
                     recovered_abandoned_effects,
                     inventory_wire_bytes,
@@ -1724,13 +2101,20 @@ impl OneNode {
             missing_oids,
             expected_head: None,
         };
+        // Prefer a clean (non-demoted) endpoint for exact repair if available.
+        let repair_ep = candidates
+            .iter()
+            .find(|ep| !demoted_paths.contains(&ep.path_id))
+            .unwrap_or(&active_ep);
+        let repair_security = repair_ep.security_config(self.repository_id, self.object_format);
         let (repair_bytes, metrics) = atp_rpc_repair(
-            winner_ep.addr,
-            &winner_ep.bearer_token,
+            repair_ep.addr,
+            &repair_ep.bearer_token,
+            &repair_security,
             &net_repair,
             query.transfer_timeout,
-            &cancel_flag,
-            &cancel_notify,
+            cancel_flag,
+            cancel_notify,
         )
         .await?;
         network_bytes_total = network_bytes_total
@@ -1738,13 +2122,14 @@ impl OneNode {
             .saturating_add(metrics.bytes_received);
         import_query.repair_packages.push(repair_bytes);
         let (admission, receipt) = match self
-            .import_atp_transfer_durable_in(
+            .import_atp_transfer_controlled_in(
                 request,
                 session,
                 &package_bytes,
                 &expectations,
                 import_query,
                 query.admission_limits,
+                &mut || !cancel_flag.load(std::sync::atomic::Ordering::SeqCst),
             )
             .await?
         {
@@ -1761,13 +2146,197 @@ impl OneNode {
             receipt,
             race_report,
             telemetry: final_telemetry,
+            security_policy: active_security_policy,
+            merkle_fountain_used,
+            polluted_symbols_rejected,
+            demoted_paths,
             used_pack_fallback,
+            git_http_fallback_used: false,
             repair_rounds,
             recovered_abandoned_effects,
             inventory_wire_bytes,
             package_wire_bytes,
             total_wire_bytes: usize::try_from(network_bytes_total)
                 .unwrap_or(inventory_wire_bytes.saturating_add(package_wire_bytes)),
+        })
+    }
+
+    async fn complete_git_smart_http_fallback_in(
+        &self,
+        input: SmartHttpFallbackInput<'_>,
+    ) -> Result<AtpRemoteFetchOutcome, AtpTransferRefusal> {
+        let SmartHttpFallbackInput {
+            request,
+            session,
+            materialized,
+            http_url,
+            bearer_token,
+            query,
+            race_report,
+            telemetry,
+            polluted_symbols_rejected,
+            demoted_paths,
+            recovered_abandoned_effects,
+            cancel_flag,
+            cancel_notify,
+        } = input;
+        let (advertised_refs, pack_bytes) = fetch_git_smart_http_pack_in(
+            http_url,
+            bearer_token,
+            self.object_format,
+            &query.references,
+            query.transfer_timeout,
+            cancel_flag,
+            cancel_notify,
+        )
+        .await?;
+
+        let expectations = match &query.expectations_override {
+            Some(explicit) => explicit.clone(),
+            None => advertised_refs
+                .iter()
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        materialized.snapshot().refs.get(name).copied(),
+                    )
+                })
+                .collect(),
+        };
+        let commands = build_exact_ref_commands(
+            &advertised_refs,
+            &expectations,
+            self.object_format,
+            &query.admission_limits,
+        )?;
+        let absent = match self.object_format {
+            GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::ZERO),
+            GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::ZERO),
+        };
+        let format_name = match self.object_format {
+            GitHashAlgorithm::Sha1 => "sha1",
+            GitHashAlgorithm::Sha256 => "sha256",
+        };
+        let wire_limits = fgit_wire::WireLimits::default();
+        let cap_text = format!("report-status delete-refs ofs-delta object-format={format_name}");
+        let server_caps = fgit_wire::Capabilities::parse_v1(cap_text.as_bytes(), &wire_limits)
+            .map_err(|_| AtpTransferRefusal::InvalidQuery("smart http fallback caps"))?;
+        let wire_format = match self.object_format {
+            GitHashAlgorithm::Sha1 => fgit_wire::GitObjectFormat::Sha1,
+            GitHashAlgorithm::Sha256 => fgit_wire::GitObjectFormat::Sha256,
+        };
+        let receive_limits = fgit_wire::receive::ReceiveLimits {
+            wire: wire_limits,
+            ..self.git_daemon_receive_limits.clone()
+        };
+        let receive_ctx = fgit_wire::receive::ReceiveContext::new(
+            wire_format,
+            server_caps,
+            receive_limits,
+            fgit_wire::receive::SignedPushProfile::Refuse,
+        )
+        .map_err(|e| AtpTransferRefusal::Receive(Box::new(e.into())))?;
+
+        let mut receive_input = Vec::new();
+        for (idx, cmd) in commands.iter().enumerate() {
+            let old = match cmd.expected_old {
+                ExpectedOld::Absent => absent,
+                ExpectedOld::Exactly(id) => id,
+                ExpectedOld::Unspecified => absent,
+            };
+            let ProposedNew::Update(new) = cmd.proposed_new else {
+                return Err(AtpTransferRefusal::InvalidQuery("fallback update required"));
+            };
+            let line = if idx == 0 {
+                format!(
+                    "{old} {new} {}\0report-status object-format={format_name}\n",
+                    String::from_utf8_lossy(cmd.name.as_bytes())
+                )
+            } else {
+                format!(
+                    "{old} {new} {}\n",
+                    String::from_utf8_lossy(cmd.name.as_bytes())
+                )
+            };
+            let pkt_len = line.len().saturating_add(4);
+            let hdr = format!("{pkt_len:04x}");
+            receive_input.extend_from_slice(hdr.as_bytes());
+            receive_input.extend_from_slice(line.as_bytes());
+        }
+        receive_input.extend_from_slice(b"0000");
+        receive_input.extend_from_slice(&pack_bytes);
+
+        let parse_limits = fgit_git_object::ParseLimits {
+            tree_reference_bytes: self.object_format.digest_len(),
+            ..fgit_git_object::ParseLimits::default()
+        };
+        let mut live_cb = || !cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+        let admission = self
+            .receive_loopback_pack_durable_in(
+                request,
+                session,
+                materialized,
+                receive_ctx,
+                &receive_input,
+                parse_limits,
+                query.admission_limits,
+                &mut live_cb,
+            )
+            .await
+            .map_err(|e| AtpTransferRefusal::Receive(Box::new(e)))?;
+
+        let mut actor = TransferActor::new(TransferActorLimits::new(32, 256)?);
+        actor.begin_finalization()?;
+        let actor_receipt = actor.close()?;
+        let pack_digest = sha256_digest(&pack_bytes);
+        let wire_len = pack_bytes.len();
+        let security_policy = query
+            .endpoints
+            .first()
+            .map_or(AtpTransportSecurityPolicy::Encrypted, |e| e.security_policy);
+
+        let receipt = AtpImportReceipt {
+            source_head: materialized.basis().id(),
+            manifest_digest: pack_digest,
+            reference_count: commands.len(),
+            staged_oids: Vec::new(),
+            reused_oids: Vec::new(),
+            closure_oids: advertised_refs.iter().map(|(_, oid)| *oid).collect(),
+            plan_kind: "git_smart_http_fallback".to_owned(),
+            reconstruction: None,
+            plan: None,
+            path_race: race_report.receipt.clone(),
+            winning_rtt_micros: race_report.winning_rtt_micros,
+            loser_drain_micros: race_report.loser_drain_micros,
+            losers_quiescent: race_report.losers_quiescent,
+            actor_settled_effects: actor_receipt.settled_effects(),
+            actor: actor_receipt,
+            controller_fallback: Some(FallbackTrigger::RegimeAlarm),
+            cache_hits: 0,
+            cache_writes: 0,
+            wire_bytes_len: wire_len,
+            telemetry: Some(telemetry.clone()),
+            telemetry_evidence_digest: Some(telemetry.evidence_digest),
+            replayed_from_persisted_receipt: false,
+            persisted_receipt: None,
+        };
+
+        Ok(AtpRemoteFetchOutcome {
+            admission,
+            receipt,
+            race_report,
+            telemetry,
+            security_policy,
+            merkle_fountain_used: false,
+            polluted_symbols_rejected,
+            demoted_paths,
+            used_pack_fallback: true,
+            git_http_fallback_used: true,
+            repair_rounds: 0,
+            recovered_abandoned_effects,
+            inventory_wire_bytes: 0,
+            package_wire_bytes: wire_len,
+            total_wire_bytes: wire_len,
         })
     }
 
@@ -3058,6 +3627,22 @@ fn record_single_local_path(
     actor.commit_effect(broker, key, commit_receipt)?;
     actor.acknowledge_effect(broker, key, commit_receipt)?;
     Ok(receipt)
+}
+
+struct SmartHttpFallbackInput<'a> {
+    request: &'a NodeRequestContext,
+    session: &'a LoopbackReceiveSession,
+    materialized: &'a crate::MaterializedAdmission,
+    http_url: &'a str,
+    bearer_token: Option<&'a str>,
+    query: &'a AtpRemoteFetchQuery,
+    race_report: AtpLiveRaceReport,
+    telemetry: AtpTelemetryReceipt,
+    polluted_symbols_rejected: Vec<SymbolPollutionRejected>,
+    demoted_paths: Vec<PathId>,
+    recovered_abandoned_effects: usize,
+    cancel_flag: &'a AtomicBool,
+    cancel_notify: &'a Notify,
 }
 
 enum StepOutcomeError {

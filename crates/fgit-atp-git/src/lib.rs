@@ -27,6 +27,8 @@ use fgit_statistics::{FallbackTrigger, PolicySelection};
 use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, SegmentManifestId};
 
 pub mod cache;
+pub mod secure_channel;
+pub mod symbol_auth;
 
 /// The only presently implemented ATP-Git profile.
 ///

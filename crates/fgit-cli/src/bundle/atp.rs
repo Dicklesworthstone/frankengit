@@ -18,8 +18,10 @@ use std::time::Duration;
 
 use asupersync::sync::Notify;
 use fgit_admission::{AdmissionLimits, MAX_ADMISSION_COMMANDS};
+use fgit_atp_git::secure_channel::AtpTransportSecurityPolicy;
 use fgit_atp_git::{PathId, TransferPlanKind};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
+use fgit_crypto::{VerifyingKey, X25519PublicKey};
 use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
 use fgit_node::atp_transfer::network::{AtpBearerToken, AtpTcpServerConfig};
 use fgit_node::atp_transfer::telemetry::AtpTelemetrySample;
@@ -58,12 +60,19 @@ usage: fg bundle atp-import <storage> <tenant> <repository> <package-file>
 usage: fg serve-atp <storage> <tenant> <repository>
   --trusted-local --listen <ip:port> --token-file <path>
   [--object-format sha1|sha256] [--ready-file <path>]
+  [--atp-security encrypted|insecure-loopback-only | --insecure-loopback-only]
+  [--static-key-file <path>] [--manifest-signing-key-file <path>]
+  [--allowed-client-static-pubkey <64-hex>...]
   [--max-sessions <N>] [--session-timeout-secs <N>]
 usage: fg fetch-atp <storage> <tenant> <repository>
   (alias: fg bundle atp-sync <storage> <tenant> <repository>)
   --trusted-local --remote <ip:port>... --token-file <path>
   --principal <id> (--idempotency-key <key>|--key-stdin) --allow-ref-updates
   [--expect <refs/name=old-oid|refs/name=absent>...] [--ref <refs/name>...]
+  [--atp-security encrypted|insecure-loopback-only | --insecure-loopback-only]
+  [--peer-static-pubkey <64-hex>] [--client-static-key-file <path>]
+  [--manifest-verifying-key <64-hex>] [--no-merkle-fountain]
+  [--git-http-fallback <http://ip:port/path>] [--git-http-fallback-token-file <path>]
   [--inventory-mode compact|iblt|exact|bloom] [--iblt-cells <N>] [--bloom-bits <N>]
   [--no-compact-v2] [--no-compression] [--object-format sha1|sha256]
   [--fallback-trigger <evidence-gap|support-failure|regime-alarm|numeric-bound|stale-window>]
@@ -112,6 +121,10 @@ struct ServeAtpOptions {
     listen: SocketAddr,
     token_file: PathBuf,
     ready_file: Option<PathBuf>,
+    security_policy: AtpTransportSecurityPolicy,
+    static_key_file: Option<PathBuf>,
+    manifest_signing_key_file: Option<PathBuf>,
+    allowed_client_static_keys: Option<BTreeSet<X25519PublicKey>>,
     max_sessions: Option<usize>,
     session_timeout: Duration,
 }
@@ -128,12 +141,69 @@ struct FetchAtpOptions {
     references: Vec<RefName>,
     expectations: Option<Vec<(RefName, Option<GitOid>)>>,
     inventory_mode: AtpInventoryMode,
+    security_policy: AtpTransportSecurityPolicy,
+    peer_static_pubkey: Option<X25519PublicKey>,
+    client_static_key_file: Option<PathBuf>,
+    manifest_verifying_key: Option<VerifyingKey>,
+    prefer_merkle_fountain: bool,
+    git_http_fallback_url: Option<String>,
+    git_http_fallback_token_file: Option<PathBuf>,
     prefer_compact_v2: bool,
     allow_compression: bool,
     fallback_trigger: Option<FallbackTrigger>,
     telemetry_samples: Vec<AtpTelemetrySample>,
     probe_timeout: Duration,
     transfer_timeout: Duration,
+}
+
+fn parse_security_policy(value: &str) -> Result<AtpTransportSecurityPolicy, String> {
+    match value {
+        "encrypted" => Ok(AtpTransportSecurityPolicy::Encrypted),
+        "insecure-loopback-only" => Ok(AtpTransportSecurityPolicy::InsecureLoopbackOnly),
+        _ => Err(format!(
+            "unknown --atp-security '{value}'; expected encrypted or insecure-loopback-only"
+        )),
+    }
+}
+
+fn parse_hex_32(value: &str, label: &str) -> Result<[u8; 32], String> {
+    let trimmed = value.trim();
+    if trimmed.len() != 64 {
+        return Err(format!("{label} must be 64 hex characters"));
+    }
+    let nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("{label} contains non-hex character")),
+        }
+    };
+    let mut out = [0_u8; 32];
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        out[idx] = (nibble(chunk[0])? << 4) | nibble(chunk[1])?;
+    }
+    Ok(out)
+}
+
+fn read_secret_key_file_32(path: &std::path::Path, label: &str) -> Result<[u8; 32], String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    if raw.len() == 32 {
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&raw);
+        return Ok(out);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!("{label} must be 32 raw bytes or 64 hex characters"))?;
+    parse_hex_32(text, label)
+}
+
+const fn security_policy_label(policy: AtpTransportSecurityPolicy) -> &'static str {
+    match policy {
+        AtpTransportSecurityPolicy::Encrypted => "encrypted",
+        AtpTransportSecurityPolicy::InsecureLoopbackOnly => "insecure-loopback-only",
+    }
 }
 
 fn parse_fallback_trigger(value: &str) -> Result<FallbackTrigger, String> {
@@ -509,6 +579,10 @@ fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
     let mut listen: Option<SocketAddr> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
+    let mut security_policy: Option<AtpTransportSecurityPolicy> = None;
+    let mut static_key_file: Option<PathBuf> = None;
+    let mut manifest_signing_key_file: Option<PathBuf> = None;
+    let mut allowed_clients: BTreeSet<X25519PublicKey> = BTreeSet::new();
     let mut max_sessions: Option<usize> = None;
     let mut session_timeout_secs: Option<u64> = None;
 
@@ -521,6 +595,14 @@ fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
                 return Err("duplicate --trusted-local".into());
             }
             trusted = true;
+            continue;
+        }
+        if flag == "--insecure-loopback-only" {
+            set_once(
+                &mut security_policy,
+                AtpTransportSecurityPolicy::InsecureLoopbackOnly,
+                "--atp-security",
+            )?;
             continue;
         }
         let value = args
@@ -555,6 +637,28 @@ fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
                 }
                 set_once(&mut ready_file, PathBuf::from(value), flag)?;
             }
+            "--atp-security" => {
+                set_once(&mut security_policy, parse_security_policy(value)?, flag)?;
+            }
+            "--static-key-file" => {
+                if value.is_empty() {
+                    return Err("--static-key-file must be nonempty".into());
+                }
+                set_once(&mut static_key_file, PathBuf::from(value), flag)?;
+            }
+            "--manifest-signing-key-file" => {
+                if value.is_empty() {
+                    return Err("--manifest-signing-key-file must be nonempty".into());
+                }
+                set_once(&mut manifest_signing_key_file, PathBuf::from(value), flag)?;
+            }
+            "--allowed-client-static-pubkey" => {
+                if allowed_clients.len() >= 256 {
+                    return Err("too many --allowed-client-static-pubkey values".into());
+                }
+                let bytes = parse_hex_32(value, "--allowed-client-static-pubkey")?;
+                allowed_clients.insert(X25519PublicKey::from_bytes(bytes));
+            }
             "--max-sessions" => {
                 let n: usize = value
                     .parse()
@@ -582,6 +686,10 @@ fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
     }
     let listen = listen.ok_or_else(|| "missing --listen <ip:port>".to_owned())?;
     let token_file = token_file.ok_or_else(|| "missing --token-file <path>".to_owned())?;
+    let security_policy = security_policy.unwrap_or(AtpTransportSecurityPolicy::Encrypted);
+    security_policy
+        .validate_endpoint_ip(listen.ip())
+        .map_err(|e| e.to_string())?;
 
     Ok(ServeAtpOptions {
         storage,
@@ -591,6 +699,14 @@ fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
         listen,
         token_file,
         ready_file,
+        security_policy,
+        static_key_file,
+        manifest_signing_key_file,
+        allowed_client_static_keys: if allowed_clients.is_empty() {
+            None
+        } else {
+            Some(allowed_clients)
+        },
         max_sessions,
         session_timeout: Duration::from_secs(session_timeout_secs.unwrap_or(30)),
     })
@@ -619,6 +735,13 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
     let mut inv_mode_str: Option<String> = None;
     let mut iblt_cells: Option<usize> = None;
     let mut bloom_bits: Option<u32> = None;
+    let mut security_policy: Option<AtpTransportSecurityPolicy> = None;
+    let mut peer_static_pubkey: Option<X25519PublicKey> = None;
+    let mut client_static_key_file: Option<PathBuf> = None;
+    let mut manifest_verifying_key: Option<VerifyingKey> = None;
+    let mut no_merkle_fountain = false;
+    let mut git_http_fallback_url: Option<String> = None;
+    let mut git_http_fallback_token_file: Option<PathBuf> = None;
     let mut no_compact_v2 = false;
     let mut no_compression = false;
     let mut fallback_trigger = None;
@@ -643,6 +766,17 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
                     return Err("duplicate --allow-ref-updates".into());
                 }
                 allow_ref_updates = true;
+            }
+            "--insecure-loopback-only" => set_once(
+                &mut security_policy,
+                AtpTransportSecurityPolicy::InsecureLoopbackOnly,
+                "--atp-security",
+            )?,
+            "--no-merkle-fountain" => {
+                if no_merkle_fountain {
+                    return Err("duplicate --no-merkle-fountain".into());
+                }
+                no_merkle_fountain = true;
             }
             "--no-compact-v2" => {
                 if no_compact_v2 {
@@ -685,6 +819,36 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
                             return Err("--token-file must be nonempty".into());
                         }
                         set_once(&mut token_file, PathBuf::from(value), flag)?;
+                    }
+                    "--atp-security" => {
+                        set_once(&mut security_policy, parse_security_policy(value)?, flag)?;
+                    }
+                    "--peer-static-pubkey" => {
+                        let bytes = parse_hex_32(value, "--peer-static-pubkey")?;
+                        set_once(&mut peer_static_pubkey, X25519PublicKey::from_bytes(bytes), flag)?;
+                    }
+                    "--client-static-key-file" => {
+                        if value.is_empty() {
+                            return Err("--client-static-key-file must be nonempty".into());
+                        }
+                        set_once(&mut client_static_key_file, PathBuf::from(value), flag)?;
+                    }
+                    "--manifest-verifying-key" => {
+                        let bytes = parse_hex_32(value, "--manifest-verifying-key")?;
+                        let vk = VerifyingKey::from_bytes(bytes);
+                        set_once(&mut manifest_verifying_key, vk, flag)?;
+                    }
+                    "--git-http-fallback" => {
+                        if value.is_empty() || !value.starts_with("http://") {
+                            return Err("--git-http-fallback must be an http://ip:port/... URL".into());
+                        }
+                        set_once(&mut git_http_fallback_url, value.clone(), flag)?;
+                    }
+                    "--git-http-fallback-token-file" => {
+                        if value.is_empty() {
+                            return Err("--git-http-fallback-token-file must be nonempty".into());
+                        }
+                        set_once(&mut git_http_fallback_token_file, PathBuf::from(value), flag)?;
                     }
                     "--principal" => set_once(
                         &mut principal,
@@ -822,6 +986,13 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
         }
     };
 
+    let security_policy = security_policy.unwrap_or(AtpTransportSecurityPolicy::Encrypted);
+    for remote in &remotes {
+        security_policy
+            .validate_endpoint_ip(remote.ip())
+            .map_err(|e| e.to_string())?;
+    }
+
     Ok(FetchAtpOptions {
         storage,
         tenant,
@@ -834,6 +1005,13 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
         references,
         expectations,
         inventory_mode,
+        security_policy,
+        peer_static_pubkey,
+        client_static_key_file,
+        manifest_verifying_key,
+        prefer_merkle_fountain: !no_merkle_fountain,
+        git_http_fallback_url,
+        git_http_fallback_token_file,
         prefer_compact_v2: !no_compact_v2,
         allow_compression: !no_compression,
         fallback_trigger,
@@ -875,6 +1053,15 @@ pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
         options.format,
     )?;
     let mut cfg = AtpTcpServerConfig::new(options.listen, token);
+    cfg.security_policy = options.security_policy;
+    if let Some(ref key_path) = options.static_key_file {
+        cfg.server_static_key = Some(read_secret_key_file_32(key_path, "--static-key-file")?);
+    }
+    if let Some(ref key_path) = options.manifest_signing_key_file {
+        cfg.manifest_signing_key =
+            Some(read_secret_key_file_32(key_path, "--manifest-signing-key-file")?);
+    }
+    cfg.allowed_client_static_keys = options.allowed_client_static_keys;
     cfg.ready_file = options.ready_file;
     cfg.max_sessions = options.max_sessions;
     cfg.session_timeout = options.session_timeout;
@@ -887,11 +1074,17 @@ pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let stats = stats.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.atp_serve.v1\",\"listen\":{},\"accepted_connections\":{},\"probe_requests\":{},\"export_requests\":{},\"repair_requests\":{},\"fallback_requests\":{},\"unauthorized_rejections\":{},\"bytes_sent\":{},\"bytes_received\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.atp_serve.v1\",\"listen\":{},\"security_policy\":{},\"server_static_pubkey\":{},\"manifest_verifying_key\":{},\"accepted_connections\":{},\"encrypted_sessions\":{},\"noise_auth_failures\":{},\"probe_requests\":{},\"export_requests\":{},\"fountain_export_requests\":{},\"repair_requests\":{},\"fallback_requests\":{},\"unauthorized_rejections\":{},\"bytes_sent\":{},\"bytes_received\":{},\"node_closed\":{}}}",
         quote(&stats.local_addr.to_string()),
+        quote(security_policy_label(stats.security_policy)),
+        quote(&hex_bytes(stats.server_static_pubkey.as_bytes())),
+        quote(&hex_bytes(stats.manifest_verifying_key.as_bytes())),
         stats.accepted_connections,
+        stats.encrypted_sessions,
+        stats.noise_auth_failures,
         stats.probe_requests,
         stats.export_requests,
+        stats.fountain_export_requests,
         stats.repair_requests,
         stats.fallback_requests,
         stats.unauthorized_rejections,
@@ -918,18 +1111,37 @@ pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
         .map_err(|e| e.to_string())?;
     let session = LoopbackReceiveSession::authenticated(options.principal, key);
 
+    let client_static_key = match &options.client_static_key_file {
+        Some(path) => Some(read_secret_key_file_32(path, "--client-static-key-file")?),
+        None => None,
+    };
+    let git_http_fallback_token = match &options.git_http_fallback_token_file {
+        Some(path) => Some(
+            AtpBearerToken::from_file(path)
+                .map_err(|e| e.to_string())?
+                .as_str()
+                .to_owned(),
+        ),
+        None => None,
+    };
+
     let endpoints: Vec<AtpRemoteEndpoint> = options
         .remotes
         .iter()
         .enumerate()
         .map(|(idx, &addr)| {
-            AtpRemoteEndpoint::direct_tcp(
+            let mut ep = AtpRemoteEndpoint::direct_tcp(
                 PathId::new((idx + 1) as u32),
                 addr,
                 token.clone(),
                 u16::try_from(idx + 1).unwrap_or(u16::MAX),
                 format!("remote-{}", idx + 1),
-            )
+            );
+            ep.security_policy = options.security_policy;
+            ep.client_static_key = client_static_key;
+            ep.expected_server_static_pub = options.peer_static_pubkey;
+            ep.manifest_verifying_key = options.manifest_verifying_key;
+            ep
         })
         .collect();
 
@@ -941,7 +1153,10 @@ pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
     query.references = options.references;
     query.inventory_mode = options.inventory_mode;
     query.prefer_compact_v2 = options.prefer_compact_v2;
+    query.prefer_merkle_fountain = options.prefer_merkle_fountain;
     query.allow_compression = options.allow_compression;
+    query.git_http_fallback_url = options.git_http_fallback_url;
+    query.git_http_fallback_token = git_http_fallback_token;
     query.adaptive_gate = gate;
     query.extra_telemetry_samples = options.telemetry_samples;
     query.probe_timeout = options.probe_timeout;
@@ -996,8 +1211,9 @@ pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
         .controller_fallback
         .map_or_else(|| "none".to_owned(), |f| format!("{f:?}"));
 
+    let demoted_json = join_u32_json(outcome.demoted_paths.iter().map(|p| p.get()));
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.atp_fetch.v1\",\"tx_id\":{},\"decision_sequence\":{},\"command_committed\":{},\"outcome\":{},\"source_head\":{},\"reference_count\":{},\"staged_objects\":{},\"reused_objects\":{},\"closure_objects\":{},\"plan_kind\":{},\"winning_path\":{},\"started_paths\":[{}],\"drained_loser_paths\":[{}],\"winning_rtt_micros\":{},\"loser_drain_micros\":{},\"losers_quiescent\":{},\"cusum_high\":{},\"cusum_low\":{},\"cusum_alarmed\":{},\"e_process_wealth_ppm\":{},\"e_process_alarmed\":{},\"controller_fallback\":{},\"used_pack_fallback\":{},\"telemetry_samples\":{},\"telemetry_evidence_digest\":{},\"inventory_wire_bytes\":{},\"package_wire_bytes\":{},\"wire_bytes\":{},\"repair_rounds\":{},\"recovered_abandoned_effects\":{},\"replayed_from_persisted_receipt\":{},\"settled_effects\":{},\"cache_hits\":{},\"cache_writes\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.atp_fetch.v1\",\"tx_id\":{},\"decision_sequence\":{},\"command_committed\":{},\"outcome\":{},\"source_head\":{},\"reference_count\":{},\"staged_objects\":{},\"reused_objects\":{},\"closure_objects\":{},\"plan_kind\":{},\"security_policy\":{},\"merkle_fountain_used\":{},\"polluted_symbols_rejected\":{},\"demoted_paths\":[{}],\"git_http_fallback_used\":{},\"winning_path\":{},\"started_paths\":[{}],\"drained_loser_paths\":[{}],\"winning_rtt_micros\":{},\"loser_drain_micros\":{},\"losers_quiescent\":{},\"cusum_high\":{},\"cusum_low\":{},\"cusum_alarmed\":{},\"e_process_wealth_ppm\":{},\"e_process_alarmed\":{},\"controller_fallback\":{},\"used_pack_fallback\":{},\"telemetry_samples\":{},\"telemetry_evidence_digest\":{},\"inventory_wire_bytes\":{},\"package_wire_bytes\":{},\"wire_bytes\":{},\"repair_rounds\":{},\"recovered_abandoned_effects\":{},\"replayed_from_persisted_receipt\":{},\"settled_effects\":{},\"cache_hits\":{},\"cache_writes\":{},\"node_closed\":{}}}",
         quote(&tx_id.to_string()),
         terminal.decision_sequence.get(),
         committed,
@@ -1008,6 +1224,11 @@ pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
         r.reused_verified().len(),
         r.closure().len(),
         quote(r.plan_kind_label()),
+        quote(security_policy_label(outcome.security_policy)),
+        outcome.merkle_fountain_used,
+        outcome.polluted_symbols_rejected.len(),
+        demoted_json,
+        outcome.git_http_fallback_used,
         winning_path_json,
         started_json,
         drained_json,
@@ -1436,6 +1657,18 @@ mod tests {
         ];
         let parsed_serve = parse_serve_atp(&serve).expect("valid serve-atp options");
         assert_eq!(parsed_serve.max_sessions, Some(4));
+        assert_eq!(
+            parsed_serve.security_policy,
+            AtpTransportSecurityPolicy::Encrypted
+        );
+
+        let mut serve_non_loopback_plain = serve.clone();
+        serve_non_loopback_plain[5] = "203.0.113.10:9418".to_owned();
+        serve_non_loopback_plain.push("--insecure-loopback-only".to_owned());
+        assert!(
+            parse_serve_atp(&serve_non_loopback_plain).is_err(),
+            "non-loopback plaintext serve-atp must fail closed"
+        );
 
         let fetch = vec![
             "/tmp/storage".to_owned(),
@@ -1457,14 +1690,33 @@ mod tests {
             "iblt".to_owned(),
             "--iblt-cells".to_owned(),
             "256".to_owned(),
+            "--git-http-fallback".to_owned(),
+            "http://127.0.0.1:18080/repo".to_owned(),
         ];
         let parsed_fetch = parse_fetch_atp(&fetch).expect("valid fetch-atp options");
         assert_eq!(parsed_fetch.remotes.len(), 2);
+        assert_eq!(
+            parsed_fetch.security_policy,
+            AtpTransportSecurityPolicy::Encrypted
+        );
+        assert!(parsed_fetch.prefer_merkle_fountain);
+        assert_eq!(
+            parsed_fetch.git_http_fallback_url.as_deref(),
+            Some("http://127.0.0.1:18080/repo")
+        );
         assert_eq!(
             parsed_fetch.inventory_mode,
             AtpInventoryMode::CompactSegment {
                 iblt_cells: Some(256)
             }
+        );
+
+        let mut fetch_non_loopback_plain = fetch;
+        fetch_non_loopback_plain[5] = "198.51.100.7:19001".to_owned();
+        fetch_non_loopback_plain.push("--insecure-loopback-only".to_owned());
+        assert!(
+            parse_fetch_atp(&fetch_non_loopback_plain).is_err(),
+            "non-loopback plaintext fetch-atp must fail closed"
         );
     }
 }

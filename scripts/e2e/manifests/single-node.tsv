@@ -136,6 +136,7 @@ suites-security-private_read_surfaces	frankengit-epic-zy8q.28	single-node	script
 suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	scripts/e2e/suites/security/resource_ceilings.sh	linux	required	security	pass
 suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	scripts/e2e/suites/security/submodule_nondelegation.sh	linux	required	security	pass
 suites-security-webhook_ssrf_corpus	frankengit-fg046b-webhook-ssrf-rdro	g5	scripts/e2e/suites/security/webhook_ssrf_corpus.sh	linux	required	security	pass
+suites-transport-atp_aead_antipollution	frankengit-h12z	single-node	scripts/e2e/suites/transport/atp_aead_antipollution.sh	linux	optional	security	pass
 suites-transport-atp_swarm_campaign	frankengit-fg023b-atp-paths-evidence-t3h	single-node	scripts/e2e/suites/transport/atp_swarm_campaign.sh	linux	optional	mechanism	pass
 suites-transport-atp_transfer_e2e	frankengit-root-doctrine-x2mv.4.22	single-node	scripts/e2e/suites/transport/atp_transfer_e2e.sh	linux	optional	mechanism	pass
 suites-transport-atp_trust_cache	frankengit-fg075-atp-trust-cache-5myo	single-node	scripts/e2e/suites/transport/atp_trust_cache.sh	linux	optional	mechanism	pass

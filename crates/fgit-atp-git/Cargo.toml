@@ -6,6 +6,7 @@ license-file.workspace = true
 publish = false
 
 [dependencies]
+asupersync.workspace = true
 fgit-crypto.workspace = true
 fgit-object-fabric.workspace = true
 fgit-resource.workspace = true

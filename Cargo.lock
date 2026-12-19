@@ -664,6 +664,7 @@ dependencies = [
 name = "fgit-atp-git"
 version = "0.1.0"
 dependencies = [
+ "asupersync",
  "fgit-crypto",
  "fgit-git-object",
  "fgit-object-fabric",

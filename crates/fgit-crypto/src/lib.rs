@@ -116,6 +116,7 @@ mod schemes;
 mod screened;
 mod sha1dc;
 mod signing;
+pub mod x25519;
 
 #[cfg(any(test, feature = "test-double"))]
 pub mod testing;
@@ -137,7 +138,10 @@ pub use defense::{
     Sha1CollisionDetector,
 };
 pub use derive::{MAX_OUTPUT_BYTES, OutputTooLong, derive, derive_key, expand, extract};
-pub use envelope::{AEAD_TAG_BYTES, EnvelopeError, EnvelopeNonce, NONCE_BYTES, SealedEnvelope};
+pub use envelope::{
+    AEAD_TAG_BYTES, EnvelopeError, EnvelopeNonce, NONCE_BYTES, SealedEnvelope,
+    xchacha20_poly1305_open, xchacha20_poly1305_seal,
+};
 pub use forge_position::{
     ForgePositionLeafV2, ForgePositionNeighbourV2, ForgePositionNonMembershipProofV2,
     ForgePositionRefusal, forge_position_leaf, forge_position_leaf_v2,
@@ -205,6 +209,10 @@ pub use signing::{
     DetachedSignature, DsseEd25519SigningKey, DsseSignatureError, ENVELOPE_SCHEMA,
     ENVELOPE_SCHEMA_FAMILY, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, PUBLIC_KEY_BYTES,
     SIGNATURE_BYTES, SignatureError, VerifyingKey, verify_dsse_ed25519,
+};
+pub use x25519::{
+    X25519Error, X25519PublicKey, X25519SecretKey, X25519SharedSecret, is_all_zero_ct, x25519,
+    x25519_base, x25519_checked, zeroize_bytes_best_effort,
 };
 
 // Identity *values* belong to `fgit-types`; they are re-exported here so a

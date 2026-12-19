@@ -106,7 +106,7 @@ pub struct Curve25519Kex {
 impl Curve25519Kex {
     /// Generates an ephemeral key pair from 32 bytes of private randomness.
     #[must_use]
-    pub fn from_private_bytes(private_key: [u8; 32]) -> Self {
+    pub const fn from_private_bytes(private_key: [u8; 32]) -> Self {
         let public_key = x25519_base(&private_key);
         Self {
             private_key,

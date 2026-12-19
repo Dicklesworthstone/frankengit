@@ -17,16 +17,20 @@ use std::time::{Duration, Instant};
 
 use asupersync::runtime::{JoinHandle, RuntimeHandle};
 use asupersync::sync::Notify;
+use fgit_atp_git::secure_channel::AtpTransportSecurityPolicy;
 use fgit_atp_git::{
     AtpRefusal, PathAdmission, PathAttributes, PathCandidate, PathId, PathProbeObservation,
     PathRaceLimits, PathRaceReceipt, PathRacer, PathTransport, PeerIdentity, TransferAbortReason,
     TransferActor, TransferCapability, TransferEffectBroker, TransferEffectIntent,
     TransferEffectKey, TransferEffectKind, TransferEffectReceipt, TransferInputRoot,
 };
-use fgit_crypto::sha256_digest;
-use fgit_types::GitHashAlgorithm;
+use fgit_crypto::{VerifyingKey, X25519PublicKey, sha256_digest};
+use fgit_types::{GitHashAlgorithm, RepositoryId};
 
-use super::network::{AtpBearerToken, AtpNetError, AtpProbeResponse, AtpRpcMetrics, atp_rpc_probe};
+use super::network::{
+    AtpBearerToken, AtpClientSecurityConfig, AtpNetError, AtpProbeResponse, AtpRpcMetrics,
+    atp_rpc_probe_secure, run_cancelable,
+};
 use super::telemetry::AtpTelemetrySample;
 
 const MAX_CONCURRENT_ENDPOINTS: usize = 16;
@@ -41,11 +45,16 @@ pub struct AtpRemoteEndpoint {
     pub policy_rank: u16,
     pub cost_microunits: u64,
     pub bearer_token: AtpBearerToken,
+    pub security_policy: AtpTransportSecurityPolicy,
+    pub client_static_key: Option<[u8; 32]>,
+    pub expected_server_static_pub: Option<X25519PublicKey>,
+    pub manifest_verifying_key: Option<VerifyingKey>,
     pub label: String,
 }
 
 impl AtpRemoteEndpoint {
-    /// Creates a permitted direct TCP endpoint with sensible defaults.
+    /// Creates a permitted direct TCP endpoint with encrypted `Noise_IK` +
+    /// `XChaCha20-Poly1305` defaults.
     #[must_use]
     pub fn direct_tcp(
         path_id: PathId,
@@ -62,7 +71,28 @@ impl AtpRemoteEndpoint {
             policy_rank,
             cost_microunits: 10,
             bearer_token,
+            security_policy: AtpTransportSecurityPolicy::Encrypted,
+            client_static_key: None,
+            expected_server_static_pub: None,
+            manifest_verifying_key: None,
             label: label.into(),
+        }
+    }
+
+    /// Build the concrete client security configuration for this endpoint.
+    #[must_use]
+    pub const fn security_config(
+        &self,
+        repository_id: RepositoryId,
+        object_format: GitHashAlgorithm,
+    ) -> AtpClientSecurityConfig {
+        AtpClientSecurityConfig {
+            policy: self.security_policy,
+            repository_id,
+            object_format,
+            client_static_key: self.client_static_key,
+            expected_server_static_pub: self.expected_server_static_pub,
+            manifest_verifying_key: self.manifest_verifying_key,
         }
     }
 }
@@ -135,6 +165,7 @@ struct ProbeRaceParams<'a> {
     regime_epoch: u64,
     probe_timeout: Duration,
     input_root_bytes: [u8; 32],
+    external_cancel: Option<(&'a AtomicBool, &'a Notify)>,
 }
 
 /// Races `endpoints` concurrently using real Asupersync TCP `Probe` RPCs.
@@ -147,10 +178,41 @@ struct ProbeRaceParams<'a> {
 pub async fn race_network_endpoints_in(
     runtime_handle: &RuntimeHandle,
     endpoints: &[AtpRemoteEndpoint],
+    repository_id: RepositoryId,
     expected_format: GitHashAlgorithm,
     regime_epoch: u64,
     probe_timeout: Duration,
     input_root_bytes: [u8; 32],
+    actor: &mut TransferActor,
+    broker: &mut impl TransferEffectBroker,
+) -> Result<AtpLiveRaceReport, AtpRefusal> {
+    race_network_endpoints_cancelable_in(
+        runtime_handle,
+        endpoints,
+        repository_id,
+        expected_format,
+        regime_epoch,
+        probe_timeout,
+        input_root_bytes,
+        None,
+        actor,
+        broker,
+    )
+    .await
+}
+
+/// Cancelable variant of [`race_network_endpoints_in`] that wakes immediately
+/// when `external_cancel` fires, cancels every spawned probe task, drains all
+/// `JoinHandle`s to full quiescence, and settles every reserved `PathAttempt`.
+pub async fn race_network_endpoints_cancelable_in(
+    runtime_handle: &RuntimeHandle,
+    endpoints: &[AtpRemoteEndpoint],
+    repository_id: RepositoryId,
+    expected_format: GitHashAlgorithm,
+    regime_epoch: u64,
+    probe_timeout: Duration,
+    input_root_bytes: [u8; 32],
+    external_cancel: Option<(&AtomicBool, &Notify)>,
     actor: &mut TransferActor,
     broker: &mut impl TransferEffectBroker,
 ) -> Result<AtpLiveRaceReport, AtpRefusal> {
@@ -162,13 +224,16 @@ pub async fn race_network_endpoints_in(
             regime_epoch,
             probe_timeout,
             input_root_bytes,
+            external_cancel,
         },
         actor,
         broker,
         |ep, timeout_budget, cancel, cancel_notify| async move {
-            atp_rpc_probe(
+            let security = ep.security_config(repository_id, expected_format);
+            atp_rpc_probe_secure(
                 ep.addr,
                 &ep.bearer_token,
+                &security,
                 timeout_budget,
                 &cancel,
                 &cancel_notify,
@@ -196,6 +261,7 @@ where
         regime_epoch,
         probe_timeout,
         input_root_bytes,
+        external_cancel,
     } = params;
     let input_root = TransferInputRoot::from_bytes(input_root_bytes);
     if endpoints.is_empty() || endpoints.len() > MAX_CONCURRENT_ENDPOINTS {
@@ -335,12 +401,33 @@ where
     let mut winning_rtt_micros = 0u64;
     let mut drain_started: Option<Instant> = None;
 
-    while arrived_count < total_started && winner_path_id.is_none() {
+    'collect: while arrived_count < total_started && winner_path_id.is_none() {
         let arrival = loop {
             if let Some(item) = queue.pop() {
                 break item;
             }
-            queue.notify.notified().await;
+            if let Some((ext_flag, ext_notify)) = external_cancel {
+                if ext_flag.load(Ordering::SeqCst) {
+                    first_error = Some(AtpNetError::Cancelled);
+                    break 'collect;
+                }
+                match run_cancelable(
+                    queue.notify.notified(),
+                    ext_flag,
+                    ext_notify,
+                    probe_timeout.saturating_add(Duration::from_secs(5)),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(_) => {
+                        first_error = Some(AtpNetError::Cancelled);
+                        break 'collect;
+                    }
+                }
+            } else {
+                queue.notify.notified().await;
+            }
         };
         arrived_count = arrived_count.saturating_add(1);
         turn_counter = turn_counter.saturating_add(1);
@@ -751,6 +838,7 @@ mod tests {
                     regime_epoch: 1,
                     probe_timeout: Duration::from_secs(2),
                     input_root_bytes: [0x22; 32],
+                    external_cancel: None,
                 },
                 &mut actor,
                 &mut broker,
@@ -858,6 +946,7 @@ mod tests {
                     regime_epoch: 1,
                     probe_timeout: Duration::from_secs(2),
                     input_root_bytes: [0x22; 32],
+                    external_cancel: None,
                 },
                 &mut denied_actor,
                 &mut denied_broker,
