@@ -1364,3 +1364,217 @@ fn failed_pending_group_stops_borrowed_fallback_until_an_explicit_retry() {
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn deferred_microbatch_stages_only_terminal_ref_state_and_verifies_deltas() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for layout in [
+            RootLayoutVersion::LegacyWholeBody,
+            RootLayoutVersion::RefStateMerkleV2,
+            RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+        ] {
+            let scratch = ScratchDirectory::new();
+            let config = test_config(scratch.path().to_path_buf())
+                .with_object_format(format)
+                .with_root_layout(layout);
+            let (node, _) = OneNode::init(config.clone()).unwrap();
+            let request = node.request_context();
+            let stored = node
+                .put_git_object(
+                    ObjectType::Blob,
+                    b"microbatch deferred ref state\n".to_vec(),
+                )
+                .unwrap();
+            let zero = match format {
+                GitHashAlgorithm::Sha1 => GitOid::Sha1(fgit_types::GitOidSha1::ZERO),
+                GitHashAlgorithm::Sha256 => GitOid::Sha256(fgit_types::GitOidSha256::ZERO),
+            };
+            let names: Vec<RefName> = (0..10)
+                .map(|i| RefName::try_new(format!("refs/tags/deferred-{i:02}").as_bytes()).unwrap())
+                .collect();
+            let seed_closure =
+                PermittedObjectClosure::new(std::collections::BTreeSet::from([stored.identity()]));
+            let seed_validated_closure = ValidatedClosure {
+                object_closure_root: permitted_object_closure_root(&seed_closure).unwrap(),
+                objects: seed_closure.into_objects(),
+            };
+            let imported = validate_source_import(
+                &names
+                    .iter()
+                    .map(|name| SourceRefUpdate {
+                        old: zero,
+                        new: stored.identity(),
+                        ref_name: name.as_bytes().to_vec(),
+                    })
+                    .collect::<Vec<_>>(),
+                &SourceImportReceipt {
+                    object_format: format,
+                    object_count: 1,
+                    delete_only: false,
+                    origin: SourceImportOrigin::LocalGitDirectory,
+                },
+                seed_validated_closure,
+            )
+            .unwrap();
+            let mut context = AdmissionContext {
+                tenant_id: node.tenant_id(),
+                repository_id: node.repository_id(),
+                head_key: node.head_key.clone(),
+                principal_id: PrincipalId::from_bytes([0x5a; 16]),
+                idempotency_key: fgit_authority::IdempotencyKey::new(
+                    b"deferred-microbatch-seed".to_vec(),
+                )
+                .unwrap(),
+                object_format: format,
+            };
+            node.runtime()
+                .block_on(node.admit_validated_source_import_durable_in(
+                    &request,
+                    &context,
+                    &imported,
+                    AdmissionLimits::default(),
+                ))
+                .unwrap();
+            let before = node
+                .runtime()
+                .block_on(node.materialize_admission_in(&request))
+                .unwrap();
+            assert_eq!(before.snapshot().refs.len(), 10);
+
+            let receive = ReceiveRequest {
+                commands: names
+                    .iter()
+                    .map(|name| ReceiveCommand {
+                        old: stored.identity(),
+                        new: zero,
+                        ref_name: name.as_bytes().to_vec(),
+                    })
+                    .collect(),
+                capabilities: Vec::new(),
+                push_options: Vec::new(),
+                certificate: None,
+            };
+            struct EmptyDeleteClosure;
+            impl QuarantineValidator for EmptyDeleteClosure {
+                fn validate(
+                    &self,
+                    _: &ReceiveRequest,
+                    _: Option<&fgit_pack::QuarantinedPack>,
+                    _: &QuarantineReceipt,
+                    _: &mut impl fgit_pack::Deadline,
+                ) -> Result<ValidatedClosure, RefusalCode> {
+                    Ok(ValidatedClosure {
+                        object_closure_root: permitted_object_closure_root(
+                            &PermittedObjectClosure::default(),
+                        )?,
+                        objects: std::collections::BTreeSet::new(),
+                    })
+                }
+            }
+            let validated = validate_receive(
+                &receive,
+                None,
+                &QuarantineReceipt {
+                    object_format: format,
+                    object_count: 0,
+                    pack_bytes: 0,
+                    delete_only: true,
+                },
+                &EmptyDeleteClosure,
+                &mut || true,
+            )
+            .unwrap();
+            context.idempotency_key =
+                fgit_authority::IdempotencyKey::new(b"deferred-microbatch-delete-10".to_vec())
+                    .unwrap();
+            let admitted = node
+                .runtime()
+                .block_on(node.admit_validated_receive_durable_in(
+                    &request,
+                    &context,
+                    &validated,
+                    AdmissionLimits::default(),
+                ))
+                .unwrap();
+            assert_eq!(admitted.commands.len(), 10);
+
+            let after = node
+                .runtime()
+                .block_on(node.materialize_admission_in(&request))
+                .unwrap();
+            let batch = node
+                .runtime()
+                .block_on(fgit_authority::read_decision_batch_body_async(
+                    &node.authority,
+                    request.authority(),
+                    after.basis().body().decision_tail_id.unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(batch.committed_rcrs.len(), 10);
+
+            // Intermediate RCR ref-state snapshots are NOT staged; only the
+            // terminal head ref state and compact per-RCR ref deltas are staged.
+            for (index, rcr) in batch.committed_rcrs.iter().enumerate() {
+                let ref_state_key = crate::admission_immutable_key(
+                    crate::ADMISSION_REF_STATE_KEY_PREFIX,
+                    node.repository_id(),
+                    rcr.resulting_ref_root,
+                )
+                .unwrap();
+                let state_read = node
+                    .runtime()
+                    .block_on(AsyncAuthorityStore::read_immutable(
+                        &node.authority,
+                        request.authority(),
+                        &ref_state_key,
+                    ))
+                    .unwrap();
+                if index + 1 == batch.committed_rcrs.len() {
+                    assert!(matches!(state_read, ImmutableRead::Present(_)));
+                } else {
+                    assert_eq!(
+                        state_read,
+                        ImmutableRead::Absent,
+                        "intermediate RCR {index} must not stage a full O(R) ref-state snapshot"
+                    );
+                }
+                let delta_key = crate::admission_immutable_key(
+                    crate::ADMISSION_REF_DELTA_KEY_PREFIX,
+                    node.repository_id(),
+                    rcr.ref_delta_root,
+                )
+                .unwrap();
+                assert!(matches!(
+                    node.runtime()
+                        .block_on(AsyncAuthorityStore::read_immutable(
+                            &node.authority,
+                            request.authority(),
+                            &delta_key,
+                        ))
+                        .unwrap(),
+                    ImmutableRead::Present(_)
+                ));
+            }
+            assert_eq!(after.snapshot().refs.len(), 0);
+            node.shutdown().unwrap();
+
+            // Reopen and verify final state + full decision history remain intact.
+            let reopened = OneNode::open_existing(config).unwrap();
+            let reopened_req = reopened.request_context();
+            let materialized = reopened
+                .runtime()
+                .block_on(reopened.materialize_admission_in(&reopened_req))
+                .unwrap();
+            assert_eq!(
+                materialized.basis().body().ref_root,
+                after.basis().body().ref_root
+            );
+            assert_eq!(materialized.snapshot().refs.len(), 0);
+            assert_ne!(
+                before.basis().body().ref_root,
+                materialized.basis().body().ref_root
+            );
+            reopened.shutdown().unwrap();
+        }
+    }
+}

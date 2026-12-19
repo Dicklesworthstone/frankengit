@@ -556,12 +556,34 @@ impl DecisionEvidenceBodies {
         fold: &TransactionFoldReport,
         review_branches: Vec<fgit_types::RefName>,
     ) -> Result<(), RefusalCode> {
-        let record = EvaluatedPolicyDecisionEvidence::evaluate(
+        self.record_ref_policies_with_basis_root(
+            context,
+            basis,
+            current,
+            layout,
+            None,
+            fold,
+            review_branches,
+        )
+    }
+
+    pub(crate) fn record_ref_policies_with_basis_root(
+        &mut self,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &crate::CanonicalRefState,
+        layout: fgit_types::RootLayoutVersion,
+        known_ref_basis_root: Option<Digest>,
+        fold: &TransactionFoldReport,
+        review_branches: Vec<fgit_types::RefName>,
+    ) -> Result<(), RefusalCode> {
+        let record = EvaluatedPolicyDecisionEvidence::evaluate_with_basis_root(
             self.policy_decision.base().clone(),
             context,
             basis,
             current,
             layout,
+            known_ref_basis_root,
             fold,
             review_branches,
         )?;

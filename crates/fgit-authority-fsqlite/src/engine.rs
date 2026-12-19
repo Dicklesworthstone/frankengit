@@ -1253,14 +1253,41 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        for (outcome_key, bytes) in outcomes {
-            match self.put_body(cx, outcome_key, bytes).await? {
-                PutOutcome::Created | PutOutcome::IdenticalRetry => {}
-                // A different terminal decision already recorded for this key.
-                // Fail closed and write nothing: a partially applied
-                // publication is the state this operation exists to prevent.
-                PutOutcome::Conflict => {
+        if !outcomes.is_empty() {
+            let mut put_outcomes = Vec::with_capacity(outcomes.len());
+            let mut all_cached = true;
+            for (outcome_key, bytes) in outcomes {
+                let cached = self
+                    .bodies
+                    .matches(outcome_key.as_bytes(), bytes)
+                    .map(|identical| {
+                        if identical {
+                            PutOutcome::IdenticalRetry
+                        } else {
+                            PutOutcome::Conflict
+                        }
+                    });
+                if cached == Some(PutOutcome::Conflict) {
                     return Err(EngineError::Contract(AuthorityRefusal::TokenBodyMismatch));
+                }
+                all_cached &= cached.is_some();
+                put_outcomes.push(cached);
+            }
+            if !all_cached {
+                self.stage_batch(cx, outcomes, &mut put_outcomes).await?;
+            }
+            for outcome in put_outcomes {
+                match outcome {
+                    Some(PutOutcome::Created | PutOutcome::IdenticalRetry) => {}
+                    // A different terminal decision already recorded for this key.
+                    // Fail closed and write nothing: a partially applied
+                    // publication is the state this operation exists to prevent.
+                    Some(PutOutcome::Conflict) => {
+                        return Err(EngineError::Contract(AuthorityRefusal::TokenBodyMismatch));
+                    }
+                    None => {
+                        return Err(EngineError::Contract(AuthorityRefusal::Unavailable));
+                    }
                 }
             }
         }
@@ -1713,6 +1740,14 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         Box::pin(
             async move { with_transient_retry!(self, cx, Self::read_immutable(self, cx, key)) },
         )
+    }
+
+    fn read_immutable_batch(
+        &self,
+        cx: &Self::Context,
+        keys: &[ImmutableKey],
+    ) -> impl Future<Output = Result<Vec<ImmutableRead>, AuthorityFailure>> + Send {
+        Box::pin(async move { with_transient_retry!(self, cx, self.read_batch_once(cx, keys)) })
     }
 
     fn initialize_head(

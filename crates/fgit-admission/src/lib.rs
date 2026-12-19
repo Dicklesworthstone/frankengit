@@ -1502,6 +1502,12 @@ impl PreparedCanonicalCommit {
         self.materialization.roots.ref_root
     }
 
+    /// Root the RCR binds to its canonical ref delta.
+    #[must_use]
+    pub const fn ref_delta_root(&self) -> Digest {
+        self.materialization.record.ref_delta_root
+    }
+
     /// Root the RCR binds to [`Self::object_closure`].
     #[must_use]
     pub const fn object_closure_root(&self) -> Digest {
@@ -1524,6 +1530,24 @@ impl PreparedCanonicalCommit {
         self,
     ) -> (CommitMaterialization, PreparedCanonicalClosure) {
         (self.materialization, self.object_closure)
+    }
+
+    /// Returns the staged materialization, successor ref state, and reusable
+    /// pure closure work so a single microbatch attempt can carry the exact
+    /// ref state forward without cloning the full ref map on every command.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        CommitMaterialization,
+        CanonicalRefState,
+        PreparedCanonicalClosure,
+    ) {
+        (
+            self.materialization,
+            self.next_ref_state,
+            self.object_closure,
+        )
     }
 }
 
@@ -2056,6 +2080,36 @@ impl CanonicalRefDelta {
             })
             .collect();
         Self { changes }
+    }
+
+    /// Derives the canonical ref delta from a folded transaction report.
+    pub fn from_fold(fold: &TransactionFoldReport) -> Result<Self, RefusalCode> {
+        let effects = fold
+            .effects()
+            .ok_or(RefusalCode::ConflictingSemanticEffects)?;
+        Ok(Self::from_effects(&effects.refs))
+    }
+
+    /// Computes the domain-pinned canonical root for this ref delta.
+    pub fn root(&self) -> Result<Digest, RefusalCode> {
+        canonical_ref_delta_root(self)
+    }
+
+    /// Applies this authenticated ref delta to `state`, enforcing the exact
+    /// same HEAD and ref-namespace checks as commit preparation.
+    pub fn apply_to(&self, state: CanonicalRefState) -> Result<CanonicalRefState, RefusalCode> {
+        let effects = self
+            .changes
+            .iter()
+            .map(|(name, value)| {
+                let effect = match value {
+                    Some(oid) => RefEffect::Set(*oid),
+                    None => RefEffect::Delete,
+                };
+                (name.clone(), effect)
+            })
+            .collect();
+        state.into_applied(&effects)
     }
 }
 
@@ -6631,7 +6685,7 @@ mod tests {
 
     #[test]
     fn receive_validation_authority_survives_pure_checkpoint_advance_and_detects_policy_or_closure_changes()
-    {
+     {
         let context = context();
         let store = store_with_genesis(&context);
         let HeadRead::Present(receipt) = store.read_head(&context.head_key).unwrap() else {

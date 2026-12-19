@@ -86,6 +86,21 @@ where
 {
     live(cancelled)?;
     let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
+    read_all_from_positions_at(store, cx, basis, &positions, cancelled).await
+}
+
+pub(crate) async fn read_all_from_positions_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    positions: &fgit_codec::CanonicalForgePositionState,
+    cancelled: &C,
+) -> Result<Vec<AgentCredentialState>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    live(cancelled)?;
     let mut states = Vec::new();
     let mut bytes = 0usize;
     for entry in positions.entries() {

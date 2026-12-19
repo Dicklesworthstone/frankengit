@@ -101,6 +101,43 @@ where
     }
     Ok(())
 }
+
+async fn require_non_agent_publication_from_positions_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    positions: &fgit_codec::CanonicalForgePositionState,
+    principal: Option<PrincipalId>,
+    authentication: Option<AdmissionAuthentication>,
+    cancelled: &C,
+) -> Result<(), ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if authentication.is_some_and(|method| method.agent_provenance().is_some()) {
+        return Err(ProjectionFailure::Refuse(
+            RefusalCode::CapabilityScopeViolation,
+        ));
+    }
+    if let Some(principal) = principal {
+        let declarations = super::agent_credentials::read_all_from_positions_at(
+            store, cx, basis, positions, cancelled,
+        )
+        .await
+        .map_err(infrastructure)?;
+        if declarations
+            .iter()
+            .any(|state| state.grant.agent == principal)
+        {
+            return Err(ProjectionFailure::Refuse(
+                RefusalCode::CapabilityScopeViolation,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read from the exact authenticated forge root, never a local policy file or
 /// an optional caller projection. Missing/corrupt selected bodies fail closed.
 pub async fn read_at<S, C>(
@@ -115,6 +152,20 @@ where
 {
     live(cancelled)?;
     let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
+    read_from_positions_at(store, cx, basis, &positions, cancelled).await
+}
+
+async fn read_from_positions_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    positions: &fgit_codec::CanonicalForgePositionState,
+    cancelled: &C,
+) -> Result<ProtectionState, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     live(cancelled)?;
     let entry = positions.entry(storage::aggregate_label(AggregateId::ReviewProtection)?);
     let event = if let Some(entry) = entry {
@@ -299,10 +350,117 @@ where
     Ok(Some(teams))
 }
 
-async fn enforce_direct_selected_at<S, C>(
+/// Basis-bound agent-declaration, review-protection, team, and foreign-evidence
+/// policy resolution reused across commands within one unpublished microbatch
+/// attempt sharing an exact authenticated [`PublicationBasis`].
+#[derive(Clone, Debug)]
+pub struct ResolvedDirectBasis {
+    basis_id: RepositoryAuthorityHeadId,
+    repository_id: fgit_types::RepositoryId,
+    forge_position_root: fgit_types::Digest,
+    outbox_root: fgit_types::Digest,
+    policy_epoch: PolicyEpoch,
+    principal: Option<PrincipalId>,
+    authentication: Option<AdmissionAuthentication>,
+    source_authorized: bool,
+    forge: fgit_codec::CanonicalForgePositionState,
+    selected: ProtectionState,
+    actor_teams: Option<BTreeSet<fgit_policy::LabelName>>,
+    foreign_policy:
+        Option<Option<fgit_forge::event::evidence_exchange::EvidenceExchangePolicySnapshot>>,
+}
+
+impl ResolvedDirectBasis {
+    /// Whether this resolution matches the exact basis, actor, and auth mode.
+    #[must_use]
+    pub fn matches(
+        &self,
+        basis: &PublicationBasis,
+        principal: Option<PrincipalId>,
+        authentication: Option<AdmissionAuthentication>,
+        source_authorized: bool,
+    ) -> bool {
+        self.basis_id == basis.id()
+            && self.repository_id == basis.body().repository_id
+            && self.forge_position_root == basis.body().forge_position_root
+            && self.outbox_root == basis.body().outbox_root
+            && self.policy_epoch == basis.body().policy_epoch
+            && self.principal == principal
+            && self.authentication == authentication
+            && self.source_authorized == source_authorized
+    }
+}
+
+/// Resolve all basis-only checks (non-agent publication, review protection,
+/// and actor team labels) once for an authenticated [`PublicationBasis`].
+pub async fn resolve_direct_basis_at<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
+    principal: Option<PrincipalId>,
+    authentication: Option<AdmissionAuthentication>,
+    source_authorized: bool,
+    cancelled: &C,
+) -> Result<ResolvedDirectBasis, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    live(cancelled).map_err(infrastructure)?;
+    if !source_authorized
+        && authentication.is_some_and(|method| method.agent_provenance().is_some())
+    {
+        return Err(ProjectionFailure::Refuse(
+            RefusalCode::CapabilityScopeViolation,
+        ));
+    }
+    let forge = storage::load_forge_positions_in(store, cx, basis, cancelled)
+        .await
+        .map_err(infrastructure)?;
+    if !source_authorized {
+        require_non_agent_publication_from_positions_at(
+            store,
+            cx,
+            basis,
+            &forge,
+            principal,
+            authentication,
+            cancelled,
+        )
+        .await?;
+    }
+    let selected = read_from_positions_at(store, cx, basis, &forge, cancelled)
+        .await
+        .map_err(infrastructure)?;
+    let mut actor_teams = None;
+    if let Some(policy) = selected.protection()
+        && let Some(snapshot) = &policy.ref_policy
+    {
+        actor_teams =
+            resolve_actor_teams_if_needed(store, cx, basis, snapshot, principal, cancelled).await?;
+    }
+    live(cancelled).map_err(infrastructure)?;
+    Ok(ResolvedDirectBasis {
+        basis_id: basis.id(),
+        repository_id: basis.body().repository_id,
+        forge_position_root: basis.body().forge_position_root,
+        outbox_root: basis.body().outbox_root,
+        policy_epoch: basis.body().policy_epoch,
+        principal,
+        authentication,
+        source_authorized,
+        forge,
+        selected,
+        actor_teams,
+        foreign_policy: None,
+    })
+}
+
+async fn enforce_direct_with_resolved_basis_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    resolved: &mut ResolvedDirectBasis,
     refs: &BTreeMap<RefName, GitOid>,
     fold: &fgit_txn::TransactionFoldReport,
     principal: Option<PrincipalId>,
@@ -315,9 +473,11 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    if !source_authorized {
-        require_non_agent_publication_at(store, cx, basis, principal, authentication, cancelled)
-            .await?;
+    live(cancelled).map_err(infrastructure)?;
+    if !resolved.matches(basis, principal, authentication, source_authorized) {
+        return Err(ProjectionFailure::Unavailable(
+            RefusalCode::AuthorityReceiptStale,
+        ));
     }
     let fgit_reference::effect::FoldOutcome::Folded(effects) = &fold.outcome else {
         return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
@@ -325,16 +485,7 @@ where
     if effects.refs.is_empty() {
         return Ok(None);
     }
-    let selected = read_at(store, cx, basis, cancelled)
-        .await
-        .map_err(infrastructure)?;
-    let mut actor_teams = None;
-    if let Some(policy) = selected.protection() {
-        if let Some(snapshot) = &policy.ref_policy {
-            actor_teams =
-                resolve_actor_teams_if_needed(store, cx, basis, snapshot, principal, cancelled)
-                    .await?;
-        }
+    if let Some(policy) = resolved.selected.protection() {
         enforce_installed_snapshot_with_authentication_at_and_teams(
             policy,
             refs,
@@ -342,7 +493,7 @@ where
             principal,
             authentication,
             evaluated_at,
-            actor_teams.as_ref(),
+            resolved.actor_teams.as_ref(),
         )?;
         queue_gate::enforce(policy, basis, refs, &effects.refs, principal, None)?;
         let has_protected = effects.refs.keys().any(|name| {
@@ -420,10 +571,210 @@ where
             }
         }
     }
-    super::evidence_exchange::verify_direct_refs_at(store, cx, basis, &effects.refs, cancelled)
-        .await?;
+    if resolved.foreign_policy.is_none() {
+        let _ = super::delivery::read_outbox_state_in(store, cx, basis, cancelled)
+            .await
+            .map_err(infrastructure)?;
+        let policy = super::evidence_exchange::read_policy_from_forge_in(
+            store,
+            cx,
+            basis,
+            &resolved.forge,
+            cancelled,
+        )
+        .await
+        .map_err(infrastructure)?;
+        resolved.foreign_policy = Some(policy);
+    }
+    let policy_snapshot = resolved.foreign_policy.as_ref().and_then(Option::as_ref);
+    super::evidence_exchange::verify_direct_refs_with_policy_at(
+        store,
+        cx,
+        basis,
+        &resolved.forge,
+        policy_snapshot,
+        &effects.refs,
+        cancelled,
+    )
+    .await?;
     live(cancelled).map_err(infrastructure)?;
-    Ok(Some((selected, actor_teams)))
+    Ok(Some((
+        resolved.selected.clone(),
+        resolved.actor_teams.clone(),
+    )))
+}
+
+async fn enforce_direct_selected_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    refs: &BTreeMap<RefName, GitOid>,
+    fold: &fgit_txn::TransactionFoldReport,
+    principal: Option<PrincipalId>,
+    authentication: Option<AdmissionAuthentication>,
+    evaluated_at: Option<fgit_policy::PolicyInstant>,
+    source_authorized: bool,
+    cancelled: &C,
+) -> Result<Option<(ProtectionState, Option<BTreeSet<fgit_policy::LabelName>>)>, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    live(cancelled).map_err(infrastructure)?;
+    if !source_authorized
+        && authentication.is_some_and(|method| method.agent_provenance().is_some())
+    {
+        return Err(ProjectionFailure::Refuse(
+            RefusalCode::CapabilityScopeViolation,
+        ));
+    }
+    let forge = storage::load_forge_positions_in(store, cx, basis, cancelled)
+        .await
+        .map_err(infrastructure)?;
+    if !source_authorized {
+        require_non_agent_publication_from_positions_at(
+            store,
+            cx,
+            basis,
+            &forge,
+            principal,
+            authentication,
+            cancelled,
+        )
+        .await?;
+    }
+    let fgit_reference::effect::FoldOutcome::Folded(effects) = &fold.outcome else {
+        return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
+    };
+    if effects.refs.is_empty() {
+        return Ok(None);
+    }
+    let selected = read_from_positions_at(store, cx, basis, &forge, cancelled)
+        .await
+        .map_err(infrastructure)?;
+    let mut actor_teams = None;
+    if let Some(policy) = selected.protection()
+        && let Some(snapshot) = &policy.ref_policy
+    {
+        actor_teams =
+            resolve_actor_teams_if_needed(store, cx, basis, snapshot, principal, cancelled).await?;
+    }
+    let mut resolved = ResolvedDirectBasis {
+        basis_id: basis.id(),
+        repository_id: basis.body().repository_id,
+        forge_position_root: basis.body().forge_position_root,
+        outbox_root: basis.body().outbox_root,
+        policy_epoch: basis.body().policy_epoch,
+        principal,
+        authentication,
+        source_authorized,
+        forge,
+        selected,
+        actor_teams,
+        foreign_policy: None,
+    };
+    enforce_direct_with_resolved_basis_at(
+        store,
+        cx,
+        basis,
+        &mut resolved,
+        refs,
+        fold,
+        principal,
+        authentication,
+        evaluated_at,
+        source_authorized,
+        cancelled,
+    )
+    .await
+}
+
+/// The same authority-selected decision gate reusing a basis-bound
+/// [`ResolvedDirectBasis`] and optional precomputed `known_ref_basis_root`
+/// within one unpublished microbatch attempt.
+pub async fn direct_decision_evidence_with_resolved_basis_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    basis: &PublicationBasis,
+    resolved: &mut ResolvedDirectBasis,
+    current: &crate::CanonicalRefState,
+    layout: fgit_types::RootLayoutVersion,
+    known_ref_basis_root: Option<fgit_types::Digest>,
+    request: &fgit_reference::intent::TransactionRequest,
+    fold: &fgit_txn::TransactionFoldReport,
+    authentication: Option<AdmissionAuthentication>,
+    cancelled: &C,
+) -> Result<crate::evidence::DecisionEvidenceBodies, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if context.repository_id != basis.body().repository_id
+        || request.repository != context.repository_id
+        || request.tenant != context.tenant_id
+        || request.principal != context.principal_id
+    {
+        return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
+    }
+    let attempt_instant =
+        crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?;
+    let selected = enforce_direct_with_resolved_basis_at(
+        store,
+        cx,
+        basis,
+        resolved,
+        current.refs(),
+        fold,
+        Some(context.principal_id),
+        authentication,
+        Some(attempt_instant),
+        false,
+        cancelled,
+    )
+    .await?;
+    let mut evidence = match authentication {
+        Some(authentication) => {
+            crate::evidence::DecisionEvidenceBodies::derive_with_authentication(
+                context,
+                basis,
+                request,
+                fold,
+                authentication,
+            )
+        }
+        None => crate::evidence::DecisionEvidenceBodies::derive(context, basis, request, fold),
+    }
+    .map_err(ProjectionFailure::Unavailable)?;
+    if let Some((selected, actor_teams)) = selected {
+        let branches = review_branches(&selected);
+        match selected.protection().and_then(|p| p.ref_policy.as_ref()) {
+            Some(snapshot) => evidence.record_activated_policy_at_with_teams(
+                context,
+                basis,
+                current,
+                layout,
+                fold,
+                branches,
+                snapshot.clone(),
+                crate::evidence::RefPolicyPublication::Direct,
+                Some(attempt_instant),
+                actor_teams,
+            ),
+            None => evidence.record_ref_policies_with_basis_root(
+                context,
+                basis,
+                current,
+                layout,
+                known_ref_basis_root,
+                fold,
+                branches,
+            ),
+        }
+        .map_err(ProjectionFailure::Refuse)?;
+    }
+    live(cancelled).map_err(infrastructure)?;
+    Ok(evidence)
 }
 
 /// The production ref materializer's final gate. It retains the snapshots that

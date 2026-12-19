@@ -180,10 +180,10 @@ pub use fgit_admission::merge::native::NativeMergeMethod;
 use fgit_admission::{
     AdmissionContext, AdmissionError, AdmissionEvidence, AdmissionLimits, AdmissionResult,
     AdmissionSnapshot, AdmissionSnapshotProjection, AsyncAdmissionProjection,
-    AsyncProjectionFailure, BasisBoundValidatedReceive, CanonicalAdmissionStore, CanonicalRefState,
-    CommitEvidence, CommitMaterialization, PermittedObjectClosure, PreparedCanonicalClosure,
-    RefusalMaterialization, SourceImportOrigin, SourceImportReceipt, SourceRefUpdate,
-    ValidatedClosure, ValidatedReceive, ValidatedSourceImport,
+    AsyncProjectionFailure, BasisBoundValidatedReceive, CanonicalAdmissionStore, CanonicalRefDelta,
+    CanonicalRefState, CommitEvidence, CommitMaterialization, PermittedObjectClosure,
+    PreparedCanonicalClosure, RefusalMaterialization, SourceImportOrigin, SourceImportReceipt,
+    SourceRefUpdate, ValidatedClosure, ValidatedReceive, ValidatedSourceImport,
     admit_basis_bound_validated_receive_async, admit_validated_receive_async,
     admit_validated_source_import_async, permitted_object_closure_root,
     prepare_canonical_commit_for_layout_reusing_closure, ref_state_root, validate_source_import,
@@ -433,6 +433,7 @@ const OBJECT_CODEC_NAMESPACE: &[u8] = b"git-object-body/v1";
 const HEAD_KEY_PREFIX: &[u8] = b"frankengit/node/head/";
 const FABRIC_NAMESPACE_PREFIX: &[u8] = b"frankengit/node/object/";
 const ADMISSION_REF_STATE_KEY_PREFIX: &[u8] = b"frankengit/admission/ref-state/v1/";
+const ADMISSION_REF_DELTA_KEY_PREFIX: &[u8] = b"frankengit/admission/ref-delta/v1/";
 const ADMISSION_CLOSURE_KEY_PREFIX: &[u8] = b"frankengit/admission/object-closure/v1/";
 const ADMISSION_PRINCIPAL_SNAPSHOT_KEY_PREFIX: &[u8] =
     b"frankengit/admission/principal-snapshot/v1/";
@@ -2290,7 +2291,7 @@ impl DurableAdmissionMaterializer {
             })?;
         }
         if let Some(record) = provider.bodies.policy_decision().evaluated() {
-            verify_policy_overlay_history_in(
+            let prior_delta_roots = verify_policy_overlay_history_in(
                 authority,
                 cx,
                 &context,
@@ -2303,18 +2304,45 @@ impl DurableAdmissionMaterializer {
             .await?;
             // The body identifies the driver's exact pre-decision overlay. The
             // original head remains the only policy/configuration authority.
-            let original =
-                read_historical_ref_state_in(authority, cx, context.repository_id, basis.body())
-                    .await?;
-            let mut overlay_head = basis.body().clone();
-            overlay_head.ref_root = record.ref_basis_root();
-            let (overlay, layout) = read_historical_ref_state_with_layout_in(
+            let (original, layout) = read_historical_ref_state_with_layout_in(
                 authority,
                 cx,
                 context.repository_id,
-                &overlay_head,
+                basis.body(),
             )
             .await?;
+            let overlay = if record.ref_basis_root() == basis.body().ref_root {
+                original.clone()
+            } else {
+                let mut overlay_head = basis.body().clone();
+                overlay_head.ref_root = record.ref_basis_root();
+                match read_historical_ref_state_with_layout_in(
+                    authority,
+                    cx,
+                    context.repository_id,
+                    &overlay_head,
+                )
+                .await
+                {
+                    Ok((overlay, _)) => overlay,
+                    Err(AdmissionMaterializationRefusal::ImmutableAbsent(missing))
+                        if missing == record.ref_basis_root() && !prior_delta_roots.is_empty() =>
+                    {
+                        reconstruct_policy_overlay_from_deltas_in(
+                            authority,
+                            cx,
+                            context.repository_id,
+                            original.clone(),
+                            layout,
+                            &prior_delta_roots,
+                            record.ref_basis_root(),
+                            is_cancelled,
+                        )
+                        .await?
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             if overlay.head_target() != original.head_target() {
                 return Err(AdmissionMaterializationRefusal::CanonicalRoot(
                     RefusalCode::EvidenceInvalid,
@@ -3457,6 +3485,173 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         Ok((prepared.root_layout, Arc::clone(&prepared.selected_closure)))
     }
 
+    async fn prepare_ref_batch_commit_deferred<'a>(
+        &'a self,
+        authority: &'a FsqliteAuthorityStore,
+        cx: &'a FsqliteCx,
+        state: &'a fgit_admission::microbatch::BatchRefState,
+        request: &'a TransactionRequest,
+        fold: &'a TransactionFoldReport,
+        closure: &'a ValidatedClosure,
+        batch_state: &'a mut evidence_staging::RefBatchState,
+    ) -> Result<CommitMaterialization, AsyncProjectionFailure> {
+        let basis = state.basis();
+        let (root_layout, selected_closure) = self.ref_batch_inputs(basis)?;
+        self.ensure_object_publication_custody(cx).await?;
+        self.source_publication_checkpoint(cx)
+            .map_err(AsyncProjectionFailure::Unavailable)?;
+        let is_outer_cancelled = || cx.checkpoint().is_err();
+        let needs_basis = batch_state.resolved_basis.as_ref().is_none_or(|resolved| {
+            !resolved.matches(
+                basis,
+                Some(self.context.principal_id),
+                self.authentication,
+                false,
+            )
+        });
+        if needs_basis {
+            let resolved = fgit_admission::merge::native::protection::resolve_direct_basis_at(
+                authority,
+                cx,
+                basis,
+                Some(self.context.principal_id),
+                self.authentication,
+                false,
+                &is_outer_cancelled,
+            )
+            .await?;
+            batch_state.resolved_basis = Some(resolved);
+        }
+        let (current, known_ref_basis_root) = match batch_state.working_refs.take() {
+            Some((working, root)) => (working, Some(root)),
+            None if batch_state.deferred_final_ref_state.is_none() => {
+                (state.refs().clone(), Some(basis.body().ref_root))
+            }
+            None => (state.refs().clone(), None),
+        };
+        let resolved =
+            batch_state
+                .resolved_basis
+                .as_mut()
+                .ok_or(AsyncProjectionFailure::Unavailable(
+                    RefusalCode::InternalInvariantBreach,
+                ))?;
+        let bodies = match fgit_admission::merge::native::protection::direct_decision_evidence_with_resolved_basis_at(
+            authority,
+            cx,
+            &self.context,
+            basis,
+            resolved,
+            &current,
+            root_layout,
+            known_ref_basis_root,
+            request,
+            fold,
+            self.authentication,
+            &is_outer_cancelled,
+        )
+        .await
+        {
+            Ok(bodies) => bodies,
+            Err(error) => {
+                if let Some(root) = known_ref_basis_root {
+                    batch_state.working_refs = Some((current, root));
+                }
+                return Err(error);
+            }
+        };
+        self.source_publication_checkpoint(cx)
+            .map_err(AsyncProjectionFailure::Unavailable)?;
+        let stage_context = cx.create_child();
+        let is_cancelled = || {
+            stage_context.checkpoint().is_err()
+                || self.source_publication_checkpoint(&stage_context).is_err()
+        };
+        let provider =
+            DurableAdmissionEvidence::from_bodies(self.context.clone(), basis, request, bodies)
+                .map_err(async_projection_unavailable)?;
+        let evidence = provider
+            .commit_evidence(basis, request, fold)
+            .map_err(AsyncProjectionFailure::Unavailable)?;
+        ensure_materializer_catch_up_live(&is_cancelled).map_err(async_projection_unavailable)?;
+        let ref_delta =
+            CanonicalRefDelta::from_fold(fold).map_err(AsyncProjectionFailure::Refuse)?;
+        let reusable = self
+            .prepared_closure
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        let mut prepared = prepare_canonical_commit_for_layout_reusing_closure(
+            basis,
+            request,
+            fold,
+            closure,
+            current,
+            root_layout,
+            Some(selected_closure.as_ref()),
+            evidence,
+            reusable,
+        )
+        .map_err(AsyncProjectionFailure::Refuse)?;
+        ensure_materializer_catch_up_live(&is_cancelled).map_err(async_projection_unavailable)?;
+        require_authenticated_head_layout(root_layout).map_err(async_projection_unavailable)?;
+        let closure_key = (basis.id(), closure.object_closure_root);
+        if batch_state.verified_closure_for_attempt != Some(closure_key) {
+            if let Some(publication) = self.publication {
+                self.source_publication_checkpoint(&stage_context)
+                    .map_err(AsyncProjectionFailure::Unavailable)?;
+                publication
+                    .staging
+                    .publish(publication.fabric, &mut || !is_cancelled())
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error))
+                    })?;
+            }
+            {
+                let custody_guard = self.object_publication.lock().map_err(|_| {
+                    AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+                })?;
+                if let Some(custody) = custody_guard.as_ref() {
+                    custody
+                        .verify_additions(
+                            &closure.objects,
+                            Some(selected_closure.as_ref()),
+                            &mut || !is_cancelled(),
+                        )
+                        .map_err(|error| {
+                            AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                        })?;
+                }
+            }
+            batch_state.verified_closure_for_attempt = Some(closure_key);
+        }
+        let ref_delta_root = prepared.ref_delta_root();
+        evidence_staging::prepare_batch_commit_in(
+            authority,
+            &stage_context,
+            &provider.bodies,
+            &ref_delta,
+            ref_delta_root,
+            &mut prepared,
+            &is_cancelled,
+            batch_state,
+        )
+        .await
+        .map_err(async_projection_unavailable)?;
+        ensure_materializer_catch_up_live(&is_cancelled).map_err(async_projection_unavailable)?;
+        let (materialization, next_ref_state, prepared_closure) = prepared.into_parts();
+        if let Ok(mut cached) = self.prepared_closure.lock() {
+            *cached = Some(prepared_closure);
+        }
+        batch_state.working_refs = Some((next_ref_state, materialization.roots.ref_root));
+        batch_state.deferred_final_ref_state = Some((
+            self.context.repository_id,
+            root_layout,
+            materialization.roots.ref_root,
+        ));
+        Ok(materialization)
+    }
+
     async fn prepare_ref_batch_commit<'a>(
         &'a self,
         authority: &'a FsqliteAuthorityStore,
@@ -4057,13 +4252,13 @@ async fn verify_policy_overlay_history_in<Authority, IsCancelled>(
     evidence: &CommitEvidence,
     overlay_root: Digest,
     is_cancelled: &IsCancelled,
-) -> Result<(), AdmissionMaterializationRefusal>
+) -> Result<Vec<Digest>, AdmissionMaterializationRefusal>
 where
     Authority: AsyncAuthorityStore + ?Sized,
     IsCancelled: Fn() -> bool + Sync,
 {
     if overlay_root == basis.body().ref_root {
-        return Ok(());
+        return Ok(Vec::new());
     }
     ensure_materializer_catch_up_live(is_cancelled)?;
     let HeadRead::Present(receipt) = authority
@@ -4120,6 +4315,7 @@ where
                 ));
             }
             let mut current_root = basis.body().ref_root;
+            let mut prior_delta_roots = Vec::new();
             for committed in &batch.committed_rcrs {
                 if committed.tx_id == request.tx_id {
                     if current_root == overlay_root
@@ -4131,12 +4327,13 @@ where
                         && committed.retention_delta_root == evidence.retention_delta_root
                         && committed.canonical_request_digest == request.canonical_request_digest
                     {
-                        return Ok(());
+                        return Ok(prior_delta_roots);
                     }
                     return Err(AdmissionMaterializationRefusal::CanonicalRoot(
                         RefusalCode::EvidenceInvalid,
                     ));
                 }
+                prior_delta_roots.push(committed.ref_delta_root);
                 current_root = committed.resulting_ref_root;
             }
             return Err(AdmissionMaterializationRefusal::CanonicalRoot(
@@ -4145,6 +4342,56 @@ where
         }
         successor = predecessor.body().clone();
     }
+}
+
+async fn reconstruct_policy_overlay_from_deltas_in<Authority, IsCancelled>(
+    authority: &Authority,
+    cx: &Authority::Context,
+    repository_id: RepositoryId,
+    mut state: CanonicalRefState,
+    layout: RootLayoutVersion,
+    prior_delta_roots: &[Digest],
+    expected_overlay_root: Digest,
+    is_cancelled: &IsCancelled,
+) -> Result<CanonicalRefState, AdmissionMaterializationRefusal>
+where
+    Authority: AsyncAuthorityStore + ?Sized,
+    IsCancelled: Fn() -> bool + Sync,
+{
+    for &delta_root in prior_delta_roots {
+        ensure_materializer_catch_up_live(is_cancelled)?;
+        let key =
+            admission_immutable_key(ADMISSION_REF_DELTA_KEY_PREFIX, repository_id, delta_root)
+                .map_err(AdmissionMaterializationRefusal::Key)?;
+        let ImmutableRead::Present(frame) = authority
+            .read_immutable(cx, &key)
+            .await
+            .map_err(AdmissionMaterializationRefusal::Authority)?
+        else {
+            return Err(AdmissionMaterializationRefusal::ImmutableAbsent(delta_root));
+        };
+        let delta = decode_body::<CanonicalRefDelta>(&frame, fgit_codec::DecodeLimits::DEFAULT)
+            .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+        let actual_delta_root = delta
+            .root()
+            .map_err(AdmissionMaterializationRefusal::CanonicalRoot)?;
+        if actual_delta_root != delta_root {
+            return Err(AdmissionMaterializationRefusal::CanonicalRoot(
+                RefusalCode::EvidenceInvalid,
+            ));
+        }
+        state = delta
+            .apply_to(state)
+            .map_err(AdmissionMaterializationRefusal::CanonicalRoot)?;
+    }
+    let reconstructed_root =
+        ref_state_root(layout, &state).map_err(AdmissionMaterializationRefusal::CanonicalRoot)?;
+    if reconstructed_root != expected_overlay_root {
+        return Err(AdmissionMaterializationRefusal::CanonicalRoot(
+            RefusalCode::EvidenceInvalid,
+        ));
+    }
+    Ok(state)
 }
 
 fn request_matches_admission_context(

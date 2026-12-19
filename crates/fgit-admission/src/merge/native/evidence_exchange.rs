@@ -475,13 +475,26 @@ where
     Ok(matched)
 }
 
-/// Enforce all configured foreign-evidence tightening requirements for every ref
-/// modified by a direct ref-update transaction. Foreign requirements ONLY tighten
-/// admission and never discharge any local required check or reviewer rule.
-pub(super) async fn verify_direct_refs_at<S, C>(
+pub(super) async fn read_policy_from_forge_in<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
+    forge: &fgit_codec::CanonicalForgePositionState,
+    cancelled: &C,
+) -> Result<Option<EvidenceExchangePolicySnapshot>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    read_policy_from_forge(store, cx, basis, forge, cancelled).await
+}
+
+pub(super) async fn verify_direct_refs_with_policy_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    forge: &fgit_codec::CanonicalForgePositionState,
+    policy_snapshot: Option<&EvidenceExchangePolicySnapshot>,
     effects: &BTreeMap<RefName, RefEffect>,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
@@ -492,13 +505,7 @@ where
     if effects.is_empty() {
         return Ok(());
     }
-    let state = delivery::read_roots_in(store, cx, basis, cancelled)
-        .await
-        .map_err(super::protection::infrastructure)?;
-    let Some(policy_snapshot) = read_policy_from_forge(store, cx, basis, &state.forge, cancelled)
-        .await
-        .map_err(super::protection::infrastructure)?
-    else {
+    let Some(policy_snapshot) = policy_snapshot else {
         return Ok(());
     };
     let mut required_for_tx: Vec<&BranchForeignEvidenceRequirement> = Vec::new();
@@ -522,7 +529,7 @@ where
         store,
         cx,
         basis,
-        &state.forge,
+        forge,
         &policy_snapshot.policy,
         &required_for_tx,
         cancelled,

@@ -156,6 +156,32 @@ pub trait AuthorityStore {
     /// Read one immutable body by exact key.
     fn read_immutable(&self, key: &ImmutableKey) -> Result<ImmutableRead, AuthorityFailure>;
 
+    /// Read a bounded group of independent immutable bodies in input order.
+    ///
+    /// A backend may amortize snapshot or transaction overhead across the
+    /// group, preserving exact per-key presence/absence semantics without
+    /// caching absent keys. Exceeding
+    /// [`MAX_IMMUTABLE_BATCH_ITEMS`](crate::MAX_IMMUTABLE_BATCH_ITEMS) fails
+    /// closed before reading storage.
+    fn read_immutable_batch(
+        &self,
+        keys: &[ImmutableKey],
+    ) -> Result<Vec<ImmutableRead>, AuthorityFailure> {
+        if keys.len() > crate::MAX_IMMUTABLE_BATCH_ITEMS {
+            return Err(AuthorityFailure::Refused(
+                crate::AuthorityRefusal::CapacityExhausted {
+                    occupancy: keys.len(),
+                    limit: crate::MAX_IMMUTABLE_BATCH_ITEMS,
+                },
+            ));
+        }
+        let mut reads = Vec::with_capacity(keys.len());
+        for key in keys {
+            reads.push(self.read_immutable(key)?);
+        }
+        Ok(reads)
+    }
+
     /// Create the repository head slot if and only if it is empty.
     fn initialize_head(
         &self,

@@ -122,6 +122,12 @@ pub const fn operation_statements() -> &'static [SchemaStatement] {
             sql: "SELECT body_bytes FROM fgit_immutable_body WHERE body_key = ?",
             parameters: 1,
         },
+        SchemaStatement {
+            name: "body.read_16",
+            sql: "SELECT body_key, body_bytes FROM fgit_immutable_body \
+                  WHERE body_key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            parameters: 16,
+        },
         // Put-if-absent is expressed as a conditional insert rather than a
         // read-then-write: the read-then-write shape has a race whose only
         // remedy is a lock the engine's commit guard already owns.
@@ -130,6 +136,14 @@ pub const fn operation_statements() -> &'static [SchemaStatement] {
             sql: "INSERT INTO fgit_immutable_body (body_key, body_bytes) VALUES (?, ?) \
                   ON CONFLICT (body_key) DO NOTHING",
             parameters: 2,
+        },
+        SchemaStatement {
+            name: "body.put_if_absent_16",
+            sql: "INSERT INTO fgit_immutable_body (body_key, body_bytes) VALUES \
+                  (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), \
+                  (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?) \
+                  ON CONFLICT (body_key) DO NOTHING RETURNING body_key",
+            parameters: 32,
         },
         SchemaStatement {
             name: "body.count",

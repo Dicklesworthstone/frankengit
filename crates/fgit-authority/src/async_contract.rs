@@ -184,6 +184,33 @@ pub trait AsyncAuthorityStore: Sync {
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send;
 
+    /// Read a bounded group of independent immutable bodies in input order.
+    ///
+    /// Mirrors [`AuthorityStore::read_immutable_batch`], keeping the caller's
+    /// context on every underlying read while letting native backends amortize
+    /// one read-only snapshot transaction across the group.
+    fn read_immutable_batch(
+        &self,
+        cx: &Self::Context,
+        keys: &[ImmutableKey],
+    ) -> impl Future<Output = Result<Vec<ImmutableRead>, AuthorityFailure>> + Send {
+        async move {
+            if keys.len() > crate::MAX_IMMUTABLE_BATCH_ITEMS {
+                return Err(AuthorityFailure::Refused(
+                    crate::AuthorityRefusal::CapacityExhausted {
+                        occupancy: keys.len(),
+                        limit: crate::MAX_IMMUTABLE_BATCH_ITEMS,
+                    },
+                ));
+            }
+            let mut reads = Vec::with_capacity(keys.len());
+            for key in keys {
+                reads.push(self.read_immutable(cx, key).await?);
+            }
+            Ok(reads)
+        }
+    }
+
     /// Create the repository head slot if and only if it is empty.
     fn initialize_head(
         &self,

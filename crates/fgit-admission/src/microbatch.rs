@@ -10,7 +10,7 @@
 use fgit_authority::{
     AsyncAuthorityStore, AuthenticatedHead, AuthorityStore, AuthorityVersionToken,
     CumulativeOutcomes, HeadRead, HeadReadReceipt, OutcomeLookup, PutOutcome, TerminalOutcome,
-    indexed_outcome, indexed_outcome_async, read_authority_head_body,
+    indexed_outcomes, indexed_outcomes_async, read_authority_head_body,
     read_authority_head_body_async, read_decision_batch_body, read_decision_batch_body_async,
     reconcile_outcome, seal_requests,
 };
@@ -59,6 +59,17 @@ pub trait RefBatchStaging: Send {
     /// Settle every pending immutable placement before the next refusal's
     /// evidence, or before attempting the one authority-head publication.
     fn flush(&mut self) -> impl Future<Output = Result<(), RefusalCode>> + Send;
+
+    /// Finalize staging right before sealing and publishing this chunk's one
+    /// authority head. Implementations that defer the chunk's final ref-state
+    /// frame until publication stage and flush it here using the chunk's final
+    /// driver-owned ref state when present.
+    fn finish<'a>(
+        &'a mut self,
+        _final_state: Option<&'a BatchRefState>,
+    ) -> impl Future<Output = Result<(), RefusalCode>> + Send + 'a {
+        self.flush()
+    }
 }
 
 pub(super) struct ImmediateRefBatch<'a, S: AsyncAuthorityStore + ?Sized, P: ?Sized> {
@@ -666,20 +677,21 @@ where
             if cumulative.observed() != receipt.token() {
                 continue;
             }
-            let mut probes = Vec::with_capacity(end - start);
-            for index in start..end {
-                if known[index].is_none() {
-                    probes.push((
-                        index,
-                        indexed_outcome(
-                            store,
-                            context.tenant_id,
-                            context.repository_id,
-                            plan.tx_ids[index],
-                        )?,
-                    ));
-                }
-            }
+            let probe_indices: Vec<usize> = (start..end)
+                .filter(|&index| known[index].is_none())
+                .collect();
+            let probe_tx_ids: Vec<TxId> = probe_indices
+                .iter()
+                .map(|&index| plan.tx_ids[index])
+                .collect();
+            let probe_lookups = indexed_outcomes(
+                store,
+                context.tenant_id,
+                context.repository_id,
+                &probe_tx_ids,
+            )?;
+            let probes: Vec<(usize, OutcomeLookup)> =
+                probe_indices.into_iter().zip(probe_lookups).collect();
             // An accelerator can legitimately get ahead while this snapshot
             // is read. Replan before interpreting that race as corruption.
             if !same_head(store.read_head(&context.head_key)?, receipt.token())? {
@@ -771,12 +783,16 @@ where
                 // head from terminal hints, even when every child is decided.
                 PublicationResolution::Recovered(decided) => (decided, None),
             };
-            for (tx_id, terminal) in resolved {
+            let resolved_tx_ids: Vec<TxId> = resolved.iter().map(|(tx_id, _)| *tx_id).collect();
+            let resolved_lookups = indexed_outcomes(
+                store,
+                context.tenant_id,
+                context.repository_id,
+                &resolved_tx_ids,
+            )?;
+            for ((tx_id, terminal), indexed) in resolved.into_iter().zip(resolved_lookups) {
                 let index = terminal_index(plan, start, end, tx_id)?;
-                let terminal = reconcile_terminal(
-                    indexed_outcome(store, context.tenant_id, context.repository_id, tx_id)?,
-                    terminal,
-                )?;
+                let terminal = reconcile_terminal(indexed, terminal)?;
                 remember(&mut known, completed, index, terminal);
             }
             // Carrying a prefix is optional work for the next chunk. Preserve
@@ -868,22 +884,23 @@ where
             if cumulative.observed() != receipt.token() {
                 continue;
             }
-            let mut probes = Vec::with_capacity(end - start);
-            for index in start..end {
-                if known[index].is_none() {
-                    probes.push((
-                        index,
-                        indexed_outcome_async(
-                            store,
-                            cx,
-                            context.tenant_id,
-                            context.repository_id,
-                            plan.tx_ids[index],
-                        )
-                        .await?,
-                    ));
-                }
-            }
+            let probe_indices: Vec<usize> = (start..end)
+                .filter(|&index| known[index].is_none())
+                .collect();
+            let probe_tx_ids: Vec<TxId> = probe_indices
+                .iter()
+                .map(|&index| plan.tx_ids[index])
+                .collect();
+            let probe_lookups = indexed_outcomes_async(
+                store,
+                cx,
+                context.tenant_id,
+                context.repository_id,
+                &probe_tx_ids,
+            )
+            .await?;
+            let probes: Vec<(usize, OutcomeLookup)> =
+                probe_indices.into_iter().zip(probe_lookups).collect();
             if !same_head(
                 store.read_head(cx, &context.head_key).await?,
                 receipt.token(),
@@ -1003,7 +1020,7 @@ where
                 attempt.refuse(&refusal)?;
             }
             staging
-                .flush()
+                .finish(attempt.state().ok())
                 .await
                 .map_err(AdmissionError::AsyncProjectionUnavailable)?;
             drop(staging);
@@ -1029,19 +1046,18 @@ where
                 }
                 PublicationResolution::Recovered(decided) => (decided, None),
             };
-            for (tx_id, terminal) in resolved {
+            let resolved_tx_ids: Vec<TxId> = resolved.iter().map(|(tx_id, _)| *tx_id).collect();
+            let resolved_lookups = indexed_outcomes_async(
+                store,
+                cx,
+                context.tenant_id,
+                context.repository_id,
+                &resolved_tx_ids,
+            )
+            .await?;
+            for ((tx_id, terminal), indexed) in resolved.into_iter().zip(resolved_lookups) {
                 let index = terminal_index(plan, start, end, tx_id)?;
-                let terminal = reconcile_terminal(
-                    indexed_outcome_async(
-                        store,
-                        cx,
-                        context.tenant_id,
-                        context.repository_id,
-                        tx_id,
-                    )
-                    .await?,
-                    terminal,
-                )?;
+                let terminal = reconcile_terminal(indexed, terminal)?;
                 remember(&mut known, completed, index, terminal);
             }
             if end < plan.lowered.len()

@@ -563,6 +563,73 @@ where
     interpret_indexed_outcome(store.read_immutable(cx, &key).await?)
 }
 
+/// Read accelerator entries for a bounded slice of transaction IDs in input order.
+///
+/// Uses [`AuthorityStore::read_immutable_batch`] in chunks of at most
+/// [`MAX_IMMUTABLE_BATCH_ITEMS`](crate::MAX_IMMUTABLE_BATCH_ITEMS) and applies
+/// the exact same [`interpret_indexed_outcome`] decoder to every entry.
+pub fn indexed_outcomes<S>(
+    store: &S,
+    tenant_id: TenantId,
+    repository_id: RepositoryId,
+    tx_ids: &[TxId],
+) -> Result<Vec<OutcomeLookup>, OutcomeFailure>
+where
+    S: AuthorityStore + ?Sized,
+{
+    let mut lookups = Vec::with_capacity(tx_ids.len());
+    for chunk in tx_ids.chunks(crate::MAX_IMMUTABLE_BATCH_ITEMS) {
+        let keys = chunk
+            .iter()
+            .map(|tx_id| outcome_key(tenant_id, repository_id, *tx_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let reads = store.read_immutable_batch(&keys)?;
+        if reads.len() != keys.len() {
+            return Err(OutcomeFailure::Seal(Box::new(
+                SealFailure::SlotContentUnexpected {
+                    slot: "immutable batch read count",
+                },
+            )));
+        }
+        for read in reads {
+            lookups.push(interpret_indexed_outcome(read)?);
+        }
+    }
+    Ok(lookups)
+}
+
+/// Asynchronous sibling of [`indexed_outcomes`].
+pub async fn indexed_outcomes_async<S>(
+    store: &S,
+    cx: &S::Context,
+    tenant_id: TenantId,
+    repository_id: RepositoryId,
+    tx_ids: &[TxId],
+) -> Result<Vec<OutcomeLookup>, OutcomeFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    let mut lookups = Vec::with_capacity(tx_ids.len());
+    for chunk in tx_ids.chunks(crate::MAX_IMMUTABLE_BATCH_ITEMS) {
+        let keys = chunk
+            .iter()
+            .map(|tx_id| outcome_key(tenant_id, repository_id, *tx_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let reads = store.read_immutable_batch(cx, &keys).await?;
+        if reads.len() != keys.len() {
+            return Err(OutcomeFailure::Seal(Box::new(
+                SealFailure::SlotContentUnexpected {
+                    slot: "immutable batch read count",
+                },
+            )));
+        }
+        for read in reads {
+            lookups.push(interpret_indexed_outcome(read)?);
+        }
+    }
+    Ok(lookups)
+}
+
 /// Read one authority head body by identity, on the verification surface.
 ///
 /// The bytes are read by the key the identity derives, decoded under

@@ -738,3 +738,157 @@ fn the_token_ledger_bound_keeps_every_version_token_refusal_exact() {
     ));
     fixture.close();
 }
+
+#[test]
+fn read_immutable_batch_preserves_order_warms_present_and_never_caches_absent() {
+    let mut fixture = Fixture::new(AuthorityLimits::default());
+    assert_eq!(
+        fixture
+            .node
+            .block_on(AsyncAuthorityStore::read_immutable_batch(
+                &fixture.store,
+                &fixture.cx,
+                &[],
+            ))
+            .unwrap(),
+        Vec::new(),
+    );
+
+    assert_eq!(
+        fixture.put(&[entry("present-a", b"alpha"), entry("present-b", b"beta")]),
+        Ok(vec![PutOutcome::Created; 2]),
+    );
+    fixture.reopen();
+
+    let keys = vec![
+        key("absent-1"),
+        key("present-b"),
+        key("absent-2"),
+        key("present-a"),
+        key("present-b"),
+    ];
+    let reads = fixture
+        .node
+        .block_on(AsyncAuthorityStore::read_immutable_batch(
+            &fixture.store,
+            &fixture.cx,
+            &keys,
+        ))
+        .unwrap();
+    assert_eq!(
+        reads,
+        vec![
+            ImmutableRead::Absent,
+            ImmutableRead::Present(b"beta".to_vec()),
+            ImmutableRead::Absent,
+            ImmutableRead::Present(b"alpha".to_vec()),
+            ImmutableRead::Present(b"beta".to_vec()),
+        ]
+    );
+
+    // Absent reads must never be cached: a later write to `absent-1` is
+    // immediately visible to both single and batched reads.
+    assert_eq!(
+        fixture.put(&[entry("absent-1", b"gamma")]),
+        Ok(vec![PutOutcome::Created]),
+    );
+    let after = fixture
+        .node
+        .block_on(AsyncAuthorityStore::read_immutable_batch(
+            &fixture.store,
+            &fixture.cx,
+            &[key("absent-1"), key("absent-2"), key("present-a")],
+        ))
+        .unwrap();
+    assert_eq!(
+        after,
+        vec![
+            ImmutableRead::Present(b"gamma".to_vec()),
+            ImmutableRead::Absent,
+            ImmutableRead::Present(b"alpha".to_vec()),
+        ]
+    );
+
+    // Exceeding the finite batch item bound fails closed before storage I/O.
+    let too_many: Vec<_> = (0..=MAX_IMMUTABLE_BATCH_ITEMS)
+        .map(|i| key(&format!("over-{i}")))
+        .collect();
+    assert_eq!(
+        fixture
+            .node
+            .block_on(AsyncAuthorityStore::read_immutable_batch(
+                &fixture.store,
+                &fixture.cx,
+                &too_many,
+            )),
+        Err(AuthorityFailure::Refused(
+            AuthorityRefusal::CapacityExhausted {
+                occupancy: MAX_IMMUTABLE_BATCH_ITEMS + 1,
+                limit: MAX_IMMUTABLE_BATCH_ITEMS,
+            }
+        ))
+    );
+    fixture.close();
+}
+
+#[test]
+fn sixteen_way_returning_insert_classifies_mixed_fresh_retry_and_conflict_groups_after_reopen() {
+    let mut fixture = Fixture::new(AuthorityLimits::default());
+    // Seed two keys out of what will be a 16-item distinct batch, then reopen
+    // so the in-process body cache is empty and the 16-way SQL statement sees
+    // the pre-existing rows directly in FrankenSQLite.
+    let seeded = vec![
+        entry("mix-03", b"seeded-retry-bytes"),
+        entry("mix-11", b"seeded-original-bytes"),
+    ];
+    assert_eq!(
+        fixture.put(&seeded),
+        Ok(vec![PutOutcome::Created, PutOutcome::Created])
+    );
+    fixture.reopen();
+
+    let mut batch = Vec::with_capacity(16);
+    let mut expected = Vec::with_capacity(16);
+    for idx in 0..16usize {
+        match idx {
+            3 => {
+                batch.push(entry("mix-03", b"seeded-retry-bytes"));
+                expected.push(PutOutcome::IdenticalRetry);
+            }
+            11 => {
+                batch.push(entry("mix-11", b"conflicting-bytes"));
+                expected.push(PutOutcome::Conflict);
+            }
+            _ => {
+                batch.push(entry(
+                    &format!("mix-{idx:02}"),
+                    format!("fresh-{idx:02}").as_bytes(),
+                ));
+                expected.push(PutOutcome::Created);
+            }
+        }
+    }
+    assert_eq!(fixture.put(&batch), Ok(expected));
+    // Verify original conflicting bytes were untouched and all 14 fresh rows
+    // persisted cleanly.
+    let read_keys: Vec<_> = (0..16usize)
+        .map(|idx| key(&format!("mix-{idx:02}")))
+        .collect();
+    let reads = fixture
+        .node
+        .block_on(AsyncAuthorityStore::read_immutable_batch(
+            &fixture.store,
+            &fixture.cx,
+            &read_keys,
+        ))
+        .unwrap();
+    for (idx, read) in reads.into_iter().enumerate() {
+        let want = match idx {
+            3 => b"seeded-retry-bytes".to_vec(),
+            11 => b"seeded-original-bytes".to_vec(),
+            _ => format!("fresh-{idx:02}").into_bytes(),
+        };
+        assert_eq!(read, ImmutableRead::Present(want), "mismatch at idx {idx}");
+    }
+    fixture.close();
+}

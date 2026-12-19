@@ -4,23 +4,55 @@
 //! size refusal. An interrupted group may have staged a prefix, and no group
 //! result publishes repository state or proves that a failed call did nothing.
 
+use std::collections::HashMap;
+
 use super::{
     ADMISSION_CLOSURE_KEY_PREFIX, ADMISSION_FORGE_EVENT_BATCH_KEY_PREFIX,
     ADMISSION_INVARIANT_EVIDENCE_KEY_PREFIX, ADMISSION_OUTBOX_EFFECT_BATCH_KEY_PREFIX,
     ADMISSION_POLICY_DECISION_KEY_PREFIX, ADMISSION_PRINCIPAL_SNAPSHOT_KEY_PREFIX,
-    ADMISSION_REF_STATE_KEY_PREFIX, ADMISSION_RETENTION_DELTA_KEY_PREFIX,
-    AdmissionMaterializationRefusal, AsyncAuthorityStore, CanonicalBody, DecisionEvidenceBodies,
-    Digest, ImmutableKey, PutOutcome, RefusalCode, RepositoryId, admission_immutable_key,
-    encode_body, ensure_materializer_catch_up_live, evidence_root, stage_immutable_frame,
+    ADMISSION_REF_DELTA_KEY_PREFIX, ADMISSION_REF_STATE_KEY_PREFIX,
+    ADMISSION_RETENTION_DELTA_KEY_PREFIX, AdmissionMaterializationRefusal, AsyncAuthorityStore,
+    CanonicalBody, CanonicalRefDelta, CanonicalRefState, CryptoDigestAlgorithm, CryptoSha256,
+    DecisionEvidenceBodies, Digest, DigestHasher, ImmutableKey, PutOutcome, RefusalCode,
+    RepositoryId, RootLayoutVersion, admission_immutable_key, encode_body,
+    ensure_materializer_catch_up_live, evidence_root, ref_state_root, stage_immutable_frame,
 };
 use fgit_admission::PreparedCanonicalCommit;
+use fgit_admission::merge::native::protection::ResolvedDirectBasis;
 use fgit_authority::{MAX_IMMUTABLE_BATCH_BYTES, MAX_IMMUTABLE_BATCH_ITEMS};
+
+pub(super) struct RefBatchState {
+    pub(super) pending: PendingRefEvidence,
+    /// Exact `(key, sha256(frame))` pairs already accepted by this store during
+    /// this single unpublished CAS attempt. Cleared on any flush error and
+    /// dropped at the end of the attempt so retries and replans never inherit
+    /// placement across attempts.
+    pub(super) accepted_attempt_frames: HashMap<ImmutableKey, [u8; 32]>,
+    pub(super) resolved_basis: Option<ResolvedDirectBasis>,
+    pub(super) working_refs: Option<(CanonicalRefState, Digest)>,
+    pub(super) deferred_final_ref_state: Option<(RepositoryId, RootLayoutVersion, Digest)>,
+    pub(super) verified_closure_for_attempt:
+        Option<(fgit_types::RepositoryAuthorityHeadId, Digest)>,
+}
+
+impl Default for RefBatchState {
+    fn default() -> Self {
+        Self {
+            pending: PendingRefEvidence::default(),
+            accepted_attempt_frames: HashMap::new(),
+            resolved_basis: None,
+            working_refs: None,
+            deferred_final_ref_state: None,
+            verified_closure_for_attempt: None,
+        }
+    }
+}
 
 pub struct RefBatch<'a, 'm> {
     projection: &'a super::DurableAsyncAdmissionProjection<'m>,
     store: &'a super::FsqliteAuthorityStore,
     cx: &'a super::FsqliteCx,
-    pending: PendingRefEvidence,
+    state: RefBatchState,
 }
 
 impl<'a, 'm> RefBatch<'a, 'm> {
@@ -33,9 +65,15 @@ impl<'a, 'm> RefBatch<'a, 'm> {
             projection,
             store,
             cx,
-            pending: PendingRefEvidence::default(),
+            state: RefBatchState::default(),
         }
     }
+}
+
+fn frame_sha256(frame: &[u8]) -> [u8; 32] {
+    let mut hasher = <CryptoSha256 as CryptoDigestAlgorithm>::Hasher::new();
+    hasher.update(frame);
+    hasher.finish()
 }
 
 impl fgit_admission::microbatch::RefBatchStaging for RefBatch<'_, '_> {
@@ -48,28 +86,120 @@ impl fgit_admission::microbatch::RefBatchStaging for RefBatch<'_, '_> {
     ) -> Result<super::CommitMaterialization, super::AsyncProjectionFailure> {
         // Source publication carries a separate request-owned proof. Keep its
         // original per-command publication and cancellation boundaries.
-        let pending = self
-            .projection
-            .source_publication
-            .is_none()
-            .then_some(&mut self.pending);
+        if self.projection.source_publication.is_some() {
+            return self
+                .projection
+                .prepare_ref_batch_commit(self.store, self.cx, state, request, fold, closure, None)
+                .await;
+        }
         self.projection
-            .prepare_ref_batch_commit(self.store, self.cx, state, request, fold, closure, pending)
+            .prepare_ref_batch_commit_deferred(
+                self.store,
+                self.cx,
+                state,
+                request,
+                fold,
+                closure,
+                &mut self.state,
+            )
             .await
     }
 
     async fn flush(&mut self) -> Result<(), RefusalCode> {
-        if self.pending.entries.is_empty() {
+        if self.state.pending.entries.is_empty() {
             return Ok(());
         }
         let stage = self.cx.create_child();
-        self.pending
-            .flush(self.store, &stage, &|| stage.checkpoint().is_err())
-            .await
-            .map_err(|error| match super::async_projection_unavailable(error) {
-                super::AsyncProjectionFailure::Unavailable(code)
-                | super::AsyncProjectionFailure::Refuse(code) => code,
-            })
+        let is_cancelled = || stage.checkpoint().is_err();
+        let result = self
+            .state
+            .pending
+            .flush_tracking(
+                self.store,
+                &stage,
+                &is_cancelled,
+                Some(&mut self.state.accepted_attempt_frames),
+            )
+            .await;
+        if result.is_err() {
+            self.state.accepted_attempt_frames.clear();
+        }
+        result.map_err(|error| match super::async_projection_unavailable(error) {
+            super::AsyncProjectionFailure::Unavailable(code)
+            | super::AsyncProjectionFailure::Refuse(code) => code,
+        })
+    }
+
+    async fn finish<'a>(
+        &'a mut self,
+        final_state: Option<&'a fgit_admission::microbatch::BatchRefState>,
+    ) -> Result<(), RefusalCode> {
+        let stage = self.cx.create_child();
+        let is_cancelled = || stage.checkpoint().is_err();
+        let result: Result<(), AdmissionMaterializationRefusal> = async {
+            if let Some((repository, layout, expected_root)) =
+                self.state.deferred_final_ref_state.take()
+            {
+                ensure_materializer_catch_up_live(&is_cancelled)?;
+                let frame = match self.state.working_refs.as_ref() {
+                    Some((working, root)) if *root == expected_root => encode_body(working)
+                        .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?,
+                    _ => {
+                        let fallback = final_state
+                            .ok_or(AdmissionMaterializationRefusal::CanonicalRoot(
+                                RefusalCode::EvidenceMissing,
+                            ))?
+                            .refs();
+                        let actual_root = ref_state_root(layout, fallback)
+                            .map_err(AdmissionMaterializationRefusal::CanonicalRoot)?;
+                        if actual_root != expected_root {
+                            return Err(AdmissionMaterializationRefusal::CanonicalRoot(
+                                RefusalCode::InternalInvariantBreach,
+                            ));
+                        }
+                        encode_body(fallback)
+                            .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?
+                    }
+                };
+                let mut batch = EvidenceBatch {
+                    store: self.store,
+                    cx: &stage,
+                    cancelled: &is_cancelled,
+                    pending: std::mem::take(&mut self.state.pending),
+                    accepted: Some(&mut self.state.accepted_attempt_frames),
+                };
+                batch
+                    .push(
+                        repository,
+                        ADMISSION_REF_STATE_KEY_PREFIX,
+                        expected_root,
+                        frame,
+                    )
+                    .await?;
+                batch.flush().await?;
+                return Ok(());
+            }
+            if !self.state.pending.entries.is_empty() {
+                self.state
+                    .pending
+                    .flush_tracking(
+                        self.store,
+                        &stage,
+                        &is_cancelled,
+                        Some(&mut self.state.accepted_attempt_frames),
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.state.accepted_attempt_frames.clear();
+        }
+        result.map_err(|error| match super::async_projection_unavailable(error) {
+            super::AsyncProjectionFailure::Unavailable(code)
+            | super::AsyncProjectionFailure::Refuse(code) => code,
+        })
     }
 }
 
@@ -130,6 +260,7 @@ impl PendingRefEvidence {
             .any(|(pending, bytes)| pending == key && bytes == frame)
     }
 
+    #[cfg(test)]
     pub(super) async fn flush<S, C>(
         &mut self,
         store: &S,
@@ -140,11 +271,26 @@ impl PendingRefEvidence {
         S: AsyncAuthorityStore + ?Sized,
         C: Fn() -> bool + Sync,
     {
+        self.flush_tracking(store, cx, cancelled, None).await
+    }
+
+    pub(super) async fn flush_tracking<S, C>(
+        &mut self,
+        store: &S,
+        cx: &S::Context,
+        cancelled: &C,
+        accepted: Option<&mut HashMap<ImmutableKey, [u8; 32]>>,
+    ) -> Result<(), AdmissionMaterializationRefusal>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
         let mut batch = EvidenceBatch {
             store,
             cx,
             cancelled,
             pending: std::mem::take(self),
+            accepted,
         };
         batch.flush().await
     }
@@ -171,6 +317,7 @@ where
             .as_deref_mut()
             .map(std::mem::take)
             .unwrap_or_default(),
+        accepted: None,
     };
     batch.decision(bodies).await?;
     batch.check()?;
@@ -206,11 +353,73 @@ where
     }
 }
 
+/// Stage one microbatch RCR's decision evidence, compact canonical ref delta,
+/// and object closure, deferring full ref-state snapshot encoding until the
+/// chunk's single terminal authority head is finalized in [`RefBatch::finish`].
+pub(super) async fn prepare_batch_commit_in<S, C>(
+    store: &S,
+    cx: &S::Context,
+    bodies: &DecisionEvidenceBodies,
+    ref_delta: &CanonicalRefDelta,
+    ref_delta_root: Digest,
+    prepared: &mut PreparedCanonicalCommit,
+    cancelled: &C,
+    batch_state: &mut RefBatchState,
+) -> Result<(), AdmissionMaterializationRefusal>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    let repository = bodies.principal_snapshot().repository_id();
+    let mut batch = EvidenceBatch {
+        store,
+        cx,
+        cancelled,
+        pending: std::mem::take(&mut batch_state.pending),
+        accepted: Some(&mut batch_state.accepted_attempt_frames),
+    };
+    let result: Result<(), AdmissionMaterializationRefusal> = async {
+        batch.decision(bodies).await?;
+        batch.check()?;
+        let delta_frame =
+            encode_body(ref_delta).map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+        batch
+            .push(
+                repository,
+                ADMISSION_REF_DELTA_KEY_PREFIX,
+                ref_delta_root,
+                delta_frame,
+            )
+            .await?;
+        batch.check()?;
+        let closure_root = prepared.object_closure_root();
+        let closure_frame = prepared
+            .object_closure_frame()
+            .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+        batch
+            .append_borrowed(
+                repository,
+                ADMISSION_CLOSURE_KEY_PREFIX,
+                closure_root,
+                closure_frame,
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
+    batch_state.pending = batch.pending;
+    if result.is_err() {
+        batch_state.accepted_attempt_frames.clear();
+    }
+    result
+}
+
 pub struct EvidenceBatch<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> {
     store: &'a S,
     cx: &'a S::Context,
     cancelled: &'a C,
     pending: PendingRefEvidence,
+    accepted: Option<&'a mut HashMap<ImmutableKey, [u8; 32]>>,
 }
 
 impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<'a, S, C> {
@@ -220,6 +429,20 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
             cx,
             cancelled,
             pending: PendingRefEvidence::default(),
+            accepted: None,
+        }
+    }
+
+    fn already_accepted(&self, key: &ImmutableKey, frame: &[u8]) -> bool {
+        self.accepted
+            .as_deref()
+            .and_then(|accepted| accepted.get(key))
+            .is_some_and(|digest| *digest == frame_sha256(frame))
+    }
+
+    fn record_accepted(&mut self, key: ImmutableKey, frame: &[u8]) {
+        if let Some(accepted) = self.accepted.as_deref_mut() {
+            accepted.insert(key, frame_sha256(frame));
         }
     }
 
@@ -315,7 +538,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         self.check()?;
         let key = admission_immutable_key(namespace, repository, root)
             .map_err(AdmissionMaterializationRefusal::Key)?;
-        if self.pending.contains(&key, &frame) {
+        if self.pending.contains(&key, &frame) || self.already_accepted(&key, &frame) {
             return self.check();
         }
         let bytes = key.as_bytes().len().saturating_add(frame.len());
@@ -329,6 +552,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         if bytes > MAX_IMMUTABLE_BATCH_BYTES || frame.len() > self.store.limits().body_bytes {
             self.check()?;
             stage_immutable_frame(self.store, self.cx, &key, &frame).await?;
+            self.record_accepted(key, &frame);
             return self.check();
         }
         self.pending.bytes += bytes;
@@ -365,7 +589,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
             .map_err(AdmissionMaterializationRefusal::Key)?;
         // Compare the borrowed closure before charging a second copy or
         // dispatching a full group. Each RCR still binds its own exact root.
-        if self.pending.contains(&key, frame) {
+        if self.pending.contains(&key, frame) || self.already_accepted(&key, frame) {
             return self.check();
         }
         let bytes = key.as_bytes().len().saturating_add(frame.len());
@@ -377,6 +601,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
             self.flush().await?;
             self.check()?;
             stage_immutable_frame(self.store, self.cx, &key, frame).await?;
+            self.record_accepted(key, frame);
             return self.check();
         }
         self.pending.bytes += bytes;
@@ -403,6 +628,11 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         }
         if outcomes.contains(&PutOutcome::Conflict) {
             return Err(AdmissionMaterializationRefusal::ImmutableConflict);
+        }
+        if let Some(accepted) = self.accepted.as_deref_mut() {
+            for (key, frame) in entries {
+                accepted.insert(key, frame_sha256(&frame));
+            }
         }
         self.check()
     }

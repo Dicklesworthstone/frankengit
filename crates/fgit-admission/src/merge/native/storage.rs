@@ -275,13 +275,24 @@ where
     let mut state = CanonicalForgePositionState::try_new(repository, Vec::new())
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
     let mut events_seen = 0_usize;
+    let mut verified_empty_root: Option<Digest> = None;
     for event_root in roots.into_iter().rev() {
         if cancelled() {
             return Err(unavailable(RefusalCode::CancellationInProgress));
         }
+        // Content-addressed empty event batches recur on every ref-only RCR in
+        // a legacy genesis history. Verify the immutable body once per call;
+        // identical later roots add zero events and cannot alter `state`.
+        if verified_empty_root == Some(event_root) {
+            continue;
+        }
         let events = read_events(store, cx, repository, event_root).await?;
         if cancelled() {
             return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
+        if events.events.is_empty() {
+            verified_empty_root = Some(event_root);
+            continue;
         }
         events_seen = events_seen
             .checked_add(events.events.len())

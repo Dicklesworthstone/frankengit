@@ -664,6 +664,28 @@ impl EvaluatedPolicyDecisionEvidence {
         current: &CanonicalRefState,
         layout: RootLayoutVersion,
         fold: &TransactionFoldReport,
+        review_branches: Vec<RefName>,
+    ) -> Result<Self, RefusalCode> {
+        Self::evaluate_with_basis_root(
+            base,
+            context,
+            basis,
+            current,
+            layout,
+            None,
+            fold,
+            review_branches,
+        )
+    }
+
+    pub(super) fn evaluate_with_basis_root(
+        base: PolicyDecisionEvidence,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &CanonicalRefState,
+        layout: RootLayoutVersion,
+        known_ref_basis_root: Option<Digest>,
+        fold: &TransactionFoldReport,
         mut review_branches: Vec<RefName>,
     ) -> Result<Self, RefusalCode> {
         let effects = fold.effects().ok_or(RefusalCode::EvidenceInvalid)?;
@@ -684,11 +706,15 @@ impl EvaluatedPolicyDecisionEvidence {
                 },
             })
             .collect();
+        let ref_basis_root = match known_ref_basis_root {
+            Some(root) => root,
+            None => crate::ref_state_root(layout, current)?,
+        };
         let mut value = Self {
             base,
             basis: basis.id(),
             principal: context.principal_id,
-            ref_basis_root: crate::ref_state_root(layout, current)?,
+            ref_basis_root,
             head_target: current.head_target().cloned(),
             review_branches,
             inputs,
@@ -946,18 +972,32 @@ impl Profile {
         if self.reference_profile().is_some() {
             return Err(invalid("policy_decision.repository_snapshot_required"));
         }
-        let rule = CompiledRule::new(
-            RuleId::try_new(b"protect")?,
-            self.predicate(),
-            RuleOutcome::Deny(DenyReason::new_truncating(self.reason())),
-        );
-        PolicySnapshot::seal(PolicySnapshotBody::new(CompiledPolicy::new(
-            PolicyName::try_new(self.name().as_bytes())?,
-            Vec::new(),
-            Vec::new(),
-            vec![rule],
-            RuleOutcome::Allow,
-        )))
+        static HEAD_DELETION: std::sync::OnceLock<PolicySnapshot> = std::sync::OnceLock::new();
+        static DIRECT_REVIEW: std::sync::OnceLock<PolicySnapshot> = std::sync::OnceLock::new();
+        let build = || -> Result<PolicySnapshot, CodecRefusal> {
+            let rule = CompiledRule::new(
+                RuleId::try_new(b"protect")?,
+                self.predicate(),
+                RuleOutcome::Deny(DenyReason::new_truncating(self.reason())),
+            );
+            PolicySnapshot::seal(PolicySnapshotBody::new(CompiledPolicy::new(
+                PolicyName::try_new(self.name().as_bytes())?,
+                Vec::new(),
+                Vec::new(),
+                vec![rule],
+                RuleOutcome::Allow,
+            )))
+        };
+        let slot = match self {
+            Self::HeadDeletionV1 => &HEAD_DELETION,
+            Self::DirectReviewV1 => &DIRECT_REVIEW,
+            _ => return build(),
+        };
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+        let built = build()?;
+        Ok(slot.get_or_init(|| built).clone())
     }
 
     fn accepts(self, snapshot: &PolicySnapshot) -> bool {

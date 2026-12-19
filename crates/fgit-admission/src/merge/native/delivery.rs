@@ -207,6 +207,47 @@ where
 /// effects or unrelated frontier events. Read models must verify the event
 /// commitments and position ranges they consume. This is not a delivery or
 /// publication preflight: those callers retain the complete `read_in` check.
+pub(super) async fn read_outbox_state_in<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    cancelled: &C,
+) -> Result<CanonicalOutboxState, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    checkpoint(cancelled)?;
+    let repository = basis.body().repository_id;
+    let outbox = match storage::read_frame(
+        store,
+        cx,
+        repository,
+        OUTBOX_NAMESPACE,
+        basis.body().outbox_root,
+    )
+    .await?
+    {
+        Some(frame) => {
+            let outbox: CanonicalOutboxState = decode_body(&frame, DecodeLimits::DEFAULT)
+                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+            if outbox.repository_id() != repository
+                || storage::root(&outbox)? != basis.body().outbox_root
+            {
+                return Err(unavailable(RefusalCode::EvidenceInvalid));
+            }
+            outbox
+        }
+        None => {
+            verify_legacy_empty_outbox(store, cx, basis, cancelled).await?;
+            CanonicalOutboxState::try_new(repository, Vec::new())
+                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
+        }
+    };
+    checkpoint(cancelled)?;
+    Ok(outbox)
+}
+
 pub(super) async fn read_roots_in<S, C>(
     store: &S,
     cx: &S::Context,
@@ -219,35 +260,8 @@ where
 {
     Box::pin(async move {
         checkpoint(cancelled)?;
-        let repository = basis.body().repository_id;
         let forge = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
-        checkpoint(cancelled)?;
-        let outbox = match storage::read_frame(
-            store,
-            cx,
-            repository,
-            OUTBOX_NAMESPACE,
-            basis.body().outbox_root,
-        )
-        .await?
-        {
-            Some(frame) => {
-                let outbox: CanonicalOutboxState = decode_body(&frame, DecodeLimits::DEFAULT)
-                    .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-                if outbox.repository_id() != repository
-                    || storage::root(&outbox)? != basis.body().outbox_root
-                {
-                    return Err(unavailable(RefusalCode::EvidenceInvalid));
-                }
-                outbox
-            }
-            None => {
-                verify_legacy_empty_outbox(store, cx, basis, cancelled).await?;
-                CanonicalOutboxState::try_new(repository, Vec::new())
-                    .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
-            }
-        };
-        checkpoint(cancelled)?;
+        let outbox = read_outbox_state_in(store, cx, basis, cancelled).await?;
         Ok(DeliveryState { forge, outbox })
     })
     .await
