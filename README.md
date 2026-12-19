@@ -1973,6 +1973,63 @@ official receipt generator with separately built release executables.
 [Compatibility matrix](docs/GIT_COMPATIBILITY_MATRIX.md#tier-a-the-declared-differential-tier) ·
 [Dated assessment](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md)
 
+### Replaying a compatibility decision
+
+A successful clone answers a narrow question. A release reviewer also needs to
+know which other operations ran, which candidate they exercised, and whether
+any required evidence is missing. The [producer registry](registries/compatibility_ledger.tsv)
+connects each matrix row to the suites that can supply that evidence.
+`fg compat-ledger` uses the [Rust evaluator](crates/fgit-evidence/src/compat_ledger.rs)
+for both generation and verification.
+
+For example, the merge queue row (`GCM-052`) can reach `present` with a
+successful [race and recovery run](scripts/e2e/suites/workflow/merge_queue_races.sh).
+The tag row (`GCM-026`) needs both the tag lifecycle suite and Tier A evidence.
+The lifecycle run alone leaves that row `partial`. Removing the queue receipt
+from a fresh selection makes the queue row `missing` without changing the tag
+result. This distinction lets a reviewer identify the next test to run even
+when the overall release decision stays blocked.
+
+To replay retained evidence, set `FG_BIN` to the native executable,
+`CANDIDATE` to the independently recorded full source revision and
+`RECEIPTS` to a directory containing one original `.ndjson` log per suite.
+For Tier A, include the matching `tier_a_receipt.json` alongside the suite
+log. Set `FGE_RELEASE_PROFILE=single-node` when collecting the runs. The
+ordinary `debug` or `release` label describes how the executable was built.
+
+```bash
+work=$(mktemp -d)
+args=(--profile single-node --revision "$CANDIDATE"
+      --registry registries/compatibility_ledger.tsv
+      --receipts "$RECEIPTS" --out "$work/ledger")
+"$FG_BIN" compat-ledger generate "${args[@]}"
+"$FG_BIN" compat-ledger verify "${args[@]}"
+```
+
+Run these commands from the repository root. Both commands use the same exit
+codes. A partial campaign normally returns `1` on **both** calls. In a script
+using `set -e`, capture that status explicitly before invoking verification.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The selected profile has admissible evidence for every required row. |
+| `1` | The inputs produced a blocked decision. The bundle contains no release claims. |
+| `2` | The command failed. Check input, output or projection mismatch diagnostics. |
+
+Generation writes a fresh directory with `ledger.tsv`, `claims.json` and
+`claims.md`. The TSV names the blocking rows and their reasons. When the
+profile is admissible, the JSON carries canonical FG-055 frames and their
+identities. Verification recomputes the three files and compares their bytes
+without repairing them. Keep receipt paths stable because the ledger includes
+artifact locations as well as content digests. A matching replay establishes
+consistency with the supplied inputs. Build provenance and independent release
+approval still require their own evidence.
+
+The [live campaign](scripts/e2e/suites/release/compat_ledger.sh) demonstrates
+the partial, failed and withdrawn cases with an existing executable. It also
+checks that a stale revision, a wrong release profile and an optimistic edit to
+a generated file cannot turn a blocked release into an approved one.
+
 ---
 
 ## Agent-native collaboration
