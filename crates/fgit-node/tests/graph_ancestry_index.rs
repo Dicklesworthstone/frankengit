@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fgit_admission::AdmissionLimits;
 use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
-use fgit_crypto::{GitObjectKind, git_object_id};
+use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
 use fgit_forge::preparation::{MergeMetadata, MergePreparation, PreparationLimits};
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber};
@@ -695,6 +695,95 @@ fn deleting_persistent_graph_index_changes_timing_only_non_authority_proof() {
             .expect("status after walk");
         assert!(status_after_walk.canonical_walk_fallbacks >= 1);
         without_index.shutdown().expect("shutdown without_index");
+    }
+}
+
+#[test]
+fn legacy_parent_indexes_require_rebuild_and_self_ancestry_requires_a_commit() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("parent-profile");
+        let git_dir = scratch.0.join("src.git");
+        init_bare_git_dir(&git_dir, format);
+        let tree = write_tree(&git_dir, format, vec![]);
+        let root = write_commit(&git_dir, format, tree, &[], "root", 1);
+        let body = format!(
+            "tree {}\nparent {}\nparent {root}\nauthor A <a@example.invalid> 2 +0000\ncommitter A <a@example.invalid> 2 +0000\n\ntip\n",
+            tree.to_string().to_ascii_uppercase(),
+            root.to_string().to_ascii_uppercase(),
+        );
+        let tip = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Commit,
+            "commit",
+            body.as_bytes(),
+        );
+        write_ref(&git_dir, "refs/heads/main", tip);
+        let (node, storage) = open_node(&scratch.0, "node", format, true);
+        seed_node(&node, &git_dir, b"seed-parent-profile");
+        let status = node
+            .runtime()
+            .block_on(node.graph_ancestry_status_in(&node.request_context()))
+            .expect("index after import");
+        assert!(status.index_valid);
+        assert_eq!((status.commit_count, status.edge_count), (2, 1));
+        node.shutdown().expect("shutdown");
+
+        // V1 has the same layout and checksum, but its writer could index
+        // parent headers following metadata. Even a well-formed V1 is stale.
+        let mut frame = fs::read(&status.index_path).expect("read derived frame");
+        assert_eq!(&frame[..8], b"FGGRAPH1");
+        assert_eq!(&frame[8..10], &2_u16.to_be_bytes());
+        frame[8..10].copy_from_slice(&1_u16.to_be_bytes());
+        let (payload, trailer) = frame.split_at_mut(frame.len() - 32);
+        trailer.copy_from_slice(&sha256_digest(payload));
+        fs::write(&status.index_path, frame).expect("store legacy frame");
+
+        let node = reopen_cold_node(&storage, format, true);
+        let legacy = node
+            .runtime()
+            .block_on(node.graph_ancestry_status_in(&node.request_context()))
+            .expect("legacy status");
+        assert!(legacy.index_present && !legacy.index_valid);
+        assert_eq!(
+            legacy.invalid_reason.as_deref(),
+            Some("unsupported GRAPH-001 version 1")
+        );
+        let check = |ancestor, tip, skip_index| {
+            node.runtime().block_on(node.check_is_ancestor_in(
+                &node.request_context(),
+                ancestor,
+                tip,
+                GraphAncestryQueryOptions {
+                    skip_index,
+                    verify_oracle: true,
+                    ..GraphAncestryQueryOptions::default()
+                },
+            ))
+        };
+        let fallback = check(root, tip, false).expect("cold fallback");
+        assert!(fallback.is_ancestor);
+        assert_eq!(fallback.path_used, GraphAncestryPath::CanonicalWalk);
+        let rebuilt = node
+            .runtime()
+            .block_on(node.build_graph_ancestry_index_in(&node.request_context()))
+            .expect("rebuild using current reader");
+        assert_eq!(rebuilt.authority_head, status.authority_head);
+        assert_eq!(
+            rebuilt.index_sha256,
+            status.index_sha256.expect("initial checksum")
+        );
+        let hit = check(root, tip, false).expect("rebuilt index");
+        assert_eq!(hit.path_used, GraphAncestryPath::Graph001Index);
+        assert!(hit.is_ancestor && hit.oracle_verified && !hit.disagreement_detected);
+        for skip in [false, true] {
+            assert!(check(tip, tip, skip).expect("commit self").is_ancestor);
+            assert!(matches!(
+                check(tree, tree, skip),
+                Err(GraphAncestryRefusal::ObjectInvalid { oid, .. }) if oid == tree
+            ));
+        }
+        node.shutdown().expect("shutdown reopened");
     }
 }
 

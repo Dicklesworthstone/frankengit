@@ -309,7 +309,7 @@ and the `fg` CLI. `registries/graph_views.tsv` upgrades `GRAPH-001` to
   [`gc.rs`](../crates/fgit-node/src/storage_maintenance/gc.rs), so `fg gc --apply`
   automatically retains the live authority head's `.fggraph1` and sweeps superseded
   generations.
-- **Scope binding and generation proof:** The `FGGRAPH1` v1 frame binds
+- **Scope binding and generation proof:** The `FGGRAPH1` v2 frame binds
   `(tenant_id, repository_id, incarnation_id, object_format, authority_head,
   selected_closure_root)` and ends with a SHA-256 integrity trailer. On load,
   persisted generation numbers are **never trusted**:
@@ -327,6 +327,31 @@ and the `fg` CLI. `registries/graph_views.tsv` upgrades `GRAPH-001` to
 - **Refusals:** `refs/replace/*` refs and Git graft files (`info/grafts`) are
   refused with typed `GraphAncestryRefusal::ReplaceRefsRefused` and
   `GraphAncestryRefusal::GraftsRefused` errors.
+
+### Upgrading a derived index after the parent reader changed
+
+A Git commit can contain a line that looks like a parent after the committer
+header. Git walks only the contiguous block immediately after the tree. An
+older index and its fallback walk could agree on that extra parent. Even a
+correct checksum and internally consistent generation numbers cannot establish
+which lines the writer interpreted as edges.
+
+The current index builder, merge-base reader and breadth-first ancestor walk
+validate the entire header block before using a parent. They accept uppercase
+or mixed-case object IDs without changing the bytes that establish the commit
+identity. A split parent block or a truncated final edge produces an invalid
+object error. An equal pair of IDs still needs to identify a commit. Duplicate
+parent IDs retain their first position in the index, while raw history keeps
+the original header sequence.
+
+The node treats every version 1 frame as unavailable, including frames with a
+valid checksum. The path and repository authority head stay unchanged. On an
+existing store, `fg graph ancestry status` can report
+`unsupported GRAPH-001 version 1`. Ordinary queries read the original objects
+until the next successful refresh. To rebuild immediately, run
+`fg graph ancestry build` with the same store, tenant, repository, object format
+and trusted-local options, then run `fg graph ancestry verify`. If the original
+commit is ambiguous, rebuilding refuses it and leaves the refs untouched.
 
 ### Production wiring and operator CLI
 

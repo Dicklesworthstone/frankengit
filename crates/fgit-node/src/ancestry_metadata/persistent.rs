@@ -30,12 +30,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use fgit_admission::merge::native::objects::FrontierCommitMetadata;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_diff::{
     AncestryQueryScratch, AncestryQueryWork, CommitAncestryIndex, CommitGraph, MergeBaseError,
     MergeBaseLimits, MergeBaseResult, ParentSet, frontier_merge_bases_all,
 };
+use fgit_forge::preparation::MergeSourceError;
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body,
 };
@@ -54,7 +54,9 @@ use crate::{
 };
 
 const FILE_MAGIC: [u8; 8] = *b"FGGRAPH1";
-const FILE_VERSION: u16 = 1;
+// V1 could record parent headers outside Git's leading parent block.
+// Its checksum and topological generations cannot detect this difference.
+const FILE_VERSION: u16 = 2;
 const DERIVED_DIR_NAME: &str = "derived-index-generations";
 const MAX_PERSISTENT_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INDEX_COMMITS: usize = 500_000;
@@ -799,15 +801,18 @@ impl<'a> CanonicalCommitReader<'a> {
         self.rows.take().unwrap_or_default()
     }
 
-    fn read_commit(&self, id: &GitOid) -> Result<Vec<GitOid>, GraphAncestryRefusal> {
-        let map = self.rows.take().unwrap_or_default();
-        if let Some((_, parents)) = map.get(id) {
-            let cloned = parents.clone();
-            self.rows.set(Some(map));
-            return Ok(cloned);
+    // Read canonical bytes even when an index or a cached row exists. This is
+    // also the sole commit reader for the independent breadth-first walk.
+    fn read_verified(
+        &self,
+        id: &GitOid,
+    ) -> Result<(PersistentCommitRow, Vec<GitOid>), GraphAncestryRefusal> {
+        if id.algorithm() != self.format {
+            return Err(GraphAncestryRefusal::ObjectInvalid {
+                oid: *id,
+                detail: "commit object format mismatch".into(),
+            });
         }
-        self.rows.set(Some(map));
-
         if !self.closure.contains(id) {
             return Err(GraphAncestryRefusal::ObjectInvalid {
                 oid: *id,
@@ -834,71 +839,47 @@ impl<'a> CanonicalCommitReader<'a> {
                 detail: "expected commit object".into(),
             });
         }
-        if git_object_id(self.format, to_git_kind(kind), &body) != *id {
-            return Err(GraphAncestryRefusal::ObjectInvalid {
-                oid: *id,
-                detail: "native Git object digest mismatch".into(),
-            });
-        }
-        let (row, parents) = match VerifiedCommitMetadata::parse(*id, &body, self.parse_limits) {
-            Ok(verified) => {
-                let cost = ReadCost::from_metadata(&verified);
-                let (commit_input, date) = verified.into_commit();
-                let mut dedup_parents = Vec::with_capacity(commit_input.parents.len());
-                for p in commit_input.parents {
-                    if !dedup_parents.contains(&p) {
-                        dedup_parents.push(p);
-                    }
-                }
-                (
-                    PersistentCommitRow {
-                        id: *id,
-                        tree: commit_input.tree,
-                        date,
-                        cost,
-                    },
-                    dedup_parents,
-                )
-            }
-            Err(_) => {
-                let (frontier, parsed) =
-                    FrontierCommitMetadata::verify(*id, &body, self.parse_limits).map_err(
-                        |_| GraphAncestryRefusal::ObjectInvalid {
-                            oid: *id,
-                            detail: "commit parse failed".into(),
-                        },
-                    )?;
-                let tree = parsed
-                    .tree_reference()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|s| GitOid::from_hex(self.format, &s.to_ascii_lowercase()).ok())
-                    .ok_or_else(|| GraphAncestryRefusal::ObjectInvalid {
-                        oid: *id,
-                        detail: "missing or invalid tree reference".into(),
-                    })?;
-                let cost = ReadCost {
-                    body_bytes: frontier.body_bytes(),
-                    header_lines: frontier.header_lines(),
-                    maximum_header_line_bytes: frontier.maximum_header_line_bytes(),
-                };
-                let mut dedup_parents = Vec::new();
-                for p in frontier.into_parents() {
-                    if !dedup_parents.contains(&p) {
-                        dedup_parents.push(p);
-                    }
-                }
-                (
-                    PersistentCommitRow {
-                        id: *id,
-                        tree,
-                        date: None,
-                        cost,
-                    },
-                    dedup_parents,
-                )
-            }
+        // This verifies the native digest and *all* headers before any
+        // parent can answer a query. A failed parse must remain a refusal.
+        let verified = VerifiedCommitMetadata::parse(*id, &body, self.parse_limits).map_err(
+            |err| match err {
+                MergeSourceError::BudgetExceeded => GraphAncestryRefusal::BudgetExceeded {
+                    detail: format!("commit {id} exceeds parser limits"),
+                },
+                _ => GraphAncestryRefusal::ObjectInvalid {
+                    oid: *id,
+                    detail: "invalid native commit identity or graph headers".into(),
+                },
+            },
+        )?;
+        let cost = ReadCost::from_metadata(&verified);
+        let (input, date) = verified.into_commit();
+        let row = PersistentCommitRow {
+            id: *id,
+            tree: input.tree,
+            date,
+            cost,
         };
+        // The dense index has one edge per distinct parent. Retain the
+        // original order of first occurrences, including mixed-case twins.
+        let mut parents = input.parents;
+        if parents.len() > 1 {
+            let mut seen = BTreeSet::new();
+            parents.retain(|parent| seen.insert(*parent));
+        }
+        Ok((row, parents))
+    }
 
+    fn read_commit(&self, id: &GitOid) -> Result<Vec<GitOid>, GraphAncestryRefusal> {
+        let map = self.rows.take().unwrap_or_default();
+        if let Some((_, parents)) = map.get(id) {
+            let cloned = parents.clone();
+            self.rows.set(Some(map));
+            return Ok(cloned);
+        }
+        self.rows.set(Some(map));
+
+        let (row, parents) = self.read_verified(id)?;
         let mut map = self.rows.take().unwrap_or_default();
         map.insert(*id, (row, parents.clone()));
         self.rows.set(Some(map));
@@ -951,8 +932,10 @@ fn canonical_walk_is_ancestor(
             detail: "tip outside authority-selected closure".into(),
         });
     }
+    let reader = CanonicalCommitReader::new(source, format, closure, parse_limits);
     let mut work = AncestryQueryWork::default();
     if ancestor == tip {
+        reader.read_verified(&tip)?;
         work.visited_commits = 1;
         return Ok((true, work));
     }
@@ -965,64 +948,13 @@ fn canonical_walk_is_ancestor(
                 detail: "canonical walk commit limit exceeded".into(),
             });
         }
-        if !closure.contains(&id) {
-            return Err(GraphAncestryRefusal::ObjectInvalid {
-                oid: id,
-                detail: "walked commit outside authority-selected closure".into(),
-            });
-        }
-        if source.session_checkpoint().is_err() || !source.database_read_is_live() {
-            return Err(GraphAncestryRefusal::Cancelled);
-        }
-        let (kind, body) =
-            source
-                .read_object(&id)
-                .map_err(|err| GraphAncestryRefusal::ObjectInvalid {
-                    oid: id,
-                    detail: err.to_string(),
-                })?;
-        if kind != ObjectType::Commit {
-            return Err(GraphAncestryRefusal::ObjectInvalid {
-                oid: id,
-                detail: "non-commit object encountered during canonical walk".into(),
-            });
-        }
-        if git_object_id(format, to_git_kind(kind), &body) != id {
-            return Err(GraphAncestryRefusal::ObjectInvalid {
-                oid: id,
-                detail: "native Git object digest mismatch".into(),
-            });
-        }
-        let ParsedObject::Commit(parsed) = parse_object_body(
-            ObjectType::Commit,
-            &body,
-            AcceptanceProfile::GitCompatibleImport,
-            parse_limits,
-        )
-        .map_err(|err| GraphAncestryRefusal::ObjectInvalid {
-            oid: id,
-            detail: format!("commit parse failed: {err:?}"),
-        })?
-        else {
-            return Err(GraphAncestryRefusal::ObjectInvalid {
-                oid: id,
-                detail: "parsed object was not a commit".into(),
-            });
-        };
-        for raw_parent in parsed.parent_references() {
-            let text = std::str::from_utf8(raw_parent).map_err(|_| {
-                GraphAncestryRefusal::ObjectInvalid {
-                    oid: id,
-                    detail: "non-UTF8 parent header".into(),
-                }
-            })?;
-            let parent_oid =
-                GitOid::from_hex(format, &text.to_ascii_lowercase()).map_err(|_| {
-                    GraphAncestryRefusal::ObjectInvalid {
-                        oid: id,
-                        detail: "malformed parent oid".into(),
-                    }
-                })?;
+        let (_, parents) = reader.read_verified(&id)?;
+        for parent_oid in parents {
+            if work.examined_edges >= MAX_INDEX_EDGES {
+                return Err(GraphAncestryRefusal::BudgetExceeded {
+                    detail: "canonical walk edge limit exceeded".into(),
+                });
+            }
             work.examined_edges = work.examined_edges.saturating_add(1);
             if !closure.contains(&parent_oid) {
                 return Err(GraphAncestryRefusal::ObjectInvalid {
@@ -1030,7 +962,13 @@ fn canonical_walk_is_ancestor(
                     detail: "parent commit outside authority-selected closure".into(),
                 });
             }
+            if !visited.contains(&parent_oid) && visited.len() >= MAX_INDEX_COMMITS {
+                return Err(GraphAncestryRefusal::BudgetExceeded {
+                    detail: "canonical walk commit limit exceeded".into(),
+                });
+            }
             if parent_oid == ancestor {
+                reader.read_verified(&parent_oid)?;
                 work.visited_commits = work.visited_commits.saturating_add(1);
                 return Ok((true, work));
             }
@@ -2048,4 +1986,88 @@ pub(crate) struct AncestryGcSummary {
     pub superseded_entries: usize,
     pub reclaimable_bytes: u64,
     pub freed_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_parent_headers_cannot_answer_a_walk_or_enter_an_index_row() {
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let root = std::env::temp_dir().join(format!(
+                "fgit-graph-legacy-{}-{format:?}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).expect("private graph fixture");
+            let config = crate::NodeConfig::new(
+                root.clone(),
+                TenantId::from_bytes([1; 16]),
+                RepositoryId::from_bytes([2; 16]),
+            )
+            .with_object_format(format)
+            .with_worker_threads(2);
+            let (node, _) = OneNode::init(config).expect("init");
+            let put = |kind, body: String| {
+                node.put_git_object(kind, body.into_bytes())
+                    .expect("native placement")
+                    .identity()
+            };
+            // Use the real object fabric without trying to publish malformed
+            // commits through today's stricter importer.
+            let tree = put(ObjectType::Tree, String::new());
+            let parent = put(ObjectType::Commit, format!("tree {tree}\n\nroot"));
+            let edge = format!("parent {}", parent.to_string().to_ascii_uppercase());
+            let database_context = crate::FsqliteCx::new();
+            let exhaustion = Cell::new(None);
+            let (maximum_object_bytes, limits) = node.graph_parse_limits();
+            let mut source = VerifiedFabricPackSource {
+                fabric: &node.fabric,
+                object_format: format,
+                maximum_object_bytes,
+                database_context: &database_context,
+                database_exhaustion: &exhaustion,
+                session_is_live: None,
+            };
+            for suffix in [
+                format!("extra x\n{edge}\n\nlate"),
+                format!("{edge}\nextra x\n{edge}\n\nsplit"),
+                format!("{edge}\n continued\n\nfolded"),
+                edge.clone(),
+                format!("{edge}\n"),
+            ] {
+                let tip = put(ObjectType::Commit, format!("tree {tree}\n{suffix}"));
+                let closure = BTreeSet::from([tip, tree, parent]);
+                let reader = CanonicalCommitReader::new(&source, format, &closure, &limits);
+                assert!(matches!(
+                    reader.read_commit(&tip),
+                    Err(GraphAncestryRefusal::ObjectInvalid { oid, .. }) if oid == tip
+                ));
+                assert!(reader.take_rows().is_empty());
+                assert!(matches!(
+                    canonical_walk_is_ancestor(&source, format, parent, tip, &closure, &limits),
+                    Err(GraphAncestryRefusal::ObjectInvalid { oid, .. }) if oid == tip
+                ));
+            }
+
+            let tip = put(
+                ObjectType::Commit,
+                format!("tree {tree}\n{edge}\n\nparent {tree}"),
+            );
+            let closure = BTreeSet::from([tip, tree, parent]);
+            let walk = |source: &VerifiedFabricPackSource<'_>| {
+                canonical_walk_is_ancestor(source, format, parent, tip, &closure, &limits)
+            };
+            assert!(walk(&source).expect("leading parent").0);
+            source.session_is_live = Some(&|| false);
+            assert!(matches!(
+                walk(&source),
+                Err(GraphAncestryRefusal::Cancelled)
+            ));
+            source.session_is_live = None;
+            assert!(walk(&source).expect("retry").0);
+            node.shutdown().expect("shutdown");
+            fs::remove_dir_all(root).expect("remove private graph fixture");
+        }
+    }
 }
