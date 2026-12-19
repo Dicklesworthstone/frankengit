@@ -188,12 +188,14 @@ const MAX_PAGES_BETWEEN_PROBES = 64;
 // One controller per walk. A refusal changes only the row count, never
 // the cursor. Count progress only after validating a nonterminal reply.
 class PageGrowth {
+  private readonly ceiling: number;
   private fullPages = 0;
   private growAfter = 1;
   private probing = false;
 
-  constructor(private readonly ceiling: number) {
+  constructor(ceiling: number) {
     if (!Number.isSafeInteger(ceiling) || ceiling < 1) throw new ForgePageError("invalid browse page size");
+    this.ceiling = ceiling;
   }
 
   refused() {
