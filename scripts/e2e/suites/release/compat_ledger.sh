@@ -14,7 +14,7 @@ fge_context bead frankengit-fg090-compat-ledger-u9y9
 fge_context evidence_class compatibility_ledger_gate
 fge_context release_profile single-node
 fge_context rust_conformance crates/fgit-evidence/tests/compat_ledger.rs
-fge_context non_claim 'Seven live producers and an import refusal exercise a subset of the pinned matrix. A blocked profile must emit no release claims. Complete FG-055 framing is covered separately by Rust tests.'
+fge_context non_claim 'Live producers and an import refusal exercise a subset of the pinned matrix. A blocked profile must emit no release claims. Complete FG-055 framing is covered separately by Rust tests.'
 fge_phase setup
 FG_BIN=${FG_BIN:-}
 fge_assert_cmd FG-090-PREBUILT 'FG_BIN names an executable prebuilt fg binary' \

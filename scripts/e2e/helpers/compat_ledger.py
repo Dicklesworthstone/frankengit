@@ -20,7 +20,14 @@ SUITES = (
     "node/sha256_repo_roundtrip",
     "node/tag_lifecycle",
     "transport/smart_http_smoke",
+    "node/stock_http_receive",
+    "transport/stock_http_push_faults",
+    "transport/stock_push_verdicts",
     "forge/webhook_delivery",
+    "forge/issues_notifications",
+    "forge/pr_workflow_gaps",
+    "smokes/candidate_review",
+    "smokes/source_review",
     "workflow/merge_queue_races",
 )
 
@@ -56,7 +63,18 @@ def run_live_suite_to_ndjson(
     # Let the harness trap TERM and drain its children before the hard deadline.
     stderr_path = artifact_dir / "stderr.log"
     with (artifact_dir / "stdout.log").open("xb") as stdout, stderr_path.open("xb") as stderr:
-        deadline = "1250s" if suite_rel.endswith("/webhook_delivery.sh") else "120s"
+        # Give each producer time to finish its own bounded client runs and cleanup.
+        # The fault suite runs three separate 900 second cases and a relay preflight.
+        deadline = {
+            "stock_http_receive.sh": "950s",
+            "stock_http_push_faults.sh": "2800s",
+            "stock_push_verdicts.sh": "950s",
+            "webhook_delivery.sh": "1250s",
+            "issues_notifications.sh": "650s",
+            "pr_workflow_gaps.sh": "650s",
+            "candidate_review.sh": "1550s",
+            "source_review.sh": "1550s",
+        }.get(pathlib.Path(suite_rel).name, "120s")
         proc = subprocess.run(
             ["timeout", "-k", "15s", deadline, "bash", str(repo_root / suite_rel)],
             cwd=repo_root, env=env, stdout=stdout, stderr=stderr,

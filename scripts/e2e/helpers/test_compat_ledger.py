@@ -97,12 +97,15 @@ class NativeCampaign(unittest.TestCase):
         with open(self.fg, "rb") as binary:
             expected = hashlib.file_digest(binary, "sha256").hexdigest()
         logs = sorted(self.receipts.glob("*.ndjson"))
-        self.assertEqual(len(logs), 7)
+        self.assertEqual(len(logs), 14)
         for log in logs:
             with self.subTest(producer=log.name):
                 for event in log.read_bytes().splitlines():
                     fields = json.loads(event)["fields"]
                     self.assertEqual(fields["fg_sha256"], expected)
+                    for alias in ("fg_digest", "binary_sha256"):
+                        if alias in fields:
+                            self.assertEqual(fields[alias], expected)
                     self.assertEqual(fields["release_profile"], "single-node")
 
     def run_fg(self, operation, receipts, out, expected, *, profile="single-node",
@@ -150,7 +153,7 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(rows["GCM-043"]["blocking"], False)
             self.assertEqual(rows["GCM-035"]["status"], "missing")
             self.assertIs(rows["GCM-035"]["blocking"], True)
-            for rid in ("GCM-008", "GCM-009"):
+            for rid in ("GCM-008", "GCM-009", "GCM-022"):
                 self.assertEqual(rows[rid]["status"], "partial")
                 self.assertIs(rows[rid]["blocking"], True)
             tags = rows["GCM-026"]
@@ -158,13 +161,26 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(tags["blocking"], True)
             if label == "regressed":
                 self.assertIn("failing assertions", " ".join(tags["demotions"]))
-            for rid in ("GCM-048", "GCM-052"):
+            for rid in ("GCM-003", "GCM-048", "GCM-049", "GCM-050", "GCM-052"):
                 removed = label == "withdrawn" and rid == "GCM-052"
                 self.assertEqual(rows[rid]["status"], "missing" if removed else "present")
                 self.assertIs(rows[rid]["blocking"], removed)
                 self.assertEqual(rows[rid]["transition"], "demoted" if removed else "promoted")
         # A new selection must invalidate a prior bundle even if both block release.
         self.run_fg("verify", self.work / "withdrawn", self.baseline, 2, reason="projection_mismatch")
+
+        # One successful suite from each multi-producer row cannot promote it.
+        subset = self.work / "incomplete"
+        subset.mkdir()
+        for name in ("node_stock_http_receive", "forge_issues_notifications", "smokes_source_review"):
+            shutil.copyfile(self.receipts / f"{name}.ndjson", subset / f"{name}.ndjson")
+        out = self.work / "ledger-incomplete"
+        for operation in ("generate", "verify"):
+            self.run_fg(operation, subset, out, 1)
+        incomplete = self.read_rows(out, self.revision, "single-node")
+        for rid in ("GCM-003", "GCM-049", "GCM-050"):
+            self.assertEqual(incomplete[rid]["status"], "partial")
+            self.assertIs(incomplete[rid]["blocking"], True)
 
     def check_producer_pins(self):
         # Change one condition of a real passing producer. Other scripts are absent.
