@@ -50,26 +50,15 @@ pub use delta::{
     apply_delta_streamed_to_charged_base_with_budget, apply_delta_to_charged_base_with_budget,
     apply_delta_with_budget, delta_declared_sizes,
 };
-pub use fst_table::{
-    FstRefPathTable, FstRefusal, FstTableBuilder, MAX_FST_BYTES, MAX_FST_KEY_BYTES,
-};
-pub use reachability::{
-    ClosureFallbackReason, ClosureFilter, ClosureMode, ClosureQuery, ClosureResult,
-    ClosureTelemetry, MAX_BITMAP_BUILD_TIME_MS, MAX_BITMAP_MEMORY_BYTES, MAX_COMMIT_SELECT_COUNT,
-    MemoryObjectGraph, ReachabilityBitmapIndexV2, ReachabilityBitmapLimits, ReachabilityGraphNode,
-    ReachabilityIndexRefusal, ReachabilityObjectGraph, bfs_reference_closure,
-    compute_upload_pack_closure, compute_upload_pack_closure_from_file, sorted_oids_sha256_hex,
-};
-pub use roaring::{
-    BITSET_WORDS, Container, MAX_ROARING_BYTES, ROARING_ARRAY_MAX_LEN, RoaringBitmap,
-    RoaringRefusal, Run16,
-};
 /// The bounded compression primitives shared by pack and transport envelopes.
 /// Adapters use the same admitted decoder rather than a second DEFLATE engine.
 pub use fgit_deflate::{
     CancellationProbe, InflateLimits, InflateRefusal, Inflater, StreamProgress,
 };
 pub use fgit_types::native::{GitHashAlgorithm as ObjectFormat, GitOid as ObjectId};
+pub use fst_table::{
+    FstRefPathTable, FstRefusal, FstTableBuilder, MAX_FST_BYTES, MAX_FST_KEY_BYTES,
+};
 pub use idx::{
     IdxChecksumVerifier, IdxEntry, IdxV2, SourcePackIndex, SourcePackIndexEntry,
     validate_idx_checksum, validate_idx_entry_crc, validate_idx_pack_count,
@@ -85,9 +74,20 @@ pub use pack::{
     split_pack_trailer, validate_object_count, validate_pack_trailer,
     validate_pack_trailer_with_deadline,
 };
+pub use reachability::{
+    ClosureFallbackReason, ClosureFilter, ClosureMode, ClosureQuery, ClosureResult,
+    ClosureTelemetry, MAX_BITMAP_BUILD_TIME_MS, MAX_BITMAP_MEMORY_BYTES, MAX_COMMIT_SELECT_COUNT,
+    MemoryObjectGraph, ReachabilityBitmapIndexV2, ReachabilityBitmapLimits, ReachabilityGraphNode,
+    ReachabilityIndexRefusal, ReachabilityObjectGraph, bfs_reference_closure,
+    compute_upload_pack_closure, compute_upload_pack_closure_from_file, sorted_oids_sha256_hex,
+};
 pub use reader::{
     QuarantinedEntry, QuarantinedPack, RetainedPackBytes, parse_quarantined_pack,
     read_verified_pack, read_verified_pack_owned,
+};
+pub use roaring::{
+    BITSET_WORDS, Container, MAX_ROARING_BYTES, ROARING_ARRAY_MAX_LEN, RoaringBitmap,
+    RoaringRefusal, Run16,
 };
 pub use scan::{PackBoundaryScanner, ScanStatus};
 pub use stream::{
@@ -102,10 +102,11 @@ pub use verify::{
 pub use writer::{
     CanonicalBlobReader, CanonicalBlobStream, CanonicalObjectSource, CanonicalPackObject,
     DeltaSearch, DeltaWorkBudget, DeterministicPackEncoder, IndexedDeltaBase,
-    MAX_THIN_BASES_PER_TARGET, MaterializedPack, MemoizedPackEncoder, PackArtifactSink,
-    PackCacheStats, PackComputationCache, PackEntryEncoder, PackOrderKey, PackOrderingSource,
-    PackPlan, PackPlanEntry, PackPlanner, PackWriteError, PackWriteProfile, PackWriteReceipt,
-    PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase, basename_path_hash, encode_delta_program,
+    MAX_THIN_BASES_PER_TARGET, MAX_WINNOWED_INDEX_BYTES, MaterializedPack, MemoizedPackEncoder,
+    PackArtifactSink, PackCacheStats, PackComputationCache, PackEntryEncoder, PackOrderKey,
+    PackOrderingSource, PackPlan, PackPlanEntry, PackPlanner, PackWriteError, PackWriteProfile,
+    PackWriteReceipt, PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase, WINNOWING_WINDOW_BYTES,
+    basename_path_hash, encode_delta_program,
 };
 
 use std::error::Error;

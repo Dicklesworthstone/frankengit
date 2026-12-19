@@ -26,7 +26,9 @@ pub use blob_stream::{CanonicalBlobReader, CanonicalBlobStream};
 mod ordering;
 pub use ordering::{PackOrderingSource, basename_path_hash};
 mod prefix_suffix;
-use prefix_suffix::{PrefixSuffixDelta, common_prefix};
+use prefix_suffix::{PrefixSuffixDelta, common_prefix, common_suffix};
+mod winnow;
+pub use winnow::{MAX_WINNOWED_INDEX_BYTES, WINNOWING_WINDOW_BYTES};
 
 use fgit_crypto::{DigestHasher, Sha1Hasher, Sha256Hasher};
 use fgit_deflate::{
@@ -202,6 +204,15 @@ pub enum DeltaSearch {
     /// of the two encodings is shorter, so this never emits more bytes than
     /// [`Self::PrefixSuffix`] would for the same pair.
     IndexedBlocks,
+    /// Shift-invariant Robust Winnowing (Schleimer-Wilkerson-Aiken 2003)
+    /// rolling-hash anchor matching with bidirectional match extension and a
+    /// strict `<= 16 MiB` index memory ceiling per delta window.
+    ///
+    /// Unlike uniform stride sampling, insertions or shifts at any byte offset
+    /// preserve matching anchors on large blobs (4-48 MiB JSONL/source files).
+    /// As with [`Self::IndexedBlocks`], the emitted program is whichever of
+    /// winnowed matching or [`Self::PrefixSuffix`] is strictly shorter.
+    WinnowedBlocks,
 }
 
 /// Deterministic ceiling on the delta search spent on one target.
@@ -492,6 +503,42 @@ impl PackWriteProfile {
         id: "git-pack-adaptive-no-delta-v1",
         compression: DeflateProfile::ADAPTIVE,
         ..Self::COMPRESSED_NO_DELTA_V2
+    };
+
+    /// [`Self::ADAPTIVE_V1`] with shift-invariant Robust Winnowing delta
+    /// indexing (`DeltaSearch::WinnowedBlocks`), bidirectional match extension,
+    /// and a hard `16 MiB` index memory cap per delta window. Retains dynamic
+    /// Huffman (`DeflateProfile::ADAPTIVE`) and V6 streaming of `> 32 MiB`
+    /// blobs without altering any previously frozen profile's bytes.
+    pub const ADAPTIVE_WINNOWED_V1: Self = Self {
+        id: "git-pack-adaptive-winnowed-v1",
+        delta_search: DeltaSearch::WinnowedBlocks,
+        ..Self::ADAPTIVE_V1
+    };
+
+    /// [`Self::ADAPTIVE_WINNOWED_V1`] with independently proven client-held
+    /// thin bases (`REF_DELTA`).
+    pub const ADAPTIVE_WINNOWED_V1_THIN: Self = Self {
+        id: "git-pack-adaptive-winnowed-v1-thin",
+        thin: true,
+        ..Self::ADAPTIVE_WINNOWED_V1
+    };
+
+    /// [`Self::COMPRESSED_V6`] with shift-invariant winnowed delta search and
+    /// fixed-or-stored compression, isolating delta-search gains from adaptive
+    /// Huffman coding in A/B measurements and rollback controls.
+    pub const COMPRESSED_WINNOWED_V1: Self = Self {
+        id: "git-pack-compressed-winnowed-v1",
+        delta_search: DeltaSearch::WinnowedBlocks,
+        ..Self::COMPRESSED_V6
+    };
+
+    /// [`Self::COMPRESSED_WINNOWED_V1`] with independently proven client-held
+    /// thin bases (`REF_DELTA`).
+    pub const COMPRESSED_WINNOWED_V1_THIN: Self = Self {
+        id: "git-pack-compressed-winnowed-v1-thin",
+        thin: true,
+        ..Self::COMPRESSED_WINNOWED_V1
     };
 
     const fn streams_blob(self, kind: ObjectType, length: usize) -> bool {
@@ -2377,7 +2424,10 @@ impl<'limits> DeltaSelector<'limits> {
             thin.truncate(allowance);
             let scans = allowance - thin.len();
             if candidates.len() > scans {
-                if profile.delta_search == DeltaSearch::IndexedBlocks {
+                if matches!(
+                    profile.delta_search,
+                    DeltaSearch::IndexedBlocks | DeltaSearch::WinnowedBlocks
+                ) {
                     candidates = self.rank_for_budget(&candidates, object, deadline)?;
                 }
                 candidates.truncate(scans);
@@ -2477,6 +2527,15 @@ impl<'limits> DeltaSelector<'limits> {
                 let index = match profile.delta_search {
                     DeltaSearch::PrefixSuffix => None,
                     DeltaSearch::IndexedBlocks => cached_index(search.indexes, base_index),
+                    DeltaSearch::WinnowedBlocks => ensure_index(
+                        search.indexes,
+                        base_index,
+                        &base.object.body,
+                        profile.delta_window,
+                        profile.delta_search,
+                        limits,
+                        deadline,
+                    )?,
                 };
                 make_delta_program_with(
                     &base.object.body,
@@ -2545,6 +2604,7 @@ impl<'limits> DeltaSelector<'limits> {
         let cache = self.cache.as_deref();
         let cache_fingerprint = self.cache_fingerprint;
         let window_limit = self.profile.delta_window;
+        let search = self.profile.delta_search;
         let limits = self.limits;
         let entries = &self.window;
         let indexes = &mut self.indexes;
@@ -2553,7 +2613,15 @@ impl<'limits> DeltaSelector<'limits> {
             let base = &base_entry.object.body;
             let mut compute = |deadline: &mut D| {
                 Ok(
-                    match ensure_index(indexes, base_index, base, window_limit, limits, deadline)? {
+                    match ensure_index(
+                        indexes,
+                        base_index,
+                        base,
+                        window_limit,
+                        search,
+                        limits,
+                        deadline,
+                    )? {
                         Some(index) => probe_score(index, base, &target.body, deadline)?,
                         None => 0,
                     },
@@ -2609,8 +2677,9 @@ impl LazyDeltaSearch<'_> {
             })?;
         if self.profile.delta_search == DeltaSearch::IndexedBlocks {
             for &position in self.thin {
-                self.thin_indexes.push(BaseDeltaIndex::build(
+                self.thin_indexes.push(BaseDeltaIndex::build_for_search(
                     &self.external.objects[position].body,
+                    self.profile.delta_search,
                     self.limits,
                     deadline,
                 )?);
@@ -2621,6 +2690,7 @@ impl LazyDeltaSearch<'_> {
                     base_index,
                     &self.window.get(base_index).object.body,
                     self.profile.delta_window,
+                    self.profile.delta_search,
                     self.limits,
                     deadline,
                 )?;
@@ -2635,6 +2705,18 @@ impl LazyDeltaSearch<'_> {
             if scanned.len() >= 2 {
                 self.live = LivePositions::build(self.object_body, &scanned, deadline)?;
             }
+        } else if self.profile.delta_search == DeltaSearch::WinnowedBlocks {
+            // Winnowed scans only probe anchor positions (~2 / (w + 1)), so
+            // they skip building a full-target LivePositions bitmap and build
+            // window candidate indexes on demand under the 16 MiB window cap.
+            for &position in self.thin {
+                self.thin_indexes.push(BaseDeltaIndex::build_for_search(
+                    &self.external.objects[position].body,
+                    self.profile.delta_search,
+                    self.limits,
+                    deadline,
+                )?);
+            }
         } else {
             self.thin_indexes.resize_with(self.thin.len(), || None);
         }
@@ -2647,19 +2729,28 @@ impl LazyDeltaSearch<'_> {
 ///
 /// One index per candidate base is retained only while that base is still
 /// inside the window: every target in the window would otherwise rebuild the
-/// same index, which is the whole cost of the search. An evicted index is
-/// rebuilt identically, so eviction never changes a plan.
+/// same index, which is the whole cost of the search. Under
+/// [`DeltaSearch::WinnowedBlocks`], oldest entries are also evicted before
+/// resident index memory exceeds [`MAX_WINNOWED_INDEX_BYTES`]. An evicted
+/// index is rebuilt identically, so eviction never changes a plan.
 fn ensure_index<'a>(
     indexes: &'a mut VecDeque<(usize, Option<BaseDeltaIndex>)>,
     base_index: usize,
     base: &[u8],
     window: usize,
+    search: DeltaSearch,
     limits: &PackLimits,
     deadline: &mut impl Deadline,
 ) -> Result<Option<&'a BaseDeltaIndex>, PackWriteError> {
     if !indexes.iter().any(|(cached, _)| *cached == base_index) {
-        let built = BaseDeltaIndex::build(base, limits, deadline)?;
-        while indexes.len() >= window.max(1) {
+        let built = BaseDeltaIndex::build_for_search(base, search, limits, deadline)?;
+        let built_bytes = built.as_ref().map_or(0, BaseDeltaIndex::heap_bytes);
+        while indexes.len() >= window.max(1)
+            || (search == DeltaSearch::WinnowedBlocks
+                && !indexes.is_empty()
+                && cached_index_bytes(indexes).saturating_add(built_bytes)
+                    > MAX_WINNOWED_INDEX_BYTES)
+        {
             indexes.pop_front();
         }
         indexes.push_back((base_index, built));
@@ -2668,6 +2759,12 @@ fn ensure_index<'a>(
         .iter()
         .find(|(cached, _)| *cached == base_index)
         .and_then(|(_, built)| built.as_ref()))
+}
+
+fn cached_index_bytes(indexes: &VecDeque<(usize, Option<BaseDeltaIndex>)>) -> usize {
+    indexes.iter().fold(0_usize, |total, (_, built)| {
+        total.saturating_add(built.as_ref().map_or(0, BaseDeltaIndex::heap_bytes))
+    })
 }
 
 /// The index [`ensure_index`] built for `base_index`, if the base has one.
@@ -2697,23 +2794,28 @@ fn probe_score(
     target: &[u8],
     deadline: &mut impl Deadline,
 ) -> Result<usize, PackWriteError> {
-    let Some(span) = target.len().checked_sub(2 * DELTA_INDEX_BLOCK_BYTES) else {
-        return Ok(0);
-    };
-    let stride = span / DELTA_PROBE_SAMPLES;
-    let mut hits = 0;
-    for sample in 0..DELTA_PROBE_SAMPLES {
-        checkpoint(deadline)?;
-        let start = stride * sample;
-        for position in start..start + DELTA_INDEX_BLOCK_BYTES {
-            let window = &target[position..position + DELTA_INDEX_BLOCK_BYTES];
-            if index.has_block(base, window, block_fingerprint(window)) {
-                hits += 1;
-                break;
+    match index {
+        BaseDeltaIndex::Winnowed(winnowed) => winnowed.probe_score(base, target, deadline),
+        BaseDeltaIndex::Uniform(_) => {
+            let Some(span) = target.len().checked_sub(2 * DELTA_INDEX_BLOCK_BYTES) else {
+                return Ok(0);
+            };
+            let stride = span / DELTA_PROBE_SAMPLES;
+            let mut hits = 0;
+            for sample in 0..DELTA_PROBE_SAMPLES {
+                checkpoint(deadline)?;
+                let start = stride * sample;
+                for position in start..start + DELTA_INDEX_BLOCK_BYTES {
+                    let window = &target[position..position + DELTA_INDEX_BLOCK_BYTES];
+                    if index.has_block(base, window, block_fingerprint(window)) {
+                        hits += 1;
+                        break;
+                    }
+                }
             }
+            Ok(hits)
         }
     }
-    Ok(hits)
 }
 
 /// [`make_delta_program_with`] without a live set; for tests.
@@ -2752,18 +2854,31 @@ fn make_delta_program_with(
     deadline: &mut impl Deadline,
 ) -> Result<Option<Vec<u8>>, PackWriteError> {
     let prefix_suffix = PrefixSuffixDelta::new(base, target)?;
-    // The indexed program is emitted only when strictly shorter than the
-    // prefix/suffix one, and only matters under `bound`.
-    if let (DeltaSearch::IndexedBlocks, Some(index)) = (search, index)
-        && let Some(program) = scan_indexed_delta_program(
-            index,
-            base,
-            target,
-            bound.min(prefix_suffix.len()),
-            live,
-            deadline,
-        )?
-    {
+    // The indexed/winnowed program is emitted only when strictly shorter than
+    // the prefix/suffix one, and only matters under `bound`.
+    let indexed_program = match (search, index) {
+        (DeltaSearch::IndexedBlocks, Some(index @ BaseDeltaIndex::Uniform(_))) => {
+            scan_indexed_delta_program(
+                index,
+                base,
+                target,
+                bound.min(prefix_suffix.len()),
+                live,
+                deadline,
+            )?
+        }
+        (DeltaSearch::WinnowedBlocks, Some(BaseDeltaIndex::Winnowed(winnowed))) => {
+            winnow::scan_winnowed_delta_program(
+                winnowed,
+                base,
+                target,
+                bound.min(prefix_suffix.len()),
+                deadline,
+            )?
+        }
+        _ => None,
+    };
+    if let Some(program) = indexed_program {
         return Ok(Some(program));
     }
     // Large losing candidates previously copied their unmatched target into
@@ -2791,14 +2906,47 @@ pub struct IndexedDeltaBase {
 }
 
 impl IndexedDeltaBase {
-    /// Builds a bounded hashed block index over `base`, returning `None` when
-    /// `base` is shorter than one indexed block or exceeds `u32::MAX`.
+    /// Builds a bounded uniform-stride hashed block index over `base`,
+    /// returning `None` when `base` is shorter than one indexed block or
+    /// exceeds `u32::MAX`.
     pub fn build(
         base: &[u8],
         limits: &PackLimits,
         deadline: &mut impl Deadline,
     ) -> Result<Option<Self>, PackWriteError> {
         BaseDeltaIndex::build(base, limits, deadline).map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Builds a bounded index matching `search` (`IndexedBlocks` or
+    /// `WinnowedBlocks`), returning `None` for `PrefixSuffix` or bases shorter
+    /// than one indexed block.
+    pub fn build_for_search(
+        base: &[u8],
+        search: DeltaSearch,
+        limits: &PackLimits,
+        deadline: &mut impl Deadline,
+    ) -> Result<Option<Self>, PackWriteError> {
+        BaseDeltaIndex::build_for_search(base, search, limits, deadline)
+            .map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Exact heap bytes retained by this base index's compact `u32` tables.
+    #[must_use]
+    pub const fn heap_bytes(&self) -> usize {
+        self.inner.heap_bytes()
+    }
+
+    /// Number of indexed anchor entries stored for this base.
+    #[must_use]
+    pub const fn entry_count(&self) -> usize {
+        self.inner.entry_count()
+    }
+
+    /// Winnowing window width `w` in bytes when built for
+    /// [`DeltaSearch::WinnowedBlocks`]; `None` for uniform-stride indexes.
+    #[must_use]
+    pub const fn winnow_window(&self) -> Option<usize> {
+        self.inner.winnow_window()
     }
 }
 
@@ -2824,13 +2972,9 @@ pub fn encode_delta_program(
     )
 }
 
-/// Bounded hashed index over one candidate delta base.
-///
-/// Encoder-local planning state, never storage.  Blocks are indexed at a
-/// uniform stride so a base larger than the entry ceiling stays wholly
-/// reachable instead of having its tail silently dropped.
+/// Bounded uniform-stride hashed block index over one candidate delta base.
 #[derive(Clone, Debug)]
-struct BaseDeltaIndex {
+struct UniformDeltaIndex {
     /// Bucket heads, indexed by fingerprint; [`Self::NONE`] when empty.
     heads: Vec<u32>,
     /// Next candidate in the same bucket, parallel to `offsets`.
@@ -2838,20 +2982,19 @@ struct BaseDeltaIndex {
     /// Indexed base offsets, ascending.
     offsets: Vec<u32>,
     /// Each indexed block's full fingerprint, parallel to `offsets`.
-    ///
-    /// A match of [`DELTA_INDEX_BLOCK_BYTES`] or more means the two blocks are
-    /// byte-identical, so their fingerprints are equal. A candidate whose
-    /// fingerprint differs can therefore never qualify, and skipping its byte
-    /// comparison changes no result while sparing a random read of the base.
     fingerprints: Vec<u32>,
     /// `heads.len() - 1`; `heads.len()` is always a power of two.
     mask: u32,
 }
 
-impl BaseDeltaIndex {
+impl UniformDeltaIndex {
     const NONE: u32 = u32::MAX;
 
-    /// Indexes `base`, or returns `None` when it is too short to match against.
+    const fn heap_bytes(&self) -> usize {
+        (self.heads.len() + self.chain.len() + self.offsets.len() + self.fingerprints.len())
+            * std::mem::size_of::<u32>()
+    }
+
     fn build(
         base: &[u8],
         limits: &PackLimits,
@@ -2936,6 +3079,72 @@ impl BaseDeltaIndex {
             mask,
         }))
     }
+}
+
+/// Bounded hashed index over one candidate delta base.
+///
+/// Encoder-local planning state, never storage. Supports both historical
+/// uniform-stride indexing ([`DeltaSearch::IndexedBlocks`]) and shift-invariant
+/// Robust Winnowing ([`DeltaSearch::WinnowedBlocks`]).
+#[derive(Clone, Debug)]
+enum BaseDeltaIndex {
+    Uniform(UniformDeltaIndex),
+    Winnowed(winnow::WinnowIndex),
+}
+
+impl BaseDeltaIndex {
+    const NONE: u32 = UniformDeltaIndex::NONE;
+
+    /// Indexes `base` with uniform stride, or returns `None` when too short.
+    fn build(
+        base: &[u8],
+        limits: &PackLimits,
+        deadline: &mut impl Deadline,
+    ) -> Result<Option<Self>, PackWriteError> {
+        UniformDeltaIndex::build(base, limits, deadline).map(|opt| opt.map(Self::Uniform))
+    }
+
+    fn build_for_search(
+        base: &[u8],
+        search: DeltaSearch,
+        limits: &PackLimits,
+        deadline: &mut impl Deadline,
+    ) -> Result<Option<Self>, PackWriteError> {
+        match search {
+            DeltaSearch::PrefixSuffix => Ok(None),
+            DeltaSearch::IndexedBlocks => Self::build(base, limits, deadline),
+            DeltaSearch::WinnowedBlocks => winnow::WinnowIndex::build(base, limits, deadline)
+                .map(|opt| opt.map(Self::Winnowed)),
+        }
+    }
+
+    const fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(index) => index.heap_bytes(),
+            Self::Winnowed(index) => index.heap_bytes(),
+        }
+    }
+
+    const fn entry_count(&self) -> usize {
+        match self {
+            Self::Uniform(index) => index.offsets.len(),
+            Self::Winnowed(index) => index.entry_count(),
+        }
+    }
+
+    const fn winnow_window(&self) -> Option<usize> {
+        match self {
+            Self::Uniform(_) => None,
+            Self::Winnowed(index) => Some(index.window_bytes()),
+        }
+    }
+
+    const fn uniform_fingerprints(&self) -> &[u32] {
+        match self {
+            Self::Uniform(index) => index.fingerprints.as_slice(),
+            Self::Winnowed(_) => &[],
+        }
+    }
 
     /// Longest indexed run of `base` matching `target` at `position`.
     ///
@@ -2949,7 +3158,10 @@ impl BaseDeltaIndex {
         position: usize,
         fingerprint: u32,
     ) -> Option<(usize, usize)> {
-        let mut candidate = self.heads[(fingerprint & self.mask) as usize];
+        let Self::Uniform(index) = self else {
+            return None;
+        };
+        let mut candidate = index.heads[(fingerprint & index.mask) as usize];
         let mut examined = 0_usize;
         let mut best: Option<(usize, usize)> = None;
         while candidate != Self::NONE && examined < DELTA_MAX_MATCH_CHAIN {
@@ -2957,11 +3169,11 @@ impl BaseDeltaIndex {
             // or not, so the set examined is exactly the unfiltered walk's.
             examined += 1;
             let slot = candidate as usize;
-            if self.fingerprints[slot] != fingerprint {
-                candidate = self.chain[slot];
+            if index.fingerprints[slot] != fingerprint {
+                candidate = index.chain[slot];
                 continue;
             }
-            let offset = self.offsets[slot] as usize;
+            let offset = index.offsets[slot] as usize;
             let length = common_prefix(&base[offset..], &target[position..]);
             if length >= DELTA_INDEX_BLOCK_BYTES
                 && best.is_none_or(|(best_offset, best_length)| {
@@ -2970,7 +3182,7 @@ impl BaseDeltaIndex {
             {
                 best = Some((offset, length));
             }
-            candidate = self.chain[slot];
+            candidate = index.chain[slot];
         }
         best
     }
@@ -2985,20 +3197,25 @@ impl BaseDeltaIndex {
     /// is a shifted copy of its base a match runs to the end of the object, and
     /// measuring it made every probe cost a full scan.
     fn has_block(&self, base: &[u8], window: &[u8], fingerprint: u32) -> bool {
-        let mut candidate = self.heads[(fingerprint & self.mask) as usize];
-        let mut examined = 0_usize;
-        while candidate != Self::NONE && examined < DELTA_MAX_MATCH_CHAIN {
-            examined += 1;
-            let slot = candidate as usize;
-            if self.fingerprints[slot] == fingerprint {
-                let offset = self.offsets[slot] as usize;
-                if base[offset..offset + DELTA_INDEX_BLOCK_BYTES] == *window {
-                    return true;
+        match self {
+            Self::Winnowed(index) => index.has_block(base, window, fingerprint),
+            Self::Uniform(index) => {
+                let mut candidate = index.heads[(fingerprint & index.mask) as usize];
+                let mut examined = 0_usize;
+                while candidate != Self::NONE && examined < DELTA_MAX_MATCH_CHAIN {
+                    examined += 1;
+                    let slot = candidate as usize;
+                    if index.fingerprints[slot] == fingerprint {
+                        let offset = index.offsets[slot] as usize;
+                        if base[offset..offset + DELTA_INDEX_BLOCK_BYTES] == *window {
+                            return true;
+                        }
+                    }
+                    candidate = index.chain[slot];
                 }
+                false
             }
-            candidate = self.chain[slot];
         }
-        false
     }
 }
 
@@ -3039,7 +3256,7 @@ impl LivePositions {
             return Ok(None);
         };
         let entries = indexes.iter().fold(0_usize, |total, index| {
-            total.saturating_add(index.fingerprints.len())
+            total.saturating_add(index.uniform_fingerprints().len())
         });
         let bits = entries
             .saturating_mul(LIVE_FILTER_BITS_PER_ENTRY)
@@ -3056,7 +3273,7 @@ impl LivePositions {
         let mask = bits - 1;
         for index in indexes {
             checkpoint(deadline)?;
-            for &fingerprint in &index.fingerprints {
+            for &fingerprint in index.uniform_fingerprints() {
                 let bit = fingerprint as usize & mask;
                 filter[bit / 64] |= 1 << (bit % 64);
             }
@@ -3846,10 +4063,14 @@ mod tests {
                     }
                     let index = match profile.delta_search {
                         DeltaSearch::PrefixSuffix => None,
-                        DeltaSearch::IndexedBlocks => {
+                        DeltaSearch::IndexedBlocks | DeltaSearch::WinnowedBlocks => {
                             if !indexes.iter().any(|(cached, _)| *cached == base_index) {
-                                let built =
-                                    BaseDeltaIndex::build(&base.object.body, limits, deadline)?;
+                                let built = BaseDeltaIndex::build_for_search(
+                                    &base.object.body,
+                                    profile.delta_search,
+                                    limits,
+                                    deadline,
+                                )?;
                                 while indexes.len() >= profile.delta_window.max(1) {
                                     indexes.pop_front();
                                 }
@@ -3919,12 +4140,24 @@ mod tests {
         ) -> Result<Option<Vec<u8>>, PackWriteError> {
             let prefix_suffix = prefix_suffix::scalar_program(base, target)?;
             let chosen = match (search, index) {
-                (DeltaSearch::IndexedBlocks, Some(index)) => {
+                (DeltaSearch::IndexedBlocks, Some(index @ BaseDeltaIndex::Uniform(_))) => {
                     let indexed = make_indexed_delta_program(index, base, target, deadline)?;
                     if indexed.len() < prefix_suffix.len() {
                         indexed
                     } else {
                         prefix_suffix
+                    }
+                }
+                (DeltaSearch::WinnowedBlocks, Some(BaseDeltaIndex::Winnowed(winnowed))) => {
+                    match winnow::scan_winnowed_delta_program(
+                        winnowed,
+                        base,
+                        target,
+                        prefix_suffix.len(),
+                        deadline,
+                    )? {
+                        Some(program) => program,
+                        None => prefix_suffix,
                     }
                 }
                 _ => prefix_suffix,
@@ -3944,13 +4177,16 @@ mod tests {
                 position: usize,
                 fingerprint: u32,
             ) -> Option<(usize, usize)> {
-                let mut candidate = self.heads[(fingerprint & self.mask) as usize];
+                let Self::Uniform(index) = self else {
+                    return None;
+                };
+                let mut candidate = index.heads[(fingerprint & index.mask) as usize];
                 let mut examined = 0_usize;
                 let mut best: Option<(usize, usize)> = None;
                 while candidate != Self::NONE && examined < DELTA_MAX_MATCH_CHAIN {
                     examined += 1;
                     let slot = candidate as usize;
-                    let offset = self.offsets[slot] as usize;
+                    let offset = index.offsets[slot] as usize;
                     let length = prefix_suffix::scalar_prefix(&base[offset..], &target[position..]);
                     if length >= DELTA_INDEX_BLOCK_BYTES
                         && best.is_none_or(|(best_offset, best_length)| {
@@ -3959,7 +4195,7 @@ mod tests {
                     {
                         best = Some((offset, length));
                     }
-                    candidate = self.chain[slot];
+                    candidate = index.chain[slot];
                 }
                 best
             }
