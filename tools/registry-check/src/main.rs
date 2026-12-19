@@ -2145,13 +2145,45 @@ fn check_compatibility_ledger(root: &Path, report: &mut Report) {
             }
         }
 
-        if suites != "none" {
-            for suite in suites.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                if !root.join(suite).is_file() {
-                    report.error(format!(
-                        "compatibility ledger row `{id}` at {display}:{line_no} references non-existent producer suite `{suite}`"
-                    ));
-                }
+        if suites == "none" {
+            if binding != "none" {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} declares executable evidence without a producer"
+                ));
+            }
+            continue;
+        }
+        let mut seen_suites = BTreeSet::new();
+        for suite in suites.split(';').map(str::trim) {
+            let path = Path::new(suite);
+            if !suite.starts_with("scripts/e2e/suites/")
+                || !suite.ends_with(".sh")
+                || suite.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || suite.contains('\\')
+                || !seen_suites.insert(suite)
+            {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} has invalid producer suite `{suite}`"
+                ));
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(root.join(path)) else {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} references non-existent producer suite `{suite}`"
+                ));
+                continue;
+            };
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = true;
+            if !metadata.is_file() || !executable {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} references non-executable producer suite `{suite}`"
+                ));
             }
         }
     }
@@ -11928,6 +11960,16 @@ impl CanonicalBody for EvidenceRecordBody {
             "#!/usr/bin/env bash\nfge_kind e2e-binary\n",
         )
         .expect("write fixture suite");
+        #[cfg(unix)]
+        let producer = workspace
+            .root
+            .join("scripts/e2e/suites/transport/smart_http_smoke.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&producer, fs::Permissions::from_mode(0o755))
+                .expect("make fixture producer executable");
+        }
         fs::write(
             workspace.root.join("docs/GIT_COMPATIBILITY_MATRIX.md"),
             "## Git transport, object, and repository semantics\n\n\
@@ -11963,6 +12005,39 @@ impl CanonicalBody for EvidenceRecordBody {
             "clean fixture compatibility ledger must pass: {:?}",
             clean_report.errors
         );
+
+        let registry = workspace.root.join("registries/compatibility_ledger.tsv");
+        let suite = "scripts/e2e/suites/transport/smart_http_smoke.sh";
+        for (bad, expected) in [
+            ("none", "declares executable evidence without a producer"),
+            (
+                "scripts/e2e/suites/transport/missing.sh",
+                "non-existent producer suite",
+            ),
+            (
+                "scripts/e2e/suites/../transport/smart_http_smoke.sh",
+                "invalid producer suite",
+            ),
+            (
+                "scripts/e2e/suites/transport/smart_http_smoke.sh;",
+                "invalid producer suite",
+            ),
+        ] {
+            fs::write(&registry, clean_tsv.replacen(suite, bad, 1)).unwrap();
+            let mut report = Report::new();
+            check_compatibility_ledger(&workspace.root, &mut report);
+            assert_error(&report, expected);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&registry, clean_tsv).unwrap();
+            fs::set_permissions(&producer, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut report = Report::new();
+            check_compatibility_ledger(&workspace.root, &mut report);
+            assert_error(&report, "non-executable producer suite");
+            fs::set_permissions(&producer, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         // Planted negative: drop GCM-004, add orphan GCM-099, promote planned GCM-002 to single-node, reference missing suite.
         let defective = clean_tsv
