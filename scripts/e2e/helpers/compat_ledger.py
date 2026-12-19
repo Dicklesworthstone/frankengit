@@ -992,6 +992,8 @@ def run_live_suite_to_ndjson(
     env = {k: v for k, v in env_base.items() if not k.startswith("FGE_")}
     env["FG_BIN"] = str(fg_bin)
     env["FGE_RUN_DIR"] = str(artifact_dir)
+    # This campaign evaluates only single-node. Preserve the separate Cargo profile.
+    env["FGE_RELEASE_PROFILE"] = "single-node"
     env["FGE_QUIET"] = "1"
     if oracle_root is not None:
         env["FGIT_ORACLE_ROOT"] = str(oracle_root)

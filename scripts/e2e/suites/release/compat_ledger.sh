@@ -100,6 +100,51 @@ fge_context generated_partial_digest "${PARTIAL_DIGEST}"
 fge_context generated_clean_digest "${CLEAN_DIGEST}"
 fge_context generated_regressed_digest "${REGRESSED_DIGEST}"
 
+# Exercise the compiled evaluator on the unchanged logs from the live
+# campaign. The full registry stays pinned even for the seeded regression.
+# Neither partial selection can legitimately emit release claims.
+candidate=$(fge__git_revision "$REPO_ROOT")
+fge_assert_eq FG-090-NATIVE-BINARY "$FG_SHA" "$(fge_digest_file "$FG_BIN")" \
+  'the native ledger uses the same binary as the producer campaign'
+for selection in partial regressed; do
+  input="$WORK/native-$selection"
+  mkdir "$input"
+  for suite in node_first_clone node_first_push node_sha256_repo_roundtrip node_tag_lifecycle transport_smart_http_smoke; do
+    slug=scripts_e2e_suites_$suite
+    if [[ $selection == regressed && $suite == node_tag_lifecycle ]]; then
+      slug=seeded_tag_regression
+    fi
+    cp "$WORK/campaign/producers/$slug/e2e.ndjson" "$input/$suite.ndjson"
+  done
+  native_args=(--profile single-node --revision "$candidate" --receipts "$input"
+    --registry "$REPO_ROOT/registries/compatibility_ledger.tsv" --out "$WORK/ledger-$selection")
+  for operation in generate verify; do
+    code=0
+    fge_capture "native-$selection-$operation" "$FG_BIN" compat-ledger "$operation" "${native_args[@]}" || code=$?
+    fge_assert_exit "FG-090-$selection-$operation" 1 "$code" \
+      "native $operation must report blocked rows for the $selection selection"
+    fge_assert_contains "FG-090-$selection-$operation-reason" "$FGE_LAST_STDOUT" '"release_gate_blocked"' \
+      'a launch failure or a mismatched projection cannot stand in for a blocked release'
+  done
+done
+native_rc=0
+fge_capture native-rows python3 -B - "$WORK" "$candidate" <<'PY' || native_rc=$?
+import json, pathlib, sys
+work, revision = pathlib.Path(sys.argv[1]), sys.argv[2]
+for label, tag_status in (("partial", "partial"), ("regressed", "missing")):
+    report = json.loads((work / ("ledger-" + label) / "claims.json").read_bytes())
+    rows = {r["id"]: r for r in report["rows"]}
+    if not (len(rows) == len(report["rows"]) == 57 and report["revision"] == revision
+            and report["profile"] == "single-node" and report["blocked"] is True
+            and report["claims"] == [] and rows["GCM-026"]["status"] == tag_status
+            and rows["GCM-026"]["blocking"] and rows["GCM-009"]["status"] == "partial"
+            and rows["GCM-008"]["status"] == "partial" and not rows["GCM-007"]["blocking"]):
+        raise SystemExit(f"unexpected native receipt for {label}")
+    print(label, report["generated_digest"], rows["GCM-026"])
+PY
+fge_assert_exit FG-090-NATIVE-ROWS 0 "$native_rc" \
+  'the seeded tag failure demotes GCM-026 without changing either object-format control'
+
 fge_phase assert
 fge_assert_eq FG-090-ROW-SET-57 '57' "${ROW_COUNT}" \
   'exact 57-row set equality across docs/GIT_COMPATIBILITY_MATRIX.md, registries/compatibility_ledger.tsv, and fgit-evidence'

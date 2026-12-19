@@ -213,6 +213,7 @@
 #   FGE_ARTIFACT_ROOT  default: <repo>/target/e2e-artifacts
 #   FGE_RUN_DIR        exact artifact dir for this run (overrides the derived one)
 #   FGE_PROFILE        cargo profile label recorded in env.profile (default "debug")
+#   FGE_RELEASE_PROFILE optional campaign binding recorded in fields.release_profile
 #   FGE_FEATURES       feature list recorded in env.features
 #   FGE_TARGET         target triple recorded in env.target
 #   FGE_KEEP_LOCALE=1  do not normalise LC_ALL=C for the run
@@ -1676,6 +1677,9 @@ fge_init() {
     FGE_TICK_KIND=sleep
   fi
 
+  if [[ -n ${FGE_RELEASE_PROFILE:-} ]]; then
+    fge_context release_profile "$FGE_RELEASE_PROFILE"
+  fi
   if [[ -n ${FGE_ORACLE_SHA256:-} && -f /run/fgit-oracle/receipt.tsv ]]; then
     fge_context git_oracle_sha256 "$FGE_ORACLE_SHA256"
     if [[ -x ${FG_BIN:-} ]]; then

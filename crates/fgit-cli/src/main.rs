@@ -10,6 +10,7 @@ mod branches;
 mod bundle;
 mod checkpoint;
 mod commit_replay;
+mod compat_ledger;
 mod discussions;
 mod estimate_command;
 mod events;
@@ -904,6 +905,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("fg: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "compat-ledger")
+    {
+        return match compat_ledger::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("fg: compat_ledger_refused: {error}");
                 ExitCode::from(2)
             }
         };
