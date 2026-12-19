@@ -185,6 +185,32 @@ const MAX_DISCUSSION_REPLY = 48 * 1024 * 1024;
 const MAX_DISCUSSION_ROWS = 100;
 const MAX_PAGES_BETWEEN_PROBES = 64;
 
+// One controller per walk. A refusal changes only the row count, never
+// the cursor. Count progress only after validating a nonterminal reply.
+class PageGrowth {
+  private fullPages = 0;
+  private growAfter = 1;
+  private probing = false;
+
+  constructor(private readonly ceiling: number) {
+    if (!Number.isSafeInteger(ceiling) || ceiling < 1) throw new ForgePageError("invalid browse page size");
+  }
+
+  refused() {
+    if (this.probing) this.growAfter = Math.min(MAX_PAGES_BETWEEN_PROBES, this.growAfter * 2);
+    this.probing = false;
+    this.fullPages = 0;
+  }
+
+  next(count: number, canGrow: boolean, remaining = Infinity) {
+    if (this.probing) this.growAfter = 1;
+    this.fullPages = canGrow ? this.fullPages + 1 : 0;
+    const larger = Math.min(this.ceiling, count * 2);
+    this.probing = larger > count && this.fullPages >= this.growAfter && remaining >= larger;
+    return this.probing ? larger : count;
+  }
+}
+
 async function numberedPages<T>(
   forge: Forge,
   path: string,
@@ -194,16 +220,9 @@ async function numberedPages<T>(
 ) {
   const query = new URLSearchParams({ expected_head: head });
   let limit = MAX_DISCUSSION_ROWS;
+  const growth = new PageGrowth(limit);
   let after = 0;
-  let fullPages = 0;
-  let growAfter = 1;
-  let remaining: number | undefined;
   for (;;) {
-    // A large record can force a one-row page. Probe only after validated
-    // progress, and space out failed probes under a sustained size limit.
-    const larger = Math.min(MAX_DISCUSSION_ROWS, limit * 2);
-    const growing = larger > limit && fullPages >= growAfter && (remaining === undefined || remaining >= larger);
-    if (growing) limit = larger;
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const { response: r, body } = await readJsonText(forge, `${path}?${query}`, MAX_DISCUSSION_REPLY);
@@ -211,8 +230,7 @@ async function numberedPages<T>(
       const error = new ForgeHttpError(path, r.status, body);
       // Retry a bounded JSON reply at the same head and cursor with fewer rows.
       if (r.status === 413 && error.code === "resource_limit" && limit > 1) {
-        if (growing) growAfter = Math.min(MAX_PAGES_BETWEEN_PROBES, growAfter * 2);
-        fullPages = 0;
+        growth.refused();
         limit = Math.floor(limit / 2);
         continue;
       }
@@ -230,9 +248,7 @@ async function numberedPages<T>(
     if (next === null) return;
     after = next;
     // Only a verified, contiguous history can tell us how many rows remain.
-    remaining = history ? history.lastVersion - after : undefined;
-    if (growing) growAfter = 1;
-    fullPages++;
+    limit = growth.next(limit, true, history ? history.lastVersion - after : undefined);
   }
 }
 
@@ -1312,8 +1328,8 @@ const MAX_FORM_BYTES = 256 * 1024;
 const MAX_BROWSE_REPLY = 16 * 1024 * 1024;
 
 // Only the item count changes on a retry. Keep the cursor and all selection fields pinned.
-async function browsePage<T>(count: number, read: (count: number) => Promise<T>) {
-  if (!Number.isSafeInteger(count) || count < 1) throw new ForgePageError("invalid browse page size");
+async function browsePage<T>(count: number, read: (count: number) => Promise<T>, growth?: PageGrowth) {
+  let divisor = 2;
   for (;;) {
     try {
       return { page: await read(count), count };
@@ -1321,7 +1337,13 @@ async function browsePage<T>(count: number, read: (count: number) => Promise<T>)
       if (!(error instanceof ForgeHttpError) || error.status !== 413 || count <= 1) throw error;
       const metadata = error.path === "/api/v1/source/commit-range" && error.code === "commit_metadata_bytes_limit_exceeded";
       if (error.code !== "resource_limit" && !metadata) throw error;
-      count = Math.floor(count / 2);
+      count = Math.max(1, Math.floor(count / divisor));
+      // Repeatedly serializing a large prefix can cost more than reading
+      // the whole tail. Cut faster only on walks that can grow back.
+      if (growth) {
+        growth.refused();
+        divisor *= 2;
+      }
     }
   }
 }
@@ -1681,6 +1703,7 @@ export async function wholeTree(
   let afterPathHex: string | undefined;
   let previous: Buffer | undefined;
   let limit = params.limit ?? 2000;
+  const growth = new PageGrowth(limit);
   for (;;) {
     const { page, count } = await browsePage(limit, n => postFormJson<BrowseRead & {
       commit: string;
@@ -1696,18 +1719,19 @@ export async function wholeTree(
       after_path_hex: afterPathHex,
       limit: String(n),
       include_blob_sizes: "true",
-    }, MAX_BROWSE_REPLY));
-    limit = count;
+    }, MAX_BROWSE_REPLY), growth);
     selection = browseSelection(page, "source_whole_tree", params, selection);
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
     if (page.commit !== (params.atCommit ?? sourceRefTip)) throw new ForgePageError("mismatched tree commit");
     rootTree ??= page.root_tree;
     if (page.root_tree !== rootTree || !validOid(params.format, rootTree)) throw new ForgePageError("mismatched root tree");
-    if (!Array.isArray(page.entries) || page.entries.length > limit) throw new ForgePageError("invalid tree page count");
+    if (!Array.isArray(page.entries) || page.entries.length > count) throw new ForgePageError("invalid tree page count");
     if (afterPathHex && !page.entries.length) throw new ForgePageError("empty tree continuation");
+    let pathBytes = 0;
     for (const e of page.entries) {
       const { path, key } = browsePath(e?.path_hex, previous);
+      pathBytes += e.path_hex.length;
       if (params.pathMode !== "lossless" && hasBytePath(path)) throw new ForgePageError("unsupported non-UTF-8 tree path");
       previous = key;
       const type: TreeEntry["type"] = e.kind === "directory" ? "tree" : e.kind === "gitlink" ? "commit" : "blob";
@@ -1728,6 +1752,7 @@ export async function wholeTree(
       throw new ForgePageError("invalid tree path continuation");
     }
     afterPathHex = page.next_after_path_hex;
+    limit = growth.next(count, page.entries.length === count && pathBytes < MAX_BROWSE_REPLY / 2);
   }
   return { selection, snapshotToken, sourceRefTip, rootTree, entries };
 }
@@ -1939,6 +1964,9 @@ export async function commitRange(
   },
 ): Promise<{ snapshotToken: string; sourceRefTip: string; commits: Commit[] }> {
   const commits: Commit[] = [];
+  if (params.maxTotal !== undefined && (!Number.isSafeInteger(params.maxTotal) || params.maxTotal < 1)) {
+    throw new ForgePageError("invalid history bound");
+  }
   if (params.startCommit !== undefined && (!params.expectedHead || !params.expectedRefTip ||
       !validOid(params.format, params.startCommit))) throw new ForgePageError("invalid or unpinned history start");
   let selection = params.selection;
@@ -1948,8 +1976,9 @@ export async function commitRange(
   let cursor: string | undefined;
   const cursors = new Set<string>();
   // Short merged branches often rejoin already fetched history within a few commits.
-  // Start small there, grow on full pages and respect any reduction after a refusal.
-  let ceiling = params.limit ?? 500;
+  // Start small there, then grow on verified full pages that have room.
+  const ceiling = params.limit ?? 500;
+  const growth = new PageGrowth(ceiling);
   let pageLimit = params.startCommit ? Math.min(16, ceiling) : ceiling;
   for (;;) {
     const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
@@ -1971,8 +2000,10 @@ export async function commitRange(
       cursor,
       stop_commit: params.stopCommit,
       limit: String(n),
-    }, MAX_BROWSE_REPLY));
-    if (count < remaining) ceiling = count;
+      // Each raw byte needs two hex digits. Refuse an impossible reply
+      // during the native walk, before constructing its JSON body.
+      max_metadata_bytes: String(MAX_BROWSE_REPLY / 2),
+    }, MAX_BROWSE_REPLY), growth);
     selection = browseSelection(page, "source_commit_range", params, selection);
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
@@ -1982,11 +2013,13 @@ export async function commitRange(
     }
     if (!Array.isArray(page.commits) || page.commits.length > count) throw new ForgePageError("commit range exceeded requested count");
     let joined = false;
+    let bodyBytes = 0;
     for (const row of page.commits) {
       if (!expected || row.object_id !== expected || row.object_id === params.stopCommit) {
         throw new ForgePageError("mismatched first-parent history");
       }
       const body = hexToBytes(row.body_hex);
+      bodyBytes += row.body_hex.length;
       verifyObject(params.format, "commit", expected, body);
       const commit = parseCommitBody(expected, body);
       if (!validOid(params.format, commit.tree) || row.tree_id !== commit.tree ||
@@ -2011,7 +2044,10 @@ export async function commitRange(
     if (!page.commits.length) throw new ForgePageError("commit continuation made no progress");
     cursor = continuation(page.next_cursor, cursors);
     if (joined || (expected && params.stopWhenKnown?.has(expected))) break;
-    pageLimit = page.commits.length === count ? Math.min(count * 2, ceiling) : count;
+    // A short side branch can rejoin known history on its next read.
+    // Keep the reduced size for that read, then resume normal growth.
+    const reducedBranch = params.stopWhenKnown !== undefined && count < remaining;
+    pageLimit = growth.next(count, !reducedBranch && page.commits.length === count && bodyBytes < MAX_BROWSE_REPLY / 2);
   }
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, commits };
 }

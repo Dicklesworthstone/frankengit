@@ -783,6 +783,20 @@ For example, opening issue `#17` can turn plain text in an old commit
 message into a link. Following the commit from an older history page
 now checks the same repository snapshot as following the issue itself.
 
+### Reading past a large commit message
+
+Imagine two commits with large generated change logs followed by years
+of short messages. A single reply might hold only the newest commit.
+The generator retries the same position with fewer commits, verifies the
+returned Git objects and follows the first parent. When short messages
+resume, it can fetch many of them in one request again.
+
+The [browse reader](web/README.md#recovering-the-page-size-after-a-large-reply)
+keeps the snapshot and ref tip fixed while changing the amount of work
+per request. You still see the same newest-first history. If the forge
+moves to another snapshot during the walk, generation stops and the
+previous publication stays selected.
+
 ### Reading a tag without guessing what it names
 
 Suppose a release has a tag on the release commit and a separate tag on

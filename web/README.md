@@ -154,6 +154,33 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Recovering the page size after a large reply
+
+The [generator's source reader](src/viewer/forge.ts) walks the whole tree
+in path order and the commit history in first-parent order. A size refusal
+can mean that just one section has unusually long paths or messages.
+The reader keeps the same cursor and requests fewer rows. Consecutive
+refusals at that cursor divide the requested count by two, then four,
+then eight and so on, down to one. A refusal at one row stops the run.
+
+Commit bodies arrive as hex. Each original byte takes two characters, so
+the reader asks the forge to stop collecting raw commit bodies at half
+the [reply byte limit](../docs/HTTP_SOURCE_API.md#errors-ownership-and-resource-bounds).
+This lets the forge reject a batch that could never fit before it encodes
+the bodies. The rest of the JSON still counts toward the reply limit.
+
+After a full, validated page the reader can double the count, up to the
+original limit. It holds the count when the hex paths or commit bodies
+alone fill at least half the reply budget. A walk looking for a known
+ancestor also keeps a reduced count for the next read in case the
+branch rejoins known history there. If larger requests keep failing,
+the reader waits progressively more full pages between attempts.
+
+The cursor always comes from a checked response. For history the next
+commit must be the first parent of the last one returned. For a tree
+the cursor must name the last path returned. A change of source head
+or an inconsistent continuation stops publication.
+
 ### Retrying a discussion page
 
 The generator reads issues, pull requests and milestones in number order. It starts each list or history at a limit of 100. The size of a request can change independently of the point where reading resumes.

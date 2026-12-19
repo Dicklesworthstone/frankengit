@@ -2050,6 +2050,92 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  for (const tree of [false, true]) {
+    test(`${tree ? "whole-tree" : "commit-range"} recovers after large rows and spaces out rejected growth attempts`, async () => {
+      const head = "alg:1:" + "a".repeat(64);
+      const rows: { object_id: string; tree_id: string; parents: string[]; body_hex: string }[] = [];
+      let tip = "";
+      for (let i = 0; i < 130; i++) {
+        const body = `tree ${A}\n${tip ? `parent ${tip}\n` : ""}\nstep ${i}\n`;
+        const oid = fixtureOid("commit", bytes(body));
+        rows.push({ object_id: oid, tree_id: A, parents: tip ? [tip] : [], body_hex: strToHex(body) });
+        tip = oid;
+      }
+      rows.reverse();
+      const ids = rows.map(row => row.object_id);
+      const paths = rows.map((_, i) => `p${String(i).padStart(3, "0")}`);
+      const params = { ref: "refs/heads/main", format: "sha1", expectedHead: head, expectedRefTip: tip, limit: 32 } as const;
+      const attempts: [number, number][] = [];
+      const budgets = new Set<string | null>();
+      let fault = "";
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const form = new URLSearchParams(await req.text());
+        const cursor = form.get(tree ? "after_path_hex" : "cursor");
+        budgets.add(form.get("max_metadata_bytes"));
+        const start = !cursor ? 0 : tree ? paths.findIndex(path => strToHex(path) === cursor) + 1 : ids.indexOf(cursor);
+        const limit = Number(form.get("limit"));
+        attempts.push([start, limit]);
+        if (attempts.length > 160 || (cursor && start <= 0) || limit < 1 || limit > params.limit ||
+            form.get("expected_head") !== head || form.get("expected_ref_tip") !== tip ||
+            form.get("ref_hex") !== strToHex(params.ref) || req.headers.has("authorization")) {
+          return new Response(null, { status: 400 });
+        }
+        if (limit > 1 && (!start || fault === "persistent")) {
+          return Response.json({ code: tree ? "resource_limit" : "commit_metadata_bytes_limit_exceeded" }, { status: 413 });
+        }
+        const moved = fault === "moved" && start > 0 && limit > 1;
+        const base = { ...browseHeaders(tree ? "source_whole_tree" : "source_commit_range"),
+          snapshot_token: moved ? "other" : head, source_ref_tip: tip };
+        const end = start + limit;
+        if (tree) return Response.json({ ...base, root_tree: A, commit: tip,
+          entries: paths.slice(start, end).map(path => ({
+            path_hex: strToHex(path), mode: "100644", kind: "file", object_id: B, size: 1,
+          })),
+          next_after_path_hex: end < paths.length ? strToHex(paths[end - 1]!) : null });
+        return Response.json({ ...base, start_commit: ids[start], stop_commit: null, commits: rows.slice(start, end),
+          next_commit: ids[end] ?? null, next_cursor: ids[end] ?? null, root_reached: end >= ids.length, stop_reached: false });
+      } });
+      const forge = { url: server.url.origin, token: "" };
+      const read = async () => tree
+        ? (await wholeTree(forge, params)).entries.map(e => e.path)
+        : (await commitRange(forge, params)).commits.map(c => c.oid);
+      try {
+        expect(await read()).toEqual(tree ? paths : ids);
+        expect(attempts.filter(([at]) => at)).toEqual([
+          [1, 2], [3, 4], [7, 8], [15, 16], [31, 32], [63, 32], [95, 32], [127, 32],
+        ]);
+        expect(attempts.filter(([at]) => !at).map(([, limit]) => limit)).toEqual([32, 16, 4, 1]);
+        if (!tree) {
+          attempts.length = 0;
+          const limited = await commitRange(forge, { ...params, maxTotal: 10 });
+          expect(limited.commits.map(c => c.oid)).toEqual(ids.slice(0, 10));
+          expect(attempts.every(([at, n]) => at + n <= 10)).toBe(true);
+        }
+        attempts.length = 0;
+        fault = "moved";
+        await expect(read()).rejects.toThrow(/snapshot/);
+        expect(attempts.at(-1)).toEqual([1, 2]);
+        attempts.length = 0;
+        fault = "persistent";
+        expect(await read()).toEqual(tree ? paths : ids);
+        expect(attempts.filter(([at, n]) => at > 0 && n > 1).map(([at]) => at)).toEqual([1, 3, 7, 15, 31, 63, 127]);
+        expect([...budgets]).toEqual([tree ? null : String(8 * 1024 * 1024)]);
+      } finally {
+        server.stop(true);
+      }
+    });
+  }
+
+  test("an invalid walk size cannot manufacture an empty history with no snapshot", async () => {
+    const forge = { url: "", token: "" };
+    const params = { ref: "refs/heads/main", format: "sha1" } as const;
+    for (const n of [0, -1, 0.5, Number.NaN, Infinity]) {
+      await expect(wholeTree(forge, { ...params, limit: n })).rejects.toThrow(/invalid browse page size/);
+      await expect(commitRange(forge, { ...params, limit: n })).rejects.toThrow(/invalid browse page size/);
+      await expect(commitRange(forge, { ...params, maxTotal: n })).rejects.toThrow(/invalid history bound/);
+    }
+  });
+
   test("browse pages retry only the refused window and keep the selected tree and first-parent cursor", async () => {
     const head = "alg:1:" + "a".repeat(64);
     const body = (parent?: string) => `tree ${A}\n${parent ? `parent ${parent}\n` : ""}\nexample\n`;
