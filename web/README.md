@@ -154,6 +154,32 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Paging through branches and tags
+
+Open `/forge/demo/branches/?page=2` or `/forge/demo/tags/?page=2` for
+entries 101 through 200 of the current publication. Use the pager to
+keep the source check as you move between pages. A stale selection
+returns HTTP 409 with a link back to the first page of the same list.
+An invalid, repeated or out-of-range page number returns HTTP 404.
+
+Deploy the Worker before regenerating the repository. The first page
+keeps the original `branches` or `tags` key. The Worker reads subsequent
+pages only from the published frame's directory. If 101 branches shrink
+to 100, an old `branches/2` payload can still exist in storage but the
+new directory no longer selects it.
+
+The generator reports how many ref pages it rendered. Even when that
+count is zero, it checked the advertised names and native inventory and
+inspected the tags. It sorts each list once and resolves tagged paths
+with at most one walk of the default tree. Reuse depends on the rows,
+default badge, destinations, total count and page position. The Worker
+adds the current source check to links when serving a reused page.
+
+Many names can point to the same commit. To limit repeated text, each
+row shows the subject and committer name up to 512 UTF-16 code units
+each. Longer fields are omitted in full and marked on the row. Follow
+the commit link to read them.
+
 ### Recovering the page size after a large reply
 
 The [generator's source reader](src/viewer/forge.ts) walks the whole tree

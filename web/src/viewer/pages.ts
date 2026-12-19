@@ -170,10 +170,11 @@ function lastChange(r: Repo, path: string) {
   return r.commits.get(r.last.get(path) ?? r.tip.oid) ?? r.tip;
 }
 
+const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+
 /** The key names the page (including any filter and page number).
  * Include the inputs that can change the fragment behind that key. */
 export function pageSources(r: Repo) {
-  const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // A sibling outside a cached subtree can move any ancestor onto another
   // page. Keep legacy cache keys when every breadcrumb still uses page one.
   function breadcrumbPages(path: string) {
@@ -893,29 +894,58 @@ function tagDetails(oid: string, tag: NonNullable<ForgeRef["tag"]>) {
   return `<div class="sub"><span class="badge">${depth}</span><bdi>${preview}</bdi></div>${id("tag", oid)}${target}`;
 }
 
-export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): Fragment {
+const REFS_PER_PAGE = 100;
+// A single large commit can be the tip of every ref on a page. Leave
+// oversized fields on the commit page instead of repeating them per row.
+const REF_SUMMARY_LIMIT = 512;
+
+/** Sort the verified inventory and resolve unique tag paths once for the entire list. */
+export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags") {
   const isBranch = kind === "branches";
   const prefix = isBranch ? "refs/heads/" : "refs/tags/";
+  const defaultRef = isBranch ? prefix + r.branch : undefined;
   const location = isBranch ? undefined : tagLocations(r, refs);
-  const rows = refs
+  const ordered = refs
     .filter((x) => refStartsWith(x.name, prefix))
     .map(ref => {
       const c = ref.tag && ref.tag.kind !== "commit" ? undefined : r.commits.get(ref.tag?.target ?? ref.oid);
-      return { ref, c };
+      return { ref, c, isDefault: ref.name === defaultRef };
     })
     .sort((a, b) => {
-      if (isBranch && a.ref.name === `refs/heads/${r.branch}`) return -1;
-      if (isBranch && b.ref.name === `refs/heads/${r.branch}`) return 1;
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
       // Stable ties preserve the inventory's Git byte order across locales.
       if (!a.c || !b.c) return a.c ? -1 : b.c ? 1 : 0;
       return b.c.committer.time - a.c.committer.time;
-    })
-    .map(({ ref, c }) => {
+    });
+  const n = ordered.length;
+  const pages = Math.max(1, Math.ceil(n / REFS_PER_PAGE));
+  const subset = (page: number) => ordered.slice((page - 1) * REFS_PER_PAGE, page * REFS_PER_PAGE);
+  const target = (ref: ForgeRef, c?: Commit) => c ? `${r.base}/commit/${c.oid}` : location?.(ref.tag);
+  function source(page: number) {
+    // Verified commit IDs bind the displayed subject and committer. The
+    // destination of a #number or a tagged path can still change independently.
+    return digest("ref-list-v1", r.base, kind, REFS_PER_PAGE, page, n,
+      subset(page).map(({ ref, c, isDefault }) => {
+        const url = target(ref, c);
+        const links = c && c.subject.length <= REF_SUMMARY_LIMIT && c.subject.includes("#")
+          ? subjectHtml(r, c.subject, url) : null;
+        return [ref, isDefault, url, links];
+      }));
+  }
+  function render(page: number): Fragment {
+    const rows = subset(page).map(({ ref, c, isDefault }) => {
       const name = typeof ref.name === "string" ? escape(ref.name.slice(prefix.length))
         : `<span class="badge">ref hex</span> ${escape(ref.name.hex)}`;
-      const dflt = isBranch && ref.name === `refs/heads/${r.branch}` ? ` <span class="default">default</span>` : "";
-      const url = c ? `${r.base}/commit/${c.oid}` : location?.(ref.tag);
-      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, url)} · ${personLine(c.committer, "")}</div>` : "";
+      const dflt = isDefault ? ' <span class="default">default</span>' : "";
+      const url = target(ref, c);
+      let sub = "";
+      if (c && url) {
+        const subject = c.subject.length <= REF_SUMMARY_LIMIT ? subjectHtml(r, c.subject, url)
+          : `<a ${selectionHref(url)}>View long commit subject</a>`;
+        const by = c.committer.name.length <= REF_SUMMARY_LIMIT ? personLine(c.committer, "")
+          : `Long committer name omitted · ${date(c.committer.time)}`;
+        sub = `<div class="sub">${subject} · ${by}</div>`;
+      }
       const label = `${isBranch ? ICON.branch : ICON.tag} ${name}`;
       const title = url ? `<a class="title" ${selectionHref(url)}>${label}</a>` : `<span class="title">${label}</span>`;
       const details = ref.tag ? tagDetails(ref.oid, ref.tag) : "";
@@ -926,12 +956,14 @@ export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): F
       }
       return `<li class="refrow"><div class="main">${title}${dflt}${details}${sub}</div>${side}</li>`;
     });
-  const n = rows.length;
-  return {
-    title: isBranch ? "Branches" : "Tags",
-    tab: kind,
-    html: `<div class="toolbar"><span class="stat"><b>${grouped(n)}</b> ${isBranch ? (n === 1 ? "branch" : "branches") : n === 1 ? "tag" : "tags"}</span>${!isBranch && n ? '<span class="meta">Tag signatures are not verified.</span>' : ""}</div>${n ? `<ul class="rows box">${rows.join("")}</ul>` : `<div class="box"><p class="note">No ${kind}.</p></div>`}`,
-  };
+    const label = n === 1 ? (isBranch ? "branch" : "tag") : kind;
+    const warning = !isBranch && n ? '<span class="meta">Tag signatures are not verified.</span>' : "";
+    const header = `<div class="toolbar"><span class="stat"><b>${grouped(n)}</b> ${label}</span>${warning}</div>`;
+    const body = n ? `<ul class="rows box">${rows.join("")}</ul>` : `<div class="box"><p class="note">No ${kind}.</p></div>`;
+    const nav = pager(`${r.base}/${kind}/`, page, pages, undefined, ["Previous", "Next"]);
+    return { title: isBranch ? "Branches" : "Tags", tab: kind, html: header + body + nav };
+  }
+  return { pages, source, render };
 }
 
 /* ---------------------------------------------------------------- issues and pull requests */

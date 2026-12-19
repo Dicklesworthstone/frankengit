@@ -40,7 +40,7 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, pageKey, rawKey, repositoryScope } from "./keys";
+import { chromeKey, directoryPage, filesKey, idsKey, milestonePage, pageKey, rawKey, refPage, repositoryScope } from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -586,8 +586,14 @@ let chrome: Chrome;
     step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits` : ""}`);
   }
 
-  await putPage("branches", refList(repo, refs, "branches"));
-  await putPage("tags", refList(repo, refs, "tags"));
+  let refPages = 0;
+  for (const kind of ["branches", "tags"] as const) {
+    const list = refList(repo, refs, kind);
+    for (let p = 1; p <= list.pages; p++) {
+      if (await renderIfChanged(refPage(kind, p), list.source(p), () => list.render(p))) refPages++;
+    }
+  }
+  step(`${refPages} ref pages rendered`);
 
   /* ---------------------------------------------------------------- issues and pull requests */
 

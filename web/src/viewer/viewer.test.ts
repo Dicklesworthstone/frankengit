@@ -387,11 +387,11 @@ describe("reference snapshot", () => {
       const { refs } = await read();
       expect(refs).toHaveLength(rows.length);
       const r = repo([A, B, C]);
-      const branches = refList(r, refs, "branches").html;
+      const branches = refList(r, refs, "branches").render(1).html;
       expect(branches).toContain("review-�");
       expect(branches).toContain(raw.ref_hex);
       expect(branches).toContain("/commit/" + B);
-      const tags = refList(r, refs, "tags").html;
+      const tags = refList(r, refs, "tags").render(1).html;
       expect(tags).toContain(tag.ref_hex);
       expect(tags).toContain("/commit/" + C);
       expect(tags).toContain("Notes");
@@ -545,7 +545,7 @@ describe("reference snapshot", () => {
       expect(refs).toHaveLength(rows.length);
       expect(refs.at(-1)).toEqual({ name: tag.ref, oid: tag.object_id,
         tag: { kind: "commit", target: peeled, depth: 2, subject: "Notes" } });
-      const html = refList(repo([tip]), refs, "tags").html;
+      const html = refList(repo([tip]), refs, "tags").render(1).html;
       expect(html.match(/class="refrow"/g)).toHaveLength(entries.length + 2);
       expect(html).toContain("artwork");
       expect(html).toContain("blob");
@@ -565,7 +565,7 @@ describe("reference snapshot", () => {
       expect(html.indexOf("artwork")).toBeLessThan(html.indexOf("tree-0"));
       expect(html).toContain(peeled);
       expect(html).not.toContain("/commit/" + peeled);
-      const linked = refList(repo([peeled, tree, blob.object_id]), refs, "tags").html;
+      const linked = refList(repo([peeled, tree, blob.object_id]), refs, "tags").render(1).html;
       expect(linked).toContain("/commit/" + peeled);
       expect(linked).not.toContain("/commit/" + tree);
       expect(linked).not.toContain("/commit/" + blob.object_id);
@@ -573,7 +573,7 @@ describe("reference snapshot", () => {
       const raw = pathKey(Buffer.of(255));
       paths.entries.set(raw, { path: raw, type: "blob", oid: blob.object_id, size: 5, mode: "100644" });
       paths.entries.set("lib #1", { path: "lib #1", type: "tree", oid: tree, size: -1, mode: "040000" });
-      const render = () => refList(paths, refs, "tags").html;
+      const render = () => refList(paths, refs, "tags").render(1).html;
       expect(render()).toContain('href="/forge/demo/blob-hex/main/ff" data-fg-select');
       expect(render()).toContain('href="/forge/demo/tree/main/lib%20%231/" data-fg-select');
       paths.entries.set("copy", { ...paths.entries.get(raw)!, path: "copy" });
@@ -589,6 +589,83 @@ describe("reference snapshot", () => {
       server.stop(true);
     }
   });
+});
+
+test("ref pages keep the default first, byte order on ties and only the links for their own rows", () => {
+  const r = repo([A, B, C]);
+  r.commits.set(B, { ...commit(B), subject: "Fix #7" });
+  r.commits.set(C, { ...commit(C), committer: { ...who, time: who.time + 1 } });
+  const ties = Array.from({ length: 98 }, (_, i) => ({ name: "refs/heads/a" + String(i).padStart(2, "0"), oid: A }));
+  const hex = strToHex("refs/heads/") + "ff";
+  const refs = [...ties, { name: "refs/heads/main", oid: A }, { name: "refs/heads/new", oid: C }, { name: { hex }, oid: B }];
+  const build = () => refList(r, refs, "branches");
+  const list = build();
+  const first = list.render(1).html;
+  expect(first).toContain("<b>101</b> branches");
+  expect(first.indexOf(" main</a>")).toBeGreaterThan(0);
+  expect(first.indexOf(" main</a>")).toBeLessThan(first.indexOf(" new</a>"));
+  expect(first.indexOf(" new</a>")).toBeLessThan(first.indexOf(" a00</a>"));
+  expect(first).toContain(" a97</a>");
+  expect(first).not.toContain(hex);
+  const last = list.render(2).html;
+  expect(last).toContain(hex);
+  expect(last).toContain("/issues/7");
+  const keys = [list.source(1), list.source(2)];
+  r.numbers.clear();
+  expect(build().source(1)).toBe(keys[0]!);
+  expect(build().source(2)).not.toBe(keys[1]!);
+  expect(build().render(2).html).not.toContain("/issues/7");
+  const empty = refList(r, refs, "tags");
+  expect(empty.pages).toBe(1);
+  expect(empty.render(1).html).toContain("No tags.");
+  expect(empty.render(1).html).not.toContain('class="pager"');
+});
+
+test("tag pages derive path uniqueness once across page boundaries and invalidate only changed destinations", () => {
+  const r = repo([A]);
+  const entry = { path: "asset", type: "blob" as const, mode: "100644", size: 3, oid: B };
+  let scans = 0;
+  r.entries = new class extends Map<string, TreeEntry> {
+    override values() { scans++; return super.values(); }
+  }();
+  r.entries.set("asset", entry);
+  const refs = Array.from({ length: 200 }, (_, i) => {
+    const oid = i < 100 ? C : B;
+    return { name: "refs/tags/v" + String(i).padStart(3, "0"), oid,
+      tag: { kind: "blob" as const, target: oid, depth: 0, subject: null } };
+  });
+  const list = refList(r, refs, "tags");
+  expect(list.pages).toBe(2);
+  const keys = [list.source(1), list.source(2)];
+  expect(list.render(1).html).not.toContain("/blob/main/asset");
+  expect(list.render(2).html).toContain("/blob/main/asset");
+  expect(list.render(2).html).toContain("Page 2 of 2");
+  expect(scans).toBe(1);
+  r.entries.set("copy", { ...entry, path: "copy" });
+  const changed = refList(r, refs, "tags");
+  expect(changed.source(1)).toBe(keys[0]!);
+  expect(changed.source(2)).not.toBe(keys[1]!);
+  expect(changed.render(2).html).not.toContain("/blob/main/");
+  expect(scans).toBe(2);
+});
+
+test("large repeated ref summaries retain the full subject and committer on the selected commit", () => {
+  const r = repo([A, B]);
+  const fit = "🎉".repeat(256);
+  const long = fit + "#7";
+  r.commits.set(A, { ...commit(A), subject: fit, committer: { ...who, name: fit } });
+  const c = { ...commit(B), subject: long, committer: { ...who, name: long } };
+  r.commits.set(B, c);
+  const list = refList(r, [{ name: "refs/heads/main", oid: A }, { name: "refs/heads/next", oid: B }], "branches");
+  const text = list.render(1).html;
+  expect(text).toContain(fit);
+  expect(text).not.toContain("/issues/7");
+  expect(text).not.toContain(long);
+  expect(text).toContain(`href="/forge/demo/commit/${B}" data-fg-select>View long commit subject</a>`);
+  expect(text).toContain("Long committer name omitted");
+  const detail = commitPage(r, c, []);
+  expect(detail.html).toContain(long);
+  expect(detail.html).toContain("/issues/7");
 });
 
 test("ordinary Git names cannot select inherited highlighting or language entries", () => {
@@ -4222,7 +4299,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("directories"));
   test("generate.ts end-to-end: reused discussion details still check the source, retry omissions and repair damaged copies",
     () => exerciseGenerator("details"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories" | "details") {
+  test("generate.ts end-to-end: branch and tag continuations pin, reuse, repair and retire independently",
+    () => exerciseGenerator("refs"));
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata" | "directories" | "details" | "refs") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -4319,6 +4398,15 @@ describe("native Forge Source API viewer client", () => {
     const tagRefs = scenario === "publication"
       ? [refRow("refs/tags/docs", blobOid), refRow("refs/tags/source", treeOid), refRow("refs/tags/v1", tipOid)]
       : [];
+    const extraHeads: ReturnType<typeof refRow>[] = [];
+    if (scenario === "refs") {
+      for (let i = 0; i < 100; i++) {
+        const suffix = String(i).padStart(2, "0");
+        extraHeads.push(refRow("refs/heads/side-" + suffix, tipOid));
+        tagRefs.push(refRow("refs/tags/build-" + suffix, tipOid));
+      }
+      tagRefs.push(refRow("refs/tags/docs", blobOid));
+    }
     const docs = byteName || extra.length ? [
       { path_hex: strToHex("docs"), mode: "040000", kind: "directory", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs"]), size: null },
       { path_hex: docPath, mode: "100644", kind: "file", object_id: runGit(workRepo, ["rev-parse", "HEAD:docs/README.md"]), size: 7 },
@@ -4370,6 +4458,7 @@ describe("native Forge Source API viewer client", () => {
             "0000" +
             pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) +
             pkt(`${tipOid} refs/heads/main\n`) +
+            extraHeads.map(row => pkt(`${row.object_id} ${row.ref}\n`)).join("") +
             tagRefs.map(row => pkt(`${row.object_id} ${row.ref}\n`)).join("") +
             (fault === "retired" ? pkt(`${tipOid} refs/heads/retired\n`) : "") +
             "0000";
@@ -4465,7 +4554,14 @@ describe("native Forge Source API viewer client", () => {
           if (fault === "landed") page.refs.unshift(refRow("refs/heads/landed", tipOid));
           if (fault === "changed-tip") page.refs[0]!.object_id = A;
           if (fault === "incarnation") page.repository_incarnation = "f".repeat(32);
-          page.refs.push(...tagRefs);
+          page.refs.push(...extraHeads, ...tagRefs);
+          if (scenario === "refs") {
+            const after = form.get("after");
+            const start = after === null ? 0 : page.refs.findIndex(row => row.ref_hex === after) + 1;
+            const refs = page.refs.slice(start, start + page.limit);
+            return Response.json({ ...page, after, refs,
+              next_after: start + refs.length < page.refs.length ? refs.at(-1)!.ref_hex : null });
+          }
           return Response.json(page);
         }
         if (p === "/api/v1/source/tags/inspect") {
@@ -4720,12 +4816,12 @@ describe("native Forge Source API viewer client", () => {
         expect(credentialOnDataRequest).toBe(false);
         return;
       }
-      if (scenario === "directories") {
+      if (scenario === "refs" || scenario === "directories") {
         const path = "/forge/demo/tree/main/docs/";
         const frame = () => JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
-        const read = async (query: string, status = 200, resource = path) => {
+        const read = async (query: string, status = 200, resource = path, method = "GET") => {
           const url = new URL("https://example.invalid" + resource + query);
-          const response = await viewer(new Request(url), {
+          const response = await viewer(new Request(url, { method }), {
             FORGE_TOKEN: "test-read-token", FORGE_ORIGIN: frame().repository.origin,
             FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } }, PAGES: dirKv(nativeOut),
           }, url);
@@ -4734,6 +4830,56 @@ describe("native Forge Source API viewer client", () => {
         };
         const initial = await navigationSource(scope, frame());
         const next = "?page=2&fg_source=" + initial;
+        if (scenario === "refs") {
+          const publish = async (rendered: number) => {
+            const result = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+            expect(result.exitCode, result.stderr).toBe(0);
+            expect(result.stdout).toContain(`${rendered} ref pages rendered`);
+            expect(result.stdout).toContain(`/api/v1/source/tags/inspect=${tagRefs.length}`);
+          };
+          const branches = "/forge/demo/branches/";
+          const tags = "/forge/demo/tags/";
+          for (const list of [branches, tags]) {
+            const first = await read("", 200, list);
+            expect(first.match(/class="refrow"/g)).toHaveLength(100);
+            expect(first).toContain(`href="${list}?page=2&amp;fg_source=${initial}" rel="next"`);
+            const last = await read(next, 200, list);
+            expect(await read(next, 200, list, "HEAD")).toBe("");
+            expect(last.match(/class="refrow"/g)).toHaveLength(1);
+            expect(last).toContain(`href="${list}?fg_source=${initial}" rel="prev"`);
+            expect(last).not.toContain('rel="next"');
+            expect(last).toContain(list === tags ? "Tag signatures are not verified." : "side-99");
+            const target = list === tags ? "blob/main/README.md" : "commit/" + tipOid;
+            expect(last).toContain(`href="/forge/demo/${target}?fg_source=${initial}"`);
+            for (const query of ["?page=0", "?page=02", "?page=2&page=1", "?page=3", "?page=1000000"]) {
+              expect(await read(query, 404, list)).not.toContain('class="refrow"');
+            }
+          }
+          await publish(0);
+          const manifest = JSON.parse(readFileSync(join(dir, "state-native", "manifest-local.json"), "utf8"));
+          const file = join(nativeOut, hash(manifest.entries[await pageKey(scope, "branches/2")].physical));
+          const original = readFileSync(file);
+          truncateSync(file, 1);
+          await read(next, 404, branches);
+          await publish(1);
+          expect(readFileSync(file)).toEqual(original);
+          expect(await read(next, 200, branches)).toContain("side-99");
+          snap = "alg:1:" + "4".repeat(64);
+          extraHeads.pop();
+          await publish(1);
+          const pin = await navigationSource(scope, frame());
+          expect(pin).not.toBe(initial);
+          expect(await read("", 200, branches)).not.toContain('rel="next"');
+          expect(await read("?page=2", 404, branches)).not.toContain("side-99");
+          expect(await read("?page=2", 200, tags)).toContain(`href="${tags}?fg_source=${pin}" rel="prev"`);
+          for (const kind of ["branches", "tags"]) {
+            const stale = await read(next, 409, `/forge/demo/${kind}/`);
+            expect(stale).toContain(`href="/forge/demo/${kind}/">View latest ${kind}</a>`);
+            expect(stale).not.toContain('class="refrow"');
+          }
+          expect(credentialOnDataRequest).toBe(false);
+          return;
+        }
         const first = await read("");
         expect(first).toContain(`href="${path}?page=2&amp;fg_source=${initial}" rel="next"`);
         expect(first).toContain(">n248</span>");
@@ -6231,13 +6377,18 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
     try {
       const legacy = new Store(root, target, 1);
       await legacy.put({ ...raw, value: bytes("legacy") });
+      await legacy.put({ ...home, key: await pageKey(scope, "tags"), value: Bun.gzipSync("Legacy tags") });
+      await legacy.put({ ...home, key: await pageKey(scope, "tags/2"), value: Bun.gzipSync("Unselected tags") });
       await legacy.put({ ...home, key: await pageKey(scope, "blob-hex/ff"), value: Bun.gzipSync("unindexed bytes") });
       await writeFrame(legacy, undefined);
       expect((await read(rawUrl)).body).toBe("legacy");
+      expect((await read("tags/")).body).toContain("Legacy tags");
+      expect((await read("tags/?page=2")).status).toBe(404);
       expect((await read("blob-hex/main/ff")).status).toBe(404);
 
       const populate = async (store: Store, reverse: boolean) => {
         store.beginPages(scope);
+        await store.put({ ...home, key: await pageKey(scope, "tags/2"), value: Bun.gzipSync("Second tag page") });
         if (!store.current(raw.key, raw.source)) await store.put(raw);
         await store.put(raw); // Two paths to the same blob must resolve identically.
         await store.put(reverse ? { ...home, metadata: { b: "code", t: "Home" } } : home);
@@ -6263,6 +6414,9 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       expect(initialHome.body).toContain("First home");
       const source = initialHome.body.match(/data-source="([a-f0-9]{64})"/)?.[1];
       expect(source).toBeDefined();
+      expect((await read("tags/?page=2&fg_source=" + source)).body).toContain("Second tag page");
+      denyAt = probes + 2;
+      expect(await read("tags/?page=2&fg_source=" + source)).toEqual(denied);
       expect((await read("blob-hex/main/ff?fg_source=" + source)).body).toContain("Byte filename");
       expect((await read("blob/main/ff?fg_source=" + source)).body).toContain("Literal hex digits");
       expect((await read("blob-hex/main/ff?fg_source=" + "0".repeat(64))).status).toBe(409);

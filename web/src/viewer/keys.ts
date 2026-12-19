@@ -16,7 +16,8 @@
 //   x:<scope>:<2 hex>    the sorted ids of every commit starting with those digits, JSON, to resolve
 //                        an abbreviated commit id
 //
-// Page names: "" (home), tree/<path>, blob/<path>, commits/<n>, commit/<id>, branches, tags,
+// Page names: "" (home), tree/<path>, blob/<path>, commits/<n>, commit/<id>, branches and tags
+// (with /<n> after page one),
 // issues/open/<n>, issues/closed/<n>, issues/<number>, the same three for pulls,
 // milestones/<open|closed>/<n> for plans and milestones/<number>/<open|closed>/<n> for issue membership.
 
@@ -66,6 +67,8 @@ export const chromeKey = (slug: string) => `c:${slug}`;
 // a Git path, where any suffix could also name a real directory.
 export const directoryPage = (first: string, page: number) =>
   page === 1 ? first : `directory/${page}/${first}`;
+export const refPage = (kind: "branches" | "tags", page: number) =>
+  page === 1 ? kind : `${kind}/${page}`;
 export const milestonePage = (number: number | null, state: "open" | "closed", page: number) =>
   number === null ? `milestones/${state}/${page}` : `milestones/${number}/${state}/${page}`;
 export const filesKey = (slug: string) => `j:${slug}:files`;

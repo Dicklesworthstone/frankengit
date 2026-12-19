@@ -827,6 +827,30 @@ requested IDs and discarding a match when another path shares it. This
 also works for Git paths without a UTF-8 spelling. Following a link from
 **Tags** or **Branches** checks the same source selection as the list.
 
+### Following a release across a long list of refs
+
+Suppose a repository has 201 release tags and a maintainer publishes
+another while you are reading page two. A new tag near the top could
+move the last entry on page two onto page three. Following **Next**
+would then show you the same release twice. A deletion could hide one.
+In the generated viewer, **Previous** and **Next** carry the selection
+you started with. If the publication changes, **View latest tags** takes
+you back to the beginning so you can see the new ordering.
+
+The [list renderer](web/src/viewer/pages.ts) sorts the whole verified
+inventory before splitting it into pages of up to 100 names. The default
+branch comes first. Entries with a commit page follow in descending
+committer time, then entries without one. Ties keep Git's byte order,
+including names that need a hex label. A new annotation on an old
+commit therefore needn't put a release at the top. The count above the
+list covers every page.
+
+The [generator](web/src/viewer/generate.ts) checks the inventory again
+on the next run. It can reuse one page even if a different page needs
+new links. For example, adding a second copy of a tagged file makes
+the old link ambiguous. The tag still names the same blob, but its row
+now shows the ID without linking to either copy.
+
 ### Native milestone planning
 
 `fg milestone` now opens, edits, closes and reopens repository milestones with

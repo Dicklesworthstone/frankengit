@@ -4,7 +4,7 @@
 // falls through to them.
 import {
   chromeKey, directoryPage, filesKey, idsKey, milestonePage, navigationSource, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
-  rawKey, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
+  rawKey, refPage, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
 } from "./keys";
 import { type Chrome, CSS_PATH, type DisplayFrame, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
 import { configuredRepository, readPublicRepositoryVisibility, repositoryBinding, repositoryUnavailable, type RepositoryEnvironment } from "../visibility";
@@ -139,8 +139,10 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     case "branches":
     case "tags": {
       if (rest === head) return slashed(`${head}/`);
-      if (rest === `${head}/`) return { kind: "page", page: head, immutable: false, retryLabel: `View latest ${head}` };
-      break;
+      if (rest !== `${head}/`) break;
+      const n = pageNumber(query);
+      if (!n || (n > 1 && !chrome.pageIndex)) return { kind: "missing", why: `That ${head} page is not available.` };
+      return { kind: "page", page: refPage(head, n), immutable: false, retryLabel: `View latest ${head}` };
     }
     case "milestones": {
       if (!chrome.pageIndex) break;
