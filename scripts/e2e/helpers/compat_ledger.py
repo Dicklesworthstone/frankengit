@@ -24,11 +24,14 @@ SUITES = (
     "transport/stock_http_push_faults",
     "transport/stock_push_verdicts",
     "forge/webhook_delivery",
+    "workflow/merge_queue_races",
+)
+# The two multi-producer rows in the README share one run_all.sh receipt.
+RUNNER_SUITES = (
     "forge/issues_notifications",
     "forge/pr_workflow_gaps",
     "smokes/candidate_review",
     "smokes/source_review",
-    "workflow/merge_queue_races",
 )
 
 
@@ -52,14 +55,9 @@ def run_live_suite_to_ndjson(
     fg_bin: pathlib.Path,
     artifact_dir: pathlib.Path,
     env_base: dict[str, str],
-    oracle_root: pathlib.Path | None = None,
 ) -> tuple[int, pathlib.Path, str]:
     artifact_dir.mkdir(parents=True, exist_ok=False)
-    env = {k: v for k, v in env_base.items() if not k.startswith("FGE_")}
-    env.update(FG_BIN=str(fg_bin), FGE_RUN_DIR=str(artifact_dir),
-               FGE_RELEASE_PROFILE="single-node", FGE_QUIET="1")
-    if oracle_root is not None:
-        env["FGIT_ORACLE_ROOT"] = str(oracle_root)
+    env = dict(env_base, FG_BIN=str(fg_bin), FGE_RUN_DIR=str(artifact_dir))
     # Let the harness trap TERM and drain its children before the hard deadline.
     stderr_path = artifact_dir / "stderr.log"
     with (artifact_dir / "stdout.log").open("xb") as stdout, stderr_path.open("xb") as stderr:
@@ -70,10 +68,6 @@ def run_live_suite_to_ndjson(
             "stock_http_push_faults.sh": "2800s",
             "stock_push_verdicts.sh": "950s",
             "webhook_delivery.sh": "1250s",
-            "issues_notifications.sh": "650s",
-            "pr_workflow_gaps.sh": "650s",
-            "candidate_review.sh": "1550s",
-            "source_review.sh": "1550s",
         }.get(pathlib.Path(suite_rel).name, "120s")
         proc = subprocess.run(
             ["timeout", "-k", "15s", deadline, "bash", str(repo_root / suite_rel)],
@@ -87,24 +81,42 @@ def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
             oracle_root: pathlib.Path | None) -> None:
     work.mkdir(parents=True, exist_ok=False)
     original_digest = sha256_file(fg)
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FGE_")}
+    env.update(FG_BIN=str(fg), FGE_RELEASE_PROFILE="single-node", FGE_QUIET="1")
+    if oracle_root is not None:
+        env["FGIT_ORACLE_ROOT"] = str(oracle_root)
     for selection in ("partial", "regressed", "withdrawn"):
         (work / selection).mkdir()
 
-    for suite in SUITES:
+    def retain(suite: str, log: pathlib.Path) -> None:
         script = f"scripts/e2e/suites/{suite}.sh"
         slug = suite.replace("/", "_")
-        rc, log, detail = run_live_suite_to_ndjson(
-            repo, script, fg, work / "producers" / slug, env, oracle_root,
-        )
-        if rc != 0 or not log.is_file():
-            raise RuntimeError(f"{script} failed ({rc}): {detail}")
         print(json.dumps({"producer": script, "sha256": sha256_file(log)}), flush=True)
         shutil.copyfile(log, work / "partial" / f"{slug}.ndjson")
         if suite != "node/tag_lifecycle":
             shutil.copyfile(log, work / "regressed" / f"{slug}.ndjson")
         if suite != "workflow/merge_queue_races":
             shutil.copyfile(log, work / "withdrawn" / f"{slug}.ndjson")
+
+    # Use the same child bytes for both input forms. The runner owns each
+    # process group, its timeout and the first-attempt directory layout.
+    runner = work / "runner"
+    subprocess.run(
+        ["scripts/e2e/run_all.sh", "--out", str(runner), "--timeout", "1550",
+         *(f"scripts/e2e/suites/{suite}.sh" for suite in RUNNER_SUITES)],
+        cwd=repo, env=env, check=True,
+    )
+    for suite in RUNNER_SUITES:
+        retain(suite, runner / "scripts" / pathlib.Path(suite).name / "attempt-1" / "e2e.ndjson")
+
+    for suite in SUITES:
+        script = f"scripts/e2e/suites/{suite}.sh"
+        rc, log, detail = run_live_suite_to_ndjson(
+            repo, script, fg, work / "producers" / suite.replace("/", "_"), env,
+        )
+        if rc != 0 or not log.is_file():
+            raise RuntimeError(f"{script} failed ({rc}): {detail}")
+        retain(suite, log)
 
     # Keep the original and the actual failed first attempt in separate selections.
     seeded = work / "refuse-import.sh"
@@ -116,7 +128,7 @@ def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
     seeded.chmod(0o700)
     rc, log, detail = run_live_suite_to_ndjson(
         repo, "scripts/e2e/suites/node/tag_lifecycle.sh", seeded,
-        work / "producers" / "seeded_tag_regression", env, oracle_root,
+        work / "producers" / "seeded_tag_regression", env,
     )
     if rc != 1 or not log.is_file():
         raise RuntimeError(f"expected a real failed tag run, got {rc}: {detail}")

@@ -90,6 +90,7 @@ class NativeCampaign(unittest.TestCase):
         self.assertEqual(len(self.expected), 57)
         self.check_binary_labels()
         self.check_real_rows()
+        self.check_runner_receipt()
         self.check_producer_pins()
         self.check_matrix_and_output()
 
@@ -181,6 +182,45 @@ class NativeCampaign(unittest.TestCase):
         for rid in ("GCM-003", "GCM-049", "GCM-050"):
             self.assertEqual(incomplete[rid]["status"], "partial")
             self.assertIs(incomplete[rid]["blocking"], True)
+
+    def check_runner_receipt(self):
+        receipt = self.work / "runner" / "receipt.ndjson"
+        original = receipt.read_bytes()
+        out = self.work / "ledger-runner"
+        for operation in ("generate", "verify"):
+            self.run_fg(operation, receipt, out, 1)
+        rows = self.read_rows(out, self.revision, "single-node")
+        promoted = {rid for rid, row in rows.items() if row["transition"] == "promoted"}
+        self.assertEqual(promoted, {"GCM-049", "GCM-050"})
+        pin = f"{receipt}@sha256:{hashlib.sha256(original).hexdigest()}"
+        with (out / "ledger.tsv").open(encoding="utf-8") as stream:
+            next(stream)
+            for row in csv.DictReader(stream, delimiter="\t"):
+                if row["id"] in promoted:
+                    self.assertEqual(set(row["artifacts"].split(";")), {pin})
+
+        # Keep the live receipt and its child logs intact. Only the sibling
+        # control's self-reference and the single tested field differ.
+        for name, reason in (("retry", "invalid or unsuccessful runner attempt"),
+                             ("digest", "runner child log digest mismatch"),
+                             ("selected", "runner selected set mismatch"),
+                             ("truncated", "truncated runner receipt")):
+            sample = receipt.with_name(f"{name}.ndjson")
+            records = [json.loads(line) for line in original.splitlines()]
+            records[-1]["receipt_path"] = str(sample)
+            if name == "retry":
+                records[1]["attempts_run"] = 2
+            elif name == "digest":
+                records[1]["log_digest"] = records[2]["log_digest"]
+            elif name == "selected":
+                records[-1]["selected"][0] += "-other"
+            sample.write_bytes(b"\n".join(json.dumps(row).encode() for row in records)
+                               + (b"" if name == "truncated" else b"\n"))
+            rejected = self.work / f"runner-{name}-out"
+            for operation in ("generate", "verify"):
+                self.run_fg(operation, sample, rejected, 2, reason=reason)
+                self.assertFalse(rejected.exists())
+        self.assertEqual(receipt.read_bytes(), original)
 
     def check_producer_pins(self):
         # Change one condition of a real passing producer. Other scripts are absent.
