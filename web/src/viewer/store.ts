@@ -178,6 +178,18 @@ export class Store {
     return prior === undefined;
   }
 
+  /** Count saved page names absent from this selection, including hashed names and continuations. */
+  unselectedPageCount() {
+    if (!this.pages) throw new Error("No page generation in progress");
+    const { scope, entries } = this.pages;
+    const prefix = `p:${scope}:`;
+    let count = 0;
+    for (const key in this.manifest.entries) {
+      if (key.startsWith(prefix) && !entries.has(hash(key))) count++;
+    }
+    return count;
+  }
+
   /** Split large directories by one hash byte so each request needs at most one extra read. */
   async sealPages(): Promise<PageIndex> {
     if (!this.pages) throw new Error("No page generation in progress");

@@ -5166,11 +5166,12 @@ describe("native Forge Source API viewer client", () => {
         const initial = await navigationSource(scope, frame());
         const next = "?page=2&fg_source=" + initial;
         if (scenario === "refs") {
-          const publish = async (rendered: number) => {
+          const publish = async (rendered: number, unselected = 0) => {
             const result = await runGen(["--config", nativeCfg, "--local", nativeOut]);
             expect(result.exitCode, result.stderr).toBe(0);
             expect(result.stdout).toContain(`${rendered} ref pages rendered`);
             expect(result.stdout).toContain(`/api/v1/source/tags/inspect=${tagRefs.length}`);
+            expect(result.stdout).toContain(`${unselected} saved outside this frame`);
           };
           const branches = "/forge/demo/branches/";
           const tags = "/forge/demo/tags/";
@@ -5201,7 +5202,9 @@ describe("native Forge Source API viewer client", () => {
           expect(await read(next, 200, branches)).toContain("side-99");
           snap = "alg:1:" + "4".repeat(64);
           extraHeads.pop();
-          await publish(1);
+          await publish(1, 1);
+          await publish(0, 1);
+          expect(readFileSync(file)).toEqual(original);
           const pin = await navigationSource(scope, frame());
           expect(pin).not.toBe(initial);
           expect(await read("", 200, branches)).not.toContain('rel="next"');
@@ -6781,6 +6784,10 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       await legacy.put({ ...home, key: await pageKey(scope, "tags"), value: Bun.gzipSync("Legacy tags") });
       await legacy.put({ ...home, key: await pageKey(scope, "tags/2"), value: Bun.gzipSync("Unselected tags") });
       await legacy.put({ ...home, key: await pageKey(scope, "blob-hex/ff"), value: Bun.gzipSync("unindexed bytes") });
+      const retired = await pageKey(scope, "blob/" + "nested/".repeat(80) + "gone");
+      expect(retired).toContain(":#");
+      await legacy.put({ ...home, key: retired });
+      await legacy.put({ ...home, key: await pageKey(repositoryScope("other", REPO_ID), "blob/gone") });
       await writeFrame(legacy, undefined);
       expect((await read(rawUrl)).body).toBe("legacy");
       expect((await read("tags/")).body).toContain("Legacy tags");
@@ -6802,6 +6809,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         for (let i = 1; i <= 150; i++) {
           await store.put({ ...home, key: await pageKey(scope, "issues/" + (reverse ? 151 - i : i)) });
         }
+        // Only the legacy tags page and the long file name are absent.
+        expect(store.unselectedPageCount()).toBe(2);
         return store.sealPages();
       };
       const first = new Store(root, target, 1);
@@ -6899,6 +6908,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       const stage = async (store: Store) => {
         store.beginPages(scope);
         await store.put({ ...home, value: Bun.gzipSync("<b>Replacement</b>") });
+        // Add the 150 issues, three paths, one commit and second tag page.
+        expect(store.unselectedPageCount()).toBe(157);
         return store.sealPages();
       };
       const interrupted = new Store(root, target, 1, async stage => {

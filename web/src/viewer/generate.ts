@@ -208,7 +208,6 @@ const treeData = advertisedDefault && advertisedTip
   ? await wholeTree(forge, { ref: advertisedDefault, format, expectedRefTip: advertisedTip, pathMode: "lossless" })
   : undefined;
 
-let entries: TreeEntry[];
 let chrome: Chrome;
 {
   const { refs, selection, defaultRef } = await resolveForgeRefs(forge, ad, treeData?.selection, repository.repositoryId);
@@ -222,7 +221,7 @@ let chrome: Chrome;
   const order: string[] = [];
   let last = new Map<string, string>();
 
-  entries = treeData?.entries ?? [];
+  const entries = treeData?.entries ?? [];
   const byPath = new Map(entries.map((e) => [e.path, e]));
   if (byPath.size !== entries.length) throw new ForgePageError("duplicate tree path");
   const children = new Map<string, TreeEntry[]>([["", []]]);
@@ -695,22 +694,19 @@ let chrome: Chrome;
 }
 
 // Publish the frame/provenance last, after every content batch and a fresh visibility decision.
+const unselected = store.unselectedPageCount();
 chrome.pageIndex = await store.sealPages();
 await store.flush();
 await requirePublicRepository(repository, readVisibilityToken(cfg.tokenFile), { stage: "final_frame" });
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 
-const pagePrefix = `p:${scope}:`;
-const stale = store.keys().filter(k => k.startsWith(pagePrefix) && /^(tree|blob)(-hex)?\//.test(k.slice(pagePrefix.length)));
-const live = new Set(await Promise.all(entries.map((e) => pageKey(scope, pathPage(e.type === "tree" ? "tree" : "blob", e.path)))));
-const gone = stale.filter((k) => !live.has(k));
 const breakdown = [...requestCounts.entries()]
   .sort((a, b) => b[1] - a[1])
   .map(([k, v]) => `${k}=${v}`)
   .join(", ");
 step(`forge requests: ${totalRequests} total (${breakdown}; quota_retries=${quotaRetries}, transport_resets=${transportResets})`);
-step(`done: ${store.written.length} keys written, ${store.unchanged} unchanged, ${store.skipped} skipped as current${gone.length ? `; ${gone.length} pages are for paths no longer at the tip and were left in place` : ""}`);
+step(`done: ${store.written.length} keys written, ${store.unchanged} unchanged, ${store.skipped} skipped as current, ${unselected} saved outside this frame`);
 } catch (error) {
   if (error instanceof PublicRepositoryPermitError) {
     console.error(error.message);

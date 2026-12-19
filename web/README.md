@@ -631,6 +631,14 @@ line counts keys, so a file page and its raw copy can count separately.
 | `skipped as current` | The rendering inputs still matched and the saved value and metadata checked out. The generator reused the result without rendering it again. |
 | `unchanged` | The generator produced a value and found that its digest still matched the saved copy. It avoided a write. |
 | `keys written` | The store wrote new or changed content, or repaired a missing or damaged local copy. |
+| `saved outside this frame` | The local manifest remembers this many page names for the repository that the new frame omits. It includes long paths stored under a hash and surplus list pages. |
+
+For example, if a branch list shrinks from two pages to one, the old
+second page can stay in storage. Its entry counts on every run until
+the generator selects that name again or the manifest changes. The
+count excludes raw blobs, indexes and other repositories. It reports
+names in the manifest, so it cannot tell you how much space you can
+recover or whether older frames still need those bytes.
 
 The home page still needs the current counts, publication time and any
 eligible root README. A run can report zero file pages rendered and still
