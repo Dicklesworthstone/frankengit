@@ -10,6 +10,7 @@ publish = false
 fgit-claim.workspace = true
 fgit-codec.workspace = true
 fgit-crypto.workspace = true
+fgit-statistics.workspace = true
 fgit-types.workspace = true
 
 [lints]

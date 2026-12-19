@@ -133,6 +133,7 @@ pub mod authority;
 pub mod beta_bernoulli;
 pub mod conformal;
 pub mod controller;
+pub mod decision_core;
 pub mod e_process;
 pub mod elimination;
 pub mod evidence;
@@ -154,6 +155,13 @@ pub use conformal::{
     ConformalAssumptionFailure, ConformalConfig, ConformalRefusal, SplitConformal,
 };
 pub use controller::{ControllerConfig, ControllerRefusal, ControllerStep, RetryBackoffController};
+pub use decision_core::{
+    ALL_COMPILED_MATRICES, COMBINER_BATCHING_MATRIX, CompiledLossMatrix, CounterfactualFlip,
+    DecisionDomain, DecisionFallbackReason, DecisionInput, DecisionOutcome,
+    IVM_MAINTENANCE_MATRIX, LOSS_MATRIX_SCHEMA_VERSION, MAX_EVIDENCE_TERMS,
+    MAX_LOSS_MATRIX_ACTIONS, MAX_LOSS_MATRIX_STATES, MAX_LOSS_VALUE, POLICY_DELIVERY_MATRIX,
+    PPM_SCALE, S3_FIFO_ADMISSION_MATRIX, STORAGE_REPAIR_MATRIX, compiled_matrix,
+};
 pub use e_process::{
     EProcess, EProcessAssumptionFailure, EProcessConfig, EProcessRefusal, EProcessStep,
 };
