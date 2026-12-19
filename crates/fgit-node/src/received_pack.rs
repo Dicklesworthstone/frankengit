@@ -19,9 +19,12 @@
 //! or compression work. Thin profiles identify every distinct external base;
 //! a retained thin pack otherwise needs those bases in the authorized output.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::s3_fifo::{EvictionPolicy, MAX_ENTRY_FREQ};
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_git_object::ObjectType;
@@ -174,13 +177,33 @@ struct Entry {
     maximum_delta_fanout: usize,
     binding: [u8; 32],
     charge: usize,
+    // S3-FIFO / LRU advisory metadata (never alters verification or bytes).
+    freq: AtomicU8,
+    in_main: AtomicBool,
+    last_touch_seq: AtomicU64,
 }
+
+impl Entry {
+    fn note_hit(&self, seq: u64) {
+        let _ = self
+            .freq
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
+                Some(f.saturating_add(1).min(MAX_ENTRY_FREQ))
+            });
+        self.last_touch_seq.store(seq, Ordering::Relaxed);
+    }
+}
+
+const MAX_RECEIVED_GHOST_KEYS: usize = 256;
 
 #[derive(Debug, Default)]
 struct State {
-    // At most 64 entries under the same byte budget. The first unpinned entry
-    // is the FIFO victim; additional source slots never add byte capacity.
+    // At most 64 entries under the same byte budget. S3-FIFO / LRU victim
+    // selection strictly skips pinned entries (Arc::strong_count > 1).
     entries: Vec<Arc<Entry>>,
+    // Compact 32-byte key-only ghost ring of evicted pack SHA-256 digests.
+    ghost_order: VecDeque<[u8; 32]>,
+    ghost_set: BTreeSet<[u8; 32]>,
     // A single live layout hint. No bytes, object identities or pins survive
     // eviction through it, and no request can use it as membership evidence.
     last_hybrid: Option<hybrid::Replay>,
@@ -189,11 +212,76 @@ struct State {
     reservations: usize,
 }
 
+impl State {
+    fn record_ghost(&mut self, sha256: [u8; 32]) {
+        if self.ghost_set.insert(sha256) {
+            self.ghost_order.push_back(sha256);
+            while self.ghost_set.len() > MAX_RECEIVED_GHOST_KEYS {
+                if let Some(old) = self.ghost_order.pop_front() {
+                    self.ghost_set.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn select_victim_index(&mut self, policy: EvictionPolicy) -> Option<usize> {
+        if policy == EvictionPolicy::LruBaseline {
+            return self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| Arc::strong_count(e) == 1)
+                .min_by_key(|(idx, e)| (e.last_touch_seq.load(Ordering::Relaxed), *idx))
+                .map(|(idx, _)| idx);
+        }
+        // S3-FIFO victim pass:
+        // 1. Scan Small entries (`!in_main`): promote any unpinned `freq > 0`
+        //    to Main (resetting freq to 0); evict first unpinned `freq == 0`
+        //    and record its compact 32-byte digest in Ghost.
+        for idx in 0..self.entries.len() {
+            if Arc::strong_count(&self.entries[idx]) != 1 {
+                continue;
+            }
+            if !self.entries[idx].in_main.load(Ordering::Relaxed) {
+                let freq = self.entries[idx].freq.load(Ordering::Relaxed);
+                if freq > 0 {
+                    self.entries[idx].freq.store(0, Ordering::Relaxed);
+                    self.entries[idx].in_main.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let digest = self.entries[idx].receipt.sha256;
+                self.record_ghost(digest);
+                return Some(idx);
+            }
+        }
+        // 2. Scan Main entries with second-chance frequency decrement (`freq -= 1`).
+        for _ in 0..=MAX_ENTRY_FREQ {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if Arc::strong_count(entry) != 1 {
+                    continue;
+                }
+                let freq = entry.freq.load(Ordering::Relaxed);
+                if freq == 0 {
+                    return Some(idx);
+                }
+                entry.freq.store(freq - 1, Ordering::Relaxed);
+            }
+        }
+        self.entries
+            .iter()
+            .position(|entry| Arc::strong_count(entry) == 1)
+    }
+}
+
 /// Shared by serving children. Pinned readers remain charged and cannot be
 /// evicted while their payloads still hold the immutable allocation.
 #[derive(Debug)]
 pub struct ReceivedPackCache {
     max_bytes: usize,
+    policy: EvictionPolicy,
+    touch_seq: AtomicU64,
     state: Arc<Mutex<State>>,
     // A concurrent child can use the ordinary writer instead of duplicating
     // one service's optional cold native reconstruction and canonical scans.
@@ -201,9 +289,16 @@ pub struct ReceivedPackCache {
 }
 
 impl ReceivedPackCache {
+    #[cfg(test)]
     pub(crate) fn new(max_bytes: usize) -> Self {
+        Self::with_policy(max_bytes, EvictionPolicy::S3FifoAdaptive)
+    }
+
+    pub(crate) fn with_policy(max_bytes: usize, policy: EvictionPolicy) -> Self {
         Self {
             max_bytes,
+            policy,
+            touch_seq: AtomicU64::new(1),
             state: Arc::new(Mutex::new(State::default())),
             restoration: Mutex::new(()),
         }
@@ -267,10 +362,7 @@ impl ReceivedPackCache {
             || state.resident_bytes.checked_add(state.reserved_bytes)?
                 > self.max_bytes.checked_sub(charge)?
         {
-            let index = state
-                .entries
-                .iter()
-                .position(|entry| Arc::strong_count(entry) == 1)?;
+            let index = state.select_victim_index(self.policy)?;
             let removed = state.entries.remove(index);
             state.resident_bytes -= removed.charge;
             drop(removed);
@@ -452,6 +544,9 @@ impl ReceivedPackCache {
             maximum_delta_fanout: dependencies.fanout,
             binding: [0; 32],
             charge,
+            freq: AtomicU8::new(0),
+            in_main: AtomicBool::new(self.policy == EvictionPolicy::LruBaseline),
+            last_touch_seq: AtomicU64::new(self.touch_seq.fetch_add(1, Ordering::Relaxed)),
         };
         entry.binding = metadata_binding(&entry, deadline)?;
         check(deadline)?;
@@ -513,9 +608,20 @@ impl ReceivedPackCache {
         live: &mut impl FnMut() -> bool,
     ) -> Result<Option<ReceivedPackPayload>, PackWriteError> {
         if let Some(pack) = composition::select(self, keys, limits, allow_ofs_delta, held, live)? {
+            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+            for entry in &pack.entries {
+                entry.note_hit(seq);
+            }
             return Ok(Some(pack));
         }
-        selective::select(self, keys, limits, allow_ofs_delta, held, live).map_err(Into::into)
+        let selected = selective::select(self, keys, limits, allow_ofs_delta, held, live)?;
+        if let Some(ref pack) = selected {
+            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+            for entry in &pack.entries {
+                entry.note_hit(seq);
+            }
+        }
+        Ok(selected)
     }
 
     /// Preserve a non-empty, closed retained subset while the native writer
@@ -633,6 +739,9 @@ impl Reservation {
             .any(|existing| existing.receipt == entry.receipt && existing.objects == entry.objects)
         {
             return;
+        }
+        if state.ghost_set.remove(&entry.receipt.sha256) {
+            entry.in_main.store(true, Ordering::Relaxed);
         }
         state.entries.push(Arc::new(entry));
         state.reserved_bytes -= self.charge;

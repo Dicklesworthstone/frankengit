@@ -3,10 +3,10 @@
 //! objects before consulting this accelerator.
 
 use super::{
-    BTreeMap, CanonicalBlobReader, DELTA_INDEX_BLOCK_BYTES, DELTA_MAX_MATCH_CHAIN,
+    BTreeMap, BTreeSet, CanonicalBlobReader, DELTA_INDEX_BLOCK_BYTES, DELTA_MAX_MATCH_CHAIN,
     DELTA_PROBE_SAMPLES, Deadline, DeflateLimits, DeflateReceipt, DeterministicPackEncoder,
     DigestHasher, ENCODER_INPUT_CHUNK_BYTES, ObjectId, PackEntryEncoder, PackLimits,
-    PackWriteError, PackWriteProfile, Sha256Hasher, checkpoint,
+    PackWriteError, PackWriteProfile, Sha256Hasher, VecDeque, checkpoint,
 };
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +14,27 @@ use std::sync::{Arc, Mutex};
 // This is deliberately conservative for the map node, FIFO key, Arc and receipt.
 const ENTRY_OVERHEAD: usize = 512;
 const CACHE_VERSION: &[u8] = b"fgit/pack-computation-cache/v1\0";
+const MAX_GHOST_KEYS: usize = 1024;
+const MAX_FREQ: u8 = 3;
+const DEFAULT_SMALL_RATIO_PERMILLE: u16 = 100;
+const MIN_SMALL_RATIO_PERMILLE: u16 = 50;
+const MAX_SMALL_RATIO_PERMILLE: u16 = 250;
+const ADAPT_HYSTERESIS_WINDOW: u64 = 64;
+
+/// Selectable replacement policy for [`PackComputationCache`] (`frankengit-b74j`).
+///
+/// Behavioral transparency invariant: replacement policy changes only hit rate
+/// and memory retention, never pack bytes, ordering, or tie-breaks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PackEvictionPolicy {
+    /// S3-FIFO with bounded integer hysteresis split (`[5%, 25%]` Small / Main).
+    #[default]
+    S3FifoAdaptive,
+    /// S3-FIFO with fixed `10%` Small / `90%` Main split.
+    S3FifoStatic,
+    /// Exact deterministic LRU baseline comparator / instant rollback.
+    LruBaseline,
+}
 
 /// Observable derived-cache counters, never authority or publication evidence.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -29,6 +50,16 @@ pub struct PackCacheStats {
     pub misses: u64,
     pub invalidations: u64,
     pub evictions: u64,
+    /// Compact key-only ghost hits re-admitted directly into `Main`.
+    pub ghost_hits: u64,
+    /// Hot entries promoted from `Small` into `Main`.
+    pub promotions: u64,
+    /// One-hit entries evicted from `Small`.
+    pub small_evictions: u64,
+    /// Entries evicted from `Main` (or LRU).
+    pub main_evictions: u64,
+    /// Active small-queue target share in permille (`[50, 250]`).
+    pub small_ratio_permille: u16,
     /// Logical DEFLATE work, including the original charges on cache hits.
     pub compression_work_units: u64,
 }
@@ -36,29 +67,211 @@ pub struct PackCacheStats {
 /// A bounded, disposable cache shared by the node's serving children.
 ///
 /// Capacity includes retained payloads, captures in flight, and a conservative
-/// metadata charge. FIFO eviction skips entries pinned by active readers.
-/// Unavailable capacity and disabled/poisoned caches change computation only,
-/// never pack decisions. Entries cannot add objects to a selection and do not
-/// survive process restart. Caller-owned delta programs are ordinary planning
-/// output, separate from the cache's retained or captured copy.
+/// metadata charge. S3-FIFO (or `LruBaseline`) eviction skips entries pinned by
+/// active readers. Unavailable capacity and disabled/poisoned caches change
+/// computation only, never pack decisions. Entries cannot add objects to a
+/// selection and do not survive process restart. Caller-owned delta programs
+/// are ordinary planning output, separate from the cache's retained or captured
+/// copy.
 #[derive(Debug)]
 pub struct PackComputationCache {
     max_bytes: usize,
+    policy: PackEvictionPolicy,
     state: Mutex<State>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
+    policy: PackEvictionPolicy,
     entries: BTreeMap<[u8; 32], Retained>,
-    // A tree releases nodes as entries leave; a VecDeque would retain its
-    // high-water allocation after many small entries were replaced by a few
-    // large ones, outside the live-entry accounting.
-    order: BTreeMap<u64, [u8; 32]>,
+    // Separate Small and Main sequence trees release nodes as entries leave
+    // without retaining high-water VecDeque capacity outside live accounting.
+    small_order: BTreeMap<u64, [u8; 32]>,
+    main_order: BTreeMap<u64, [u8; 32]>,
+    small_bytes: usize,
+    main_bytes: usize,
+    // Compact 32-byte key-only ghost ring (never holds payloads).
+    ghost_order: VecDeque<[u8; 32]>,
+    ghost_set: BTreeSet<[u8; 32]>,
+    small_ratio_permille: u16,
+    window_small_evictions: u64,
+    window_promotions: u64,
+    window_ghost_hits: u64,
+    window_misses: u64,
     next: u64,
     stats: PackCacheStats,
 }
 
 impl State {
+    fn new(policy: PackEvictionPolicy) -> Self {
+        Self {
+            policy,
+            entries: BTreeMap::new(),
+            small_order: BTreeMap::new(),
+            main_order: BTreeMap::new(),
+            small_bytes: 0,
+            main_bytes: 0,
+            ghost_order: VecDeque::new(),
+            ghost_set: BTreeSet::new(),
+            small_ratio_permille: DEFAULT_SMALL_RATIO_PERMILLE,
+            window_small_evictions: 0,
+            window_promotions: 0,
+            window_ghost_hits: 0,
+            window_misses: 0,
+            next: 0,
+            stats: PackCacheStats {
+                small_ratio_permille: DEFAULT_SMALL_RATIO_PERMILLE,
+                ..PackCacheStats::default()
+            },
+        }
+    }
+
+    fn alloc_seq(&mut self) -> Option<u64> {
+        let seq = self.next;
+        self.next = seq.checked_add(1)?;
+        Some(seq)
+    }
+
+    fn record_ghost(&mut self, key: [u8; 32]) {
+        if self.ghost_set.insert(key) {
+            self.ghost_order.push_back(key);
+            while self.ghost_set.len() > MAX_GHOST_KEYS {
+                if let Some(old) = self.ghost_order.pop_front() {
+                    self.ghost_set.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    const fn small_cap_bytes(&self, capacity: usize) -> usize {
+        let scaled = (capacity as u128 * self.small_ratio_permille as u128) / 1000_u128;
+        if scaled == 0 && capacity > 0 {
+            1
+        } else {
+            scaled as usize
+        }
+    }
+
+    fn maybe_adapt_split(&mut self) {
+        if self.policy != PackEvictionPolicy::S3FifoAdaptive {
+            return;
+        }
+        let total = self
+            .window_small_evictions
+            .saturating_add(self.window_promotions);
+        if total < ADAPT_HYSTERESIS_WINDOW {
+            return;
+        }
+        let promo_ppm = self
+            .window_promotions
+            .saturating_mul(1_000_000)
+            .checked_div(total)
+            .unwrap_or(0);
+        let ghost_denom = self.window_misses.max(self.window_ghost_hits).max(1);
+        let ghost_ppm = self
+            .window_ghost_hits
+            .saturating_mul(1_000_000)
+            .checked_div(ghost_denom)
+            .unwrap_or(0);
+        if ghost_ppm >= 150_000 && self.small_ratio_permille < MAX_SMALL_RATIO_PERMILLE {
+            self.small_ratio_permille = self
+                .small_ratio_permille
+                .saturating_add(10)
+                .min(MAX_SMALL_RATIO_PERMILLE);
+        } else if ghost_ppm <= 30_000
+            && promo_ppm <= 100_000
+            && self.small_ratio_permille > MIN_SMALL_RATIO_PERMILLE
+        {
+            self.small_ratio_permille = self
+                .small_ratio_permille
+                .saturating_sub(10)
+                .max(MIN_SMALL_RATIO_PERMILLE);
+        }
+        self.stats.small_ratio_permille = self.small_ratio_permille;
+        self.window_small_evictions = 0;
+        self.window_promotions = 0;
+        self.window_ghost_hits = 0;
+        self.window_misses = 0;
+    }
+
+    fn evict_one_small(&mut self) -> bool {
+        let candidate = self.small_order.iter().find_map(|(sequence, key)| {
+            self.entries
+                .get(key)
+                .filter(|retained| Arc::strong_count(&retained.entry) == 1)
+                .map(|retained| (*sequence, *key, retained.freq))
+        });
+        let Some((sequence, key, freq)) = candidate else {
+            return false;
+        };
+        self.small_order.remove(&sequence);
+        if freq > 0 {
+            // Promote hot Small entry to Main (resetting freq to 0).
+            if let Some(new_seq) = self.alloc_seq()
+                && let Some(retained) = self.entries.get_mut(&key)
+            {
+                retained.freq = 0;
+                retained.in_main = true;
+                retained.sequence = new_seq;
+                self.small_bytes = self.small_bytes.saturating_sub(retained.charge);
+                self.main_bytes = self.main_bytes.saturating_add(retained.charge);
+                self.main_order.insert(new_seq, key);
+                self.stats.promotions = self.stats.promotions.saturating_add(1);
+                self.window_promotions = self.window_promotions.saturating_add(1);
+                return true;
+            }
+        }
+        if let Some(removed) = self.entries.remove(&key) {
+            self.small_bytes = self.small_bytes.saturating_sub(removed.charge);
+            self.stats.resident_bytes -= removed.charge;
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+            self.stats.small_evictions = self.stats.small_evictions.saturating_add(1);
+            self.window_small_evictions = self.window_small_evictions.saturating_add(1);
+            self.record_ghost(key);
+        }
+        self.stats.entries = self.entries.len();
+        true
+    }
+
+    fn evict_one_main(&mut self) -> bool {
+        let mut spins = self.main_order.len().saturating_mul(4).saturating_add(1);
+        while spins > 0 {
+            spins -= 1;
+            let candidate = self.main_order.iter().find_map(|(sequence, key)| {
+                self.entries
+                    .get(key)
+                    .filter(|retained| Arc::strong_count(&retained.entry) == 1)
+                    .map(|retained| (*sequence, *key, retained.freq))
+            });
+            let Some((sequence, key, freq)) = candidate else {
+                return false;
+            };
+            self.main_order.remove(&sequence);
+            if self.policy != PackEvictionPolicy::LruBaseline
+                && freq > 0
+                && spins > 0
+                && let Some(new_seq) = self.alloc_seq()
+                && let Some(retained) = self.entries.get_mut(&key)
+            {
+                retained.freq -= 1;
+                retained.sequence = new_seq;
+                self.main_order.insert(new_seq, key);
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&key) {
+                self.main_bytes = self.main_bytes.saturating_sub(removed.charge);
+                self.stats.resident_bytes -= removed.charge;
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                self.stats.main_evictions = self.stats.main_evictions.saturating_add(1);
+            }
+            self.stats.entries = self.entries.len();
+            return true;
+        }
+        false
+    }
+
     fn reserve(&mut self, capacity: usize, additional: usize) -> bool {
         let Some(available) = capacity
             .checked_sub(self.stats.reserved_bytes)
@@ -66,25 +279,30 @@ impl State {
         else {
             return false;
         };
-        while self.stats.resident_bytes > available {
-            // A lookup holds its Arc through checksum verification and replay.
-            // Removing such an entry would free its accounting before its bytes.
-            let victim = self.order.iter().find_map(|(sequence, key)| {
-                self.entries
-                    .get(key)
-                    .filter(|retained| Arc::strong_count(&retained.entry) == 1)
-                    .map(|_| (*sequence, *key))
-            });
-            let Some((sequence, key)) = victim else {
-                return false;
+        let mut guard_steps = self.entries.len().saturating_mul(6).saturating_add(16);
+        while self.stats.resident_bytes > available && guard_steps > 0 {
+            guard_steps -= 1;
+            let made_progress = if self.policy == PackEvictionPolicy::LruBaseline {
+                self.evict_one_main() || self.evict_one_small()
+            } else {
+                let small_cap = self.small_cap_bytes(capacity);
+                let prefer_small = self.main_order.is_empty() || self.small_bytes > small_cap;
+                if prefer_small {
+                    let evicted_small = self.evict_one_small();
+                    evicted_small || self.evict_one_main()
+                } else {
+                    let evicted_main = self.evict_one_main();
+                    evicted_main || self.evict_one_small()
+                }
             };
-            self.order.remove(&sequence);
-            if let Some(removed) = self.entries.remove(&key) {
-                self.stats.resident_bytes -= removed.charge;
-                self.stats.evictions = self.stats.evictions.saturating_add(1);
+            if !made_progress {
+                return false;
             }
-            self.stats.entries = self.entries.len();
         }
+        if self.stats.resident_bytes > available {
+            return false;
+        }
+        self.maybe_adapt_split();
         self.stats.reserved_bytes += additional;
         true
     }
@@ -95,6 +313,8 @@ struct Retained {
     entry: Arc<Entry>,
     charge: usize,
     sequence: u64,
+    freq: u8,
+    in_main: bool,
 }
 
 #[derive(Debug)]
@@ -255,20 +475,32 @@ impl Reservation<'_> {
         if state.entries.contains_key(&key) {
             return Ok(());
         }
-        let sequence = state.next;
-        let Some(next) = sequence.checked_add(1) else {
+        let Some(sequence) = state.alloc_seq() else {
             return Ok(());
         };
+        let ghost_hit = state.ghost_set.remove(&key);
+        if ghost_hit {
+            state.stats.ghost_hits = state.stats.ghost_hits.saturating_add(1);
+            state.window_ghost_hits = state.window_ghost_hits.saturating_add(1);
+        }
+        let admit_main = state.policy == PackEvictionPolicy::LruBaseline || ghost_hit;
         state.entries.insert(
             key,
             Retained {
                 entry: Arc::new(entry),
                 charge: self.charge,
                 sequence,
+                freq: 0,
+                in_main: admit_main,
             },
         );
-        state.order.insert(sequence, key);
-        state.next = next;
+        if admit_main {
+            state.main_order.insert(sequence, key);
+            state.main_bytes = state.main_bytes.saturating_add(self.charge);
+        } else {
+            state.small_order.insert(sequence, key);
+            state.small_bytes = state.small_bytes.saturating_add(self.charge);
+        }
         // Transfer the existing reservation atomically; insertion allocates
         // no second payload and cannot overcommit another worker's capture.
         state.stats.reserved_bytes -= self.charge;
@@ -300,10 +532,23 @@ impl PackComputationCache {
     /// `0` disables retention. Oversized entries are computed without caching.
     #[must_use]
     pub fn new(max_bytes: usize) -> Self {
+        Self::with_policy(max_bytes, PackEvictionPolicy::S3FifoAdaptive)
+    }
+
+    /// Creates a bounded cache using an explicit replacement policy
+    /// (`S3FifoAdaptive`, `S3FifoStatic`, or `LruBaseline`).
+    #[must_use]
+    pub fn with_policy(max_bytes: usize, policy: PackEvictionPolicy) -> Self {
         Self {
             max_bytes,
-            state: Mutex::new(State::default()),
+            policy,
+            state: Mutex::new(State::new(policy)),
         }
+    }
+
+    #[must_use]
+    pub const fn policy(&self) -> PackEvictionPolicy {
+        self.policy
     }
 
     #[must_use]
@@ -347,17 +592,32 @@ impl PackComputationCache {
             let Ok(mut state) = self.state.lock() else {
                 return Ok(None);
             };
-            match state
-                .entries
-                .get(key)
-                .map(|retained| Arc::clone(&retained.entry))
-            {
-                Some(entry) => entry,
+            let policy = state.policy;
+            let (cloned, lru_old_seq) = match state.entries.get_mut(key) {
+                Some(retained) => {
+                    retained.freq = retained.freq.saturating_add(1).min(MAX_FREQ);
+                    let cloned = Arc::clone(&retained.entry);
+                    let old_seq =
+                        (policy == PackEvictionPolicy::LruBaseline && retained.in_main)
+                            .then_some(retained.sequence);
+                    (cloned, old_seq)
+                }
                 None => {
                     state.stats.misses = state.stats.misses.saturating_add(1);
+                    state.window_misses = state.window_misses.saturating_add(1);
                     return Ok(None);
                 }
+            };
+            if let Some(old_seq) = lru_old_seq
+                && let Some(new_seq) = state.alloc_seq()
+            {
+                state.main_order.remove(&old_seq);
+                state.main_order.insert(new_seq, *key);
+                if let Some(retained) = state.entries.get_mut(key) {
+                    retained.sequence = new_seq;
+                }
             }
+            cloned
         };
         // Check outside the lock, in bounded cancellable steps. Cancellation
         // is not corruption: it leaves the entry and invalidation count alone.
@@ -377,7 +637,13 @@ impl PackComputationCache {
                         .is_some_and(|stored| Arc::strong_count(&stored.entry) == 1)
                 {
                     if let Some(removed) = state.entries.remove(key) {
-                        state.order.remove(&removed.sequence);
+                        if removed.in_main {
+                            state.main_order.remove(&removed.sequence);
+                            state.main_bytes = state.main_bytes.saturating_sub(removed.charge);
+                        } else {
+                            state.small_order.remove(&removed.sequence);
+                            state.small_bytes = state.small_bytes.saturating_sub(removed.charge);
+                        }
                         state.stats.resident_bytes -= removed.charge;
                     }
                     state.stats.entries = state.entries.len();

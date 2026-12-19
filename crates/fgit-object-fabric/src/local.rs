@@ -227,6 +227,84 @@ pub enum LocalCrashPoint {
     BeforeStageCleanup,
 }
 
+/// Lightweight metadata fingerprint of a canonical immutable backing file.
+///
+/// Used by process-local decode caches to confirm via one `lstat` that the
+/// underlying loose object or segment file still exists unmodified on disk
+/// before serving cached bytes, so parked, deleted, compacted, or replaced
+/// storage files are never masked by stale in-memory hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackingFileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl BackingFileStamp {
+    pub(crate) fn from_path(path: PathBuf) -> Option<Self> {
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+
+    /// Returns `true` only when the backing path is still a regular file with
+    /// identical size, timestamp, and Unix device/inode/ctime metadata.
+    #[must_use]
+    pub fn still_matches(&self) -> bool {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !meta.file_type().is_file()
+            || meta.len() != self.len
+            || meta.modified().ok() != self.modified
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev() == self.dev
+                && meta.ino() == self.ino
+                && meta.ctime() == self.ctime_sec
+                && meta.ctime_nsec() == self.ctime_nsec
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 /// Kind and exact payload length of one stored object, as its envelope
 /// declares them. Unverified against the payload; see
 /// [`LocalFilesystemFabric::read_header_bounded`].
@@ -1041,6 +1119,28 @@ impl LocalFilesystemFabric {
         let object = self.load_object_within(identity, Some(maximum_payload_bytes))?;
         let placement = self.placement_for(Self::object_envelope_id(&object)?)?;
         Ok(WholeObjectRead { object, placement })
+    }
+
+    /// Captures a lightweight metadata fingerprint (`lstat`) of the canonical
+    /// backing file currently serving `identity` (compacted segment, live batch
+    /// segment, or loose object file). Callers holding a process-local decode
+    /// cache validate [`BackingFileStamp::still_matches`] before trusting a
+    /// cached payload so missing, parked, compacted, or replaced canonical
+    /// files are never masked by stale in-memory hints.
+    #[must_use]
+    pub fn backing_file_stamp(&self, identity: GitOid) -> Option<BackingFileStamp> {
+        if let Ok(Some(loc)) = self.lookup_compacted_location_cached(identity)
+            && let Some(stamp) = BackingFileStamp::from_path(loc.segment_path)
+        {
+            return Some(stamp);
+        }
+        if let Ok(segments::BatchCacheLookup::Hit(loc)) =
+            self.live_batch_segment_location_cached(identity)
+            && let Some(stamp) = BackingFileStamp::from_path(loc.segment_path)
+        {
+            return Some(stamp);
+        }
+        BackingFileStamp::from_path(self.object_path(identity))
     }
 
     /// Read one stored object's kind and exact payload length from its

@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 
 mod cache;
-pub use cache::{MemoizedPackEncoder, PackCacheStats, PackComputationCache};
+pub use cache::{MemoizedPackEncoder, PackCacheStats, PackComputationCache, PackEvictionPolicy};
 mod blob_stream;
 pub use blob_stream::{CanonicalBlobReader, CanonicalBlobStream};
 mod ordering;

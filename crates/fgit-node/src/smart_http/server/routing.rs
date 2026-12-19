@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fgit_types::{
@@ -521,6 +521,7 @@ pub(super) enum Profiles {
         ingress: HttpLimits,
         residency: Option<CatalogResidencyPolicy>,
         open_limiter: Arc<OpenConcurrencyLimiter>,
+        eviction_tracker: Mutex<crate::s3_fifo::RouteResidencyEvictionTracker>,
     },
 }
 
@@ -665,21 +666,31 @@ impl Profiles {
             });
             selected.insert(route.path, profile);
         }
+        let eviction_tracker = Mutex::new(crate::s3_fifo::RouteResidencyEvictionTracker::new(
+            residency.map_or(16, |p| p.max_resident_routes),
+            residency.map_or(
+                crate::s3_fifo::EvictionPolicy::S3FifoAdaptive,
+                |p| p.eviction_policy,
+            ),
+        ));
         Ok(Self::Routed {
             routes: selected,
             ingress,
             residency,
             open_limiter,
+            eviction_tracker,
         })
     }
 
     /// Extracts idle routes past `route_idle_timeout` and trims excess idle
-    /// routes in least-recently-used order down to `max_resident_routes`
-    /// without running synchronous `OneNode::shutdown` on the accept thread.
+    /// routes down to `max_resident_routes` using the configured S3-FIFO (or
+    /// `LruBaseline`) route eviction policy without running synchronous
+    /// `OneNode::shutdown` on the accept thread.
     pub(super) fn begin_evict_idle_routes(&self) -> Vec<EvictionBatch> {
         let Self::Routed {
             routes,
             residency: Some(policy),
+            eviction_tracker,
             ..
         } = self
         else {
@@ -699,23 +710,35 @@ impl Profiles {
                 batches.push(batch);
             }
         }
-        // Enforce global `max_resident_routes` cap across resident routes (LRU
-        // over idle routes with deterministic route-path tie-break).
+        // Enforce global `max_resident_routes` cap across resident routes
+        // (S3-FIFO protects hot reused routes over one-hit cold route bursts,
+        // with deterministic route-path tie-break and exact LruBaseline rollback).
         let mut active_routes = 0_usize;
-        let mut resident_idle: Vec<(std::time::Instant, &str, &Profile)> = Vec::new();
+        let mut resident_idle: Vec<(u8, u8, std::time::Instant, &str, &Profile)> = Vec::new();
+        let tracker_guard = eviction_tracker.lock().ok();
         for (path, profile) in routes {
             let stats = profile.nodes.residency_stats();
             if stats.active_leases > 0 {
                 active_routes = active_routes.saturating_add(1);
             } else if stats.idle_nodes > 0 {
-                resident_idle.push((profile.nodes.last_activity(), path.as_str(), profile));
+                let last_act = profile.nodes.last_activity();
+                let (tier, freq, ts) = tracker_guard.as_ref().map_or((0, 0, last_act), |t| {
+                    t.eviction_priority_key(path.as_str(), stats.warm_reuses, last_act)
+                });
+                resident_idle.push((tier, freq, ts, path.as_str(), profile));
             }
         }
+        drop(tracker_guard);
         let idle_budget = policy.max_resident_routes.saturating_sub(active_routes);
         if resident_idle.len() > idle_budget {
-            resident_idle.sort_by(|(t1, p1, _), (t2, p2, _)| t1.cmp(t2).then_with(|| p1.cmp(p2)));
+            resident_idle.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(b.3))
+            });
             let excess = resident_idle.len() - idle_budget;
-            for (_, _, profile) in resident_idle.into_iter().take(excess) {
+            for (_, _, _, _, profile) in resident_idle.into_iter().take(excess) {
                 if let Some(batch) = profile.nodes.begin_evict_idle_older_than(Duration::ZERO) {
                     batches.push(batch);
                 }
@@ -957,7 +980,18 @@ impl Profiles {
     pub(super) fn select(&self, target: &str) -> Option<&Profile> {
         match self {
             Self::Single(profile) => Some(profile),
-            Self::Routed { routes, .. } => routes.get(repository_path(target)?),
+            Self::Routed {
+                routes,
+                eviction_tracker,
+                ..
+            } => {
+                let path = repository_path(target)?;
+                let profile = routes.get(path)?;
+                if let Ok(mut tracker) = eviction_tracker.lock() {
+                    tracker.touch_route(path);
+                }
+                Some(profile)
+            }
         }
     }
 

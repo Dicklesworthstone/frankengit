@@ -43,11 +43,11 @@ const WATERMARK_MAX_BYTES: u64 = 512;
 static WATERMARK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validated bounded-residency and cold-wake policy for a shared multi-route
-/// listener (`frankengit-t82l`).
+/// listener (`frankengit-t82l`, `frankengit-b74j`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogResidencyPolicy {
     /// Maximum routes permitted to keep warm idle `OneNode` handles resident at
-    /// once; excess least-recently-used idle routes evict to `Dormant`.
+    /// once; excess idle routes evict to `Dormant` using `eviction_policy`.
     pub max_resident_routes: usize,
     /// Idle duration after which a route's idle `OneNode` handles are closed
     /// and its disposable in-memory caches are reset.
@@ -55,10 +55,14 @@ pub struct CatalogResidencyPolicy {
     /// Hard upper bound on simultaneous cold `OneNode::open_existing` calls
     /// across the entire shared listener.
     pub max_concurrent_opens: usize,
+    /// Replacement policy used when trimming excess idle routes above
+    /// `max_resident_routes` (default [`crate::s3_fifo::EvictionPolicy::S3FifoAdaptive`]).
+    pub eviction_policy: crate::s3_fifo::EvictionPolicy,
 }
 
 impl CatalogResidencyPolicy {
-    /// Validates and builds a finite catalog residency policy.
+    /// Validates and builds a finite catalog residency policy using the default
+    /// S3-FIFO adaptive route eviction policy.
     pub const fn try_new(
         max_resident_routes: usize,
         route_idle_timeout: Duration,
@@ -77,7 +81,19 @@ impl CatalogResidencyPolicy {
             max_resident_routes,
             route_idle_timeout,
             max_concurrent_opens,
+            eviction_policy: crate::s3_fifo::EvictionPolicy::S3FifoAdaptive,
         })
+    }
+
+    /// Overrides the route-residency eviction policy (`S3FifoAdaptive`,
+    /// `S3FifoStatic`, or `LruBaseline` rollback).
+    #[must_use]
+    pub const fn with_eviction_policy(
+        mut self,
+        eviction_policy: crate::s3_fifo::EvictionPolicy,
+    ) -> Self {
+        self.eviction_policy = eviction_policy;
+        self
     }
 }
 

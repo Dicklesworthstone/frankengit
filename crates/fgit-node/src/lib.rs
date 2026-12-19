@@ -106,6 +106,12 @@ pub use plane_channel::{
     VerifiedPlaneIntent, VerifiedPlaneMessage, derive_plane_idempotency_key, verify_signed_frame,
 };
 pub mod releases_attachments;
+pub mod s3_fifo;
+pub use s3_fifo::{
+    A11LossMatrix, AdmissionAction, CacheDomainKey, CacheKeyBytes, CacheKeyKind,
+    DEFAULT_S3_FIFO_SHARDS, EvictionPolicy, InsertOutcome, PosteriorCoreCard,
+    RouteResidencyEvictionTracker, S3FifoCache, S3FifoConfig, S3FifoStats, ShardedS3FifoCache,
+};
 pub use releases_attachments::{
     ATTACHMENT_TRUST_DOMAIN, AttachReleaseAssetInput, CreateAttachmentInput, CreateReleaseInput,
     CustodyByteTotals, CustodyDomain, DEFAULT_MAX_CUSTODY_BYTES, FORGE_CUSTODY_SUBDIR,
@@ -271,7 +277,8 @@ use fgit_object_fabric::{ObjectEnvelope, ObjectKind, SegmentLimits};
 use fgit_pack::{
     CanonicalBlobReader, CanonicalBlobStream, CanonicalObjectSource, CanonicalPackObject,
     MAX_THIN_BASES_PER_TARGET, MemoizedPackEncoder, PackBoundaryScanner, PackCacheStats,
-    PackComputationCache, PackError, PackLimits, PackOrderKey, PackOrderingSource, PackPlanner,
+    PackComputationCache, PackError, PackEvictionPolicy, PackLimits, PackOrderKey,
+    PackOrderingSource, PackPlanner,
     PackWriteError, PackWriteProfile, PackWriteReceipt, PackWriter, ScanStatus, ThinBase,
 };
 use fgit_reference::intent::TransactionRequest;
@@ -4352,8 +4359,135 @@ fn native_object_type(kind: ObjectKind) -> Result<ObjectType, PackWriteError> {
     })
 }
 
+const DEFAULT_OBJECT_DECODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_OBJECT_DECODE_CACHE_ENTRIES: usize = 16_384;
+
+const fn to_pack_eviction_policy(policy: EvictionPolicy) -> PackEvictionPolicy {
+    match policy {
+        EvictionPolicy::S3FifoAdaptive => PackEvictionPolicy::S3FifoAdaptive,
+        EvictionPolicy::S3FifoStatic => PackEvictionPolicy::S3FifoStatic,
+        EvictionPolicy::LruBaseline => PackEvictionPolicy::LruBaseline,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedDecodedObject {
+    pub(crate) object_type: ObjectType,
+    pub(crate) payload: Arc<[u8]>,
+    pub(crate) backing_stamp: fgit_object_fabric::local::BackingFileStamp,
+}
+
+/// Process-local wrapper around [`LocalFilesystemFabric`] attaching the
+/// node's sharded S3-FIFO object decode cache while keeping raw fabric reads
+/// (e.g. `fsck`, repair scrubbers, placement writes) directly accessible via
+/// [`std::ops::Deref`].
+#[derive(Debug)]
+pub(crate) struct NodeObjectFabric {
+    inner: LocalFilesystemFabric,
+    tenant_id: TenantId,
+    repository_id: RepositoryId,
+    object_decode_cache: Arc<ShardedS3FifoCache<GitOid, CachedDecodedObject>>,
+}
+
+impl NodeObjectFabric {
+    const fn new(
+        inner: LocalFilesystemFabric,
+        tenant_id: TenantId,
+        repository_id: RepositoryId,
+        object_decode_cache: Arc<ShardedS3FifoCache<GitOid, CachedDecodedObject>>,
+    ) -> Self {
+        Self {
+            inner,
+            tenant_id,
+            repository_id,
+            object_decode_cache,
+        }
+    }
+
+    pub(crate) fn rebind(&mut self, inner: LocalFilesystemFabric) {
+        self.inner = inner;
+        self.object_decode_cache.clear();
+    }
+}
+
+impl std::ops::Deref for NodeObjectFabric {
+    type Target = LocalFilesystemFabric;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl ImmutableObjectFabric for NodeObjectFabric {
+    fn capabilities(&self) -> fgit_object_fabric::fabric::FabricCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn put_if_absent(
+        &self,
+        object: VerifiedObject,
+        admission: PlacementAdmission<'_>,
+    ) -> Result<PutIfAbsent, StoreRefusal> {
+        self.inner.put_if_absent(object, admission)
+    }
+
+    fn read_whole(
+        &self,
+        identity: GitOid,
+    ) -> Result<fgit_object_fabric::fabric::WholeObjectRead, StoreRefusal> {
+        self.inner.read_whole(identity)
+    }
+
+    fn read_range_verified(
+        &self,
+        identity: GitOid,
+        range: fgit_object_fabric::fabric::ObjectRange,
+    ) -> Result<fgit_object_fabric::fabric::VerifiedRangeRead, StoreRefusal> {
+        self.inner.read_range_verified(identity, range)
+    }
+
+    fn write_manifest(
+        &self,
+        manifest: &fgit_object_fabric::fabric::SegmentManifest,
+    ) -> Result<fgit_types::SegmentManifestId, StoreRefusal> {
+        self.inner.write_manifest(manifest)
+    }
+
+    fn read_manifest(
+        &self,
+        identity: fgit_types::SegmentManifestId,
+    ) -> Result<fgit_object_fabric::fabric::SegmentManifest, StoreRefusal> {
+        self.inner.read_manifest(identity)
+    }
+
+    fn publish_retention_root<R: fgit_object_fabric::fabric::AuthenticatedRetentionRegistry>(
+        &self,
+        registry: &R,
+        proposal: &fgit_object_fabric::fabric::RetentionRootProposal,
+    ) -> Result<fgit_object_fabric::fabric::PublicationState, StoreRefusal> {
+        self.inner.publish_retention_root(registry, proposal)
+    }
+
+    fn delete_if_unretained<R: fgit_object_fabric::fabric::AuthenticatedRetentionRegistry>(
+        &self,
+        registry: &R,
+        identity: GitOid,
+    ) -> Result<fgit_object_fabric::fabric::DeletionReceipt, StoreRefusal> {
+        let receipt = self.inner.delete_if_unretained(registry, identity)?;
+        let domain_key = CacheDomainKey::new(
+            self.tenant_id,
+            self.repository_id,
+            identity.algorithm(),
+            CacheKeyKind::ObjectDecode,
+            identity,
+        );
+        let _ = self.object_decode_cache.remove(&domain_key);
+        Ok(receipt)
+    }
+}
+
 struct VerifiedFabricPackSource<'a> {
-    fabric: &'a LocalFilesystemFabric,
+    fabric: &'a NodeObjectFabric,
     object_format: GitHashAlgorithm,
     maximum_object_bytes: usize,
     /// Object-fabric reads remain database work even when their selected-pack
@@ -4469,12 +4603,88 @@ impl VerifiedFabricPackSource<'_> {
         id: &GitOid,
         ceiling: Option<&FabricReadCeiling<'_>>,
     ) -> Result<(ObjectType, Vec<u8>), PackWriteError> {
-        self.read_object_using(ceiling, |maximum| {
-            self.fabric
-                .read_whole_bounded(*id, maximum)
-                .map(|read| read.object)
-                .map_err(|error| self.object_read_refusal(*id, error))
-        })
+        let maximum = self.buffered_object_limit();
+        self.session_checkpoint()?;
+        if let Some(ceiling) = ceiling {
+            ceiling.rearm(self.database_context);
+        }
+        if !self.database_read_is_live() {
+            return Err(PackError::DeadlineExceeded.into());
+        }
+        let cache_key = CacheDomainKey::new(
+            self.fabric.tenant_id,
+            self.fabric.repository_id,
+            self.object_format,
+            CacheKeyKind::ObjectDecode,
+            *id,
+        );
+        let cached_hit = match self.fabric.object_decode_cache.get_cloned(&cache_key) {
+            Some(cached) if cached.backing_stamp.still_matches() => Some(cached),
+            Some(_) => {
+                // Canonical backing file disappeared, compacted, or changed on
+                // disk: evict the stale hint and fail closed via canonical read.
+                let _ = self.fabric.object_decode_cache.remove(&cache_key);
+                None
+            }
+            None => None,
+        };
+        let decoded: Result<(ObjectType, Arc<[u8]>), PackWriteError> =
+            if let Some(cached) = cached_hit {
+                if cached.payload.len() > maximum {
+                    Err(PackError::ObjectSizeLimit {
+                        actual: cached.payload.len(),
+                        limit: maximum,
+                    }
+                    .into())
+                } else {
+                    Ok((cached.object_type, cached.payload))
+                }
+            } else {
+                match self.fabric.inner.read_whole_bounded(*id, maximum as u64) {
+                    Ok(read) => {
+                        let object_type =
+                            native_object_type(read.object.envelope().object_kind())?;
+                        let payload: Arc<[u8]> = Arc::from(read.object.payload());
+                        if let Some(backing_stamp) = self.fabric.inner.backing_file_stamp(*id) {
+                            let weight = payload.len().saturating_add(128);
+                            let _ = self.fabric.object_decode_cache.insert(
+                                cache_key,
+                                CachedDecodedObject {
+                                    object_type,
+                                    payload: Arc::clone(&payload),
+                                    backing_stamp,
+                                },
+                                weight,
+                            );
+                        }
+                        Ok((object_type, payload))
+                    }
+                    Err(error) => Err(self.object_read_refusal(*id, error)),
+                }
+            };
+        if let (Some(ceiling), Ok((_, payload))) = (ceiling, &decoded) {
+            ceiling.note_read(self.database_context, payload.len());
+            ceiling.rearm(self.database_context);
+        }
+        self.session_checkpoint()?;
+        if !self.database_read_is_live() {
+            return Err(PackError::DeadlineExceeded.into());
+        }
+        let (object_type, payload) = decoded?;
+        if payload.len() > maximum {
+            return Err(PackError::ObjectSizeLimit {
+                actual: payload.len(),
+                limit: maximum,
+            }
+            .into());
+        }
+        let mut body = Vec::new();
+        body.try_reserve_exact(payload.len())
+            .map_err(|_| PackError::AllocationFailed {
+                requested: payload.len(),
+            })?;
+        body.extend_from_slice(&payload);
+        Ok((object_type, body))
     }
 
     /// Share the same pre/post liveness probes with request-private candidate
@@ -9085,6 +9295,13 @@ pub struct NodeConfig {
     authority_retry_controller: Arc<SharedAdaptiveRetryController>,
     /// Explicit blob allowance for the private file-backed full-bundle importer.
     bundle_import_blob_limit: Option<usize>,
+    /// Active cache eviction policy (`S3FifoAdaptive`, `S3FifoStatic`, or
+    /// `LruBaseline` rollback) governing pack computation, received-pack,
+    /// object-decode, and catalog-residency caches (`frankengit-b74j`).
+    eviction_policy: EvictionPolicy,
+    /// Power-of-2 sharded S3-FIFO object/decode cache keyed strictly by
+    /// `(tenant_id, repository_id, object_format, ObjectDecode, GitOid)`.
+    object_decode_cache: Arc<ShardedS3FifoCache<GitOid, CachedDecodedObject>>,
     /// Disposable deterministic pack computations, shared by this service's
     /// independently reopened children. This cache never selects objects or
     /// grants disclosure; each request authenticates its own selected closure.
@@ -9235,9 +9452,20 @@ impl NodeConfig {
             feature_flags: NodeFeatureFlags::NONE,
             authority_retry_controller: Arc::new(SharedAdaptiveRetryController::new()),
             bundle_import_blob_limit: None,
-            pack_computation_cache: Arc::new(PackComputationCache::new(DEFAULT_PACK_CACHE_BYTES)),
-            received_pack_cache: Arc::new(received_pack::ReceivedPackCache::new(
+            eviction_policy: EvictionPolicy::S3FifoAdaptive,
+            object_decode_cache: Arc::new(ShardedS3FifoCache::new(
+                DEFAULT_OBJECT_DECODE_CACHE_BYTES,
+                DEFAULT_OBJECT_DECODE_CACHE_ENTRIES,
+                EvictionPolicy::S3FifoAdaptive,
+                DEFAULT_S3_FIFO_SHARDS,
+            )),
+            pack_computation_cache: Arc::new(PackComputationCache::with_policy(
+                DEFAULT_PACK_CACHE_BYTES,
+                PackEvictionPolicy::S3FifoAdaptive,
+            )),
+            received_pack_cache: Arc::new(received_pack::ReceivedPackCache::with_policy(
                 DEFAULT_RECEIVED_PACK_CACHE_BYTES,
+                EvictionPolicy::S3FifoAdaptive,
             )),
             ancestry_metadata_cache: Arc::new(ancestry_metadata::AncestryMetadataCache::new(
                 DEFAULT_ANCESTRY_METADATA_CACHE_BYTES,
@@ -10108,6 +10336,54 @@ impl NodeConfig {
         self.max_object_bytes.max(stored)
     }
 
+    /// Selects the cache eviction policy (`S3FifoAdaptive`, `S3FifoStatic`, or
+    /// `LruBaseline` rollback) across this node's object-decode, pack-computation,
+    /// and received-pack caches (`frankengit-b74j`).
+    #[must_use]
+    pub fn with_eviction_policy(mut self, policy: EvictionPolicy) -> Self {
+        self.eviction_policy = policy;
+        self.object_decode_cache = Arc::new(ShardedS3FifoCache::new(
+            self.object_decode_cache.max_bytes(),
+            DEFAULT_OBJECT_DECODE_CACHE_ENTRIES,
+            policy,
+            DEFAULT_S3_FIFO_SHARDS,
+        ));
+        self.pack_computation_cache = Arc::new(PackComputationCache::with_policy(
+            self.pack_computation_cache.max_bytes(),
+            to_pack_eviction_policy(policy),
+        ));
+        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::with_policy(
+            self.received_pack_cache.max_bytes(),
+            policy,
+        ));
+        self
+    }
+
+    /// The configured cache eviction policy.
+    #[must_use]
+    pub const fn eviction_policy(&self) -> EvictionPolicy {
+        self.eviction_policy
+    }
+
+    /// Selects the process-local sharded object/decode cache capacity in bytes.
+    /// Zero disables object decode caching.
+    #[must_use]
+    pub fn with_object_decode_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.object_decode_cache = Arc::new(ShardedS3FifoCache::new(
+            max_bytes,
+            DEFAULT_OBJECT_DECODE_CACHE_ENTRIES,
+            self.eviction_policy,
+            DEFAULT_S3_FIFO_SHARDS,
+        ));
+        self
+    }
+
+    /// The configured byte ceiling for the sharded object/decode cache.
+    #[must_use]
+    pub fn object_decode_cache_bytes(&self) -> usize {
+        self.object_decode_cache.max_bytes()
+    }
+
     /// Selects the process-local pack computation cache capacity in bytes.
     ///
     /// The default is 64 MiB; zero disables retention. Clones of this
@@ -10116,7 +10392,10 @@ impl NodeConfig {
     /// clones, leaving existing siblings' capacity and entries unchanged.
     #[must_use]
     pub fn with_pack_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.pack_computation_cache = Arc::new(PackComputationCache::new(max_bytes));
+        self.pack_computation_cache = Arc::new(PackComputationCache::with_policy(
+            max_bytes,
+            to_pack_eviction_policy(self.eviction_policy),
+        ));
         self
     }
 
@@ -10136,7 +10415,10 @@ impl NodeConfig {
     /// memoization and stores no authority.
     #[must_use]
     pub fn with_received_pack_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::new(max_bytes));
+        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::with_policy(
+            max_bytes,
+            self.eviction_policy,
+        ));
         self
     }
 
@@ -10245,11 +10527,20 @@ impl NodeConfig {
     /// dormant catalog route evicts its last resident node so old disposable
     /// cache allocations drop to zero refcount immediately (`frankengit-t82l`).
     pub(crate) fn reset_disposable_caches(&mut self) {
-        self.pack_computation_cache = Arc::new(PackComputationCache::new(
-            self.pack_computation_cache.max_bytes(),
+        self.object_decode_cache.clear();
+        self.object_decode_cache = Arc::new(ShardedS3FifoCache::new(
+            self.object_decode_cache.max_bytes(),
+            DEFAULT_OBJECT_DECODE_CACHE_ENTRIES,
+            self.eviction_policy,
+            DEFAULT_S3_FIFO_SHARDS,
         ));
-        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::new(
+        self.pack_computation_cache = Arc::new(PackComputationCache::with_policy(
+            self.pack_computation_cache.max_bytes(),
+            to_pack_eviction_policy(self.eviction_policy),
+        ));
+        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::with_policy(
             self.received_pack_cache.max_bytes(),
+            self.eviction_policy,
         ));
         self.ancestry_metadata_cache = Arc::new(ancestry_metadata::AncestryMetadataCache::new(
             self.ancestry_metadata_cache.max_bytes(),
@@ -10485,7 +10776,7 @@ pub struct OneNode {
     pending_object_publication: Mutex<Option<object_publication::ObjectPublicationLease>>,
     admission_materializer: DurableAdmissionMaterializer,
     head_key: HeadKey,
-    fabric: LocalFilesystemFabric,
+    fabric: NodeObjectFabric,
     /// Retained outcome leaves use their own repository-scoped fabric
     /// namespace. They are checkpoint evidence, never native source objects.
     outcome_checkpoint_fabric: LocalFilesystemFabric,
@@ -10950,12 +11241,18 @@ impl OneNode {
             config.repository_id,
             config.creation_repository_incarnation_id,
         );
-        let fabric = open_local_fabric(
+        let fabric_inner = open_local_fabric(
             config.storage_root.clone(),
             namespace.clone(),
             config.fabric_stored_object_limit(),
             config.segment_limits.clone(),
         )?;
+        let fabric = NodeObjectFabric::new(
+            fabric_inner,
+            config.tenant_id,
+            config.repository_id,
+            Arc::clone(&config.object_decode_cache),
+        );
         let outcome_checkpoint_fabric = open_local_fabric(
             config.storage_root.clone(),
             fgit_chronicle::outcome_index_leaf_archive_namespace(config.repository_id),
@@ -11074,6 +11371,19 @@ impl OneNode {
     #[must_use]
     pub fn pack_cache_stats(&self) -> PackCacheStats {
         self.service_config.pack_computation_cache.stats()
+    }
+
+    /// Observes this service's sharded S3-FIFO object/decode cache telemetry
+    /// (including `posterior_core` A11 loss-matrix metrics). Never authority.
+    #[must_use]
+    pub fn object_decode_cache_stats(&self) -> S3FifoStats {
+        self.service_config.object_decode_cache.stats()
+    }
+
+    /// Active cache eviction policy on this node.
+    #[must_use]
+    pub const fn eviction_policy(&self) -> EvictionPolicy {
+        self.service_config.eviction_policy
     }
 
     /// Observes this service's shared authority-CAS contention retry
@@ -15008,7 +15318,7 @@ impl OneNode {
             self.service_config.fabric_stored_object_limit(),
             self.segment_limits.clone(),
         )?;
-        self.fabric = fabric;
+        self.fabric.rebind(fabric);
         self.namespace = namespace;
         Ok(())
     }

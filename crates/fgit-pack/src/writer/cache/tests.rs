@@ -1126,3 +1126,107 @@ fn whole_object_and_delta_keys_remain_disjoint_and_corrupted_probe_recomputes() 
     assert_eq!(calls.get(), 2);
     assert_eq!(probe_cache.stats().invalidations, 1);
 }
+
+#[test]
+fn s3_fifo_pack_computation_cache_resists_scan_pollution_and_preserves_pack_isomorphism() {
+    use super::PackEvictionPolicy;
+
+    let fp = cache::delta_fingerprint(PackWriteProfile::COMPRESSED_V5, &PackLimits::default());
+    let base = git_object_id(ObjectFormat::Sha1, ObjectType::Blob, b"hot-base");
+    let cap = 64 * ENTRY_OVERHEAD; // room for 64 probe entries
+
+    let run_scan = |policy: PackEvictionPolicy| -> (usize, PackCacheStats) {
+        let cache = PackComputationCache::with_policy(cap, policy);
+        // Warm 32 hot entries (accessed twice so S3-FIFO promotes to Main).
+        for idx in 0_u32..32 {
+            let target = git_object_id(ObjectFormat::Sha1, ObjectType::Blob, &idx.to_be_bytes());
+            let _ = cache
+                .probe_score(&fp, base, target, &mut || true, |_| Ok(5))
+                .unwrap();
+            let _ = cache
+                .probe_score(&fp, base, target, &mut || true, |_| Ok(5))
+                .unwrap();
+            let _ = cache
+                .probe_score(&fp, base, target, &mut || true, |_| Ok(5))
+                .unwrap();
+        }
+        // Sweep 300 one-hit-wonder cold entries through the cache (~5x capacity).
+        for cold in 1_000_u32..1_300 {
+            let target = git_object_id(ObjectFormat::Sha1, ObjectType::Blob, &cold.to_be_bytes());
+            let _ = cache
+                .probe_score(&fp, base, target, &mut || true, |_| Ok(1))
+                .unwrap();
+        }
+        // Count surviving hot entries (hitting cache without calling compute).
+        let mut survived = 0_usize;
+        for idx in 0_u32..32 {
+            let target = git_object_id(ObjectFormat::Sha1, ObjectType::Blob, &idx.to_be_bytes());
+            let computed = std::cell::Cell::new(false);
+            let score = cache
+                .probe_score(&fp, base, target, &mut || true, |_| {
+                    computed.set(true);
+                    Ok(5)
+                })
+                .unwrap();
+            assert_eq!(score, 5);
+            if !computed.get() {
+                survived += 1;
+            }
+        }
+        let stats = cache.stats();
+        assert!(stats.resident_bytes <= cap);
+        (survived, stats)
+    };
+
+    let (lru_survived, _) = run_scan(PackEvictionPolicy::LruBaseline);
+    let (static_survived, static_stats) = run_scan(PackEvictionPolicy::S3FifoStatic);
+    let (adaptive_survived, adaptive_stats) = run_scan(PackEvictionPolicy::S3FifoAdaptive);
+
+    assert_eq!(lru_survived, 0, "LRU suffers 100% scan pollution");
+    assert!(
+        static_survived >= 28,
+        "S3-FIFO Static must protect hot pack entries (survived={static_survived}/32, stats={static_stats:?})"
+    );
+    assert!(
+        adaptive_survived >= 28,
+        "S3-FIFO Adaptive must protect hot pack entries (survived={adaptive_survived}/32, stats={adaptive_stats:?})"
+    );
+    assert!(static_stats.promotions > 0);
+    assert!(static_stats.small_evictions > 0);
+
+    // Byte-for-byte pack output isomorphism across all three eviction policies
+    // and both hash domains (SHA-1 and SHA-256).
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let (source, order) = corpus(format);
+        let baseline = write(&source, &order, &[], PackWriteProfile::COMPRESSED_V5, None);
+        for policy in [
+            PackEvictionPolicy::S3FifoAdaptive,
+            PackEvictionPolicy::S3FifoStatic,
+            PackEvictionPolicy::LruBaseline,
+        ] {
+            let cache = Arc::new(PackComputationCache::with_policy(4 * 1024 * 1024, policy));
+            let first = write(
+                &source,
+                &order,
+                &[],
+                PackWriteProfile::COMPRESSED_V5,
+                Some(Arc::clone(&cache)),
+            );
+            let second = write(
+                &source,
+                &order,
+                &[],
+                PackWriteProfile::COMPRESSED_V5,
+                Some(cache),
+            );
+            assert_eq!(
+                first, baseline,
+                "cold pack must match uncached ({format:?}, {policy:?})"
+            );
+            assert_eq!(
+                second, baseline,
+                "warm pack must match uncached ({format:?}, {policy:?})"
+            );
+        }
+    }
+}

@@ -139,6 +139,12 @@ fn routed(profiles: Vec<Profile>) -> Profiles {
         ingress: HttpLimits::default(),
         residency: None,
         open_limiter: Arc::new(crate::node_lanes::OpenConcurrencyLimiter::new(4)),
+        eviction_tracker: std::sync::Mutex::new(
+            crate::s3_fifo::RouteResidencyEvictionTracker::new(
+                0,
+                crate::s3_fifo::EvictionPolicy::S3FifoAdaptive,
+            ),
+        ),
     }
 }
 
@@ -427,6 +433,12 @@ fn catalog_boundary_deadline_and_response_bounds_fail_before_disclosure() {
         ingress: HttpLimits::default(),
         residency: None,
         open_limiter: Arc::new(crate::node_lanes::OpenConcurrencyLimiter::new(4)),
+        eviction_tracker: std::sync::Mutex::new(
+            crate::s3_fifo::RouteResidencyEvictionTracker::new(
+                0,
+                crate::s3_fifo::EvictionPolicy::S3FifoAdaptive,
+            ),
+        ),
     };
     assert_eq!(
         collect(

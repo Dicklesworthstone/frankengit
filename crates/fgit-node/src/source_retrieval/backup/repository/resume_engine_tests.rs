@@ -524,7 +524,8 @@ fn resume_after_first_metadata_link_rechecks_the_partial_batch_before_publicatio
             node.segment_limits.clone(),
         )
         .with_crash_injection(LocalCrashPoint::AfterImmutablePublish);
-        node.fabric = LocalFilesystemFabric::open(fault).unwrap();
+        node.fabric
+            .rebind(LocalFilesystemFabric::open(fault).unwrap());
         let error = graph_from_archive(
             &node,
             &mut archive,
