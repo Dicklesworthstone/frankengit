@@ -382,3 +382,81 @@ fn distinct_ordered_entries_emit_under_strict_create() {
     assert_eq!(reparsed[0].name, b"a");
     assert_eq!(reparsed[1].name, b"b");
 }
+
+/// ATK-002: tree-entry path traversal (`..`, `.`, embedded/leading `/`, empty,
+/// control bytes) and hash-domain width mismatches refuse fail-closed under
+/// `StrictCreate`, paired with clean SHA-1 and SHA-256 permitted twins.
+#[test]
+fn tree_entry_path_traversal_and_hash_domain_width_refusals_paired() {
+    for hostile_name in [
+        &b".."[..],
+        &b"."[..],
+        &b"dir/sub"[..],
+        &b"/etc/passwd"[..],
+        &b""[..],
+        &b"bad\x01name"[..],
+    ] {
+        let body = record(b"100644", hostile_name, 0x33);
+        let err = refusal(
+            &body,
+            AcceptanceProfile::StrictCreate,
+            "hostile tree entry name",
+        );
+        assert_eq!(
+            err,
+            ObjectError::InvalidStrictTreeName,
+            "hostile tree entry {hostile_name:?} must refuse with InvalidStrictTreeName"
+        );
+    }
+
+    // Permitted twin with safe name parses cleanly under StrictCreate.
+    let safe_sha1 = record(b"100644", b"safe-file.txt", 0x33);
+    let parsed_sha1 =
+        parse(&safe_sha1, AcceptanceProfile::StrictCreate).expect("safe SHA-1 tree entry parses");
+    assert_eq!(parsed_sha1.len(), 1);
+    assert_eq!(parsed_sha1[0].name, b"safe-file.txt");
+
+    // Hash-domain width mismatch: parsing a 20-byte SHA-1 tree entry under a
+    // 32-byte SHA-256 limit refuses rather than silently truncating or accepting.
+    let mut sha256_limits = ParseLimits::default();
+    sha256_limits.tree_reference_bytes = 32;
+    let width_err = parse_tree(&safe_sha1, AcceptanceProfile::StrictCreate, &sha256_limits)
+        .expect_err("20-byte SHA-1 tree entry must refuse under 32-byte SHA-256 reference width");
+    assert!(
+        matches!(
+            width_err,
+            ObjectError::MissingTreeNameTerminator
+                | ObjectError::MalformedTreeMode
+                | ObjectError::UnsupportedTreeReferenceWidth { .. }
+                | ObjectError::ObjectTooLarge { .. }
+                | ObjectError::InvalidStrictTreeName
+        ) || format!("{width_err:?}").contains("Truncated"),
+        "width mismatch must fail with a typed ObjectError, got {width_err:?}"
+    );
+
+    // Unsupported arbitrary reference width (e.g. 24 bytes) refuses with UnsupportedTreeReferenceWidth.
+    let mut bad_width_limits = ParseLimits::default();
+    bad_width_limits.tree_reference_bytes = 24;
+    let unsupported = parse_tree(
+        &safe_sha1,
+        AcceptanceProfile::StrictCreate,
+        &bad_width_limits,
+    )
+    .expect_err("non-SHA1/non-SHA256 tree reference width must refuse");
+    assert_eq!(
+        unsupported,
+        ObjectError::UnsupportedTreeReferenceWidth { width: 24 }
+    );
+
+    // Permitted SHA-256 twin (32-byte reference width) parses cleanly.
+    let mut safe_sha256 = b"100644 safe-file.txt\0".to_vec();
+    safe_sha256.extend_from_slice(&[0x44; 32]);
+    let parsed_sha256 = parse_tree(
+        &safe_sha256,
+        AcceptanceProfile::StrictCreate,
+        &sha256_limits,
+    )
+    .expect("canonical 32-byte SHA-256 tree entry parses");
+    assert_eq!(parsed_sha256.len(), 1);
+    assert_eq!(parsed_sha256[0].object_id.len(), 32);
+}

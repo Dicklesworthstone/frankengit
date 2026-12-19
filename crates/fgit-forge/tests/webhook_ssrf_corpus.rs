@@ -404,3 +404,21 @@ fn retry_schedule_exponential_backoff_bounds_and_jitter() {
     let d10 = schedule.delay_for_attempt(10, 12345);
     assert!(d10 <= Duration::from_secs(36)); // 30s + 20% max jitter
 }
+
+/// ATK-018 (`webhook-payload`): webhook secret resource ceiling refuses
+/// `MAX_SECRET_BYTES + 1` with a typed `InvalidSecret`, paired with an exact
+/// `MAX_SECRET_BYTES` permitted twin.
+#[test]
+fn webhook_secret_resource_ceiling_refuses_over_limit_with_exact_permitted_twin() {
+    let exact = vec![b's'; WebhookSecret::MAX_SECRET_BYTES];
+    let parsed = WebhookSecret::new(exact).expect("exact MAX_SECRET_BYTES secret must pass");
+    assert_eq!(parsed.as_bytes().len(), WebhookSecret::MAX_SECRET_BYTES);
+
+    let oversized = vec![b's'; WebhookSecret::MAX_SECRET_BYTES + 1];
+    let err = WebhookSecret::new(oversized)
+        .expect_err("MAX_SECRET_BYTES + 1 secret must refuse fail-closed");
+    assert!(
+        matches!(err, WebhookRefusal::InvalidSecret(_)),
+        "expected WebhookRefusal::InvalidSecret, got {err:?}"
+    );
+}

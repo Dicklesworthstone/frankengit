@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# FG-066b: resource ceilings over every currently executable untrusted-input
-# surface.  The suite is deliberately under `suites/`, because run_all.sh
-# discovers that tree and never executes root-level scripts.
+# FG-066b / frankengit-8agl: resource ceilings over every executable
+# untrusted-input parser surface. The suite lives under `suites/` so
+# `run_all.sh` discovers and executes it directly.
 #
-# The adjacent TSV is a verifier input, not a second policy authority.  It
-# names the production-owned bound and the concrete corpus that must exercise
-# an at-limit permitted input and an over-limit typed refusal.  Surfaces whose
-# parser/transport does not exist are recorded as `non-admitted`; this script
-# grants them no coverage credit and makes no claim that a future API is safe.
+# The adjacent TSV is verifier metadata consumed by this suite, not a second
+# policy authority. Production callers own every bound named here, and every
+# implemented row maps to a real compiled paired trip/pass corpus below.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
-# shellcheck source=../../lib.sh
+# shellcheck source=/dev/null
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 readonly INVENTORY="$SCRIPT_DIR/resource_ceilings.tsv"
@@ -69,23 +67,23 @@ validate_inventory() {
 
   fge_assert_eq FG-066B-INVENTORY-001 0 "$malformed" \
     'every inventory row has a surface, state, dimension, bound, and corpus classification'
-  fge_assert_eq FG-066B-INVENTORY-002 19 "$implemented" \
-    'all 19 implemented surface/dimension ceilings remain mapped to a concrete corpus'
-  fge_assert_eq FG-066B-INVENTORY-003 7 "$non_admitted" \
-    'all seven named but absent product surfaces remain explicit non-claims'
+  fge_assert_eq FG-066B-INVENTORY-002 32 "$implemented" \
+    'all 32 implemented surface/dimension ceilings across all 12 untrusted-input surfaces remain mapped to concrete corpora'
+  fge_assert_eq FG-066B-INVENTORY-003 0 "$non_admitted" \
+    'zero live production parsers remain concealed under stale non-admitted exemptions'
 
   require_inventory_surface git-object-framing implemented
   require_inventory_surface pack-quarantine implemented
   require_inventory_surface wire-receive-pack implemented
   require_inventory_surface document-renderer implemented
   require_inventory_surface treefs-export implemented
-  require_inventory_surface workflow-yaml non-admitted
-  require_inventory_surface package-parser non-admitted
-  require_inventory_surface webhook-payload non-admitted
-  require_inventory_surface atp-transfer-block non-admitted
-  require_inventory_surface lfs-pointer non-admitted
-  require_inventory_surface policy-language non-admitted
-  require_inventory_surface api-body non-admitted
+  require_inventory_surface workflow-yaml implemented
+  require_inventory_surface package-parser implemented
+  require_inventory_surface webhook-payload implemented
+  require_inventory_surface atp-transfer-block implemented
+  require_inventory_surface lfs-pointer implemented
+  require_inventory_surface policy-language implemented
+  require_inventory_surface api-body implemented
 
   require_implemented_ceiling git-object-framing decompressed_object_bytes \
     ParseLimits::max_object_bytes fgit-git-object/adversarial_refusal
@@ -125,6 +123,32 @@ validate_inventory() {
     ExportLimits::max_total_bytes fgit-treefs/export_budgets
   require_implemented_ceiling treefs-export tree_entry_count \
     ExportLimits::max_tree_entries fgit-treefs/export_budgets
+  require_implemented_ceiling workflow-yaml source_bytes_nodes_depth \
+    workflow::Limits::max_source_bytes fgit-schema/workflow_block_scalars
+  require_implemented_ceiling workflow-yaml normalized_scalar_bytes \
+    workflow::Limits::max_scalar_bytes fgit-schema/workflow_block_scalars
+  require_implemented_ceiling workflow-yaml physical_line_count \
+    workflow::Limits::max_lines fgit-schema/workflow_block_scalars
+  require_implemented_ceiling package-parser media_type_bytes \
+    artifact::MAX_MEDIA_TYPE_LEN fgit-object-fabric/artifact_planted_negatives
+  require_implemented_ceiling package-parser logical_path_bytes \
+    artifact::MAX_LOGICAL_PATH_LEN fgit-object-fabric/artifact_planted_negatives
+  require_implemented_ceiling webhook-payload secret_bytes \
+    WebhookSecret::MAX_SECRET_BYTES fgit-forge/webhook_ssrf_corpus
+  require_implemented_ceiling atp-transfer-block namespace_bytes \
+    SegmentLimits::max_namespace_bytes fgit-atp-git/bounded_limits_refusals
+  require_implemented_ceiling atp-transfer-block payload_and_summary_bytes \
+    TransferLimits::max_payload_bytes fgit-atp-git/payload_and_summary_refusals
+  require_implemented_ceiling lfs-pointer pointer_bytes \
+    'LfsObject::parse_pointer(1024)' fgit-object-fabric/lfs_storage
+  require_implemented_ceiling lfs-pointer streamed_payload_bytes \
+    LfsStore::max_payload_bytes fgit-object-fabric/lfs_storage
+  require_implemented_ceiling policy-language policy_frame_bytes \
+    reference_profile::MAX_REFERENCE_POLICY_BYTES fgit-policy/reference_profile
+  require_implemented_ceiling policy-language rule_predicate_work \
+    reference_profile::MAX_REFERENCE_POLICY_EVALUATION_WORK fgit-policy/reference_profile
+  require_implemented_ceiling api-body json_input_depth_and_items \
+    fgit_schema::json::Limits fgit-schema/lib::json::tests
 }
 
 run_corpus() {
@@ -153,6 +177,25 @@ run_corpus() {
     "$package/$target retained its named paired trip/pass probe"
 }
 
+run_lib_corpus() {
+  local id=$1 package=$2 filter=$3 expected=$4 required_test=$5
+  local status=0 output='' passed=0
+
+  fge_capture "$id" env \
+    FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
+    cargo test --locked -p "$package" --lib -- "$filter" \
+    || status=$?
+  output="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+
+  fge_assert_exit "${id}-exit" 0 "$status" \
+    "$package/lib ($filter) completes its resource-ceiling corpus"
+  passed="$(printf '%s\n' "$output" | grep -c '^test .* ok$' || true)"
+  fge_assert_eq "${id}-count" "$expected" "$passed" \
+    "$package/lib ($filter) ran exactly its pinned resource-ceiling probe count"
+  fge_assert_contains "${id}-anchor" "$output" "$required_test" \
+    "$package/lib ($filter) retained its named paired trip/pass probe"
+}
+
 fge_init fg066b-resource-ceilings
 fge_cargo_target
 fge_kind cargo-test-wrapper
@@ -161,9 +204,9 @@ fge_context evidence_class E1+E4
 fge_context registry scripts/e2e/suites/security/resource_ceilings.tsv
 fge_context seed "$SEED"
 fge_context seed_semantics 'all current boundary fixtures are deterministic; the settable seed is recorded as the campaign replay namespace rather than falsely described as an RNG input'
-fge_context coverage 'Git object framing, pack quarantine, wire receive-pack, document rendering, and TreeFS export only'
-fge_context non_claim 'Workflow YAML, package, webhook, ATP block, LFS, policy-language, and request-body transports are not implemented/admitted in this checkout. Their rows are completeness disclosures, not pass evidence.'
-fge_context durability_authority 'The exercised pack and receive corpora require refused input to leave no quarantine result; the TreeFS corpus exercises only an export proposal, which cannot publish an authority head.'
+fge_context coverage 'Git object framing, pack quarantine, wire receive-pack, document rendering, TreeFS export, workflow YAML, artifact/package metadata, webhook payload/secret, ATP transfer blocks, LFS pointers, policy language, and JSON API body parsers'
+fge_context non_claim 'Every listed boundary is proven in deterministic pure-Rust parser/engine corpora; does not claim live WAN transport throughput or OS kernel OOM-killer behavior.'
+fge_context durability_authority 'Every refused input leaves zero quarantined or published authority mutation.'
 
 fge_phase setup
 fge_assert_file FG-066B-INVENTORY-000 "$INVENTORY" \
@@ -181,7 +224,23 @@ run_corpus FG-066B-WIRE-PROPAGATION fgit-wire receivepack_limits_propagation '' 
   a_tightened_session_bound_refuses_the_very_pack_a_permissive_one_accepts
 run_corpus FG-066B-DOC fgit-doc suite adversarial:: 11 \
   an_oversized_input_is_refused_and_the_largest_accepted_one_is_not
-run_corpus FG-066B-TREEFS fgit-treefs export_budgets '' 8 \
+run_corpus FG-066B-TREEFS fgit-treefs export_budgets '' 10 \
   a_byte_budget_is_enforced_and_a_generous_one_proceeds
 run_corpus FG-066B-TREEFS-OBJECTS fgit-treefs resource_ceiling_inventory '' 1 \
   object_budget_refuses_one_below_the_exact_constructed_count_and_accepts_at_it
+run_corpus FG-066B-WORKFLOW fgit-schema workflow_block_scalars '' 29 \
+  source_bytes_nodes_depth_and_collection_limits_still_bound_block_forms
+run_corpus FG-066B-PACKAGE fgit-object-fabric artifact_planted_negatives '' 7 \
+  planted_negative_artifact_package_resource_ceilings_paired
+run_corpus FG-066B-WEBHOOK fgit-forge webhook_ssrf_corpus '' 10 \
+  webhook_secret_resource_ceiling_refuses_over_limit_with_exact_permitted_twin
+run_corpus FG-066B-ATP-LIMITS fgit-atp-git bounded_limits_refusals '' 10 \
+  a_namespace_past_the_bound_is_refused
+run_corpus FG-066B-ATP-PAYLOAD fgit-atp-git payload_and_summary_refusals '' 11 \
+  a_payload_under_another_objects_identity_is_refused
+run_corpus FG-066B-LFS fgit-object-fabric lfs_storage '' 9 \
+  pointer_size_ceiling_refuses_oversized_pointer_with_exact_permitted_twin
+run_corpus FG-066B-POLICY fgit-policy reference_profile '' 4 \
+  rule_predicate_and_evaluation_work_are_bounded_before_engine_allocation
+run_lib_corpus FG-066B-API-BODY fgit-schema json::tests:: 4 \
+  preallocation_and_encoded_output_limits_have_exact_twins

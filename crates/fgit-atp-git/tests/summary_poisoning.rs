@@ -282,3 +282,84 @@ fn a_poisoned_summary_costs_a_round_trip_and_never_a_wrong_end_state() {
         quarantine.0
     );
 }
+
+/// ATK-010: malicious delta-base / forged payload substitution and over-budget
+/// payload amplification refuse fail-closed without staging anything into
+/// quarantine, paired with the exact honest payload twin.
+#[test]
+fn malicious_delta_base_and_over_budget_payload_amplification_refuse_fail_closed() {
+    let manifest = manifest();
+    let plan = plan_for(&manifest, &honest_summary());
+
+    // 1. Forged payload (malicious base/body substitution): delivering mutated
+    //    bytes instead of the manifest's verified object payload must NEVER
+    //    stage into quarantine.
+    let forged_payloads = vec![
+        TransferPayload::new(b"forged-malicious-base-bytes".to_vec())
+            .expect("non-empty forged payload constructs"),
+    ];
+    let mut forged_quarantine = Quarantine::default();
+    let forged_result = pipeline().reconstruct(
+        &manifest,
+        &plan,
+        forged_payloads,
+        &KnowsNothing,
+        &mut forged_quarantine,
+    );
+    match forged_result {
+        Err(_) => {}
+        Ok(ReconstructionOutcome::Repair(req)) => {
+            assert!(
+                !req.missing().is_empty(),
+                "unmatched forged payload must leave real manifest objects missing"
+            );
+        }
+        Ok(ReconstructionOutcome::Complete(_)) => {
+            panic!("forged payload substitution must never complete reconstruction");
+        }
+    }
+    assert!(
+        forged_quarantine.0.is_empty(),
+        "forged payload must never be staged into quarantine"
+    );
+
+    // 2. Over-budget payload amplification: a payload exceeding the configured
+    //    TransferLimits::max_payload_bytes ceiling refuses before quarantine staging.
+    let tight_limits = TransferLimits::new(64, 4, 16, 64).expect("tight limits are valid");
+    let tight_pipeline = ReconstructionPipeline::new(
+        b"fg022b-tight".to_vec(),
+        SegmentLimits::default(),
+        tight_limits,
+    )
+    .expect("tight pipeline constructs");
+    let oversized_payload = vec![TransferPayload::new(b"12345".to_vec()).expect("5-byte payload")];
+    let mut tight_quarantine = Quarantine::default();
+    let over_err = tight_pipeline
+        .reconstruct(
+            &manifest,
+            &plan,
+            oversized_payload,
+            &KnowsNothing,
+            &mut tight_quarantine,
+        )
+        .expect_err("payload exceeding max_payload_bytes must refuse fail-closed");
+    assert!(
+        matches!(over_err, AtpRefusal::PayloadTooLarge { .. }),
+        "expected PayloadTooLarge, got {over_err:?}"
+    );
+    assert!(tight_quarantine.0.is_empty());
+
+    // 3. Permitted twin: honest payloads within limits complete cleanly and stage all 3 objects.
+    let mut honest_quarantine = Quarantine::default();
+    let ok_outcome = pipeline()
+        .reconstruct(
+            &manifest,
+            &plan,
+            payloads_for(&plan),
+            &KnowsNothing,
+            &mut honest_quarantine,
+        )
+        .expect("honest payloads within bounds must reconstruct");
+    assert!(matches!(ok_outcome, ReconstructionOutcome::Complete(_)));
+    assert_eq!(honest_quarantine.0.len(), CONTENTS.len());
+}

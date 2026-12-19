@@ -692,7 +692,7 @@ mod tests {
         );
         root.write(
             "registries/attack_matrix.tsv",
-            "# franken-registry-v1\nid\tthreat_model_ref\tattack_description\towning_suite\tstatus\nATK-001\t7.1\tattack\tcrates/fgit-demo/tests/degrade.rs\tactive\n",
+            "# franken-registry-v1\nid\tthreat_model_ref\tattack_description\towning_suite\tstatus\trequired_test_symbols\nATK-001\t7.1\tattack\tcrates/fgit-demo/tests/degrade.rs\tactive\tdegrade_ok\n",
         );
         root.write(
             "registries/crate_layers.tsv",

@@ -449,6 +449,7 @@ fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "attack_description",
                 "owning_suite",
                 "status",
+                "required_test_symbols",
             ][..],
         ),
         (
@@ -1389,9 +1390,34 @@ fn security_threat_model_controls(root: &Path, report: &mut Report) -> BTreeSet<
     controls
 }
 
+/// Returns true if a Rust source file declares a function named `symbol`.
+fn rust_source_declares_fn(source: &str, symbol: &str) -> bool {
+    let needle = format!("fn {symbol}(");
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        trimmed.contains(&needle)
+            || trimmed.starts_with(&format!("pub fn {symbol}("))
+            || trimmed.starts_with(&format!("async fn {symbol}("))
+            || trimmed.starts_with(&format!("pub async fn {symbol}("))
+    })
+}
+
+/// Returns true if a shell suite script references `symbol` on a non-comment line.
+fn shell_suite_declares_symbol(source: &str, symbol: &str) -> bool {
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#') && trimmed.contains(symbol)
+    })
+}
+
 /// Validates that every attack row in `registries/attack_matrix.tsv` binds to a
-/// declared threat control in `SECURITY_THREAT_MODEL.md`, names a real existing
-/// suite file, and that every threat control has >= 1 attack row (completeness).
+/// declared threat control in `SECURITY_THREAT_MODEL.md`, names real existing
+/// suite file(s) with non-zero Rust tests, semantically verifies every declared
+/// symbol in `required_test_symbols` against the bound suite file(s), and that
+/// every threat control has >= 1 attack row (completeness).
 fn check_attack_matrix(root: &Path, report: &mut Report) {
     let expected_controls = security_threat_model_controls(root, report);
     let path = root.join("registries/attack_matrix.tsv");
@@ -1411,27 +1437,97 @@ fn check_attack_matrix(root: &Path, report: &mut Report) {
             continue;
         }
         let fields = line.split('\t').collect::<Vec<_>>();
-        if fields.len() != 5 {
+        if fields.len() != 6 {
             continue;
         }
+        let row_id = fields[0].trim();
         let threat_ref = fields[1].trim();
-        let suite_path = fields[3].trim();
+        let suites_raw = fields[3].trim();
+        let status = fields[4].trim();
+        let symbols_raw = fields[5].trim();
         if expected_controls.contains(threat_ref) {
             covered_controls.insert(threat_ref.to_owned());
         } else {
             report.error(format!(
-                "attack row at {display}:{} references unknown threat control `{threat_ref}`; \
+                "attack row {row_id} at {display}:{} references unknown threat control `{threat_ref}`; \
                  SECURITY_THREAT_MODEL.md section 7 declares only {:?}",
                 line_index + 1,
                 expected_controls
             ));
         }
-        let target_file = root.join(suite_path);
-        if !target_file.is_file() {
+
+        let suite_paths: Vec<&str> = suites_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-" && *s != "none")
+            .collect();
+        if suite_paths.is_empty() {
             report.error(format!(
-                "attack row at {display}:{} references non-existent suite file `{suite_path}`",
+                "attack row {row_id} at {display}:{} declares no owning_suite files",
                 line_index + 1
             ));
+            continue;
+        }
+
+        let mut loaded_suites: Vec<(String, String, bool)> = Vec::new();
+        for suite_path in &suite_paths {
+            let target_file = root.join(suite_path);
+            if !target_file.is_file() {
+                report.error(format!(
+                    "attack row {row_id} at {display}:{} references non-existent suite file `{suite_path}`",
+                    line_index + 1
+                ));
+                continue;
+            }
+            let is_rs = Path::new(suite_path)
+                .extension()
+                .is_some_and(|ext| ext == "rs");
+            if is_rs && sheaf_overlap::count_rust_tests_in_file(&target_file) == 0 {
+                report.error(format!(
+                    "ATTACK_RS_ZERO_TESTS: attack row {row_id} at {display}:{} cites Rust file \
+                     `{suite_path}` containing 0 #[test] functions",
+                    line_index + 1
+                ));
+            }
+            match fs::read_to_string(&target_file) {
+                Ok(content) => loaded_suites.push(((*suite_path).to_owned(), content, is_rs)),
+                Err(error) => report.error(format!(
+                    "attack row {row_id} at {display}:{} cannot read suite `{suite_path}`: {error}",
+                    line_index + 1
+                )),
+            }
+        }
+
+        if status == "active" {
+            let required_symbols: Vec<&str> = symbols_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "-" && *s != "none")
+                .collect();
+            if required_symbols.is_empty() {
+                report.error(format!(
+                    "ATTACK_SYMBOLS_EMPTY: active attack row {row_id} at {display}:{} must bind at least one \
+                     concrete test function or E2E acceptance symbol in `required_test_symbols`",
+                    line_index + 1
+                ));
+            } else {
+                for sym in required_symbols {
+                    let found = loaded_suites.iter().any(|(_, content, is_rs)| {
+                        if *is_rs {
+                            rust_source_declares_fn(content, sym)
+                        } else {
+                            shell_suite_declares_symbol(content, sym)
+                        }
+                    });
+                    if !found {
+                        report.error(format!(
+                            "ATTACK_SYMBOL_MISSING: attack row {row_id} at {display}:{} declares required \
+                             test symbol `{sym}` that was not found in any bound owning_suite ({suites_raw})",
+                            line_index + 1
+                        ));
+                    }
+                }
+            }
         }
     }
     for control in &expected_controls {
@@ -12232,5 +12328,105 @@ impl CanonicalBody for EvidenceRecordBody {
             .expect("parse sheaf-overlap");
         assert_eq!(sheaf.check_set, CheckSet::SheafOverlap);
         assert!(sheaf.json);
+    }
+
+    #[test]
+    fn attack_matrix_semantic_symbol_binding_catches_misroute_and_missing_symbol_with_clean_twin() {
+        // 1. Live repository attack_matrix.tsv passes all semantic symbol and zero-test checks.
+        let mut live = Report::new();
+        check_attack_matrix(&workspace_root(), &mut live);
+        assert!(
+            live.errors.is_empty(),
+            "live attack_matrix.tsv must pass semantic binding checks: {:?}",
+            live.errors
+        );
+
+        // Build a synthetic threat-model fixture with all 15 section 7 controls.
+        let workspace = empty_fixture_workspace("attack-matrix-semantic");
+        let controls = [
+            "7.1", "7.2", "7.3", "7.4", "7.5", "7.5a", "7.6", "7.7", "7.8", "7.9", "7.10", "7.11",
+            "7.12", "7.13", "7.14",
+        ];
+        let mut tm = String::from("# Threat Model\n## 7. Threats\n");
+        for c in controls {
+            tm.push_str(&format!("### {c} Control {c}\n"));
+        }
+        fs::write(workspace.root.join("SECURITY_THREAT_MODEL.md"), &tm)
+            .expect("write threat model");
+        fs::create_dir_all(workspace.root.join("registries")).expect("mkdir registries");
+        fs::create_dir_all(workspace.root.join("crates/demo/tests")).expect("mkdir tests");
+        fs::create_dir_all(workspace.root.join("scripts/e2e")).expect("mkdir scripts");
+        fs::write(
+            workspace.root.join("crates/demo/tests/real_test.rs"),
+            "#[test]\nfn ssrf_blocks_metadata() {}\n",
+        )
+        .expect("write real test");
+        fs::write(
+            workspace.root.join("crates/demo/tests/zero_test.rs"),
+            "pub fn helper_only() {}\n",
+        )
+        .expect("write zero test");
+        fs::write(
+            workspace.root.join("scripts/e2e/wrong_suite.sh"),
+            "#!/usr/bin/env bash\nfge_assert_eq SUBMOD-001 0 0 'submodule only'\n",
+        )
+        .expect("write wrong shell suite");
+
+        let make_matrix = |row1: &str| -> String {
+            let mut out = String::from(
+                "# franken-registry-v1\nid\tthreat_model_ref\tattack_description\towning_suite\tstatus\trequired_test_symbols\n",
+            );
+            out.push_str(row1);
+            out.push('\n');
+            for (idx, c) in controls.iter().enumerate().skip(1) {
+                out.push_str(&format!(
+                    "ATK-{:03}\t{c}\tdesc\tcrates/demo/tests/real_test.rs\tactive\tssrf_blocks_metadata\n",
+                    idx + 1
+                ));
+            }
+            out
+        };
+
+        // 2. Planted misrouted suite (shell suite lacks required webhook SSRF symbol) -> ATTACK_SYMBOL_MISSING.
+        fs::write(
+            workspace.root.join("registries/attack_matrix.tsv"),
+            make_matrix("ATK-001\t7.1\tWebhook SSRF\tscripts/e2e/wrong_suite.sh\tactive\tssrf_blocks_metadata"),
+        )
+        .expect("write misrouted matrix");
+        let mut misroute = Report::new();
+        check_attack_matrix(&workspace.root, &mut misroute);
+        assert_error(&misroute, "ATTACK_SYMBOL_MISSING");
+
+        // 3. Planted empty required_test_symbols (`-`) -> ATTACK_SYMBOLS_EMPTY.
+        fs::write(
+            workspace.root.join("registries/attack_matrix.tsv"),
+            make_matrix("ATK-001\t7.1\tWebhook SSRF\tcrates/demo/tests/real_test.rs\tactive\t-"),
+        )
+        .expect("write empty symbols matrix");
+        let mut empty_syms = Report::new();
+        check_attack_matrix(&workspace.root, &mut empty_syms);
+        assert_error(&empty_syms, "ATTACK_SYMBOLS_EMPTY");
+
+        // 4. Planted 0-test Rust file -> ATTACK_RS_ZERO_TESTS.
+        fs::write(
+            workspace.root.join("registries/attack_matrix.tsv"),
+            make_matrix(
+                "ATK-001\t7.1\tWebhook SSRF\tcrates/demo/tests/zero_test.rs\tactive\thelper_only",
+            ),
+        )
+        .expect("write zero test matrix");
+        let mut zero_rs = Report::new();
+        check_attack_matrix(&workspace.root, &mut zero_rs);
+        assert_error(&zero_rs, "ATTACK_RS_ZERO_TESTS");
+
+        // 5. Clean twin passes with 0 errors.
+        fs::write(
+            workspace.root.join("registries/attack_matrix.tsv"),
+            make_matrix("ATK-001\t7.1\tWebhook SSRF\tcrates/demo/tests/real_test.rs\tactive\tssrf_blocks_metadata"),
+        )
+        .expect("write clean matrix");
+        let mut clean = Report::new();
+        check_attack_matrix(&workspace.root, &mut clean);
+        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
     }
 }

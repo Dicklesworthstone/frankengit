@@ -100,7 +100,7 @@ main() {
 
   # 6. Generate per-row verdict bundle (NDJSON) from registries/attack_matrix.tsv
   local in_header=1
-  while IFS=$'\t' read -r atk_id threat_ref desc suite status; do
+  while IFS=$'\t' read -r atk_id threat_ref desc suite status _req_symbols; do
     if [[ -z "${atk_id:-}" || "${atk_id:0:1}" == "#" ]]; then
       continue
     fi

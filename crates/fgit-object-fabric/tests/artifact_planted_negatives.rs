@@ -287,3 +287,51 @@ fn planted_negative_broken_provenance_chain_fails_closed() {
         other => panic!("expected BrokenProvenanceChain, got {other:?}"),
     }
 }
+
+/// ATK-018 (`package-parser`): paired at-limit permitted and over-limit refused
+/// boundary probes for artifact media-type and logical-path parser ceilings.
+#[test]
+fn planted_negative_artifact_package_resource_ceilings_paired() {
+    use fgit_object_fabric::artifact::{MAX_LOGICAL_PATH_LEN, MAX_MEDIA_TYPE_LEN};
+
+    let exact_media = format!("application/{}", "a".repeat(MAX_MEDIA_TYPE_LEN - 12));
+    assert_eq!(exact_media.len(), MAX_MEDIA_TYPE_LEN);
+    let parsed_media = MediaType::parse(&exact_media).expect("exact MAX_MEDIA_TYPE_LEN must pass");
+    let over_media = format!("{exact_media}x");
+    let media_err = MediaType::parse(&over_media).expect_err("MAX_MEDIA_TYPE_LEN + 1 must refuse");
+    assert!(matches!(
+        media_err,
+        ArtifactRefusal::MediaTypeTooLong {
+            offered,
+            maximum
+        } if offered == MAX_MEDIA_TYPE_LEN + 1 && maximum == MAX_MEDIA_TYPE_LEN
+    ));
+
+    let payload_digest = sha256_digest(b"pkg-ceiling-probe");
+    let identity = ArtifactIdentity::new(
+        payload_digest,
+        17,
+        parsed_media,
+        ArtifactPayloadKind::BuildLog,
+        None,
+        None,
+        None,
+        RetentionProfile::StandardLog { retain_days: 30 },
+    );
+
+    let exact_path = "p".repeat(MAX_LOGICAL_PATH_LEN);
+    assert!(
+        ArtifactEntry::new(exact_path.clone(), &identity).is_ok(),
+        "exact MAX_LOGICAL_PATH_LEN must pass"
+    );
+    let over_path = format!("{exact_path}z");
+    let path_err =
+        ArtifactEntry::new(over_path, &identity).expect_err("MAX_LOGICAL_PATH_LEN + 1 must refuse");
+    assert!(matches!(
+        path_err,
+        ArtifactRefusal::LogicalPathTooLong {
+            offered,
+            maximum
+        } if offered == MAX_LOGICAL_PATH_LEN + 1 && maximum == MAX_LOGICAL_PATH_LEN
+    ));
+}

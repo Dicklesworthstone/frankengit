@@ -1,4 +1,4 @@
-# FG-066b executable inventory of untrusted-input resource ceilings.
+# FG-066b / frankengit-8agl executable inventory of untrusted-input resource ceilings.
 #
 # This is evidence metadata consumed by resource_ceilings.sh; it is not a
 # production policy authority.  Production callers own the actual limits named
@@ -24,10 +24,16 @@ treefs-export	implemented	base_object_bytes	ParseLimits::max_object_bytes	fgit-t
 treefs-export	implemented	constructed_object_count	ExportLimits::max_objects	fgit-treefs/resource_ceiling_inventory
 treefs-export	implemented	constructed_total_bytes	ExportLimits::max_total_bytes	fgit-treefs/export_budgets
 treefs-export	implemented	tree_entry_count	ExportLimits::max_tree_entries	fgit-treefs/export_budgets
-workflow-yaml	non-admitted	parser	no executable production parser in this checkout	-
-package-parser	non-admitted	parser	no executable production parser in this checkout	-
-webhook-payload	non-admitted	parser	no executable production parser in this checkout	-
-atp-transfer-block	non-admitted	transport	no executable ATP transport block intake in this checkout	-
-lfs-pointer	non-admitted	parser	no executable production parser in this checkout	-
-policy-language	non-admitted	parser	no executable production parser in this checkout	-
-api-body	non-admitted	transport	no admitted request-body transport in this checkout	-
+workflow-yaml	implemented	source_bytes_nodes_depth	workflow::Limits::max_source_bytes	fgit-schema/workflow_block_scalars
+workflow-yaml	implemented	normalized_scalar_bytes	workflow::Limits::max_scalar_bytes	fgit-schema/workflow_block_scalars
+workflow-yaml	implemented	physical_line_count	workflow::Limits::max_lines	fgit-schema/workflow_block_scalars
+package-parser	implemented	media_type_bytes	artifact::MAX_MEDIA_TYPE_LEN	fgit-object-fabric/artifact_planted_negatives
+package-parser	implemented	logical_path_bytes	artifact::MAX_LOGICAL_PATH_LEN	fgit-object-fabric/artifact_planted_negatives
+webhook-payload	implemented	secret_bytes	WebhookSecret::MAX_SECRET_BYTES	fgit-forge/webhook_ssrf_corpus
+atp-transfer-block	implemented	namespace_bytes	SegmentLimits::max_namespace_bytes	fgit-atp-git/bounded_limits_refusals
+atp-transfer-block	implemented	payload_and_summary_bytes	TransferLimits::max_payload_bytes	fgit-atp-git/payload_and_summary_refusals
+lfs-pointer	implemented	pointer_bytes	LfsObject::parse_pointer(1024)	fgit-object-fabric/lfs_storage
+lfs-pointer	implemented	streamed_payload_bytes	LfsStore::max_payload_bytes	fgit-object-fabric/lfs_storage
+policy-language	implemented	policy_frame_bytes	reference_profile::MAX_REFERENCE_POLICY_BYTES	fgit-policy/reference_profile
+policy-language	implemented	rule_predicate_work	reference_profile::MAX_REFERENCE_POLICY_EVALUATION_WORK	fgit-policy/reference_profile
+api-body	implemented	json_input_depth_and_items	fgit_schema::json::Limits	fgit-schema/lib::json::tests

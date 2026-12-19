@@ -213,3 +213,24 @@ fn a_missing_selected_root_is_unavailable_not_an_absent_object() {
     fs::DirBuilder::new().mode(0o700).create(&t.0).unwrap();
     assert!(!store.contains(object(b"x"), &op()).unwrap());
 }
+
+/// ATK-018 (`lfs-pointer`): oversized LFS pointer (> 1024 bytes) refuses with
+/// `lfs_pointer_limit`, paired with a canonical permitted pointer twin.
+#[test]
+fn pointer_size_ceiling_refuses_oversized_pointer_with_exact_permitted_twin() {
+    let valid = object(b"lfs-ceiling-twin");
+    let canonical = valid.pointer();
+    assert!(canonical.len() <= 1024);
+    assert_eq!(
+        LfsObject::parse_pointer(canonical.as_bytes()).expect("canonical pointer must parse"),
+        valid
+    );
+
+    let mut oversized = canonical.into_bytes();
+    oversized.resize(1025, b' ');
+    assert_eq!(
+        LfsObject::parse_pointer(&oversized),
+        Err("lfs_pointer_limit"),
+        "1025-byte pointer must refuse with lfs_pointer_limit"
+    );
+}

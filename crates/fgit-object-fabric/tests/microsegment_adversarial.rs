@@ -737,3 +737,59 @@ fn economics_artifact_records_replayable_size_and_locality_models() {
         }
     }
 }
+
+/// ATK-004: wrong-tenant / wrong-key-domain substitution and locator/offset
+/// confusion inside a microsegment refuse fail-closed, paired with the exact
+/// untampered permitted twin.
+#[test]
+fn wrong_encryption_dependency_and_locator_confusion_refuse_fail_closed() {
+    let segment_limits = limits();
+    let digest = CryptoDigest;
+    let tenant_a = build_segment(
+        &digest,
+        b"tenant-a/key-epoch-1",
+        &[(b'a', b"secret-alpha"), (b'b', b"secret-bravo")],
+        &segment_limits,
+    );
+    let tenant_b = build_segment(
+        &digest,
+        b"tenant-b/key-epoch-2",
+        &[(b'a', b"secret-alpha"), (b'b', b"secret-bravo")],
+        &segment_limits,
+    );
+
+    // 1. Permitted twin: untampered segment opens cleanly and verifies exact records.
+    let reader = MicrosegmentReader::open(tenant_a.as_bytes(), &digest, &segment_limits)
+        .expect("untampered tenant-a microsegment must open cleanly");
+    assert_eq!(reader.namespace(), b"tenant-a/key-epoch-1");
+    let footer_a = &tenant_a.as_bytes()[tenant_a.as_bytes().len() - V1_FOOTER_BYTES..];
+    let footer_b = &tenant_b.as_bytes()[tenant_b.as_bytes().len() - V1_FOOTER_BYTES..];
+    assert_ne!(
+        footer_a, footer_b,
+        "distinct tenant/key domains must produce distinct authenticated footers for identical payloads"
+    );
+
+    // 2. Locator confusion: tampering a record offset in the trailing index so
+    //    locator B points at record A's bytes refuses fail-closed before disclosure.
+    let mut confused_locator = tenant_a.as_bytes().to_vec();
+    let footer_start = confused_locator.len() - V1_FOOTER_BYTES;
+    let index_byte_pos = footer_start - 12;
+    confused_locator[index_byte_pos] ^= 0x01;
+    let err = reader_refusal(&confused_locator, &segment_limits);
+    assert!(
+        !matches!(err, FabricError::Truncated),
+        "locator confusion must refuse with a semantic/integrity FabricError, got {err:?}"
+    );
+
+    // 3. Key-domain / logical-identity substitution: flipping one byte of the
+    //    first record's envelope (after namespace) refuses before disclosing payload.
+    let offsets = record_offsets(tenant_a.as_bytes(), b"tenant-a/key-epoch-1".len(), 2);
+    let mut wrong_domain_bytes = tenant_a.as_bytes().to_vec();
+    let oid_pos = envelope_sha1_offset(offsets[0], b"tenant-a/key-epoch-1".len());
+    wrong_domain_bytes[oid_pos] ^= 0x80;
+    let domain_err = reader_refusal(&wrong_domain_bytes, &segment_limits);
+    assert!(
+        !matches!(domain_err, FabricError::Truncated),
+        "substituted identity/key-domain bytes must refuse with a semantic/integrity FabricError, got {domain_err:?}"
+    );
+}
