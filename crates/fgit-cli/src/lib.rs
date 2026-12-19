@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod pinned_toolchain;
 pub mod release_rc_commands;
 pub mod setup_commands;
+pub mod witness_cli;
 
 mod at;
 

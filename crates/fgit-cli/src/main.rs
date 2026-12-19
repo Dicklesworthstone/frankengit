@@ -118,6 +118,53 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     }
     if arguments
         .first()
+        .is_some_and(|argument| argument == "witness")
+    {
+        return match fgit_cli::witness_cli::run_witness(&arguments[1..]) {
+            Ok((code, output)) => {
+                print!("{output}");
+                ExitCode::from(code)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "doctor")
+    {
+        let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
+        if explain {
+            let as_json = cleaned_args[1..]
+                .iter()
+                .any(|argument| argument == "--json");
+            let code = run_subcommand(&cleaned_args);
+            let exit_u8 = if code == ExitCode::SUCCESS {
+                0
+            } else if code == ExitCode::from(2) {
+                2
+            } else {
+                1
+            };
+            if let Ok(card) = fgit_cli::witness_cli::build_doctor_explain_card(
+                exit_u8,
+                "sha1",
+                "",
+                "fg-doctor-cli",
+            ) {
+                if as_json {
+                    eprintln!("{}", card.to_canonical_json());
+                } else {
+                    println!("{}", card.render_unicode_box());
+                }
+            }
+            return code;
+        }
+    }
+    if arguments
+        .first()
         .is_some_and(|argument| argument == "doctor")
         && arguments[1..]
             .iter()
@@ -1647,6 +1694,42 @@ mod operator_subcommand_dispatch_tests {
         assert_eq!(
             run_subcommand(&vec_args(&["graph", "ancestry", "unknown"])),
             ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn witness_subcommand_dispatches_and_doctor_explain_strips_flag_cleanly() {
+        assert_eq!(
+            run_subcommand(&vec_args(&["witness", "--help"])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&["witness", "matrices", "--json"])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&[
+                "witness",
+                "decide",
+                "--domain",
+                "storage_repair",
+                "--posterior",
+                "0,0,1000000",
+                "--explain",
+            ])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&["witness", "unknown-verb"])),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&["doctor", "--help", "--explain"])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&["doctor", "--help", "--galaxy-brain"])),
+            ExitCode::SUCCESS
         );
     }
 }
