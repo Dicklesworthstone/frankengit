@@ -12,6 +12,7 @@ use fgit_graph::lexical::{IndexError, LexicalError, LexicalTokenProfile};
 use fgit_node::source_retrieval::command_budget::{
     lexical_writer_diagnostic, symbol_writer_diagnostic,
 };
+use fgit_projection::ivm::{IvmError, TreeDiffPolicy};
 use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId};
 
 type SymbolFailure = symbols::AccessError<NodeWorkspaceRefusal, GenerationAuthorityError>;
@@ -36,6 +37,42 @@ impl SourceTarget {
 
     pub fn tip_bytes(&self) -> Option<Vec<u8>> {
         self.tip_commit.map(|oid| oid.as_bytes().to_vec())
+    }
+}
+
+/// Evaluates `O(|changed subtrees|)` Git tree-diff Z-Set IVM telemetry and the
+/// compiled A11 `IVM_MAINTENANCE_MATRIX` decision for an index maintenance pass.
+pub fn evaluate_commit_ivm_telemetry(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    prev_commit: Option<GitOid>,
+    next_commit: GitOid,
+    total_prev_files: u64,
+    is_strict_ancestor: bool,
+) -> Result<fgit_node::TreeIvmRefreshOutcome, IvmError> {
+    node.diff_commits_ivm(
+        request,
+        prev_commit,
+        next_commit,
+        total_prev_files,
+        is_strict_ancestor,
+        &TreeDiffPolicy::default(),
+    )
+}
+
+fn emit_optional_ivm_telemetry(node: &OneNode, request: &NodeRequestContext, commit: GitOid) {
+    let Some(path) = std::env::var_os("FGIT_IVM_TELEMETRY_NDJSON") else {
+        return;
+    };
+    if let Ok(outcome) = evaluate_commit_ivm_telemetry(node, request, None, commit, 0, true) {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{}", outcome.telemetry.to_ndjson_line());
+        }
     }
 }
 
@@ -397,6 +434,7 @@ impl IndexKind {
                 )
                 .await
                 .map(|(source, activation, coverage, token_profile)| {
+                    emit_optional_ivm_telemetry(node, request, source.commit);
                     (
                         Source {
                             source_head: source.source_head,
@@ -419,6 +457,7 @@ impl IndexKind {
             ))
             .await
             .map(|(source, activation, coverage)| {
+                emit_optional_ivm_telemetry(node, request, source.commit);
                 (
                     Source {
                         source_head: source.head,

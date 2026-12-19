@@ -62,6 +62,7 @@ pub struct LexicalReuse {
     dictionary: Vec<Term>,
     documents: BTreeMap<Vec<u8>, SavedDocument>,
     omissions: Vec<LexicalOmission>,
+    non_regular_entries: usize,
     payload_bytes: usize,
     generation_bytes: usize,
     retained_bytes: usize,
@@ -76,6 +77,7 @@ impl LexicalReuse {
             dictionary: Vec::new(),
             documents: BTreeMap::new(),
             omissions: selection.manifest.omissions.clone(),
+            non_regular_entries: selection.manifest.non_regular_entries,
             payload_bytes: selection.payload_bytes,
             generation_bytes: selection.generation_bytes,
             retained_bytes: 0,
@@ -103,6 +105,27 @@ impl LexicalReuse {
             .get(path)
             .filter(|row| row.blob == blob)
             .map(|row| row.content_bytes)
+    }
+
+    /// Iterates verified prior `(raw_path, blob_oid, content_bytes)` entries in
+    /// canonical raw-path order so IVM tree-diff refresh can apply signed deltas
+    /// without re-traversing unchanged Git subtrees.
+    pub fn reused_documents(&self) -> impl Iterator<Item = (&[u8], GitOid, usize)> {
+        self.documents
+            .iter()
+            .map(|(path, row)| (path.as_slice(), row.blob, row.content_bytes))
+    }
+
+    /// Prior verified oversized-file omissions bound to `self.source()`.
+    #[must_use]
+    pub fn reused_omissions(&self) -> &[LexicalOmission] {
+        &self.omissions
+    }
+
+    /// Exact count of non-regular entries recorded in the verified predecessor manifest.
+    #[must_use]
+    pub const fn prior_non_regular_entries(&self) -> usize {
+        self.non_regular_entries
     }
 
     fn retain(&mut self, amount: usize) -> Result<(), LexicalError> {

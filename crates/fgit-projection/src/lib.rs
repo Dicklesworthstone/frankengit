@@ -106,6 +106,7 @@ pub mod boundary;
 pub mod catchup;
 pub mod identity;
 pub mod inbox;
+pub mod ivm;
 pub mod model;
 pub mod rebuild;
 pub mod session;

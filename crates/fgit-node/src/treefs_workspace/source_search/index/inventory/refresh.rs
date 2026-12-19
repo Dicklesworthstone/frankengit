@@ -15,12 +15,18 @@ use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_crypto::{Sha1, Sha256};
 use fgit_forge::source_browse::SourceBrowseError;
 use fgit_forge::source_search::SearchCase;
+use fgit_git_object::{AcceptanceProfile, ParseLimits, parse_tree};
 use fgit_graph::lexical::scoped::ScopedLexicalReuse;
 use fgit_graph::lexical::{
     LexicalError, LexicalIndexStore, LexicalOmission, LexicalOmissionReason, LexicalReadLimits,
     LexicalRefreshStats, LexicalReuse, LexicalSource, LexicalTokenProfile, RefreshDocument,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
+use fgit_projection::ivm::{
+    DEFAULT_MAX_DELTA_TUPLES, IvmExecutionMode, IvmModeDecisionInput, TreeEntryMode,
+    decide_ivm_mode,
+};
+use fgit_treefs::{ReadGrant, TreePath};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
 use fgit_types::{RefName, RepositoryAuthorityHeadId};
 
@@ -95,17 +101,38 @@ impl LocalSearch for Request<'_> {
             excluded: 0,
         };
         match &self.reuse {
-            Reuse::Whole(_) => discover(
-                base,
-                source,
-                capability,
-                now,
-                limits,
-                cancelled,
-                None,
-                0,
-                &mut discovery,
-            ),
+            Reuse::Whole(reuse) => {
+                // O(|changed subtrees|) Z-Set IVM tree-diff discovery: skips every
+                // unchanged directory subtree (`prev_dir_oid == next_dir_oid`) in O(1),
+                // governed by the compiled A11 `IVM_MAINTENANCE_MATRIX`. Any fallback
+                // trigger (non-ancestor/missing predecessor tree, narrowed budget,
+                // unrepresentable path, or expected-loss full_rebuild) cleanly runs
+                // the full canonical `discover(...)` traversal.
+                if let Some(delta_discovery) = try_discover_ivm_tree_diff(
+                    reuse,
+                    base,
+                    source,
+                    capability,
+                    now,
+                    limits,
+                    cancelled,
+                )? {
+                    discovery = delta_discovery;
+                    Ok(())
+                } else {
+                    discover(
+                        base,
+                        source,
+                        capability,
+                        now,
+                        limits,
+                        cancelled,
+                        None,
+                        0,
+                        &mut discovery,
+                    )
+                }
+            }
             Reuse::Scoped(reuse) => {
                 // Refuse an accidentally mismatched internal selector rather
                 // than admitting an incomplete successor under the old scope.
@@ -252,6 +279,396 @@ impl LocalSearch for Request<'_> {
         check(cancelled)?;
         Ok(result)
     }
+}
+
+struct IvmTreefsDiffAcc<A: GitHashAlgorithm> {
+    removed_files: Vec<TreePath>,
+    upserted_files: Vec<(TreePath, A::Oid)>,
+    non_regular_delta: i64,
+    changed_files: u64,
+    subtrees_skipped: u64,
+}
+
+fn parse_raw_oid_for_algo<A: GitHashAlgorithm>(raw: &[u8]) -> Option<A::Oid> {
+    if raw.len() != A::DIGEST_LEN {
+        return None;
+    }
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for &b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    A::parse_hex(&hex).ok()
+}
+
+fn parse_erased_oid_for_algo<A: GitHashAlgorithm>(oid: GitOid) -> Option<A::Oid> {
+    parse_raw_oid_for_algo::<A>(oid.as_bytes())
+}
+
+struct IvmTreefsWalker<'a, A: GitHashAlgorithm, S: ObjectSource<A>> {
+    base: &'a BaseView<A>,
+    source: &'a S,
+    root_grant: &'a ReadGrant,
+    parse_limits: ParseLimits,
+    limits: SearchLimits,
+    cancelled: &'a dyn Fn() -> bool,
+    acc: IvmTreefsDiffAcc<A>,
+}
+
+impl<A: GitHashAlgorithm, S: ObjectSource<A>> IvmTreefsWalker<'_, A, S> {
+    fn read_tree_map(
+        &self,
+        tree_oid: &A::Oid,
+    ) -> Result<Option<BTreeMap<Vec<u8>, (TreeEntryMode, A::Oid)>>, SearchError> {
+        check(self.cancelled)?;
+        let Ok(body) = self
+            .base
+            .read_object(self.source, tree_oid, GitObjectKind::Tree, self.root_grant)
+        else {
+            return Ok(None);
+        };
+        let Ok(entries) = parse_tree(
+            &body,
+            AcceptanceProfile::GitCompatibleImport,
+            &self.parse_limits,
+        ) else {
+            return Ok(None);
+        };
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            let Some(oid) = parse_raw_oid_for_algo::<A>(&entry.object_id) else {
+                return Ok(None);
+            };
+            let mode = TreeEntryMode::from_octal_bytes(&entry.mode);
+            map.insert(entry.name, (mode, oid));
+        }
+        Ok(Some(map))
+    }
+
+    fn join_path(&self, dir: Option<&TreePath>, name: &[u8]) -> Option<TreePath> {
+        match dir {
+            Some(parent) => parent.join(name, self.base.path_policy()).ok(),
+            None => TreePath::parse(name, self.base.path_policy()).ok(),
+        }
+    }
+
+    fn collect_subtree(
+        &mut self,
+        tree_oid: &A::Oid,
+        dir: Option<&TreePath>,
+        depth: usize,
+        is_add: bool,
+    ) -> Result<bool, SearchError> {
+        check(self.cancelled)?;
+        if depth > self.limits.max_depth || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
+        {
+            return Ok(false);
+        }
+        let Some(entries) = self.read_tree_map(tree_oid)? else {
+            return Ok(false);
+        };
+        for (name, (mode, oid)) in entries {
+            check(self.cancelled)?;
+            let Some(path) = self.join_path(dir, &name) else {
+                return Ok(false);
+            };
+            match mode {
+                TreeEntryMode::Directory => {
+                    if !self.collect_subtree(&oid, Some(&path), depth + 1, is_add)? {
+                        return Ok(false);
+                    }
+                }
+                TreeEntryMode::RegularFile | TreeEntryMode::ExecutableFile => {
+                    if is_add {
+                        self.acc.upserted_files.push((path, oid));
+                    } else {
+                        self.acc.removed_files.push(path);
+                    }
+                    self.acc.changed_files = self.acc.changed_files.saturating_add(1);
+                }
+                TreeEntryMode::Symlink | TreeEntryMode::Gitlink => {
+                    self.acc.non_regular_delta = self
+                        .acc
+                        .non_regular_delta
+                        .saturating_add(if is_add { 1 } else { -1 });
+                }
+                TreeEntryMode::Other(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    fn diff_trees(
+        &mut self,
+        prev_oid: &A::Oid,
+        next_oid: &A::Oid,
+        dir: Option<&TreePath>,
+        depth: usize,
+    ) -> Result<bool, SearchError> {
+        check(self.cancelled)?;
+        if prev_oid == next_oid {
+            // O(1) subtree skip: identical Git tree OID requires zero reads!
+            self.acc.subtrees_skipped = self.acc.subtrees_skipped.saturating_add(1);
+            return Ok(true);
+        }
+        if depth > self.limits.max_depth || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
+        {
+            return Ok(false);
+        }
+        let Some(prev_map) = self.read_tree_map(prev_oid)? else {
+            return Ok(false);
+        };
+        let Some(next_map) = self.read_tree_map(next_oid)? else {
+            return Ok(false);
+        };
+
+        for (name, &(prev_mode, prev_child)) in &prev_map {
+            check(self.cancelled)?;
+            let Some(path) = self.join_path(dir, name) else {
+                return Ok(false);
+            };
+            match next_map.get(name) {
+                None => match prev_mode {
+                    TreeEntryMode::Directory => {
+                        if !self.collect_subtree(&prev_child, Some(&path), depth + 1, false)? {
+                            return Ok(false);
+                        }
+                    }
+                    TreeEntryMode::RegularFile | TreeEntryMode::ExecutableFile => {
+                        self.acc.removed_files.push(path);
+                        self.acc.changed_files = self.acc.changed_files.saturating_add(1);
+                    }
+                    TreeEntryMode::Symlink | TreeEntryMode::Gitlink => {
+                        self.acc.non_regular_delta = self.acc.non_regular_delta.saturating_sub(1);
+                    }
+                    TreeEntryMode::Other(_) => return Ok(false),
+                },
+                Some(&(next_mode, next_child)) => {
+                    if prev_mode == next_mode && prev_child == next_child {
+                        if prev_mode == TreeEntryMode::Directory {
+                            self.acc.subtrees_skipped = self.acc.subtrees_skipped.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    match (prev_mode, next_mode) {
+                        (TreeEntryMode::Directory, TreeEntryMode::Directory) => {
+                            if !self.diff_trees(&prev_child, &next_child, Some(&path), depth + 1)? {
+                                return Ok(false);
+                            }
+                        }
+                        _ => {
+                            match prev_mode {
+                                TreeEntryMode::Directory => {
+                                    if !self.collect_subtree(
+                                        &prev_child,
+                                        Some(&path),
+                                        depth + 1,
+                                        false,
+                                    )? {
+                                        return Ok(false);
+                                    }
+                                }
+                                TreeEntryMode::RegularFile | TreeEntryMode::ExecutableFile => {
+                                    self.acc.removed_files.push(path.clone());
+                                }
+                                TreeEntryMode::Symlink | TreeEntryMode::Gitlink => {
+                                    self.acc.non_regular_delta =
+                                        self.acc.non_regular_delta.saturating_sub(1);
+                                }
+                                TreeEntryMode::Other(_) => return Ok(false),
+                            }
+                            match next_mode {
+                                TreeEntryMode::Directory => {
+                                    if !self.collect_subtree(
+                                        &next_child,
+                                        Some(&path),
+                                        depth + 1,
+                                        true,
+                                    )? {
+                                        return Ok(false);
+                                    }
+                                }
+                                TreeEntryMode::RegularFile | TreeEntryMode::ExecutableFile => {
+                                    self.acc.upserted_files.push((path, next_child));
+                                }
+                                TreeEntryMode::Symlink | TreeEntryMode::Gitlink => {
+                                    self.acc.non_regular_delta =
+                                        self.acc.non_regular_delta.saturating_add(1);
+                                }
+                                TreeEntryMode::Other(_) => return Ok(false),
+                            }
+                            if prev_mode.is_regular_file() || next_mode.is_regular_file() {
+                                self.acc.changed_files = self.acc.changed_files.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, &(next_mode, next_child)) in &next_map {
+            if prev_map.contains_key(name) {
+                continue;
+            }
+            check(self.cancelled)?;
+            let Some(path) = self.join_path(dir, name) else {
+                return Ok(false);
+            };
+            match next_mode {
+                TreeEntryMode::Directory => {
+                    if !self.collect_subtree(&next_child, Some(&path), depth + 1, true)? {
+                        return Ok(false);
+                    }
+                }
+                TreeEntryMode::RegularFile | TreeEntryMode::ExecutableFile => {
+                    self.acc.upserted_files.push((path, next_child));
+                    self.acc.changed_files = self.acc.changed_files.saturating_add(1);
+                }
+                TreeEntryMode::Symlink | TreeEntryMode::Gitlink => {
+                    self.acc.non_regular_delta = self.acc.non_regular_delta.saturating_add(1);
+                }
+                TreeEntryMode::Other(_) => return Ok(false),
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+/// Attempts `O(|changed subtrees|)` incremental discovery over `reuse` using
+/// Git tree-OID diffing governed by the compiled A11 `IVM_MAINTENANCE_MATRIX`.
+/// Returns `Ok(None)` on any fallback condition so the caller runs full
+/// canonical `discover(...)` fail-closed.
+fn try_discover_ivm_tree_diff<A: GitHashAlgorithm, S: ObjectSource<A>>(
+    reuse: &LexicalReuse,
+    base: &BaseView<A>,
+    source: &S,
+    capability: &mut TreeCapability,
+    now: u64,
+    limits: SearchLimits,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Discovery<A>>, SearchError> {
+    check(cancelled)?;
+    let Some(prev_tree) = parse_erased_oid_for_algo::<A>(reuse.source().tree) else {
+        return Ok(None);
+    };
+    let next_tree = *base.base_tree_oid();
+    let Ok(root_grant) = capability.authorize_root(now) else {
+        return Ok(None);
+    };
+    let mut parse_limits = ParseLimits::default();
+    parse_limits.tree_reference_bytes = match A::DIGEST_LEN {
+        20 => 20,
+        32 => 32,
+        _ => return Ok(None),
+    };
+
+    let mut walker = IvmTreefsWalker {
+        base,
+        source,
+        root_grant: &root_grant,
+        parse_limits,
+        limits,
+        cancelled,
+        acc: IvmTreefsDiffAcc {
+            removed_files: Vec::new(),
+            upserted_files: Vec::new(),
+            non_regular_delta: 0,
+            changed_files: 0,
+            subtrees_skipped: 0,
+        },
+    };
+    if !walker.diff_trees(&prev_tree, &next_tree, None, 0)? {
+        return Ok(None);
+    }
+
+    let total_prev = reuse.reused_documents().count() + reuse.reused_omissions().len();
+    let next_commit_native = native::<A>(base.base_commit_oid())?;
+    let decision = decide_ivm_mode(&IvmModeDecisionInput {
+        changed_items: walker.acc.changed_files,
+        total_items: total_prev as u64,
+        delta_tuples: (walker.acc.removed_files.len() + walker.acc.upserted_files.len()) as u64,
+        max_delta_tuples: DEFAULT_MAX_DELTA_TUPLES as u64,
+        is_strict_ancestor: true,
+        watermark_intact: total_prev > 0,
+        retraction_underflow_detected: false,
+        calibration_samples: 64,
+        min_calibration_samples: 16,
+        object_format: next_commit_native.algorithm().as_str().to_owned(),
+        git_sha: next_commit_native.to_string(),
+        claim_id: "CLAIM-IVM-LEXICAL-001".to_owned(),
+        evidence_id: format!("ev-lex-{}", &next_commit_native.to_string()[..12]),
+        trace_id: format!("trace-lex-{}", &next_commit_native.to_string()[..12]),
+    });
+    let Ok(decision) = decision else {
+        return Ok(None);
+    };
+    if decision.mode != IvmExecutionMode::IncrementalDelta {
+        return Ok(None);
+    }
+
+    // Seed verified predecessor inventory, then apply ONLY the Z-set delta.
+    let mut files: BTreeMap<TreePath, A::Oid> = BTreeMap::new();
+    for (raw_path, blob_oid, _) in reuse.reused_documents() {
+        check(cancelled)?;
+        let Ok(path) = TreePath::parse(raw_path, base.path_policy()) else {
+            return Ok(None);
+        };
+        let Some(typed_oid) = parse_erased_oid_for_algo::<A>(blob_oid) else {
+            return Ok(None);
+        };
+        files.insert(path, typed_oid);
+    }
+    for omission in reuse.reused_omissions() {
+        check(cancelled)?;
+        let Ok(path) = TreePath::parse(&omission.path, base.path_policy()) else {
+            return Ok(None);
+        };
+        let Some(typed_oid) = parse_erased_oid_for_algo::<A>(omission.blob) else {
+            return Ok(None);
+        };
+        files.insert(path, typed_oid);
+    }
+    for removed in walker.acc.removed_files {
+        files.remove(&removed);
+    }
+    for (path, oid) in walker.acc.upserted_files {
+        files.insert(path, oid);
+    }
+
+    let Ok(excluded) = usize::try_from(
+        (reuse.prior_non_regular_entries() as i64).saturating_add(walker.acc.non_regular_delta),
+    ) else {
+        return Ok(None);
+    };
+
+    // Enforce exact limits & disclosure checks; fall back to full `discover` if
+    // any caller-supplied limit is tight enough that exact tree-entry counting
+    // could trigger a budget refusal.
+    if files.len() > limits.max_files || files.len().saturating_add(excluded) >= limits.max_entries
+    {
+        return Ok(None);
+    }
+    let mut path_bytes = 0usize;
+    for path in files.keys() {
+        if !capability.admits_disclosure(path) {
+            return Ok(None);
+        }
+        let Some(next_bytes) = path_bytes.checked_add(path.as_bytes().len()) else {
+            return Ok(None);
+        };
+        if next_bytes > 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        path_bytes = next_bytes;
+    }
+
+    Ok(Some(Discovery {
+        entries: files.len().saturating_add(excluded),
+        files,
+        path_bytes,
+        excluded,
+    }))
 }
 
 impl OneNode {

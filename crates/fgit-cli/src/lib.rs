@@ -13,6 +13,7 @@ pub mod agent_tasks;
 pub mod agent_verify_ecc;
 pub mod bounded_file;
 pub mod doctor_json;
+pub mod doctor_projections;
 pub mod entitlement;
 pub mod http_catalog;
 pub mod installation_doctor;

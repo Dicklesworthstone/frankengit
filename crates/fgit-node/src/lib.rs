@@ -118,6 +118,12 @@ pub use plane_channel::{
     PlaneIntentKind, PlaneKeyRing, PlaneMessage, RevokeAgentCredentialIntent, StagedFileRef,
     VerifiedPlaneIntent, VerifiedPlaneMessage, derive_plane_idempotency_key, verify_signed_frame,
 };
+pub mod projections;
+pub use projections::{
+    ForgeProjectionSyncOutcome, ForgeViewDomain, IVM_FORGE_PROJECTION_FILENAME,
+    NodeFabricTreeReader, ProjectionDoctorReport, TreeIvmRefreshOutcome,
+    check_repository_projections_at_storage,
+};
 pub mod releases_attachments;
 pub mod s3_fifo;
 pub use releases_attachments::{

@@ -135,6 +135,36 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     if arguments
         .first()
         .is_some_and(|argument| argument == "doctor")
+        && arguments[1..]
+            .iter()
+            .any(|argument| argument == "--check-projections")
+    {
+        let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
+        let as_json = cleaned_args[1..]
+            .iter()
+            .any(|argument| argument == "--json");
+        let (code, body, card) = fgit_cli::doctor_projections::run_repo_doctor_projections_cli(
+            &cleaned_args,
+            as_json,
+            explain,
+        );
+        if as_json {
+            println!("{body}");
+        } else {
+            print!("{body}");
+        }
+        if let Some(rendered_card) = card {
+            if as_json {
+                eprintln!("{rendered_card}");
+            } else {
+                println!("{rendered_card}");
+            }
+        }
+        return ExitCode::from(code);
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "doctor")
     {
         if arguments[1..]
             .iter()

@@ -9,7 +9,12 @@ description = "Watermarked derived-state projection substrate on the admitted sq
 
 [dependencies]
 asupersync.workspace = true
+# FG-069a / DEP-181 & DEP-220: inherit workspace `blake3/pure` override so
+# standalone `fgit-projection` builds never assemble native x86-64 blake3 code.
+blake3.workspace = true
 fgit-crypto.workspace = true
+fgit-evidence.workspace = true
+fgit-statistics.workspace = true
 fgit-types.workspace = true
 sqlmodel-core = { version = "0.5.0", default-features = false }
 sqlmodel-frankensqlite = { version = "0.5.0", default-features = false }
