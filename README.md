@@ -637,6 +637,24 @@ itself. Adding an issue can move rows between pages and change the
 totals on every page. The [list reuse rules](web/README.md#reusing-lists-across-publications)
 explain what the generator checks before skipping any work.
 
+### How the viewer knows a list has ended
+
+Suppose the last pull request on a page is `#42`. The next visible one
+could be `#57`. The generator cannot tell whether a list is complete by
+counting records or looking for a missing number.
+
+The native forge looks one record ahead. It returns `next_after=42`
+only if another matching record exists. The generator asks for that
+record at the same snapshot. A page starting at `#57` is fine. An
+empty reply would contradict the first page, so the generator stops
+and leaves the previous publication in place. A repository with no
+pull requests can still return an empty first page with no continuation.
+
+This also lets the generator change how many rows it requests mid-list.
+One long discussion can require smaller replies without forcing every
+later page to stay small. See [how the generator retries a page](web/README.md#retrying-a-discussion-page)
+for the limits and what to do if a read stops.
+
 ### Opening a file from a diagnostic
 
 In a generated repository view, press **t** and paste a path such as

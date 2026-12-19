@@ -154,6 +154,19 @@ The file finder checks the returned source and keeps the same condition when ope
 
 **Migration** — Deploy the updated viewer before regenerating each repository. An older viewer cannot interpret the directory. During the transition, an older frame with matching repository provenance still uses its repository-scoped keys and lacks snapshot isolation. The new generator leaves those keys untouched. Frames without provenance are refused. Reassigning a slug cannot make the prior repository's pages available through the new binding.
 
+### Retrying a discussion page
+
+The generator reads issues, pull requests and milestones in number order. It starts each list or history at a limit of 100. The size of a request can change independently of the point where reading resumes.
+
+| When the forge returns | What the generator does |
+| --- | --- |
+| HTTP 413 with `resource_limit` | Halve the row limit, rounding down, and retry at the same cursor and `expected_head`. Stop if a single row still fails. |
+| A valid smaller page with more rows to read | Advance to the returned cursor and try doubling the limit up to 100. If that fails for size, wait twice as many successful pages before trying to grow again, up to 64 pages. |
+| A final page | Finish only after checking its contents. A list can start empty, but a continuation must contain at least one row. History versions must be contiguous through the reported final version. |
+| A changed snapshot or inconsistent cursor | Stop before publishing a new frame. Rerun the generator to select a fresh snapshot. |
+
+For example, an issue history can return versions 1 through 25 after two size refusals. The next request uses `after_version=25` and a limit of 50. If that succeeds with more history available, the following request starts after version 75. A persistent size limit costs occasional extra probes. The generator never skips a record to make a page fit.
+
 ### Reusing lists across publications
 
 The [generator](src/viewer/generate.ts) still reads and checks the

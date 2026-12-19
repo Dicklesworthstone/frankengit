@@ -182,6 +182,8 @@ interface PageWindow {
 
 // Native issues and pulls both cap their uncompressed JSON replies at 48 MiB.
 const MAX_DISCUSSION_REPLY = 48 * 1024 * 1024;
+const MAX_DISCUSSION_ROWS = 100;
+const MAX_PAGES_BETWEEN_PROBES = 64;
 
 async function numberedPages<T>(
   forge: Forge,
@@ -191,9 +193,15 @@ async function numberedPages<T>(
   cursor: "after" | "after_version" = "after",
 ) {
   const query = new URLSearchParams({ expected_head: head });
-  let limit = 100;
+  let limit = MAX_DISCUSSION_ROWS;
   let after = 0;
+  let fullPages = 0;
+  let growAfter = 1;
   for (;;) {
+    // A large record can force a one-row page. Probe only after validated
+    // progress, and space out failed probes under a sustained size limit.
+    const growing = limit < MAX_DISCUSSION_ROWS && fullPages >= growAfter;
+    if (growing) limit = Math.min(MAX_DISCUSSION_ROWS, limit * 2);
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const { response: r, body } = await readJsonText(forge, `${path}?${query}`, MAX_DISCUSSION_REPLY);
@@ -201,6 +209,8 @@ async function numberedPages<T>(
       const error = new ForgeHttpError(path, r.status, body);
       // Retry a bounded JSON reply at the same head and cursor with fewer rows.
       if (r.status === 413 && error.code === "resource_limit" && limit > 1) {
+        if (growing) growAfter = Math.min(MAX_PAGES_BETWEEN_PROBES, growAfter * 2);
+        fullPages = 0;
         limit = Math.floor(limit / 2);
         continue;
       }
@@ -217,12 +227,16 @@ async function numberedPages<T>(
     await rows(page, { after, limit, next });
     if (next === null) return;
     after = next;
+    if (growing) growAfter = 1;
+    fullPages++;
   }
 }
 
 // Public lists can have gaps (including hidden records). Event versions cannot.
 function checkList(rows: readonly { number: number; version: number }[], { after, limit, next }: PageWindow) {
   if (!Array.isArray(rows) || rows.length > limit) throw new ForgePageError("invalid list length");
+  // Native lists set next_after only after seeing another matching record.
+  if (after && !rows.length) throw new ForgePageError("empty list continuation");
   let last = after;
   for (const row of rows) {
     if (!Number.isSafeInteger(row?.number) || row.number <= last || !Number.isSafeInteger(row.version) || row.version < 1) {
@@ -811,7 +825,7 @@ export async function milestoneCatalog(
     forge, "/api/v1/milestones", expected.snapshot_token, (page, window) => {
       checkIssuePage(page, expected, "milestone_page");
       checkList(page.milestones, window);
-      if (page.scope !== "repository_milestones" || (window.after && !page.milestones.length)) {
+      if (page.scope !== "repository_milestones") {
         throw new ForgePageError("invalid milestone inventory");
       }
       const batch = page.milestones.map(row => {

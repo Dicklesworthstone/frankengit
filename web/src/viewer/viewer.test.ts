@@ -27,6 +27,7 @@ import {
   type PullComment,
   pullDiff,
   type PullHistory,
+  type PullRecord,
   pulls,
   readBlobs,
   resolveForgeRefs,
@@ -224,7 +225,7 @@ const receipt = {
     source_ref: "refs/heads/feat&fix", source_ref_hex: strToHex("refs/heads/feat&fix"),
     target_ref: "refs/heads/main", target_ref_hex: strToHex("refs/heads/main"),
   },
-};
+} satisfies PullRecord;
 
 describe("reference snapshot", () => {
   test("an unborn HEAD needs the native name, format and inventory even when no refs are advertised", async () => {
@@ -2430,12 +2431,17 @@ describe("native Forge Source API viewer client", () => {
               : { ...pullList, pull_requests: [native] }),
           });
         }
-        const next = (cursor && fault !== "stalled") || fault === "truncated" ? null : 100;
+        const limit = Number(url.searchParams.get("limit"));
+        if (fault === "large-detail" && !cursor && limit > 25) {
+          return Response.json({ code: "resource_limit" }, { status: 413 });
+        }
+        const next = fault === "stalled" ? 100 :
+          fault === "truncated" || cursor + limit >= versions.length ? null : cursor + limit;
         const number = fault === "wrong-number" ? 4 : 3;
-        const items = versions.slice(cursor, cursor + 100).map(version => ({
+        const items = versions.slice(cursor, cursor + limit).map(version => ({
           version: cursor && fault === "repeated" ? 100 : version, actor: reviewer, body: "message",
         }));
-        const common = { snapshot_token, found: fault !== "absent", limit: 100 };
+        const common = { snapshot_token, found: fault !== "absent", limit };
         const after = fault === "cursor" ? 2 : cursor;
         if (fault === "drift" && cursor) items.push({ version: 102, actor: "reader", body: "another head" });
         if (url.pathname.endsWith("comments")) {
@@ -2456,6 +2462,19 @@ describe("native Forge Source API viewer client", () => {
       expect((await pulls(forge, head)).pulls[0]!.comments.map(e => e.version)).toEqual(versions);
       expect(seen.map(u => u.searchParams.get("expected_head"))).toEqual(Array(8).fill(head));
       expect(seen.map(u => u.searchParams.get("limit"))).toEqual(["100", "50", "100", "100", "100", "50", "100", "100"]);
+      fault = "large-detail";
+      for (const cursor of ["after_version", "after"]) {
+        seen.length = 0;
+        const start = cursor === "after_version" ? "0" : null;
+        const history = cursor === "after_version" ? (await issues(forge, head, selection)).issues[0]!.events :
+          (await pulls(forge, head)).pulls[0]!.comments;
+        expect(history.map(event => event.version)).toEqual(versions);
+        expect(seen.slice(2).map(({ searchParams: q }) =>
+          [q.get("expected_head"), q.get(cursor), q.get("limit")])).toEqual([
+          [head, start, "100"], [head, start, "50"], [head, start, "25"],
+          [head, "25", "50"], [head, "75", "100"],
+        ]);
+      }
       for (const read of [issues, pulls]) {
         for (fault of ["moved", "absent", "stalled", "missing", "wrong-number", "truncated", "repeated", "cursor"]) {
           seen.length = 0;
@@ -2889,7 +2908,8 @@ describe("native Forge Source API viewer client", () => {
           return Response.json({ code: fault === "other" ? "other_limit" : "resource_limit" }, { status: 413 });
         }
         const isIssue = url.pathname.endsWith("issues");
-        const rows = Array.from({ length: limit }, (_, i) => ({ ...(isIssue ? openedIssue : receipt), number: after + i + 1 }));
+        const rows = after && fault === "empty" ? [] :
+          Array.from({ length: limit }, (_, i) => ({ ...(isIssue ? openedIssue : receipt), number: after + i + 1 }));
         return Response.json({
           ...(isIssue ? { ...issueScope, type: "issue_page" } : pullList), snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
           after, limit, next_after: after ? null : 100, issues: rows, pull_requests: rows,
@@ -2903,12 +2923,51 @@ describe("native Forge Source API viewer client", () => {
       const windows: [number, number][] = [[0, 100], [100, 100], [100, 50], [100, 25], [100, 12], [100, 6], [100, 3], [100, 1]];
       expect(attempts).toEqual(windows);
       for (const read of [issues, pulls]) {
-        for (fault of ["single", "other", "missing"]) {
+        for (fault of ["single", "other", "missing", "empty"]) {
           attempts.length = 0;
-          await expect(read(forge, snapshot_token, { ...pullScope, snapshot_token })).rejects.toThrow(fault === "missing" ? /snapshot/ : /413/);
+          const reason = fault === "empty" ? /empty list continuation/ : fault === "missing" ? /snapshot/ : /413/;
+          await expect(read(forge, snapshot_token, { ...pullScope, snapshot_token })).rejects.toThrow(reason);
           expect(attempts).toEqual(fault === "other" ? windows.slice(0, 2) : windows);
         }
       }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a small first page recovers without skipping sparse pulls or probing a persistent limit on every page", async () => {
+    const snapshot_token = "alg:1:" + "f".repeat(64);
+    const rows = Array.from({ length: 228 }, (_, i) => ({ ...receipt, number: 3 * (i + 1) }));
+    const attempts: [number, number][] = [];
+    let persistent = false;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        const after = Number(url.searchParams.get("after"));
+        const limit = Number(url.searchParams.get("limit"));
+        attempts.push([after, limit]);
+        if (url.pathname !== "/api/v1/pulls" || url.searchParams.get("expected_head") !== snapshot_token ||
+            attempts.length > 250 || limit < 1 || limit > 100) return new Response(null, { status: 400 });
+        if (limit > 1 && (!after || persistent)) return Response.json({ code: "resource_limit" }, { status: 413 });
+        const pull_requests = rows.filter(row => row.number > after).slice(0, limit);
+        const last = pull_requests.at(-1)!.number;
+        return Response.json({ ...pullList, snapshot_token, after, limit, pull_requests,
+          next_after: last === rows.at(-1)!.number ? null : last });
+      },
+    });
+    try {
+      const read = async () => (await pulls({ url: server.url.origin, token: "" }, snapshot_token)).pulls.map(row => row.pull);
+      expect(await read()).toEqual(rows);
+      expect(attempts.slice(6)).toEqual([
+        [0, 1], [3, 2], [9, 4], [21, 8], [45, 16], [93, 32], [189, 64], [381, 100], [681, 100],
+      ]);
+      attempts.length = 0;
+      persistent = true;
+      expect(await read()).toEqual(rows);
+      expect(attempts.filter(([, limit]) => limit === 1)).toHaveLength(rows.length);
+      expect(attempts.filter(([, limit]) => limit === 2).map(([after]) => after)).toEqual([3, 9, 21, 45, 93, 189, 381, 573]);
+      expect(attempts.length).toBeLessThanOrEqual(rows.length + 16);
     } finally {
       server.stop(true);
     }
@@ -4151,6 +4210,11 @@ describe("native Forge Source API viewer client", () => {
             return Response.json({ ...pullList, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
           }
           const merge = { ...receipt.merge, merge_commit: tipOid };
+          if (fault === "empty-pulls" && p.endsWith("pulls")) {
+            const after = Number(u.searchParams.get("after"));
+            const pull_requests = after ? [] : Array.from({ length: 100 }, (_, i) => ({ ...receipt, number: i + 1, merge }));
+            return Response.json({ ...pullList, snapshot_token: snap, after, limit: 100, next_after: after ? null : 100, pull_requests });
+          }
           const rows = p.endsWith("issues") ? { type: "issue_page", ...issueScope, issues: issueVisible ? [issue] : [] }
             : { ...pullList, pull_requests: [
               ...(fault === "shared-number" ? [{ ...receipt, number: 7, merge }] : []),
@@ -4776,7 +4840,7 @@ describe("native Forge Source API viewer client", () => {
       }
       const faults = {
         snapshot: ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "receipt",
-          "crossed", "repository", "issue-source", "anchor-status", "label-actor"],
+          "crossed", "repository", "issue-source", "anchor-status", "label-actor", "empty-pulls"],
         objects: ["history-missing", "history-start", "history-commit", "bytes", "replacement", "commit", "tree", "raw-alias", "alias-size"],
         publication: [],
       }[scenario];
@@ -4784,6 +4848,7 @@ describe("native Forge Source API viewer client", () => {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
         expect(refused.stderr).toContain("Invalid forge page");
+        if (fault === "empty-pulls") expect(refused.stderr).toContain("empty list continuation");
         expect(readFileSync(join(nativeOut, chromeName))).toEqual(original);
       }
       fault = "";
