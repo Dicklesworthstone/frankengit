@@ -9,6 +9,7 @@ pub mod agent_credential_token;
 pub mod agent_recover;
 pub mod agent_settle;
 pub mod agent_tasks;
+pub mod agent_verify_ecc;
 pub mod bounded_file;
 pub mod doctor_json;
 pub mod entitlement;
@@ -675,6 +676,7 @@ pub enum CliOutcome {
 pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
     let (arguments, init_layout) = extract_init_root_layout(arguments)?;
     let (arguments, initial_branch) = extract_init_initial_branch(&arguments)?;
+    let (arguments, agent_revocations) = extract_init_agent_revocations(&arguments)?;
     let initial_branch = initial_branch.as_ref();
     let (arguments, owner_assignment) = extract_owner_assignment(&arguments)?;
     let (arguments, receive_principal) = extract_receive_principal(&arguments)?;
@@ -689,6 +691,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             layout: init_layout,
             initial_branch,
             owner_assignment: owner_assignment.as_ref(),
+            agent_revocations,
         }),
         [command, storage_root, tenant, repository, format] if command == "init" => {
             run_init(InitOptions {
@@ -700,6 +703,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 layout: init_layout,
                 initial_branch,
                 owner_assignment: owner_assignment.as_ref(),
+                agent_revocations,
             })
         }
         [command, storage_root, tenant, repository, flag, key]
@@ -714,6 +718,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 layout: init_layout,
                 initial_branch,
                 owner_assignment: owner_assignment.as_ref(),
+                agent_revocations,
             })
         }
         [command, storage_root, tenant, repository, flag, key, format]
@@ -728,6 +733,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 layout: init_layout,
                 initial_branch,
                 owner_assignment: owner_assignment.as_ref(),
+                agent_revocations,
             })
         }
         [
@@ -1033,6 +1039,25 @@ fn extract_init_initial_branch(
     Ok((retained, branch))
 }
 
+fn extract_init_agent_revocations(arguments: &[String]) -> Result<(Vec<String>, bool), CliRefusal> {
+    if arguments.first().map(String::as_str) != Some("init") {
+        return Ok((arguments.to_vec(), false));
+    }
+    let mut retained = Vec::with_capacity(arguments.len());
+    let mut enabled = false;
+    for (cursor, arg) in arguments.iter().enumerate() {
+        if cursor >= 4 && arg == "--with-agent-revocations" {
+            if enabled {
+                return Err(CliRefusal::Usage);
+            }
+            enabled = true;
+        } else {
+            retained.push(arg.clone());
+        }
+    }
+    Ok((retained, enabled))
+}
+
 struct OwnerAssignmentOptions {
     account: fgit_forge::AccountNumber,
     actor: Option<PrincipalId>,
@@ -1250,6 +1275,7 @@ struct InitOptions<'a> {
     layout: fgit_types::RootLayoutVersion,
     initial_branch: Option<&'a fgit_types::RefName>,
     owner_assignment: Option<&'a OwnerAssignmentOptions>,
+    agent_revocations: bool,
 }
 
 /// Creates one repository in the explicitly selected object format and layout.
@@ -1263,6 +1289,7 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
         layout,
         initial_branch,
         owner_assignment,
+        agent_revocations,
     } = options;
     let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
     let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
@@ -1276,7 +1303,11 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
         Some(key) => configuration.with_creation_idempotency_key(key.to_vec()),
         None => configuration,
     };
-    let (node, initialization) = OneNode::init(configuration).map_err(CliRefusal::Node)?;
+    let (node, initialization) = if agent_revocations {
+        OneNode::init_with_agent_revocations(configuration).map_err(CliRefusal::Node)?
+    } else {
+        OneNode::init(configuration).map_err(CliRefusal::Node)?
+    };
     node.shutdown().map_err(CliRefusal::Node)?;
     if let Some(owner) = owner_assignment {
         record_repository_owner(

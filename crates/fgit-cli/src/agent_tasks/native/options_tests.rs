@@ -802,9 +802,17 @@ fn passive_task_recovery_requires_original_pins_and_cannot_change_the_grant() {
 #[test]
 fn situation_requires_original_pins_and_treats_omitted_inventory_as_unknown() {
     let args = recovery("situation");
-    let Action::Situation { original, journal } = parse(&args).unwrap().action else {
+    let Action::Situation {
+        original,
+        journal,
+        target_ref,
+        disclosure_mode,
+    } = parse(&args).unwrap().action
+    else {
         panic!("situation")
     };
+    assert!(target_ref.is_none());
+    assert!(disclosure_mode.is_none());
     assert_eq!(original.request_id, [0x44; 32]);
     assert_eq!(original.run, [0x55; 32]);
     assert!(journal.is_none());

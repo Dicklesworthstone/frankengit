@@ -11,14 +11,28 @@ use super::{
     digest,
 };
 use crate::{
-    AuthorityReadReceipt, CrossHeadTaskTransferEnvelope, CrossHeadTaskTransferPersistedState,
-    CrossHeadTaskTransferStore, LogicalTime, TaskPhase, TaskProjectionAssignment,
-    TaskProjectionMutationEnvelope, TaskProjectionPersistedState, TaskProjectionStore,
-    TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal, TaskProjectionStoreKey,
-    TaskProjectionStoreReadRefusal, TaskProjectionStoreWriteOutcome,
-    TaskProjectionStoreWriteRefusal,
+    AgentChangePlanId, AuthorityReadReceipt, CrossHeadTaskTransferEnvelope,
+    CrossHeadTaskTransferPersistedState, CrossHeadTaskTransferStore, LogicalTime, RunId, TaskPhase,
+    TaskProjectionAssignment, TaskProjectionMutationEnvelope, TaskProjectionPersistedState,
+    TaskProjectionStore, TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal,
+    TaskProjectionStoreKey, TaskProjectionStoreReadRefusal, TaskProjectionStoreWriteOutcome,
+    TaskProjectionStoreWriteRefusal, WorkTaskId,
 };
-use fgit_types::{Digest, PrincipalId};
+use fgit_types::{Digest, PrincipalId, RepositoryId};
+
+/// Read-only bounded summary of one persisted `NativeTaskStore` for `GRAPH-007`
+/// agent-coordination projection (`frankengit-harden-agent-ecc-verifier-graph007-ig0k`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeTaskCoordinationSummary {
+    pub task_id: WorkTaskId,
+    pub task_name: String,
+    pub sponsor: PrincipalId,
+    pub phase: TaskPhase,
+    pub lease_assignee: Option<RunId>,
+    pub lease_plan_id: Option<AgentChangePlanId>,
+    pub lease_expires_at: Option<LogicalTime>,
+    pub history_entries: u64,
+}
 
 /// Kind of one durable transition recorded in `task.journal`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,6 +231,60 @@ impl<'a> NativeTaskStore<'a> {
         };
         store.verify_directory_binding(&store.directory)?;
         Ok(store)
+    }
+
+    /// Pure read-only bounded inspection of a persisted `task.journal` for
+    /// `GRAPH-007` projection. Enforces private permissions, repository binding,
+    /// and optional pre-disclosure `authorized_sponsor` filtering BEFORE
+    /// returning any task or lease data; never mutates or acquires a write lock.
+    pub fn inspect_readonly(
+        directory: &Path,
+        expected_repository: RepositoryId,
+        authorized_sponsor: Option<PrincipalId>,
+        clock: Clock<'_>,
+    ) -> Result<NativeTaskCoordinationSummary, NativeTaskRefusal> {
+        clock()?;
+        let directory = checked_directory(directory)?;
+        let path = directory.join(JOURNAL_NAME);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| NativeTaskRefusal::Read)?;
+        private_file(&metadata)?;
+        if metadata.len() > MAX_JOURNAL_BYTES as u64 {
+            return Err(NativeTaskRefusal::Limit);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|_| NativeTaskRefusal::Read)?;
+        let (header, origin, position, entries) = load(&mut file, None, clock)?;
+        if header.repository != expected_repository {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        if let Some(caller) = authorized_sponsor
+            && header.sponsor != caller
+        {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        let row = entries
+            .last()
+            .map_or_else(|| Header::initial(origin), |entry| entry.after.clone());
+        let (lease_assignee, lease_plan_id, lease_expires_at) = match row.lease {
+            Some(lease) => (
+                Some(lease.assignee()),
+                Some(lease.plan_id()),
+                Some(lease.expires_at()),
+            ),
+            None => (None, None, None),
+        };
+        Ok(NativeTaskCoordinationSummary {
+            task_id: header.task_id(),
+            task_name: header.definition.name().to_owned(),
+            sponsor: header.sponsor,
+            phase: row.phase,
+            lease_assignee,
+            lease_plan_id,
+            lease_expires_at,
+            history_entries: position.entries,
+        })
     }
 
     pub fn view(&mut self) -> Result<NativeTaskView, NativeTaskRefusal> {

@@ -25,7 +25,9 @@ pub use recovery::{
 };
 pub use request::NativeTaskClaimRequest;
 pub use situation::{NativeTaskSituation, NativeTaskSituationReadiness, SITUATION_PROFILE};
-pub use store::{NativeTaskHistoryEntry, NativeTaskHistoryKind, NativeTaskStore};
+pub use store::{
+    NativeTaskCoordinationSummary, NativeTaskHistoryEntry, NativeTaskHistoryKind, NativeTaskStore,
+};
 pub use transfer::{NativeTaskCrossHeadTransferOutcome, NativeTaskCrossHeadTransferRecovery};
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};

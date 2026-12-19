@@ -362,6 +362,36 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                 }
             };
         }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "verify-ecc")
+        {
+            return match fgit_cli::agent_verify_ecc::run_verify_ecc(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_verify_ecc::error_json("verify_ecc", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if arguments
+            .get(1)
+            .is_some_and(|argument| argument == "revoke-capability")
+        {
+            return match fgit_cli::agent_verify_ecc::run_revoke_capability(&arguments[2..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        fgit_cli::agent_verify_ecc::error_json("revoke_capability", &error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
         return match fgit_cli::agent_context::run(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

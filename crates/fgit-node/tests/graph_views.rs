@@ -1654,3 +1654,208 @@ fn graph_views_enforce_private_access_ownership_precondition_and_collaborator_re
     drop(req);
     node.shutdown().unwrap();
 }
+
+#[test]
+fn b7_graph_007_projects_real_intent_runs_task_leases_and_effects_with_principal_isolation() {
+    use fgit_agent::effect_journal::EffectJournalPosition;
+    use fgit_agent::native_tasks::{NativeTaskDefinition, NativeTaskStore};
+    use fgit_agent::{AuthorityReadReceipt, LogicalTime, RunId};
+    use fgit_node::agent_execution::{
+        AGENT_EXECUTION_ENVELOPE_VERSION_MAJOR, AGENT_EXECUTION_ENVELOPE_VERSION_MINOR,
+        AgentExecutionEnvelope, EXECUTION_ENVELOPE_FILENAME, ModelHarnessProvenance,
+        encode_execution_envelope,
+    };
+    use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, TxId};
+
+    let tmp = TempDir::new("b7-graph-007");
+    let (git_dir, tip_oid, _) =
+        seed_multi_commit_repo(&tmp.path, GitHashAlgorithm::Sha256, 2, false);
+    let node = init_serving_node(
+        &tmp.path.join("node"),
+        TENANT_A,
+        REPO_MAIN,
+        GitHashAlgorithm::Sha256,
+        None,
+    );
+    let import_req = node.import_request_context(None);
+    node.runtime()
+        .block_on(node.import_loose_git_directory_durable_in(
+            &import_req,
+            &git_dir,
+            ADMIN,
+            b"b7-graph007-import",
+        ))
+        .expect("import repo");
+    let req = node.request_context();
+
+    // 1. Unbound GRAPH-007 explicitly reports omissions instead of pretending sources exist.
+    let unbound = node
+        .runtime()
+        .block_on(node.read_graph_view_in(
+            &req,
+            &GraphViewRequest::new(GraphViewKind::AgentCoordination, None),
+        ))
+        .expect("unbound GRAPH-007");
+    match &unbound.analysis {
+        GraphViewAnalysis::AgentCoordination {
+            intent_runs,
+            task_leases,
+            effect_records,
+            omissions,
+            ..
+        } => {
+            assert_eq!(*intent_runs, 0);
+            assert_eq!(*task_leases, 0);
+            assert_eq!(*effect_records, 0);
+            assert!(
+                omissions
+                    .iter()
+                    .any(|o| o == "native_task_stores_not_bound")
+            );
+            assert!(omissions.iter().any(|o| o == "effect_journals_not_bound"));
+        }
+        other => panic!("unexpected analysis: {other:?}"),
+    }
+
+    // 2. Create a real persisted NativeTaskStore (sponsored by ADMIN) and a real
+    //    persisted AgentExecutionEnvelope (owned by ADMIN) in private 0700 dirs.
+    let auth = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&req))
+        .expect("auth head");
+    let auth_receipt =
+        AuthorityReadReceipt::from_authenticated_head(&auth, LogicalTime::new(10), [0x12; 32])
+            .expect("receipt");
+    let task_dir = tmp.path.join("task-admin");
+    fs::create_dir_all(&task_dir).expect("mkdir task");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&task_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+    let def = NativeTaskDefinition::parse(
+        br#"{"name":"b7-coordination-task","objective":"Verify GRAPH-007 real task projection","acceptance":"task node appears in GRAPH-007","paths":["src/lib.rs"],"checks":["cargo test"]}"#,
+    )
+    .expect("parse native task definition");
+    let clock = || Ok(LogicalTime::new(20));
+    let _task_store = NativeTaskStore::create(&task_dir, &auth_receipt, ADMIN, def, &clock)
+        .expect("create native task store");
+    drop(_task_store);
+
+    let journal_dir = tmp.path.join("journal-admin");
+    fs::create_dir_all(&journal_dir).expect("mkdir journal");
+    let env = AgentExecutionEnvelope {
+        version_major: AGENT_EXECUTION_ENVELOPE_VERSION_MAJOR,
+        version_minor: AGENT_EXECUTION_ENVELOPE_VERSION_MINOR,
+        run_id: RunId::new(9001),
+        run_commitment: [0xaa; 32],
+        tenant_id: TENANT_A,
+        repository_id: REPO_MAIN,
+        incarnation_id: node.repository_incarnation_id(),
+        principal: ADMIN,
+        idempotency_key: b"b7-graph007-key".to_vec(),
+        target_ref: b"refs/heads/main".to_vec(),
+        source_head_hex: auth_receipt.authority_head_id().to_string(),
+        source_commit_hex: tip_oid.to_string(),
+        candidate_commit_hex: tip_oid.to_string(),
+        candidate_tree_hex: tip_oid.to_string(),
+        subject_id: [0xbb; 32],
+        publication_binding_id: [0xcc; 32],
+        effect_id: 4242,
+        tx_id: TxId::from_digest(
+            DigestAlgorithmId::try_new(2).unwrap(),
+            CANONICAL_CODEC_VERSION,
+            DigestBytes::try_new(&[0xdd; 32]).unwrap(),
+        ),
+        effect_journal_tail: EffectJournalPosition {
+            entries: 3,
+            bytes: 512,
+            digest: [0xee; 32],
+        },
+        check_report_sha256: [0x99; 32],
+        check_exit_code: 0,
+        capability_chain_digest: [0x88; 32],
+        provenance: ModelHarnessProvenance::new(None, None, "test-toolchain".to_owned()),
+    };
+    let encoded = encode_execution_envelope(&env).expect("encode envelope");
+    fs::write(journal_dir.join(EXECUTION_ENVELOPE_FILENAME), encoded).expect("write envelope");
+
+    // 3. Bound GRAPH-007 for ADMIN projects real task, IntentRun, and EffectJournal nodes!
+    let bound_admin = node
+        .runtime()
+        .block_on(
+            node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(ADMIN))
+                    .with_agent_task_dirs(vec![task_dir.clone()])
+                    .with_agent_journal_dirs(vec![journal_dir.clone()]),
+            ),
+        )
+        .expect("bound GRAPH-007 for ADMIN");
+    match &bound_admin.analysis {
+        GraphViewAnalysis::AgentCoordination {
+            intent_runs,
+            effect_records,
+            omissions,
+            ..
+        } => {
+            assert_eq!(*intent_runs, 1);
+            assert_eq!(*effect_records, 3);
+            assert!(omissions.is_empty());
+        }
+        other => panic!("unexpected analysis: {other:?}"),
+    }
+    assert!(
+        bound_admin
+            .nodes
+            .iter()
+            .any(|n| n.kind == "task" && n.label == "task:b7-coordination-task")
+    );
+    assert!(
+        bound_admin
+            .nodes
+            .iter()
+            .any(|n| n.kind == "intent_run" && n.label == "run:9001")
+    );
+    assert!(bound_admin.nodes.iter().any(|n| n.kind == "effect"));
+
+    // 4. Pre-traversal principal isolation: distinct non-owner BOB MUST NOT observe
+    //    ADMIN's task, IntentRun, or EffectJournal in counts OR nodes!
+    let bound_bob = node
+        .runtime()
+        .block_on(
+            node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(BOB))
+                    .with_agent_task_dirs(vec![task_dir])
+                    .with_agent_journal_dirs(vec![journal_dir]),
+            ),
+        )
+        .expect("bound GRAPH-007 for BOB");
+    match &bound_bob.analysis {
+        GraphViewAnalysis::AgentCoordination {
+            intent_runs,
+            task_leases,
+            effect_records,
+            ..
+        } => {
+            assert_eq!(*intent_runs, 0, "BOB must not observe ADMIN's IntentRun");
+            assert_eq!(*task_leases, 0, "BOB must not observe ADMIN's task leases");
+            assert_eq!(
+                *effect_records, 0,
+                "BOB must not observe ADMIN's effect records"
+            );
+        }
+        other => panic!("unexpected analysis: {other:?}"),
+    }
+    assert!(
+        !bound_bob
+            .nodes
+            .iter()
+            .any(|n| n.label.contains("9001") || n.label.contains("b7-coordination-task")),
+        "unauthorized coordination entities must never leak into GRAPH-007 nodes"
+    );
+
+    drop(req);
+    node.shutdown().unwrap();
+}

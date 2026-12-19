@@ -41,7 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fgit_admission::merge::native::{
     accounts, agent_credentials, attachments, issues, load_forge_positions, organisations,
@@ -117,6 +117,14 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum directory entries scanned in manifests/raptorq custody directories.
 const MAX_CUSTODY_SCAN_ENTRIES: usize = 1_024;
+
+/// Maximum `NativeTaskStore` or `EffectJournal` custody directories bound into
+/// one `GRAPH-007` agent-coordination query.
+const MAX_AGENT_COORDINATION_DIRS: usize = 64;
+
+/// Maximum bytes read from one `agent-execution-envelope.bin` or `effect.journal`
+/// custody file during `GRAPH-007` projection (pre-allocation bound).
+const MAX_AGENT_COORDINATION_FILE_BYTES: u64 = 1024 * 1024;
 
 #[path = "graph_views_phase7.rs"]
 mod phase7;
@@ -369,6 +377,14 @@ pub struct GraphViewRequest {
     /// Optional named changed paths scoping `GRAPH-004` (impact set) and `GRAPH-005`
     /// (reviewer suggestions). Filtered strictly against visible paths before use.
     pub changed_paths: Vec<String>,
+    /// Optional private `NativeTaskStore` directories bound into `GRAPH-007`
+    /// (`agent-coordination`). Inspected strictly read-only under pre-traversal
+    /// principal authorization and finite node/edge/file budgets.
+    pub agent_task_dirs: Vec<PathBuf>,
+    /// Optional private agent execution / `EffectJournal` directories bound
+    /// into `GRAPH-007` (`agent-coordination`). Inspected strictly read-only
+    /// under pre-traversal principal authorization and finite budgets.
+    pub agent_journal_dirs: Vec<PathBuf>,
 }
 
 impl GraphViewRequest {
@@ -385,7 +401,21 @@ impl GraphViewRequest {
                 edges: DEFAULT_GRAPH_VIEW_MAX_EDGES,
             },
             changed_paths: Vec::new(),
+            agent_task_dirs: Vec::new(),
+            agent_journal_dirs: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_agent_task_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.agent_task_dirs = dirs;
+        self
+    }
+
+    #[must_use]
+    pub fn with_agent_journal_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.agent_journal_dirs = dirs;
+        self
     }
 
     #[must_use]
@@ -627,10 +657,15 @@ pub enum GraphViewAnalysis {
         critical_path: Vec<GraphNodeId>,
         strongly_connected_components: usize,
     },
-    /// `GRAPH-007`: agent coordination, deadlock cycles, and bottleneck centrality.
+    /// `GRAPH-007`: agent coordination, intent runs, task leases, effect records,
+    /// deadlock cycles, and bottleneck centrality.
     AgentCoordination {
         active_credentials: usize,
         revoked_credentials: usize,
+        intent_runs: usize,
+        task_leases: usize,
+        effect_records: usize,
+        omissions: Vec<String>,
         issues: usize,
         pull_requests: usize,
         acyclic: bool,
@@ -1058,8 +1093,8 @@ impl OneNode {
                     request,
                     &selected,
                     basis,
+                    query,
                     &ref_visible,
-                    query.limits,
                     stamp_rcr_id,
                     forge_root,
                     resource_receipt_root,
@@ -1643,14 +1678,53 @@ impl OneNode {
         request: &NodeRequestContext,
         selected: &crate::MaterializedAdmission,
         basis: &PublicationBasis,
+        query: &GraphViewRequest,
         ref_visible: &(impl Fn(&RefName) -> bool + Sync),
-        limits: GraphLimits,
         stamp_rcr_id: RepositoryCommitId,
         forge_root: Digest,
         resource_receipt_root: Digest,
     ) -> Result<BuiltGraphView, GraphViewRefusal> {
+        if query.agent_task_dirs.len() > MAX_AGENT_COORDINATION_DIRS
+            || query.agent_journal_dirs.len() > MAX_AGENT_COORDINATION_DIRS
+        {
+            return Err(GraphViewRefusal::InvalidRequest(
+                "GRAPH-007 agent_task_dirs and agent_journal_dirs each cap at 64 entries",
+            ));
+        }
+        let limits = query.limits;
         let mut acc = LabelledGraphAccumulator::new(true, limits);
         let cancelled = || check_live(request).is_err();
+
+        // Pre-traversal principal scoping for agent coordination sources:
+        // trusted-local admin (`principal: None`) or canonical repository owner
+        // observes all repository coordination entities; non-owner principals
+        // observe ONLY credentials, IntentRuns, NativeTaskStore leases, and
+        // EffectJournals belonging to their own principal — unauthorized items
+        // are filtered BEFORE node/edge insertion or count increments.
+        let scoped_principal: Option<PrincipalId> = match query.principal {
+            None => None,
+            Some(caller) => {
+                let owner_snap = repository_ownership::read_snapshot_at(
+                    &self.authority,
+                    request.authority(),
+                    basis,
+                    self.repository_id,
+                    &cancelled,
+                )
+                .await
+                .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+                let all_accounts =
+                    accounts::read_all_at(&self.authority, request.authority(), basis, &cancelled)
+                        .await
+                        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+                let is_repo_owner = owner_snap.as_ref().is_some_and(|owner| {
+                    all_accounts
+                        .iter()
+                        .any(|acct| acct.number == owner.owner_account && acct.principal == caller)
+                });
+                if is_repo_owner { None } else { Some(caller) }
+            }
+        };
 
         let creds =
             agent_credentials::read_all_at(&self.authority, request.authority(), basis, &cancelled)
@@ -1660,13 +1734,19 @@ impl OneNode {
         let mut revoked_credentials = 0_usize;
         for cred in &creds {
             check_live(request)?;
+            if let Some(caller) = scoped_principal
+                && cred.grant.sponsor != caller
+                && cred.grant.agent != caller
+            {
+                continue;
+            }
             if cred.revoked {
                 revoked_credentials += 1;
                 continue;
             }
             active_credentials += 1;
             // Use uniform `principal` vertex kind so sponsor/agent principals connect
-            // cleanly with issues and pull requests in the coordination graph.
+            // cleanly with issues, pull requests, IntentRuns, task leases, and effects.
             let sponsor_node =
                 acc.ensure_node("principal", &format!("principal:{}", cred.grant.sponsor))?;
             let agent_node =
@@ -1681,6 +1761,105 @@ impl OneNode {
                 let scope_label = format!("scope:{}", hex_slice(cred.id.as_bytes()));
                 let scope_node = acc.ensure_node("effect_scope", &scope_label)?;
                 acc.add_edge(agent_node, scope_node, 1, "bounded_effect_scope")?;
+            }
+        }
+
+        let mut omissions: Vec<String> = Vec::new();
+        let mut intent_runs = 0_usize;
+        let mut task_leases = 0_usize;
+        let mut effect_records = 0_usize;
+
+        // Real NativeTaskStore tasks & leases (`registries/graph_views.tsv` GRAPH-007 source).
+        if query.agent_task_dirs.is_empty() {
+            omissions.push("native_task_stores_not_bound".to_owned());
+        } else {
+            let clock = || {
+                if check_live(request).is_err() {
+                    Err(fgit_agent::native_tasks::NativeTaskRefusal::Cancelled)
+                } else {
+                    Ok(fgit_agent::LogicalTime::new(1))
+                }
+            };
+            for dir in &query.agent_task_dirs {
+                check_live(request)?;
+                let Ok(summary) = fgit_agent::native_tasks::NativeTaskStore::inspect_readonly(
+                    dir,
+                    self.repository_id,
+                    scoped_principal,
+                    &clock,
+                ) else {
+                    continue;
+                };
+                let task_label = format!("task:{}", summary.task_name);
+                let task_node = acc.ensure_node("task", &task_label)?;
+                let sponsor_node =
+                    acc.ensure_node("principal", &format!("principal:{}", summary.sponsor))?;
+                acc.add_edge(sponsor_node, task_node, 1, "sponsors_task")?;
+                if let Some(assignee_run) = summary.lease_assignee {
+                    task_leases = task_leases.saturating_add(1);
+                    let lease_node = acc.ensure_node(
+                        "task_lease",
+                        &format!("lease:{}:run:{}", summary.task_name, assignee_run.value()),
+                    )?;
+                    let run_node =
+                        acc.ensure_node("intent_run", &format!("run:{}", assignee_run.value()))?;
+                    acc.add_edge(task_node, lease_node, 1, "active_lease")?;
+                    acc.add_edge(run_node, lease_node, 1, "holds_lease")?;
+                    acc.add_edge(sponsor_node, run_node, 1, "sponsors_run")?;
+                }
+            }
+        }
+
+        // Real IntentRuns & EffectJournals (`registries/graph_views.tsv` GRAPH-007 source).
+        if query.agent_journal_dirs.is_empty() {
+            omissions.push("effect_journals_not_bound".to_owned());
+        } else {
+            for dir in &query.agent_journal_dirs {
+                check_live(request)?;
+                let env_path = dir.join(crate::agent_execution::EXECUTION_ENVELOPE_FILENAME);
+                let Ok(meta) = fs::symlink_metadata(&env_path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.len() > MAX_AGENT_COORDINATION_FILE_BYTES {
+                    continue;
+                }
+                let Ok(raw) = fs::read(&env_path) else {
+                    continue;
+                };
+                let Ok(envelope) = crate::agent_execution::decode_execution_envelope(&raw) else {
+                    continue;
+                };
+                if envelope.tenant_id != self.tenant_id
+                    || envelope.repository_id != self.repository_id
+                {
+                    continue;
+                }
+                // Pre-traversal principal authorization BEFORE inserting nodes/edges or counts.
+                if let Some(caller) = scoped_principal
+                    && envelope.principal != caller
+                {
+                    continue;
+                }
+                intent_runs = intent_runs.saturating_add(1);
+                let principal_node =
+                    acc.ensure_node("principal", &format!("principal:{}", envelope.principal))?;
+                let run_node =
+                    acc.ensure_node("intent_run", &format!("run:{}", envelope.run_id.value()))?;
+                let effect_node =
+                    acc.ensure_node("effect", &format!("effect:{:032x}", envelope.effect_id))?;
+                acc.add_edge(principal_node, run_node, 1, "executes_run")?;
+                acc.add_edge(run_node, effect_node, 1, "binds_effect")?;
+                if let Ok(target_ref) = RefName::try_new(&envelope.target_ref)
+                    && ref_visible(&target_ref)
+                {
+                    let ref_label = String::from_utf8_lossy(target_ref.as_bytes()).into_owned();
+                    let ref_node = acc.ensure_node("ref", &ref_label)?;
+                    acc.add_edge(effect_node, ref_node, 1, "targets_ref")?;
+                }
+                let entries_count = usize::try_from(envelope.effect_journal_tail.entries)
+                    .unwrap_or(0)
+                    .max(1);
+                effect_records = effect_records.saturating_add(entries_count);
             }
         }
 
@@ -1783,7 +1962,7 @@ impl OneNode {
         let label_lookup: BTreeMap<GraphNodeId, String> =
             acc.nodes.iter().map(|n| (n.id, n.label.clone())).collect();
         let seed = format!(
-            "active_creds={active_credentials}:revoked_creds={revoked_credentials}:issues={issue_count}:prs={pr_count}"
+            "active_creds={active_credentials}:revoked_creds={revoked_credentials}:intent_runs={intent_runs}:task_leases={task_leases}:effects={effect_records}:issues={issue_count}:prs={pr_count}"
         );
         let (snapshot, nodes, edges) = acc.freeze(
             GraphViewKind::AgentCoordination,
@@ -1859,6 +2038,10 @@ impl OneNode {
             GraphViewAnalysis::AgentCoordination {
                 active_credentials,
                 revoked_credentials,
+                intent_runs,
+                task_leases,
+                effect_records,
+                omissions,
                 issues: issue_count,
                 pull_requests: pr_count,
                 acyclic,
@@ -3190,6 +3373,10 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
         GraphViewAnalysis::AgentCoordination {
             active_credentials,
             revoked_credentials,
+            intent_runs,
+            task_leases,
+            effect_records,
+            omissions,
             issues,
             pull_requests,
             acyclic,
@@ -3200,7 +3387,17 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
         } => {
             let _ = write!(
                 out,
-                "{{\"kind\":\"agent_coordination\",\"active_credentials\":{active_credentials},\"revoked_credentials\":{revoked_credentials},\"issues\":{issues},\"pull_requests\":{pull_requests},\"acyclic\":{acyclic},\"deadlock_cycles\":["
+                "{{\"kind\":\"agent_coordination\",\"active_credentials\":{active_credentials},\"revoked_credentials\":{revoked_credentials},\"intent_runs\":{intent_runs},\"task_leases\":{task_leases},\"effect_records\":{effect_records},\"omissions\":["
+            );
+            for (idx, omission) in omissions.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(omission));
+            }
+            let _ = write!(
+                out,
+                "],\"issues\":{issues},\"pull_requests\":{pull_requests},\"acyclic\":{acyclic},\"deadlock_cycles\":["
             );
             for (idx, cycle) in deadlock_cycles.iter().enumerate() {
                 if idx > 0 {

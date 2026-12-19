@@ -87,6 +87,7 @@ pub mod current_effect_dispatch;
 pub mod delegation;
 pub mod descendant_revocation;
 pub mod ecc;
+pub mod ecc_attestation;
 mod effect_authorization;
 pub mod effect_dispatch;
 pub mod effect_journal;
@@ -200,6 +201,12 @@ pub use ecc::{
     EccPolicy, EccRefusal, EvidenceCarryingChange, EvidenceClass, EvidenceRecordRef,
     IndependenceClassification, IndependenceDimension, PartyFacts, RequirementDisposition,
     VerifierAttestation, classify_independence,
+};
+pub use ecc_attestation::{
+    MAX_ATTESTATION_CHECK_RECEIPTS, MAX_VERIFIER_ATTESTATION_BYTES, VERIFIER_ATTESTATION_DOMAIN,
+    VERIFIER_ATTESTATION_SCHEMA_VERSION, VerifierAttestationEnvelope,
+    VerifierAttestationExpectation, VerifierAttestationPayload, VerifierAttestationRefusal,
+    derive_verifier_key_id,
 };
 pub use effect_authorization::{
     AuthorizedOutboxReservationRefused, CapabilityEffectAuthorization,

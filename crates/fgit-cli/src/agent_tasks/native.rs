@@ -37,6 +37,7 @@ Operations:
   show [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
   history [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
   situation --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    [--ref <full-ref>] [--disclosure-mode restricted|canonical-only|authorized]
     [--effect-journal <original-native-attempt-directory> --expected-effect-entries N
      --expected-effect-bytes N --expected-effect-digest HEX]
   prepare-claim --expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX
@@ -78,7 +79,11 @@ Operations:
     --expected-publication-spec HEX --publication-approval-root HEX
   execute-ecc --execution-spec <absolute-private-json-file>
     --patch-file <absolute-patch-file> --journal-dir <absolute-private-directory>
+    (--stage-candidate-only --candidate-manifest-out <absolute-file>
+     | --verifier-attestation <absolute-file> [--verifier-attestation <absolute-file>...]
+       [--candidate-manifest <absolute-file>] [--producer-pubkey HEX] [--sponsor-pubkey HEX])
   recover-ecc --journal-dir <absolute-private-directory> [--settle-ack]
+  abort-reservation --journal-dir <absolute-private-directory> [--observed-at N]
 
 The existing task directory and the request-file parent must be private (0700).
 The definition contains exactly name, objective, acceptance, paths, and checks.
@@ -209,6 +214,7 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
             ..
         } | Action::PreparePatch { .. }
             | Action::CheckPatch(_)
+            | Action::Situation { .. }
     ) {
         node.runtime()
             .block_on(node.authenticate_authority_head_in(&request))
@@ -349,7 +355,12 @@ fn perform(
         Action::History { expected } => {
             transfer::history(node, request, clock, options, *expected, report, &now)?;
         }
-        Action::Situation { original, journal } => {
+        Action::Situation {
+            original,
+            journal,
+            target_ref,
+            disclosure_mode,
+        } => {
             situation::collect(
                 node,
                 request,
@@ -357,6 +368,8 @@ fn perform(
                 options,
                 original,
                 journal.as_ref(),
+                target_ref.as_deref(),
+                disclosure_mode.as_deref(),
                 report,
             )?;
         }
@@ -693,15 +706,29 @@ fn perform(
             spec,
             patch,
             journal_dir,
+            verifier_attestations,
+            stage_candidate_only,
+            candidate_manifest_out,
+            candidate_manifest,
+            producer_pubkey,
+            sponsor_pubkey,
         } => {
             execution::execute(
                 node,
                 request,
                 clock,
                 options,
-                spec,
-                patch,
-                journal_dir,
+                execution::ExecuteEccArgs {
+                    spec_path: spec,
+                    patch_path: patch,
+                    journal_dir,
+                    verifier_attestations,
+                    stage_candidate_only: *stage_candidate_only,
+                    candidate_manifest_out: candidate_manifest_out.as_deref(),
+                    candidate_manifest: candidate_manifest.as_deref(),
+                    producer_pubkey: *producer_pubkey,
+                    sponsor_pubkey: *sponsor_pubkey,
+                },
                 report,
             )?;
         }
@@ -716,6 +743,20 @@ fn perform(
                 options,
                 journal_dir,
                 *settle_ack,
+                report,
+            )?;
+        }
+        Action::AbortReservation {
+            journal_dir,
+            observed_at,
+        } => {
+            execution::abort_reservation(
+                node,
+                request,
+                clock,
+                options,
+                journal_dir,
+                *observed_at,
                 report,
             )?;
         }

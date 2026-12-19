@@ -296,6 +296,11 @@ fn default_request<'a>(
             facts: party_facts(100),
             upheld: true,
         }],
+        signed_verifiers: Vec::new(),
+        producer_pubkey: None,
+        sponsor_pubkey: None,
+        require_signed_verifier_attestations: false,
+        task_view: None,
         check_strategy,
         journal_dir,
         provenance: ModelHarnessProvenance::new(
@@ -906,6 +911,7 @@ fn ac3_all_eight_adversarial_refusals_beside_permitted_controls() {
         node.runtime()
             .block_on(node.publish_capability_revocations_durable_in(
                 &req,
+                OWNER,
                 &[root_id],
                 approval_digest(0x77),
             ))
@@ -1195,4 +1201,312 @@ fn ac4_and_ac5_durable_envelope_codec_corruption_version_migration_and_log_prove
         encode_execution_envelope(&bad_prov),
         Err(AgentExecutionRefusal::InvalidInput("model_id"))
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b7_external_ed25519_verifier_attestation_and_revocation_matrix() {
+    use fgit_agent::{
+        VERIFIER_ATTESTATION_SCHEMA_VERSION, VerifierAttestationEnvelope,
+        VerifierAttestationPayload, VerifierAttestationRefusal, derive_verifier_key_id,
+    };
+    use fgit_crypto::DsseEd25519SigningKey;
+
+    let prod_key = DsseEd25519SigningKey::from_seed([0x11; 32]);
+    let spon_key = DsseEd25519SigningKey::from_seed([0x22; 32]);
+    let verif_key = DsseEd25519SigningKey::from_seed([0x33; 32]);
+    let prod_pub = *prod_key.verifying_key().as_bytes();
+    let spon_pub = *spon_key.verifying_key().as_bytes();
+    let verif_pub = *verif_key.verifying_key().as_bytes();
+    let verif_key_id = derive_verifier_key_id(&verif_pub);
+
+    for (label, fmt_idx) in [("sha1", 0_u8), ("sha256", 1_u8)] {
+        let scratch = TempDir::new(&format!("b7-ed25519-verifier-{label}"));
+        let marker = scratch.path().join("check-marker.log");
+        let fmt = if fmt_idx == 0 {
+            Format::Sha1
+        } else {
+            Format::Sha256
+        };
+        let (node, seed) = seed_repo_with_workflow(&scratch, fmt, &marker);
+        let req = cmd_req(&node);
+        let chain = single_chain(7000 + u128::from(fmt_idx), 10_000);
+        let mut limits = WorkflowLimits::default();
+        limits.step_timeout = Duration::from_secs(30);
+        limits.run_timeout = Duration::from_secs(30);
+
+        // 1. Stage candidate without publishing (Stage 1 of 2-process verifier protocol).
+        let mut stage_req = default_request(
+            7100 + u128::from(fmt_idx),
+            format!("b7-stage-{label}").as_bytes(),
+            seed.commit,
+            scratch.path().join(format!("j-stage-{label}")),
+            &chain,
+            AgentCheckStrategy::TrustedCandidateWorkflow {
+                workflow_path: b"workflow.yml".to_vec(),
+                read_prefixes: vec![b"src".to_vec(), b"workflow.yml".to_vec()],
+                limits,
+            },
+        );
+        stage_req.producer_pubkey = Some(prod_pub);
+        stage_req.sponsor_pubkey = Some(spon_pub);
+        let staged = if fmt_idx == 0 {
+            node.runtime()
+                .block_on(node.stage_agent_candidate_for_verification_in::<Sha1>(&req, &stage_req))
+                .expect("stage sha1 candidate")
+        } else {
+            node.runtime()
+                .block_on(
+                    node.stage_agent_candidate_for_verification_in::<Sha256>(&req, &stage_req),
+                )
+                .expect("stage sha256 candidate")
+        };
+
+        let make_exec_req = |jname: &str, signed: Vec<VerifierAttestationEnvelope>| {
+            let mut r = default_request(
+                7100 + u128::from(fmt_idx),
+                format!("b7-exec-{label}-{jname}").as_bytes(),
+                seed.commit,
+                scratch.path().join(format!("j-{label}-{jname}")),
+                &chain,
+                AgentCheckStrategy::VerifiedExternalReceipt {
+                    receipt: staged.check_evidence.clone(),
+                    expected_report_sha256: staged.check_evidence.report_sha256,
+                },
+            );
+            r.verifiers.clear();
+            r.signed_verifiers = signed;
+            r.producer_pubkey = Some(prod_pub);
+            r.sponsor_pubkey = Some(spon_pub);
+            r.require_signed_verifier_attestations = true;
+            r
+        };
+
+        let run_exec = |r: &AgentExecutionRequest<'_>| {
+            if fmt_idx == 0 {
+                node.runtime()
+                    .block_on(node.execute_agent_run_trusted_local_in::<Sha1>(&req, r))
+            } else {
+                node.runtime()
+                    .block_on(node.execute_agent_run_trusted_local_in::<Sha256>(&req, r))
+            }
+        };
+
+        let base_payload = VerifierAttestationPayload {
+            schema_version: VERIFIER_ATTESTATION_SCHEMA_VERSION,
+            tenant_id: *staged.tenant_id.as_bytes(),
+            repository_id: *staged.repository_id.as_bytes(),
+            hash_algorithm: fmt,
+            ecc_id: staged.ecc_id,
+            base_head_id: staged.base_head_id,
+            proposed_closure_root: staged.proposed_closure_root,
+            check_receipt_digests: vec![staged.check_evidence.report_sha256],
+            verifier_pubkey: verif_pub,
+            verifier_key_id: verif_key_id,
+            verifier_party_facts: party_facts(500),
+            issued_at_epoch: 1,
+            expires_at_epoch: 1_000,
+            upheld: true,
+        };
+
+        // 2. Negative controls BEFORE publishing (every single one must fail closed).
+        let r_empty = make_exec_req("empty", vec![]);
+        assert!(matches!(
+            run_exec(&r_empty),
+            Err(AgentExecutionRefusal::VerifierAttestation(_))
+        ));
+
+        let mut p_self = base_payload.clone();
+        p_self.verifier_pubkey = prod_pub;
+        p_self.verifier_key_id = derive_verifier_key_id(&prod_pub);
+        let env_self = VerifierAttestationEnvelope::sign(p_self, &prod_key).expect("sign self");
+        let r_self = make_exec_req("self", vec![env_self]);
+        assert!(matches!(
+            run_exec(&r_self),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::SelfSignedByProducer
+            ))
+        ));
+
+        let mut p_spon = base_payload.clone();
+        p_spon.verifier_pubkey = spon_pub;
+        p_spon.verifier_key_id = derive_verifier_key_id(&spon_pub);
+        let env_spon = VerifierAttestationEnvelope::sign(p_spon, &spon_key).expect("sign spon");
+        let r_spon = make_exec_req("spon", vec![env_spon]);
+        assert!(matches!(
+            run_exec(&r_spon),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::SignedBySponsor
+            ))
+        ));
+
+        let mut p_exp = base_payload.clone();
+        p_exp.expires_at_epoch = 10;
+        let env_exp = VerifierAttestationEnvelope::sign(p_exp, &verif_key).expect("sign exp");
+        let r_exp = make_exec_req("exp", vec![env_exp]);
+        assert!(matches!(
+            run_exec(&r_exp),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::Expired { .. }
+            ))
+        ));
+
+        let mut p_ecc = base_payload.clone();
+        p_ecc.ecc_id[0] ^= 0x01;
+        let env_ecc = VerifierAttestationEnvelope::sign(p_ecc, &verif_key).expect("sign ecc");
+        let r_ecc = make_exec_req("ecc", vec![env_ecc]);
+        assert!(matches!(
+            run_exec(&r_ecc),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::EccIdMismatch
+            ))
+        ));
+
+        let mut p_closure = base_payload.clone();
+        p_closure.proposed_closure_root[0] ^= 0x01;
+        let env_closure =
+            VerifierAttestationEnvelope::sign(p_closure, &verif_key).expect("sign closure");
+        let r_closure = make_exec_req("closure", vec![env_closure]);
+        assert!(matches!(
+            run_exec(&r_closure),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::ClosureRootMismatch
+            ))
+        ));
+
+        let mut p_alg = base_payload.clone();
+        p_alg.hash_algorithm = if fmt == Format::Sha1 {
+            Format::Sha256
+        } else {
+            Format::Sha1
+        };
+        let env_alg = VerifierAttestationEnvelope::sign(p_alg, &verif_key).expect("sign alg");
+        let r_alg = make_exec_req("alg", vec![env_alg]);
+        assert!(matches!(
+            run_exec(&r_alg),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::CrossHashDomainReplay { .. }
+            ))
+        ));
+
+        let mut p_rej = base_payload.clone();
+        p_rej.upheld = false;
+        let env_rej = VerifierAttestationEnvelope::sign(p_rej, &verif_key).expect("sign rej");
+        let r_rej = make_exec_req("rej", vec![env_rej]);
+        assert!(matches!(
+            run_exec(&r_rej),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::VerdictNotUpheld
+            ))
+        ));
+
+        // 3. Permitted twin: genuine external Ed25519 verifier signs and admission commits!
+        let valid_env = VerifierAttestationEnvelope::sign(base_payload.clone(), &verif_key)
+            .expect("sign valid");
+        let r_ok = make_exec_req("ok", vec![valid_env]);
+        let receipt = run_exec(&r_ok).expect("permitted external signed verifier twin must commit");
+        assert!(matches!(
+            receipt.terminal_outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let log_json = receipt.log.to_json();
+        assert!(log_json.contains("\"instruction_prefilter_class\":\"advisory_prefilter\""));
+
+        // 4. Zero-principal revocation refuses; authenticated revoker principal revokes verifier key!
+        assert!(matches!(
+            node.runtime()
+                .block_on(node.publish_capability_revocations_durable_in(
+                    &req,
+                    PrincipalId::from_bytes([0; 16]),
+                    &[CapabilityId::new(verif_key_id)],
+                    approval_digest(0x88),
+                )),
+            Err(AgentExecutionRefusal::InvalidInput(_))
+        ));
+        node.runtime()
+            .block_on(node.publish_capability_revocations_durable_in(
+                &req,
+                OWNER,
+                &[CapabilityId::new(verif_key_id)],
+                approval_digest(0x89),
+            ))
+            .expect("revoke verifier key under explicit authenticated principal");
+
+        // Re-stage on new head and verify the revoked verifier key is refused!
+        let patch_v2 = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1 +1 @@\n\
+-pub fn status() -> &'static str { \"after_agent_execution\" }\n\
++pub fn status() -> &'static str { \"after_agent_execution_v2\" }\n"
+            .to_vec();
+        let mut stage_after = default_request(
+            7200 + u128::from(fmt_idx),
+            format!("b7-stage-rev-{label}").as_bytes(),
+            receipt.candidate_commit,
+            scratch.path().join(format!("j-stage-rev-{label}")),
+            &chain,
+            AgentCheckStrategy::TrustedCandidateWorkflow {
+                workflow_path: b"workflow.yml".to_vec(),
+                read_prefixes: vec![b"src".to_vec(), b"workflow.yml".to_vec()],
+                limits,
+            },
+        );
+        stage_after.patch_bytes = patch_v2.clone();
+        let staged_after = if fmt_idx == 0 {
+            node.runtime()
+                .block_on(
+                    node.stage_agent_candidate_for_verification_in::<Sha1>(&req, &stage_after),
+                )
+                .expect("stage after")
+        } else {
+            node.runtime()
+                .block_on(
+                    node.stage_agent_candidate_for_verification_in::<Sha256>(&req, &stage_after),
+                )
+                .expect("stage after")
+        };
+        let rev_payload = VerifierAttestationPayload {
+            schema_version: VERIFIER_ATTESTATION_SCHEMA_VERSION,
+            tenant_id: *staged_after.tenant_id.as_bytes(),
+            repository_id: *staged_after.repository_id.as_bytes(),
+            hash_algorithm: fmt,
+            ecc_id: staged_after.ecc_id,
+            base_head_id: staged_after.base_head_id,
+            proposed_closure_root: staged_after.proposed_closure_root,
+            check_receipt_digests: vec![staged_after.check_evidence.report_sha256],
+            verifier_pubkey: verif_pub,
+            verifier_key_id: verif_key_id,
+            verifier_party_facts: party_facts(500),
+            issued_at_epoch: 1,
+            expires_at_epoch: 1_000,
+            upheld: true,
+        };
+        let rev_env = VerifierAttestationEnvelope::sign(rev_payload, &verif_key).expect("sign rev");
+        let mut r_rev = default_request(
+            7200 + u128::from(fmt_idx),
+            format!("b7-exec-rev-{label}").as_bytes(),
+            receipt.candidate_commit,
+            scratch.path().join(format!("j-exec-rev-{label}")),
+            &chain,
+            AgentCheckStrategy::VerifiedExternalReceipt {
+                receipt: staged_after.check_evidence.clone(),
+                expected_report_sha256: staged_after.check_evidence.report_sha256,
+            },
+        );
+        r_rev.patch_bytes = patch_v2;
+        r_rev.verifiers.clear();
+        r_rev.signed_verifiers = vec![rev_env];
+        r_rev.producer_pubkey = Some(prod_pub);
+        r_rev.sponsor_pubkey = Some(spon_pub);
+        r_rev.require_signed_verifier_attestations = true;
+        assert!(matches!(
+            run_exec(&r_rev),
+            Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::RevokedVerifierKey { .. }
+            ))
+        ));
+
+        node.shutdown().expect("shutdown");
+    }
 }

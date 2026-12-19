@@ -723,17 +723,21 @@ impl OneNode {
             )
             .await?;
 
-        // Component 7: Search (bounded deterministic canonical tree search)
-        let (obs_search, disclosed_search_hits) = self.collect_search_component(
-            request,
-            live_head,
-            repo_read_authorized,
-            pinned_commit_oid,
-            &tree_blobs,
-            &input.search_terms,
-            input.budgets,
-            input.disclosure.search,
-        )?;
+        // Component 7: Search (consults persisted fgit-graph::lexical generation
+        // first when current, falling back to bounded deterministic canonical tree scan)
+        let (obs_search, disclosed_search_hits) = self
+            .collect_search_component(
+                request,
+                live_head,
+                &input.target_ref,
+                repo_read_authorized,
+                pinned_commit_oid,
+                &tree_blobs,
+                &input.search_terms,
+                input.budgets,
+                input.disclosure.search,
+            )
+            .await?;
 
         // Component 8: TestEvidence (GRAPH-006 + revision-bound test evidence records)
         let (obs_test_evidence, test_passed_total, test_failed_total) = self
@@ -1311,10 +1315,11 @@ impl OneNode {
         }
     }
 
-    fn collect_search_component(
+    async fn collect_search_component(
         &self,
         request: &NodeRequestContext,
         head_id: RepositoryAuthorityHeadId,
+        target_ref: &RefName,
         repo_read_authorized: bool,
         pinned_commit_oid: Option<GitOid>,
         tree_blobs: &BTreeMap<String, GitOid>,
@@ -1385,6 +1390,79 @@ impl OneNode {
         for term in &normalized_terms {
             digest_preimage.extend_from_slice(term.as_bytes());
             digest_preimage.push(0);
+        }
+
+        // Prefer persisted current `fgit-graph::lexical` index generation when
+        // available for this exact `(head_id, target_ref, commit_oid)` rather
+        // than performing a raw lowercase blob scan.
+        if !normalized_terms.is_empty() {
+            let term_bytes: Vec<Vec<u8>> = normalized_terms
+                .iter()
+                .map(|t| t.as_bytes().to_vec())
+                .collect();
+            let query_limits = fgit_graph::lexical::LexicalQueryLimits {
+                max_results: budgets.max_search_results.clamp(1, 100),
+                max_work: budgets.max_search_work_units.max(1),
+            };
+            let read_limits = fgit_graph::lexical::LexicalReadLimits::default();
+            if let Ok(lexical_query) = fgit_graph::lexical::LexicalQuery::new(
+                fgit_graph::lexical::LexicalChannel::Content,
+                &term_bytes,
+                &[],
+            ) && let Ok(report) = Box::pin(self.search_source_index_local_in(
+                request,
+                target_ref,
+                Some(head_id),
+                Some(commit_oid),
+                None,
+                None,
+                &lexical_query,
+                None,
+                query_limits,
+                read_limits,
+            ))
+            .await
+            {
+                let mut indexed_hits = Vec::with_capacity(report.results.hits.len());
+                for hit in &report.results.hits {
+                    let path_str = String::from_utf8_lossy(&hit.path).into_owned();
+                    let count = u32::try_from(hit.spans.len().max(1)).unwrap_or(u32::MAX);
+                    digest_preimage.extend_from_slice(path_str.as_bytes());
+                    digest_preimage.push(0);
+                    digest_preimage.extend_from_slice(hit.blob.as_bytes());
+                    digest_preimage.extend_from_slice(&count.to_be_bytes());
+                    indexed_hits.push(SituationSearchHit {
+                        path: path_str,
+                        blob_oid: hit.blob,
+                        matched_terms: normalized_terms.clone(),
+                        match_count: count,
+                    });
+                }
+                let commitment = sha256_digest(&digest_preimage);
+                let hit_count = u64::try_from(indexed_hits.len()).unwrap_or(u64::MAX);
+                let disclosed = if disclosure == ComponentDisclosureLevel::Authorized {
+                    indexed_hits
+                } else {
+                    Vec::new()
+                };
+                let gen_num = report.generation.authority_generation.get();
+                let pos = format!("commit:{commit_oid}:lexical_index_generation:{gen_num}");
+                return Ok((
+                    SituationComponentObservation {
+                        kind,
+                        component: SituationComponent::observed(kind, head_id, commitment),
+                        disclosure,
+                        source_position: pos,
+                        item_count: hit_count,
+                        affected_actions: Vec::new(),
+                        detail: format!(
+                            "persisted lexical generation {gen_num}: {hit_count} matching files ({} indexed docs)",
+                            report.indexed_documents
+                        ),
+                    },
+                    disclosed,
+                ));
+            }
         }
 
         for (path, &blob_oid) in tree_blobs {

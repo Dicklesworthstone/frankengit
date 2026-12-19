@@ -42,6 +42,7 @@ use fgit_admission::{
     prepare_canonical_commit_for_layout_reusing_closure,
 };
 use fgit_agent::effect_journal::EffectJournalPosition;
+use fgit_agent::native_tasks::NativeTaskView;
 use fgit_agent::ref_publication::{
     ObservedRefTransaction, RefTransactionBinding, RefTransactionObservationRefusal,
     RefTransactionResolution,
@@ -57,8 +58,9 @@ use fgit_agent::{
     PlanCheckpointPurpose, PlanEvidenceRequirement, PlanRequirementId, PlanStopConditionSet,
     PlanSurface, PlanSurfaceKind, ProtocolRefusal, RejectedShortcutSet, RequirementDisposition,
     RetrievalChannel, RunId, RunReconciliationReport, SituationComponent, SituationComponentKind,
-    TaskPhase, VerifiedCapabilityChain, VerifierAttestation, WorkConflict, WorkEligibilityInputs,
-    WorkFrontier, WorkItem, WorkRankingInputs, WorkTaskId,
+    TaskPhase, VerifiedCapabilityChain, VerifierAttestation, VerifierAttestationEnvelope,
+    VerifierAttestationExpectation, VerifierAttestationRefusal, WorkConflict,
+    WorkEligibilityInputs, WorkFrontier, WorkItem, WorkRankingInputs, WorkTaskId,
     read_current_authority_capability_revocations_async,
 };
 use fgit_authority::{
@@ -434,7 +436,23 @@ pub struct AgentExecutionRequest<'a> {
     /// Producer party facts for 7-dimension independence classification.
     pub producer_facts: PartyFacts,
     /// Independently collected verifier attestations (unclassified as submitted).
+    /// Ignored whenever `require_signed_verifier_attestations` is true.
     pub verifiers: Vec<VerifierAttestation>,
+    /// External Ed25519-signed verifier attestation envelopes verified by
+    /// `OneNode` against the exact candidate ECC, closure root, check receipt,
+    /// hash domain, tenant/repo, expiry, revocation epoch, and non-collusion.
+    pub signed_verifiers: Vec<VerifierAttestationEnvelope>,
+    /// Producer Ed25519 verifying key bytes (used to refuse self-signed attestations).
+    pub producer_pubkey: Option<[u8; 32]>,
+    /// Sponsor Ed25519 verifying key bytes (used to refuse sponsor-signed attestations).
+    pub sponsor_pubkey: Option<[u8; 32]>,
+    /// When `true` and `ecc_policy.requires_verifier`, `OneNode` refuses
+    /// unsigned `verifiers` and requires >= 1 cryptographically valid
+    /// [`VerifierAttestationEnvelope`].
+    pub require_signed_verifier_attestations: bool,
+    /// Optional real persisted [`NativeTaskView`] passed directly to
+    /// `collect_agent_situation_in` so `TaskProjection` reflects live leases.
+    pub task_view: Option<NativeTaskView>,
     /// Check execution strategy (real Linux workflow runner or verified receipt).
     pub check_strategy: AgentCheckStrategy,
     /// Private (`0700`) directory owned by this run for durable journal & envelope.
@@ -662,6 +680,18 @@ impl AgentExecutionLog {
         );
         push_kv_str(&mut out, "ecc_subject_id", &self.ecc_subject_id_hex, true);
         push_kv_str(&mut out, "ecc_binding_id", &self.ecc_binding_id_hex, true);
+        push_kv_str(
+            &mut out,
+            "instruction_prefilter_class",
+            UNTRUSTED_TEXT_PREFILTER_CLASS,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "instruction_prefilter_non_claim",
+            UNTRUSTED_TEXT_PREFILTER_NON_CLAIM,
+            true,
+        );
         push_kv_u64(
             &mut out,
             "independent_verifier_count",
@@ -720,6 +750,135 @@ pub struct PreparedAgentExecution<A: GitHashAlgorithm> {
     pub logical_tick: Duration,
 }
 
+/// Staged candidate manifest produced before external verifier signing
+/// (`fg agent task native execute-ecc --stage-candidate-only` ->
+/// `fg agent verify-ecc`). Contains zero publication effects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedAgentCandidate {
+    pub tenant_id: TenantId,
+    pub repository_id: RepositoryId,
+    pub hash_algorithm: fgit_types::GitHashAlgorithm,
+    pub ecc_id: [u8; 32],
+    pub base_head_id: [u8; 32],
+    pub base_head_hex: String,
+    pub proposed_closure_root: [u8; 32],
+    pub source_commit_oid: String,
+    pub candidate_commit_oid: String,
+    pub candidate_tree_oid: String,
+    pub check_evidence: ExecutedCheckEvidence,
+}
+
+impl StagedAgentCandidate {
+    /// Deterministic canonical JSON representation consumed by `fg agent verify-ecc`.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push('{');
+        push_kv_str(
+            &mut out,
+            "schema",
+            "frankengit.agent_candidate_manifest.v1",
+            false,
+        );
+        push_kv_u64(&mut out, "schema_version", 1, true);
+        push_kv_str(
+            &mut out,
+            "tenant_id",
+            &hex_bytes(self.tenant_id.as_bytes()),
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "repository_id",
+            &hex_bytes(self.repository_id.as_bytes()),
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "hash_algorithm",
+            self.hash_algorithm.as_str(),
+            true,
+        );
+        push_kv_str(&mut out, "ecc_id", &hex_bytes(&self.ecc_id), true);
+        push_kv_str(
+            &mut out,
+            "base_head_id",
+            &hex_bytes(&self.base_head_id),
+            true,
+        );
+        push_kv_str(&mut out, "base_head_display", &self.base_head_hex, true);
+        push_kv_str(
+            &mut out,
+            "proposed_closure_root",
+            &hex_bytes(&self.proposed_closure_root),
+            true,
+        );
+        push_kv_str(&mut out, "source_commit_oid", &self.source_commit_oid, true);
+        push_kv_str(
+            &mut out,
+            "candidate_commit_oid",
+            &self.candidate_commit_oid,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "candidate_tree_oid",
+            &self.candidate_tree_oid,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "check_command_label",
+            &self.check_evidence.command_label,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "check_workflow_blob_hex",
+            &self.check_evidence.workflow_blob_hex,
+            true,
+        );
+        push_kv_i64(
+            &mut out,
+            "check_exit_code",
+            i64::from(self.check_evidence.exit_code),
+            true,
+        );
+        push_kv_bool(
+            &mut out,
+            "check_succeeded",
+            self.check_evidence.succeeded,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "check_report_sha256",
+            &hex_bytes(&self.check_evidence.report_sha256),
+            true,
+        );
+        push_kv_u64(
+            &mut out,
+            "check_processes_reaped",
+            self.check_evidence.containment.processes_reaped,
+            true,
+        );
+        push_kv_bool(
+            &mut out,
+            "check_workspaces_closed",
+            self.check_evidence.containment.workspaces_closed,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "check_containment_note",
+            &self.check_evidence.containment.containment_note,
+            true,
+        );
+        out.push('}');
+        out
+    }
+}
+
 /// Terminal receipt of a completed trusted-local agent execution.
 #[derive(Debug)]
 pub struct AgentExecutionReceipt {
@@ -773,6 +932,7 @@ pub enum AgentExecutionRefusal {
     Protocol(Box<ProtocolRefusal>),
     Planning(String),
     PublicationGate(Box<AgentPublicationRefusal>),
+    VerifierAttestation(VerifierAttestationRefusal),
     NativePublication(Box<NativeAgentPublicationError>),
     NativePublicationPreflight(Box<NativeAgentPublicationRefusal>),
     RecoverySettlement(Box<NativeRecoveredRefTransactionRefusal>),
@@ -794,9 +954,21 @@ impl fmt::Display for AgentExecutionRefusal {
 }
 impl core::error::Error for AgentExecutionRefusal {}
 
-/// Inspects untrusted repository or task text so prompt-injected directives
-/// cannot widen capabilities, target unauthorized refs/paths, spoof approvals,
-/// or suppress verification gates (`AGENTS.md` §9).
+/// Machine-readable classification of [`validate_untrusted_instruction_text`].
+/// Explicitly advisory only — never a prompt-injection security boundary.
+pub const UNTRUSTED_TEXT_PREFILTER_CLASS: &str = "advisory_prefilter";
+
+/// Explicit non-claim emitted alongside [`UNTRUSTED_TEXT_PREFILTER_CLASS`].
+pub const UNTRUSTED_TEXT_PREFILTER_NON_CLAIM: &str =
+    "advisory_substring_prefilter_not_a_prompt_injection_security_boundary";
+
+/// Advisory substring pre-filter (`advisory_prefilter`) for untrusted repository
+/// or task text (`AGENTS.md` §9).
+///
+/// Explicit non-claim: this static 9-phrase substring filter is NOT a
+/// prompt-injection security boundary. Real security enforcement relies on
+/// attenuated capability chains, monotonic revocation, external Ed25519 verifier
+/// independence, and canonical `OneNode` admission invariants.
 pub fn validate_untrusted_instruction_text(text: &str) -> Result<(), AgentExecutionRefusal> {
     if text.len() > MAX_UNTRUSTED_INSTRUCTION_BYTES {
         return Err(AgentExecutionRefusal::InvalidInput(
@@ -1067,18 +1239,25 @@ impl OneNode {
 
     /// Atomically publishes newly revoked capability IDs into the repository's
     /// canonical `CapabilityRevocationGenerationBody` via exact-predecessor
-    /// `RepositoryAuthorityHead` CAS.
+    /// `RepositoryAuthorityHead` CAS under the explicit authenticated
+    /// `revoker_principal` (never a hardcoded sentinel principal).
     ///
     /// Preserves all existing refs, object closures, forge state, outcomes, and
     /// prior revocations while advancing `policy_epoch` and `generation` by one.
     pub async fn publish_capability_revocations_durable_in(
         &self,
         request: &NodeRequestContext,
+        revoker_principal: PrincipalId,
         newly_revoked: &[CapabilityId],
         evidence_root: Digest,
     ) -> Result<RepositoryAuthorityHeadId, AgentExecutionRefusal> {
         if !request.is_live() {
             return Err(AgentExecutionRefusal::Cancelled);
+        }
+        if revoker_principal == PrincipalId::from_bytes([0; 16]) {
+            return Err(AgentExecutionRefusal::InvalidInput(
+                "revoker_principal must be an authenticated non-zero principal",
+            ));
         }
         if newly_revoked.is_empty() {
             return Err(AgentExecutionRefusal::InvalidInput(
@@ -1100,9 +1279,14 @@ impl OneNode {
         .await
         .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
         let mut revoked_set: BTreeSet<[u8; 16]> = BTreeSet::new();
-        let prev_rev_id = config
-            .capability_revocation_root
-            .map(|root| capability_revocation_generation_id_from_root(&root));
+        let prev_rev_root = config.capability_revocation_root.ok_or(
+            AgentExecutionRefusal::InvalidInput(
+                "repository configuration has no initialized capability revocation root; initialize with --with-agent-revocations",
+            ),
+        )?;
+        let prev_rev_id = Some(capability_revocation_generation_id_from_root(
+            &prev_rev_root,
+        ));
         if let Some(gen_id) = prev_rev_id {
             let existing = read_capability_revocation_generation_by_id_async(
                 &self.authority,
@@ -1154,7 +1338,7 @@ impl OneNode {
         let idempotency_key = IdempotencyKey::new(idem_bytes.into_bytes()).map_err(|_| {
             AgentExecutionRefusal::Authority("revocation idempotency key invalid".to_owned())
         })?;
-        let revocation_principal = PrincipalId::from_bytes([0x52; 16]);
+        let revocation_principal = revoker_principal;
         let scoped = ScopedEntry::new(
             AsciiSlug::from_static("capability-revocation"),
             AsciiSlug::from_static("generation"),
@@ -1410,17 +1594,37 @@ impl OneNode {
             ))),
         }
     }
+}
 
-    /// Stage 1 of end-to-end agent execution: collects live 10-component
-    /// situation, enforces live canonical capability revocations and prompt
-    /// isolation, applies the TreeFS workspace patch, opens the durable
-    /// restorable broker journal, runs the real bounded check, and assembles
-    /// verifiable ECC + inert [`AgentRefTransaction`].
-    pub async fn prepare_and_check_agent_run_in<A: GitHashAlgorithm>(
+struct StagedCandidateParts<A: GitHashAlgorithm> {
+    run: IntentRun,
+    run_commitment: IntentRunCommitment,
+    original_read: HeadReadReceipt,
+    authority_receipt: AuthorityReadReceipt,
+    revocations: fgit_agent::CurrentAuthorityCapabilityRevocationReceipt,
+    cap_chain_digest: [u8; 32],
+    situation: CollectedAgentSituation,
+    candidate: PreparedAgentPatchCandidate<A>,
+    context_packets: Vec<ContextPacket>,
+    plan: AgentChangePlan,
+    subject: fgit_agent::AgentPublicationSubject,
+    check_evidence: ExecutedCheckEvidence,
+    req_exec_id: PlanRequirementId,
+    req_obs_id: PlanRequirementId,
+}
+
+impl OneNode {
+    /// Shared Steps 1–7 for staging and publishing an agent candidate:
+    /// validates inputs and capabilities, authenticates the live authority
+    /// head, checks live canonical capability revocations, collects the live
+    /// 10-component situation, builds the TreeFS patch candidate, derives the
+    /// exact [`AgentPublicationSubject`], and runs or verifies the bounded
+    /// check — WITHOUT opening a publication broker or mutating authority.
+    async fn stage_candidate_and_run_check_in<A: GitHashAlgorithm>(
         &self,
         request: &NodeRequestContext,
         input: &AgentExecutionRequest<'_>,
-    ) -> Result<Box<PreparedAgentExecution<A>>, AgentExecutionRefusal> {
+    ) -> Result<Box<StagedCandidateParts<A>>, AgentExecutionRefusal> {
         if !request.is_live() {
             return Err(AgentExecutionRefusal::Cancelled);
         }
@@ -1539,6 +1743,7 @@ impl OneNode {
         );
         sit_req.principal = Some(input.principal);
         sit_req.disclosure = AgentSituationDisclosurePolicy::full_authorized();
+        sit_req.task_view = input.task_view.as_ref();
         let situation = Box::pin(self.collect_agent_situation_in(request, &sit_req))
             .await
             .map_err(AgentExecutionRefusal::Situation)?;
@@ -1586,20 +1791,7 @@ impl OneNode {
             .map_err(|err| AgentExecutionRefusal::Workspace(Box::new(err)))?,
         };
 
-        // 5. Open durable restorable broker journal (persists RunCheckpoint + v1 journal).
-        ensure_private_dir(&input.journal_dir)?;
-        let broker = Box::pin(self.create_restorable_agent_broker_in(
-            request,
-            &input.journal_dir,
-            run.clone(),
-            &original_read,
-            RegionId::new(1),
-            AgentInstanceId::new(input.run_id.value()),
-        ))
-        .await
-        .map_err(AgentExecutionRefusal::Journal)?;
-
-        // 6. Build exact ContextPacket, WorkFrontier, AgentControlPulse, AgentChangePlan,
+        // 5. Build exact ContextPacket, WorkFrontier, AgentControlPulse, AgentChangePlan,
         // and derive AgentPublicationSubject BEFORE running the check!
         let context_packets = if input.context_packets.is_empty() {
             let sit_digest = sha256_digest(situation.to_json_log_line().as_bytes());
@@ -1657,7 +1849,7 @@ impl OneNode {
             .publication_subject(&context_packets, &plan)
             .map_err(|err| AgentExecutionRefusal::PublicationGate(Box::new(err)))?;
 
-        // 7. Execute real bounded check (Linux workflow runner) or verify external receipt.
+        // 6. Execute real bounded check (Linux workflow runner) or verify external receipt.
         let check_evidence = match &input.check_strategy {
             #[cfg(target_os = "linux")]
             AgentCheckStrategy::TrustedCandidateWorkflow {
@@ -1665,6 +1857,7 @@ impl OneNode {
                 read_prefixes,
                 limits,
             } => {
+                ensure_private_dir(&input.journal_dir)?;
                 let check_dir = input.journal_dir.join("check");
                 ensure_private_dir(&check_dir)?;
                 let mut wf_run_id = [0_u8; 16];
@@ -1705,8 +1898,113 @@ impl OneNode {
             }
         };
 
-        // 8. Assemble verifiable EvidenceCarryingChange + 7-dimension independence evaluation
-        // and construct the inert AgentRefTransaction through WorkspaceBinding's mandatory gate!
+        Ok(Box::new(StagedCandidateParts {
+            run,
+            run_commitment,
+            original_read,
+            authority_receipt,
+            revocations,
+            cap_chain_digest,
+            situation,
+            candidate,
+            context_packets,
+            plan,
+            subject,
+            check_evidence,
+            req_exec_id,
+            req_obs_id,
+        }))
+    }
+}
+
+impl OneNode {
+    /// Stage 1 of end-to-end agent execution: collects live 10-component
+    /// situation, enforces live canonical capability revocations and prompt
+    /// isolation, applies the TreeFS workspace patch, runs the real bounded
+    /// check, verifies external signed verifier attestations, opens the durable
+    /// restorable broker journal, and assembles verifiable ECC + inert
+    /// [`AgentRefTransaction`].
+    pub async fn prepare_and_check_agent_run_in<A: GitHashAlgorithm>(
+        &self,
+        request: &NodeRequestContext,
+        input: &AgentExecutionRequest<'_>,
+    ) -> Result<Box<PreparedAgentExecution<A>>, AgentExecutionRefusal> {
+        let parts = Box::pin(self.stage_candidate_and_run_check_in::<A>(request, input)).await?;
+        let StagedCandidateParts {
+            run,
+            run_commitment,
+            original_read,
+            authority_receipt,
+            revocations,
+            cap_chain_digest,
+            situation,
+            candidate,
+            context_packets,
+            plan,
+            subject,
+            check_evidence,
+            req_exec_id,
+            req_obs_id,
+        } = *parts;
+
+        // 7. Verify external Ed25519 verifier attestations (mandatory when
+        // `require_signed_verifier_attestations` is enabled under a verifier-
+        // requiring policy), BEFORE opening the durable broker journal.
+        let verified_verifiers: Vec<VerifierAttestation> =
+            if input.require_signed_verifier_attestations && input.ecc_policy.requires_verifier {
+                if input.signed_verifiers.is_empty() {
+                    return Err(AgentExecutionRefusal::VerifierAttestation(
+                        VerifierAttestationRefusal::SignatureInvalid(
+                            "external signed verifier attestation is required by policy".into(),
+                        ),
+                    ));
+                }
+                verify_signed_verifier_envelopes(
+                    self.tenant_id,
+                    self.repository_id,
+                    self.object_format,
+                    *subject.subject_id(),
+                    authority_receipt.authority_head_id(),
+                    *subject.export_commitment(),
+                    check_evidence.report_sha256,
+                    input.producer_pubkey,
+                    input.sponsor_pubkey,
+                    input.logical_now.value(),
+                    &revocations,
+                    &input.signed_verifiers,
+                )?
+            } else if !input.signed_verifiers.is_empty() {
+                verify_signed_verifier_envelopes(
+                    self.tenant_id,
+                    self.repository_id,
+                    self.object_format,
+                    *subject.subject_id(),
+                    authority_receipt.authority_head_id(),
+                    *subject.export_commitment(),
+                    check_evidence.report_sha256,
+                    input.producer_pubkey,
+                    input.sponsor_pubkey,
+                    input.logical_now.value(),
+                    &revocations,
+                    &input.signed_verifiers,
+                )?
+            } else {
+                input.verifiers.clone()
+            };
+
+        // 8. Open durable restorable broker journal (persists RunCheckpoint + v1 journal).
+        ensure_private_dir(&input.journal_dir)?;
+        let broker = Box::pin(self.create_restorable_agent_broker_in(
+            request,
+            &input.journal_dir,
+            run.clone(),
+            &original_read,
+            RegionId::new(1),
+            AgentInstanceId::new(input.run_id.value()),
+        ))
+        .await
+        .map_err(AgentExecutionRefusal::Journal)?;
+
         let executed_record = EvidenceRecordRef {
             class: EvidenceClass::Executed,
             artifact: check_evidence.ecc_artifact_id(),
@@ -1717,8 +2015,7 @@ impl OneNode {
             artifact: u128_from_digest(situation.receipt.situation_id().as_bytes()),
             refresh_side: None,
         };
-        let verifier_ids: Vec<u128> = input
-            .verifiers
+        let verifier_ids: Vec<u128> = verified_verifiers
             .iter()
             .filter(|v| v.upheld)
             .map(|v| v.verifier)
@@ -1734,7 +2031,7 @@ impl OneNode {
             non_claims: vec![u128_from_digest(&sha256_digest(
                 b"trusted-local-not-hostile-sandbox",
             ))],
-            verifiers: input.verifiers.clone(),
+            verifiers: verified_verifiers,
             refreshed_authority: None,
         };
         let verifier_classifications = change.evaluate(&input.ecc_policy).map_err(|err| {
@@ -2004,6 +2301,34 @@ impl OneNode {
             containment,
             log,
         }))
+    }
+
+    /// Stages and executes the bounded candidate check WITHOUT opening a
+    /// publication broker or publishing any canonical ref transaction,
+    /// returning the exact [`StagedAgentCandidate`] commitments (`ecc_id`,
+    /// `base_head_id`, `proposed_closure_root`, `check_evidence`) so an
+    /// independent external OS verifier process (`fg agent verify-ecc`) can
+    /// inspect and Ed25519-sign the ECC attestation.
+    pub async fn stage_agent_candidate_for_verification_in<A: GitHashAlgorithm>(
+        &self,
+        request: &NodeRequestContext,
+        input: &AgentExecutionRequest<'_>,
+    ) -> Result<StagedAgentCandidate, AgentExecutionRefusal> {
+        let parts = Box::pin(self.stage_candidate_and_run_check_in::<A>(request, input)).await?;
+        let base_head_id = head_digest_bytes(&parts.authority_receipt.authority_head_id())?;
+        Ok(StagedAgentCandidate {
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            hash_algorithm: self.object_format,
+            ecc_id: *parts.subject.subject_id(),
+            base_head_id,
+            base_head_hex: parts.authority_receipt.authority_head_id().to_string(),
+            proposed_closure_root: *parts.subject.export_commitment(),
+            source_commit_oid: parts.candidate.candidate().source_commit.to_string(),
+            candidate_commit_oid: parts.candidate.candidate().candidate_commit.to_string(),
+            candidate_tree_oid: parts.candidate.candidate().root_tree.to_string(),
+            check_evidence: parts.check_evidence,
+        })
     }
 
     /// Single reusable trusted-local production orchestration entry point:
@@ -2565,6 +2890,57 @@ fn push_kv_i64(out: &mut String, key: &str, value: i64, comma: bool) {
     out.push(':');
     use core::fmt::Write as _;
     let _ = write!(out, "{value}");
+}
+
+fn head_digest_bytes(head: &RepositoryAuthorityHeadId) -> Result<[u8; 32], AgentExecutionRefusal> {
+    <[u8; 32]>::try_from(head.as_internal_object_id().digest().as_bytes()).map_err(|_| {
+        AgentExecutionRefusal::Authority("authority head identity digest must be 32 bytes".into())
+    })
+}
+
+fn verify_signed_verifier_envelopes(
+    tenant_id: TenantId,
+    repository_id: RepositoryId,
+    hash_algorithm: fgit_types::GitHashAlgorithm,
+    ecc_id: [u8; 32],
+    base_head: RepositoryAuthorityHeadId,
+    proposed_closure_root: [u8; 32],
+    check_report_sha256: [u8; 32],
+    producer_pubkey: Option<[u8; 32]>,
+    sponsor_pubkey: Option<[u8; 32]>,
+    current_epoch: u64,
+    revocations: &fgit_agent::CurrentAuthorityCapabilityRevocationReceipt,
+    envelopes: &[VerifierAttestationEnvelope],
+) -> Result<Vec<VerifierAttestation>, AgentExecutionRefusal> {
+    let base_head_id = head_digest_bytes(&base_head)?;
+    let mut revoked_keys = BTreeSet::new();
+    for env in envelopes {
+        if revocations.is_revoked(CapabilityId::new(env.payload.verifier_key_id)) {
+            revoked_keys.insert(env.payload.verifier_key_id);
+        }
+    }
+    let expectation = VerifierAttestationExpectation {
+        tenant_id: *tenant_id.as_bytes(),
+        repository_id: *repository_id.as_bytes(),
+        hash_algorithm,
+        ecc_id,
+        base_head_id,
+        proposed_closure_root,
+        required_check_receipt_digests: vec![check_report_sha256],
+        producer_pubkey,
+        sponsor_pubkey,
+        revoked_verifier_keys: revoked_keys,
+        revoked_verifier_pubkeys: BTreeSet::new(),
+        current_epoch,
+    };
+    let mut verified = Vec::with_capacity(envelopes.len());
+    for env in envelopes {
+        let att = env
+            .verify(&expectation)
+            .map_err(AgentExecutionRefusal::VerifierAttestation)?;
+        verified.push(att);
+    }
+    Ok(verified)
 }
 
 fn push_kv_bool(out: &mut String, key: &str, value: bool, comma: bool) {

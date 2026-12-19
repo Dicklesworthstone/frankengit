@@ -5,8 +5,14 @@ use crate::agent_tasks::hex;
 use fgit_agent::native_tasks::{
     NativeTaskRefusal, NativeTaskSituation, NativeTaskStore, SITUATION_PROFILE,
 };
-use fgit_agent::{EffectResolutionAction, RunReconciliationReadiness, RunReconciliationReport};
-use fgit_node::agent_situation::{AgentSituationCollectionRequest, AgentSituationDisclosurePolicy};
+use fgit_agent::{
+    AgentControlPulse, EffectResolutionAction, RunReconciliationReadiness, RunReconciliationReport,
+    SituationComponentKind, TaskProjectionAssignment, WorkConflict, WorkEligibilityInputs,
+    WorkFrontier, WorkItem, WorkRankingInputs,
+};
+use fgit_node::agent_situation::{
+    AgentSituationCollectionRequest, AgentSituationDisclosurePolicy, ComponentDisclosureLevel,
+};
 use fgit_node::{NodeRequestContext, OneNode};
 use fgit_resource::ResourceVector;
 use fgit_schema::json::{Value, number, object, text};
@@ -19,6 +25,8 @@ pub(super) fn collect(
     options: &Options,
     original: &OriginalRequest,
     journal: Option<&EffectObservation>,
+    explicit_ref: Option<&str>,
+    disclosure_mode: Option<&str>,
     report: &mut Report,
 ) -> Result<(), String> {
     let (saved, run) = super::restore(node, request, clock, options, original)?;
@@ -66,49 +74,148 @@ pub(super) fn collect(
     report.observe(observed.view(), false);
     report.put("situation", receipt(&observed));
     report.put("situation_readiness", text(observed.readiness().label()));
-    // Collect live 10-component generation-bound situation from real node
-    // product sources (`OneNode::collect_agent_situation_in`), without
-    // disturbing the locked task-store observation above.
-    if let Ok(target_ref) = RefName::try_new(b"refs/heads/main") {
-        let mut live_req = AgentSituationCollectionRequest::new(
-            &run,
-            observed.receipt().observed_at(),
-            target_ref,
-        );
-        live_req.principal = Some(options.sponsor);
-        live_req.disclosure = AgentSituationDisclosurePolicy::full_authorized();
-        if let Ok(live) = node
-            .runtime()
-            .block_on(node.collect_agent_situation_in(request, &live_req))
-        {
-            report.put(
-                "live_node_situation",
-                object([
-                    (
-                        "situation_id",
-                        text(hex(live.receipt.situation_id().as_bytes())),
-                    ),
-                    (
-                        "observed_component_count",
-                        number(live.receipt.observed_component_count() as u64),
-                    ),
-                    (
-                        "omitted_component_count",
-                        number(live.receipt.omitted_component_count() as u64),
-                    ),
-                    (
-                        "pinned_commit_oid",
-                        live.pinned_commit_oid
-                            .map(|oid| text(oid.to_string()))
-                            .unwrap_or(Value::Null),
-                    ),
-                    ("log_line_json", text(live.to_json_log_line())),
-                ]),
-            );
+    // Resolve target ref from explicit `--ref` or canonical repository HEAD
+    // symbolic target (NEVER hardcoded `refs/heads/main`).
+    let target_ref = match explicit_ref {
+        Some(raw) => RefName::try_new(raw.as_bytes())
+            .map_err(|err| format!("invalid --ref {raw:?}: {err}"))?,
+        None => {
+            let materialized = node
+                .runtime()
+                .block_on(node.materialize_admission_in(request))
+                .map_err(|err| format!("canonical default-branch lookup failed: {err}"))?;
+            materialized.snapshot().head_target.clone().ok_or_else(|| {
+                "repository HEAD has no canonical symbolic target; supply explicit --ref".to_owned()
+            })?
         }
-    }
-    report.put("work_eligibility", text("not_observed"));
-    report.put("control_pulse", Value::Null);
+    };
+    let resolved_disclosure_mode = disclosure_mode.unwrap_or("canonical-only");
+    let disclosure_policy = match resolved_disclosure_mode {
+        "restricted" => AgentSituationDisclosurePolicy::redacted(),
+        "canonical-only" => AgentSituationDisclosurePolicy {
+            task_projection: ComponentDisclosureLevel::Authorized,
+            registries: ComponentDisclosureLevel::Authorized,
+            source_graph: ComponentDisclosureLevel::Redacted,
+            symbol_graph: ComponentDisclosureLevel::Redacted,
+            ownership: ComponentDisclosureLevel::Redacted,
+            search: ComponentDisclosureLevel::Redacted,
+            test_evidence: ComponentDisclosureLevel::Redacted,
+            active_peers: ComponentDisclosureLevel::Redacted,
+            obligations: ComponentDisclosureLevel::Authorized,
+        },
+        "authorized" => AgentSituationDisclosurePolicy::full_authorized(),
+        other => {
+            return Err(format!(
+                "invalid --disclosure-mode {other:?}; expected restricted, canonical-only, or authorized"
+            ));
+        }
+    };
+
+    // Collect live 10-component generation-bound situation from real node
+    // product sources (`OneNode::collect_agent_situation_in`), wiring the REAL
+    // persisted `NativeTaskStore` view into `task_view` and FAILING CLOSED on
+    // any collection error (never swallowing errors via `if let Ok`).
+    let mut live_req = AgentSituationCollectionRequest::new(
+        &run,
+        observed.receipt().observed_at(),
+        target_ref.clone(),
+    );
+    live_req.principal = Some(options.sponsor);
+    live_req.disclosure = disclosure_policy;
+    live_req.task_view = Some(observed.view());
+    let live = node
+        .runtime()
+        .block_on(node.collect_agent_situation_in(request, &live_req))
+        .map_err(|err| format!("live agent situation collection refused: {err}"))?;
+
+    report.put(
+        "target_ref",
+        text(String::from_utf8_lossy(target_ref.as_bytes())),
+    );
+    report.put("disclosure_mode", text(resolved_disclosure_mode));
+    report.put(
+        "live_node_situation",
+        object([
+            (
+                "situation_id",
+                text(hex(live.receipt.situation_id().as_bytes())),
+            ),
+            (
+                "observed_component_count",
+                number(live.receipt.observed_component_count() as u64),
+            ),
+            (
+                "omitted_component_count",
+                number(live.receipt.omitted_component_count() as u64),
+            ),
+            (
+                "task_projection_observed",
+                Value::Bool(
+                    live.receipt
+                        .component(SituationComponentKind::TaskProjection)
+                        .is_observed(),
+                ),
+            ),
+            (
+                "pinned_commit_oid",
+                live.pinned_commit_oid
+                    .map(|oid| text(oid.to_string()))
+                    .unwrap_or(Value::Null),
+            ),
+            ("log_line_json", text(live.to_json_log_line())),
+        ]),
+    );
+
+    // Derive real WorkFrontier and AgentControlPulse from live observed
+    // NativeTaskStore task projection rather than emitting hardcoded stubs.
+    let task_snap = &observed.view().snapshot;
+    let assignee = match task_snap.assignment() {
+        TaskProjectionAssignment::Unassigned => None,
+        TaskProjectionAssignment::Assigned { run_id, .. } => Some(run_id),
+    };
+    let task_gen = *task_snap.generation();
+    let item = WorkItem::new(
+        task_snap.task_id(),
+        task_gen,
+        task_snap.phase(),
+        WorkRankingInputs::new(1, 1, 1),
+        WorkEligibilityInputs::new(
+            0,
+            assignee,
+            None,
+            observed.readiness().label() == "ready",
+            WorkConflict::Clear,
+        ),
+    );
+    let frontier = WorkFrontier::build_action_scoped(&live.receipt, vec![item])
+        .map_err(|err| format!("work frontier derivation refused: {err}"))?;
+    let pulse = AgentControlPulse::build(&live.receipt, &frontier, Some(&run))
+        .map_err(|err| format!("control pulse derivation refused: {err}"))?;
+    let eligible_count = u64::try_from(frontier.candidates().len()).unwrap_or(u64::MAX);
+    report.put(
+        "work_eligibility",
+        text(if eligible_count > 0 {
+            "eligible"
+        } else {
+            "ineligible"
+        }),
+    );
+    report.put(
+        "control_pulse",
+        object([
+            ("pulse_id", text(hex(pulse.pulse_id().as_bytes()))),
+            ("state", text(format!("{:?}", pulse.state()))),
+            ("eligible_task_count", number(eligible_count)),
+            (
+                "task_projection_observed",
+                Value::Bool(
+                    live.receipt
+                        .component(SituationComponentKind::TaskProjection)
+                        .is_observed(),
+                ),
+            ),
+        ]),
+    );
     report.put("fresh_claim_authorized", Value::Bool(false));
     report.put("dispatch_authorized", Value::Bool(false));
     report.put("budget_replenished", Value::Bool(false));

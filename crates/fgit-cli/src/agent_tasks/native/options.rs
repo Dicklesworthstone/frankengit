@@ -37,6 +37,8 @@ pub(super) enum Action {
     Situation {
         original: OriginalRequest,
         journal: Option<EffectObservation>,
+        target_ref: Option<String>,
+        disclosure_mode: Option<String>,
     },
     PrepareClaim {
         expected: NativeTaskPosition,
@@ -96,10 +98,20 @@ pub(super) enum Action {
         spec: PathBuf,
         patch: PathBuf,
         journal_dir: PathBuf,
+        verifier_attestations: Vec<PathBuf>,
+        stage_candidate_only: bool,
+        candidate_manifest_out: Option<PathBuf>,
+        candidate_manifest: Option<PathBuf>,
+        producer_pubkey: Option<[u8; 32]>,
+        sponsor_pubkey: Option<[u8; 32]>,
     },
     RecoverEcc {
         journal_dir: PathBuf,
         settle_ack: bool,
+    },
+    AbortReservation {
+        journal_dir: PathBuf,
+        observed_at: Option<u64>,
     },
     Release {
         original: OriginalRequest,
@@ -133,6 +145,7 @@ impl Action {
             Self::RecoverPublication(_) => "recover-publication",
             Self::ExecuteEcc { .. } => "execute-ecc",
             Self::RecoverEcc { .. } => "recover-ecc",
+            Self::AbortReservation { .. } => "abort-reservation",
             Self::Release { .. } => "release",
             Self::RecoverRelease { .. } => "recover-release",
         }
@@ -183,8 +196,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let operation = args[0].as_str();
     let specific = specific(operation)?;
     let mut flags = BTreeMap::new();
+    let mut verifier_attestations: Vec<PathBuf> = Vec::new();
     let mut trusted = false;
     let mut settle_ack = false;
+    let mut stage_candidate_only = false;
     let mut at = 5;
     while let Some(flag) = args.get(at) {
         at += 1;
@@ -205,6 +220,34 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 return Err("duplicate --settle-ack".into());
             }
             settle_ack = true;
+            continue;
+        }
+        if flag == "--stage-candidate-only" {
+            if operation != "execute-ecc" {
+                return Err(format!(
+                    "unsupported option for native task {operation}: {flag}"
+                ));
+            }
+            if stage_candidate_only {
+                return Err("duplicate --stage-candidate-only".into());
+            }
+            stage_candidate_only = true;
+            continue;
+        }
+        if flag == "--verifier-attestation" {
+            if operation != "execute-ecc" {
+                return Err(format!(
+                    "unsupported option for native task {operation}: {flag}"
+                ));
+            }
+            let value = args
+                .get(at)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            at += 1;
+            if verifier_attestations.len() >= 16 {
+                return Err("at most 16 --verifier-attestation flags are permitted".into());
+            }
+            verifier_attestations.push(absolute(value, "verifier attestation")?);
             continue;
         }
         if ![
@@ -288,6 +331,8 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "situation" => Action::Situation {
             original: original()?,
             journal: situation_journal(&flags)?,
+            target_ref: flags.get("--ref").copied().map(str::to_owned),
+            disclosure_mode: flags.get("--disclosure-mode").copied().map(str::to_owned),
         },
         "prepare-claim" => {
             let receiver_run = match (
@@ -419,10 +464,35 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             spec: absolute(required("--execution-spec")?, "execution specification")?,
             patch: absolute(required("--patch-file")?, "patch input")?,
             journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
+            verifier_attestations,
+            stage_candidate_only,
+            candidate_manifest_out: flags
+                .get("--candidate-manifest-out")
+                .map(|p| absolute(p, "candidate manifest output"))
+                .transpose()?,
+            candidate_manifest: flags
+                .get("--candidate-manifest")
+                .map(|p| absolute(p, "candidate manifest"))
+                .transpose()?,
+            producer_pubkey: flags
+                .get("--producer-pubkey")
+                .map(|h| commitment(h))
+                .transpose()?,
+            sponsor_pubkey: flags
+                .get("--sponsor-pubkey")
+                .map(|h| commitment(h))
+                .transpose()?,
         },
         "recover-ecc" => Action::RecoverEcc {
             journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
             settle_ack,
+        },
+        "abort-reservation" => Action::AbortReservation {
+            journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
+            observed_at: flags
+                .get("--observed-at")
+                .map(|raw| integer_value(raw, "--observed-at", 1, u64::MAX))
+                .transpose()?,
         },
         "release" | "recover-release" => {
             let original = original()?;
@@ -481,6 +551,8 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-effect-entries",
             "--expected-effect-bytes",
             "--expected-effect-digest",
+            "--ref",
+            "--disclosure-mode",
         ]),
         "prepare-claim" => Ok(&[
             "--expected-tail-entries",
@@ -590,8 +662,17 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-publication-spec",
             "--publication-approval-root",
         ]),
-        "execute-ecc" => Ok(&["--execution-spec", "--patch-file", "--journal-dir"]),
+        "execute-ecc" => Ok(&[
+            "--execution-spec",
+            "--patch-file",
+            "--journal-dir",
+            "--candidate-manifest-out",
+            "--candidate-manifest",
+            "--producer-pubkey",
+            "--sponsor-pubkey",
+        ]),
         "recover-ecc" => Ok(&["--journal-dir"]),
+        "abort-reservation" => Ok(&["--journal-dir", "--observed-at"]),
         "release" | "recover-release" => Ok(&[
             "--request-file",
             "--expected-request",

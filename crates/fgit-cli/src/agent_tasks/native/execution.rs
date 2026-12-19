@@ -6,7 +6,7 @@
 //! [`OneNode::recover_agent_execution_in`] directly — zero duplicated logic,
 //! zero demo-only shortcuts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -14,19 +14,21 @@ use fgit_agent::LogicalTime;
 #[cfg(target_os = "linux")]
 use fgit_agent::{
     Capability, CapabilityId, ClassSet, EccPolicy, EvidenceClass, IndependenceDimension,
-    OperationClass, PartyFacts, PlanApproval, RunId, VerifiedCapabilityChain, VerifierAttestation,
+    MAX_VERIFIER_ATTESTATION_BYTES, OperationClass, PartyFacts, PlanApproval, RunId,
+    VerifiedCapabilityChain, VerifierAttestationEnvelope,
 };
 #[cfg(target_os = "linux")]
 use fgit_authority::{IdempotencyKey, outcome_index_root};
 #[cfg(target_os = "linux")]
-use fgit_crypto::{Sha1, Sha256};
+use fgit_crypto::{Sha1, Sha256, sha256_digest};
 #[cfg(target_os = "linux")]
 use fgit_forge::patch::PatchLimits;
 #[cfg(target_os = "linux")]
 use fgit_forge::preparation::MergeMetadata;
 #[cfg(target_os = "linux")]
 use fgit_node::agent_execution::{
-    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, ModelHarnessProvenance,
+    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
+    ExecutedCheckEvidence, ModelHarnessProvenance,
 };
 use fgit_node::agent_execution::{AgentExecutionLog, EXECUTION_ENVELOPE_FILENAME};
 use fgit_node::{NodeRequestContext, OneNode};
@@ -59,17 +61,30 @@ const SPEC_LIMITS: json::Limits = json::Limits {
     string: 16_384,
 };
 
+pub(super) struct ExecuteEccArgs<'a> {
+    pub spec_path: &'a Path,
+    pub patch_path: &'a Path,
+    pub journal_dir: &'a Path,
+    pub verifier_attestations: &'a [PathBuf],
+    pub stage_candidate_only: bool,
+    pub candidate_manifest_out: Option<&'a Path>,
+    pub candidate_manifest: Option<&'a Path>,
+    pub producer_pubkey: Option<[u8; 32]>,
+    pub sponsor_pubkey: Option<[u8; 32]>,
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn execute(
     node: &OneNode,
     request: &NodeRequestContext,
     clock: &Clock,
     options: &Options,
-    spec_path: &Path,
-    patch_path: &Path,
-    journal_dir: &Path,
+    args: ExecuteEccArgs<'_>,
     report: &mut Report,
 ) -> Result<(), String> {
+    let spec_path = args.spec_path;
+    let patch_path = args.patch_path;
+    let journal_dir = args.journal_dir;
     clock.check(request)?;
     let spec_bytes = files::read(spec_path, MAX_EXECUTION_SPEC_BYTES, true)?;
     let patch_bytes = files::read(patch_path, MAX_EXECUTION_PATCH_BYTES, false)?;
@@ -144,8 +159,11 @@ pub(super) fn execute(
         OperationClass::PreparePublication,
         OperationClass::PublishRefTransaction,
     ]);
+    let cap_id_val = opt_u64(spec, "capability_id")?
+        .map(u128::from)
+        .unwrap_or_else(|| u128::from(run_id_num).saturating_add(1));
     let cap = Capability::issue(
-        CapabilityId::new(u128::from(run_id_num).saturating_add(1)),
+        CapabilityId::new(cap_id_val),
         allowed_ops,
         budget,
         logical_now,
@@ -156,14 +174,33 @@ pub(super) fn execute(
     let chain =
         VerifiedCapabilityChain::verify(&[sealed], &issuer_key).map_err(|err| err.to_string())?;
 
-    let prod_seed = u128::from(opt_u64(spec, "producer_facts_seed")?.unwrap_or(100));
-    let verif_seed = u128::from(opt_u64(spec, "verifier_facts_seed")?.unwrap_or(200));
-    let producer_facts = party_facts(prod_seed);
-    let verifier = VerifierAttestation {
-        verifier: verif_seed,
-        facts: party_facts(verif_seed),
-        upheld: true,
+    let producer_pubkey = match args.producer_pubkey {
+        Some(k) => Some(k),
+        None => opt_str(spec, "producer_pubkey_hex")?
+            .map(|h| parse_hex_32(h, "producer_pubkey_hex"))
+            .transpose()?,
     };
+    let sponsor_pubkey = match args.sponsor_pubkey {
+        Some(k) => Some(k),
+        None => opt_str(spec, "sponsor_pubkey_hex")?
+            .map(|h| parse_hex_32(h, "sponsor_pubkey_hex"))
+            .transpose()?,
+    };
+    let prod_seed = match opt_u64(spec, "producer_facts_seed")? {
+        Some(seed) => u128::from(seed),
+        None => {
+            let mut preimage = b"frankengit/producer-facts/v1\0".to_vec();
+            preimage.extend_from_slice(&run_id.value().to_be_bytes());
+            if let Some(pk) = producer_pubkey {
+                preimage.extend_from_slice(&pk);
+            }
+            let d = sha256_digest(&preimage);
+            let mut raw = [0_u8; 16];
+            raw.copy_from_slice(&d[..16]);
+            u128::from_be_bytes(raw) & 0x00ff_ffff_ffff_ffff_ffff_ffff_ffff_ff00
+        }
+    };
+    let producer_facts = party_facts(prod_seed);
     let ecc_policy = EccPolicy {
         required_classes: vec![EvidenceClass::Executed],
         required_independence: IndependenceDimension::ALL.to_vec(),
@@ -189,6 +226,113 @@ pub(super) fn execute(
     let untrusted_instruction_text =
         opt_str(spec, "untrusted_instruction_text")?.map(str::to_owned);
 
+    if args.stage_candidate_only {
+        let manifest_out = args
+            .candidate_manifest_out
+            .ok_or("--candidate-manifest-out is required with --stage-candidate-only")?;
+        let stage_req = AgentExecutionRequest {
+            run_id,
+            principal: options.sponsor,
+            idempotency_key,
+            target,
+            read_paths,
+            write_paths,
+            patch_bytes,
+            metadata,
+            patch_limits: PatchLimits::default(),
+            allowed_operations: allowed_ops,
+            run_budget: budget,
+            logical_now,
+            run_expiry,
+            logical_tick: Duration::from_secs(1),
+            capability_chain: &chain,
+            expected_approval,
+            ecc_policy,
+            producer_facts,
+            verifiers: Vec::new(),
+            signed_verifiers: Vec::new(),
+            producer_pubkey,
+            sponsor_pubkey,
+            require_signed_verifier_attestations: false,
+            task_view: None,
+            check_strategy: AgentCheckStrategy::TrustedCandidateWorkflow {
+                workflow_path,
+                read_prefixes,
+                limits: wf_limits,
+            },
+            journal_dir: journal_dir.to_path_buf(),
+            provenance,
+            untrusted_instruction_text,
+            context_packets: Vec::new(),
+            explicit_plan_override: None,
+        };
+        let staged = match options.format {
+            GitHashAlgorithm::Sha1 => node
+                .runtime()
+                .block_on(
+                    node.stage_agent_candidate_for_verification_in::<Sha1>(request, &stage_req),
+                )
+                .map_err(|err| err.to_string())?,
+            GitHashAlgorithm::Sha256 => node
+                .runtime()
+                .block_on(
+                    node.stage_agent_candidate_for_verification_in::<Sha256>(request, &stage_req),
+                )
+                .map_err(|err| err.to_string())?,
+        };
+        let rendered = staged.to_json();
+        crate::agent_verify_ecc::write_atomic_private(manifest_out, rendered.as_bytes())?;
+        report.put("published", Value::Bool(false));
+        report.put("ecc_id", text(hex(&staged.ecc_id)));
+        report.put("base_head_id", text(hex(&staged.base_head_id)));
+        report.put(
+            "proposed_closure_root",
+            text(hex(&staged.proposed_closure_root)),
+        );
+        report.put(
+            "check_report_sha256",
+            text(hex(&staged.check_evidence.report_sha256)),
+        );
+        report.put("candidate_commit", text(&staged.candidate_commit_oid));
+        report.put("candidate_tree", text(&staged.candidate_tree_oid));
+        report.put(
+            "candidate_manifest_path",
+            text(manifest_out.to_string_lossy()),
+        );
+        report.finish("ecc_candidate_staged", 0);
+        return Ok(());
+    }
+
+    if args.verifier_attestations.is_empty() {
+        return Err(
+            "execute-ecc requires >= 1 external Ed25519-signed --verifier-attestation <path> (self-minted verifier attestations are forbidden)"
+                .into(),
+        );
+    }
+    let mut signed_verifiers = Vec::with_capacity(args.verifier_attestations.len());
+    for att_path in args.verifier_attestations {
+        let raw = files::read(att_path, MAX_VERIFIER_ATTESTATION_BYTES, false)?;
+        let env = VerifierAttestationEnvelope::from_json_bounded(&raw)
+            .map_err(|err| format!("invalid verifier attestation {}: {err}", att_path.display()))?;
+        signed_verifiers.push(env);
+    }
+
+    let check_strategy = match args.candidate_manifest {
+        Some(mpath) => {
+            let receipt = load_check_evidence_from_manifest(mpath)?;
+            let expected_sha = receipt.report_sha256;
+            AgentCheckStrategy::VerifiedExternalReceipt {
+                receipt,
+                expected_report_sha256: expected_sha,
+            }
+        }
+        None => AgentCheckStrategy::TrustedCandidateWorkflow {
+            workflow_path,
+            read_prefixes,
+            limits: wf_limits,
+        },
+    };
+
     let exec_req = AgentExecutionRequest {
         run_id,
         principal: options.sponsor,
@@ -208,12 +352,13 @@ pub(super) fn execute(
         expected_approval,
         ecc_policy,
         producer_facts,
-        verifiers: vec![verifier],
-        check_strategy: AgentCheckStrategy::TrustedCandidateWorkflow {
-            workflow_path,
-            read_prefixes,
-            limits: wf_limits,
-        },
+        verifiers: Vec::new(),
+        signed_verifiers,
+        producer_pubkey,
+        sponsor_pubkey,
+        require_signed_verifier_attestations: true,
+        task_view: None,
+        check_strategy,
         journal_dir: journal_dir.to_path_buf(),
         provenance,
         untrusted_instruction_text,
@@ -243,12 +388,48 @@ pub(super) fn execute(
     _request: &NodeRequestContext,
     _clock: &Clock,
     _options: &Options,
-    _spec_path: &Path,
-    _patch_path: &Path,
-    _journal_dir: &Path,
+    _args: ExecuteEccArgs<'_>,
     _report: &mut Report,
 ) -> Result<(), String> {
     Err("native ECC execution requires the supported Linux trusted-local runner".into())
+}
+
+pub(super) fn abort_reservation(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    options: &Options,
+    journal_dir: &Path,
+    observed_at: Option<u64>,
+    report: &mut Report,
+) -> Result<(), String> {
+    clock.check(request)?;
+    let at = observed_at
+        .map(LogicalTime::new)
+        .unwrap_or_else(|| clock.now().max(LogicalTime::new(100)));
+    let aborted = node
+        .runtime()
+        .block_on(node.abort_agent_execution_reservation_in(
+            request,
+            journal_dir,
+            options.sponsor,
+            at,
+        ))
+        .map_err(|err| err.to_string())?;
+    let tail = aborted.recovered.journal().position();
+    report.put("journal_dir", text(journal_dir.to_string_lossy()));
+    report.put("principal", text(options.sponsor.to_string()));
+    report.put(
+        "effect_journal_tail",
+        object([
+            ("entries", number(tail.entries)),
+            ("bytes", number(tail.bytes)),
+            ("digest", text(hex(&tail.digest))),
+        ]),
+    );
+    report.put("aborted", Value::Bool(true));
+    report.finish("reservation_aborted", 0);
+    Ok(())
 }
 
 pub(super) fn recover(
@@ -322,6 +503,45 @@ fn populate_execution_report(
     );
     report.put("settlement_applied", Value::Bool(settlement_applied));
     report.put("execution_log_json", text(log.to_json()));
+}
+
+#[cfg(target_os = "linux")]
+fn load_check_evidence_from_manifest(path: &Path) -> Result<ExecutedCheckEvidence, String> {
+    let raw = files::read(path, MAX_VERIFIER_ATTESTATION_BYTES, false)?;
+    let parsed = json::parse_with(&raw, SPEC_LIMITS).map_err(|err| err.to_string())?;
+    let obj = parsed
+        .object()
+        .ok_or_else(|| "candidate manifest must be a JSON object".to_owned())?;
+    let subject_id = parse_hex_32(req_str(obj, "ecc_id")?, "ecc_id")?;
+    let command_label = req_str(obj, "check_command_label")?.to_owned();
+    let workflow_blob_hex = req_str(obj, "check_workflow_blob_hex")?.to_owned();
+    let exit_code_u64 = req_u64(obj, "check_exit_code")?;
+    let exit_code = i32::try_from(exit_code_u64)
+        .map_err(|_| "candidate manifest check_exit_code out of range".to_owned())?;
+    let Some(Value::Bool(succeeded)) = obj.get("check_succeeded") else {
+        return Err("candidate manifest missing bool check_succeeded".into());
+    };
+    let report_sha256 = parse_hex_32(req_str(obj, "check_report_sha256")?, "check_report_sha256")?;
+    let processes_reaped = req_u64(obj, "check_processes_reaped")?;
+    let Some(Value::Bool(workspaces_closed)) = obj.get("check_workspaces_closed") else {
+        return Err("candidate manifest missing bool check_workspaces_closed".into());
+    };
+    let containment_note = req_str(obj, "check_containment_note")?.to_owned();
+    Ok(ExecutedCheckEvidence {
+        subject_id,
+        command_label,
+        workflow_blob_hex,
+        exit_code,
+        succeeded: *succeeded,
+        report_sha256,
+        containment: ContainmentEvidence {
+            processes_reaped,
+            workspaces_closed: *workspaces_closed,
+            obligations_outstanding: 0,
+            secrets_revoked: true,
+            containment_note,
+        },
+    })
 }
 
 #[cfg(target_os = "linux")]
