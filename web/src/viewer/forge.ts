@@ -189,7 +189,7 @@ async function numberedPages<T>(
   forge: Forge,
   path: string,
   head: string,
-  rows: (page: T, window: PageWindow) => void | Promise<void>,
+  rows: (page: T, window: PageWindow) => void | Promise<void> | { lastVersion: number },
   cursor: "after" | "after_version" = "after",
 ) {
   const query = new URLSearchParams({ expected_head: head });
@@ -197,11 +197,13 @@ async function numberedPages<T>(
   let after = 0;
   let fullPages = 0;
   let growAfter = 1;
+  let remaining: number | undefined;
   for (;;) {
     // A large record can force a one-row page. Probe only after validated
     // progress, and space out failed probes under a sustained size limit.
-    const growing = limit < MAX_DISCUSSION_ROWS && fullPages >= growAfter;
-    if (growing) limit = Math.min(MAX_DISCUSSION_ROWS, limit * 2);
+    const larger = Math.min(MAX_DISCUSSION_ROWS, limit * 2);
+    const growing = larger > limit && fullPages >= growAfter && (remaining === undefined || remaining >= larger);
+    if (growing) limit = larger;
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const { response: r, body } = await readJsonText(forge, `${path}?${query}`, MAX_DISCUSSION_REPLY);
@@ -224,9 +226,11 @@ async function numberedPages<T>(
         next === undefined || (next !== null && (!Number.isSafeInteger(next) || next <= after))) {
       throw new ForgePageError("invalid numeric continuation");
     }
-    await rows(page, { after, limit, next });
+    const history = await rows(page, { after, limit, next });
     if (next === null) return;
     after = next;
+    // Only a verified, contiguous history can tell us how many rows remain.
+    remaining = history ? history.lastVersion - after : undefined;
     if (growing) growAfter = 1;
     fullPages++;
   }
@@ -768,6 +772,7 @@ async function readMilestone(forge: Forge, expected: SourceSelection, number: nu
         }
         if (!closed) members.selected.delete(version);
       }
+      return { lastVersion: row.version };
     }, "after_version",
   );
   if (!summary || members.selected.size || summary.title !== title || summary.body !== body ||
@@ -802,6 +807,7 @@ export async function issues(forge: Forge, snapshot: string, expected: SourceSel
         }
         checkHistory(page.events, issue.version, window);
         events.push(...page.events);
+        return { lastVersion: issue.version };
       }, "after_version",
     );
     const excerpts = checkIssueHistory(issue, events, expected.object_format, memberships);
@@ -1034,6 +1040,7 @@ export async function pulls(forge: Forge, snapshot: string, expected?: SourceSel
         checkHistory(page.comments, version, window);
         for (const comment of page.comments) checkPullComment(comment, pull);
         comments.push(...page.comments);
+        return { lastVersion: version };
       },
     );
     out.push({ pull, comments });

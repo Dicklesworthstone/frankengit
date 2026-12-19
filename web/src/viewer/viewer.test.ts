@@ -2472,7 +2472,8 @@ describe("native Forge Source API viewer client", () => {
         expect(seen.slice(2).map(({ searchParams: q }) =>
           [q.get("expected_head"), q.get(cursor), q.get("limit")])).toEqual([
           [head, start, "100"], [head, start, "50"], [head, start, "25"],
-          [head, "25", "50"], [head, "75", "100"],
+          // Only 26 versions remain after the second page. Keep the proven limit.
+          [head, "25", "50"], [head, "75", "50"],
         ]);
       }
       for (const read of [issues, pulls]) {
