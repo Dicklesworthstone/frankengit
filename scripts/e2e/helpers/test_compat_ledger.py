@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -75,6 +77,61 @@ def make_pass(row_id: str, producer: str, sha: str = SHA_A, profile: str = "sing
 
 
 class TestCompatLedger(unittest.TestCase):
+    def test_tier_a_requires_a_complete_run_and_the_recorded_child_bytes(self):
+        """Exercise the receipt reader with a real runner, without claiming a Git comparison."""
+        e2e = REPO_ROOT / "scripts/e2e"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            suite = root / "control.sh"
+            suite.write_text(
+                '#!/usr/bin/env bash\nset -euo pipefail\n. scripts/e2e/lib.sh\n'
+                'fge_init tier-reader-control\nfge_phase assert\n'
+                'fge_context fg_digest "$(fge_digest_file "$0")"\n'
+                'fge_assert_file FG-000A-CTL-001 "$0" "fixture ran"\n'
+            )
+            suite.chmod(0o700)
+            registry = root / "rows.tsv"
+            registry.write_text(
+                "id\tgcm_surfaces\tservice\ttransport\tprotocol\tobject_format\toperation\toracle_pin\towning_suite\n"
+                f"FG-000A-CTL-001\tcontrol\t-\t-\t-\t-\t-\t-\t{suite}\n"
+            )
+            out = root / "run"
+            subprocess.run([e2e / "run_all.sh", "--out", out, suite],
+                           check=True, cwd=REPO_ROOT, capture_output=True, timeout=60)
+            receipt = out / "receipt.ndjson"
+            original = receipt.read_text().splitlines(keepends=True)
+            command = [sys.executable, "-IB", e2e / "helpers/tier_a_receipt.py",
+                       registry, receipt, suite, registry]
+
+            def grade(expected):
+                result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["verdict"], "pass" if expected == 0 else "fail")
+                self.assertEqual(data["rows"][0]["status"] == "pass", expected == 0)
+
+            grade(0)
+            binary = suite.read_bytes()
+            suite.write_bytes(binary + b"# changed after the run\n")
+            grade(1)
+            suite.write_bytes(binary)
+            receipt.write_text("".join(original[:-1]))
+            grade(1)
+            receipt.write_text("".join(original)[:-4])
+            grade(1)
+            for index, change in [(1, {"disposition": "containment"}), (1, {"run_id": "other"}),
+                                  (0, {"env": {"revision": REV_OLD}}), (1, {"passed_ids": []}),
+                                  (1, {"first_attempt_disposition": "failed"}), (2, {"status": "fail"})]:
+                modified = original.copy()
+                modified[index] = json.dumps({**json.loads(original[index]), **change}) + "\n"
+                receipt.write_text("".join(modified))
+                grade(1)
+            receipt.write_text("".join(original))
+            log = pathlib.Path(json.loads(original[1])["log_path"])
+            with log.open("a") as child:
+                child.write("\n")
+            grade(1)
+
     def test_live_repo_57_row_three_way_parity(self) -> None:
         parity = cl.verify_three_way_rust_parity(REPO_ROOT)
         self.assertEqual(parity["row_count"], 57)

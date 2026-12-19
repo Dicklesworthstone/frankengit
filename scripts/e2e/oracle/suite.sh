@@ -44,8 +44,12 @@ oracle_suite() {
   run=$(cd "$run" && pwd -P)
   [[ $run != / && $repo/ != "$run/"* && $pin/ != "$run/"* ]] || exit 69
 
+  # The single-node checker compares the build identity on the child
+  # terminal with the driver's. Forward only its explicit labels across
+  # --clearenv. Leave unknown source cleanliness indeterminate.
   local -a args=()
   for name in FGE_SEED FGE_SCHEDULE FGE_FAILPOINT FGE_ATTEMPT FGE_KEEP_TEMP \
+      FGE_TARGET FGE_PROFILE FGE_FEATURES FGE_REVISION_DIRTY \
       FGE_LADDER_FG_SHA FGIT_STOCK_TRANSPORT_FOCUS FG_SOURCE CARGO_TARGET_DIR \
       FG_BENCH_{AUTHORITY_DECISIONS,CACHE_STATE,CORPUS_COMMITS,CORPUS_FILES,CORPUS_LINES} \
       FG_BENCH_{OPERATION,PYTHON,SAMPLES,SHA256SUM,SOURCE_REVISION,SOURCE_TREE,STALE_BEHIND} \

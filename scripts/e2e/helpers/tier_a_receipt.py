@@ -19,33 +19,87 @@ registry, run_receipt, fg_binary, oracle_receipt = map(pathlib.Path, sys.argv[1:
 
 def digest(path):
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        h = hashlib.sha256()
+        with path.open('rb') as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                h.update(chunk)
+        return h.hexdigest()
     except OSError:
         return None
 
 
+def git(*args):
+    return subprocess.run(['git', *args], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def read_log(path, expected_digest=None):
+    try:
+        data = path.read_bytes()
+        if not data.endswith(b'\n'):
+            return []
+        if expected_digest is not None and expected_digest != 'sha256:' + hashlib.sha256(data).hexdigest():
+            return []
+        records = [json.loads(line) for line in data.splitlines()]
+        return records if all(isinstance(record, dict) for record in records) else []
+    except (OSError, ValueError):
+        return []
+
+
+revision = git('rev-parse', 'HEAD')
+fg_digest = digest(fg_binary)
+pin_digest = digest(oracle_receipt)
 lines = [line for line in registry.read_text().splitlines() if line and not line.startswith('#')]
 header = lines[0].split('\t')
 rows = [dict(zip(header, line.split('\t'))) for line in lines[1:]]
 
-logs = {}
-for line in run_receipt.read_text().splitlines() if run_receipt.exists() else []:
-    record = json.loads(line)
-    if record.get('kind') == 'suite_script':
-        logs[record['script']] = (record.get('log_path'), record.get('disposition'))
+# A passing row can precede an interruption, cleanup failure or failed
+# aggregate. Keep the individual non-pass observations, but only credit a
+# pass from one complete runner invocation and the bytes it actually graded.
+records = read_log(run_receipt)
+scripts = records[1:-1]
+logs = {record['script']: record for record in scripts
+        if record.get('kind') == 'suite_script' and isinstance(record.get('script'), str)}
+complete = (
+    len(records) >= 3 and records[0].get('kind') == 'suite_begin'
+    and records[-1].get('kind') == 'suite_terminal' and records[0].get('run_id')
+    and len(logs) == len(scripts) and set(logs) == {row['owning_suite'] for row in rows}
+    and all(record.get('schema') == 'frankengit.e2e.suite.v1'
+            and isinstance(record.get('env'), dict) and record['env'].get('revision') == revision
+            and record.get('run_id') == records[0]['run_id'] and record.get('seq') == seq
+            for seq, record in enumerate(records, 1))
+)
 
 assertions = {}
-for script, (log_path, _) in logs.items():
-    if not log_path or not pathlib.Path(log_path).exists():
+for script, result in logs.items():
+    log_path = result.get('log_path')
+    if not complete or not isinstance(log_path, str) or not result.get('log_digest'):
         continue
-    for line in pathlib.Path(log_path).read_text().splitlines():
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if record.get('kind') == 'assert' and record.get('acceptance_id'):
-            assertions[(script, record['acceptance_id'])] = (
-                record['result']['status'], record['result'].get('detail') or '', record.get('run_id'))
+    child = read_log(pathlib.Path(log_path), result['log_digest'])
+    if not child or child[-1].get('kind') != 'terminal':
+        continue
+    credited = (
+        records[-1].get('status') == 'pass'
+        and fg_digest and pin_digest and isinstance(child[-1].get('fields'), dict)
+        and child[-1]['fields'].get('fg_digest') == fg_digest
+        and isinstance(records[-1].get('passed'), list) and isinstance(result.get('passed_ids'), list)
+        and result.get('script_id') in records[-1].get('passed', [])
+        and result.get('disposition') == result.get('first_attempt_disposition') == 'ok'
+        and result.get('attempts_run') == 1 and result.get('exit_code') == 0
+    )
+    for record in child:
+        if record.get('kind') == 'assert' and isinstance(record.get('acceptance_id'), str):
+            key = (script, record['acceptance_id'])
+            outcome = record.get('result')
+            if not isinstance(outcome, dict) or not isinstance(outcome.get('status'), str):
+                assertions[key] = ('error', 'malformed row assertion', record.get('run_id'))
+                continue
+            status = outcome['status']
+            detail = outcome.get('detail') or ''
+            if key in assertions:
+                status, detail = 'error', 'duplicate row assertion'
+            elif status == 'pass' and (not credited or key[1] not in result.get('passed_ids', [])):
+                status, detail = 'error', 'runner did not confirm this row on the first attempt'
+            assertions[key] = (status, detail, record.get('run_id'))
 
 receipt_rows, counts = [], {}
 for row in rows:
@@ -56,10 +110,6 @@ for row in rows:
                          'status': status, 'detail': detail, 'run_id': run_id})
 
 
-def git(*args):
-    return subprocess.run(['git', *args], capture_output=True, text=True).stdout.strip()
-
-
 if counts.get('pass', 0) == len(rows) and rows:
     verdict, code = 'pass', 0
 elif set(counts) <= {'pass', 'unsupported'} and counts.get('unsupported'):
@@ -68,11 +118,11 @@ else:
     verdict, code = 'fail', 1
 json.dump({
     'schema': 'frankengit.tier-a-receipt.v1',
-    'revision': git('rev-parse', 'HEAD'),
+    'revision': revision,
     'dirty': bool(git('status', '--porcelain', '--untracked-files=no')),
     'registry_sha256': digest(registry),
-    'fg_sha256': digest(fg_binary),
-    'oracle_install_receipt_sha256': digest(oracle_receipt),
+    'fg_sha256': fg_digest,
+    'oracle_install_receipt_sha256': pin_digest,
     'verdict': verdict,
     'counts': counts,
     'rows': receipt_rows,

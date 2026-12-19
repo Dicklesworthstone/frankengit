@@ -38,6 +38,12 @@ fg="$target_dir/release/fg"
 
 out="${FGIT_TIER_A_OUT:-$target_dir/tier-a/$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$out"
+# The receipt reader takes a path. Reserve a fresh run before launching
+# so even an early runner refusal cannot redirect it to a previous run.
+mkdir "$out/run" || {
+  printf 'verify: tier-a: need a fresh run directory under %s\n' "$out" >&2
+  exit 1
+}
 mapfile -t suites < <(awk -F'\t' '!/^#/ && $1 != "id" && NF == 11 { print $10 }' "$REGISTRY" | LC_ALL=C sort -u)
 printf '==> Running %d Tier A suite(s) against %s with %s\n' "${#suites[@]}" "$pins" "$fg" >&2
 run_status=0
@@ -54,4 +60,8 @@ print("tier-a: verdict=%s %s" % (receipt["verdict"], " ".join("%s=%d" % kv for k
 for row in receipt["rows"]:
     if row["status"] != "pass":
         print("  %-24s %-12s %s" % (row["id"], row["status"], row["detail"]))' "$out/tier_a_receipt.json" >&2
+if [ "$run_status" -ne 0 ] && [ "$receipt_status" -eq 0 ]; then
+  printf 'verify: tier-a: runner exited %s despite recorded row successes\n' "$run_status" >&2
+  exit 1
+fi
 exit "$receipt_status"

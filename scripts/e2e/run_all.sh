@@ -10,7 +10,7 @@
 # usage: run_all.sh [OPTIONS] [SCRIPT...]
 #
 #   --dir DIR        discovery root (default: scripts/e2e/suites)
-#   --out DIR        receipt/artifact root
+#   --out DIR        fresh receipt/artifact root (an empty directory is fine)
 #                    (default: target/e2e-artifacts/run_all/<run id>)
 #   --timeout SECS   per-script wall budget (default 900; 0 disables)
 #   --attempts N     max attempts per script (default 1)
@@ -66,7 +66,8 @@
 #                         terminal record claims
 #   zero_assertions       the script discovered no assertions at all
 #   duplicate_ids         an acceptance ID was emitted twice in one script
-#   containment           orphaned child processes or unresolved obligations
+#   containment           orphaned processes (including survivors found by
+#                         the runner itself) or unresolved obligations
 #   timeout (script)      the script reported its OWN internal timeout
 #   cleanup_failed        a registered cleanup action failed
 #   failed                assertion errors, failed assertions, or the terminal
@@ -538,9 +539,22 @@ if [ -n "$RA_PROFILE" ]; then
   RA_SCRIPTS=("${RA_PROFILE_SCRIPTS[@]+"${RA_PROFILE_SCRIPTS[@]}"}")
 fi
 
+# IDs name both a manifest entry and the directory holding its evidence.
+# Flattening a/b.sh and a-b.sh yields the same ID even with distinct paths.
+declare -A RA_ID_PATHS=()
 declare -a RA_SELECTED_IDS=()
 for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
-  RA_SELECTED_IDS+=("$(ra_script_id "$f")")
+  sid=$(ra_script_id "$f")
+  if [[ -z $sid || $sid == . || $sid == .. ]]; then
+    printf 'run_all: invalid script id for %s\n' "$f" >&2
+    exit 2
+  fi
+  if [[ -n ${RA_ID_PATHS[$sid]+x} ]]; then
+    printf 'run_all: duplicate script id %s for %s and %s\n' "$sid" "${RA_ID_PATHS[$sid]}" "$f" >&2
+    exit 2
+  fi
+  RA_ID_PATHS[$sid]=$f
+  RA_SELECTED_IDS+=("$sid")
 done
 
 if [ "$RA_LIST" -eq 1 ]; then
@@ -563,9 +577,14 @@ RA_RUN_ID="${RA_STAMP}-$$"
 if [ -z "$RA_OUT" ]; then
   RA_OUT="${FGE_ARTIFACT_ROOT:-$RA_REPO_ROOT/target/e2e-artifacts}/run_all/$RA_RUN_ID"
 fi
-mkdir -p "$RA_OUT/scripts"
+mkdir -p "$RA_OUT"
 RA_RECEIPT="$RA_OUT/receipt.ndjson"
-: >"$RA_RECEIPT"
+# Reserve the evidence tree before any launch or receipt write. Otherwise
+# a process exiting before fge_init can inherit an old passing terminal.
+if [[ -e $RA_RECEIPT || -L $RA_RECEIPT ]] || ! mkdir "$RA_OUT/scripts"; then
+  printf 'run_all: use a fresh --out directory for each run: %s\n' "$RA_OUT" >&2
+  exit 2
+fi
 exec {RA_FD}>>"$RA_RECEIPT"
 
 RA_SEQ=0
@@ -602,6 +621,14 @@ ra_emit() {
 # The suite runner reports the same environment identity its scripts do.
 FGE_REPO_ROOT=$RA_REPO_ROOT
 fge__build_env_json
+# Compare the same JSON fields the harness encodes, including the null
+# marker for an unmeasured working tree. A sandbox can reset the labels
+# independently of the parent process. Host details can legitimately differ.
+declare -A RA_BUILD_ENV=()
+fge_json_top "$FGE_ENV_JSON"
+for field in target profile features revision_dirty; do
+  RA_BUILD_ENV[$field]=${FGE_JSON[$field]}
+done
 
 # =============================================================================
 # Per-script validation
@@ -695,7 +722,7 @@ ra_validate_log() {
     return 1
   fi
 
-  local line n=0 termline=0 termcount=0 maxseq=0 k kind seq
+  local line n=0 termline=0 termcount=0 maxseq=0 k kind seq terminal_env=''
   local -A seqseen=()
   while IFS= read -r line; do
     n=$((n + 1))
@@ -743,6 +770,7 @@ ra_validate_log() {
     if [ "$kind" = terminal ]; then
       termcount=$((termcount + 1))
       termline=$n
+      terminal_env=${FGE_JSON[env]}
       RA_V_TERMINAL=${FGE_JSON[terminal]:-}
       RA_V_TERMFIELDS=${FGE_JSON[fields]:-}
     fi
@@ -769,6 +797,19 @@ ra_validate_log() {
     RA_V_DETAIL="highest seq is $maxseq but only $n records are present"
     return 1
   fi
+
+  if ! fge_json_top "$terminal_env"; then
+    RA_V_DISPOSITION=malformed_log
+    RA_V_DETAIL='terminal environment is not an object'
+    return 1
+  fi
+  for k in target profile features revision_dirty; do
+    if [[ ${FGE_JSON[$k]-} != "${RA_BUILD_ENV[$k]}" ]]; then
+      RA_V_DISPOSITION=malformed_log
+      RA_V_DETAIL="terminal env.$k differs from the runner"
+      return 1
+    fi
+  done
 
   # The script's declared evidence kind (fge_kind), read from the terminal
   # record. A script that declares nothing is counted as undeclared, never as
@@ -878,18 +919,17 @@ ra_run_one() {
     cmd=("$script")
   fi
 
+  # Retain the group leader even with --timeout 0. A foreground setsid
+  # invocation leaves no PID for the post-exit sweep.
+  if [ "$RA_SETSID" -eq 1 ]; then
+    FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt setsid "${cmd[@]}" >"$fifo_o" 2>"$fifo_e" &
+  else
+    FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt "${cmd[@]}" >"$fifo_o" 2>"$fifo_e" &
+  fi
+  child=$!
+  local wd=''
   if [ "$secs" -gt 0 ] && [ "$FGE_TIMEOUT_IMPL" != coreutils ]; then
     local sentinel="$rundir/.timed_out"
-    rm -f "$sentinel"
-    if [ "$RA_SETSID" -eq 1 ]; then
-      FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt setsid "${cmd[@]}" >"$fifo_o" 2>"$fifo_e" &
-      child=$!
-    else
-      (
-        FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt "${cmd[@]}" >"$fifo_o" 2>"$fifo_e"
-      ) &
-      child=$!
-    fi
     (
       left=$((secs * 10))
       while [ "$left" -gt 0 ] && kill -0 "$child" 2>/dev/null; do
@@ -912,27 +952,30 @@ ra_run_one() {
         fi
       fi
     ) &
-    local wd=$!
-    wait "$child" || rc=$?
+    wd=$!
+  fi
+  wait "$child" || rc=$?
+  if [ -n "$wd" ]; then
     kill "$wd" 2>/dev/null || true
     wait "$wd" 2>/dev/null || true
     [ -e "$sentinel" ] && timed_out=true
-  else
-    if [ "$RA_SETSID" -eq 1 ]; then
-      FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt setsid "${cmd[@]}" >"$fifo_o" 2>"$fifo_e" || rc=$?
-    else
-      FGE_RUN_DIR=$rundir FGE_ATTEMPT=$attempt "${cmd[@]}" >"$fifo_o" 2>"$fifo_e" || rc=$?
-    fi
+  elif [ "$secs" -gt 0 ]; then
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then timed_out=true; fi
   fi
 
   # Sweep the script's process group before waiting on the tees: an
   # untracked background child inherits the FIFO write ends, and a tee
   # blocked on a writer that never closes hangs a green run forever.
+  RA_RUN_SURVIVOR=''
   if [ "$RA_SETSID" -eq 1 ] && kill -0 -- -"$child" 2>/dev/null; then
-    kill -TERM -- -"$child" 2>/dev/null || true
-    sleep 0.2
-    kill -KILL -- -"$child" 2>/dev/null || true
+    # Allow short-lived process substitutions to finish before escalation.
+    sleep 0.1
+    if kill -0 -- -"$child" 2>/dev/null; then
+      RA_RUN_SURVIVOR=$child
+      kill -TERM -- -"$child" 2>/dev/null || true
+      sleep 0.2
+      kill -KILL -- -"$child" 2>/dev/null || true
+    fi
   fi
 
   wait "$tee_e" 2>/dev/null || true
@@ -1100,6 +1143,9 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
       elif [ "${#a_dups[@]}" -gt 0 ]; then
         disposition=duplicate_ids
         detail="duplicate acceptance ids: ${a_dups[*]}"
+      elif [ -n "$RA_RUN_SURVIVOR" ]; then
+        disposition=containment
+        detail="runner had to stop surviving process group $RA_RUN_SURVIVOR"
       elif [ "$RA_V_CONTAINMENT" != ok ]; then
         disposition=containment
         detail='orphaned processes or unresolved obligations'
@@ -1133,7 +1179,14 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
       fi
     fi
 
-    [ -n "$first_status" ] || first_status=$disposition
+    if [ -z "$first_status" ]; then
+      first_status=$disposition
+      # fge_retry also records the first command attempt inside one
+      # successful script. Apply the same flaky rule at both boundaries.
+      if [ "$disposition" = ok ] && [ "$RA_V_FIRST" != pass ]; then
+        first_status=failed
+      fi
+    fi
     final_disposition=$disposition
     final_detail=$detail
     [ "$disposition" = ok ] && break

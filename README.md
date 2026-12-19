@@ -2077,6 +2077,33 @@ and private target directory. A standalone wrapper can allocate a private
 target under its own run directory. A target resolving to the shared
 repository `target/` is refused.
 
+### Reading a suite result after a retry
+
+For a run that includes both the clone and its checks, give the
+[suite runner](scripts/e2e/run_all.sh) a fresh directory. With the same
+prebuilt binary and pin as above, this example keeps the first attempt
+available for comparison if the second one succeeds.
+
+```bash
+out=$(mktemp -d)
+scripts/e2e/run_all.sh --out "$out" --attempts 2 \
+  "$PWD/scripts/e2e/suites/node/first_clone.sh"
+```
+
+Start with `$out/receipt.ndjson`. A `suite_script` record tells you how
+many attempts ran, how the first one ended and which log the runner
+graded. The final `suite_terminal` record reports the outcome across
+scripts. A failure followed by success is `flaky`, even if the retry
+happened inside the script. The runner refuses to reuse a receipt or
+script directory. Otherwise a script that stopped before opening its
+log could appear to have passed using yesterday's assertions.
+
+If the release checker reports a target mismatch, compare `env.target`,
+`env.profile`, `env.features` and `env.revision_dirty` in the runner and
+child records. The isolated Git client receives the driver's build labels.
+A null dirty flag means the caller did not establish the source tree's
+state. It takes a fresh measurement to claim a clean checkout.
+
 ### Single-node release profile (`single-node`)
 
 Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv).

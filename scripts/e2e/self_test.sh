@@ -188,6 +188,46 @@ fge_assert_ndjson FG-000A-ST-RECEIPT-NDJSON "$CASE_RECEIPT" \
 fge_assert_eq FG-000A-ST-RECEIPT-STATUS pass "$CASE_SUITE_STATUS" \
   'a clean suite reports status pass'
 
+# Reusing the same output path must leave the first receipt intact. A
+# script that exits without writing a log could otherwise inherit a pass.
+original=$(fge_digest_file "$CASE_RECEIPT")
+reuse_rc=0
+"$RUN_ALL" --out "$CASE_OUT/run" "$FIXTURES/pos_control.sh" \
+  >"$CASE_OUT/reuse.stdout" 2>"$CASE_OUT/reuse.stderr" || reuse_rc=$?
+fge_assert_eq FG-000A-ST-REUSE-RC 2 "$reuse_rc" 'reuse of a receipt directory is refused'
+fge_assert_eq FG-000A-ST-REUSE-ORIGINAL "$original" "$(fge_digest_file "$CASE_RECEIPT")" \
+  'an output collision preserves the original suite receipt'
+
+# Different script paths can flatten to one ID, and hence one log path.
+collision_root="$CASES/collision"
+mkdir -p "$collision_root/a"
+cp "$FIXTURES/pos_control.sh" "$collision_root/a/b.sh"
+cp "$FIXTURES/pos_control.sh" "$collision_root/a-b.sh"
+collision_rc=0
+"$RUN_ALL" --dir "$collision_root" --list >"$CASES/collision.stdout" \
+  2>"$CASES/collision.stderr" || collision_rc=$?
+fge_assert_eq FG-000A-ST-OUTPUT-COLLISION 2 "$collision_rc" \
+  'discovery rejects two scripts sharing one output ID before launch'
+
+# A sandbox that resets the declared build identity invalidates the result.
+env_case="$CASES/env-case.sh"
+cat >"$env_case" <<'ENV_CASE'
+#!/usr/bin/env bash
+unset "$DROP_FIELD"
+exec "$CONTROL_SCRIPT"
+ENV_CASE
+chmod +x "$env_case"
+FGE_TARGET=diagnostic FGE_PROFILE=probe FGE_REVISION_DIRTY=true FGE_FEATURES=probe \
+  run_case env-kept 30 1 pos_control.sh
+fge_assert_eq FG-000A-ST-ENV-KEPT ok "$CASE_DISPOSITION" 'a matching build identity is accepted'
+for field in TARGET PROFILE REVISION_DIRTY FEATURES; do
+  FGE_TARGET=diagnostic FGE_PROFILE=probe FGE_REVISION_DIRTY=true FGE_FEATURES=probe \
+    DROP_FIELD="FGE_$field" CONTROL_SCRIPT="$FIXTURES/pos_control.sh" \
+    run_path_case "env-$field" 30 1 "$env_case"
+  fge_assert_eq "FG-000A-ST-ENV-$field" malformed_log "$CASE_DISPOSITION" \
+    "the runner detects lost FGE_$field"
+done
+
 # fge__esc's backslash doubling must come before every later substitution that
 # introduces a backslash. A reordering can still yield valid JSON but decode to
 # the wrong bytes, so test both JSON validity and the byte-exact round trip.
@@ -277,6 +317,15 @@ assert_fixture_fails FG-000A-ST-ORPHAN selftests-fixtures-neg_orphan_child 'an o
 fge_assert_eq FG-000A-ST-ORPHAN-LIBCONT failed "$FIX_CONTAINMENT" \
   'lib.sh reports containment failure for a child that ignored SIGTERM'
 
+expect_case FG-000A-ST-NO-BUDGET control-no-budget 0 ok pos_control.sh 0
+if command -v setsid >/dev/null 2>&1; then
+  for secs in 0 30; do
+    expect_case "FG-000A-ST-GROUP-$secs" "group-$secs" 1 containment neg_undrained_group.sh "$secs"
+    fge_assert_cmd "FG-000A-ST-GROUP-DRAIN-$secs" 'the runner stopped the inherited output writer' \
+      test ! -e "$CASE_OUT/run/scripts/selftests-fixtures-neg_undrained_group/attempt-1/undrained"
+  done
+fi
+
 expect_case FG-000A-ST-COLLIDE  artifact-collision 1 failed           neg_artifact_collision.sh
 assert_fixture_fails FG-000A-ST-COLLIDE selftests-fixtures-neg_artifact_collision 'an artifact name collision'
 
@@ -331,6 +380,7 @@ fge_assert_eq FG-000A-ST-NEGCOUNT 21 "${#CASE_FAILED_IDS[@]}" \
 # ---------------------------------------------------------------------------
 # a retry that passes never launders the first attempt
 # ---------------------------------------------------------------------------
+expect_case FG-000A-ST-INNER-RETRY flaky-internal 1 flaky flaky_within_script.sh
 run_case flaky-retry 60 2 flaky_by_attempt.sh
 fge_assert_eq FG-000A-ST-FLAKY-RC 1 "$CASE_RC" \
   'a suite whose first attempt failed is non-pass even though a retry passed'
