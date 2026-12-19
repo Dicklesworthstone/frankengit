@@ -131,9 +131,11 @@ pub mod __reexport {
 
 pub mod basis;
 pub mod break_glass;
+pub mod canonical_ast;
 pub mod compile;
 pub mod content;
 pub mod degradation;
+pub mod egraph_cert;
 pub mod error;
 pub mod eval;
 pub mod glob;
@@ -152,6 +154,10 @@ pub use break_glass::{
     BreakGlassIntent, BreakGlassReceipt, BreakGlassRefusal, MAX_BREAK_GLASS_DURATION_SECS,
     MAX_BREAK_GLASS_REASON_LEN, evaluate_break_glass,
 };
+pub use canonical_ast::{
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_EXPR_OPERANDS, MAX_EXPR_TOKEN_BYTES, PolicyAstRefusal,
+    PolicyEvalEnv, PolicyQueryDecision, PolicyQueryExpr, ref_pattern_matches,
+};
 pub use compile::{compile, resolve};
 pub use content::{
     POLICY_SNAPSHOT_DOMAIN, POLICY_SNAPSHOT_SCHEMA_FAMILY, PolicySnapshot, PolicySnapshotBody,
@@ -162,11 +168,20 @@ pub use degradation::{
     DegradationActionRefusal, DegradationMatrix, DegradationMatrixRefusal, DegradationRule,
     DeploymentProfile, FailureClass, ForbiddenBehavior, ServiceAction,
 };
+pub use egraph_cert::{
+    CertifiedRewriteMode, CertifiedRewriteOutcome, MAX_EGRAPH_NODES, MAX_PROOF_STEPS,
+    MAX_SATURATION_ITERS, MAX_SATURATION_MS, RewriteCertRefusal, RewriteCertificate, RewriteRuleId,
+    RewriteStep, SaturationConfig, apply_sound_rule, evaluate_with_verified_certificate,
+    optimize_and_certify, verify_rewrite_certificate,
+};
 pub use error::{
     PolicyCompileRefusal, PolicyEvalRefusal, PolicyInputRefusal, PolicySyntaxRefusal,
     RefPatternRefusal,
 };
-pub use eval::{EvidenceUse, PolicyEvaluation, RuleVisit, SubjectOutcome, evaluate, render_trace};
+pub use eval::{
+    CertifiedPolicyEvaluation, CertifiedRuleAudit, EvidenceUse, PolicyEvaluation, RuleVisit,
+    SubjectOutcome, evaluate, evaluate_certified, render_trace,
+};
 pub use glob::RefPattern;
 pub use program::{
     Compare, CompiledPolicy, CompiledRule, Decision, DenyReason, EvidenceRequirement, PolicyName,

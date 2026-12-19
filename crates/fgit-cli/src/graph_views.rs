@@ -14,6 +14,7 @@ use fgit_node::graph_views::{
     GraphViewRefusal, GraphViewRequest, HARD_GRAPH_VIEW_MAX_EDGES, HARD_GRAPH_VIEW_MAX_NODES,
     JoinEngineMode, parse_graph_head_id,
 };
+use fgit_node::policy_bridge::CertifiedRewriteMode;
 use fgit_node::{IdentityAuthorityConfig, NodeConfig, OneNode};
 use fgit_types::{
     GitHashAlgorithm, HeadGeneration, PrincipalId, RepositoryAuthorityHeadId, RepositoryId,
@@ -30,6 +31,7 @@ const USAGE: &str = "usage:
       [--changed-path <relative-path>]...
       [--agent-task-dir <dir>]... [--agent-journal-dir <dir>]...
       [--join-engine leapfrog|pairwise_reference]
+      [--certified-rewrites on|off]
       [--max-nodes <1..4096>] [--max-edges <1..65536>]
       [--object-format sha1|sha256]
       [--identity-storage-root <dir> --identity-tenant <32hex> --identity-repository <32hex>
@@ -53,6 +55,7 @@ struct ParsedArgs {
     agent_task_dirs: Vec<PathBuf>,
     agent_journal_dirs: Vec<PathBuf>,
     join_engine: JoinEngineMode,
+    certified_rewrites: CertifiedRewriteMode,
     limits: GraphLimits,
     identity: Option<IdentityAuthorityConfig>,
 }
@@ -87,6 +90,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut agent_task_dirs: Vec<PathBuf> = Vec::new();
     let mut agent_journal_dirs: Vec<PathBuf> = Vec::new();
     let mut join_engine: Option<JoinEngineMode> = None;
+    let mut certified_rewrites: Option<CertifiedRewriteMode> = None;
     let mut max_nodes: Option<u32> = None;
     let mut max_edges: Option<u32> = None;
     let mut id_root: Option<PathBuf> = None;
@@ -167,6 +171,16 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     )
                 })?;
                 set_once(&mut join_engine, parsed, flag)?;
+            }
+            "--certified-rewrites" => {
+                let value = args
+                    .get(idx)
+                    .ok_or("missing value for --certified-rewrites")?;
+                idx += 1;
+                let parsed = CertifiedRewriteMode::parse(value).ok_or_else(|| {
+                    format!("invalid --certified-rewrites `{value}`; expected on or off")
+                })?;
+                set_once(&mut certified_rewrites, parsed, flag)?;
             }
             "--max-nodes" => {
                 let value = args.get(idx).ok_or("missing value for --max-nodes")?;
@@ -268,6 +282,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         agent_task_dirs,
         agent_journal_dirs,
         join_engine: join_engine.unwrap_or(JoinEngineMode::Leapfrog),
+        certified_rewrites: certified_rewrites.unwrap_or(CertifiedRewriteMode::Enabled),
         limits: GraphLimits {
             nodes: max_nodes.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_NODES),
             edges: max_edges.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_EDGES),
@@ -302,7 +317,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         .with_changed_paths(parsed.changed_paths)
         .with_agent_task_dirs(parsed.agent_task_dirs)
         .with_agent_journal_dirs(parsed.agent_journal_dirs)
-        .with_join_engine(parsed.join_engine);
+        .with_join_engine(parsed.join_engine)
+        .with_certified_rewrites(parsed.certified_rewrites);
     if let Some(expected) = parsed.expected_head {
         query = query.with_expected_head(expected);
     }

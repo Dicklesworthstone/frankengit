@@ -46,7 +46,12 @@ use crate::basis::{
     AggregateName, AuthenticationStrength, EvidenceKind, EvidenceReceipt, IssuerLabel,
     PolicyInputRoot, PolicyInstant, PrincipalKind, RefUpdateFact, RefUpdateKind,
 };
+use crate::canonical_ast::PolicyQueryExpr;
 use crate::content::{PolicySnapshot, PolicySnapshotId};
+use crate::egraph_cert::{
+    CertifiedRewriteMode, RewriteCertificate, SaturationConfig, optimize_and_certify,
+    verify_rewrite_certificate,
+};
 use crate::error::{PolicyEvalRefusal, refusal_name};
 use crate::program::{
     CompiledPolicy, Decision, DenyReason, PolicyName, Predicate, RuleId, RuleOutcome, Selector,
@@ -215,6 +220,77 @@ impl PolicyEvaluation {
     pub fn subjects(&self) -> &[SubjectOutcome] {
         &self.subjects
     }
+}
+
+/// Certified algebraic rewrite audit attached to one lifted policy rule
+/// (`frankengit-po3tr`, `A13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedRuleAudit {
+    pub rule_id: RuleId,
+    pub certificate: RewriteCertificate,
+}
+
+/// Result of evaluating a [`PolicySnapshot`] with proof-carrying e-graph
+/// rewrite certification (`frankengit-po3tr`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedPolicyEvaluation {
+    pub evaluation: PolicyEvaluation,
+    pub mode: CertifiedRewriteMode,
+    pub rule_audits: Vec<CertifiedRuleAudit>,
+    pub any_fallback_triggered: bool,
+}
+
+/// Evaluates an input root against `snapshot` while running bounded e-graph
+/// normalization and independent `O(|proof|)` [`verify_rewrite_certificate`]
+/// verification on every liftable rule predicate.
+///
+/// **Fail-closed contract:** If `mode == CertifiedRewriteMode::Disabled`, or if
+/// any rule's saturation/certificate verification triggers fallback, execution
+/// falls back immediately to the canonical unrewritten evaluator with zero
+/// authorization widening.
+pub fn evaluate_certified(
+    snapshot: &PolicySnapshot,
+    input: &PolicyInputRoot,
+    mode: CertifiedRewriteMode,
+    config: SaturationConfig,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<CertifiedPolicyEvaluation, PolicyEvalRefusal> {
+    let mut rule_audits = Vec::new();
+    let mut any_fallback_triggered = false;
+
+    for rule in snapshot.policy().rules() {
+        let Some(expr) = PolicyQueryExpr::from_compiled_predicate(rule.predicate()) else {
+            continue;
+        };
+        match optimize_and_certify(&expr, mode, config, is_cancelled) {
+            Ok(outcome) => {
+                let verified_ok = verify_rewrite_certificate(
+                    &outcome.orig_ast,
+                    &outcome.opt_ast,
+                    &outcome.certificate,
+                )
+                .is_ok();
+                if outcome.certificate.fallback_triggered || !verified_ok {
+                    any_fallback_triggered = true;
+                }
+                rule_audits.push(CertifiedRuleAudit {
+                    rule_id: rule.id(),
+                    certificate: outcome.certificate,
+                });
+            }
+            Err(_) => {
+                any_fallback_triggered = true;
+            }
+        }
+    }
+
+    let evaluation = evaluate(snapshot, input)?;
+    Ok(CertifiedPolicyEvaluation {
+        evaluation,
+        mode,
+        rule_audits,
+        any_fallback_triggered,
+    })
 }
 
 /// Decides an input root against a policy snapshot.

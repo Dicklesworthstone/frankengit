@@ -62,16 +62,16 @@ use fgit_forge::event::workflow_check::{WorkflowCheckConclusion, WorkflowCheckId
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, parse_annotated_tag, parse_commit, parse_tree,
 };
-pub use fgit_graph::{
-    GraphLimits, JoinBudgets, JoinEngineMode, JoinTelemetryReceipt, LeapfrogRefusal,
-    ProvenancePolynomial, ProvenanceWitnessId, TriePredicateFilter,
-};
 use fgit_graph::{
     AllowAllPredicate, AnnotatedRow, BuilderProfileId, ComplexityTerm, ConjunctiveQuery,
     GraphAlgorithm, GraphAuthorityClass, GraphBuilder, GraphDecision, GraphDecisionWitness,
     GraphEdge, GraphGenerationBody, GraphGenerationId, GraphNodeId, GraphRefusal, GraphSchemaId,
     GraphSnapshot, GraphSourceStamp, GraphViewId, GraphViewPolicy, HitsConfig, PageRankConfig,
     QueryRelation, RationalScore, execute_conjunctive_join,
+};
+pub use fgit_graph::{
+    GraphLimits, JoinBudgets, JoinEngineMode, JoinTelemetryReceipt, LeapfrogRefusal,
+    ProvenancePolynomial, ProvenanceWitnessId, TriePredicateFilter,
 };
 use fgit_object_fabric::fabric::ManifestLimits;
 use fgit_raptorq::{MAX_PROTECTED_WIRE_BYTES, ProtectedMicrosegment};
@@ -395,6 +395,9 @@ pub struct GraphViewRequest {
     /// Pre-allocation seek, output-tuple, and wall-ms budgets for `GRAPH-007`
     /// cyclic coordination joins (`frankengit-ltnen`).
     pub join_budgets: JoinBudgets,
+    /// Rollback switch controlling bounded e-graph certified policy rewriting
+    /// on `GRAPH-007` pre-traversal/residual predicates (`frankengit-po3tr`).
+    pub certified_rewrites: fgit_policy::CertifiedRewriteMode,
 }
 
 impl GraphViewRequest {
@@ -415,6 +418,7 @@ impl GraphViewRequest {
             agent_journal_dirs: Vec::new(),
             join_engine: JoinEngineMode::Leapfrog,
             join_budgets: JoinBudgets::default_budgets(),
+            certified_rewrites: fgit_policy::CertifiedRewriteMode::Enabled,
         }
     }
 
@@ -439,6 +443,15 @@ impl GraphViewRequest {
     #[must_use]
     pub const fn with_join_budgets(mut self, join_budgets: JoinBudgets) -> Self {
         self.join_budgets = join_budgets;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_certified_rewrites(
+        mut self,
+        certified_rewrites: fgit_policy::CertifiedRewriteMode,
+    ) -> Self {
+        self.certified_rewrites = certified_rewrites;
         self
     }
 
@@ -2060,6 +2073,31 @@ impl OneNode {
                 .collect()
         };
 
+        let min_epoch_guard = fgit_policy::PolicyQueryExpr::And(vec![
+            fgit_policy::PolicyQueryExpr::FilterPushdown {
+                relation: "graph_007".to_owned(),
+                predicate: Box::new(fgit_policy::PolicyQueryExpr::EpochAtLeast(head_generation)),
+            },
+            fgit_policy::PolicyQueryExpr::FilterPushdown {
+                relation: "graph_007".to_owned(),
+                predicate: Box::new(fgit_policy::PolicyQueryExpr::EpochAtLeast(1)),
+            },
+        ]);
+        let certified_epoch_filter =
+            crate::policy_bridge::CertifiedLeapfrogFilter::from_policy_expr(
+                &min_epoch_guard,
+                query.certified_rewrites,
+                fgit_policy::SaturationConfig::default(),
+                &cancelled,
+                |_values, prov| fgit_policy::PolicyEvalEnv {
+                    auth_epoch: prov.effective_min_auth_epoch(),
+                    ..fgit_policy::PolicyEvalEnv::default()
+                },
+            )
+            .map_err(|_| {
+                GraphViewRefusal::InvalidRequest("certified GRAPH-007 epoch guard invalid")
+            })?;
+
         let coordination_joins = evaluate_graph_007_coordination_joins(
             &nodes,
             &edges,
@@ -2067,7 +2105,7 @@ impl OneNode {
             snapshot.generation_id(),
             query.join_engine,
             query.join_budgets,
-            &AllowAllPredicate,
+            &certified_epoch_filter,
             &cancelled,
         )?;
 
@@ -3592,7 +3630,11 @@ pub fn evaluate_graph_007_coordination_joins(
     let gen_tag = graph_generation_tag_u64(generation_id);
     let node_by_u32: BTreeMap<u32, (&str, &str)> = nodes
         .iter()
-        .filter_map(|n| u32::try_from(n.id.get()).ok().map(|id| (id, (n.kind.as_str(), n.label.as_str()))))
+        .filter_map(|n| {
+            u32::try_from(n.id.get())
+                .ok()
+                .map(|id| (id, (n.kind.as_str(), n.label.as_str())))
+        })
         .collect();
 
     let mut all_edges_rows: Vec<AnnotatedRow> = Vec::with_capacity(edges.len());

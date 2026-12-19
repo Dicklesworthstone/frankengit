@@ -376,6 +376,7 @@ pub use graph_views::{
 };
 pub mod notification_delivery;
 pub mod org_impact;
+pub mod policy_bridge;
 mod verified_reads;
 pub mod webhook;
 
