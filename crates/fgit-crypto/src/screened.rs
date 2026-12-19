@@ -8,13 +8,19 @@
 //! detector reports the message clean; screening adds evidence, it never
 //! changes the visible identity.
 
-use fgit_types::native::GitOidSha1;
+use core::fmt;
+
+use fgit_types::native::{
+    GitHashAlgorithm as GitObjectFormat, GitOid as AnyGitOid, GitOidSha1, GitOidSha256,
+};
 
 use crate::defense::{
-    BlockVerdict, CollisionDefenseError, CollisionVerdict, DetectorObserver, Sha1CollisionDetector,
+    BlockVerdict, CollisionDefenseError, CollisionEvidence, CollisionVerdict, DetectorObserver,
+    Sha1CollisionDetector,
 };
-use crate::hashing::Sha1Hasher;
-use crate::native::{GitObjectKind, object_header};
+use crate::hashing::{DigestHasher, Sha1Hasher, Sha256Hasher};
+use crate::native::{GitHashError, GitObjectKind, NativeObjectIdentity, object_header};
+use crate::sha1dc::{Sha1DcHasher, sha1dc_digest};
 
 /// Which SHA-1 identity path a caller is asking for.
 ///
@@ -64,6 +70,222 @@ pub fn screened_sha1_digest(
     detector: &mut dyn Sha1CollisionDetector,
 ) -> Result<[u8; 20], CollisionDefenseError> {
     screened_sha1_over_parts(&[message], detector)
+}
+
+/// Compute a native SHA-1 Git identity using the default clean-room
+/// [`Sha1DcHasher`] in [`crate::Sha1DcMode::StrictFailClosed`] mode.
+pub fn screened_sha1_git_oid_default(
+    kind: GitObjectKind,
+    content: &[u8],
+) -> Result<GitOidSha1, CollisionDefenseError> {
+    let length = u64::try_from(content.len())
+        .expect("a slice length always fits in u64 on supported targets");
+    let header = object_header(kind, length);
+    let mut hasher = Sha1DcHasher::strict();
+    hasher.update(&header)?;
+    hasher.update(content)?;
+    hasher.finish().map(GitOidSha1::from_bytes)
+}
+
+/// Compute a screened SHA-1 digest over a raw message using the default
+/// clean-room [`Sha1DcHasher`].
+pub fn screened_sha1_digest_default(message: &[u8]) -> Result<[u8; 20], CollisionDefenseError> {
+    sha1dc_digest(message)
+}
+
+/// Compute a native Git object identity for a runtime object format, screening
+/// SHA-1 through the default clean-room [`Sha1DcHasher`] and bypassing
+/// collision detection entirely for SHA-256.
+pub fn screened_git_object_id(
+    format: GitObjectFormat,
+    kind: GitObjectKind,
+    content: &[u8],
+) -> Result<AnyGitOid, CollisionDefenseError> {
+    match format {
+        GitObjectFormat::Sha1 => screened_sha1_git_oid_default(kind, content).map(AnyGitOid::Sha1),
+        GitObjectFormat::Sha256 => Ok(GitOidSha256::of_object(kind, content).erase()),
+    }
+}
+
+/// Compute a native Git object identity for a runtime object format using an
+/// explicit SHA-1 collision detector. SHA-256 bypasses the detector completely.
+pub fn screened_git_object_id_with_detector(
+    format: GitObjectFormat,
+    kind: GitObjectKind,
+    content: &[u8],
+    detector: &mut dyn Sha1CollisionDetector,
+) -> Result<AnyGitOid, CollisionDefenseError> {
+    match format {
+        GitObjectFormat::Sha1 => screened_sha1_git_oid(kind, content, detector).map(AnyGitOid::Sha1),
+        GitObjectFormat::Sha256 => Ok(GitOidSha256::of_object(kind, content).erase()),
+    }
+}
+
+/// Output of read-only forensic Git object identity inspection.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ForensicGitObjectId {
+    /// Exact native Git object identity.
+    pub oid: AnyGitOid,
+    /// Confirmed SHA-1 collision witness, if any (`None` for clean SHA-1 and
+    /// always `None` for SHA-256).
+    pub collision: Option<CollisionEvidence>,
+}
+
+/// Compute a native Git object identity in read-only forensic mode without
+/// failing closed on collision evidence. Never use this result to admit refs.
+#[must_use]
+pub fn screened_git_object_id_forensic(
+    format: GitObjectFormat,
+    kind: GitObjectKind,
+    content: &[u8],
+) -> ForensicGitObjectId {
+    match format {
+        GitObjectFormat::Sha1 => {
+            let length = u64::try_from(content.len())
+                .expect("a slice length always fits in u64 on supported targets");
+            let header = object_header(kind, length);
+            let mut hasher = Sha1DcHasher::forensic();
+            let _ = hasher.update(&header);
+            let _ = hasher.update(content);
+            let result = hasher.finish_forensic();
+            ForensicGitObjectId {
+                oid: GitOidSha1::from_bytes(result.digest).erase(),
+                collision: result.collision,
+            }
+        }
+        GitObjectFormat::Sha256 => ForensicGitObjectId {
+            oid: GitOidSha256::of_object(kind, content).erase(),
+            collision: None,
+        },
+    }
+}
+
+/// Refusal produced while streaming a screened framed Git object.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ScreenedGitHashError {
+    /// Declared object-length framing error.
+    Framing(GitHashError),
+    /// SHA-1 collision-defense refusal.
+    Collision(CollisionDefenseError),
+}
+
+impl fmt::Display for ScreenedGitHashError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Framing(error) => write!(formatter, "{error}"),
+            Self::Collision(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ScreenedGitHashError {}
+
+impl From<GitHashError> for ScreenedGitHashError {
+    fn from(value: GitHashError) -> Self {
+        Self::Framing(value)
+    }
+}
+
+impl From<CollisionDefenseError> for ScreenedGitHashError {
+    fn from(value: CollisionDefenseError) -> Self {
+        Self::Collision(value)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ScreenedBackend {
+    Sha1(Sha1DcHasher),
+    Sha256(Sha256Hasher),
+}
+
+/// Streaming native identity hasher for one framed Git object that screens
+/// SHA-1 through [`Sha1DcHasher`] and bypasses collision detection for SHA-256.
+#[derive(Clone, Debug)]
+pub struct ScreenedGitObjectHasher {
+    backend: ScreenedBackend,
+    declared: u64,
+    received: u64,
+}
+
+impl ScreenedGitObjectHasher {
+    /// Begin streaming an object of `kind` and `declared_len` in `format`.
+    #[must_use]
+    pub fn new(format: GitObjectFormat, kind: GitObjectKind, declared_len: u64) -> Self {
+        let header = object_header(kind, declared_len);
+        let backend = match format {
+            GitObjectFormat::Sha1 => {
+                let mut hasher = Sha1DcHasher::strict();
+                // The Git header is at most 28 bytes (< 64-byte block), so it
+                // buffers without compressing or triggering collision checks.
+                let _ = hasher.update(&header);
+                ScreenedBackend::Sha1(hasher)
+            }
+            GitObjectFormat::Sha256 => {
+                let mut hasher = Sha256Hasher::new();
+                hasher.update(&header);
+                ScreenedBackend::Sha256(hasher)
+            }
+        };
+        Self {
+            backend,
+            declared: declared_len,
+            received: 0,
+        }
+    }
+
+    /// Content bytes absorbed so far.
+    #[must_use]
+    pub const fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Content bytes declared in the Git object header.
+    #[must_use]
+    pub const fn declared(&self) -> u64 {
+        self.declared
+    }
+
+    /// Absorb the next content chunk, refusing length overruns and SHA-1
+    /// collision attacks fail-closed.
+    pub fn update(&mut self, chunk: &[u8]) -> Result<(), ScreenedGitHashError> {
+        let chunk_len = u64::try_from(chunk.len())
+            .expect("a slice length always fits in u64 on supported targets");
+        let total = self.received.saturating_add(chunk_len);
+        if total > self.declared {
+            return Err(ScreenedGitHashError::Framing(
+                GitHashError::DeclaredLengthOverrun {
+                    declared: self.declared,
+                    received: total,
+                },
+            ));
+        }
+        match &mut self.backend {
+            ScreenedBackend::Sha1(hasher) => hasher.update(chunk)?,
+            ScreenedBackend::Sha256(hasher) => hasher.update(chunk),
+        }
+        self.received = total;
+        Ok(())
+    }
+
+    /// Finish the framed object, refusing length shortfalls and SHA-1
+    /// collision attacks fail-closed.
+    pub fn finish(self) -> Result<AnyGitOid, ScreenedGitHashError> {
+        if self.received != self.declared {
+            return Err(ScreenedGitHashError::Framing(
+                GitHashError::DeclaredLengthShortfall {
+                    declared: self.declared,
+                    received: self.received,
+                },
+            ));
+        }
+        match self.backend {
+            ScreenedBackend::Sha1(hasher) => {
+                let digest = hasher.finish()?;
+                Ok(GitOidSha1::from_bytes(digest).erase())
+            }
+            ScreenedBackend::Sha256(hasher) => Ok(GitOidSha256::from_bytes(hasher.finish()).erase()),
+        }
+    }
 }
 
 fn screened_sha1_over_parts(

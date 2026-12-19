@@ -502,6 +502,39 @@ impl IdentifiedGitObject {
         }
     }
 
+    /// Hash `body` as a `kind` object in `format`, screening SHA-1 through the
+    /// default clean-room collision detector and bypassing screening for
+    /// SHA-256.
+    pub fn identify_screened(
+        format: GitObjectFormat,
+        kind: GitObjectKind,
+        body: Vec<u8>,
+    ) -> Result<Self, crate::defense::CollisionDefenseError> {
+        let identity = crate::screened::screened_git_object_id(format, kind, &body)?;
+        Ok(Self {
+            identity,
+            kind,
+            body,
+        })
+    }
+
+    /// Hash `body` as a `kind` object in `format` with an explicit SHA-1
+    /// collision detector. SHA-256 bypasses the detector completely.
+    pub fn identify_with_detector(
+        format: GitObjectFormat,
+        kind: GitObjectKind,
+        body: Vec<u8>,
+        detector: &mut dyn crate::defense::Sha1CollisionDetector,
+    ) -> Result<Self, crate::defense::CollisionDefenseError> {
+        let identity =
+            crate::screened::screened_git_object_id_with_detector(format, kind, &body, detector)?;
+        Ok(Self {
+            identity,
+            kind,
+            body,
+        })
+    }
+
     /// The native identity of [`Self::body`].
     #[must_use]
     pub const fn identity(&self) -> AnyGitOid {

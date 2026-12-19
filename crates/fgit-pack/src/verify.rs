@@ -1,4 +1,7 @@
-use fgit_crypto::{DigestHasher, Sha1Hasher, Sha256Hasher};
+use fgit_crypto::{
+    CollisionDefenseError, CollisionEvidence, DigestHasher, Sha1CollisionDetector, Sha1DcHasher,
+    Sha256Hasher,
+};
 use fgit_git_object::{AcceptanceProfile, ObjectError, ObjectType, ParseLimits, ParsedObject};
 
 use crate::{
@@ -6,28 +9,46 @@ use crate::{
     PackTrailerVerifier, QuarantinedEntry, checkpoint,
 };
 
+pub const fn map_collision_defense_to_pack(error: CollisionDefenseError) -> PackError {
+    let evidence = match error {
+        CollisionDefenseError::Suspected(evidence) => evidence,
+        CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+            block_index: 0,
+            disturbance_vector: None,
+            detail: "SHA-1 collision detector unavailable",
+        },
+    };
+    PackError::ObjectParse(ObjectError::CollisionAttackDetected(evidence))
+}
+
 #[derive(Clone)]
 pub enum NativeHasher {
-    Sha1(Sha1Hasher),
+    Sha1(Sha1DcHasher),
     Sha256(Sha256Hasher),
 }
 impl NativeHasher {
     pub const fn new(format: ObjectFormat) -> Self {
         match format {
-            ObjectFormat::Sha1 => Self::Sha1(Sha1Hasher::new()),
+            ObjectFormat::Sha1 => Self::Sha1(Sha1DcHasher::strict()),
             ObjectFormat::Sha256 => Self::Sha256(Sha256Hasher::new()),
         }
     }
-    pub fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) -> Result<(), PackError> {
         match self {
-            Self::Sha1(h) => h.update(bytes),
-            Self::Sha256(h) => h.update(bytes),
+            Self::Sha1(h) => h.update(bytes).map_err(map_collision_defense_to_pack),
+            Self::Sha256(h) => {
+                h.update(bytes);
+                Ok(())
+            }
         }
     }
-    pub fn finish(self) -> ObjectId {
+    pub fn finish(self) -> Result<ObjectId, PackError> {
         match self {
-            Self::Sha1(h) => fgit_types::native::GitOidSha1::from_bytes(h.finish()).into(),
-            Self::Sha256(h) => fgit_types::native::GitOidSha256::from_bytes(h.finish()).into(),
+            Self::Sha1(h) => h
+                .finish()
+                .map(|digest| fgit_types::native::GitOidSha1::from_bytes(digest).into())
+                .map_err(map_collision_defense_to_pack),
+            Self::Sha256(h) => Ok(fgit_types::native::GitOidSha256::from_bytes(h.finish()).into()),
         }
     }
 }
@@ -52,10 +73,10 @@ impl PackTrailerVerifier for NativeChecksumVerifier {
         let mut hash = NativeHasher::new(format);
         for chunk in body.chunks(crate::STREAM_PACK_CHUNK_BYTES) {
             checkpoint(deadline)?;
-            hash.update(chunk);
+            hash.update(chunk)?;
         }
         checkpoint(deadline)?;
-        Ok(hash.finish().as_bytes() == trailer)
+        Ok(hash.finish()?.as_bytes() == trailer)
     }
 }
 
@@ -67,7 +88,9 @@ impl IdxChecksumVerifier for NativeChecksumVerifier {
 
 fn digest_matches(body: &[u8], trailer: &[u8], format: ObjectFormat) -> bool {
     match format {
-        ObjectFormat::Sha1 => fgit_crypto::sha1_digest(body).as_slice() == trailer,
+        ObjectFormat::Sha1 => fgit_crypto::sha1dc_digest(body)
+            .map(|digest| digest.as_slice() == trailer)
+            .unwrap_or(false),
         ObjectFormat::Sha256 => fgit_crypto::sha256_digest(body).as_slice() == trailer,
     }
 }
@@ -86,6 +109,8 @@ pub const fn object_type_from_base_entry(kind: EntryKind) -> Result<ObjectType, 
 }
 
 /// Parses and authenticates a native Git object before returning it.
+/// SHA-1 objects are screened through the default clean-room `sha1dc`
+/// collision detector; SHA-256 objects bypass collision detection entirely.
 ///
 /// A caller resolving a delta supplies its inherited base type; this function
 /// never guesses it from delta bytes.
@@ -99,10 +124,52 @@ pub fn verify_native_object(
 ) -> Result<ParsedObject, PackError> {
     authenticate(format, expected_oid, || {
         let parsed = fgit_git_object::parse_object_body(object_type, content, profile, limits)?;
-        Ok((
-            fgit_crypto::git_object_id(format, object_type, content),
-            parsed,
-        ))
+        let oid = fgit_crypto::screened_git_object_id(format, object_type, content).map_err(
+            |err| match err {
+                CollisionDefenseError::Suspected(ev) => ObjectError::CollisionAttackDetected(ev),
+                CollisionDefenseError::DetectorUnavailable => {
+                    ObjectError::CollisionAttackDetected(CollisionEvidence {
+                        block_index: 0,
+                        disturbance_vector: None,
+                        detail: "SHA-1 collision detector unavailable",
+                    })
+                }
+            },
+        )?;
+        Ok((oid, parsed))
+    })
+}
+
+/// Parses and authenticates a native Git object with an explicit SHA-1
+/// collision detector. SHA-256 bypasses the detector completely.
+pub fn verify_native_object_with_detector(
+    format: ObjectFormat,
+    object_type: ObjectType,
+    content: &[u8],
+    expected_oid: &ObjectId,
+    profile: AcceptanceProfile,
+    limits: &ParseLimits,
+    detector: &mut dyn Sha1CollisionDetector,
+) -> Result<ParsedObject, PackError> {
+    authenticate(format, expected_oid, || {
+        let parsed = fgit_git_object::parse_object_body(object_type, content, profile, limits)?;
+        let oid = fgit_crypto::screened_git_object_id_with_detector(
+            format,
+            object_type,
+            content,
+            detector,
+        )
+        .map_err(|err| match err {
+            CollisionDefenseError::Suspected(ev) => ObjectError::CollisionAttackDetected(ev),
+            CollisionDefenseError::DetectorUnavailable => {
+                ObjectError::CollisionAttackDetected(CollisionEvidence {
+                    block_index: 0,
+                    disturbance_vector: None,
+                    detail: "SHA-1 collision detector unavailable",
+                })
+            }
+        })?;
+        Ok((oid, parsed))
     })
 }
 
@@ -119,6 +186,29 @@ pub fn verify_native_object_structure(
 ) -> Result<Option<ParsedObject>, PackError> {
     authenticate(format, expected_oid, || {
         fgit_git_object::identify_object_body(format, object_type, content, profile, limits)
+    })
+}
+
+/// Verify native format, structure and identity while borrowing the payload,
+/// screening SHA-1 through an explicit collision detector.
+pub fn verify_native_object_structure_with_detector(
+    format: ObjectFormat,
+    object_type: ObjectType,
+    content: &[u8],
+    expected_oid: &ObjectId,
+    profile: AcceptanceProfile,
+    limits: &ParseLimits,
+    detector: &mut dyn Sha1CollisionDetector,
+) -> Result<Option<ParsedObject>, PackError> {
+    authenticate(format, expected_oid, || {
+        fgit_git_object::identify_object_body_with_detector(
+            format,
+            object_type,
+            content,
+            profile,
+            limits,
+            detector,
+        )
     })
 }
 

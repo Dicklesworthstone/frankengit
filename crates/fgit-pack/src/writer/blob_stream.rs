@@ -1,11 +1,13 @@
 //! Bounded, tentative blob input for the versioned streaming pack profiles.
 
+#[cfg(test)]
+use super::ObjectFormat;
 use super::{
-    CanonicalPackObject, Deadline, DeflateReceipt, ENCODER_INPUT_CHUNK_BYTES, ObjectFormat,
-    ObjectId, ObjectType, PackArtifactSink, PackEntryEncoder, PackError, PackOrderKey,
-    PackWriteError, PackWriteProfile, StreamingEmitter, checkpoint, encode_entry_header, fmt,
+    CanonicalPackObject, Deadline, DeflateReceipt, ENCODER_INPUT_CHUNK_BYTES, ObjectId, ObjectType,
+    PackArtifactSink, PackEntryEncoder, PackError, PackOrderKey, PackWriteError, PackWriteProfile,
+    StreamingEmitter, checkpoint, encode_entry_header, fmt,
 };
-use fgit_crypto::{GitObjectHasher, NativeObjectIdentity, Sha1, Sha256};
+use fgit_crypto::{ScreenedGitHashError, ScreenedGitObjectHasher};
 
 /// A synchronous bounded read into caller-owned storage. Returning zero means
 /// exact EOF, including successful completion of any source-side commitment
@@ -144,9 +146,8 @@ impl fmt::Debug for CanonicalBlobStream<'_> {
     }
 }
 
-enum NativeBlobHash {
-    Sha1(GitObjectHasher<Sha1>),
-    Sha256(GitObjectHasher<Sha256>),
+struct NativeBlobHash {
+    inner: ScreenedGitObjectHasher,
 }
 
 impl NativeBlobHash {
@@ -154,26 +155,27 @@ impl NativeBlobHash {
         let length = u64::try_from(length).map_err(|_| PackError::IntegerOverflow {
             context: "streamed blob length",
         })?;
-        Ok(match id.algorithm() {
-            ObjectFormat::Sha1 => Self::Sha1(GitObjectHasher::new(ObjectType::Blob, length)),
-            ObjectFormat::Sha256 => Self::Sha256(GitObjectHasher::new(ObjectType::Blob, length)),
+        Ok(Self {
+            inner: ScreenedGitObjectHasher::new(id.algorithm(), ObjectType::Blob, length),
         })
     }
 
     fn update(&mut self, bytes: &[u8]) -> Result<(), PackWriteError> {
-        match self {
-            Self::Sha1(hash) => hash.update(bytes),
-            Self::Sha256(hash) => hash.update(bytes),
-        }
-        .map_err(|_| PackError::NativeObjectIdMismatch.into())
+        self.inner.update(bytes).map_err(|error| match error {
+            ScreenedGitHashError::Collision(collision) => {
+                crate::verify::map_collision_defense_to_pack(collision).into()
+            }
+            ScreenedGitHashError::Framing(_) => PackError::NativeObjectIdMismatch.into(),
+        })
     }
 
     fn finish(self) -> Result<ObjectId, PackWriteError> {
-        match self {
-            Self::Sha1(hash) => hash.finish().map(|id| id.erase()),
-            Self::Sha256(hash) => hash.finish().map(|id| id.erase()),
-        }
-        .map_err(|_| PackError::NativeObjectIdMismatch.into())
+        self.inner.finish().map_err(|error| match error {
+            ScreenedGitHashError::Collision(collision) => {
+                crate::verify::map_collision_defense_to_pack(collision).into()
+            }
+            ScreenedGitHashError::Framing(_) => PackError::NativeObjectIdMismatch.into(),
+        })
     }
 }
 

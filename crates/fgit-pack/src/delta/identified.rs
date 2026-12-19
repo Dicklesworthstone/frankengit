@@ -5,13 +5,14 @@
 //! resolver can discover REF chains without rebuilding its indexes or dropping
 //! its bounded byte cache after each pass.
 
-use fgit_crypto::IdentifiedGitObject;
+use fgit_crypto::{IdentifiedGitObject, Sha1CollisionDetector};
 
 use super::{
     Accounting, CacheSpill, CachedResolver, Deadline, ExternalBaseLookup, HashMap, ObjectId,
     PackError, PackObject, ResolutionBudget, TypedResolution, checkpoint,
 };
 use crate::ObjectFormat;
+use crate::verify::map_collision_defense_to_pack;
 
 /// Metadata only: one native ID and borrowed input entry per discovered
 /// offset, bounded by the selected pack's already-validated entry count.
@@ -69,7 +70,8 @@ where
 
         let (kind, body) = self.resolve_offset_typed_with_budget(offset, budget, deadline)?;
         checkpoint(deadline)?;
-        let identified = IdentifiedGitObject::identify(format, kind, body);
+        let identified = IdentifiedGitObject::identify_screened(format, kind, body)
+            .map_err(map_collision_defense_to_pack)?;
         checkpoint(deadline)?;
         let id = identified.identity();
         budget.accounting.add_work(1, self.scalar.limits)?;
@@ -119,6 +121,82 @@ where
         Ok(identified)
     }
 
+    /// Resolves and natively identifies one entry using an explicit SHA-1
+    /// collision detector (SHA-256 bypasses the detector completely).
+    pub fn resolve_offset_identified_with_detector(
+        &mut self,
+        offset: u64,
+        format: ObjectFormat,
+        budget: &mut ResolutionBudget,
+        deadline: &mut impl Deadline,
+        detector: &mut dyn Sha1CollisionDetector,
+    ) -> Result<IdentifiedGitObject, PackError> {
+        checkpoint(deadline)?;
+        if let Some(discovered) = &self.discovered {
+            if discovered.format != format {
+                return Err(PackError::ObjectFormatMismatch {
+                    expected: discovered.format,
+                    actual: format,
+                });
+            }
+        } else {
+            self.discovered = Some(DiscoveredIdentities {
+                format,
+                by_id: HashMap::new(),
+                by_offset: HashMap::new(),
+            });
+        }
+
+        let (kind, body) = self.resolve_offset_typed_with_budget(offset, budget, deadline)?;
+        checkpoint(deadline)?;
+        let identified = IdentifiedGitObject::identify_with_detector(format, kind, body, detector)
+            .map_err(map_collision_defense_to_pack)?;
+        checkpoint(deadline)?;
+        let id = identified.identity();
+        budget.accounting.add_work(1, self.scalar.limits)?;
+        if self
+            .discovered
+            .as_ref()
+            .and_then(|index| index.by_offset.get(&offset))
+            .is_some_and(|previous| *previous != id)
+        {
+            return Err(PackError::NativeObjectIdMismatch);
+        }
+        let object = self
+            .scalar
+            .find_by_offset(offset, &mut budget.accounting, deadline)?
+            .ok_or(PackError::MissingDeltaBase)?;
+        if object.id().is_some_and(|claimed| *claimed != id) {
+            return Err(PackError::NativeObjectIdMismatch);
+        }
+        if let Some(previous) = self.find_typed_by_id(&id, &mut budget.accounting, deadline)?
+            && previous.offset() != offset
+        {
+            return Err(PackError::DuplicateObjectId);
+        }
+
+        budget.accounting.add_work(1, self.scalar.limits)?;
+        let discovered = self
+            .discovered
+            .as_mut()
+            .ok_or(PackError::MissingDeltaBase)?;
+        if !discovered.by_id.contains_key(&id) {
+            budget.accounting.add_work(2, self.scalar.limits)?;
+            discovered
+                .by_id
+                .try_reserve(1)
+                .map_err(|_| PackError::AllocationFailed { requested: 1 })?;
+            discovered
+                .by_offset
+                .try_reserve(1)
+                .map_err(|_| PackError::AllocationFailed { requested: 1 })?;
+            checkpoint(deadline)?;
+            discovered.by_id.insert(id, object);
+            discovered.by_offset.insert(offset, id);
+        }
+        Ok(identified)
+    }
+
     /// A learned ID selects an immutable input entry, not authoritative bytes.
     /// Recheck its current typed reconstruction before it can root a delta;
     /// in particular, damaged caller-owned spill bytes cannot inherit the ID.
@@ -138,8 +216,12 @@ where
             return Ok(());
         }
         checkpoint(deadline)?;
-        let actual =
-            fgit_crypto::git_object_id(discovered.format, resolved.object_type, &resolved.bytes);
+        let actual = fgit_crypto::screened_git_object_id(
+            discovered.format,
+            resolved.object_type,
+            &resolved.bytes,
+        )
+        .map_err(map_collision_defense_to_pack)?;
         checkpoint(deadline)?;
         if actual != *id {
             return Err(PackError::NativeObjectIdMismatch);

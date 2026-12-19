@@ -3,7 +3,9 @@
 //! This produces bytes, never a ref update, staging receipt or authorization.
 
 use crate::{Deadline, ObjectId, PackError, PackLimits, apply_delta};
-use fgit_crypto::{GitObjectKind, git_object_id};
+#[cfg(test)]
+use fgit_crypto::git_object_id;
+use fgit_crypto::{GitObjectKind, screened_git_object_id};
 use fgit_deflate::{CancellationProbe, InflateLimits, InflateRefusal, Inflater};
 
 mod batch;
@@ -324,7 +326,7 @@ fn decode(
         return Err(BinaryPatchError::Invalid("object identities"));
     }
     if old.map_or(!base.is_empty(), |id| {
-        git_object_id(format, GitObjectKind::Blob, base) != id
+        screened_git_object_id(format, GitObjectKind::Blob, base) != Ok(id)
     }) {
         return Err(BinaryPatchError::SourceMismatch);
     }
@@ -341,7 +343,7 @@ fn decode(
     }
     let result = block(&mut input, base, limits, deadline)?;
     if new.map_or(!result.is_empty(), |id| {
-        git_object_id(format, GitObjectKind::Blob, &result) != id
+        screened_git_object_id(format, GitObjectKind::Blob, &result) != Ok(id)
     }) {
         return Err(BinaryPatchError::TargetMismatch);
     }

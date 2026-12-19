@@ -1,21 +1,15 @@
 //! SHA-1 collision-defense hook point (plan section 11.6).
 //!
-//! `FrankenGit` must be able to compute a native SHA-1 Git identity through a
-//! collision-detecting profile and fail closed on suspicious evidence. The
-//! detector contract here is deliberately shaped around what a real
-//! disturbance-vector / unavoidable-bit-condition check consumes: for every
-//! 64-byte compression block it receives the chaining value entering the
-//! block and the complete 80-word expanded message schedule. A production
-//! `sha1dc`-class detector can therefore be installed behind this trait
-//! without changing a single caller.
+//! `FrankenGit` computes native SHA-1 Git identities through a
+//! collision-detecting profile and fails closed on suspicious evidence. The
+//! detector contract here receives the chaining value entering every 64-byte
+//! compression block and its expanded 80-word message schedule.
 //!
-//! Wave-1 status, stated plainly: **no detector ships**. There is no default
-//! implementation and no silently-clean fallback, because a detector that
-//! always answers "clean" would be collision defense in name only. A caller
-//! that needs section 11.6 screening either supplies a detector or receives
-//! [`CollisionDefenseError::DetectorUnavailable`]. Selecting a real
-//! collision-detecting SHA-1 is a dependency-registry decision that will be
-//! recorded in `registries/dependency_policy.tsv` when it is made.
+//! The default clean-room pure-Rust detector ships in [`crate::sha1dc`]
+//! ([`crate::Sha1DcDetector`] and [`crate::Sha1DcHasher`]). Callers that
+//! explicitly pass [`crate::Sha1IdentityProfile::Unscreened`] still fail
+//! closed with [`CollisionDefenseError::DetectorUnavailable`] rather than
+//! silently treating an unscreened identity as screened.
 
 use core::fmt;
 

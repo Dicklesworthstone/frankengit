@@ -343,7 +343,7 @@ where
         .map_err(StreamPackError::Sink)?;
     }
     checkpoint(deadline)?;
-    let expected = input.native.clone().finish();
+    let expected = input.native.clone().finish()?;
     let mut trailer = [0_u8; 32];
     let width = format.digest_len();
     input.exact(&mut trailer[..width], "pack trailer", false, deadline)?;
@@ -555,7 +555,7 @@ impl<'a, R: BufRead + ?Sized> Input<'a, R> {
             context: "stream buffer",
         })?;
         if body {
-            self.native.update(bytes);
+            self.native.update(bytes)?;
         }
         self.sha256.update(bytes);
         if let Some(crc) = &mut self.crc {

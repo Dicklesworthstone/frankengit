@@ -9,7 +9,11 @@
 
 use crate::{Deadline, ObjectFormat, ObjectId, PackError, checkpoint};
 use core::fmt::{self, Display, Formatter};
-use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
+use fgit_git_object::ObjectError;
+use fgit_crypto::{
+    CollisionDefenseError, CollisionEvidence, GitObjectKind, screened_git_object_id, sha1_digest,
+    sha256_digest,
+};
 use fgit_git_object::{AcceptanceProfile, HeaderField, ParseLimits, parse_commit};
 use fgit_types::{RepositoryCommitId, RepositoryId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -299,7 +303,18 @@ impl CommitGraphV1 {
                     object: input.commit_oid,
                 });
             }
-            let actual = git_object_id(format, GitObjectKind::Commit, &input.body);
+            let actual = screened_git_object_id(format, GitObjectKind::Commit, &input.body)
+                .map_err(|err| {
+                    let evidence = match err {
+                        CollisionDefenseError::Suspected(ev) => ev,
+                        CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+                            block_index: 0,
+                            disturbance_vector: None,
+                            detail: "SHA-1 collision detector unavailable",
+                        },
+                    };
+                    CommitGraphRefusal::Object(ObjectError::CollisionAttackDetected(evidence))
+                })?;
             if actual != input.commit_oid {
                 return Err(CommitGraphRefusal::CommitIdentityMismatch {
                     expected: input.commit_oid,

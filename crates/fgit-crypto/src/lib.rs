@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![feature(portable_simd)]
 //! Domain-separated digest registry and typed object identities for
 //! `FrankenGit`.
 //!
@@ -113,6 +114,7 @@ mod registry;
 mod rendezvous;
 mod schemes;
 mod screened;
+mod sha1dc;
 mod signing;
 
 #[cfg(any(test, feature = "test-double"))]
@@ -190,7 +192,14 @@ pub use schemes::{
     XCHACHA20_POLY1305_CODE_POINT, is_allocatable, resolve_aead_scheme, resolve_signature_scheme,
 };
 pub use screened::{
-    Sha1IdentityProfile, screened_sha1_digest, screened_sha1_git_oid, sha1_git_oid_with_profile,
+    ForensicGitObjectId, ScreenedGitHashError, ScreenedGitObjectHasher, Sha1IdentityProfile,
+    screened_git_object_id, screened_git_object_id_forensic, screened_git_object_id_with_detector,
+    screened_sha1_digest, screened_sha1_digest_default, screened_sha1_git_oid,
+    screened_sha1_git_oid_default, sha1_git_oid_with_profile,
+};
+pub use sha1dc::{
+    DISTURBANCE_VECTORS, DV_MASKS, DisturbanceVectorSpec, ForensicSha1Result, Sha1DcDetector,
+    Sha1DcHasher, Sha1DcMode, derive_dv_mask, sha1dc_digest, sha1dc_digest_forensic, ubc_check,
 };
 pub use signing::{
     DetachedSignature, DsseEd25519SigningKey, DsseSignatureError, ENVELOPE_SCHEMA,

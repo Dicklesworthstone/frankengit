@@ -12,8 +12,9 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 pub use fgit_crypto::{
-    GitHashAlgorithm, GitObjectHasher, GitObjectKind as ObjectType, GitOid, NativeObjectIdentity,
-    Sha1, Sha256,
+    CollisionEvidence, GitHashAlgorithm, GitObjectHasher, GitObjectKind as ObjectType, GitOid,
+    NativeObjectIdentity, ScreenedGitObjectHasher, Sha1, Sha1CollisionDetector, Sha1DcDetector,
+    Sha256,
 };
 pub use fgit_deflate::{CancellationProbe, InflateLimits, InflateRefusal, StreamProgress};
 use fgit_types::{GitHashAlgorithm as NativeGitHashAlgorithm, GitOid as AnyGitOid};
@@ -160,6 +161,9 @@ pub enum ObjectError {
     DecoderStateInconsistent,
     /// A bounded allocation could not be reserved without risking a process abort.
     AllocationFailure,
+    /// Cryptanalytic SHA-1 collision evidence was observed while computing the
+    /// native object identity (Plan §11.6).
+    CollisionAttackDetected(CollisionEvidence),
 }
 
 impl Display for ObjectError {
@@ -247,6 +251,9 @@ impl Display for ObjectError {
             }
             Self::AllocationFailure => {
                 formatter.write_str("object parser could not reserve memory")
+            }
+            Self::CollisionAttackDetected(evidence) => {
+                write!(formatter, "SHA-1 collision attack detected: {evidence}")
             }
         }
     }
@@ -525,6 +532,23 @@ pub fn native_object_hasher<A: GitHashAlgorithm>(
     Ok(GitOid::<A>::object_hasher(object_type, declared_size))
 }
 
+/// Starts incremental screened native-object hashing with the already
+/// validated size: SHA-1 objects are screened with the clean-room `sha1dc`
+/// detector, while SHA-256 objects bypass collision detection completely.
+pub fn screened_object_hasher(
+    format: NativeGitHashAlgorithm,
+    object_type: ObjectType,
+    declared_size: usize,
+) -> Result<ScreenedGitObjectHasher, ObjectError> {
+    let declared_size = u64::try_from(declared_size)
+        .map_err(|_| ObjectError::ObjectTooLarge { limit: usize::MAX })?;
+    Ok(ScreenedGitObjectHasher::new(
+        format,
+        object_type,
+        declared_size,
+    ))
+}
+
 /// One parsed tree entry. `object_id` is an opaque native-width byte sequence,
 /// not a `FrankenGit` OID type; conversion is owned by `fgit-crypto`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -711,6 +735,8 @@ pub fn parse_object_body(
 }
 
 /// Derives the native identity of resolved bytes and parses their structure.
+/// SHA-1 objects are screened through the default clean-room `sha1dc`
+/// collision detector; SHA-256 objects bypass collision detection entirely.
 /// A blob has no structural fields, so callers retaining the original body
 /// receive its identity without allocating another copy of the payload.
 pub fn identify_object_body(
@@ -721,10 +747,41 @@ pub fn identify_object_body(
     limits: &ParseLimits,
 ) -> Result<(AnyGitOid, Option<ParsedObject>), ObjectError> {
     let parsed = parse_structure(object_type, body, profile, limits)?;
-    Ok((
-        fgit_crypto::git_object_id(format, object_type, body),
-        parsed,
-    ))
+    let oid = fgit_crypto::screened_git_object_id(format, object_type, body)
+        .map_err(map_collision_defense_error)?;
+    Ok((oid, parsed))
+}
+
+/// Derives the native identity of resolved bytes using an explicit SHA-1
+/// collision detector and parses their structure. SHA-256 bypasses the
+/// detector completely.
+pub fn identify_object_body_with_detector(
+    format: NativeGitHashAlgorithm,
+    object_type: ObjectType,
+    body: &[u8],
+    profile: AcceptanceProfile,
+    limits: &ParseLimits,
+    detector: &mut dyn Sha1CollisionDetector,
+) -> Result<(AnyGitOid, Option<ParsedObject>), ObjectError> {
+    let parsed = parse_structure(object_type, body, profile, limits)?;
+    let oid = fgit_crypto::screened_git_object_id_with_detector(format, object_type, body, detector)
+        .map_err(map_collision_defense_error)?;
+    Ok((oid, parsed))
+}
+
+const fn map_collision_defense_error(error: fgit_crypto::CollisionDefenseError) -> ObjectError {
+    match error {
+        fgit_crypto::CollisionDefenseError::Suspected(evidence) => {
+            ObjectError::CollisionAttackDetected(evidence)
+        }
+        fgit_crypto::CollisionDefenseError::DetectorUnavailable => {
+            ObjectError::CollisionAttackDetected(CollisionEvidence {
+                block_index: 0,
+                disturbance_vector: None,
+                detail: "SHA-1 collision detector unavailable",
+            })
+        }
+    }
 }
 
 fn parse_structure(

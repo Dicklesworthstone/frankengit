@@ -19,7 +19,7 @@ const BLOCK_BYTES: usize = 64;
 /// Offset at which the 64-bit big-endian message length is written.
 const LENGTH_OFFSET: usize = 56;
 
-const SHA1_INITIAL_STATE: [u32; 5] = [
+pub const SHA1_INITIAL_STATE: [u32; 5] = [
     0x6745_2301,
     0xEFCD_AB89,
     0x98BA_DCFE,
@@ -27,7 +27,7 @@ const SHA1_INITIAL_STATE: [u32; 5] = [
     0xC3D2_E1F0,
 ];
 
-const SHA1_ROUND_CONSTANTS: [u32; 4] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6];
+pub const SHA1_ROUND_CONSTANTS: [u32; 4] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6];
 
 const SHA256_INITIAL_STATE: [u32; 8] = [
     0x6A09_E667,
@@ -269,7 +269,8 @@ impl Sha1Hasher {
 
 /// The fully expanded SHA-1 message schedule, which the collision-detector
 /// hook observes.
-fn sha1_schedule(block: &[u8; BLOCK_BYTES]) -> [u32; 80] {
+#[inline]
+pub fn sha1_schedule(block: &[u8; BLOCK_BYTES]) -> [u32; 80] {
     let mut schedule = [0_u32; 80];
     for (word, source) in schedule.iter_mut().zip(block.as_slice().as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*source);

@@ -97,7 +97,8 @@ pub use stream::{
 };
 pub use verify::{
     NativeChecksumVerifier, object_type_from_base_entry, verify_base_entry, verify_native_object,
-    verify_native_object_structure,
+    verify_native_object_structure, verify_native_object_structure_with_detector,
+    verify_native_object_with_detector,
 };
 pub use writer::{
     CanonicalBlobReader, CanonicalBlobStream, CanonicalObjectSource, CanonicalPackObject,
