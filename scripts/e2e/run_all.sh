@@ -894,6 +894,32 @@ ra_validate_log() {
 # Execution
 # =============================================================================
 
+RA_SIGNAL_EXIT=0
+RA_ACTIVE_PID=''
+
+ra_stopping() {
+  [[ $RA_SIGNAL_EXIT -ne 0 || ( -n ${FGE_STOP_FILE:-} && -e $FGE_STOP_FILE ) ]]
+}
+
+# A signal to the runner does not cross setsid. Request termination of
+# the active attempt, allow its EXIT handlers to finish, then let the
+# normal group sweep and FIFO joins finish before writing the receipt.
+ra_interrupt() {
+  trap '' INT TERM
+  RA_SIGNAL_EXIT=$1
+  local pid=$RA_ACTIVE_PID n
+  [[ -n $pid ]] || return 0
+  if [[ $RA_SETSID -eq 0 ]] || ! kill -TERM -- -"$pid" 2>/dev/null; then
+    # The signal can arrive before setsid has established the new group.
+    kill -TERM "$pid" 2>/dev/null || return 0
+  fi
+  for ((n = 0; n < 20; n++)); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
 ra_run_one() {
   local script=$1 rundir=$2 attempt=$3 secs=$4
   local errlog="$rundir/stderr.log" outlog="$rundir/stdout.log"
@@ -954,7 +980,14 @@ ra_run_one() {
     ) &
     wd=$!
   fi
+  RA_ACTIVE_PID=$child
+  if [ "$RA_SIGNAL_EXIT" -ne 0 ]; then ra_interrupt "$RA_SIGNAL_EXIT"; fi
   wait "$child" || rc=$?
+  RA_ACTIVE_PID=''
+  if [ "$RA_SIGNAL_EXIT" -ne 0 ]; then
+    # A trapped signal interrupts Bash's wait before it reaps the child.
+    wait "$child" 2>/dev/null || true
+  fi
   if [ -n "$wd" ]; then
     kill "$wd" 2>/dev/null || true
     wait "$wd" 2>/dev/null || true
@@ -1037,6 +1070,8 @@ FGE__J+="\"$FGE__E\":"
 fge__jarr_str_into "${S_DISCOVERED[@]+"${S_DISCOVERED[@]}"}"
 FGE__J+=','
 fge__jnum discovered_count "${#S_DISCOVERED[@]}"
+trap 'ra_interrupt 130' INT
+trap 'ra_interrupt 143' TERM
 ra_emit suite_begin "$FGE__J"
 
 for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
@@ -1045,7 +1080,7 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
 
   # The release driver owns this stop request. Drain the previous child
   # through the normal watchdog and cleanup path before refusing new work.
-  if [[ -n "${FGE_STOP_FILE:-}" && -e "$FGE_STOP_FILE" ]]; then
+  if ra_stopping; then
     S_NOTRUN+=("$sid")
     FGE__J=''
     fge__jstr script "$f"
@@ -1092,6 +1127,8 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
   declare -a a_errors=() a_dups=()
 
   for ((attempt = 1; attempt <= RA_ATTEMPTS; attempt++)); do
+    # The driver may have requested a stop while the previous attempt ran.
+    if [ "$attempt" -gt 1 ] && ra_stopping; then break; fi
     attempts_run=$attempt
     rundir="$RA_OUT/scripts/$sid/attempt-$attempt"
     last_rundir=$rundir
@@ -1179,6 +1216,10 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
       fi
     fi
 
+    if [ "$RA_SIGNAL_EXIT" -ne 0 ] && [ "$disposition" = ok ]; then
+      disposition=failed
+      detail="runner interrupted during attempt (exit $RA_SIGNAL_EXIT)"
+    fi
     if [ -z "$first_status" ]; then
       first_status=$disposition
       # fge_retry also records the first command attempt inside one
@@ -1300,6 +1341,7 @@ done
 # --- suite terminal ---------------------------------------------------------
 
 suite_status=pass
+if ra_stopping; then suite_status=fail; fi
 [ "${#S_FAILED[@]}" -gt 0 ] && suite_status=fail
 [ "${#S_SKIPPED[@]}" -gt 0 ] && suite_status=fail
 [ "${#S_UNSUPPORTED[@]}" -gt 0 ] && suite_status=fail
@@ -1442,5 +1484,6 @@ fi
 printf 'run_all: kinds (passed/started):%s\n' "${RA_KIND_LINE:- none}" >&2
 printf 'run_all: receipt: %s\n' "$RA_RECEIPT" >&2
 
+[ "$RA_SIGNAL_EXIT" -eq 0 ] || exit "$RA_SIGNAL_EXIT"
 [ "$suite_status" = pass ] || exit 1
 exit 0

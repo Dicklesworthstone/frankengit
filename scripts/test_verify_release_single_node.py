@@ -348,6 +348,58 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             self.assertNotEqual(changed["campaign"]["receipt"], str(receipt))
             self.assertEqual(sha256_file(receipt), rec["campaign"]["receipt_sha256"])
 
+    def test_stop_request_prevents_retry_and_later_suites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            make_passing_suite(paths["suite_a"], "STOP-A", extra_setup=(
+                'touch "$FGE_STOP_FILE"\nfge_fail STOP-REQUEST "draining this attempt"'
+            ))
+            out = root / "run"
+            run = subprocess.run(
+                [paths["run_all"], "--out", out, "--attempts", "2", paths["suite_a"], paths["suite_b"]],
+                cwd=root, env={**os.environ, "FGE_STOP_FILE": str(root / "stop")},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(run.returncode, 1, run.stderr)
+            _, first, second, end = map(json.loads, (out / "receipt.ndjson").read_text().splitlines())
+            self.assertEqual((first["attempts_run"], first["disposition"]), (1, "failed"))
+            self.assertEqual(second["disposition"], "cancelled_before_start")
+            self.assertEqual(end["status"], "fail")
+
+    @unittest.skipUnless(shutil.which("setsid"), "process group assertions require setsid")
+    def test_interrupting_runner_drains_the_active_group_and_writes_a_terminal(self):
+        for sig, seconds in ((signal.SIGINT, 0), (signal.SIGTERM, 30)):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root)
+                make_passing_suite(paths["suite_a"], "INT-A", extra_setup=(
+                    'echo "$$" > leader\ntouch ready\nsleep 5'
+                ))
+                out = root / "run"
+                with subprocess.Popen(
+                    [paths["run_all"], "--out", out, "--timeout", str(seconds), "--attempts", "2",
+                     paths["suite_a"], paths["suite_b"]],
+                    cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, text=True,
+                ) as runner:
+                    for _ in range(250):
+                        if (root / "ready").exists() or runner.poll() is not None:
+                            break
+                        time.sleep(0.04)
+                    self.assertTrue((root / "ready").exists())
+                    leader = int((root / "leader").read_text())
+                    runner.send_signal(sig)
+                    _, err = runner.communicate(timeout=20)
+                self.assertEqual(runner.returncode, 128 + sig, err[-500:])
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(leader, 0)
+                _, first, second, end = map(json.loads, (out / "receipt.ndjson").read_text().splitlines())
+                self.assertEqual(first["attempts_run"], 1)
+                self.assertNotEqual(first["disposition"], "ok")
+                self.assertEqual(second["disposition"], "cancelled_before_start")
+                self.assertEqual((end["kind"], end["status"]), ("suite_terminal", "fail"))
+
     def test_cancelled_driver_retains_first_disposition_and_retry_is_fresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
