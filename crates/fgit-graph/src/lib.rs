@@ -58,3 +58,16 @@ pub use crate::temporal::{
     TemporalOverlayRowKind, TemporalPosition, TemporalProjection, TemporalQueryMode,
     TemporalQueryResult, TemporalRowKind, TemporalValidity,
 };
+/// Pure-Rust `#![forbid(unsafe_code)]` Roaring-Bitmap commit-graph reachability
+/// index, minimal-suffix FST ref/path table, and `O(N/64)` `want \ have`
+/// upload-pack closure solver (`frankengit-yjtl`, `A1`).
+pub use fgit_pack::{
+    BITSET_WORDS, ClosureFallbackReason, ClosureFilter, ClosureMode, ClosureQuery, ClosureResult,
+    ClosureTelemetry, Container, FstRefPathTable, FstRefusal, FstTableBuilder,
+    MAX_BITMAP_BUILD_TIME_MS, MAX_BITMAP_MEMORY_BYTES, MAX_COMMIT_SELECT_COUNT, MAX_FST_BYTES,
+    MAX_FST_KEY_BYTES, MAX_ROARING_BYTES, MemoryObjectGraph, ROARING_ARRAY_MAX_LEN,
+    ReachabilityBitmapIndexV2, ReachabilityBitmapLimits, ReachabilityGraphNode,
+    ReachabilityIndexRefusal, ReachabilityObjectGraph, RoaringBitmap, RoaringRefusal, Run16,
+    bfs_reference_closure, compute_upload_pack_closure, compute_upload_pack_closure_from_file,
+    sorted_oids_sha256_hex,
+};

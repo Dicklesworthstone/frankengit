@@ -11,12 +11,15 @@ mod bundle;
 mod bundle_uri;
 mod commit_graph;
 mod delta;
+mod fst_table;
 pub mod full_bundle;
 mod idx;
 mod idx_write;
 mod midx;
 mod pack;
+mod reachability;
 mod reader;
+mod roaring;
 mod scan;
 mod stream;
 mod verify;
@@ -46,6 +49,20 @@ pub use delta::{
     ScalarResolver, SpillHandle, StreamDeltaError, apply_delta,
     apply_delta_streamed_to_charged_base_with_budget, apply_delta_to_charged_base_with_budget,
     apply_delta_with_budget, delta_declared_sizes,
+};
+pub use fst_table::{
+    FstRefPathTable, FstRefusal, FstTableBuilder, MAX_FST_BYTES, MAX_FST_KEY_BYTES,
+};
+pub use reachability::{
+    ClosureFallbackReason, ClosureFilter, ClosureMode, ClosureQuery, ClosureResult,
+    ClosureTelemetry, MAX_BITMAP_BUILD_TIME_MS, MAX_BITMAP_MEMORY_BYTES, MAX_COMMIT_SELECT_COUNT,
+    MemoryObjectGraph, ReachabilityBitmapIndexV2, ReachabilityBitmapLimits, ReachabilityGraphNode,
+    ReachabilityIndexRefusal, ReachabilityObjectGraph, bfs_reference_closure,
+    compute_upload_pack_closure, compute_upload_pack_closure_from_file, sorted_oids_sha256_hex,
+};
+pub use roaring::{
+    BITSET_WORDS, Container, MAX_ROARING_BYTES, ROARING_ARRAY_MAX_LEN, RoaringBitmap,
+    RoaringRefusal, Run16,
 };
 /// The bounded compression primitives shared by pack and transport envelopes.
 /// Adapters use the same admitted decoder rather than a second DEFLATE engine.

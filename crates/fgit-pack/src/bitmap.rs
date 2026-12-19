@@ -57,6 +57,9 @@ pub enum PackBitmapProfile {
     /// Standard SHA-1 BITM V1 with four EWAH type indexes and an independently
     /// stored, reusable EWAH reachability bitmap for every commit in pack order.
     V1FullDagNoXor,
+    /// Generation-pinned dual-hash (`SHA-1` & `SHA-256`) pure-Rust Roaring-Bitmap
+    /// commit-graph reachability index with embedded FST ref/path table (`FGRBM2`).
+    V2Roaring,
 }
 
 /// Exact scope represented by a bitmap index.
