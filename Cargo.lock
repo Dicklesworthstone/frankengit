@@ -701,6 +701,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fgit-authorityd"
+version = "0.0.1"
+dependencies = [
+ "asupersync",
+ "fgit-authority",
+ "fgit-authority-fsqlite",
+ "fgit-codec",
+ "fgit-crypto",
+ "fgit-runtime",
+ "fgit-types",
+ "fsqlite-types",
+]
+
+[[package]]
 name = "fgit-benchmark"
 version = "0.0.1"
 dependencies = [
@@ -921,6 +935,7 @@ dependencies = [
  "fgit-atp-git",
  "fgit-authority",
  "fgit-authority-fsqlite",
+ "fgit-authorityd",
  "fgit-chronicle",
  "fgit-claim",
  "fgit-codec",

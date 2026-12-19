@@ -74,6 +74,11 @@ pub use agent_situation::{
 };
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod clustered_authority;
+pub use clustered_authority::{
+    BackendEquivalenceReport, NodeAuthorityBackend, NodeAuthorityContext,
+    verify_backend_rcr_equivalence,
+};
 pub mod coherence;
 pub use coherence::{
     DEFAULT_COHERENCE_BUDGET, MAX_PACK_BITMAP_READ_BYTES, PACK_BITMAP_FILENAME,

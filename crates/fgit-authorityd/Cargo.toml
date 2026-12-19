@@ -1,0 +1,24 @@
+[package]
+name = "fgit-authorityd"
+version = "0.0.1"
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+asupersync.workspace = true
+fgit-authority.workspace = true
+fgit-codec.workspace = true
+fgit-crypto.workspace = true
+fgit-types.workspace = true
+
+[dev-dependencies]
+fgit-authority-fsqlite.workspace = true
+fgit-runtime.workspace = true
+# Already in the admitted fsqlite authority closure (DEP-202); needed only in
+# dev tests to name `fsqlite_types::cx::Cx` for RCR equivalence vs FsqliteAuthorityStore.
+fsqlite-types = { version = "=0.4.10", default-features = false, features = ["native"] }
+
+[lints]
+workspace = true

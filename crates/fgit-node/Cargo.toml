@@ -14,6 +14,7 @@ fgit-admission.workspace = true
 fgit-atp-git.workspace = true
 fgit-authority.workspace = true
 fgit-authority-fsqlite.workspace = true
+fgit-authorityd.workspace = true
 fgit-chronicle.workspace = true
 fgit-claim.workspace = true
 fgit-codec.workspace = true
