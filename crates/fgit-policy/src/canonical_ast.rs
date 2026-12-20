@@ -156,7 +156,11 @@ impl PolicyQueryExpr {
         Ok(total_nodes)
     }
 
-    fn validate_inner(&self, depth: usize, total_nodes: &mut usize) -> Result<(), PolicyAstRefusal> {
+    fn validate_inner(
+        &self,
+        depth: usize,
+        total_nodes: &mut usize,
+    ) -> Result<(), PolicyAstRefusal> {
         if depth > MAX_EXPR_DEPTH {
             return Err(PolicyAstRefusal::DepthExceeded {
                 observed: depth,
@@ -312,7 +316,9 @@ impl PolicyQueryExpr {
             | Self::HasRole(_)
             | Self::RefMatches(_)
             | Self::CaveatHolds(_) => 1,
-            Self::FilterPushdown { predicate, .. } => 1_usize.saturating_add(predicate.node_count()),
+            Self::FilterPushdown { predicate, .. } => {
+                1_usize.saturating_add(predicate.node_count())
+            }
             Self::And(children) | Self::Or(children) => children
                 .iter()
                 .fold(1_usize, |acc, c| acc.saturating_add(c.node_count())),
@@ -455,13 +461,15 @@ impl PolicyQueryExpr {
                 selector: Selector::RefName,
                 value,
             } => Some(Self::RefMatches(value.as_str().to_owned())),
-            Predicate::LabelContains { label, .. } => Some(Self::HasRole(label.as_str().to_owned())),
+            Predicate::LabelContains { label, .. } => {
+                Some(Self::HasRole(label.as_str().to_owned()))
+            }
             _ => None,
         }
     }
 }
 
-fn validate_token(field: &'static str, token: &str) -> Result<(), PolicyAstRefusal> {
+const fn validate_token(field: &'static str, token: &str) -> Result<(), PolicyAstRefusal> {
     if token.is_empty() || token.len() > MAX_EXPR_TOKEN_BYTES {
         return Err(PolicyAstRefusal::InvalidToken {
             field,

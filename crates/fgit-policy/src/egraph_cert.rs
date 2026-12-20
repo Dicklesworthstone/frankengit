@@ -673,7 +673,10 @@ impl fmt::Display for RewriteCertRefusal {
             Self::OrigHashMismatch => write!(f, "rewrite certificate orig_ast_hash mismatch"),
             Self::OptHashMismatch => write!(f, "rewrite certificate opt_ast_hash mismatch"),
             Self::ProofTooLong { observed, limit } => {
-                write!(f, "rewrite certificate proof too long: {observed} > {limit}")
+                write!(
+                    f,
+                    "rewrite certificate proof too long: {observed} > {limit}"
+                )
             }
             Self::CostInflated {
                 orig_cost,
@@ -686,7 +689,10 @@ impl fmt::Display for RewriteCertRefusal {
                 write!(f, "rewrite step {step_index} broke before_hash chain")
             }
             Self::InvalidPosition { step_index } => {
-                write!(f, "rewrite step {step_index} referenced invalid AST position")
+                write!(
+                    f,
+                    "rewrite step {step_index} referenced invalid AST position"
+                )
             }
             Self::RuleApplicationRejected {
                 step_index,
@@ -719,7 +725,9 @@ pub fn verify_rewrite_certificate(
     opt_ast: &PolicyQueryExpr,
     cert: &RewriteCertificate,
 ) -> Result<(), RewriteCertRefusal> {
-    orig_ast.validate().map_err(RewriteCertRefusal::InvalidAst)?;
+    orig_ast
+        .validate()
+        .map_err(RewriteCertRefusal::InvalidAst)?;
     opt_ast.validate().map_err(RewriteCertRefusal::InvalidAst)?;
 
     if cert.steps.len() > MAX_PROOF_STEPS {
@@ -817,7 +825,7 @@ impl ENode {
         }
     }
 
-    fn base_cost(&self) -> u64 {
+    const fn base_cost(&self) -> u64 {
         match self {
             Self::Deny | Self::Allow => 1,
             Self::EpochAtLeast(_) => 2,
@@ -835,7 +843,7 @@ struct UnionFind {
 }
 
 impl UnionFind {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { parent: Vec::new() }
     }
 
@@ -1017,7 +1025,9 @@ impl BoundedEGraph {
         is_cancelled: &dyn Fn() -> bool,
     ) -> (usize, SaturationStop) {
         let max_iters = config.max_saturation_iters.min(MAX_SATURATION_ITERS);
-        let max_ms = config.max_saturation_ms.min(MAX_SATURATION_MS.max(config.max_saturation_ms));
+        let max_ms = config
+            .max_saturation_ms
+            .min(MAX_SATURATION_MS.max(config.max_saturation_ms));
         if max_iters == 0 {
             return (0, SaturationStop::IterationLimitReached);
         }
@@ -1081,7 +1091,8 @@ impl BoundedEGraph {
                         | ENode::CaveatHolds(_) => Some(node.base_cost()),
                         ENode::FilterPushdown(_, child) => {
                             let rc = self.uf.find(*child);
-                            best.get(&rc).map(|(c, _)| c.saturating_add(node.base_cost()))
+                            best.get(&rc)
+                                .map(|(c, _)| c.saturating_add(node.base_cost()))
                         }
                         ENode::And(children) | ENode::Or(children) => {
                             let mut sum = node.base_cost();
@@ -1290,7 +1301,8 @@ pub fn optimize_and_certify(
     // Phase 2: Emit an exact linear replayable proof trace from `orig_ast`
     // using the closed audited sound rule table, enforcing `max_proof_steps`.
     let max_steps = config.max_proof_steps.min(MAX_PROOF_STEPS);
-    let (opt_ast, steps, exhausted) = emit_replayable_proof_trace(orig_ast, max_steps, is_cancelled);
+    let (opt_ast, steps, exhausted) =
+        emit_replayable_proof_trace(orig_ast, max_steps, is_cancelled);
     if exhausted {
         return Ok(build_fallback(
             egraph.total_nodes,
@@ -1663,7 +1675,10 @@ mod tests {
         let (decision, fallback) =
             evaluate_with_verified_certificate(&orig, &forged_opt, &forged_cert, &env);
         assert_eq!(decision, PolicyQueryDecision::Deny);
-        assert!(fallback, "forged certificate MUST trigger fail-closed fallback");
+        assert!(
+            fallback,
+            "forged certificate MUST trigger fail-closed fallback"
+        );
     }
 
     #[test]

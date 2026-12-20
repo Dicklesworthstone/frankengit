@@ -131,10 +131,10 @@ fn celf_exact_uniform_and_knapsack_theorems_against_bruteforce_opt_sha1_and_sha2
             }
             subset.clear();
             let mut cost = 0u64;
-            for bit in 0..n {
+            for (bit, node) in nodes.iter().enumerate().take(n) {
                 if ((mask >> bit) & 1) != 0 {
                     subset.push(bit as u32);
-                    cost = cost.saturating_add(nodes[bit].bitmap_cost_bytes);
+                    cost = cost.saturating_add(node.bitmap_cost_bytes);
                 }
             }
             let fits_u = pop <= k_limit;

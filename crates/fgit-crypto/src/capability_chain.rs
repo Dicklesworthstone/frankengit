@@ -157,7 +157,8 @@ impl EphemeralCapabilityKey {
     /// mixing OS entropy with hop context).
     #[must_use]
     pub fn derive_from(parent_seed: &[u8; 32], context_salt: &[u8]) -> Self {
-        let mut preimage = Vec::with_capacity(EPHEMERAL_DERIVE_DOMAIN.len() + 32 + context_salt.len());
+        let mut preimage =
+            Vec::with_capacity(EPHEMERAL_DERIVE_DOMAIN.len() + 32 + context_salt.len());
         preimage.extend_from_slice(EPHEMERAL_DERIVE_DOMAIN);
         preimage.extend_from_slice(parent_seed);
         preimage.extend_from_slice(context_salt);
@@ -708,9 +709,8 @@ impl CapabilityToken {
                 limit: MAX_CAVEAT_CHAIN_DEPTH,
             });
         }
-        let mut buf = Vec::with_capacity(
-            TRANSCRIPT_DOMAIN.len() + 2 + 32 * (1 + self.blocks.len()),
-        );
+        let mut buf =
+            Vec::with_capacity(TRANSCRIPT_DOMAIN.len() + 2 + 32 * (1 + self.blocks.len()));
         buf.extend_from_slice(TRANSCRIPT_DOMAIN);
         let hop_count = u16::try_from(self.blocks.len()).map_err(|_| {
             CapabilityChainRefusal::MaxDepthExceeded {
@@ -1177,9 +1177,11 @@ pub fn verify_sealed_capability_chain(
         ));
     }
     if !effective_scope.ref_prefixes.is_empty() {
-        let target = ctx.target_ref.ok_or(CapabilityChainRefusal::CaveatUnsatisfied(
-            "ref_prefix caveat requires an explicit target_ref",
-        ))?;
+        let target = ctx
+            .target_ref
+            .ok_or(CapabilityChainRefusal::CaveatUnsatisfied(
+                "ref_prefix caveat requires an explicit target_ref",
+            ))?;
         for prefix in &effective_scope.ref_prefixes {
             if !ref_matches_prefix(target, prefix) {
                 return Err(CapabilityChainRefusal::CaveatUnsatisfied(
@@ -1190,13 +1192,14 @@ pub fn verify_sealed_capability_chain(
     }
 
     // 5. Verify every required third-party independent verifier discharge.
-    let mut verified_verifier_key_ids = Vec::with_capacity(effective_scope.required_verifiers.len());
+    let mut verified_verifier_key_ids =
+        Vec::with_capacity(effective_scope.required_verifiers.len());
     if !effective_scope.required_verifiers.is_empty() {
-        let expected_ecc = ctx.ecc_commitment.ok_or(
-            CapabilityChainRefusal::InvalidThirdPartyDischarge(
-                "third-party discharge caveat requires ecc_commitment in context",
-            ),
-        )?;
+        let expected_ecc =
+            ctx.ecc_commitment
+                .ok_or(CapabilityChainRefusal::InvalidThirdPartyDischarge(
+                    "third-party discharge caveat requires ecc_commitment in context",
+                ))?;
         for spec in &effective_scope.required_verifiers {
             // Non-collusion: verifier cannot be issuer or producer!
             if spec.verifier_pubkey == ctx.trusted_issuer_pubkey {
@@ -1352,7 +1355,7 @@ fn validate_ref_prefix(prefix: &[u8]) -> Result<(), CapabilityChainRefusal> {
     Ok(())
 }
 
-fn validate_root_params(params: &RootCapabilityParams) -> Result<(), CapabilityChainRefusal> {
+const fn validate_root_params(params: &RootCapabilityParams) -> Result<(), CapabilityChainRefusal> {
     if params.allowed_operations_mask == 0 {
         return Err(CapabilityChainRefusal::InvalidParameter(
             "allowed_operations_mask must be non-zero",
@@ -1377,7 +1380,7 @@ fn validate_root_params(params: &RootCapabilityParams) -> Result<(), CapabilityC
     Ok(())
 }
 
-fn validate_root_fields(root: &CapabilityRootBlock) -> Result<(), CapabilityChainRefusal> {
+const fn validate_root_fields(root: &CapabilityRootBlock) -> Result<(), CapabilityChainRefusal> {
     if root.version != CAPABILITY_CHAIN_CODEC_VERSION {
         return Err(CapabilityChainRefusal::MalformedEncoding(
             "unsupported root block version",
@@ -1503,7 +1506,8 @@ fn apply_caveats_monotonically(
                 let _ = DalekVerifyingKey::from_bytes(&spec.verifier_pubkey).map_err(|_| {
                     CapabilityChainRefusal::InvalidParameter("malformed verifier_pubkey in caveat")
                 })?;
-                if spec.verifier_key_id != derive_capability_verifier_key_id(&spec.verifier_pubkey) {
+                if spec.verifier_key_id != derive_capability_verifier_key_id(&spec.verifier_pubkey)
+                {
                     return Err(CapabilityChainRefusal::InvalidParameter(
                         "verifier_key_id does not match verifier_pubkey",
                     ));
@@ -1587,12 +1591,11 @@ fn encode_caveats(
             limit: MAX_CAVEATS_PER_BLOCK,
         });
     }
-    let count = u16::try_from(caveats.len()).map_err(|_| {
-        CapabilityChainRefusal::InvalidCaveatCount {
+    let count =
+        u16::try_from(caveats.len()).map_err(|_| CapabilityChainRefusal::InvalidCaveatCount {
             observed: caveats.len(),
             limit: MAX_CAVEATS_PER_BLOCK,
-        }
-    })?;
+        })?;
     out.extend_from_slice(&count.to_be_bytes());
     for caveat in caveats {
         match caveat {
@@ -1855,7 +1858,7 @@ fn decode_discharge_fields(
     })
 }
 
-fn decode_hash_alg(code: u16) -> Result<GitObjectFormat, CapabilityChainRefusal> {
+const fn decode_hash_alg(code: u16) -> Result<GitObjectFormat, CapabilityChainRefusal> {
     match code {
         1 => Ok(GitObjectFormat::Sha1),
         2 => Ok(GitObjectFormat::Sha256),
@@ -2032,7 +2035,8 @@ mod tests {
             assert_eq!(hop1_id, hop1_id2);
             assert_eq!(hop2_id, hop2_id2);
 
-            let rev_tree = RevocationTree::build(TENANT, REPO, 7, [0x55; 32], [[0xFE; 16]]).unwrap();
+            let rev_tree =
+                RevocationTree::build(TENANT, REPO, 7, [0x55; 32], [[0xFE; 16]]).unwrap();
             let all_ids = submission_revocable_ids(&decoded).unwrap();
             let rev_proof = rev_tree.prove_chain_non_revocation(&all_ids).unwrap();
 
@@ -2054,7 +2058,10 @@ mod tests {
             };
             let verified = verify_sealed_capability_chain(&decoded, &ctx).unwrap();
             assert_eq!(verified.hop_count, 2);
-            assert_eq!(verified.delegation_chain_ids, vec![ROOT_ID, hop1_id, hop2_id]);
+            assert_eq!(
+                verified.delegation_chain_ids,
+                vec![ROOT_ID, hop1_id, hop2_id]
+            );
             assert_eq!(verified.effective_scope.max_bytes, 16_384);
             assert_eq!(verified.effective_scope.allowed_operations_mask, 0b0011);
             assert_eq!(verified.effective_scope.not_before_epoch, 20);
@@ -2094,7 +2101,7 @@ mod tests {
             .unwrap();
         let bad_sub_old_seal = SealedCapabilitySubmission {
             token: truncated_root_only.clone(),
-            final_seal: sub.final_seal.clone(),
+            final_seal: sub.final_seal,
             discharges: Vec::new(),
         };
         let ctx = CapabilityVerificationContext {
@@ -2136,7 +2143,8 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_matrix_strip_reorder_widen_discharge_expiry_domain_depth_and_cascade_revocation() {
+    fn adversarial_matrix_strip_reorder_widen_discharge_expiry_domain_depth_and_cascade_revocation()
+    {
         let (sub, ek3, hop1_id, hop2_id) = build_two_hop_fixture(GitObjectFormat::Sha256);
         let rev_tree = RevocationTree::build(TENANT, REPO, 10, [0x55; 32], []).unwrap();
         let all_ids = submission_revocable_ids(&sub).unwrap();
@@ -2150,7 +2158,16 @@ mod tests {
                         min_rev_epoch: u64,
                         root_commit: &'static RevocationRootCommitment,
                         rproof: &'static DelegationChainRevocationProof| {
-            let _ = (target_ref, req_bytes, ops, epoch, alg, min_rev_epoch, root_commit, rproof);
+            let _ = (
+                target_ref,
+                req_bytes,
+                ops,
+                epoch,
+                alg,
+                min_rev_epoch,
+                root_commit,
+                rproof,
+            );
         };
         let _ = make_ctx;
 
@@ -2187,7 +2204,10 @@ mod tests {
         ));
 
         // 3. Ref-prefix boundary & widening: `refs/heads/agent/task-10` and `refs/heads/main` REFUSED!
-        for bad_ref in [b"refs/heads/main".as_slice(), b"refs/heads/agent/task-10".as_slice()] {
+        for bad_ref in [
+            b"refs/heads/main".as_slice(),
+            b"refs/heads/agent/task-10".as_slice(),
+        ] {
             let mut ctx = CapabilityVerificationContext {
                 target_ref: Some(bad_ref),
                 ..base_ctx
@@ -2358,7 +2378,9 @@ mod tests {
                 .attenuate(
                     ek,
                     next_seed,
-                    vec![ChainCaveat::MaxBytes(1_000_000 - u64::try_from(step + 1).unwrap())],
+                    vec![ChainCaveat::MaxBytes(
+                        1_000_000 - u64::try_from(step + 1).unwrap(),
+                    )],
                 )
                 .unwrap();
             tok = next_tok;

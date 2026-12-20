@@ -188,7 +188,7 @@ impl ProvenancePolynomial {
 
     /// Returns true iff this element is the semiring zero `0`.
     #[must_use]
-    pub fn is_zero(&self) -> bool {
+    pub const fn is_zero(&self) -> bool {
         self.monomials.is_empty()
     }
 

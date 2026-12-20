@@ -393,7 +393,7 @@ impl<'a> TrieIter<'a> {
 
     /// Current sorted key (caller must check `!self.at_end()`).
     #[must_use]
-    pub fn key(&self) -> u32 {
+    pub const fn key(&self) -> u32 {
         self.keys[self.pos]
     }
 
@@ -535,7 +535,10 @@ impl<'a> LeapfrogLevelJoin<'a> {
         Ok(join)
     }
 
-    fn leapfrog_search(&mut self, guard: &mut JoinExecutionGuard<'_>) -> Result<(), LeapfrogRefusal> {
+    fn leapfrog_search(
+        &mut self,
+        guard: &mut JoinExecutionGuard<'_>,
+    ) -> Result<(), LeapfrogRefusal> {
         let k = self.iters.len();
         if k == 0 {
             self.at_end = true;
@@ -612,7 +615,11 @@ impl JoinTelemetryReceipt {
     /// Deterministic `frankengit.e2e.v1` JSON line for structured logging.
     #[must_use]
     pub fn to_ndjson(&self) -> String {
-        let var_list: Vec<String> = self.variable_order.iter().map(ToString::to_string).collect();
+        let var_list: Vec<String> = self
+            .variable_order
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         format!(
             "{{\"schema\":\"frankengit.e2e.v1\",\"schema_version\":1,\"kind\":\"graph_join\",\"join_engine\":\"{}\",\"seeks\":{},\"output_tuples\":{},\"why_witness_count\":{},\"elapsed_us\":{},\"variable_order\":[{}],\"fallback_activated\":{},\"orphans\":[],\"obligations_outstanding\":0}}",
             self.join_engine.as_str(),
@@ -808,7 +815,10 @@ fn filter_and_normalize_relation(
         {
             continue;
         }
-        let projected: Vec<u32> = col_source_indices.iter().map(|&idx| row.values[idx]).collect();
+        let projected: Vec<u32> = col_source_indices
+            .iter()
+            .map(|&idx| row.values[idx])
+            .collect();
         filtered.push(AnnotatedRow::new(projected, row.provenance.clone()));
     }
     Ok((unique_vars, filtered))
@@ -828,7 +838,7 @@ fn compute_canonical_variable_order(
             .unwrap_or(usize::MAX);
         scored.push((min_card, var));
     }
-    scored.sort();
+    scored.sort_unstable();
     scored.into_iter().map(|(_, var)| var).collect()
 }
 
@@ -853,7 +863,8 @@ fn run_leapfrog_engine(
     }
 
     // Build CSR DenseTries permuted into global `var_order`.
-    let mut ordered_tries: Vec<OrderedTrieRelation> = Vec::with_capacity(authorized_relations.len());
+    let mut ordered_tries: Vec<OrderedTrieRelation> =
+        Vec::with_capacity(authorized_relations.len());
     for (rel_vars, rows) in authorized_relations {
         let mut perm: Vec<(usize, usize)> = rel_vars
             .iter()
@@ -869,11 +880,8 @@ fn run_leapfrog_engine(
                 AnnotatedRow::new(vals, row.provenance.clone())
             })
             .collect();
-        let trie = DenseTrie::from_authorized_rows(
-            var_depths.len(),
-            &permuted_rows,
-            &AllowAllPredicate,
-        )?;
+        let trie =
+            DenseTrie::from_authorized_rows(var_depths.len(), &permuted_rows, &AllowAllPredicate)?;
         ordered_tries.push(OrderedTrieRelation { var_depths, trie });
     }
 
@@ -941,7 +949,11 @@ fn leapfrog_recurse<'a>(
         let Some(prov) = combined_prov else {
             return Ok(());
         };
-        if prov.is_zero() || !ctx.residual_filter.permits_tuple(&ctx.binding_by_var, &prov) {
+        if prov.is_zero()
+            || !ctx
+                .residual_filter
+                .permits_tuple(&ctx.binding_by_var, &prov)
+        {
             return Ok(());
         }
         let projected: Vec<u32> = ctx
@@ -993,13 +1005,7 @@ fn leapfrog_recurse<'a>(
                 next_leaf_pos[rel_idx] = pos;
             }
         }
-        leapfrog_recurse(
-            depth + 1,
-            &next_levels,
-            &next_iters,
-            &next_leaf_pos,
-            ctx,
-        )?;
+        leapfrog_recurse(depth + 1, &next_levels, &next_iters, &next_leaf_pos, ctx)?;
         level_join.next(&mut ctx.guard)?;
     }
 
@@ -1275,9 +1281,21 @@ mod tests {
             num_variables: 3,
             output_variables: vec![0, 1, 2],
             relations: vec![
-                QueryRelation { name: "R".into(), var_columns: vec![0, 1], rows: r_rows },
-                QueryRelation { name: "S".into(), var_columns: vec![1, 2], rows: s_rows },
-                QueryRelation { name: "T".into(), var_columns: vec![2, 0], rows: t_rows },
+                QueryRelation {
+                    name: "R".into(),
+                    var_columns: vec![0, 1],
+                    rows: r_rows,
+                },
+                QueryRelation {
+                    name: "S".into(),
+                    var_columns: vec![1, 2],
+                    rows: s_rows,
+                },
+                QueryRelation {
+                    name: "T".into(),
+                    var_columns: vec![2, 0],
+                    rows: t_rows,
+                },
             ],
         };
         let lf = execute_conjunctive_join(
@@ -1316,7 +1334,11 @@ mod tests {
                 QueryRelation {
                     name: "E1".into(),
                     var_columns: vec![0, 1],
-                    rows: vec![row(&[1, 10], 11, 1), row(&[1, 20], 12, 2), row(&[2, 30], 13, 1)],
+                    rows: vec![
+                        row(&[1, 10], 11, 1),
+                        row(&[1, 20], 12, 2),
+                        row(&[2, 30], 13, 1),
+                    ],
                 },
                 QueryRelation {
                     name: "E2".into(),
@@ -1438,18 +1460,42 @@ mod tests {
             num_variables: 3,
             output_variables: vec![0, 1, 2],
             relations: vec![
-                QueryRelation { name: "E1".into(), var_columns: vec![0, 1], rows: base_rows.clone() },
-                QueryRelation { name: "E2".into(), var_columns: vec![1, 2], rows: base_rows.clone() },
-                QueryRelation { name: "E3".into(), var_columns: vec![2, 0], rows: base_rows },
+                QueryRelation {
+                    name: "E1".into(),
+                    var_columns: vec![0, 1],
+                    rows: base_rows.clone(),
+                },
+                QueryRelation {
+                    name: "E2".into(),
+                    var_columns: vec![1, 2],
+                    rows: base_rows.clone(),
+                },
+                QueryRelation {
+                    name: "E3".into(),
+                    var_columns: vec![2, 0],
+                    rows: base_rows,
+                },
             ],
         };
         let q_with_secret = ConjunctiveQuery {
             num_variables: 3,
             output_variables: vec![0, 1, 2],
             relations: vec![
-                QueryRelation { name: "E1".into(), var_columns: vec![0, 1], rows: secret_rows.clone() },
-                QueryRelation { name: "E2".into(), var_columns: vec![1, 2], rows: secret_rows.clone() },
-                QueryRelation { name: "E3".into(), var_columns: vec![2, 0], rows: secret_rows },
+                QueryRelation {
+                    name: "E1".into(),
+                    var_columns: vec![0, 1],
+                    rows: secret_rows.clone(),
+                },
+                QueryRelation {
+                    name: "E2".into(),
+                    var_columns: vec![1, 2],
+                    rows: secret_rows.clone(),
+                },
+                QueryRelation {
+                    name: "E3".into(),
+                    var_columns: vec![2, 0],
+                    rows: secret_rows,
+                },
             ],
         };
         let r_clean = execute_conjunctive_join(
@@ -1489,7 +1535,10 @@ mod tests {
                 &AllowAllPredicate,
                 &|| false,
             ),
-            Err(LeapfrogRefusal::GraphQueryBudgetExceeded { metric: "seeks", .. })
+            Err(LeapfrogRefusal::GraphQueryBudgetExceeded {
+                metric: "seeks",
+                ..
+            })
         ));
     }
 }

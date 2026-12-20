@@ -11,9 +11,7 @@ use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::lineage::{
-    FaultHook, InvariantId, LineageFormula, LineageGraph, LineageOpKind,
-};
+use crate::lineage::{FaultHook, InvariantId, LineageFormula, LineageGraph, LineageOpKind};
 use crate::minimize::minimize_hierarchical_pair;
 use crate::rng::SeededEntropy;
 
@@ -149,7 +147,10 @@ fn minimize_clauses(mut clauses: Vec<BTreeSet<FaultHook>>) -> Vec<BTreeSet<Fault
     clauses.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     let mut minimal: Vec<BTreeSet<FaultHook>> = Vec::with_capacity(clauses.len());
     for candidate in clauses {
-        if minimal.iter().any(|existing| existing.is_subset(&candidate)) {
+        if minimal
+            .iter()
+            .any(|existing| existing.is_subset(&candidate))
+        {
             continue;
         }
         minimal.push(candidate);
@@ -284,14 +285,11 @@ fn rank_cut(
             invs.extend(covered.iter().copied());
         }
     }
-    let inv_weight_sum: u64 = invs
-        .iter()
-        .map(|inv| u64::from(inv.risk_weight()))
-        .sum();
+    let inv_weight_sum: u64 = invs.iter().map(|inv| u64::from(inv.risk_weight())).sum();
     // Smaller cuts earn higher risk-reduction per injected fault (exact integer arithmetic).
     let cut_len = u64::try_from(set.len().max(1)).unwrap_or(1);
-    let risk_score = (inv_weight_sum.saturating_mul(100) + fault_weight_sum.saturating_mul(10))
-        / cut_len;
+    let risk_score =
+        (inv_weight_sum.saturating_mul(100) + fault_weight_sum.saturating_mul(10)) / cut_len;
     RankedFaultCut {
         faults: set.into_iter().collect(),
         risk_score,
@@ -673,8 +671,8 @@ fn build_seeded_fallback_cuts(
     let mut order: Vec<FaultHook> = all_hooks.to_vec();
     // Deterministic Fisher-Yates shuffle seeded via SplitMix64.
     for idx in (1..order.len()).rev() {
-        let pick = usize::try_from(rng.next_u64() % u64::try_from(idx + 1).unwrap_or(1))
-            .unwrap_or(0);
+        let pick =
+            usize::try_from(rng.next_u64() % u64::try_from(idx + 1).unwrap_or(1)).unwrap_or(0);
         order.swap(idx, pick);
     }
     let mut cuts = Vec::new();
@@ -740,14 +738,23 @@ mod tests {
         assert_eq!(clauses.len(), 2);
 
         let mut inv_map = BTreeMap::new();
-        inv_map.insert(a.clone(), BTreeSet::from([InvariantId::Inv002AtMostOnceTerminal]));
-        inv_map.insert(b.clone(), BTreeSet::from([InvariantId::Inv001ExactPredecessorCas]));
-        inv_map.insert(c.clone(), BTreeSet::from([InvariantId::Inv005AntiRollbackHigherRoot]));
+        inv_map.insert(
+            a.clone(),
+            BTreeSet::from([InvariantId::Inv002AtMostOnceTerminal]),
+        );
+        inv_map.insert(
+            b.clone(),
+            BTreeSet::from([InvariantId::Inv001ExactPredecessorCas]),
+        );
+        inv_map.insert(
+            c.clone(),
+            BTreeSet::from([InvariantId::Inv005AntiRollbackHigherRoot]),
+        );
 
         let (cuts, truncated) = compute_minimal_hitting_sets(&clauses, &inv_map, 3, 32);
         assert!(!truncated);
         let sets: BTreeSet<Vec<FaultHook>> = cuts.into_iter().map(|r| r.faults).collect();
-        let expected = BTreeSet::from([vec![a.clone(), c.clone()], vec![b.clone(), c.clone()]]);
+        let expected = BTreeSet::from([vec![a, c.clone()], vec![b, c]]);
         assert_eq!(sets, expected);
     }
 
@@ -1000,6 +1007,9 @@ mod tests {
         assert_eq!(report.mode, LdfiMode::SeededFallback);
         assert_eq!(report.fallback_reason, Some("incomplete_lineage_capture"));
         assert_eq!(report.violations.len(), 1);
-        assert_eq!(report.violations[0].discovered_in_mode, LdfiMode::SeededFallback);
+        assert_eq!(
+            report.violations[0].discovered_in_mode,
+            LdfiMode::SeededFallback
+        );
     }
 }

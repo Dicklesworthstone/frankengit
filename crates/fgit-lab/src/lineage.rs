@@ -197,7 +197,12 @@ impl FaultHook {
     /// Stable canonical rendering (`step:kind:target`).
     #[must_use]
     pub fn canonical(&self) -> String {
-        format!("{}:{}:{}", self.step_index, self.kind.as_str(), self.target_label)
+        format!(
+            "{}:{}:{}",
+            self.step_index,
+            self.kind.as_str(),
+            self.target_label
+        )
     }
 }
 
@@ -280,18 +285,27 @@ pub struct DependencyEdge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineageFormula {
     Atom(FaultHook),
-    And(Vec<LineageFormula>),
-    Or(Vec<LineageFormula>),
+    And(Vec<Self>),
+    Or(Vec<Self>),
 }
 
 /// Typed refusal from lineage capture or decoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineageRefusal {
-    NodeLimitExceeded { limit: usize },
-    EdgeLimitExceeded { limit: usize },
-    HookLimitExceeded { limit: usize },
+    NodeLimitExceeded {
+        limit: usize,
+    },
+    EdgeLimitExceeded {
+        limit: usize,
+    },
+    HookLimitExceeded {
+        limit: usize,
+    },
     UnknownNode(LineageNodeId),
-    CycleDetected { from: LineageNodeId, to: LineageNodeId },
+    CycleDetected {
+        from: LineageNodeId,
+        to: LineageNodeId,
+    },
     MalformedEncoding(&'static str),
 }
 
@@ -556,11 +570,7 @@ impl LineageGraph {
             self.edges.len()
         );
         for node in &self.nodes {
-            let invs: Vec<&str> = node
-                .covered_invariants
-                .iter()
-                .map(|i| i.as_str())
-                .collect();
+            let invs: Vec<&str> = node.covered_invariants.iter().map(|i| i.as_str()).collect();
             let hooks: Vec<String> = node.fault_hooks.iter().map(FaultHook::canonical).collect();
             let _ = writeln!(
                 out,

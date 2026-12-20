@@ -143,7 +143,7 @@ pub struct ProjectedPullRequestRow {
 impl ProjectedPullRequestRow {
     /// Source and target ref names governing caller visibility.
     #[must_use]
-    pub fn visibility_refs(&self) -> Option<(&RefName, &RefName)> {
+    pub const fn visibility_refs(&self) -> Option<(&RefName, &RefName)> {
         match &self.event.payload {
             ForgeEventPayload::PullRequestChangedNative(change) => {
                 Some((&change.data.source_ref, &change.data.target_ref))
@@ -593,23 +593,23 @@ impl ForgeReadModelStore {
                             }
                         }
                     }
-                    AggregateId::PullRequest(num) | AggregateId::PullRequestLabels(num) => {
-                        if touched_prs.insert(num) {
-                            let n = i64::try_from(num.get()).map_err(|_| {
-                                ForgeReadModelError::CorruptStore("pr number > i64".into())
-                            })?;
-                            if let Some(existing_row) = flatten(
-                                tx.query_one(
-                                    cx,
-                                    "SELECT payload FROM fgit_forge_rm_pull_requests WHERE number = ?1",
-                                    &[Value::BigInt(n)],
-                                )
-                                .await,
-                                "forge_rm_inc_read_pr",
-                            )? {
-                                let bytes = blob_col(&existing_row, "payload")?;
-                                working.pull_requests.insert(num, decode_pr_row(&bytes)?);
-                            }
+                    AggregateId::PullRequest(num) | AggregateId::PullRequestLabels(num)
+                        if touched_prs.insert(num) =>
+                    {
+                        let n = i64::try_from(num.get()).map_err(|_| {
+                            ForgeReadModelError::CorruptStore("pr number > i64".into())
+                        })?;
+                        if let Some(existing_row) = flatten(
+                            tx.query_one(
+                                cx,
+                                "SELECT payload FROM fgit_forge_rm_pull_requests WHERE number = ?1",
+                                &[Value::BigInt(n)],
+                            )
+                            .await,
+                            "forge_rm_inc_read_pr",
+                        )? {
+                            let bytes = blob_col(&existing_row, "payload")?;
+                            working.pull_requests.insert(num, decode_pr_row(&bytes)?);
                         }
                     }
                     _ => {}
@@ -884,7 +884,7 @@ fn check_live(cx: &Cx) -> Result<(), ForgeReadModelError> {
     cx.checkpoint().map_err(|_| ForgeReadModelError::Cancelled)
 }
 
-fn install_statements() -> [&'static str; 3] {
+const fn install_statements() -> [&'static str; 3] {
     [
         "CREATE TABLE IF NOT EXISTS fgit_forge_rm_watermark (\
          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\

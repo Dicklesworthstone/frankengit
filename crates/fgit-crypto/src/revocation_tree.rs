@@ -110,10 +110,16 @@ impl fmt::Display for RevocationTreeRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooManyLeaves { observed, limit } => {
-                write!(f, "revocation tree leaf count {observed} exceeds limit {limit}")
+                write!(
+                    f,
+                    "revocation tree leaf count {observed} exceeds limit {limit}"
+                )
             }
             Self::InvalidBatchSize { observed, limit } => {
-                write!(f, "revocation proof batch size {observed} outside 1..={limit}")
+                write!(
+                    f,
+                    "revocation proof batch size {observed} outside 1..={limit}"
+                )
             }
             Self::IdIsRevoked(id) => write!(f, "capability/verifier id {} is revoked", hex16(id)),
             Self::IdNotRevoked(id) => {
@@ -138,7 +144,11 @@ impl fmt::Display for RevocationTreeRefusal {
                 hex16(id)
             ),
             Self::DuplicateProofId(id) => {
-                write!(f, "delegation-chain revocation proof duplicated id {}", hex16(id))
+                write!(
+                    f,
+                    "delegation-chain revocation proof duplicated id {}",
+                    hex16(id)
+                )
             }
             Self::InvalidMerkleProof => f.write_str("revocation Merkle proof verification failed"),
             Self::Merkle(err) => write!(f, "revocation Merkle refusal: {err}"),
@@ -407,13 +417,13 @@ impl RevocationTree {
 
     /// Returns the exact count of revoked IDs.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.ordered_ids.len()
     }
 
     /// Returns true if zero IDs are revoked.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.ordered_ids.is_empty()
     }
 
@@ -548,9 +558,7 @@ pub fn verify_revocation_non_membership(
                 == *root.merkle_root.bytes()
         }
         RevocationNonMembershipProof::BeforeFirst { first } => {
-            first.proof.index() == 0
-                && id.cmp(&first.id) == Ordering::Less
-                && holds(first)
+            first.proof.index() == 0 && id.cmp(&first.id) == Ordering::Less && holds(first)
         }
         RevocationNonMembershipProof::AfterLast { last } => {
             last.proof.index().checked_add(1) == Some(last.proof.leaf_count())
@@ -876,16 +884,37 @@ mod tests {
 
         // Absence proofs cover all three boundary shapes: BeforeFirst (10), Between (75), AfterLast (999).
         let before = tree.prove_non_membership(id(10)).unwrap();
-        assert!(matches!(before, RevocationNonMembershipProof::BeforeFirst { .. }));
-        assert!(verify_revocation_non_membership(tree.root(), &id(10), &before));
+        assert!(matches!(
+            before,
+            RevocationNonMembershipProof::BeforeFirst { .. }
+        ));
+        assert!(verify_revocation_non_membership(
+            tree.root(),
+            &id(10),
+            &before
+        ));
 
         let between = tree.prove_non_membership(id(75)).unwrap();
-        assert!(matches!(between, RevocationNonMembershipProof::Between { .. }));
-        assert!(verify_revocation_non_membership(tree.root(), &id(75), &between));
+        assert!(matches!(
+            between,
+            RevocationNonMembershipProof::Between { .. }
+        ));
+        assert!(verify_revocation_non_membership(
+            tree.root(),
+            &id(75),
+            &between
+        ));
 
         let after = tree.prove_non_membership(id(999)).unwrap();
-        assert!(matches!(after, RevocationNonMembershipProof::AfterLast { .. }));
-        assert!(verify_revocation_non_membership(tree.root(), &id(999), &after));
+        assert!(matches!(
+            after,
+            RevocationNonMembershipProof::AfterLast { .. }
+        ));
+        assert!(verify_revocation_non_membership(
+            tree.root(),
+            &id(999),
+            &after
+        ));
 
         // Cascade check over [root=10, hop1=75, hop2=999] passes.
         let chain_proof = tree
@@ -918,7 +947,11 @@ mod tests {
         // Odd-promotion / leaf-count spoofing refusal: claiming leaf_count=3 fails!
         let mut spoofed_root = tree.root().clone();
         spoofed_root.leaf_count = 3;
-        assert!(!verify_revocation_non_membership(&spoofed_root, &id(10), &before));
+        assert!(!verify_revocation_non_membership(
+            &spoofed_root,
+            &id(10),
+            &before
+        ));
 
         // Encoded proof round-trip & bit-flip tampering refusal.
         let encoded = chain_proof.encode().unwrap();

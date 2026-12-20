@@ -33,7 +33,7 @@ struct MemoryTreeStore {
 }
 
 impl MemoryTreeStore {
-    fn new(format: GitHashAlgorithm) -> Self {
+    const fn new(format: GitHashAlgorithm) -> Self {
         Self {
             format,
             trees: BTreeMap::new(),

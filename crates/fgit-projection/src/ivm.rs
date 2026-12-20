@@ -1642,11 +1642,11 @@ impl IvmWatermarkRecord {
     /// Returns [`IvmError::Watermark`] if the persisted position cannot be folded.
     pub fn to_watermark(&self) -> Result<Watermark, IvmError> {
         let mut wm = Watermark::fresh(self.authority_head.clone());
-        if let Some(pos) = self.last_position {
-            if pos.get() > 0 {
-                // Advance cleanly to the persisted live position without fabricating gaps.
-                wm.become_live(pos, pos)?;
-            }
+        if let Some(pos) = self.last_position
+            && pos.get() > 0
+        {
+            // Advance cleanly to the persisted live position without fabricating gaps.
+            wm.become_live(pos, pos)?;
         }
         Ok(wm)
     }
@@ -2147,7 +2147,7 @@ impl<C: Connection> IvmProjectionStore<C> {
                 let held_digest = held_record
                     .as_ref()
                     .map_or_else(String::new, |r| r.reconciliation_digest.clone());
-                let _ = flatten(tx.rollback(cx).await, "ivm_replay_rollback")?;
+                flatten(tx.rollback(cx).await, "ivm_replay_rollback")?;
                 return Ok(ForgeDeltaApplyReport {
                     applied: false,
                     idempotent_replay: true,
