@@ -19,6 +19,41 @@ REV_OLD = "b" * 40
 
 
 class TestCompatLedger(unittest.TestCase):
+    def test_producer_batch_order_and_drain(self):
+        """Real shell controls exercise the collector lifecycle, without grading any output."""
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        try:
+            from compat_ledger import BATCH_SIZE, run_batch
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # A serial collector cannot satisfy the rendezvous. The last
+            # producer finishes first, but callers must receive input order.
+            (root / "first.sh").write_text(
+                'touch "$FGE_RUN_DIR/e2e.ndjson"\n'
+                'for i in {1..100}; do if [[ -f ready ]]; then exit 0; fi; sleep 0.02; done; exit 9\n')
+            (root / "second.sh").write_text('touch "$FGE_RUN_DIR/e2e.ndjson" ready\n')
+            items = [(f"{name}.sh", root / name) for name in ("first", "second")]
+            fg = pathlib.Path("/bin/false")
+            with self.assertRaisesRegex(ValueError, "batch size"):
+                run_batch(root, [items[0]] * (BATCH_SIZE + 1), fg, {})
+            logs = run_batch(root, items, fg, {})
+            self.assertEqual(logs, [(0, area / "e2e.ndjson") for _, area in items])
+            (root / "empty.sh").write_text("exit 0\n")
+            with self.assertRaisesRegex(RuntimeError, "empty.sh missing e2e.ndjson"):
+                run_batch(root, [("empty.sh", root / "empty")], fg, {})
+
+            (root / "bad.sh").write_text(
+                'for i in {1..100}; do if [[ -f started ]]; then exit 8; fi; sleep 0.02; done; exit 9\n')
+            (root / "sibling.sh").write_text(
+                'trap "touch drained; exit 143" TERM\ntouch started\n'
+                'for i in {1..100}; do sleep 0.02; done\n')
+            with self.assertRaisesRegex(RuntimeError, r"bad.sh failed \(8\)"):
+                run_batch(root, [("bad.sh", root / "bad"), ("sibling.sh", root / "sibling")],
+                          fg, {})
+            self.assertTrue((root / "drained").is_file())
+
     def test_tier_a_owner_in_a_complete_single_node_campaign(self):
         """Use a real profiled runner with two controls. Neither exercises Git."""
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

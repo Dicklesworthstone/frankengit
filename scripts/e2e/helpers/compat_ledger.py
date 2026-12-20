@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -11,24 +12,29 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import time
 
 # These are executable suites, each using FG_BIN. No nested Cargo or oracle substitutes.
+# Put long-running transfers together. Every producer owns its run directory
+# and timeout. Keep the runner and the seeded regression separate.
+BATCH_SIZE = 3
 SUITES = (
+    "transport/atp_transfer_e2e",
+    "node/stock_http_receive",
+    "transport/smart_http_smoke",
+    "forge/webhook_delivery",
+    "workflow/merge_queue_races",
     "node/first_clone",
+    "transport/stock_http_push_faults",
     "node/first_push",
+    "node/tag_lifecycle",
+    "policy/degradation_matrix",
     "node/sha256_repo_roundtrip",
     "node/source_tree_archive",
-    "node/tag_lifecycle",
-    "transport/smart_http_smoke",
-    "node/stock_http_receive",
-    "transport/stock_http_push_faults",
     "transport/stock_push_verdicts",
-    "forge/webhook_delivery",
     "forge/release_attachment_records",
-    "workflow/merge_queue_races",
-    "policy/degradation_matrix",
-    "transport/atp_transfer_e2e",
 )
 # The two multi-producer rows in the README share one run_all.sh receipt.
 RUNNER_SUITES = (
@@ -54,13 +60,13 @@ def read_toolchain(repo_root: pathlib.Path) -> str:
     return m.group(1)
 
 
-def run_live_suite_to_ndjson(
+def start_producer(
     repo_root: pathlib.Path,
     suite_rel: str,
     fg_bin: pathlib.Path,
     artifact_dir: pathlib.Path,
     env_base: dict[str, str],
-) -> tuple[int, pathlib.Path, str]:
+) -> subprocess.Popen:
     artifact_dir.mkdir(parents=True, exist_ok=False)
     env = dict(env_base, FG_BIN=str(fg_bin), FGE_RUN_DIR=str(artifact_dir))
     # Let the harness trap TERM and drain its children before the hard deadline.
@@ -78,12 +84,57 @@ def run_live_suite_to_ndjson(
             "degradation_matrix.sh": "750s",
             "atp_transfer_e2e.sh": "450s",
         }.get(pathlib.Path(suite_rel).name, "120s")
-        proc = subprocess.run(
+        return subprocess.Popen(
             ["timeout", "-k", "15s", deadline, "bash", str(repo_root / suite_rel)],
             cwd=repo_root, env=env, stdout=stdout, stderr=stderr,
         )
-    with stderr_path.open("r", encoding="utf-8", errors="replace") as stream:
-        return proc.returncode, artifact_dir / "e2e.ndjson", stream.read(1024)
+
+
+def run_batch(repo: pathlib.Path, items: list[tuple[str, pathlib.Path]],
+              fg: pathlib.Path, env: dict[str, str], *, expected: int = 0) -> list[tuple[int, pathlib.Path]]:
+    """Fail the entire batch on a bad attempt, then drain every timeout supervisor."""
+    if not 1 <= len(items) <= BATCH_SIZE:
+        raise ValueError("invalid producer batch size")
+    interrupted = None
+
+    def cancel(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    with ExitStack() as stack:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous = signal.signal(sig, cancel)
+            stack.callback(signal.signal, sig, previous)
+        active = {}
+        results = {}
+        try:
+            for script, area in items:
+                if interrupted is not None:
+                    break
+                proc = start_producer(repo, script, fg, area, env)
+                active[stack.enter_context(proc)] = (script, area)
+            while active and interrupted is None:
+                for proc, (script, area) in list(active.items()):
+                    rc = proc.poll()
+                    if rc is None:
+                        continue
+                    del active[proc]
+                    if rc != expected:
+                        with (area / "stderr.log").open(encoding="utf-8", errors="replace") as stream:
+                            raise RuntimeError(f"{script} failed ({rc}): {stream.read(1024)}")
+                    if not (area / "e2e.ndjson").is_file():
+                        raise RuntimeError(f"{script} missing e2e.ndjson after exit {rc}")
+                    results[area] = (rc, area / "e2e.ndjson")
+                if active:
+                    time.sleep(0.05)
+        finally:
+            # GNU timeout forwards TERM to its process group and enforces
+            # the kill-after limit. ExitStack waits for all of them.
+            for proc in active:
+                proc.terminate()
+    if interrupted is not None:
+        raise SystemExit(128 + interrupted)
+    return [results[area] for _, area in items]
 
 
 def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
@@ -118,14 +169,12 @@ def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
     for suite in RUNNER_SUITES:
         retain(suite, runner / "scripts" / pathlib.Path(suite).name / "attempt-1" / "e2e.ndjson")
 
-    for suite in SUITES:
-        script = f"scripts/e2e/suites/{suite}.sh"
-        rc, log, detail = run_live_suite_to_ndjson(
-            repo, script, fg, work / "producers" / suite.replace("/", "_"), env,
-        )
-        if rc != 0 or not log.is_file():
-            raise RuntimeError(f"{script} failed ({rc}): {detail}")
-        retain(suite, log)
+    for offset in range(0, len(SUITES), BATCH_SIZE):
+        batch = SUITES[offset:offset + BATCH_SIZE]
+        items = [(f"scripts/e2e/suites/{suite}.sh", work / "producers" / suite.replace("/", "_"))
+                 for suite in batch]
+        for suite, (_, log) in zip(batch, run_batch(repo, items, fg, env), strict=True):
+            retain(suite, log)
 
     # Keep the original and the actual failed first attempt in separate selections.
     seeded = work / "refuse-import.sh"
@@ -135,12 +184,8 @@ def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
         f'exec {shlex.quote(str(fg))} "$@"\n', encoding="utf-8",
     )
     seeded.chmod(0o700)
-    rc, log, detail = run_live_suite_to_ndjson(
-        repo, "scripts/e2e/suites/node/tag_lifecycle.sh", seeded,
-        work / "producers" / "seeded_tag_regression", env,
-    )
-    if rc != 1 or not log.is_file():
-        raise RuntimeError(f"expected a real failed tag run, got {rc}: {detail}")
+    regression = ("scripts/e2e/suites/node/tag_lifecycle.sh", work / "producers" / "seeded_tag_regression")
+    (rc, log), = run_batch(repo, [regression], seeded, env, expected=1)
     shutil.copyfile(log, work / "regressed" / "node_tag_lifecycle.ndjson")
     if sha256_file(fg) != original_digest:
         raise RuntimeError("FG_BIN changed during the producer campaign")
