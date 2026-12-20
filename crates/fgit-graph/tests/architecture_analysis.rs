@@ -4,10 +4,10 @@ use fgit_crypto::{
     IdentityDomain, internal_algorithm_id, internal_digest_value, internal_object_id,
 };
 use fgit_graph::{
-    ArchitectureAdvisoryFence, ArchitectureAnalysis, ArchitectureLimits, BuilderProfileId,
-    CrossTimeJoinPolicy, CrossTimeJoinRequest, GraphAuthorityClass, GraphBuilder, GraphEdge,
-    GraphGenerationBody, GraphLimits, GraphNodeId, GraphSourceStamp, GraphViewId, TemporalEdge,
-    TemporalGraphCatalog, TemporalGraphGeneration, TemporalGraphLimits, TemporalNode,
+    ArchitectureAdvisoryFence, ArchitectureAnalysis, ArchitectureLimits, ArchitectureRefusal,
+    BuilderProfileId, CrossTimeJoinPolicy, CrossTimeJoinRequest, GraphAuthorityClass, GraphBuilder,
+    GraphEdge, GraphGenerationBody, GraphLimits, GraphNodeId, GraphSourceStamp, GraphViewId,
+    TemporalEdge, TemporalGraphCatalog, TemporalGraphGeneration, TemporalGraphLimits, TemporalNode,
     TemporalPosition, TemporalProjection, TemporalQueryMode, TemporalQueryResult, TemporalValidity,
 };
 use fgit_types::{CodecVersion, Digest, RepositoryCommitId, SchemaFamily, SchemaId};
@@ -125,6 +125,94 @@ fn transitive_reduction_removes_only_the_redundant_dependency_explanation() {
             GraphEdge::new(node(2), node(3), 1),
         ]
     );
+}
+
+#[test]
+fn reduction_matches_edge_deletion_closure_for_all_four_node_dags() {
+    // Topological order differs from ID order. The two arcs 9 -> 2 share
+    // endpoints but differ in capacity. Removing either must leave the other.
+    let nodes = [node(9), node(2), node(7), node(4)];
+    let choices = [
+        GraphEdge::new(node(9), node(2), 5),
+        GraphEdge::new(node(9), node(2), 1),
+        GraphEdge::new(node(9), node(7), 1),
+        GraphEdge::new(node(9), node(4), 1),
+        GraphEdge::new(node(2), node(7), 1),
+        GraphEdge::new(node(2), node(4), 1),
+        GraphEdge::new(node(7), node(4), 1),
+    ];
+    for mask in 0..(1_usize << choices.len()) {
+        let mut edges: Vec<_> = choices
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, edge)| (mask & (1 << i) != 0).then_some(edge))
+            .collect();
+        edges.sort_unstable();
+        let graph = snapshot(b"dag", &nodes, &edges);
+        let proposal = analysis(&graph)
+            .transitive_reduction()
+            .expect("acyclic subset");
+        // Independent scalar oracle. Repeated full edge scans reach the
+        // fixed point in at most |V| - 1 hops without an adjacency index.
+        let (redundant, retained): (Vec<_>, Vec<_>) = edges.iter().copied().partition(|removed| {
+            let mut reached = std::collections::BTreeSet::from([removed.from]);
+            for _ in 1..nodes.len() {
+                for edge in &edges {
+                    if edge != removed && reached.contains(&edge.from) {
+                        reached.insert(edge.to);
+                    }
+                }
+            }
+            reached.contains(&removed.to)
+        });
+        assert_eq!(proposal.value.redundant_edges, redundant, "mask {mask}");
+        assert_eq!(proposal.value.retained_edges, retained, "mask {mask}");
+        assert_eq!(
+            proposal.witness.observed_operations,
+            u64::from(mask.count_ones())
+        );
+        edges.reverse();
+        let reversed = snapshot(b"dag", &nodes, &edges);
+        assert_eq!(
+            analysis(&reversed)
+                .transitive_reduction()
+                .expect("same DAG in reverse input order"),
+            proposal
+        );
+    }
+    let cycle = snapshot(
+        b"cycle",
+        &nodes,
+        &[choices[0], GraphEdge::new(node(2), node(9), 1)],
+    );
+    assert!(matches!(
+        analysis(&cycle).transitive_reduction(),
+        Err(ArchitectureRefusal::AcyclicGraphRequired)
+    ));
+}
+
+#[test]
+fn reduction_preserves_wide_org_impact_fanout_and_removes_only_the_shortcut() {
+    // Same 400 producers, 36 consumers and single sink as the wide CLI case.
+    let nodes: Vec<_> = (1..=437).map(node).collect();
+    let mut edges: Vec<_> = (1..=400)
+        .flat_map(|from| (401..=436).map(move |to| GraphEdge::new(node(from), node(to), 1)))
+        .collect();
+    edges.extend([
+        GraphEdge::new(node(401), node(437), 1),
+        GraphEdge::new(node(402), node(437), 1),
+    ]);
+    let shortcut = GraphEdge::new(node(1), node(437), 1);
+    edges.push(shortcut);
+    let graph = snapshot(b"wide", &nodes, &edges);
+    let proposal = analysis(&graph)
+        .transitive_reduction()
+        .expect("wide fanout DAG");
+    assert_eq!(edges.pop(), Some(shortcut));
+    assert_eq!(proposal.value.retained_edges, edges);
+    assert_eq!(proposal.value.redundant_edges, [shortcut]);
+    assert_eq!(proposal.witness.observed_operations, 14_403);
 }
 
 #[test]

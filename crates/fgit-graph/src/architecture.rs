@@ -11,8 +11,8 @@ use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_digest_value};
 use fgit_types::{Digest, SchemaFamily, SchemaId};
 
 use crate::{
-    GraphAuthorityClass, GraphEdge, GraphGenerationId, GraphNodeId, GraphSnapshot,
-    TemporalCrossTimeJoin,
+    DeterministicGraph, GraphAuthorityClass, GraphEdge, GraphGenerationId, GraphNodeId,
+    GraphSnapshot, TemporalCrossTimeJoin,
 };
 
 const WITNESS_SCHEMA: SchemaId = SchemaId::new(
@@ -318,7 +318,7 @@ impl<'a> ArchitectureAnalysis<'a> {
             operations = operations
                 .checked_add(1)
                 .ok_or(ArchitectureRefusal::ArithmeticOverflow)?;
-            if has_path_excluding(graph.edges(), edge.from, edge.to, index) {
+            if has_path_excluding(graph, edge.from, edge.to, index) {
                 redundant_edges.push(edge);
                 trace.write_raw_byte(1);
                 encode_edge(&mut trace, edge);
@@ -620,27 +620,18 @@ fn has_directed_cycle(nodes: &[GraphNodeId], edges: &[GraphEdge]) -> bool {
 }
 
 fn has_path_excluding(
-    edges: &[GraphEdge],
+    graph: &DeterministicGraph,
     start: GraphNodeId,
     target: GraphNodeId,
     excluded: usize,
 ) -> bool {
-    let mut outbound: BTreeMap<GraphNodeId, Vec<GraphNodeId>> = BTreeMap::new();
-    for (index, edge) in edges.iter().enumerate() {
-        if index != excluded {
-            outbound.entry(edge.from).or_default().push(edge.to);
-        }
-    }
-    for next in outbound.values_mut() {
-        next.sort_unstable();
-    }
     let mut seen = BTreeSet::from([start]);
     let mut queue = VecDeque::from([start]);
     while let Some(node) = queue.pop_front() {
         if node == target {
             return true;
         }
-        for &next in outbound.get(&node).into_iter().flatten() {
+        for next in graph.successors_excluding(node, excluded) {
             if seen.insert(next) {
                 queue.push_back(next);
             }

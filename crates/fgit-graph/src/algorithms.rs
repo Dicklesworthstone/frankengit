@@ -596,6 +596,21 @@ impl DeterministicGraph {
         &self.edges
     }
 
+    /// Traverse the frozen adjacency in canonical order, omitting just one
+    /// edge-table entry. Parallel arcs can share endpoints but differ in capacity.
+    pub(crate) fn successors_excluding(
+        &self,
+        node: GraphNodeId,
+        excluded: usize,
+    ) -> impl Iterator<Item = GraphNodeId> {
+        self.outbound
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .filter(move |arc| arc.edge_index != excluded)
+            .map(|arc| arc.to)
+    }
+
     /// Computes the deterministic reachable closure from `start`.
     pub(crate) fn reachability(
         &self,
