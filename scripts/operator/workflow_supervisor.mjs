@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { validateDispatchEnvelope } from './workflow_watch.mjs';
-import { absolute, contains, directory, fail, lock, names, parseJson, readPrivate, writeNew } from './workflow_watch_io.mjs';
+import { absolute, contains, directory, fail, lock, names, parseJson, readPrivate, releaseOwner, writeNew } from './workflow_watch_io.mjs';
 
 const MAX_BYTES = 1024 * 1024;
 const MAX_OBSERVATION_FAILURES = 3;
@@ -41,7 +41,9 @@ function execution(value) {
       value.schema_version !== 1 || value.authoritative_check !== false ||
       (value.outcome !== undefined && !['observed_succeeded', 'observed_failed', 'observed_stopped', 'no_matching_workflows'].includes(value.outcome))) fail('Invalid native watcher observation.');
   if (value.type === 'workflow_watch_result' && value.outcome === undefined) fail('Missing native watcher outcome.');
+  if (value.id !== undefined && (typeof value.id !== 'string' || !/^[0-9a-f]{64}$/.test(value.id))) fail('Invalid watcher ID.');
   return { type: value.type, ...(value.reason === undefined ? {} : { reason: value.reason }),
+    ...(value.id === undefined ? {} : { watch_id: value.id }),
     ...(value.commit === undefined ? {} : { commit: value.commit }), ...(value.outcome === undefined ? {} : { outcome: value.outcome }) };
 }
 function watcherStatus(value) {
@@ -69,7 +71,23 @@ function errorObservation(error, stage) {
   const message = String(error?.message ?? error);
   const detail = typeof error?.cleanup_error === 'string' ? `${message}. Cleanup failed: ${error.cleanup_error}` : message;
   return { stage, message: detail.slice(0, 2048),
+    ...(error?.cleanup_error !== undefined ? { cleanup_failed: true } : {}),
     containment_unknown: error?.containment_unknown === true, phase: typeof error?.phase === 'string' ? error.phase.slice(0, 128) : null };
+}
+function retainCompletion(row, stage, error) {
+  // Only project a completed operation through the same bounded summarizers
+  // as the success path. Never put native directories or request keys in a cycle.
+  try {
+    if (stage === 'execution' && error?.retained_observation !== undefined) {
+      row.execution = execution(error.retained_observation);
+    } else if (stage !== 'execution' && error?.retained_operation !== undefined) {
+      row[stage === 'publication_before_execution' ? 'before' : 'after'] = publication(error.retained_operation);
+    }
+  } catch {
+    // A malformed observation cannot replace the primary failure or escape
+    // laneOnce while sibling lanes are still draining.
+    row.error.retained_observation_invalid = true;
+  }
 }
 function aggregate(lanes, signal) {
   return { type: 'workflow_supervisor_cycle', schema_version: 1, lanes,
@@ -144,17 +162,22 @@ export function createController(backend) {
   async function owned(config, signal, work) {
     await directory(config.state_directory);
     const release = await lock(join(config.state_directory, 'owner.lock'));
-    let retain = false;
+    let retain = false, result, failure;
     try {
       try { await binding(config, true, () => signal?.throwIfAborted()); }
       catch (error) {
         if (!signal?.aborted || !Object.is(error, signal.reason)) throw error;
         // The stopped pass or service reports its usual outcome without admitting lanes.
       }
-      const result = await work(() => { retain = true; }); retain ||= result.containment_unknown === true;
+      result = await work(() => { retain = true; }); retain ||= result.containment_unknown === true;
       return result;
-    } catch (error) { retain ||= error?.containment_unknown === true; throw error; }
-    finally { if (!retain) await release(); }
+    } catch (error) {
+      retain ||= error?.containment_unknown === true;
+      failure = error;
+      throw error;
+    } finally {
+      if (!retain) await releaseOwner(release, signal, failure, { retained_operation: result });
+    }
   }
   async function laneOnce(lane, options, mayAdmit, stopAdmission) {
     const row = { name: lane.name }; let stage = 'publication_before_execution';
@@ -182,6 +205,7 @@ export function createController(backend) {
       else if (options.signal?.aborted && Object.is(error, options.signal.reason) &&
           error?.cleanup_error === undefined) return row;
       row.error = errorObservation(error, stage);
+      retainCompletion(row, stage, error);
     }
     return row;
   }
@@ -239,7 +263,8 @@ export function createController(backend) {
           const { error } = row;
           // The watcher assigns this phase only to the read before intent
           // creation. Publication failures and uncertain custody cannot retry.
-          if (error?.stage === 'execution' && error.phase === 'observation' && !error.containment_unknown) {
+          if (error?.stage === 'execution' && error.phase === 'observation' && !error.containment_unknown &&
+              !error.cleanup_failed && !error.retained_observation_invalid && !row.execution) {
             const consecutive = (observationFailures.get(row.name) ?? 0) + 1;
             observationFailures.set(row.name, consecutive);
             if (consecutive < MAX_OBSERVATION_FAILURES) continue;
@@ -248,7 +273,18 @@ export function createController(backend) {
           }
           if (error || row.before?.unknown > 0 || row.after?.unknown > 0) quarantined.add(row.name);
         }
-        if (onCycle) await onCycle(structuredClone({ ...last, cycle: cycles }));
+        if (onCycle) {
+          const cycle = { ...last, cycle: cycles };
+          try { await onCycle(structuredClone(cycle)); }
+          catch (cause) {
+            // Reporters can throw frozen values or a shared cancellation reason.
+            // Keep a private error for any subsequent owner cleanup failure.
+            const failure = new Error(cause?.message ?? String(cause), { cause });
+            failure.retained_operation = cycle;
+            failure.containment_unknown = last.containment_unknown;
+            throw failure;
+          }
+        }
         if (last.containment_unknown || quarantined.size === config.lanes.length || selected.signal?.aborted ||
             (maxCycles && cycles === maxCycles)) break;
         try { await sleep(intervalMs, undefined, { signal: selected.signal }); }

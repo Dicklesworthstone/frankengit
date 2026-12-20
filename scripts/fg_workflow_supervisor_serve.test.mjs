@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController } from './operator/workflow_supervisor.mjs';
@@ -203,6 +204,141 @@ test('the observation phase cannot authorize replay after a publication failure'
   assert.equal(publications, 2);
   assert.deepEqual(result.quarantined, ['lane-0']);
   assert.equal(result.lanes[0].error.stage, 'publication_after_execution');
+});
+
+test('a source read followed by owner cleanup failure cannot spend a transient retry', async t => {
+  const f = await fixture(t, 2), reports = [];
+  let attempts = 0;
+  f.backend.execute = async watch => {
+    if (f.name(watch) === 'lane-1') return idle();
+    attempts++;
+    throw Object.assign(new Error('read interrupted'), { phase: 'observation', cleanup_error: 'owner changed' });
+  };
+  const result = await f.controller.serve(f.config, { maxCycles: 3, intervalMs: 1, onCycle: row => reports.push(row) });
+  assert.equal(attempts, 1);
+  assert.equal(reports[0].lanes[0].error.cleanup_failed, true);
+  assert.match(reports[0].lanes[0].error.message, /read interrupted.*owner changed/);
+  assert.equal(reports[1].lanes[0].skipped, 'recovery_required');
+  assert.equal(reports[2].lanes[1].execution.type, 'workflow_watch_idle');
+  assert.deepEqual(result.quarantined, ['lane-0']);
+  assert.equal(exitCode(result), 1);
+});
+
+test('after the watcher finishes, a cleanup error preserves the run ID and blocks publication', async t => {
+  const f = await fixture(t, 1), id = '5'.repeat(64);
+  f.backend.execute = async () => {
+    throw Object.assign(new Error('owner changed'), {
+      retained_observation: { ...executed('observed_failed'), id, native_directory: '/private/run' },
+    });
+  };
+  const result = await f.controller.serve(f.config, { maxCycles: 3, intervalMs: 1 });
+  const [lane] = result.lanes;
+  assert.equal(lane.execution.watch_id, id);
+  assert.equal(lane.execution.outcome, 'observed_failed');
+  assert.equal(lane.error.stage, 'execution');
+  assert.equal(lane.blocked, true); assert.equal(lane.after, undefined);
+  assert.equal(result.cycles, 1); assert.equal(result.failed, true);
+  assert.ok(!JSON.stringify(result).includes('/private'));
+  assert.deepEqual(f.calls, [['publish', 'lane-0']]);
+});
+
+for (const stage of ['before', 'after']) test('publisher cleanup preserves only validated ' + stage + ' counts', async t => {
+  const f = await fixture(t, 1);
+  let calls = 0;
+  const operation = published({ runs: [{ jobs: 2, committed: 1, pending: 1, refused: 0, unknown: 1, key: 'private-key' }] });
+  f.backend.publish = async () => {
+    if (++calls === 1 && stage === 'after') return published();
+    throw Object.assign(new Error('publication release'), { retained_operation: operation });
+  };
+  const result = await f.controller.once(f.config);
+  const [lane] = result.lanes;
+  assert.equal(lane[stage].committed, 1); assert.equal(lane[stage].unknown, 1);
+  assert.equal(lane.error.stage, 'publication_' + stage + '_execution');
+  assert.equal(result.pending, true); assert.equal(result.failed, true);
+  assert.equal(f.calls.length, stage === 'after' ? 1 : 0);
+  assert.ok(!JSON.stringify(result).includes('private-key'));
+  operation.runs[0].committed = 3;
+  calls = 0;
+  const malformed = await f.controller.once(f.config);
+  assert.equal(malformed.lanes[0][stage], undefined);
+  assert.equal(malformed.lanes[0].error.message, 'publication release');
+  assert.equal(malformed.failed, true);
+});
+
+test('a changed supervisor lock preserves the completed cycle alongside the release failure', async t => {
+  const f = await fixture(t, 1);
+  f.backend.execute = async () => {
+    await mkdir(join(f.state, 'owner.lock', 'held'));
+    return { ...executed(), id: 'c'.repeat(64) };
+  };
+  await assert.rejects(f.controller.once(f.config), error => {
+    assert.match(error.message, /ENOTEMPTY|EEXIST/);
+    assert.equal(error.retained_operation.lanes[0].execution.watch_id, 'c'.repeat(64));
+    assert.equal(error.retained_operation.lanes[0].after.committed, 0);
+    return true;
+  });
+  await assert.rejects(f.controller.once(f.config), { code: 'EEXIST' });
+  assert.deepEqual(await readdir(join(f.state, 'owner.lock')), ['held']);
+});
+
+test('report loss and owner cleanup failure retain both causes and the unmodified cycle', async t => {
+  const f = await fixture(t, 1);
+  await assert.rejects(f.controller.serve(f.config, { maxCycles: 2, intervalMs: 1, async onCycle(row) {
+    row.lanes.length = 0;
+    await mkdir(join(f.state, 'owner.lock', 'held'));
+    throw Object.freeze(new Error('broken output'));
+  } }), error => {
+    assert.equal(error.message, 'broken output');
+    assert.match(error.cleanup_error, /ENOTEMPTY|EEXIST/);
+    assert.equal(error.retained_operation.cycle, 1);
+    assert.equal(error.retained_operation.lanes[0].execution.outcome, 'observed_succeeded');
+    return true;
+  });
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(await readdir(join(f.state, 'owner.lock')), ['held']);
+});
+
+test('a failed final CLI write still reports the completed read-only result on stderr', async t => {
+  const f = await fixture(t, 1), path = join(f.root, 'supervisor.json');
+  const { publisher } = f.config.lanes[0];
+  await mkdir(publisher.state_directory, { mode: 0o700 });
+  await mkdir(publisher.watch.state_directory, { mode: 0o700 });
+  await writeFile(path, JSON.stringify(f.config), { mode: 0o600 });
+  const cli = new URL('./fg_workflow_supervisor.mjs', import.meta.url);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { main, reportCliFailure } from ${JSON.stringify(cli.href)};
+    process.stdout.write = () => { throw new Error('controlled output loss'); };
+    await main(['status', '--config', process.argv[1]]).catch(reportCliFailure);
+  `, path], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.status, 1, child.stderr);
+  assert.equal(child.stdout, '');
+  const diagnostic = JSON.parse(child.stderr);
+  assert.equal(diagnostic.type, 'workflow_supervisor_error');
+  assert.equal(diagnostic.message, 'controlled output loss');
+  assert.equal(diagnostic.retained_operation.type, 'workflow_supervisor_status');
+  assert.equal(diagnostic.retained_operation.read_only, true);
+  assert.equal(diagnostic.retained_operation.lanes[0].watcher.records, 0);
+  assert.deepEqual(await readdir(f.state), []);
+});
+test('a bounded CLI failure preserves both errors even when a full cycle exceeds the stderr budget', () => {
+  const cli = new URL('./fg_workflow_supervisor.mjs', import.meta.url);
+  for (const size of [16, 1024 * 1024]) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { reportCliFailure } from ${JSON.stringify(cli.href)};
+      reportCliFailure(Object.assign(new Error('output failed'), {
+        cleanup_error: 'owner changed', retained_operation: { detail: 'x'.repeat(${size}) },
+      }));
+    `], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(child.status, 1, child.stderr);
+    assert.ok(Buffer.byteLength(child.stderr) <= 1024 * 1024);
+    const value = JSON.parse(child.stderr);
+    assert.equal(value.message, 'output failed'); assert.equal(value.cleanup_error, 'owner changed');
+    if (size === 16) assert.equal(value.retained_operation.detail, 'x'.repeat(size));
+    else {
+      assert.equal(value.retained_operation, undefined);
+      assert.equal(value.retained_operation_exceeds_limit, true);
+    }
+  }
 });
 
 test('an unknown publication is not implicitly resumed during subsequent polling', async t => {

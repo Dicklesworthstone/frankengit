@@ -113,7 +113,12 @@ export async function main(argv = process.argv.slice(2)) {
       : selected.action === 'serve' ? await controller.serve(config, { ...selected.options, signal: stop.signal,
         onCycle: value => writeRecord(process.stdout, value) })
       : await controller.once(config, { ...selected.options, signal: stop.signal });
-    await writeRecord(process.stdout, result);
+    try { await writeRecord(process.stdout, result); }
+    catch (cause) {
+      const failure = new Error(cause?.message ?? String(cause), { cause });
+      failure.retained_operation = result;
+      throw failure;
+    }
     process.exitCode = exitCode(result);
   } finally { process.removeListener('SIGINT', abort); process.removeListener('SIGTERM', abort); }
 }
@@ -123,7 +128,18 @@ export function reportCliFailure(error) {
   process.exitCode = 1;
   const timer = setTimeout(() => process.exit(1), 1000);
   try {
-    process.stderr.write(`workflow-supervisor: ${error?.message ?? String(error)}\n`, () => {
+    const message = error?.message ?? String(error);
+    let text = `workflow-supervisor: ${message}`;
+    if (error?.retained_operation || error?.cleanup_error) {
+      const diagnostic = { type: 'workflow_supervisor_error', schema_version: 1,
+        message: String(message).slice(0, 2048), cleanup_error: error.cleanup_error?.slice(0, 2048),
+        retained_operation: error.retained_operation };
+      text = JSON.stringify(diagnostic);
+      if (Buffer.byteLength(text) >= 1024 * 1024) {
+        text = JSON.stringify({ ...diagnostic, retained_operation: undefined, retained_operation_exceeds_limit: true });
+      }
+    }
+    process.stderr.write(text + '\n', () => {
       clearTimeout(timer);
       process.exit(1);
     });

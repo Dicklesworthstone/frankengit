@@ -143,8 +143,11 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
     require(initial_status["bound"] is False and canonical()["checks"] == [], "unstarted supervisor published state")
     first = call("once", expected=1)[-1]
     lane = first["lanes"][0]
+    original_plan, = publisher.glob("plan-*.json")
     require(first["failed"] is True and first["pending"] is first["containment_unknown"] is False
             and "error" not in lane and lane["execution"]["outcome"] == "observed_failed"
+            and lane["execution"]["watch_id"] == json.loads(original_plan.read_bytes())["watch_id"]
+            and "native_directory" not in lane["execution"]
             and lane["before"]["committed"] == 0 and lane["after"]["committed"] == 3,
             "real workflow failure was hidden or did not reach publication")
     marker = home / "executions"

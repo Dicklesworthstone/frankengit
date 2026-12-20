@@ -66,6 +66,12 @@ pass, 1 for a reported failure/refusal, and 2 for pending or stopped work. A zer
 exit code is not a statement that a protected merge is authorized. Publication
 counts are historical observations, not a current-branch success verdict.
 
+When the watcher finishes a dispatch, `lanes[].execution.watch_id` identifies
+that exact observation. Keep it alongside the commit. Use it as `--watch-id`
+to [select a saved output or step log](OPERATOR_WORKFLOW_LOG_CUSTODY.md#select-a-saved-run)
+or to inspect the matching check plan. A later publication failure leaves the
+execution ID available. An idle poll can have no new ID.
+
 `status` and `reconcile` compare completed watcher run IDs with the publisher's
 saved plan IDs. Each lane's `publication.unplanned_runs` counts completed
 watcher runs whose plan is still missing, including runs that will produce a
@@ -115,6 +121,12 @@ another poll on the next cycle. The service quarantines the lane after three
 consecutive observation failures and resets that count after a successful
 observation. Each failed cycle remains visible in the report.
 
+If releasing the watcher owner also failed, the error includes
+`cleanup_failed: true` and the lane is quarantined immediately. A completed
+watcher result or a publisher summary that preceded a release error stays
+in its original `execution`, `before` or `after` slot alongside the error.
+That observation does not allow the next stage to start.
+
 Other execution and publication errors and unknown publications quarantine the
 lane for the remainder of that service invocation.
 Healthy lanes continue; the affected lane is reported as `recovery_required`.
@@ -145,6 +157,14 @@ and exits explicitly: Node keeps stdout's descriptor open even after destroying
 that stream, so a blocked pipe write must not keep the failed process alive.
 Error reporting itself has a one-second fallback when stderr cannot drain.
 Successfully delivered reports leave the output stream open for the next cycle.
+
+If output fails after a cycle or final result, or supervisor owner cleanup
+fails after completion, inspect stderr for a `workflow_supervisor_error` JSON
+record. Its `retained_operation` contains the completed observation. A second
+failure releasing the lock is reported separately as `cleanup_error`. If the
+diagnostic would exceed the record size limit, it reports
+`retained_operation_exceeds_limit` and omits the observation. Use `status`
+and the original custody records when either output stream is unavailable.
 
 SIGINT/SIGTERM interrupts the polling wait and stops new native admissions while
 already admitted owners drain. A stop observed during publication custody
