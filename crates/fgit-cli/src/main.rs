@@ -193,6 +193,33 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         }
         if arguments[1..]
             .iter()
+            .any(|argument| argument == "--diagnose-latency")
+        {
+            let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
+            let as_json = cleaned_args[1..]
+                .iter()
+                .any(|argument| argument == "--json");
+            let (code, body, card) = fgit_cli::doctor_json::run_repo_doctor_diagnose_latency_cli(
+                &cleaned_args,
+                as_json,
+                explain,
+            );
+            if as_json {
+                println!("{body}");
+            } else {
+                print!("{body}");
+            }
+            if let Some(rendered_card) = card {
+                if as_json {
+                    eprintln!("{rendered_card}");
+                } else {
+                    println!("{rendered_card}");
+                }
+            }
+            return ExitCode::from(code);
+        }
+        if arguments[1..]
+            .iter()
             .any(|argument| argument == "--check-coherence")
         {
             let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
@@ -1451,6 +1478,13 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         Ok(fgit_cli::CliOutcome::DoctorCoherence(report)) => {
             print!("{}", fgit_cli::doctor_json::render_coherence_human(&report));
             ExitCode::from(u8::from(!report.h1_trivial))
+        }
+        Ok(fgit_cli::CliOutcome::DoctorLatencyDiagnosis(report)) => {
+            print!(
+                "{}",
+                fgit_cli::doctor_json::render_latency_diagnosis_human(&report)
+            );
+            ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::Doctor(report)) => {
             println!(

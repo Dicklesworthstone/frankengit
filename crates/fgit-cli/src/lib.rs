@@ -324,6 +324,8 @@ pub enum CliRefusal {
     },
     /// Unknown `--delta-base-mode` value (`linear` or `arborescence` expected).
     InvalidDeltaBaseMode(String),
+    /// Read-only causal latency diagnosis (`fg doctor --diagnose-latency`) failed closed.
+    CausalDiagnosis(String),
 }
 
 impl Display for CliRefusal {
@@ -476,6 +478,9 @@ impl Display for CliRefusal {
                 formatter,
                 "joint-budget ledger recovery failed ({recovery}) and node shutdown also failed ({cleanup})"
             ),
+            Self::CausalDiagnosis(reason) => {
+                write!(formatter, "causal latency diagnosis refused: {reason}")
+            }
         }
     }
 }
@@ -520,6 +525,7 @@ impl Error for CliRefusal {
             | Self::InvalidServeLimit { .. }
             | Self::InvalidPackCompression(_)
             | Self::InvalidDeltaBaseMode(_)
+            | Self::CausalDiagnosis(_)
             | Self::InvalidPosition(_) => None,
         }
     }
@@ -647,6 +653,9 @@ pub enum CliOutcome {
     /// `fg doctor --check-coherence` evaluated finite cellular sheaf cohomology
     /// (`H^1`) across all eight subsystem covers strictly read-only.
     DoctorCoherence(Box<fgit_evidence::sheaf_coherence::CoherenceReport>),
+    /// `fg doctor --diagnose-latency` evaluated counterfactual tail-latency
+    /// recovery over `G_fg` via integer-only `OffPolicyEvaluator` strictly read-only.
+    DoctorLatencyDiagnosis(Box<DoctorLatencyDiagnosisReport>),
     /// `fg serve` completed one bounded, fully drained git-daemon service run.
     Served {
         /// Socket address actually bound for this bounded service run.
@@ -803,6 +812,10 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             let mut show_joint_budget = false;
             let mut repair_joint_budget = false;
             let mut check_coherence = false;
+            let mut diagnose_latency = false;
+            let mut causal_mode: Option<fgit_statistics::CausalMode> = None;
+            let mut evidence_ledger: Option<PathBuf> = None;
+            let mut causal_outcome: Option<fgit_statistics::CausalOutcome> = None;
             let mut i = 0;
             while i < rest.len() {
                 let token = rest[i].as_str();
@@ -828,6 +841,43 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                         check_coherence = true;
                         i += 1;
                     }
+                    "--diagnose-latency" => {
+                        if diagnose_latency {
+                            return Err(CliRefusal::Usage);
+                        }
+                        diagnose_latency = true;
+                        i += 1;
+                    }
+                    "--causal-mode" => {
+                        if causal_mode.is_some() || i + 1 >= rest.len() {
+                            return Err(CliRefusal::Usage);
+                        }
+                        let parsed = fgit_statistics::CausalMode::parse(&rest[i + 1])
+                            .ok_or(CliRefusal::Usage)?;
+                        causal_mode = Some(parsed);
+                        i += 2;
+                    }
+                    "--evidence-ledger" => {
+                        if evidence_ledger.is_some() || i + 1 >= rest.len() {
+                            return Err(CliRefusal::Usage);
+                        }
+                        evidence_ledger = Some(PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--outcome" => {
+                        if causal_outcome.is_some() || i + 1 >= rest.len() {
+                            return Err(CliRefusal::Usage);
+                        }
+                        let parsed = match rest[i + 1].as_str() {
+                            "push-p99" | "push_p99" => fgit_statistics::CausalOutcome::PushP99,
+                            "clone-duration" | "clone_duration" => {
+                                fgit_statistics::CausalOutcome::CloneDuration
+                            }
+                            _ => return Err(CliRefusal::Usage),
+                        };
+                        causal_outcome = Some(parsed);
+                        i += 2;
+                    }
                     "--expected-incarnation" => {
                         if resolution_input.is_some() || i + 1 >= rest.len() {
                             return Err(CliRefusal::Usage);
@@ -847,6 +897,27 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                         i += 1;
                     }
                 }
+            }
+            if diagnose_latency {
+                if check_coherence
+                    || show_joint_budget
+                    || repair_joint_budget
+                    || sample.is_some()
+                {
+                    return Err(CliRefusal::Usage);
+                }
+                return run_doctor_diagnose_latency(
+                    storage_root,
+                    tenant,
+                    repository,
+                    resolution_input,
+                    causal_mode.unwrap_or(fgit_statistics::CausalMode::Scm),
+                    causal_outcome.unwrap_or(fgit_statistics::CausalOutcome::PushP99),
+                    evidence_ledger.as_deref(),
+                );
+            }
+            if causal_mode.is_some() || evidence_ledger.is_some() || causal_outcome.is_some() {
+                return Err(CliRefusal::Usage);
             }
             if check_coherence {
                 if show_joint_budget || repair_joint_budget || sample.is_some() {
@@ -2120,6 +2191,147 @@ fn run_doctor_coherence(
         budget,
     );
     Ok(CliOutcome::DoctorCoherence(Box::new(report)))
+}
+
+/// Read-only Causal SCM latency diagnosis output combining canonical repository
+/// authority authentication, live cellular sheaf `H^1` status, and integer-only
+/// backdoor-adjusted counterfactual intervention rankings (`frankengit-gbvi9`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorLatencyDiagnosisReport {
+    /// Authenticated authority head SHA-256 hex digest (64 hex chars).
+    pub authority_head_sha256: String,
+    /// Repository-domain lowercase hex commit/head token (40 hex for SHA-1, 64 hex for SHA-256).
+    pub domain_git_sha: String,
+    /// Authenticated authority head generation.
+    pub authority_generation: u64,
+    /// Canonical repository incarnation identifier.
+    pub repository_incarnation: String,
+    /// Permanent repository Git hash domain (`sha1` or `sha256`).
+    pub object_format: GitHashAlgorithm,
+    /// Live cellular sheaf `H^1 == 0` coherence flag (`ryafl`).
+    pub sheaf_h1_trivial: bool,
+    /// Live cellular sheaf `H^1` obstruction rank (`ryafl`).
+    pub sheaf_h1_obstruction_rank: usize,
+    /// Source of loaded telemetry ledger (`explicit_ledger`, `auto_discovered`, or `none`).
+    pub evidence_ledger_source: &'static str,
+    /// Core integer-only Causal SCM diagnosis report (`auto_repaired = false`).
+    pub diagnosis: fgit_statistics::CausalDiagnosisReport,
+}
+
+fn load_bounded_causal_observations(
+    path: &Path,
+) -> Result<Vec<fgit_statistics::CausalObservation>, CliRefusal> {
+    let meta = fs::metadata(path).map_err(|err| {
+        CliRefusal::CausalDiagnosis(format!("unable to stat evidence ledger: {err}"))
+    })?;
+    let limit_u64 = u64::try_from(fgit_statistics::MAX_CAUSAL_LEDGER_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
+        return Err(CliRefusal::CausalDiagnosis(format!(
+            "evidence ledger exceeds {} byte cap (observed {} bytes)",
+            fgit_statistics::MAX_CAUSAL_LEDGER_BYTES,
+            meta.len()
+        )));
+    }
+    let raw = fs::read_to_string(path).map_err(|err| {
+        CliRefusal::CausalDiagnosis(format!("unable to read evidence ledger: {err}"))
+    })?;
+    fgit_statistics::parse_causal_observations_ndjson(&raw)
+        .map_err(|err| CliRefusal::CausalDiagnosis(err.to_string()))
+}
+
+fn run_doctor_diagnose_latency(
+    storage_root: &str,
+    tenant: &str,
+    repository: &str,
+    resolution_input: Option<RepositoryResolutionInput>,
+    mode: fgit_statistics::CausalMode,
+    outcome: fgit_statistics::CausalOutcome,
+    evidence_ledger: Option<&Path>,
+) -> Result<CliOutcome, CliRefusal> {
+    let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
+    let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
+
+    // Strictly read-only authority head authentication with clean Asupersync drain.
+    let node = OneNode::open_existing(node_config(
+        storage_root,
+        tenant,
+        repository,
+        None,
+        resolution_input,
+    )?)
+    .map_err(CliRefusal::Node)?;
+    let inspection = node.runtime().block_on(node.doctor(None));
+    let cleanup = node.shutdown();
+    let doctor_report = match (inspection, cleanup) {
+        (Ok(report), Ok(())) => report,
+        (Err(inspection), Ok(())) => return Err(CliRefusal::Node(inspection)),
+        (Ok(_), Err(cleanup)) => return Err(CliRefusal::Node(cleanup)),
+        (Err(inspection), Err(cleanup)) => {
+            return Err(CliRefusal::DoctorCleanup {
+                inspection: Box::new(inspection),
+                cleanup: Box::new(cleanup),
+            });
+        }
+    };
+
+    // Read-only cellular sheaf coherence snapshot (ryafl).
+    let budget = command_timeout_override_duration().unwrap_or(fgit_node::DEFAULT_COHERENCE_BUDGET);
+    let sheaf_report = fgit_node::check_repository_sheaf_coherence_at_storage(
+        Path::new(storage_root),
+        tenant_id,
+        repository_id,
+        resolution_input,
+        budget,
+    );
+
+    let (observations, evidence_ledger_source) = if let Some(ledger_path) = evidence_ledger {
+        (
+            load_bounded_causal_observations(ledger_path)?,
+            "explicit_ledger",
+        )
+    } else {
+        let default_ledger = Path::new(storage_root)
+            .join("maintenance")
+            .join("latency_evidence.ndjson");
+        if default_ledger.is_file() {
+            (
+                load_bounded_causal_observations(&default_ledger)?,
+                "auto_discovered",
+            )
+        } else {
+            (Vec::new(), "none")
+        }
+    };
+
+    let config = fgit_statistics::CausalScmConfig {
+        mode,
+        outcome,
+        ..fgit_statistics::CausalScmConfig::default()
+    };
+    let diagnosis = fgit_statistics::diagnose_causal_latency(&observations, config)
+        .map_err(|err| CliRefusal::CausalDiagnosis(err.to_string()))?;
+
+    let head_digest = fgit_crypto::sha256_digest(doctor_report.authority_head().receipt().body());
+    let authority_head_sha256 = encode_hex_bytes(&head_digest);
+    let object_format = doctor_report.object_format();
+    let domain_git_sha = match object_format {
+        GitHashAlgorithm::Sha1 => authority_head_sha256[..40].to_owned(),
+        GitHashAlgorithm::Sha256 => authority_head_sha256.clone(),
+    };
+
+    Ok(CliOutcome::DoctorLatencyDiagnosis(Box::new(
+        DoctorLatencyDiagnosisReport {
+            authority_head_sha256,
+            domain_git_sha,
+            authority_generation: doctor_report.authority_head().receipt().generation().get(),
+            repository_incarnation: doctor_report.repository_incarnation_id().to_string(),
+            object_format,
+            sheaf_h1_trivial: sheaf_report.h1_trivial,
+            sheaf_h1_obstruction_rank: sheaf_report.h1_obstruction_rank,
+            evidence_ledger_source,
+            diagnosis,
+        },
+    )))
 }
 
 fn run_doctor(

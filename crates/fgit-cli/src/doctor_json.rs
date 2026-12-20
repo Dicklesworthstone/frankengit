@@ -7,10 +7,15 @@
 //! invocations strictly emit `auto_repaired: false` and redact all secret token
 //! patterns before serialization.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use fgit_evidence::galaxy_brain::{
+    ArtifactGraphLinks, CardKind, CardScalar, GalaxyBrainCard, GalaxyBrainCardSpec,
+    GalaxyBrainRefusal,
+};
 use fgit_identity::entitlement::json_quote;
 use fgit_node::{
     DerivedProjectionHealth, DoctorReport, Grade, JointBudgetLedgerRecovery, ServiceClass,
@@ -20,7 +25,7 @@ use fgit_policy::degradation::{
     FailureClass, ForbiddenBehavior, ServiceAction,
 };
 
-use crate::{CliOutcome, CliRefusal, run};
+use crate::{CliOutcome, CliRefusal, DoctorLatencyDiagnosisReport, run};
 
 /// Stable schema identifier for repository `fg doctor --json` output.
 pub const REPO_DOCTOR_JSON_SCHEMA: &str = "frankengit.repo-doctor.v1";
@@ -30,12 +35,17 @@ pub const REPO_DOCTOR_USAGE: &str = "\
 usage:
   fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-oid]
             [--expected-incarnation <hex>] [--joint-budget] [--repair-joint-budget]
-            [--check-coherence] [--explain] [--json]
+            [--check-coherence]
+            [--diagnose-latency [--causal-mode scm|associative]
+                                [--evidence-ledger <path>]
+                                [--outcome push-p99|clone-duration]]
+            [--explain] [--json]
   fg doctor --installation <config-dir> [--json]
 
 Inspects canonical repository authority head, optional sampled Git object integrity
-(SHA-1 or SHA-256), incarnation binding, joint-budget ledger conservation, and
-(--check-coherence) finite cellular sheaf H^1 gluing across all eight subsystem covers.
+(SHA-1 or SHA-256), incarnation binding, joint-budget ledger conservation,
+(--check-coherence) finite cellular sheaf H^1 gluing across all eight subsystem covers,
+and (--diagnose-latency) integer-only SCM backdoor counterfactual latency diagnosis.
 Read-only by default (auto_repaired=false); `--repair-joint-budget` is explicit opt-in.";
 
 const REPO_DOCTOR_NON_CLAIM: &str = "Single-node local repository inspection against canonical authority and sampled local object custody; does not prove distributed consensus or uninspected object completeness.";
@@ -427,6 +437,9 @@ fn render_repo_doctor_outcome_json_with_root(
             let exit_code = u8::from(!report.h1_trivial);
             (exit_code, report.to_json())
         }
+        CliOutcome::DoctorLatencyDiagnosis(report) => {
+            (0, render_latency_diagnosis_json(report))
+        }
         other => {
             let finding = RepoDoctorFinding {
                 code: "FG_DOCTOR_UNEXPECTED_OUTCOME",
@@ -608,6 +621,12 @@ fn classify_refusal(
             "joint_budget_recovery",
             "critical",
             "Inspect maintenance directory permissions and quarantine files before retrying `--repair-joint-budget`.",
+        ),
+        CliRefusal::CausalDiagnosis(_) => (
+            "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED",
+            "causal_scm_diagnosis",
+            "high",
+            "Verify the `--evidence-ledger` NDJSON path, byte cap, and required integer `push_p99_us` fields before retrying `--diagnose-latency`.",
         ),
         _ => {
             let lower = message.to_ascii_lowercase();
@@ -962,6 +981,301 @@ pub fn render_coherence_human(report: &fgit_evidence::sheaf_coherence::Coherence
     out
 }
 
+const CAUSAL_DOCTOR_NON_CLAIM: &str = "Read-only single-node SCM backdoor counterfactual latency diagnosis over declared subsystem DAG G_fg and logged observations (auto_repaired=false); never mutates authority or claims unmeasured confounders are absent.";
+
+/// Builds and digest-verifies the Level 2 Galaxy-Brain Causal Diagnosis Card
+/// for `fg doctor --diagnose-latency` (`frankengit-gbvi9`).
+///
+/// # Errors
+///
+/// Returns [`GalaxyBrainRefusal`] if card bounds or digest verification fail.
+pub fn build_causal_diagnosis_galaxy_brain_card(
+    report: &DoctorLatencyDiagnosisReport,
+) -> Result<GalaxyBrainCard, GalaxyBrainRefusal> {
+    let diag = &report.diagnosis;
+    let top = diag.top_intervention();
+    let runner_up = diag.ranked_interventions.get(1);
+
+    let top_name = top.map_or("none", |entry| entry.intervention.as_str());
+    let top_delta = top.map_or(0, |entry| entry.delta_p99_us);
+    let top_ess = top.map_or(0, |entry| entry.effective_sample_size);
+    let top_cf = top.and_then(|entry| entry.counterfactual_p99_us);
+
+    let substituted = match top_cf {
+        Some(cf_us)
+            if diag.causal_identifiability
+                == fgit_statistics::CausalIdentifiability::IdentifiedBackdoorIps =>
+        {
+            format!(
+                "Δ_p99({top_name}) = {} - {} = {} us (n={}, ess={})",
+                diag.observed_mean_p99_us, cf_us, top_delta, diag.samples, top_ess
+            )
+        }
+        _ => format!(
+            "identifiability={} (n={}/{}, ope_refusals={}, associative_top={} delta={} us)",
+            diag.causal_identifiability.as_str(),
+            diag.samples,
+            diag.min_samples,
+            diag.ope_refusal_count,
+            top_name,
+            top_delta
+        ),
+    };
+
+    let counterfactual = match (diag.causal_identifiability, runner_up) {
+        (
+            fgit_statistics::CausalIdentifiability::IdentifiedBackdoorIps,
+            Some(second),
+        ) => {
+            let margin = top_delta.saturating_sub(second.delta_p99_us);
+            format!(
+                "Ranking flips to {} if counterfactual recovery shifts by > {} us, or falls back to associative-only if positivity/ESS drops below gate.",
+                second.intervention.as_str(),
+                margin
+            )
+        }
+        (fgit_statistics::CausalIdentifiability::InsufficientOverlapAssociativeOnly, _) => {
+            "Causal attribution unlocks once >= min_samples observations achieve two-sided propensity overlap (50_000..=950_000 ppm) and ESS >= 8 in OffPolicyEvaluator.".to_owned()
+        }
+        _ => "Re-run with `--causal-mode scm` to enable Pearl backdoor adjustment via integer OffPolicyEvaluator.".to_owned(),
+    };
+
+    let mut values = BTreeMap::new();
+    values.insert("auto_repaired".to_owned(), CardScalar::Bool(false));
+    values.insert(
+        "authority_generation".to_owned(),
+        CardScalar::Unsigned(u128::from(report.authority_generation)),
+    );
+    values.insert(
+        "backdoor_verified_count".to_owned(),
+        CardScalar::Unsigned(u128::try_from(diag.backdoor_verified_count).unwrap_or(0)),
+    );
+    values.insert(
+        "causal_identifiability".to_owned(),
+        CardScalar::Text(diag.causal_identifiability.as_str().to_owned()),
+    );
+    values.insert(
+        "causal_mode".to_owned(),
+        CardScalar::Text(diag.causal_mode.as_str().to_owned()),
+    );
+    values.insert(
+        "dag_edges".to_owned(),
+        CardScalar::Unsigned(u128::try_from(diag.dag_edges).unwrap_or(0)),
+    );
+    values.insert(
+        "fallback_triggered".to_owned(),
+        CardScalar::Bool(diag.fallback_triggered),
+    );
+    values.insert(
+        "identified_count".to_owned(),
+        CardScalar::Unsigned(u128::try_from(diag.identified_count).unwrap_or(0)),
+    );
+    values.insert(
+        "observed_mean_p99_us".to_owned(),
+        CardScalar::Signed(i128::from(diag.observed_mean_p99_us)),
+    );
+    values.insert(
+        "ope_refusal_count".to_owned(),
+        CardScalar::Unsigned(u128::try_from(diag.ope_refusal_count).unwrap_or(0)),
+    );
+    values.insert(
+        "outcome".to_owned(),
+        CardScalar::Text(diag.outcome.as_str().to_owned()),
+    );
+    values.insert(
+        "samples".to_owned(),
+        CardScalar::Unsigned(u128::try_from(diag.samples).unwrap_or(0)),
+    );
+    values.insert(
+        "sheaf_h1_obstruction_rank".to_owned(),
+        CardScalar::Unsigned(u128::try_from(report.sheaf_h1_obstruction_rank).unwrap_or(0)),
+    );
+    values.insert(
+        "sheaf_h1_trivial".to_owned(),
+        CardScalar::Bool(report.sheaf_h1_trivial),
+    );
+    values.insert(
+        "top_delta_p99_us".to_owned(),
+        CardScalar::Signed(i128::from(top_delta)),
+    );
+    values.insert(
+        "top_effective_sample_size".to_owned(),
+        CardScalar::Unsigned(u128::from(top_ess)),
+    );
+    values.insert(
+        "top_intervention".to_owned(),
+        CardScalar::Text(top_name.to_owned()),
+    );
+
+    let evidence_id = format!(
+        "causal-{}",
+        &diag.report_sha256[..16.min(diag.report_sha256.len())]
+    );
+    let policy_id = format!("sha256:{}", diag.report_sha256);
+    let trace_id = format!("fg-doctor-latency-gen-{}", report.authority_generation);
+    let links = ArtifactGraphLinks::try_new(
+        "CLM-CAUSAL-SCM-DIAGNOSIS",
+        evidence_id,
+        policy_id,
+        trace_id,
+        report.domain_git_sha.clone(),
+        report.object_format.as_str(),
+    )?;
+
+    let card = GalaxyBrainCard::build(GalaxyBrainCardSpec {
+        card_kind: CardKind::Voi,
+        title: "Causal SCM Counterfactual Latency Diagnosis".to_owned(),
+        equation: "Δ_p99(do(a)) = E[Y] - Σ_z P(Z=z)·E[Y | X=0, Z=z] (OffPolicyEvaluator IPS)"
+            .to_owned(),
+        substituted,
+        values,
+        intuition: "Adjusts each candidate operator intervention over its verified Pearl backdoor set Z in G_fg using integer-only OffPolicyEvaluator IPS, refusing causal claims fail-closed whenever positivity or ESS fails.".to_owned(),
+        assumptions: vec![
+            "subsystem_causal_dag_G_fg_acyclic_and_complete_for_declared_mechanisms".to_owned(),
+            "pearl_backdoor_criterion_verified_via_bayes_ball_on_mutilated_G_underline_X".to_owned(),
+            "two_sided_positivity_and_ess_enforced_by_integer_OffPolicyEvaluator".to_owned(),
+            "strictly_read_only_advisory_auto_repaired_false_never_mutates_authority".to_owned(),
+        ],
+        counterfactual,
+        evidence_links: links,
+    })?;
+    card.verify_digest()?;
+    Ok(card)
+}
+
+/// Renders a read-only Causal SCM latency diagnosis report with its embedded
+/// Level 2 Galaxy-Brain Causal Diagnosis Card as canonical JSON.
+#[must_use]
+pub fn render_latency_diagnosis_json(report: &DoctorLatencyDiagnosisReport) -> String {
+    let diag = &report.diagnosis;
+    let diag_json = diag.to_canonical_json();
+    let diag_inner = diag_json
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(&diag_json);
+    let card_json = match build_causal_diagnosis_galaxy_brain_card(report) {
+        Ok(card) => card.to_canonical_json(),
+        Err(refusal) => format!(
+            "{{\"error\":{}}}",
+            json_quote(&redact_doctor_secrets(&refusal.to_string()))
+        ),
+    };
+    let mut out = String::with_capacity(diag_json.len() + card_json.len() + 512);
+    let _ = write!(
+        out,
+        "{{{diag_inner},\"authority_head\":{},\"authority_generation\":{},\"repository_incarnation\":{},\"object_format\":{},\"sheaf_h1_trivial\":{},\"sheaf_h1_obstruction_rank\":{},\"evidence_ledger_source\":{},\"galaxy_brain_card\":{card_json},\"non_claim\":{}}}",
+        json_quote(&report.authority_head_sha256),
+        report.authority_generation,
+        json_quote(&report.repository_incarnation),
+        json_quote(report.object_format.as_str()),
+        report.sheaf_h1_trivial,
+        report.sheaf_h1_obstruction_rank,
+        json_quote(report.evidence_ledger_source),
+        json_quote(CAUSAL_DOCTOR_NON_CLAIM),
+    );
+    redact_doctor_secrets(&out)
+}
+
+/// Renders a human-readable summary of a Causal SCM latency diagnosis report.
+#[must_use]
+pub fn render_latency_diagnosis_human(report: &DoctorLatencyDiagnosisReport) -> String {
+    let diag = &report.diagnosis;
+    let mut out = String::with_capacity(768);
+    let _ = writeln!(
+        out,
+        "causal_scm_diagnosis: identifiability={}; mode={}; outcome={}; fallback_triggered={}; auto_repaired={}; samples={}; observed_mean_p99_us={}; object_format={}; generation={}; sheaf_h1_trivial={}",
+        diag.causal_identifiability.as_str(),
+        diag.causal_mode.as_str(),
+        diag.outcome.as_str(),
+        diag.fallback_triggered,
+        diag.auto_repaired,
+        diag.samples,
+        diag.observed_mean_p99_us,
+        report.object_format.as_str(),
+        report.authority_generation,
+        report.sheaf_h1_trivial,
+    );
+    for (idx, item) in diag.ranked_interventions.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  #{}: {} [{}] delta_p99_us={} associative_delta_us={} ess={} active={}/{} -- {}",
+            idx + 1,
+            item.intervention.as_str(),
+            item.status.as_str(),
+            item.delta_p99_us,
+            item.associative_delta_us,
+            item.effective_sample_size,
+            item.active_samples,
+            diag.samples,
+            item.intervention.operator_hint(),
+        );
+    }
+    out
+}
+
+/// Executes `fg doctor ... --diagnose-latency [--json] [--explain]` and returns
+/// `(exit_code, primary_output, optional_galaxy_brain_card)`.
+#[must_use]
+pub fn run_repo_doctor_diagnose_latency_cli(
+    arguments: &[String],
+    as_json: bool,
+    explain: bool,
+) -> (u8, String, Option<String>) {
+    let mut json_count = 0usize;
+    let mut filtered = Vec::with_capacity(arguments.len());
+    for arg in arguments {
+        if arg == "--json" {
+            json_count += 1;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    if json_count > 1 {
+        let out = if as_json {
+            render_repo_doctor_refusal_json(&CliRefusal::Usage)
+        } else {
+            format!("{}", CliRefusal::Usage)
+        };
+        return (2, out, None);
+    }
+    match run(&filtered) {
+        Ok(CliOutcome::DoctorLatencyDiagnosis(report)) => {
+            let body = if as_json {
+                render_latency_diagnosis_json(&report)
+            } else {
+                render_latency_diagnosis_human(&report)
+            };
+            let card = if explain {
+                build_causal_diagnosis_galaxy_brain_card(&report)
+                    .ok()
+                    .map(|c| {
+                        if as_json {
+                            c.to_canonical_json()
+                        } else {
+                            c.render_unicode_box()
+                        }
+                    })
+            } else {
+                None
+            };
+            (0, body, card)
+        }
+        Ok(other) => {
+            let (code, json) = render_repo_doctor_outcome_json(&other);
+            (code, json, None)
+        }
+        Err(refusal) => {
+            let exit_code = refusal_exit_code(&refusal);
+            let body = if as_json {
+                render_repo_doctor_refusal_json(&refusal)
+            } else {
+                format!("{refusal}")
+            };
+            (exit_code, body, None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,5 +1392,136 @@ mod tests {
         assert_eq!(code, 2);
         assert!(json.contains("\"code\":\"FG_DOCTOR_USAGE_ERROR\""));
         assert!(json.contains("\"auto_repaired\":false"));
+    }
+
+    #[test]
+    fn doctor_diagnose_latency_cli_handles_scm_associative_fallback_and_galaxy_brain_card() {
+        let tenant = "11111111111111111111111111111111";
+        let repo = "22222222222222222222222222222222";
+        for fmt in ["sha1", "sha256"] {
+            let base = std::env::temp_dir().join(format!(
+                "fg-cli-causal-scm-{fmt}-{}-{}",
+                std::process::id(),
+                COHERENCE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&base).expect("create temp dir");
+            let root_str = base.to_string_lossy().into_owned();
+            let init_args = vec![
+                "init".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                fmt.to_owned(),
+            ];
+            run(&init_args).expect("init repo");
+
+            // 1. No evidence ledger -> deterministic insufficient_overlap_associative_only fallback, auto_repaired=false.
+            let no_ledger_args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--diagnose-latency".to_owned(),
+                "--json".to_owned(),
+            ];
+            let (fb_code, fb_body, fb_card) =
+                run_repo_doctor_diagnose_latency_cli(&no_ledger_args, true, true);
+            assert_eq!(fb_code, 0, "fallback should exit 0: {fb_body}");
+            assert!(fb_body.contains("\"causal_identifiability\":\"insufficient_overlap_associative_only\""));
+            assert!(fb_body.contains("\"fallback_triggered\":true"));
+            assert!(fb_body.contains("\"auto_repaired\":false"));
+            assert!(fb_body.contains(&format!("\"object_format\":\"{fmt}\"")));
+            assert!(fb_card.expect("explain card").contains("\"card_kind\":\"voi\""));
+
+            // 2. Confounded ledger: ArrivalRate confounds CacheMisses & PushP99 while IndexMaintLoad is true root cause.
+            let ledger_path = base.join("confounded_ledger.ndjson");
+            let mut lines = String::new();
+            let mut seq: u64 = 0;
+            for rep in 0..16u64 {
+                for (arrival, cache, maint) in [
+                    (false, false, false),
+                    (false, false, true),
+                    (false, false, false),
+                    (false, false, true),
+                    (false, false, false),
+                    (false, true, true),
+                    (true, true, false),
+                    (true, true, true),
+                    (true, true, false),
+                    (true, true, true),
+                    (true, true, false),
+                    (true, false, true),
+                ] {
+                    seq += 1;
+                    let push_us = 2_000
+                        + if arrival { 42_000 } else { 0 }
+                        + if maint { 14_000 } else { 0 }
+                        + if cache { 100 } else { 0 }
+                        + i64::try_from(rep % 3).unwrap_or(0) * 50;
+                    let _ = writeln!(
+                        lines,
+                        "{{\"seq\":{seq},\"arrival_rate_high\":{arrival},\"repo_size_large\":false,\"pack_work_high\":{arrival},\"combiner_window_high\":false,\"index_maint_active\":{maint},\"repair_active\":false,\"cpu_pressure_high\":{},\"fsync_queue_high\":{maint},\"cache_misses_high\":{cache},\"push_p99_us\":{push_us},\"clone_duration_us\":9000}}",
+                        arrival || maint
+                    );
+                }
+            }
+            fs::write(&ledger_path, &lines).expect("write ledger");
+            let ledger_str = ledger_path.to_string_lossy().into_owned();
+
+            let scm_args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--diagnose-latency".to_owned(),
+                "--evidence-ledger".to_owned(),
+                ledger_str.clone(),
+                "--json".to_owned(),
+            ];
+            let (scm_code, scm_body, scm_card) =
+                run_repo_doctor_diagnose_latency_cli(&scm_args, true, true);
+            assert_eq!(scm_code, 0, "scm should succeed: {scm_body}");
+            assert!(scm_body.contains("\"causal_identifiability\":\"identified_backdoor_ips\""));
+            assert!(scm_body.contains("\"top_intervention\":\"do(shed_index_maint)\""));
+            assert!(scm_body.contains("\"auto_repaired\":false"));
+            assert!(scm_body.contains("\"galaxy_brain_card\":{\"assumptions\":["));
+            assert!(scm_body.contains("\"card_kind\":\"voi\""));
+            assert!(scm_body.contains("\"schema_version\":1"));
+            assert!(scm_card.expect("scm explain card").contains("\"card_kind\":\"voi\""));
+
+            // 3. Explicit --causal-mode associative rollback mis-ranks CacheMisses #1.
+            let assoc_args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--diagnose-latency".to_owned(),
+                "--causal-mode".to_owned(),
+                "associative".to_owned(),
+                "--evidence-ledger".to_owned(),
+                ledger_str,
+                "--json".to_owned(),
+            ];
+            let (assoc_code, assoc_body, _) =
+                run_repo_doctor_diagnose_latency_cli(&assoc_args, true, false);
+            assert_eq!(assoc_code, 0);
+            assert!(assoc_body.contains("\"causal_identifiability\":\"associative_rollback_requested\""));
+            assert!(assoc_body.contains("\"top_intervention\":\"do(switch_s3_fifo)\""));
+
+            // 4. Unknown --causal-mode fails closed with exit 2.
+            let bad_args = vec![
+                "doctor".to_owned(),
+                root_str,
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--diagnose-latency".to_owned(),
+                "--causal-mode".to_owned(),
+                "bogus".to_owned(),
+            ];
+            let (bad_code, _, _) = run_repo_doctor_diagnose_latency_cli(&bad_args, true, false);
+            assert_eq!(bad_code, 2);
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

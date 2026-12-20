@@ -131,6 +131,7 @@
 
 pub mod authority;
 pub mod beta_bernoulli;
+pub mod causal_scm;
 pub mod composition_guard;
 pub mod conformal;
 pub mod controller;
@@ -152,6 +153,15 @@ pub use authority::{
 pub use beta_bernoulli::{
     ArmComparison, ArmVerdict, BetaAssumptionFailure, BetaPrior, BetaRefusal, IncrementalPosterior,
     Outcomes, Posterior,
+};
+pub use causal_scm::{
+    BackdoorCertificate, CAUSAL_DIAGNOSIS_SCHEMA, CAUSAL_NODE_COUNT, CAUSAL_PPM_SCALE,
+    CausalDiagnosisReport, CausalIdentifiability, CausalIntervention, CausalMode, CausalNode,
+    CausalObservation, CausalOutcome, CausalScmConfig, CausalScmRefusal,
+    DEFAULT_CAUSAL_MAX_BEHAVIOR_PPM, DEFAULT_CAUSAL_MIN_BEHAVIOR_PPM, DEFAULT_CAUSAL_MIN_ESS,
+    DEFAULT_CAUSAL_MIN_SAMPLES, InterventionEstimate, InterventionStatus, MAX_CAUSAL_LEDGER_BYTES,
+    MAX_CAUSAL_OBSERVATIONS, SUBSYSTEM_DAG_EDGES, SubsystemCausalDag, diagnose_causal_latency,
+    parse_causal_observations_ndjson,
 };
 pub use composition_guard::{
     CANONICAL_SIX_TIER_SEPARATION_PROVEN, CompositionGuardRefusal, ControllerTier,
