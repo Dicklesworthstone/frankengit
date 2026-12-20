@@ -4679,6 +4679,7 @@ const fn to_pack_eviction_policy(policy: EvictionPolicy) -> PackEvictionPolicy {
 pub(crate) struct CachedDecodedObject {
     pub(crate) object_type: ObjectType,
     pub(crate) payload: Arc<[u8]>,
+    pub(crate) namespace: Arc<[u8]>,
     pub(crate) backing_stamp: fgit_object_fabric::local::BackingFileStamp,
 }
 
@@ -4691,6 +4692,7 @@ pub(crate) struct NodeObjectFabric {
     inner: LocalFilesystemFabric,
     tenant_id: TenantId,
     repository_id: RepositoryId,
+    namespace: Arc<[u8]>,
     object_decode_cache: Arc<ShardedS3FifoCache<GitOid, CachedDecodedObject>>,
 }
 
@@ -4699,19 +4701,34 @@ impl NodeObjectFabric {
         inner: LocalFilesystemFabric,
         tenant_id: TenantId,
         repository_id: RepositoryId,
+        namespace: Arc<[u8]>,
         object_decode_cache: Arc<ShardedS3FifoCache<GitOid, CachedDecodedObject>>,
     ) -> Self {
         Self {
             inner,
             tenant_id,
             repository_id,
+            namespace,
             object_decode_cache,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rebind(&mut self, inner: LocalFilesystemFabric) {
         self.inner = inner;
         self.object_decode_cache.clear();
+    }
+
+    /// Rebinds an unopened preliminary fabric to the authenticated incarnation
+    /// namespace during `OneNode::init` / `OneNode::open_existing`.
+    ///
+    /// Preserves the process-shared `object_decode_cache` across concurrent
+    /// request handles (`fg serve-http`, `git-daemon`), because the preliminary
+    /// fabric has never been exposed and every cached object verifies both its
+    /// exact `namespace` and `backing_stamp.still_matches()` before reuse.
+    pub(crate) fn rebind_unopened(&mut self, inner: LocalFilesystemFabric, namespace: &[u8]) {
+        self.inner = inner;
+        self.namespace = Arc::from(namespace);
     }
 }
 
@@ -4924,10 +4941,16 @@ impl VerifiedFabricPackSource<'_> {
             *id,
         );
         let cached_hit = match self.fabric.object_decode_cache.get_cloned(&cache_key) {
-            Some(cached) if cached.backing_stamp.still_matches() => Some(cached),
+            Some(cached)
+                if cached.namespace.as_ref() == self.fabric.namespace.as_ref()
+                    && cached.backing_stamp.still_matches() =>
+            {
+                Some(cached)
+            }
             Some(_) => {
-                // Canonical backing file disappeared, compacted, or changed on
-                // disk: evict the stale hint and fail closed via canonical read.
+                // Canonical backing file disappeared, compacted, changed on
+                // disk, or belonged to a different incarnation namespace: evict
+                // the stale hint and fail closed via canonical read.
                 let _ = self.fabric.object_decode_cache.remove(&cache_key);
                 None
             }
@@ -4956,6 +4979,7 @@ impl VerifiedFabricPackSource<'_> {
                                 CachedDecodedObject {
                                     object_type,
                                     payload: Arc::clone(&payload),
+                                    namespace: Arc::clone(&self.fabric.namespace),
                                     backing_stamp,
                                 },
                                 weight,
@@ -11689,6 +11713,7 @@ impl OneNode {
             fabric_inner,
             config.tenant_id,
             config.repository_id,
+            Arc::from(namespace.as_slice()),
             Arc::clone(&config.object_decode_cache),
         );
         let outcome_checkpoint_fabric = open_local_fabric(
@@ -15795,7 +15820,7 @@ impl OneNode {
             self.service_config.fabric_stored_object_limit(),
             self.segment_limits.clone(),
         )?;
-        self.fabric.rebind(fabric);
+        self.fabric.rebind_unopened(fabric, &namespace);
         self.namespace = namespace;
         Ok(())
     }

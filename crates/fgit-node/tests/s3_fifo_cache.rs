@@ -498,3 +498,105 @@ fn sixteen_shard_concurrent_stress_enforces_byte_ceilings_domain_isolation_and_c
     assert!(single.is_empty());
     single.clear();
 }
+
+#[test]
+fn open_existing_rebind_preserves_shared_object_decode_cache_across_requests() {
+    let scratch = Scratch::new("rebind-shared-cache");
+    let main_ref = RefName::try_new(b"refs/heads/main").expect("main ref");
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (git_dir, hot_paths, _cold_paths) = build_fixture_git_dir(&scratch.0, format, 4, 2);
+        let node_dir = scratch.0.join(format!("node-{format:?}"));
+
+        // Process 1: initialize and seed repository under its original incarnation.
+        let init_node =
+            open_node_with_policy(&node_dir, format, EvictionPolicy::S3FifoAdaptive, 64 * 1024, 0);
+        let req_init = init_node.request_context();
+        let _ = init_node
+            .runtime()
+            .block_on(init_node.import_loose_git_directory_durable_in(
+                &req_init,
+                &git_dir,
+                OWNER,
+                format!("seed-rebind-{format:?}").as_bytes(),
+            ))
+            .expect("import fixture");
+        let head_id = init_node
+            .runtime()
+            .block_on(init_node.materialize_admission_in(&req_init))
+            .expect("materialize head")
+            .basis()
+            .id();
+        init_node.shutdown().expect("shutdown init");
+
+        // Process 2 (`fg serve-http`): fresh `NodeConfig::new` has a distinct
+        // preliminary `creation_repository_incarnation_id`, so EVERY
+        // `OneNode::open_existing(server_config.clone())` enters
+        // `rebind_object_fabric`. It MUST NOT wipe the shared `object_decode_cache`!
+        let server_config = NodeConfig::new(node_dir.clone(), TENANT_A, REPO_A)
+            .with_object_format(format)
+            .with_eviction_policy(EvictionPolicy::S3FifoAdaptive)
+            .with_object_decode_cache_bytes(256 * 1024)
+            .with_pack_cache_bytes(0)
+            .with_worker_threads(2);
+
+        let mut req1 = OneNode::open_existing(server_config.clone()).expect("open_existing req1");
+        let head1 = req1
+            .runtime()
+            .block_on(req1.authenticate_authority_head())
+            .expect("auth head req1");
+        req1.bring_into_service(head1.receipt().generation())
+            .expect("req1 live");
+        let cx1 = req1.request_context();
+        let _ = req1
+            .runtime()
+            .block_on(req1.verified_blob_in(
+                &cx1,
+                &RefVisibility::default(),
+                &main_ref,
+                hot_paths[0].as_bytes(),
+                head_id,
+            ))
+            .expect("warm read on req1");
+        let entries_before = req1.object_decode_cache_stats().entries_resident;
+        assert!(
+            entries_before > 0,
+            "req1 must populate shared object_decode_cache ({format:?})"
+        );
+        req1.shutdown().expect("shutdown req1");
+
+        let mut req2 = OneNode::open_existing(server_config).expect("open_existing req2");
+        let head2 = req2
+            .runtime()
+            .block_on(req2.authenticate_authority_head())
+            .expect("auth head req2");
+        req2.bring_into_service(head2.receipt().generation())
+            .expect("req2 live");
+        assert_eq!(
+            req2.object_decode_cache_stats().entries_resident,
+            entries_before,
+            "rebind_object_fabric on open_existing must NOT wipe shared object_decode_cache ({format:?})"
+        );
+        let hits_before = req2.object_decode_cache_stats().hits;
+        let cx2 = req2.request_context();
+        let env = req2
+            .runtime()
+            .block_on(req2.verified_blob_in(
+                &cx2,
+                &RefVisibility::default(),
+                &main_ref,
+                hot_paths[0].as_bytes(),
+                head_id,
+            ))
+            .expect("cached read across open_existing");
+        let verified =
+            verify_blob_against_head(head_id, &main_ref, hot_paths[0].as_bytes(), &env)
+                .expect("verify blob");
+        assert!(verified.bytes.starts_with(b"hot-working-set-file-000"));
+        assert!(
+            req2.object_decode_cache_stats().hits > hits_before,
+            "second request handle opening same incarnation must earn object_decode_cache hits ({format:?})"
+        );
+        req2.shutdown().expect("shutdown req2");
+    }
+}

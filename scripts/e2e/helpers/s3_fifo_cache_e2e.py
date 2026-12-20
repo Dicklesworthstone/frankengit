@@ -33,14 +33,16 @@ PRINCIPAL = "33333333333333333333333333333333"
 TOKEN_RAW = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 REVOKED_TOKEN_RAW = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
 # 16 shards -> 16 KiB/shard -> small_cap = 1638 B -> oversize_small_threshold = 409 B.
-# Hot blobs (180 B + 128 B overhead = 308 B <= 409 B) promote cleanly into Main.
-# Cold blobs (240 B + 128 B overhead = 368 B <= 409 B): 1120 * 368 B = 412 KiB > 256 KiB
-# flushes every shard under LRU while bouncing off Small under S3-FIFO!
+# Hot blobs (180 B + 128 B overhead = 308 B <= 409 B): 48 * 308 B = 14.8 KiB fits easily
+# in Main (230 KiB) and warms cleanly in Small -> promotes to Main.
+# Cold blobs (240 B + 128 B overhead = 368 B <= 409 B): each cold branch holds
+# 900 * 368 B = 331 KiB > 256 KiB, flushing the full LRU cache on every cold clone
+# while bouncing cleanly off S3-FIFO Small without evicting Main!
 CACHE_KIB = 256
 CACHE_BYTES = CACHE_KIB * 1024
-HOT_COUNT = 24
+HOT_COUNT = 48
 COLD_DIRS = 10
-COLD_PER_DIR = 60
+COLD_PER_DIR = 90
 OVERSIZED_BYTES = 320 * 1024  # Strictly larger than total 256 KiB cache budget!
 
 
@@ -127,24 +129,31 @@ def build_fixture_repo(git_dir: pathlib.Path, fmt: str) -> dict:
     main_commit_oid = build_commit(git_dir, fmt, main_tree_oid, f"qi3s cold scan 1 ({fmt})")
     (git_dir / "refs" / "heads" / "main").write_text(main_commit_oid.hex() + "\n", encoding="utf-8")
 
-    # Distinct second cold-scan branch so two concurrent cold clones scan 1,200
-    # truly unique one-hit cold objects (no artificial 2-hit overlap on cold data).
-    cold2_entries: list[tuple[str, bytes, bytes]] = list(hot_entries)
-    for d in range(COLD_DIRS):
-        sub_entries2: list[tuple[str, bytes, bytes]] = []
-        for j in range(COLD_PER_DIR):
-            name = f"cold2_{d:02d}_{j:03d}.txt"
-            prefix = f"cold-scan-b-{fmt}-{d:02d}-{j:03d}\n".encode("ascii")
-            payload = (prefix + (b"D" * 240))[:240]
-            oid = write_loose_object(git_dir, fmt, "blob", payload)
-            sub_entries2.append(("100644", name.encode("ascii"), oid))
-        sub_tree2_oid = build_tree(git_dir, fmt, sub_entries2)
-        cold2_entries.append(("40000", f"cold2_dir_{d:02d}".encode("ascii"), sub_tree2_oid))
-    cold2_tree_oid = build_tree(git_dir, fmt, cold2_entries)
-    cold2_commit_oid = build_commit(git_dir, fmt, cold2_tree_oid, f"qi3s cold scan 2 ({fmt})")
-    (git_dir / "refs" / "heads" / "cold-scan-2").write_text(
-        cold2_commit_oid.hex() + "\n", encoding="utf-8"
-    )
+    # Distinct second and third cold-scan branches so three interleaved cold clones
+    # each sweep 900 unique one-hit cold objects (331 KiB > 256 KiB cache budget per scan).
+    for branch_idx, (branch_name, prefix_tag, fill_byte) in enumerate(
+        (
+            ("cold-scan-2", "cold-scan-b", b"D"),
+            ("cold-scan-3", "cold-scan-c", b"E"),
+        ),
+        start=2,
+    ):
+        cold_entries: list[tuple[str, bytes, bytes]] = list(hot_entries)
+        for d in range(COLD_DIRS):
+            sub_entries_n: list[tuple[str, bytes, bytes]] = []
+            for j in range(COLD_PER_DIR):
+                name = f"cold{branch_idx}_{d:02d}_{j:03d}.txt"
+                prefix = f"{prefix_tag}-{fmt}-{d:02d}-{j:03d}\n".encode("ascii")
+                payload = (prefix + (fill_byte * 240))[:240]
+                oid = write_loose_object(git_dir, fmt, "blob", payload)
+                sub_entries_n.append(("100644", name.encode("ascii"), oid))
+            sub_tree_n = build_tree(git_dir, fmt, sub_entries_n)
+            cold_entries.append(("40000", f"cold{branch_idx}_dir_{d:02d}".encode("ascii"), sub_tree_n))
+        cold_tree_n = build_tree(git_dir, fmt, cold_entries)
+        cold_commit_n = build_commit(git_dir, fmt, cold_tree_n, f"qi3s cold scan {branch_idx} ({fmt})")
+        (git_dir / "refs" / "heads" / branch_name).write_text(
+            cold_commit_n.hex() + "\n", encoding="utf-8"
+        )
     return {
         "hot_paths": hot_paths,
         "oversized_sha256": hashlib.sha256(oversized_payload).hexdigest(),
@@ -385,24 +394,41 @@ def run_policy_trial(
                 "exit_code": proc.returncode,
             }
 
-        # 2. Concurrent cold full-repo pinned git clones across TWO distinct cold
-        #    branches (1,200 unique one-hit cold blobs = 441 KiB >> 256 KiB cap!)
-        #    interleaved with hot browse traffic.
+        # 2. Multi-round interleaved cold full-repo scans (each 900 unique cold
+        #    blobs = 331 KiB > 256 KiB cache budget) paired with hot working-set
+        #    fetches and concurrent browse traffic, directly stressing scan-pollution
+        #    immunity in object_decode_cache!
         clone_digests: list[str] = []
+        c1_dig, _ = run_pinned_git_clone(git_bin, url, work_trial / "clone_1", "main", verify_fsck=True)
+        clone_digests.append(c1_dig)
+        for r in range(2):
+            td, dt_fetch = run_pinned_git_clone(
+                git_bin, url, work_trial / f"post_hot_r1_{r}", "hot", verify_fsck=(r == 0)
+            )
+            assert td == hot_tree_digest, "post-scan-1 hot tree digest mismatch"
+            hot_fetch_latencies_us.append(dt_fetch)
+
+        c2_dig, _ = run_pinned_git_clone(git_bin, url, work_trial / "clone_2", "cold-scan-2", verify_fsck=True)
+        clone_digests.append(c2_dig)
+        for r in range(2):
+            td, dt_fetch = run_pinned_git_clone(
+                git_bin, url, work_trial / f"post_hot_r2_{r}", "hot", verify_fsck=False
+            )
+            assert td == hot_tree_digest, "post-scan-2 hot tree digest mismatch"
+            hot_fetch_latencies_us.append(dt_fetch)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_clone1 = pool.submit(run_pinned_git_clone, git_bin, url, work_trial / "clone_1", "main", True)
-            f_clone2 = pool.submit(run_pinned_git_clone, git_bin, url, work_trial / "clone_2", "cold-scan-2", True)
-            for p in hot_paths:
+            f_clone3 = pool.submit(run_pinned_git_clone, git_bin, url, work_trial / "clone_3", "cold-scan-3", True)
+            for p in hot_paths[:16]:
                 body, dt_api, _ = post_source_blobs(host, port, route, fmt, "refs/heads/hot", [p], auth_header)
                 assert hashlib.sha256(body).hexdigest() == golden_api_digests[p]
                 hot_api_latencies_us.append(dt_api)
-            c1_dig, _ = f_clone1.result()
-            c2_dig, _ = f_clone2.result()
-            clone_digests.extend([c1_dig, c2_dig])
+            c3_dig, _ = f_clone3.result()
+            clone_digests.append(c3_dig)
 
         # 3. Post-clone hot fetch + browse sweep (directly measures scan-pollution immunity
         #    in object_decode_cache!).
-        for r in range(10):
+        for r in range(6):
             td, dt_fetch = run_pinned_git_clone(
                 git_bin, url, work_trial / f"post_hot_{r}", "hot", verify_fsck=(r == 0)
             )
