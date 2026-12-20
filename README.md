@@ -2027,6 +2027,14 @@ which can be zero. These flags do not cap graph construction, traversal
 paths or intermediate memory. Checkpoint resume continues the pinned
 traversal without rerunning the joins, so it rejects join options.
 
+The organization snapshot also has [independent size limits](crates/fgit-graph/src/org_impact/mod.rs).
+Both traversal and join analysis count at most 8,192 distinct authorized
+nodes and 32,768 distinct authorized edges. Repeated copies of one edge
+cost one slot. Two edges with different provenance digests cost two.
+Admission stops at the first excess entry, before the join builds its
+indexes. A refusal reports that first excess count, so it need not reveal
+the total size of an oversized graph.
+
 On exhaustion, `graph view` exits 3 with `resource_budget_exceeded` on
 stderr and no report on stdout. `graph org-impact` exits 2 with a JSON
 refusal. Neither command silently switches engines or returns a partial

@@ -2338,23 +2338,14 @@ pub fn analyze_org_impact_cycles_on_snapshot(
     residual_filter: &dyn TriePredicateFilter,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<OrgImpactCycleReport, NodeOrgImpactRefusal> {
-    // Pre-traversal authorization filter: collect ONLY nodes in `auth.authorized_repos`
-    // in deterministic sorted order into dense `u32` IDs.
-    let mut authorized_nodes: BTreeSet<ImpactNodeKey> = BTreeSet::new();
-    for node in &snapshot.nodes {
-        if auth.authorized_repos.contains(&node.repository_id()) {
-            authorized_nodes.insert(node.clone());
-        }
+    if is_cancelled() {
+        return Err(NodeOrgImpactRefusal::JoinRefused(
+            LeapfrogRefusal::Cancelled,
+        ));
     }
-    for edge in &snapshot.edges {
-        if auth.authorized_repos.contains(&edge.from.repository_id())
-            && auth.authorized_repos.contains(&edge.to.repository_id())
-        {
-            authorized_nodes.insert(edge.from.clone());
-            authorized_nodes.insert(edge.to.clone());
-        }
-    }
-
+    // Use traversal's bounded, generation-checked projection before assigning
+    // dense IDs. An unbound repository cannot contribute a node or a witness.
+    let (authorized_nodes, authorized_edges) = snapshot.authorized_relations(auth)?;
     let id_to_node: Vec<ImpactNodeKey> = authorized_nodes.into_iter().collect();
     let mut node_to_id: BTreeMap<&ImpactNodeKey, u32> = BTreeMap::new();
     for (idx, key) in id_to_node.iter().enumerate() {
@@ -2365,17 +2356,14 @@ pub fn analyze_org_impact_cycles_on_snapshot(
     }
 
     let policy_epoch = auth.policy_epoch.get();
-    let mut edge_rows: Vec<AnnotatedRow> = Vec::new();
-    for edge in &snapshot.edges {
-        if !auth.authorized_repos.contains(&edge.from.repository_id())
-            || !auth.authorized_repos.contains(&edge.to.repository_id())
-        {
-            continue;
-        }
+    let mut edge_rows: Vec<AnnotatedRow> = Vec::with_capacity(authorized_edges.len());
+    for edge in authorized_edges {
         let (Some(&u), Some(&v)) = (node_to_id.get(&edge.from), node_to_id.get(&edge.to)) else {
-            continue;
+            return Err(NodeOrgImpactRefusal::InvalidInput(
+                "admitted impact edge is missing a dense endpoint".to_owned(),
+            ));
         };
-        let wid = org_edge_witness_id(u, v, edge);
+        let wid = org_edge_witness_id(u, v, &edge);
         let gen_tag = org_generation_tag_u64(edge.source_generation);
         let prov = ProvenancePolynomial::singleton(wid, policy_epoch, gen_tag);
         edge_rows.push(AnnotatedRow::new(vec![u, v], prov));

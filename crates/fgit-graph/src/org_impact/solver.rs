@@ -1001,20 +1001,28 @@ fn record_omission(
     }
 }
 
-fn prepare_authorized_view(
+impl OrgImpactSnapshot {
+    /// Canonical inputs for joins over a pinned snapshot. This enforces the
+    /// same policy, binding and relation checks as traversal. Callers are
+    /// responsible for acquiring a current authorized snapshot. Live queries
+    /// additionally revalidate their authority vector in the session.
+    pub fn authorized_relations(
+        &self,
+        auth: &OrgAuthorizationView,
+    ) -> Result<(BTreeSet<ImpactNodeKey>, BTreeSet<ImpactEdge>), OrgImpactRefusal> {
+        if self.repositories.is_empty() {
+            return Err(OrgImpactRefusal::EmptySnapshotVector);
+        }
+        validate_pinned_policy(self, auth)?;
+        let bindings = bind_authorized_repositories(self, auth)?;
+        collect_authorized_relations(self, &bindings)
+    }
+}
+
+fn validate_pinned_policy(
     snapshot: &OrgImpactSnapshot,
     auth: &OrgAuthorizationView,
-    live: &OrgLiveState,
-) -> Result<PreparedAuthorizedView, OrgImpactRefusal> {
-    if snapshot.repositories.is_empty() {
-        return Err(OrgImpactRefusal::EmptySnapshotVector);
-    }
-    if snapshot.organization != live.organization {
-        return Err(OrgImpactRefusal::OrganizationMismatch {
-            pinned: snapshot.organization,
-            observed: live.organization,
-        });
-    }
+) -> Result<(), OrgImpactRefusal> {
     if snapshot.policy_snapshot != auth.policy_snapshot
         || snapshot.policy_epoch != auth.policy_epoch
     {
@@ -1025,25 +1033,13 @@ fn prepare_authorized_view(
             },
         ));
     }
-    if snapshot.policy_snapshot != live.policy_snapshot
-        || snapshot.policy_epoch != live.policy_epoch
-    {
-        return Err(OrgImpactRefusal::SnapshotInvalidated(
-            InvalidationReason::PolicySnapshotChanged {
-                pinned_epoch: snapshot.policy_epoch,
-                observed_epoch: live.policy_epoch,
-            },
-        ));
-    }
-    if snapshot.membership_epoch != live.membership_epoch {
-        return Err(OrgImpactRefusal::SnapshotInvalidated(
-            InvalidationReason::MembershipChanged {
-                pinned_epoch: snapshot.membership_epoch,
-                observed_epoch: live.membership_epoch,
-            },
-        ));
-    }
+    Ok(())
+}
 
+fn bind_authorized_repositories(
+    snapshot: &OrgImpactSnapshot,
+    auth: &OrgAuthorizationView,
+) -> Result<BTreeMap<RepositoryId, RepoSnapshotBinding>, OrgImpactRefusal> {
     // PRE-EXPLORATION AUTHORIZATION FILTER:
     // Bind ONLY repositories present in both `snapshot.repositories` AND
     // `auth.authorized_repos`. Unauthorized repositories never enter the
@@ -1082,9 +1078,35 @@ fn prepare_authorized_view(
         effective_repos.insert(repo_id, binding.clone());
     }
 
-    let bound_repositories: Vec<RepoSnapshotBinding> = effective_repos.values().cloned().collect();
-    validate_live_repos(&bound_repositories, snapshot.membership_epoch, live)?;
+    Ok(effective_repos)
+}
 
+// Charge unique authorized rows only. At the ceiling, a duplicate is
+// still admissible, but do not allocate a new entry to discover overflow.
+fn insert_bounded<T: Ord + Clone>(
+    rows: &mut BTreeSet<T>,
+    item: &T,
+    resource: &'static str,
+    limit: u32,
+) -> Result<(), OrgImpactRefusal> {
+    if rows.len() >= usize::try_from(limit).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)? {
+        if rows.contains(item) {
+            return Ok(());
+        }
+        return Err(OrgImpactRefusal::ResourceLimit {
+            resource,
+            observed: u64::from(limit) + 1,
+            limit: u64::from(limit),
+        });
+    }
+    rows.insert(item.clone());
+    Ok(())
+}
+
+fn collect_authorized_relations(
+    snapshot: &OrgImpactSnapshot,
+    effective_repos: &BTreeMap<RepositoryId, RepoSnapshotBinding>,
+) -> Result<(BTreeSet<ImpactNodeKey>, BTreeSet<ImpactEdge>), OrgImpactRefusal> {
     // Filter nodes strictly to authorized repositories and validate hash domains.
     let mut authorized_nodes: BTreeSet<ImpactNodeKey> = BTreeSet::new();
     for node in &snapshot.nodes {
@@ -1093,7 +1115,12 @@ fn prepare_authorized_view(
             continue;
         };
         validate_node_against_binding(node, binding)?;
-        authorized_nodes.insert(node.clone());
+        insert_bounded(
+            &mut authorized_nodes,
+            node,
+            "authorized_nodes",
+            MAX_ORG_IMPACT_NODES,
+        )?;
     }
 
     // Filter edges strictly to pairs whose BOTH endpoints reside in authorized
@@ -1127,10 +1154,61 @@ fn prepare_authorized_view(
             });
         }
 
-        authorized_nodes.insert(edge.from.clone());
-        authorized_nodes.insert(edge.to.clone());
-        edge_set.insert(edge.clone());
+        for node in [&edge.from, &edge.to] {
+            insert_bounded(
+                &mut authorized_nodes,
+                node,
+                "authorized_nodes",
+                MAX_ORG_IMPACT_NODES,
+            )?;
+        }
+        insert_bounded(
+            &mut edge_set,
+            edge,
+            "authorized_edges",
+            MAX_ORG_IMPACT_EDGES,
+        )?;
     }
+    Ok((authorized_nodes, edge_set))
+}
+
+fn prepare_authorized_view(
+    snapshot: &OrgImpactSnapshot,
+    auth: &OrgAuthorizationView,
+    live: &OrgLiveState,
+) -> Result<PreparedAuthorizedView, OrgImpactRefusal> {
+    if snapshot.repositories.is_empty() {
+        return Err(OrgImpactRefusal::EmptySnapshotVector);
+    }
+    if snapshot.organization != live.organization {
+        return Err(OrgImpactRefusal::OrganizationMismatch {
+            pinned: snapshot.organization,
+            observed: live.organization,
+        });
+    }
+    validate_pinned_policy(snapshot, auth)?;
+    if snapshot.policy_snapshot != live.policy_snapshot
+        || snapshot.policy_epoch != live.policy_epoch
+    {
+        return Err(OrgImpactRefusal::SnapshotInvalidated(
+            InvalidationReason::PolicySnapshotChanged {
+                pinned_epoch: snapshot.policy_epoch,
+                observed_epoch: live.policy_epoch,
+            },
+        ));
+    }
+    if snapshot.membership_epoch != live.membership_epoch {
+        return Err(OrgImpactRefusal::SnapshotInvalidated(
+            InvalidationReason::MembershipChanged {
+                pinned_epoch: snapshot.membership_epoch,
+                observed_epoch: live.membership_epoch,
+            },
+        ));
+    }
+    let effective_repos = bind_authorized_repositories(snapshot, auth)?;
+    let bound_repositories: Vec<RepoSnapshotBinding> = effective_repos.values().cloned().collect();
+    validate_live_repos(&bound_repositories, snapshot.membership_epoch, live)?;
+    let (authorized_nodes, edge_set) = collect_authorized_relations(snapshot, &effective_repos)?;
 
     // Derive artifact supersession lifecycles from the canonically sorted
     // `edge_set` with first-writer-wins so replacement selection is strictly
@@ -1150,22 +1228,8 @@ fn prepare_authorized_view(
 
     let node_count =
         u64::try_from(authorized_nodes.len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?;
-    if node_count > u64::from(MAX_ORG_IMPACT_NODES) {
-        return Err(OrgImpactRefusal::ResourceLimit {
-            resource: "authorized_nodes",
-            observed: node_count,
-            limit: u64::from(MAX_ORG_IMPACT_NODES),
-        });
-    }
     let edge_count =
         u64::try_from(edge_set.len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?;
-    if edge_count > u64::from(MAX_ORG_IMPACT_EDGES) {
-        return Err(OrgImpactRefusal::ResourceLimit {
-            resource: "authorized_edges",
-            observed: edge_count,
-            limit: u64::from(MAX_ORG_IMPACT_EDGES),
-        });
-    }
 
     let mut adjacency: BTreeMap<ImpactNodeKey, Vec<ImpactEdge>> = BTreeMap::new();
     for edge in &edge_set {

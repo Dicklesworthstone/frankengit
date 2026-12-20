@@ -37,6 +37,7 @@ use fgit_forge::event::issue::cross_reference::CrossReferenceTarget;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
 use fgit_forge::{AggregateVersion, ExpectedVersion};
+use fgit_graph::org_impact::{MAX_ORG_IMPACT_EDGES, MAX_ORG_IMPACT_NODES, OrgImpactRefusal};
 use fgit_graph::{AllowAllPredicate, ProvenancePolynomial, TriePredicateFilter};
 use fgit_node::agent_execution::{
     AGENT_EXECUTION_ENVELOPE_VERSION_MAJOR, AGENT_EXECUTION_ENVELOPE_VERSION_MINOR,
@@ -635,6 +636,13 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
         oid: synthetic_commit_oid(format, 93),
     };
 
+    let generation = |node: &ImpactNodeKey| {
+        let idx = [r_a, r_b, r_c, r_d, r_secret]
+            .iter()
+            .position(|repo| *repo == node.repository_id())
+            .expect("fixture repository");
+        synthetic_gen_id(u8::try_from(idx + 1).unwrap())
+    };
     let mk_edge = |from: &ImpactNodeKey, to: &ImpactNodeKey, tag: u8| ImpactEdge {
         from: from.clone(),
         to: to.clone(),
@@ -644,8 +652,8 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
             DigestAlgorithmId::try_new(2).unwrap(),
             DigestBytes::try_new(&[tag; 32]).unwrap(),
         ),
-        source_generation: synthetic_gen_id(tag),
-        target_generation: synthetic_gen_id(tag.wrapping_add(1)),
+        source_generation: generation(from),
+        target_generation: generation(to),
     };
 
     let mut repos = BTreeMap::new();
@@ -810,6 +818,51 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
     assert_eq!(lf_secret.cycles_3way, lf_clean.cycles_3way);
     assert_eq!(lf_secret.diamonds_4way, lf_clean.diamonds_4way);
     assert_eq!(lf_secret.telemetry.seeks, lf_clean.telemetry.seeks);
+    let analyze = |snapshot: &OrgImpactSnapshot, budgets| {
+        analyze_org_impact_cycles_on_snapshot(
+            snapshot,
+            &auth,
+            JoinEngineMode::Leapfrog,
+            budgets,
+            &AllowAllPredicate,
+            &|| false,
+        )
+    };
+    let mut reordered = snap_clean.clone();
+    reordered.edges.reverse();
+    reordered.edges.extend_from_slice(&snap_clean.edges);
+    let dedup = analyze(&reordered, JoinBudgets::default()).expect("reordered duplicates");
+    assert_eq!(dedup.cycles_3way, lf_clean.cycles_3way);
+    assert_eq!(dedup.diamonds_4way, lf_clean.diamonds_4way);
+    assert_eq!(dedup.telemetry.seeks, lf_clean.telemetry.seeks);
+
+    let mut stale = snap_clean.clone();
+    stale.policy_epoch = PolicyEpoch::try_new(8).unwrap();
+    assert!(matches!(
+        analyze(&stale, JoinBudgets::default()),
+        Err(NodeOrgImpactRefusal::Engine(
+            OrgImpactRefusal::SnapshotInvalidated(_)
+        ))
+    ));
+    let mut mixed = snap_clean.clone();
+    mixed.edges[0].target_generation = synthetic_gen_id(99);
+    assert!(matches!(
+        analyze(&mixed, JoinBudgets::default()),
+        Err(NodeOrgImpactRefusal::Engine(
+            OrgImpactRefusal::MixedGeneration { .. }
+        ))
+    ));
+    let mut hidden = snap_with_secret.clone();
+    hidden.edges.last_mut().unwrap().source_generation = synthetic_gen_id(99);
+    let filtered = analyze(&hidden, JoinBudgets::default()).expect("hidden edge is excluded");
+    assert_eq!(filtered.telemetry.seeks, lf_clean.telemetry.seeks);
+    assert_eq!(filtered.diamonds_4way, lf_clean.diamonds_4way);
+    // Authorization alone cannot bring an unbound repository into the view.
+    let mut unbound = snap_clean.clone();
+    unbound.repositories.remove(&r_d);
+    let partial = analyze(&unbound, JoinBudgets::default()).expect("pinned repositories only");
+    assert_eq!(partial.cycles_3way, lf_clean.cycles_3way);
+    assert!(partial.diamonds_4way.is_empty());
     for c in &lf_secret.cycles_3way {
         assert!(c.nodes.iter().all(|n| n.repository_id() != r_secret));
     }
@@ -854,6 +907,81 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
             metric: "seeks",
             ..
         })
+    ));
+
+    // A star with 10,000 distinct leaves is outside the pinned org graph
+    // profile. Refuse before even one seek, then retry at exactly the cap.
+    let mut star = snap_clean.clone();
+    star.nodes = vec![n_a.clone()];
+    star.edges = (0..10_000_u32)
+        .map(|index| {
+            let leaf = ImpactNodeKey::SourceCommit {
+                repo: r_b,
+                oid: git_object_id(format, GitObjectKind::Commit, &index.to_be_bytes()),
+            };
+            mk_edge(&n_a, &leaf, 1)
+        })
+        .collect();
+    let tight = JoinBudgets {
+        max_seeks: 1,
+        ..JoinBudgets::default()
+    };
+    assert!(matches!(
+        analyze(&star, tight),
+        Err(NodeOrgImpactRefusal::Engine(OrgImpactRefusal::ResourceLimit {
+            resource: "authorized_nodes",
+            observed,
+            limit,
+        })) if limit == u64::from(MAX_ORG_IMPACT_NODES) && observed == limit + 1
+    ));
+    star.edges
+        .truncate(usize::try_from(MAX_ORG_IMPACT_NODES - 1).unwrap());
+    assert!(matches!(
+        analyze(&star, tight),
+        Err(NodeOrgImpactRefusal::JoinRefused(
+            LeapfrogRefusal::GraphQueryBudgetExceeded {
+                metric: "seeks",
+                ..
+            }
+        ))
+    ));
+    let at_limit = analyze(&star, JoinBudgets::default()).expect("admissible star");
+    assert!(at_limit.cycles_3way.is_empty());
+    assert!(at_limit.diamonds_4way.is_empty());
+
+    // Exercise the independent edge ceiling without exceeding the node cap.
+    // Distinct supporting digests on the same endpoints are distinct edges.
+    let mut parallel = snap_clean.clone();
+    parallel.edges = (0..MAX_ORG_IMPACT_EDGES)
+        .map(|index| {
+            let mut edge = mk_edge(&n_a, &n_b, 0);
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            edge.provenance_digest = Digest::new(
+                DigestAlgorithmId::try_new(2).unwrap(),
+                DigestBytes::try_new(&bytes).unwrap(),
+            );
+            edge
+        })
+        .collect();
+    parallel.edges.push(parallel.edges[0].clone());
+    parallel.edges.push(mk_edge(&n_a, &n_s1, 42));
+    let (_, admitted) = parallel
+        .authorized_relations(&auth)
+        .expect("exact edge cap");
+    assert_eq!(
+        admitted.len(),
+        usize::try_from(MAX_ORG_IMPACT_EDGES).unwrap()
+    );
+    drop(admitted);
+    parallel.edges.push(mk_edge(&n_b, &n_c, 42));
+    assert!(matches!(
+        analyze(&parallel, tight),
+        Err(NodeOrgImpactRefusal::Engine(OrgImpactRefusal::ResourceLimit {
+            resource: "authorized_edges",
+            observed,
+            limit,
+        })) if limit == u64::from(MAX_ORG_IMPACT_EDGES) && observed == limit + 1
     ));
 }
 
