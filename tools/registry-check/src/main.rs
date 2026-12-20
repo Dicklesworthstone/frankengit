@@ -2026,7 +2026,8 @@ fn git_compatibility_matrix_rows(
 /// - closed `section`, `cohort`, `release_profiles`, and `tier_a_binding` vocabularies;
 /// - non-v1 surfaces (`planned`, `experimental-*`, `explicitly-out-of-scope*`) cannot claim
 ///   release profiles in the target registry;
-/// - every bound non-`none` producer suite file exists on disk.
+/// - active required-v1 release rows bind at least one producer, and every
+///   listed producer is an executable suite on disk.
 fn check_compatibility_ledger(root: &Path, report: &mut Report) {
     const KNOWN_SECTIONS: &[&str] = &["git_semantics", "atp_git", "forge_ecosystem"];
     const KNOWN_COHORTS: &[&str] = &[
@@ -2146,6 +2147,11 @@ fn check_compatibility_ledger(root: &Path, report: &mut Report) {
         }
 
         if suites == "none" {
+            if fields[10].trim() == "active" && is_required_v1 && profiles != "none" {
+                report.error(format!(
+                    "compatibility ledger row `{id}` at {display}:{line_no} requires a producer suite for release_profiles `{profiles}`"
+                ));
+            }
             if binding != "none" {
                 report.error(format!(
                     "compatibility ledger row `{id}` at {display}:{line_no} declares executable evidence without a producer"
@@ -11980,7 +11986,7 @@ impl CanonicalBody for EvidenceRecordBody {
              ## Native ATP-Git transport\n\n\
              | Surface | Status | Boundary |\n\
              |---|---:|---|\n\
-             | Ordinary Git fallback | required-v1 | fallback |\n\n\
+             | Ordinary Git fallback | required-v1 subset | fallback |\n\n\
              ## Forge and ecosystem surfaces\n\n\
              | Surface | V1 target | Required semantics / oracle |\n\
              |---|---:|---|\n\
@@ -11991,7 +11997,7 @@ impl CanonicalBody for EvidenceRecordBody {
             id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n\
             GCM-001\tgit_semantics\tSmart HTTP `git-upload-pack`\trequired-v1\tupload\tsingle-node,v1-full\tscripts/e2e/suites/transport/smart_http_smoke.sh\te2e_ndjson\tnone\tfg090\tactive\n\
             GCM-002\tgit_semantics\tSigned push certificates\tplanned\tplanned_other\tnone\tnone\tnone\tnone\tfg098\tactive\n\
-            GCM-003\tatp_git\tOrdinary Git fallback\trequired-v1\tatp\tsingle-node,v1-full\tscripts/e2e/suites/transport/smart_http_smoke.sh\te2e_ndjson\tnone\tfg088\tactive\n\
+            GCM-003\tatp_git\tOrdinary Git fallback\trequired-v1 subset\tatp\tv1-full\tscripts/e2e/suites/transport/smart_http_smoke.sh\te2e_ndjson\tnone\tfg088\tactive\n\
             GCM-004\tforge_ecosystem\tPages / arbitrary site hosting\texplicitly-out-of-scope-v1\tout_of_scope\tnone\tnone\tnone\tnone\tfg090\tactive\n";
         fs::write(
             workspace.root.join("registries/compatibility_ledger.tsv"),
@@ -12008,6 +12014,29 @@ impl CanonicalBody for EvidenceRecordBody {
 
         let registry = workspace.root.join("registries/compatibility_ledger.tsv");
         let suite = "scripts/e2e/suites/transport/smart_http_smoke.sh";
+        // Removing both fields used to evade the binding-only check. A qualified
+        // target with just one release profile still needs an executable producer.
+        let unbound = clean_tsv.replace(&format!("\t{suite}\te2e_ndjson\t"), "\tnone\tnone\t");
+        fs::write(&registry, &unbound).unwrap();
+        let mut report = Report::new();
+        check_compatibility_ledger(&workspace.root, &mut report);
+        for id in ["GCM-001", "GCM-003"] {
+            assert!(
+                report.errors.iter().any(|error| {
+                    error.contains(id) && error.contains("requires a producer suite")
+                }),
+                "missing producer diagnostic for {id}: {:?}",
+                report.errors
+            );
+        }
+        let outside_profiles = unbound
+            .replace("\tsingle-node,v1-full\t", "\tnone\t")
+            .replace("\tv1-full\t", "\tnone\t");
+        fs::write(&registry, outside_profiles).unwrap();
+        let mut report = Report::new();
+        check_compatibility_ledger(&workspace.root, &mut report);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
         for (bad, expected) in [
             ("none", "declares executable evidence without a producer"),
             (
