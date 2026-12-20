@@ -1946,6 +1946,52 @@ The algorithm palette includes reachability, SCC/condensation, dominators, bridg
 
 See [`docs/GRAPH_INTELLIGENCE_ARCHITECTURE.md`](docs/GRAPH_INTELLIGENCE_ARCHITECTURE.md).
 
+#### Which dependencies really meet again?
+
+Suppose two services pin the same library revision. A third project pins
+both services. That forms a diamond, with two distinct routes from the
+library to the downstream project. `fg graph org-impact` shows those
+diamonds in `cycle_analysis.diamonds_4way`. A query for one seed lists
+paths from that seed, while the join analysis covers the authorized
+snapshot as a whole. A diamond elsewhere in that snapshot can appear
+even when neither arm is reachable from the seed.
+
+The pairwise engine first pairs the outgoing edges of each root. A root
+with *d* consumers contributes *d²* ordered pairs before the engine checks
+for a shared sink. [Leapfrog](crates/fgit-graph/src/leapfrog.rs) intersects
+sorted candidate values one variable at a time and skips ranges that
+cannot extend the current binding. The final ordering rule keeps one
+orientation of each pair of distinct arms. Every reported diamond includes
+the minimum authorization epoch and a count of distinct supporting edge
+witnesses. The count alone cannot identify the edges.
+
+The same engine can find directed triangles among issue links. On a
+trusted local repository, set `FG_BIN` to a prebuilt executable and run
+the following with the repository's actual object format.
+
+```bash
+"$FG_BIN" graph view "$STORE" "$TENANT" "$REPO" --trusted-local \
+  --object-format sha256 --view graph-007 --join-engine leapfrog
+```
+
+Look under `analysis.coordination_joins.matches`. A triangle starts at
+its smallest node ID, so rotating the start point adds no match.
+Reversing all three links can yield a different match. To compare engines,
+repeat with `--join-engine pairwise_reference` and pass the first reply's
+`snapshot_token` as `--expected-head`. A moved head invalidates
+the comparison. Either result is advisory.
+
+To exercise both commands on disposable stores, run
+`FG_BIN=/absolute/path/to/fg bash scripts/e2e/suites/node/leapfrog_provenance_e2e.sh`.
+The [fixture](scripts/e2e/helpers/leapfrog_provenance_e2e.py) unlinks
+and restores issue edges, changes access to one branch of a diamond,
+and retries a paused query after revocation. The harness saves the first
+raw reply for each case and engine in `replies.ndjson.gz`. In `joins.json`,
+`raw_sha256` includes the engine name and seek count. The shared
+`answer_sha256` excludes just those two fields and preserves tuple order.
+Seek counts measure join work. Wall samples also include opening stores,
+reading authorization state and writing the response.
+
 ### 7. CALM classification and obligation-typed side effects
 
 Every operation is classified as:
