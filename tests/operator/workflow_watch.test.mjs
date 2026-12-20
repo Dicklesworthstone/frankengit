@@ -529,6 +529,35 @@ test('queued pre-execution intent resumes at its original pins without another s
   const calls = await f.lines('calls.ndjson'); assert.equal(calls.length, 1); assert.equal(calls[0][0], 'workflow');
 });
 
+test('malformed custody files cannot turn a lost reply into a queued or completed dispatch', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha256', { drop_stdout: true });
+  await assert.rejects(once(f.config), /Dispatch unresolved/);
+  const [pending] = (await status(f.config)).records;
+  const path = kind => join(f.config.state_directory, `${kind}-${pending.id}.json`);
+  const calls = await f.lines('calls.ndjson');
+  async function rejectRecord(kind, values) {
+    const saved = await readFile(path(kind));
+    for (const value of values) {
+      const bytes = Buffer.from(JSON.stringify(value));
+      await writeFile(path(kind), bytes);
+      for (const operation of [status, reconcile, once]) await assert.rejects(operation(f.config), /custody/);
+      assert.deepEqual(await readFile(path(kind)), bytes);
+    }
+    await writeFile(path(kind), saved);
+    assert.deepEqual(await f.lines('calls.ndjson'), calls);
+  }
+  await rejectRecord('started', [null, false, 0, '', []]);
+  assert.equal((await status(f.config)).records[0].state, 'execution_unknown');
+  assert.equal((await reconcile(f.config)).records[0].state, 'observed_succeeded');
+  // A finalized dispatch with lost stdout has no reply record to supply an
+  // independent digest comparison. The summary must still require a string.
+  const result = JSON.parse(await readFile(path('result')));
+  await rejectRecord('result', [null, false, 0, '', [], { ...result, report_sha256: [result.report_sha256] }]);
+  assert.equal((await status(f.config)).records[0].state, 'observed_succeeded');
+  assert.equal((await once(f.config)).reason, 'commit_already_observed');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
 test('corrupt local summary cannot gain check authority or alter complete-run accounting', LINUX_WORKFLOW, async t => {
   const f = await fixture(t), result = await once(f.config), path = join(f.config.state_directory, `result-${result.id}.json`);
   const saved = JSON.parse(await readFile(path, 'utf8'));

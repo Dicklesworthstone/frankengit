@@ -718,6 +718,24 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     require(pending["state"] == "execution_unknown"
             and not (lost_state / f"reply-{pending['id']}.json").exists(),
             "output loss unexpectedly retained a reply")
+    # Preserve the original marker while simulating damage in this private
+    # fixture. An existing but malformed marker must never look like absence.
+    start_path = lost_state / f"started-{pending['id']}.json"
+    saved_start = home / "original-start.json"
+    start_path.rename(saved_start)
+    try:
+        start_path.write_bytes(b"null\n")
+        for operation in ("status", "reconcile", "once"):
+            broken = c.node_command(watch_cli, [operation, *lost_args], 2, error_reply=True)
+            require(broken["message"] == f"Invalid watcher custody record in {start_path.name}."
+                    and broken["execution_retried"] is False and start_path.read_bytes() == b"null\n"
+                    and not (lost_state / f"result-{pending['id']}.json").exists() and marker.read_bytes() == b"sfsf",
+                    "damaged start record was reclassified, replaced or executed again")
+    finally:
+        saved_start.rename(start_path)
+    require(c.node_command(watch_cli, ["status", *lost_args], 3)["records"] == [pending],
+            "restoring the original start marker changed the execution identity")
+    c.facts[f"{fmt}_corrupt_start_refused"] = True
     batch = Path(pending["native_directory"])
     witness = batch / "finalization.json"
     report = (batch / "report.json").read_bytes()

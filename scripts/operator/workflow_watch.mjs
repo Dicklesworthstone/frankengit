@@ -13,7 +13,10 @@ const encode = value => Buffer.from(`${JSON.stringify(value)}\n`);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const UNCLOSED_REPLY = 'frankengit-workflow-watch-reply-unclosed-v1';
 const UNCLOSED_MESSAGE = 'Native dispatch reported failed node finalization. Execution remains unresolved.';
-const object = value => { if (!value || typeof value !== 'object' || Array.isArray(value)) fail('Expected a JSON record.'); return value; };
+function object(value, message = 'Expected a JSON record.') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(message);
+  return value;
+}
 function keys(value, allowed) {
   object(value);
   if (Object.keys(value).some(key => !allowed.includes(key)) || allowed.some(key => !Object.hasOwn(value, key))) fail('Missing or unsupported watcher fields.');
@@ -151,7 +154,9 @@ async function inventory(config, bind = false, checkpoint = () => {}) {
     const row = records.get(match[2]) ?? {};
     const raw = await readPrivate(join(config.state_directory, name), 128 * 1024);
     checkpoint();
-    row[match[1]] = parseJson(raw);
+    // Presence is determined by the directory entry. A falsy JSON value
+    // must never make a damaged start marker look like a queued intent.
+    row[match[1]] = object(parseJson(raw), `Invalid watcher custody record in ${name}.`);
     records.set(match[2], row);
   }
   if (records.size > config.max_runs) fail('Watcher run capacity reached.');
@@ -182,7 +187,7 @@ async function inventory(config, bind = false, checkpoint = () => {}) {
     if (record.result && (!record.started || record.result.intent_sha256 !== intentHash ||
         record.result.schema !== 'frankengit-workflow-watch-result-v1' ||
         !['observed_succeeded', 'observed_failed', 'observed_stopped', 'no_matching_workflows'].includes(record.result.outcome) ||
-        !/^[0-9a-f]{64}$/.test(record.result.report_sha256))) fail('Completion custody changed.');
+        typeof record.result.report_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(record.result.report_sha256))) fail('Completion custody changed.');
   }
   return [...records.values()];
 }

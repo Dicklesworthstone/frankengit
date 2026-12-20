@@ -53,6 +53,8 @@ print(str(result).lower())
 PY
 }
 for format in sha1 sha256; do
+  fge_assert_eq "OPERATOR-WORKFLOW-$format-corrupt_start_refused" true "$(fact "${format}_corrupt_start_refused")" \
+    'frankengit-root-doctrine-x2mv.4.12 AC2 damaged native start record after lost stdout cannot requeue execution'
   fge_assert_eq "OPERATOR-WORKFLOW-$format-retained_artifact_binding" true "$(fact "${format}_retained_artifact_binding")" \
     'frankengit-root-doctrine-x2mv.4.12 AC5 supervised file selector, private consumer configuration and lost reply recovery'
   fge_assert_eq "OPERATOR-WORKFLOW-$format-supervised_artifact_verification" true "$(fact "${format}_supervised_artifact_verification")" \
