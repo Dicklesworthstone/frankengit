@@ -32,7 +32,8 @@ REPO_ROOT=$(cd "$SUITE_DIR/../../../.." && pwd)
 fge_init adr-adr0010-reconciliation
 fge_context helper_runtime python3
 fge_kind cargo-test-wrapper
-fge_context bead frankengit-root-doctrine-x2mv.4.84,frankengit-nightly-advancement-50crate-fallout-pgej
+fge_context bead frankengit-root-doctrine-x2mv.4.84
+fge_context related_bead frankengit-nightly-advancement-50crate-fallout-pgej
 fge_context evidence_class adr0010_reconciliation
 fge_context non_claim "Isolated zero-branch multi-toolchain qualification over ADR-0010 reconciliation, production+scripts hardcoded-pin audit, bootstrap-link coupling, CLM-007 8/8 domain replay, fgit-types/fgit-deflate canonical-byte determinism, exact [workspace.lints] Clippy, rustfmt parity, and pinned rollback; moving rust-toolchain.toml on main still requires the separate pin-bump + CLM-007 re-binding commit in x2mv.4.84."
 
