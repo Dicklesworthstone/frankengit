@@ -32,7 +32,7 @@ const LISTS: [(&str, &str, usize); 3] = [
     ("symbol_kinds", "symbol_kind", 8),
 ];
 /// Arguments passed through unchanged as one string route field.
-const STRINGS: [&str; 11] = [
+const STRINGS: [&str; 12] = [
     "index_source",
     "token_profile",
     "expected_head",
@@ -44,12 +44,15 @@ const STRINGS: [&str; 11] = [
     "minimum_lexical_number",
     "minimum_symbol_token",
     "minimum_symbol_number",
+    "refine_mode",
 ];
-const LIMITS: [&str; 4] = [
+const LIMITS: [&str; 6] = [
     "max_results_per_channel",
     "max_work",
     "max_payload_bytes",
     "max_result_bytes",
+    "refine_budget_ms",
+    "celf_token_budget",
 ];
 const CONTEXT_LIMITS: [&str; 4] = [
     "context_max_files",
@@ -117,6 +120,8 @@ pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String
             "max_work",
             "max_payload_bytes",
             "max_result_bytes",
+            "refine_budget_ms",
+            "celf_token_budget",
             "context_max_files",
             "context_radius_bytes",
             "context_max_source_bytes",
@@ -368,6 +373,8 @@ pub(super) fn input_schema(context: bool) -> Value {
             "max_work",
             "max_payload_bytes",
             "max_result_bytes",
+            "refine_budget_ms",
+            "celf_token_budget",
             "context_max_files",
             "context_radius_bytes",
             "context_max_source_bytes",

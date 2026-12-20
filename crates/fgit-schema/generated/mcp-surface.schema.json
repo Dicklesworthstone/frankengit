@@ -5236,6 +5236,23 @@
               "description": "raw-path-prefix (ordinary default) or context-weighted-rrf-q16-v1. operation progressive requires the ranked profile and selects it when omitted.",
               "x-classification": "selector_position",
               "maxLength": 64
+            },
+            "refine_mode": {
+              "type": "string",
+              "description": "Optional live progressive refinement mode: hybrid or lexical-only.",
+              "x-classification": "selector_position",
+              "maxLength": 16,
+              "pattern": "^(hybrid|lexical-only)$"
+            },
+            "refine_budget_ms": {
+              "type": "integer",
+              "description": "Optional refinement budget in milliseconds (0..60000); 0 selects deterministic lexical fallback.",
+              "x-classification": "selector_position"
+            },
+            "celf_token_budget": {
+              "type": "integer",
+              "description": "Optional integer Knapsack-CELF context packet token budget (1..1048576).",
+              "x-classification": "selector_position"
             }
           },
           "required": ["reference", "terms_hex"],
@@ -5422,6 +5439,23 @@
             "max_results_per_channel": {
               "type": "integer",
               "description": "Per-channel result ceiling.",
+              "x-classification": "selector_position"
+            },
+            "refine_mode": {
+              "type": "string",
+              "description": "Optional live progressive refinement mode: hybrid or lexical-only.",
+              "x-classification": "selector_position",
+              "maxLength": 16,
+              "pattern": "^(hybrid|lexical-only)$"
+            },
+            "refine_budget_ms": {
+              "type": "integer",
+              "description": "Optional refinement budget in milliseconds (0..60000); 0 selects deterministic lexical fallback.",
+              "x-classification": "selector_position"
+            },
+            "celf_token_budget": {
+              "type": "integer",
+              "description": "Optional integer Knapsack-CELF context packet token budget (1..1048576).",
               "x-classification": "selector_position"
             }
           },
@@ -5695,6 +5729,23 @@
             "limit": {
               "type": "integer",
               "description": "Maximum current related files: 1..32, default 10.",
+              "x-classification": "selector_position"
+            },
+            "refine_mode": {
+              "type": "string",
+              "description": "Optional live refinement mode: hybrid or lexical-only.",
+              "x-classification": "selector_position",
+              "maxLength": 16,
+              "pattern": "^(hybrid|lexical-only)$"
+            },
+            "refine_budget_ms": {
+              "type": "integer",
+              "description": "Optional refinement wall/work budget in milliseconds (0..60000); 0 selects deterministic fallback.",
+              "x-classification": "selector_position"
+            },
+            "celf_token_budget": {
+              "type": "integer",
+              "description": "Optional integer Knapsack-CELF context packet token budget (1..1048576).",
               "x-classification": "selector_position"
             }
           },

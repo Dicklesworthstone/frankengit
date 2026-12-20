@@ -1401,7 +1401,7 @@ fn related_source_registry_requires_bounded_history_evidence_without_publication
         tool.rest_api_path,
         "POST /{repository}/api/v1/source/related"
     );
-    assert_eq!(tool.input_fields.len(), 7);
+    assert_eq!(tool.input_fields.len(), 10);
     assert_eq!(
         tool.input_fields
             .iter()

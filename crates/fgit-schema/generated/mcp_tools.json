@@ -2775,7 +2775,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["invalid_initial_query", "unsupported_index_source", "unsupported_token_profile", "symbol_options_without_name", "source_index_uninitialized", "source_index_stale", "source_snapshot_mismatch", "index_generation_mismatch", "invalid_retrieval_report", "unsupported_context_selection", "invalid_context_limits", "unsupported_context_operation", "invalid_progressive_report", "progressive_context_cancelled", "resource_limit"],
+      "refusal_codes": ["invalid_initial_query", "unsupported_index_source", "unsupported_token_profile", "symbol_options_without_name", "source_index_uninitialized", "source_index_stale", "source_snapshot_mismatch", "index_generation_mismatch", "invalid_retrieval_report", "unsupported_context_selection", "invalid_context_limits", "unsupported_context_operation", "invalid_progressive_report", "progressive_context_cancelled", "resource_limit", "invalid_refine_mode", "invalid_refine_budget_ms", "invalid_celf_token_budget"],
       "cli_command": "fg search --context",
       "rest_api_path": "/api/v1/source/context-initial"
     },
@@ -2859,7 +2859,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["invalid_initial_query", "unsupported_index_source", "unsupported_token_profile", "symbol_options_without_name", "source_index_uninitialized", "source_index_stale", "source_snapshot_mismatch", "index_generation_mismatch", "invalid_retrieval_report"],
+      "refusal_codes": ["invalid_initial_query", "unsupported_index_source", "unsupported_token_profile", "symbol_options_without_name", "source_index_uninitialized", "source_index_stale", "source_snapshot_mismatch", "index_generation_mismatch", "invalid_retrieval_report", "invalid_refine_mode", "invalid_refine_budget_ms", "invalid_celf_token_budget"],
       "cli_command": "fg search --initial",
       "rest_api_path": "/api/v1/source/search-initial"
     },
@@ -2971,7 +2971,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "expected_array", "invalid_related_limit", "invalid_related_paths", "related_paths_required", "exactly_one_reference_required", "invalid_reference", "invalid_commit_pin", "invalid_related_options", "invalid_hex_bytes", "invalid_snapshot_token", "snapshot_moved", "reference_unavailable", "resource_limit", "read_cancelled", "related_read_failed", "source_commit_moved", "invalid_related_report", "related_response_limit"],
+      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "expected_array", "invalid_related_limit", "invalid_related_paths", "related_paths_required", "exactly_one_reference_required", "invalid_reference", "invalid_commit_pin", "invalid_related_options", "invalid_hex_bytes", "invalid_snapshot_token", "snapshot_moved", "reference_unavailable", "resource_limit", "read_cancelled", "related_read_failed", "source_commit_moved", "invalid_related_report", "related_response_limit", "invalid_refine_mode", "invalid_refine_budget_ms", "invalid_celf_token_budget", "related_refinement_failed"],
       "cli_command": "fg related",
       "rest_api_path": "POST /{repository}/api/v1/source/related"
     },

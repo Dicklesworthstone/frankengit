@@ -1,6 +1,8 @@
 //! Authenticated read-only model-free Initial retrieval. This route composes
 //! existing persisted content/path/symbol readers; it does not build indexes.
-use super::super::issues::{ApiError, parse_form, parse_snapshot, quote, ref_fields};
+use super::super::issues::{
+    ApiError, parse_decimal, parse_form, parse_snapshot, quote, ref_fields,
+};
 use super::super::ref_field::required_reference;
 use super::indexed::{activation, append, check, positive, read_route, token, unhex};
 use super::request::Selection;
@@ -9,12 +11,18 @@ use super::{
     NodeWorkspaceRefusal, OneNode, Status, drive_request_while, read_form,
 };
 use crate::source_retrieval::authorization::{InitialAuthorization, SourceReadContext};
+use crate::source_retrieval::context::ContextLimits;
+use crate::source_retrieval::context::refinement::{
+    DEFAULT_REFINE_BUDGET_MS, LiveRefinementOptions, LiveRefinementResult, MAX_CELF_TOKEN_BUDGET,
+    MAX_REFINE_BUDGET_MS, RefineMode, render_live_refinement_json,
+};
 use crate::source_retrieval::{
     Checkpoints, InitialLimits, InitialQuery, InitialReport, PROFILE, RetrievalError,
     SymbolChannel, SymbolPolicy, SymbolUnavailable,
 };
 use fgit_forge::source_symbols::SymbolMatchMode;
 use fgit_graph::lexical::{LexicalQueryLimits, LexicalReadLimits, LexicalTokenProfile};
+use fgit_graph::refinement::AllowAllAuthorizer;
 use fgit_treefs::TreePath;
 use fgit_types::{GitHashAlgorithm, GitOid};
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
@@ -89,6 +97,52 @@ struct Command {
     query: InitialQuery,
     checkpoints: Checkpoints,
     limits: InitialLimits,
+    refinement: Option<LiveRefinementOptions>,
+}
+
+pub(super) fn parse_live_refinement_fields(
+    fields: &mut BTreeMap<String, String>,
+) -> Result<Option<LiveRefinementOptions>, ApiError> {
+    let raw_mode = fields.remove("refine_mode");
+    let raw_budget = fields.remove("refine_budget_ms");
+    let raw_celf = fields.remove("celf_token_budget");
+    if raw_mode.is_none() && raw_budget.is_none() && raw_celf.is_none() {
+        return Ok(None);
+    }
+    let mode = match raw_mode.as_deref() {
+        None => RefineMode::Hybrid,
+        Some(text) => {
+            RefineMode::parse(text).ok_or_else(|| ApiError::bad("invalid_refine_mode"))?
+        }
+    };
+    let refine_budget_ms = match raw_budget {
+        None => DEFAULT_REFINE_BUDGET_MS,
+        Some(raw) => {
+            let parsed =
+                parse_decimal(&raw).map_err(|_| ApiError::bad("invalid_refine_budget_ms"))?;
+            if parsed > MAX_REFINE_BUDGET_MS {
+                return Err(ApiError::bad("invalid_refine_budget_ms"));
+            }
+            parsed
+        }
+    };
+    let celf_token_budget = match raw_celf {
+        None => None,
+        Some(raw) => {
+            let parsed =
+                parse_decimal(&raw).map_err(|_| ApiError::bad("invalid_celf_token_budget"))?;
+            if parsed == 0 || parsed > MAX_CELF_TOKEN_BUDGET {
+                return Err(ApiError::bad("invalid_celf_token_budget"));
+            }
+            Some(parsed)
+        }
+    };
+    Ok(Some(LiveRefinementOptions {
+        mode,
+        refine_budget_ms,
+        celf_token_budget,
+        ..LiveRefinementOptions::default()
+    }))
 }
 
 fn take(fields: &mut BTreeMap<String, String>, name: &str) -> Result<String, ApiError> {
@@ -97,13 +151,13 @@ fn take(fields: &mut BTreeMap<String, String>, name: &str) -> Result<String, Api
         .ok_or_else(|| ApiError::bad("missing_initial_field"))
 }
 fn command(bytes: &[u8], format: GitHashAlgorithm) -> Result<Command, ApiError> {
-    command_fields(parse_form(bytes, 193)?, format)
+    command_fields(parse_form(bytes, 196)?, format)
 }
 fn command_fields(
     parsed: Vec<(String, String)>,
     format: GitHashAlgorithm,
 ) -> Result<Command, ApiError> {
-    if parsed.len() > 193 {
+    if parsed.len() > 196 {
         return Err(ApiError::too_large());
     }
     let mut fields = BTreeMap::new();
@@ -150,7 +204,10 @@ fn command_fields(
             | "max_results_per_channel"
             | "max_work"
             | "max_payload_bytes"
-            | "max_result_bytes" => {}
+            | "max_result_bytes"
+            | "refine_mode"
+            | "refine_budget_ms"
+            | "celf_token_budget" => {}
             _ => return Err(ApiError::bad("unknown_initial_field")),
         }
         if fields.insert(name, value).is_some() {
@@ -259,6 +316,7 @@ fn command_fields(
     limits
         .validate(&query)
         .map_err(|_| ApiError::bad("invalid_initial_limits"))?;
+    let refinement = parse_live_refinement_fields(&mut fields)?;
     if !fields.is_empty() {
         return Err(ApiError::bad("unused_initial_field"));
     }
@@ -272,6 +330,7 @@ fn command_fields(
         query,
         checkpoints,
         limits,
+        refinement,
     })
 }
 
@@ -404,12 +463,29 @@ fn run(
             &mut live,
         )
         .map_err(evidence_failure)?;
-        return render_view(
+        let live_refinement = match command.refinement {
+            Some(ref_opts) => Some(
+                node.execute_live_revalidated_refinement_in(
+                    read,
+                    &report,
+                    command.query.content().terms(),
+                    ContextLimits::default(),
+                    ref_opts,
+                    &AllowAllAuthorizer,
+                    None,
+                    &mut |_| !live(),
+                )
+                .map_err(evidence_failure)?,
+            ),
+            None => None,
+        };
+        return render_view_with_refinement(
             node,
             read,
             command,
             InitialView::Current(&report),
             report.authorization(),
+            live_refinement.as_ref(),
             maximum,
             &mut live,
         );
@@ -430,12 +506,29 @@ fn run(
         &mut live,
     )
     .map_err(evidence_failure)?;
-    render(
+    let live_refinement = match command.refinement {
+        Some(ref_opts) => Some(
+            node.execute_live_source_refinement_in(
+                read,
+                &report,
+                command.query.content().terms(),
+                ContextLimits::default(),
+                ref_opts,
+                &AllowAllAuthorizer,
+                None,
+                &mut |_| !live(),
+            )
+            .map_err(evidence_failure)?,
+        ),
+        None => None,
+    };
+    render_view_with_refinement(
         node,
         read,
         command,
-        &report,
+        InitialView::Exact(&report),
         report.authorization(),
+        live_refinement.as_ref(),
         maximum,
         &mut live,
     )
@@ -474,6 +567,19 @@ fn render_view(
     command: &Command,
     report: InitialView<'_>,
     labels: &InitialAuthorization,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    render_view_with_refinement(node, read, command, report, labels, None, maximum, live)
+}
+
+fn render_view_with_refinement(
+    node: &OneNode,
+    read: &SourceReadContext,
+    command: &Command,
+    report: InitialView<'_>,
+    labels: &InitialAuthorization,
+    live_refinement: Option<&LiveRefinementResult>,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
@@ -519,13 +625,15 @@ fn render_view(
             .map_or_else(|| "null".into(), |p| quote(&p.to_string())),
         quote(&super::indexed::hex(labels.binding()))
     );
+    let semantic_refinement_active =
+        live_refinement.is_some_and(|refinement| refinement.semantic_refinement);
     let mut out = String::new();
     append(
         &mut out,
         &format!(
             concat!(
                 "{{\"type\":\"source_search_initial\",\"schema_version\":{},\"profile\":{},",
-                "\"phase\":\"Initial\",\"streaming\":false,\"semantic_refinement\":false,\"read_only\":true,",
+                "\"phase\":\"Initial\",\"streaming\":false,\"semantic_refinement\":{},\"read_only\":true,",
                 "\"transaction_created\":false,\"source_blobs_read\":0,\"source_bytes_read\":0,\"complete\":{},",
                 "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},\"object_format\":{},{},",
                 "\"snapshot_token\":{},\"source_rcr\":{},\"source_commit\":{},\"root_tree\":{},",
@@ -539,6 +647,7 @@ fn render_view(
                 1
             },
             quote(report.profile()),
+            semantic_refinement_active,
             report.complete(),
             quote(&source.namespace.tenant.to_string()),
             quote(&source.namespace.repository.to_string()),
@@ -634,6 +743,11 @@ fn render_view(
             append(&mut out, &rendered, maximum)?;
             append(&mut out, "}", maximum)?;
         }
+    }
+    if let Some(refinement) = live_refinement {
+        append(&mut out, ",\"refinement\":", maximum)?;
+        let rendered = render_live_refinement_json(refinement);
+        append(&mut out, &rendered, maximum)?;
     }
     append(&mut out, "}", maximum)?;
     check(live)?;

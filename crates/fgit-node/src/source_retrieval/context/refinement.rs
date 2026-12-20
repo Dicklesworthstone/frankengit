@@ -13,28 +13,144 @@
 //!   abstains, hits regime drift, exceeds budgets, or is cancelled.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
-use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_digest_value};
+use fgit_crypto::{
+    IdentityDomain, internal_algorithm_id, internal_digest_value, internal_object_id,
+};
+use fgit_forge::history::related::RelatedReport;
 use fgit_graph::GraphNodeId;
 use fgit_graph::refinement::{
-    CancellationPoint, CandidateAuthorizer, GraphRefinementInput, InitialCandidate,
-    REFINEMENT_ARITHMETIC_PROFILE, RefinementBudget, RefinementExecution, RefinementIdentity,
-    RefinementOptions, RefinementPipeline, RefinementProfileId, RefinementRequest,
-    SearchGenerationVector, SemanticFeatureVector, SemanticModelPolicy, TenantAuthorizationScope,
-    TenantScopedRefinementCache,
+    AllowAllAuthorizer, CancellationPoint, CandidateAuthorizer, CelfContextCandidate,
+    CelfContextConfig, CelfContextSelectionReceipt, CelfSelectionMode, DEFAULT_MIN_CELF_CANDIDATES,
+    GraphRefinementInput, InitialCandidate, PureRustSemanticReranker,
+    REFINEMENT_ARITHMETIC_PROFILE, RefinementBudget, RefinementChannel, RefinementExecution,
+    RefinementIdentity, RefinementOptions, RefinementPipeline, RefinementProfileId,
+    RefinementRequest, RefinementTerminal, SearchGenerationVector, SemanticFallbackReason,
+    SemanticFeatureVector, SemanticModelPolicy, SemanticRerankerSpec, TenantAuthorizationScope,
+    TenantScopedRefinementCache, build_local_candidate_graph_input, build_local_sparse_reranker,
+    build_local_statistical_evidence, extract_celf_unit_relevances, extract_local_ngram_features,
+    select_celf_context_packet,
 };
-use fgit_types::{AsciiSlug, Digest, PrincipalId, SchemaFamily, SchemaId};
+use fgit_statistics::fallback::{PolicyGate, PolicySelection};
+use fgit_types::{
+    AsciiSlug, CANONICAL_CODEC_VERSION, Digest, PrincipalId, RepositoryAuthorityHeadId,
+    RepositoryCommitId, SchemaFamily, SchemaId,
+};
 
 use super::ranked::ContextRanking;
 use super::{ContextLimits, InitialReport, ReportRows, RetrievalError};
 use crate::OneNode;
 use crate::source_retrieval::authorization::SourceReadContext;
+use crate::source_retrieval::current_index::LexicalSource;
+use crate::source_retrieval::current_index::initial::RevalidatedInitialReport;
 
 const NODE_REFINEMENT_SCHEMA: SchemaId =
     SchemaId::new(SchemaFamily::from_static("node-search-refinement"), 1, 0);
 
 /// Explicit profile slug emitted by [`OneNode::refine_source_initial_local_in`].
 pub const NODE_REFINEMENT_PROFILE: &str = "fg032c-node-progressive-v1";
+
+/// Maximum wall/work budget in milliseconds admitted for live refinement.
+pub const MAX_REFINE_BUDGET_MS: u64 = 60_000;
+/// Default refinement budget in milliseconds when `refine_mode=hybrid` is selected.
+pub const DEFAULT_REFINE_BUDGET_MS: u64 = 50;
+/// Maximum CELF Context Packet token budget admitted per request.
+pub const MAX_CELF_TOKEN_BUDGET: u64 = 1_048_576;
+/// Default CELF Context Packet token budget.
+pub const DEFAULT_CELF_TOKEN_BUDGET: u64 = 8_192;
+
+/// Caller-selected live refinement mode (`frankengit-6f16`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefineMode {
+    /// Run deterministic local graph + offline pure-Rust n-gram semantic refinement
+    /// and integer Knapsack-CELF context packet selection within hard budgets.
+    Hybrid,
+    /// Disable semantic/graph boosts and emit deterministic lexical-only fallback.
+    LexicalOnly,
+}
+
+impl RefineMode {
+    /// Canonical lowercase representation used in CLI, HTTP, and MCP surfaces.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::LexicalOnly => "lexical-only",
+        }
+    }
+
+    /// Parses a caller-supplied `refine_mode` value fail-closed.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hybrid" => Some(Self::Hybrid),
+            "lexical-only" => Some(Self::LexicalOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Request-scoped options for live progressive refinement and CELF selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveRefinementOptions {
+    /// Requested refinement mode (`hybrid` or `lexical-only`).
+    pub mode: RefineMode,
+    /// Hard budget in milliseconds (`0` selects deterministic lexical-only fallback).
+    pub refine_budget_ms: u64,
+    /// Optional token budget for Knapsack-CELF context packet selection.
+    pub celf_token_budget: Option<u64>,
+    /// Minimum pool size before engaging CELF instead of canonical top-K fallback.
+    pub min_celf_candidates: usize,
+}
+
+impl Default for LiveRefinementOptions {
+    fn default() -> Self {
+        Self {
+            mode: RefineMode::Hybrid,
+            refine_budget_ms: DEFAULT_REFINE_BUDGET_MS,
+            celf_token_budget: None,
+            min_celf_candidates: DEFAULT_MIN_CELF_CANDIDATES,
+        }
+    }
+}
+
+/// Complete live refinement output returned by
+/// [`OneNode::execute_live_source_refinement_in`] and
+/// [`OneNode::execute_live_revalidated_refinement_in`].
+#[derive(Clone, Debug)]
+pub struct LiveRefinementResult {
+    /// Mode requested by the caller.
+    pub mode: RefineMode,
+    /// Budget in milliseconds supplied by the caller.
+    pub refine_budget_ms: u64,
+    /// `true` iff hybrid graph+semantic refinement succeeded without fallback.
+    pub semantic_refinement: bool,
+    /// Complete progressive stream returned by `RefinementPipeline::execute`.
+    pub execution: RefinementExecution,
+    /// Integer-only Knapsack-CELF Context Packet selection receipt.
+    pub celf_receipt: CelfContextSelectionReceipt,
+    /// Canonical SHA-256 digest of the single immutable `SearchGenerationVector`.
+    pub generation_vector_digest: Digest,
+}
+
+/// Complete live refinement output for `fg related` / HTTP `/api/v1/source/related`
+/// / MCP `frankengit_source_related`.
+#[derive(Clone, Debug)]
+pub struct RelatedLiveRefinement {
+    /// Mode requested by the caller.
+    pub mode: RefineMode,
+    /// Budget in milliseconds supplied by the caller.
+    pub refine_budget_ms: u64,
+    /// `true` iff hybrid graph+semantic refinement succeeded without fallback.
+    pub semantic_refinement: bool,
+    /// Complete progressive stream returned by `RefinementPipeline::execute`.
+    pub execution: RefinementExecution,
+    /// Integer-only Knapsack-CELF Context Packet selection receipt.
+    pub celf_receipt: CelfContextSelectionReceipt,
+    /// Canonical SHA-256 digest of the single immutable `SearchGenerationVector`.
+    pub generation_vector_digest: Digest,
+}
 
 /// Optional per-path annotations supplying graph node bindings and sparse
 /// offline semantic features for candidates that pass node authorization.
@@ -129,42 +245,7 @@ impl OneNode {
             semantic_generation,
         };
 
-        let principal_id = read
-            .principal()
-            .unwrap_or_else(|| PrincipalId::from_bytes([0; 16]));
-        let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
-            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-            buf.extend_from_slice(bytes);
-        };
-        let mut scope_material = Vec::new();
-        push_field(&mut scope_material, read.host().as_bytes());
-        push_field(&mut scope_material, source.namespace.tenant.as_bytes());
-        push_field(&mut scope_material, source.namespace.repository.as_bytes());
-        push_field(&mut scope_material, source.namespace.incarnation.as_bytes());
-        push_field(&mut scope_material, principal_id.as_bytes());
-        if let Some(sponsor) = read.sponsor() {
-            scope_material.push(1);
-            push_field(&mut scope_material, sponsor.as_bytes());
-        } else {
-            scope_material.push(0);
-        }
-        if let Some(auth) = read.agent_authentication() {
-            scope_material.push(1);
-            scope_material.extend_from_slice(&auth.sponsor_kind().code_point().to_be_bytes());
-            push_field(&mut scope_material, auth.credential_id().as_bytes());
-            scope_material
-                .extend_from_slice(&auth.grant_root().algorithm().code_point().to_be_bytes());
-            push_field(&mut scope_material, auth.grant_root().bytes().as_bytes());
-            push_field(&mut scope_material, auth.run_commitment());
-        } else {
-            scope_material.push(0);
-        }
-        let capability_scope = TenantAuthorizationScope {
-            tenant_id: source.namespace.tenant,
-            repository_id: source.namespace.repository,
-            principal_id,
-            scope_digest: node_digest(&scope_material),
-        };
+        let capability_scope = build_capability_scope(read, source);
 
         // Applying this only inside the refinement pipeline would let a
         // rejected document change the score or displace a visible file
@@ -251,6 +332,922 @@ impl OneNode {
         }
         Ok(execution)
     }
+
+    /// Executes live progressive graph+semantic refinement AND integer
+    /// Knapsack-CELF Context Packet selection over an authenticated exact-head
+    /// [`InitialReport`], calling [`OneNode::refine_source_initial_local_in`]
+    /// directly in production (`frankengit-6f16`).
+    ///
+    /// Enforces authorization-before-disclosure strictly: unauthorized paths
+    /// are filtered out BEFORE feature extraction, local graph construction,
+    /// semantic reranking, or CELF packet selection.
+    pub fn execute_live_source_refinement_in(
+        &self,
+        read: &SourceReadContext,
+        report: &InitialReport,
+        query_terms: &[Vec<u8>],
+        context_limits: ContextLimits,
+        options: LiveRefinementOptions,
+        authorizer: &dyn CandidateAuthorizer,
+        cache: Option<&mut TenantScopedRefinementCache>,
+        cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
+    ) -> Result<LiveRefinementResult, RetrievalError> {
+        read.check_node(self)?;
+        let mut live = |point| {
+            if !read.is_live() || cancelled_at(point) {
+                return Err(RetrievalError::Source(
+                    crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+                ));
+            }
+            Ok(())
+        };
+        report.validate_authorization(read, &mut || live(CancellationPoint::BeforeAuthorize))?;
+        live(CancellationPoint::BeforeAuthorize)?;
+
+        let source = report.source();
+        let capability_scope = build_capability_scope(read, source);
+        let pre_ranking = ContextRanking::build_filtered(
+            ReportRows::from(report),
+            self.object_format,
+            context_limits,
+            &|| !read.is_live(),
+            |path, blob| {
+                live(CancellationPoint::DuringAuthorize)?;
+                Ok(authorizer.authorizes_candidate(&capability_scope, path, blob))
+            },
+        )?;
+
+        let target = current_target_slug();
+        let query_bytes = join_query_terms(query_terms);
+        let query_digest = node_digest(&query_bytes);
+        let query_features = extract_local_ngram_features(&query_bytes);
+
+        let mut candidate_inputs = CandidateRefinementInputs::default();
+        let mut features_by_path: BTreeMap<Vec<u8>, SemanticFeatureVector> = BTreeMap::new();
+        for file in pre_ranking.selected() {
+            live(CancellationPoint::DuringAuthorize)?;
+            let feat = extract_local_ngram_features(file.path());
+            features_by_path.insert(file.path().to_vec(), feat.clone());
+            candidate_inputs
+                .semantic_features
+                .insert(file.path().to_vec(), feat);
+        }
+
+        let engage_hybrid = options.mode == RefineMode::Hybrid
+            && options.refine_budget_ms > 0
+            && !pre_ranking.selected().is_empty();
+
+        let (graph_input, neighbors_by_path) = if engage_hybrid {
+            let feat_refs: Vec<(&[u8], &SemanticFeatureVector)> = features_by_path
+                .iter()
+                .map(|(p, f)| (p.as_slice(), f))
+                .collect();
+            let (graph, path_to_node, neighbors) = build_local_candidate_graph_input(
+                source.source_rcr,
+                source.forge_position_root.clone(),
+                &feat_refs,
+            )
+            .map_err(|_| RetrievalError::Invalid("local refinement graph"))?;
+            candidate_inputs.graph_nodes = path_to_node;
+            (Some(graph), neighbors)
+        } else {
+            (None, BTreeMap::new())
+        };
+
+        let reranker = if engage_hybrid {
+            Some(
+                build_local_sparse_reranker(
+                    source.source_rcr,
+                    source.forge_position_root.clone(),
+                    target.clone(),
+                )
+                .map_err(|_| RetrievalError::Invalid("local sparse reranker"))?,
+            )
+        } else {
+            None
+        };
+
+        let semantic_policy = match reranker.as_ref() {
+            Some(model) => {
+                let stats = build_local_statistical_evidence(
+                    "live_source_refinement",
+                    "hybrid_graph_semantic",
+                    pre_ranking.selected().len(),
+                    PolicySelection::Candidate,
+                )
+                .ok_or(RetrievalError::Invalid("statistical evidence binding"))?;
+                SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                    reranker: model,
+                    query_features,
+                    policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
+                    statistical_evidence: stats,
+                })
+            }
+            None => SemanticModelPolicy::Disabled,
+        };
+
+        let refinement_budget = budget_for_ms(options.refine_budget_ms);
+        let pipeline_options = RefinementOptions {
+            allow_graph_only_refinement: engage_hybrid,
+            require_semantic_channel: false,
+        };
+
+        let execution = self.refine_source_initial_local_in(
+            read,
+            report,
+            NodeRefinementConfig {
+                query_digest,
+                target,
+                context_limits,
+                refinement_budget,
+                graph_input: graph_input.as_ref(),
+                semantic_policy,
+                authorizer,
+                candidate_inputs: &candidate_inputs,
+                options: pipeline_options,
+            },
+            cache,
+            cancelled_at,
+        )?;
+
+        finalize_live_refinement(
+            options,
+            context_limits,
+            execution,
+            &features_by_path,
+            &neighbors_by_path,
+        )
+    }
+
+    /// Executes live progressive graph+semantic refinement AND integer
+    /// Knapsack-CELF Context Packet selection over an authenticated
+    /// current-source [`RevalidatedInitialReport`] (`index_source=current-native-v1`).
+    pub fn execute_live_revalidated_refinement_in(
+        &self,
+        read: &SourceReadContext,
+        report: &RevalidatedInitialReport,
+        query_terms: &[Vec<u8>],
+        context_limits: ContextLimits,
+        options: LiveRefinementOptions,
+        authorizer: &dyn CandidateAuthorizer,
+        cache: Option<&mut TenantScopedRefinementCache>,
+        cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
+    ) -> Result<LiveRefinementResult, RetrievalError> {
+        read.check_node(self)?;
+        let mut live = |point| {
+            if !read.is_live() || cancelled_at(point) {
+                return Err(RetrievalError::Source(
+                    crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+                ));
+            }
+            Ok(())
+        };
+        report.validate_authorization(read, &mut || live(CancellationPoint::BeforeAuthorize))?;
+        live(CancellationPoint::BeforeAuthorize)?;
+
+        let source = report.current_source();
+        let generations = report.generations();
+        let capability_scope = build_capability_scope(read, source);
+        let ranking = ContextRanking::build_filtered(
+            ReportRows::from(report),
+            self.object_format,
+            context_limits,
+            &|| !read.is_live(),
+            |path, blob| {
+                live(CancellationPoint::DuringAuthorize)?;
+                Ok(authorizer.authorizes_candidate(&capability_scope, path, blob))
+            },
+        )?;
+
+        let target = current_target_slug();
+        let query_bytes = join_query_terms(query_terms);
+        let query_digest = node_digest(&query_bytes);
+        let query_features = extract_local_ngram_features(&query_bytes);
+
+        let mut features_by_path: BTreeMap<Vec<u8>, SemanticFeatureVector> = BTreeMap::new();
+        for file in ranking.selected() {
+            live(CancellationPoint::DuringAuthorize)?;
+            features_by_path.insert(
+                file.path().to_vec(),
+                extract_local_ngram_features(file.path()),
+            );
+        }
+
+        let engage_hybrid = options.mode == RefineMode::Hybrid
+            && options.refine_budget_ms > 0
+            && !ranking.selected().is_empty();
+
+        let (graph_input, path_to_node, neighbors_by_path) = if engage_hybrid {
+            let feat_refs: Vec<(&[u8], &SemanticFeatureVector)> = features_by_path
+                .iter()
+                .map(|(p, f)| (p.as_slice(), f))
+                .collect();
+            let (graph, nodes, neighbors) = build_local_candidate_graph_input(
+                source.source_rcr,
+                source.forge_position_root.clone(),
+                &feat_refs,
+            )
+            .map_err(|_| RetrievalError::Invalid("local refinement graph"))?;
+            (Some(graph), nodes, neighbors)
+        } else {
+            (None, BTreeMap::new(), BTreeMap::new())
+        };
+
+        let reranker = if engage_hybrid {
+            Some(
+                build_local_sparse_reranker(
+                    source.source_rcr,
+                    source.forge_position_root.clone(),
+                    target.clone(),
+                )
+                .map_err(|_| RetrievalError::Invalid("local sparse reranker"))?,
+            )
+        } else {
+            None
+        };
+
+        let graph_generation = match graph_input.as_ref() {
+            Some(graph) => Some(
+                graph
+                    .generation
+                    .generation_id()
+                    .map_err(|_| RetrievalError::Invalid("graph generation identity"))?,
+            ),
+            None => None,
+        };
+        let semantic_generation = reranker.as_ref().map(|r| r.manifest().semantic_generation);
+
+        let generation_vector = SearchGenerationVector {
+            source_rcr_id: source.source_rcr,
+            source_forge_position_root: source.forge_position_root.clone(),
+            lexical_generation: generations.lexical.generation_id,
+            symbol_generation: generations.symbols.as_ref().map(|g| g.generation_id),
+            graph_generation,
+            semantic_generation,
+        };
+
+        let profile = RefinementProfileId {
+            profile: AsciiSlug::try_new("refinement_profile", NODE_REFINEMENT_PROFILE.as_bytes())
+                .map_err(|_| RetrievalError::Invalid("refinement profile slug"))?,
+            target,
+            arithmetic_fingerprint: node_digest(REFINEMENT_ARITHMETIC_PROFILE.as_bytes()),
+        };
+
+        let refinement_budget = budget_for_ms(options.refine_budget_ms);
+        let identity = RefinementIdentity {
+            query_digest,
+            generation_vector,
+            capability_scope,
+            budget: refinement_budget,
+            profile,
+        };
+
+        let mut initial_candidates = Vec::with_capacity(ranking.selected().len());
+        for (idx, file) in ranking.selected().iter().enumerate() {
+            live(CancellationPoint::DuringAuthorize)?;
+            let path = file.path().to_vec();
+            initial_candidates.push(InitialCandidate {
+                candidate_id: path.clone(),
+                blob_id: file.blob(),
+                initial_rank: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                initial_score_q16: u64::from(file.score_q16()),
+                graph_node: path_to_node.get(&path).copied(),
+                semantic_features: features_by_path.get(&path).cloned(),
+            });
+        }
+
+        let semantic_policy = match reranker.as_ref() {
+            Some(model) => {
+                let stats = build_local_statistical_evidence(
+                    "live_revalidated_refinement",
+                    "hybrid_graph_semantic",
+                    initial_candidates.len(),
+                    PolicySelection::Candidate,
+                )
+                .ok_or(RetrievalError::Invalid("statistical evidence binding"))?;
+                SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                    reranker: model,
+                    query_features,
+                    policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
+                    statistical_evidence: stats,
+                })
+            }
+            None => SemanticModelPolicy::Disabled,
+        };
+
+        let mut live_or_cancelled = |point| !read.is_live() || cancelled_at(point);
+        let execution = RefinementPipeline::execute(
+            RefinementRequest {
+                identity,
+                initial_candidates: &initial_candidates,
+                graph_input: graph_input.as_ref(),
+                semantic_policy,
+                authorizer,
+                options: RefinementOptions {
+                    allow_graph_only_refinement: engage_hybrid,
+                    require_semantic_channel: false,
+                },
+            },
+            cache,
+            &mut live_or_cancelled,
+        )
+        .map_err(|_| RetrievalError::Invalid("progressive refinement protocol"))?;
+
+        finalize_live_refinement(
+            options,
+            context_limits,
+            execution,
+            &features_by_path,
+            &neighbors_by_path,
+        )
+    }
+
+    /// Executes live progressive graph+semantic refinement AND integer
+    /// Knapsack-CELF subset selection over a verified [`RelatedReport`]
+    /// (`fg related`, HTTP `/api/v1/source/related`, MCP `frankengit_source_related`).
+    pub fn refine_related_report_local_in(
+        &self,
+        head: RepositoryAuthorityHeadId,
+        report: &RelatedReport,
+        options: LiveRefinementOptions,
+        cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
+    ) -> Result<RelatedLiveRefinement, RetrievalError> {
+        let mut stamp_payload = Vec::new();
+        stamp_payload.extend_from_slice(head.as_internal_object_id().digest().as_bytes());
+        stamp_payload.extend_from_slice(report.tip.as_bytes());
+        let rcr_obj = internal_object_id(
+            IdentityDomain::RepositoryCommitRecord,
+            NODE_REFINEMENT_SCHEMA,
+            CANONICAL_CODEC_VERSION,
+            &stamp_payload,
+        );
+        let source_rcr = RepositoryCommitId::from_internal_object_id(rcr_obj)
+            .map_err(|_| RetrievalError::Invalid("related rcr identity"))?;
+        let forge_root = node_digest(&stamp_payload);
+        let lex_obj = internal_object_id(
+            IdentityDomain::Generation,
+            NODE_REFINEMENT_SCHEMA,
+            CANONICAL_CODEC_VERSION,
+            &[b"related-cochange-gen".as_slice(), &stamp_payload].concat(),
+        );
+        let lex_gen = fgit_graph::GraphGenerationId::from_internal_object_id(lex_obj)
+            .map_err(|_| RetrievalError::Invalid("related generation identity"))?;
+
+        let target = current_target_slug();
+        let query_bytes = join_query_terms(&report.seed_paths);
+        let query_digest = node_digest(&query_bytes);
+        let query_features = extract_local_ngram_features(&query_bytes);
+
+        let mut features_by_path: BTreeMap<Vec<u8>, SemanticFeatureVector> = BTreeMap::new();
+        for file in &report.files {
+            features_by_path.insert(file.path.clone(), extract_local_ngram_features(&file.path));
+        }
+
+        let engage_hybrid = options.mode == RefineMode::Hybrid
+            && options.refine_budget_ms > 0
+            && !report.files.is_empty();
+
+        let (graph_input, path_to_node, neighbors_by_path) = if engage_hybrid {
+            let feat_refs: Vec<(&[u8], &SemanticFeatureVector)> = features_by_path
+                .iter()
+                .map(|(p, f)| (p.as_slice(), f))
+                .collect();
+            let (graph, nodes, neighbors) =
+                build_local_candidate_graph_input(source_rcr, forge_root.clone(), &feat_refs)
+                    .map_err(|_| RetrievalError::Invalid("related refinement graph"))?;
+            (Some(graph), nodes, neighbors)
+        } else {
+            (None, BTreeMap::new(), BTreeMap::new())
+        };
+
+        let reranker = if engage_hybrid {
+            Some(
+                build_local_sparse_reranker(source_rcr, forge_root.clone(), target.clone())
+                    .map_err(|_| RetrievalError::Invalid("related sparse reranker"))?,
+            )
+        } else {
+            None
+        };
+
+        let graph_generation = match graph_input.as_ref() {
+            Some(g) => Some(
+                g.generation
+                    .generation_id()
+                    .map_err(|_| RetrievalError::Invalid("related graph gen"))?,
+            ),
+            None => None,
+        };
+        let semantic_generation = reranker.as_ref().map(|r| r.manifest().semantic_generation);
+
+        let generation_vector = SearchGenerationVector {
+            source_rcr_id: source_rcr,
+            source_forge_position_root: forge_root,
+            lexical_generation: lex_gen,
+            symbol_generation: None,
+            graph_generation,
+            semantic_generation,
+        };
+        let capability_scope = TenantAuthorizationScope {
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: PrincipalId::from_bytes([0; 16]),
+            scope_digest: node_digest(b"related-cochange-scope"),
+        };
+        let profile = RefinementProfileId {
+            profile: AsciiSlug::try_new("refinement_profile", NODE_REFINEMENT_PROFILE.as_bytes())
+                .map_err(|_| RetrievalError::Invalid("refinement profile slug"))?,
+            target,
+            arithmetic_fingerprint: node_digest(REFINEMENT_ARITHMETIC_PROFILE.as_bytes()),
+        };
+        let identity = RefinementIdentity {
+            query_digest,
+            generation_vector,
+            capability_scope,
+            budget: budget_for_ms(options.refine_budget_ms),
+            profile,
+        };
+
+        let initial_candidates: Vec<InitialCandidate> = report
+            .files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| InitialCandidate {
+                candidate_id: file.path.clone(),
+                blob_id: file.blob,
+                initial_rank: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                initial_score_q16: u64::try_from(file.shared_commits)
+                    .unwrap_or(1)
+                    .saturating_mul(65_536),
+                graph_node: path_to_node.get(&file.path).copied(),
+                semantic_features: features_by_path.get(&file.path).cloned(),
+            })
+            .collect();
+
+        let semantic_policy = match reranker.as_ref() {
+            Some(model) => {
+                let stats = build_local_statistical_evidence(
+                    "live_related_refinement",
+                    "hybrid_cochange_semantic",
+                    initial_candidates.len(),
+                    PolicySelection::Candidate,
+                )
+                .ok_or(RetrievalError::Invalid("related statistical evidence"))?;
+                SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                    reranker: model,
+                    query_features,
+                    policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
+                    statistical_evidence: stats,
+                })
+            }
+            None => SemanticModelPolicy::Disabled,
+        };
+
+        let execution = RefinementPipeline::execute(
+            RefinementRequest {
+                identity,
+                initial_candidates: &initial_candidates,
+                graph_input: graph_input.as_ref(),
+                semantic_policy,
+                authorizer: &AllowAllAuthorizer,
+                options: RefinementOptions {
+                    allow_graph_only_refinement: engage_hybrid,
+                    require_semantic_channel: false,
+                },
+            },
+            None,
+            cancelled_at,
+        )
+        .map_err(|_| RetrievalError::Invalid("related refinement protocol"))?;
+
+        let limits = ContextLimits {
+            max_files: report.files.len().clamp(1, 32),
+            ..ContextLimits::default()
+        };
+        let live = finalize_live_refinement(
+            options,
+            limits,
+            execution,
+            &features_by_path,
+            &neighbors_by_path,
+        )?;
+        Ok(RelatedLiveRefinement {
+            mode: live.mode,
+            refine_budget_ms: live.refine_budget_ms,
+            semantic_refinement: live.semantic_refinement,
+            execution: live.execution,
+            celf_receipt: live.celf_receipt,
+            generation_vector_digest: live.generation_vector_digest,
+        })
+    }
+}
+
+fn build_capability_scope(
+    read: &SourceReadContext,
+    source: &LexicalSource,
+) -> TenantAuthorizationScope {
+    let principal_id = read
+        .principal()
+        .unwrap_or_else(|| PrincipalId::from_bytes([0; 16]));
+    let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    let mut scope_material = Vec::new();
+    push_field(&mut scope_material, read.host().as_bytes());
+    push_field(&mut scope_material, source.namespace.tenant.as_bytes());
+    push_field(&mut scope_material, source.namespace.repository.as_bytes());
+    push_field(&mut scope_material, source.namespace.incarnation.as_bytes());
+    push_field(&mut scope_material, principal_id.as_bytes());
+    if let Some(sponsor) = read.sponsor() {
+        scope_material.push(1);
+        push_field(&mut scope_material, sponsor.as_bytes());
+    } else {
+        scope_material.push(0);
+    }
+    if let Some(auth) = read.agent_authentication() {
+        scope_material.push(1);
+        scope_material.extend_from_slice(&auth.sponsor_kind().code_point().to_be_bytes());
+        push_field(&mut scope_material, auth.credential_id().as_bytes());
+        scope_material.extend_from_slice(&auth.grant_root().algorithm().code_point().to_be_bytes());
+        push_field(&mut scope_material, auth.grant_root().bytes().as_bytes());
+        push_field(&mut scope_material, auth.run_commitment());
+    } else {
+        scope_material.push(0);
+    }
+    TenantAuthorizationScope {
+        tenant_id: source.namespace.tenant,
+        repository_id: source.namespace.repository,
+        principal_id,
+        scope_digest: node_digest(&scope_material),
+    }
+}
+
+fn current_target_slug() -> AsciiSlug {
+    let raw = format!(
+        "{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH.replace('_', "-")
+    );
+    AsciiSlug::try_new("target", raw.as_bytes())
+        .unwrap_or_else(|_| AsciiSlug::from_static("linux-x86-64"))
+}
+
+fn join_query_terms(terms: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, term) in terms.iter().enumerate() {
+        if i != 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(term);
+    }
+    out
+}
+
+fn budget_for_ms(refine_budget_ms: u64) -> RefinementBudget {
+    let base = RefinementBudget::default();
+    if refine_budget_ms == 0 {
+        return base;
+    }
+    // Scale graph/work budgets deterministically with `refine_budget_ms` while
+    // staying strictly inside hard safety ceilings (`AGENTS.md` §14).
+    let clamped = refine_budget_ms.clamp(1, MAX_REFINE_BUDGET_MS);
+    let max_work = clamped.saturating_mul(5_000).clamp(1_000, 10_000_000);
+    let max_graph_ops = clamped.saturating_mul(10_000).clamp(1_000, 10_000_000);
+    RefinementBudget {
+        max_work_units: max_work,
+        max_graph_operations: max_graph_ops,
+        ..base
+    }
+}
+
+fn finalize_live_refinement(
+    options: LiveRefinementOptions,
+    context_limits: ContextLimits,
+    execution: RefinementExecution,
+    features_by_path: &BTreeMap<Vec<u8>, SemanticFeatureVector>,
+    neighbors_by_path: &BTreeMap<Vec<u8>, Vec<u32>>,
+) -> Result<LiveRefinementResult, RetrievalError> {
+    let gen_digest = execution
+        .stream
+        .initial()
+        .ok_or(RetrievalError::Invalid("missing initial refinement frame"))?
+        .identity
+        .generation_vector
+        .digest()
+        .map_err(|_| RetrievalError::Invalid("generation vector digest"))?;
+
+    let (semantic_refinement, celf_candidates): (bool, Vec<CelfContextCandidate>) = match execution
+        .stream
+        .terminal()
+    {
+        Some(RefinementTerminal::Refined(frame)) => {
+            let sem_ok = options.mode == RefineMode::Hybrid
+                && options.refine_budget_ms > 0
+                && frame.semantic_fallback.is_none();
+            let items = frame
+                .candidates
+                .iter()
+                .map(|c| {
+                    let feat = features_by_path
+                        .get(&c.candidate_id)
+                        .cloned()
+                        .unwrap_or_else(|| extract_local_ngram_features(&c.candidate_id));
+                    let nbrs = neighbors_by_path
+                        .get(&c.candidate_id)
+                        .map_or(&[][..], Vec::as_slice);
+                    CelfContextCandidate {
+                        candidate_id: c.candidate_id.clone(),
+                        token_cost: feat.token_count.max(1),
+                        base_rank_score_q16: c.explanation.final_score_q16,
+                        unit_relevances: extract_celf_unit_relevances(&c.candidate_id, &feat, nbrs),
+                    }
+                })
+                .collect();
+            (sem_ok, items)
+        }
+        _ => {
+            let items = execution
+                .stream
+                .initial()
+                .map(|init| {
+                    init.candidates
+                        .iter()
+                        .map(|c| {
+                            let feat = features_by_path
+                                .get(&c.candidate_id)
+                                .cloned()
+                                .unwrap_or_else(|| extract_local_ngram_features(&c.candidate_id));
+                            CelfContextCandidate {
+                                candidate_id: c.candidate_id.clone(),
+                                token_cost: feat.token_count.max(1),
+                                base_rank_score_q16: c.initial_score_q16,
+                                unit_relevances: extract_celf_unit_relevances(
+                                    &c.candidate_id,
+                                    &feat,
+                                    &[],
+                                ),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (false, items)
+        }
+    };
+
+    let celf_cfg = CelfContextConfig {
+        token_budget: options
+            .celf_token_budget
+            .unwrap_or(DEFAULT_CELF_TOKEN_BUDGET)
+            .clamp(1, MAX_CELF_TOKEN_BUDGET),
+        max_items: context_limits.max_files.clamp(1, 128),
+        min_celf_candidates: options.min_celf_candidates,
+        budget_ms: if options.mode == RefineMode::LexicalOnly {
+            0
+        } else {
+            options.refine_budget_ms
+        },
+        unit_weights: BTreeMap::new(),
+    };
+    let celf_receipt = select_celf_context_packet(&celf_candidates, &celf_cfg)
+        .map_err(|_| RetrievalError::Invalid("celf context packet selection"))?;
+
+    Ok(LiveRefinementResult {
+        mode: options.mode,
+        refine_budget_ms: options.refine_budget_ms,
+        semantic_refinement,
+        execution,
+        celf_receipt,
+        generation_vector_digest: gen_digest,
+    })
+}
+
+/// Renders a canonical, deterministic JSON object describing one live
+/// refinement + integer Knapsack-CELF execution (`frankengit-6f16`).
+#[must_use]
+pub fn render_live_refinement_json(result: &LiveRefinementResult) -> String {
+    render_refinement_parts_json(
+        result.mode,
+        result.refine_budget_ms,
+        result.semantic_refinement,
+        &result.execution,
+        &result.celf_receipt,
+        &result.generation_vector_digest,
+    )
+}
+
+/// Renders a canonical, deterministic JSON object describing one live related
+/// co-change refinement + integer Knapsack-CELF execution (`frankengit-6f16`).
+#[must_use]
+pub fn render_related_refinement_json(result: &RelatedLiveRefinement) -> String {
+    render_refinement_parts_json(
+        result.mode,
+        result.refine_budget_ms,
+        result.semantic_refinement,
+        &result.execution,
+        &result.celf_receipt,
+        &result.generation_vector_digest,
+    )
+}
+
+fn render_refinement_parts_json(
+    mode: RefineMode,
+    refine_budget_ms: u64,
+    semantic_refinement: bool,
+    execution: &RefinementExecution,
+    celf: &CelfContextSelectionReceipt,
+    generation_vector_digest: &Digest,
+) -> String {
+    let mut out = String::new();
+    let initial_digest_hex = execution
+        .stream
+        .initial()
+        .map(|f| hex_lower(f.frame_digest.bytes().as_bytes()))
+        .unwrap_or_default();
+    let gen_digest_hex = hex_lower(generation_vector_digest.bytes().as_bytes());
+
+    let (terminal_phase, fallback_reason, work_units, rank_changes_json) = match execution
+        .stream
+        .terminal()
+    {
+        Some(RefinementTerminal::Refined(frame)) => {
+            let fb = frame.semantic_fallback.as_ref().map(semantic_fallback_slug);
+            let mut rows = String::from("[");
+            for (idx, c) in frame.candidates.iter().enumerate() {
+                if idx != 0 {
+                    rows.push(',');
+                }
+                let mut chans = String::from("[");
+                for (ci, ch) in c.explanation.channels_applied.iter().enumerate() {
+                    if ci != 0 {
+                        chans.push(',');
+                    }
+                    let name = match ch {
+                        RefinementChannel::InitialExact => "initial",
+                        RefinementChannel::GraphPpr => "graph",
+                        RefinementChannel::SemanticOffline => "semantic",
+                    };
+                    let _ = write!(chans, "\"{name}\"");
+                }
+                chans.push(']');
+                let _ = write!(
+                    rows,
+                    concat!(
+                        "{{\"path_hex\":\"{}\",\"blob\":\"{}\",\"initial_rank\":{},\"refined_rank\":{},",
+                        "\"initial_score_q16\":{},\"graph_boost_q16\":{},\"semantic_boost_q16\":{},",
+                        "\"final_score_q16\":{},\"channels\":{}}}"
+                    ),
+                    hex_lower(&c.candidate_id),
+                    c.blob_id,
+                    c.explanation.initial_rank,
+                    c.explanation.refined_rank,
+                    c.explanation.initial_score_q16,
+                    c.explanation.graph_boost_q16,
+                    c.explanation.semantic_boost_q16,
+                    c.explanation.final_score_q16,
+                    chans,
+                );
+            }
+            rows.push(']');
+            ("Refined", fb, frame.receipt.work_units_consumed, rows)
+        }
+        Some(RefinementTerminal::RefinementFailed(failed)) => {
+            let reason = match &failed.reason {
+                fgit_graph::refinement::RefinementFailureReason::SemanticUnavailable { reason } => {
+                    Some(semantic_fallback_slug(reason))
+                }
+                fgit_graph::refinement::RefinementFailureReason::BudgetExceeded { .. } => {
+                    Some("budget_exceeded")
+                }
+                fgit_graph::refinement::RefinementFailureReason::MixedGeneration { .. } => {
+                    Some("mixed_generation")
+                }
+                fgit_graph::refinement::RefinementFailureReason::Cancelled { .. } => {
+                    Some("cancelled")
+                }
+                fgit_graph::refinement::RefinementFailureReason::RegimeDrift { .. } => {
+                    Some("regime_drift")
+                }
+                fgit_graph::refinement::RefinementFailureReason::GraphChannelRefused { .. } => {
+                    Some("graph_channel_refused")
+                }
+                fgit_graph::refinement::RefinementFailureReason::ScoreOverflow => {
+                    Some("score_overflow")
+                }
+                fgit_graph::refinement::RefinementFailureReason::CodecFailure { .. } => {
+                    Some("codec_failure")
+                }
+            };
+            (
+                "RefinementFailed",
+                reason,
+                failed.work_units_consumed,
+                "[]".to_owned(),
+            )
+        }
+        None => ("Initial", Some("not_refined"), 0, "[]".to_owned()),
+    };
+
+    let celf_fallback = match celf.mode {
+        CelfSelectionMode::DeterministicTopKFallback { reason } => {
+            format!("\"{}\"", reason.as_str())
+        }
+        _ => "null".to_owned(),
+    };
+    let mut celf_selected = String::from("[");
+    for (i, id) in celf.selected_ids.iter().enumerate() {
+        if i != 0 {
+            celf_selected.push(',');
+        }
+        let _ = write!(celf_selected, "\"{}\"", hex_lower(id));
+    }
+    celf_selected.push(']');
+
+    let mut celf_trace = String::from("[");
+    for (i, step) in celf.trace.iter().enumerate() {
+        if i != 0 {
+            celf_trace.push(',');
+        }
+        let _ = write!(
+            celf_trace,
+            "{{\"step\":{},\"path_hex\":\"{}\",\"token_cost\":{},\"marginal_gain_ppm\":{},\"gain_per_token_ppm\":{},\"cumulative_value_ppm\":{},\"lazy_reevaluations\":{}}}",
+            step.step,
+            hex_lower(&step.candidate_id),
+            step.token_cost,
+            step.marginal_gain_ppm,
+            step.gain_per_token_ppm,
+            step.cumulative_value_ppm,
+            step.lazy_reevaluations,
+        );
+    }
+    celf_trace.push(']');
+
+    let fb_json = match fallback_reason {
+        Some(code) => format!("\"{code}\""),
+        None => "null".to_owned(),
+    };
+
+    let _ = write!(
+        out,
+        concat!(
+            "{{\"profile\":\"{}\",\"mode\":\"{}\",\"refine_budget_ms\":{},",
+            "\"semantic_refinement\":{},\"advisory_only\":true,\"terminal_phase\":\"{}\",",
+            "\"fallback_reason\":{},\"work_units_consumed\":{},",
+            "\"initial_frame_digest\":\"{}\",\"generation_vector_digest\":\"{}\",",
+            "\"rank_changes\":{},",
+            "\"celf_packet\":{{\"mode\":\"{}\",\"fallback_reason\":{},\"candidate_count\":{},",
+            "\"token_budget\":{},\"total_tokens\":{},\"achieved_ppm\":{},\"upper_bound_ppm\":{},",
+            "\"guarantee_ratio_ppm\":{},\"submodularity_checks\":{},\"submodularity_violations\":{},",
+            "\"certificate_digest\":\"{}\",\"selected_paths_hex\":{},\"trace\":{}}}}}"
+        ),
+        NODE_REFINEMENT_PROFILE,
+        mode.as_str(),
+        refine_budget_ms,
+        semantic_refinement,
+        terminal_phase,
+        fb_json,
+        work_units,
+        initial_digest_hex,
+        gen_digest_hex,
+        rank_changes_json,
+        celf.mode.as_str(),
+        celf_fallback,
+        celf.candidate_count,
+        celf.token_budget,
+        celf.total_tokens,
+        celf.achieved_ppm,
+        celf.upper_bound_ppm,
+        celf.guarantee_ratio_ppm,
+        celf.submodularity_checks.len(),
+        celf.submodularity_violations,
+        hex_lower(celf.certificate_digest.bytes().as_bytes()),
+        celf_selected,
+        celf_trace,
+    );
+    out
+}
+
+const fn semantic_fallback_slug(reason: &SemanticFallbackReason) -> &'static str {
+    match reason {
+        SemanticFallbackReason::ModelAbsent => "model_absent",
+        SemanticFallbackReason::DisabledByPolicy => "disabled_by_policy",
+        SemanticFallbackReason::UnsupportedTarget { .. } => "unsupported_target",
+        SemanticFallbackReason::NetworkDownloadForbidden { .. } => "network_download_forbidden",
+        SemanticFallbackReason::MalformedArtifact { .. } => "malformed_artifact",
+        SemanticFallbackReason::ArtifactDigestMismatch => "artifact_digest_mismatch",
+        SemanticFallbackReason::StatisticalFallback { .. } => "statistical_fallback",
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

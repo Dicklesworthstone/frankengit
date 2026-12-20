@@ -102,6 +102,30 @@ const INPUT: &[McpField] = &[
         None,
         None,
     ),
+    input(
+        "refine_mode",
+        "string",
+        "Optional live refinement mode: hybrid or lexical-only.",
+        false,
+        Some(16),
+        Some("^(hybrid|lexical-only)$"),
+    ),
+    input(
+        "refine_budget_ms",
+        "integer",
+        "Optional refinement wall/work budget in milliseconds (0..60000); 0 selects deterministic fallback.",
+        false,
+        None,
+        None,
+    ),
+    input(
+        "celf_token_budget",
+        "integer",
+        "Optional integer Knapsack-CELF context packet token budget (1..1048576).",
+        false,
+        None,
+        None,
+    ),
 ];
 
 const OUTPUT: &[McpField] = &[
@@ -241,6 +265,24 @@ const OUTPUT: &[McpField] = &[
         "Ranked path_hex, current blob and octal mode, decimal-string shared_commits, and complete newest-first witness_commits. Regular/executable files only; seeds excluded.",
         Some(1048576),
     )),
+    McpField {
+        name: "semantic_refinement",
+        field_type: "boolean",
+        classification: FieldClassification::SystemMetadata,
+        description: "Present when live refinement was requested; true iff offline hybrid graph+semantic refinement succeeded without fallback.",
+        required: false,
+        max_bytes: None,
+        pattern: None,
+    },
+    McpField {
+        name: "refinement",
+        field_type: "object",
+        classification: FieldClassification::SystemMetadata,
+        description: "Present when live refinement was requested; advisory rank-change witnesses, generation vector digest, and integer Knapsack-CELF packet receipt.",
+        required: false,
+        max_bytes: Some(262144),
+        pattern: None,
+    },
 ];
 
 const fn entry() -> McpToolEntry {
@@ -285,6 +327,10 @@ const fn entry() -> McpToolEntry {
                 "source_commit_moved",
                 "invalid_related_report",
                 "related_response_limit",
+                "invalid_refine_mode",
+                "invalid_refine_budget_ms",
+                "invalid_celf_token_budget",
+                "related_refinement_failed",
             ];
             row.cli_command = "fg related";
             row.rest_api_path = "POST /{repository}/api/v1/source/related";

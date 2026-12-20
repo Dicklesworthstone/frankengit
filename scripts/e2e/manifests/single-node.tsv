@@ -82,6 +82,7 @@ suites-node-continuous_git_transports	frankengit-root-doctrine-x2mv.4.32	single-
 suites-node-continuous_http	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/node/continuous_http.sh	linux	optional	mechanism	pass
 suites-node-first_clone	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/node/first_clone.sh	linux	required	mechanism	pass
 suites-node-first_push	frankengit-hh37	single-node	scripts/e2e/suites/node/first_push.sh	linux	optional	mechanism	pass
+suites-node-graph_refinement_live	frankengit-6f16	single-node	scripts/e2e/suites/node/graph_refinement_live.sh	linux	optional	mechanism	pass
 suites-node-graph_views_nb10	frankengit-fg064-context-routing-6hmx.1	single-node	scripts/e2e/suites/node/graph_views_nb10.sh	linux	optional	mechanism	pass
 suites-node-http_signal_drain	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/node/http_signal_drain.sh	linux	optional	mechanism	pass
 suites-node-import_metadata_scale	frankengit-gzdy	single-node	scripts/e2e/suites/node/import_metadata_scale.sh	linux	optional	mechanism	pass

@@ -3,6 +3,10 @@
 use super::publication_support::quote;
 use super::source_history::{head_token, hex, parse_head, size, unhex};
 use fgit_forge::history::related::{PROFILE, RelatedOptions, RelatedReport};
+use fgit_node::source_retrieval::context::refinement::{
+    DEFAULT_REFINE_BUDGET_MS, LiveRefinementOptions, MAX_CELF_TOKEN_BUDGET, MAX_REFINE_BUDGET_MS,
+    RefineMode, RelatedLiveRefinement, render_related_refinement_json,
+};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
     GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
@@ -16,6 +20,8 @@ usage: fg related <storage-root> <tenant-id> <repository-id> --trusted-local
   (--ref <reference> | --ref-hex <hex>)
   (--path <raw-path> | --path-hex <hex>)... [--max-commits <1..100>]
   [--limit <1..32>] [--head <snapshot-token>] [--object-format sha1|sha256]
+  [--refine-mode hybrid|lexical-only] [--refine-budget-ms <0..60000>]
+  [--celf-token-budget <1..1048576>]
 
 Find current source files changed together with up to 16 exact seed paths in a
 bounded first-parent history window (default 64 commits and 10 results).
@@ -40,6 +46,7 @@ struct Options {
     reference: RefName,
     head: Option<RepositoryAuthorityHeadId>,
     query: RelatedOptions,
+    refinement: Option<LiveRefinementOptions>,
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -57,7 +64,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
-        node.runtime()
+        let (head, report) = node
+            .runtime()
             .block_on(node.read_related_source_in(
                 &request,
                 &options.reference,
@@ -65,10 +73,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 options.head,
                 &options.query,
             ))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let live_refinement = match options.refinement {
+            Some(ref_opts) => Some(
+                node.refine_related_report_local_in(head, &report, ref_opts, &mut |_| {
+                    !request.is_live()
+                })
+                .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        Ok((head, report, live_refinement))
     })();
     let cleanup = node.shutdown().err().map(|error| error.to_string());
-    let (head, report) = match (operation, cleanup) {
+    let (head, report, live_refinement) = match (operation, cleanup) {
         (Ok(answer), None) => answer,
         (Err(error), None) => return Err(error),
         (Ok(_), Some(error)) => return Err(format!("related node shutdown failed: {error}")),
@@ -78,7 +96,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     emit(
         &mut std::io::stdout().lock(),
-        &render(&options, head, &report)?,
+        &render_with_refinement(&options, head, &report, live_refinement.as_ref())?,
     )
 }
 
@@ -115,6 +133,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 | "--head"
                 | "--expected-head"
                 | "--object-format"
+                | "--refine-mode"
+                | "--refine-budget-ms"
+                | "--celf-token-budget"
         ) {
             return Err(format!("unknown related option {flag:?}"));
         }
@@ -171,6 +192,47 @@ fn parse(args: &[String]) -> Result<Options, String> {
         limits: defaults.limits,
     };
     query.validate().map_err(|error| error.to_string())?;
+    let refinement = if flags.contains_key("--refine-mode")
+        || flags.contains_key("--refine-budget-ms")
+        || flags.contains_key("--celf-token-budget")
+    {
+        let mode = match flags.get("--refine-mode").copied() {
+            None => RefineMode::Hybrid,
+            Some(raw) => RefineMode::parse(raw)
+                .ok_or_else(|| "refine mode must be hybrid or lexical-only".to_owned())?,
+        };
+        let refine_budget_ms = match flags.get("--refine-budget-ms").copied() {
+            None => DEFAULT_REFINE_BUDGET_MS,
+            Some(raw) => raw
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v <= MAX_REFINE_BUDGET_MS)
+                .ok_or_else(|| {
+                    format!("refine budget must be an integer in 0..={MAX_REFINE_BUDGET_MS}")
+                })?,
+        };
+        let celf_token_budget = match flags.get("--celf-token-budget").copied() {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|&v| (1..=MAX_CELF_TOKEN_BUDGET).contains(&v))
+                    .ok_or_else(|| {
+                        format!(
+                            "celf token budget must be an integer in 1..={MAX_CELF_TOKEN_BUDGET}"
+                        )
+                    })?,
+            ),
+        };
+        Some(LiveRefinementOptions {
+            mode,
+            refine_budget_ms,
+            celf_token_budget,
+            ..LiveRefinementOptions::default()
+        })
+    } else {
+        None
+    };
     Ok(Options {
         storage: args[0].clone().into(),
         tenant,
@@ -179,13 +241,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
         reference,
         head,
         query,
+        refinement,
     })
 }
 
+#[cfg(test)]
 fn render(
     options: &Options,
     head: RepositoryAuthorityHeadId,
     report: &RelatedReport,
+) -> Result<String, String> {
+    render_with_refinement(options, head, report, None)
+}
+
+fn render_with_refinement(
+    options: &Options,
+    head: RepositoryAuthorityHeadId,
+    report: &RelatedReport,
+    live_refinement: Option<&RelatedLiveRefinement>,
 ) -> Result<String, String> {
     validate_report(options, head, report)?;
     let seeds = report
@@ -199,6 +272,14 @@ fn render(
         format!("{{\"path_hex\":{},\"blob\":{},\"mode\":{},\"shared_commits\":{},\"witness_commits\":[{witnesses}]}}",
             quote(&hex(&file.path)), quote(&file.blob.to_string()), quote(&format!("{:o}", file.mode)), file.shared_commits)
     }).collect::<Vec<_>>().join(",");
+    let refinement_suffix = match live_refinement {
+        Some(refinement) => format!(
+            ",\"semantic_refinement\":{},\"refinement\":{}",
+            refinement.semantic_refinement,
+            render_related_refinement_json(refinement)
+        ),
+        None => String::new(),
+    };
     let output = format!(
         concat!(
             "{{\"type\":\"source_related\",\"schema_version\":1,\"profile\":{},",
@@ -208,7 +289,7 @@ fn render(
             "\"order\":\"shared-commits-descending-raw-path-ascending\",\"seed_paths_hex\":[{}],",
             "\"max_commits\":{},\"limit\":{},\"history_complete\":{},\"analyzed_commits\":{},",
             "\"visited_commits\":{},\"visited_trees\":{},\"visited_tree_entries\":{},",
-            "\"work_units\":{},\"total_related_files\":{},\"results_truncated\":{},\"files\":[{}]}}"
+            "\"work_units\":{},\"total_related_files\":{},\"results_truncated\":{},\"files\":[{}]{}}}"
         ),
         quote(PROFILE),
         quote(&options.tenant.to_string()),
@@ -230,7 +311,8 @@ fn render(
         report.work_units,
         report.total_related_files,
         report.files.len() < report.total_related_files,
-        files
+        files,
+        refinement_suffix
     );
     if output.len() > MAX_JSON {
         return Err("related output exceeds the response byte limit".into());

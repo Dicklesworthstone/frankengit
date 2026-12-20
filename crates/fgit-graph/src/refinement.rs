@@ -22,7 +22,9 @@
 //!   move refs, delete data, or alter canonical ordering.
 
 pub mod authorization;
+pub mod celf_context;
 pub mod graph_channel;
+pub mod local_semantic;
 pub mod pipeline;
 pub mod semantic_channel;
 
@@ -48,9 +50,21 @@ pub use authorization::{
     AllowAllAuthorizer, CacheStats, CandidateAuthorizer, RefinementCacheKey,
     TenantScopedRefinementCache,
 };
+pub use celf_context::{
+    CELF_PPM, CelfContextCandidate, CelfContextConfig, CelfContextSelectionReceipt,
+    CelfFallbackReason, CelfSelectionMode, CelfSelectionRefusal, DEFAULT_MIN_CELF_CANDIDATES,
+    GreedySelectionStep, HARD_MAX_CELF_CANDIDATES, HARD_MAX_CELF_SELECTED,
+    KNAPSACK_CELF_THEORY_FLOOR_PPM, SubmodularityCheckEntry, UNIFORM_CELF_THEORY_FLOOR_PPM,
+    concave_log_ppm, evaluate_coverage_objective, marginal_gain_ppm, select_celf_context_packet,
+};
 pub use graph_channel::{
     GraphChannelOutput, GraphRefinementInput, GraphRefinementWeight, canonical_edges_root,
     canonical_vertices_root, run_graph_refinement,
+};
+pub use local_semantic::{
+    LOCAL_NGRAM_ARTIFACT_ID, LOCAL_NGRAM_FEATURE_DIM, LOCAL_NGRAM_MAX_TOKENS,
+    build_local_candidate_graph_input, build_local_sparse_reranker,
+    build_local_statistical_evidence, extract_celf_unit_relevances, extract_local_ngram_features,
 };
 pub use pipeline::{RefinementExecution, RefinementOptions, RefinementPipeline, RefinementRequest};
 pub use semantic_channel::{

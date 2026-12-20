@@ -8,6 +8,10 @@ use super::{
 use super::{head_token, parse_head};
 use fgit_forge::history::HistoryError;
 use fgit_forge::history::related::{PROFILE, RelatedOptions, RelatedReport};
+use fgit_node::source_retrieval::context::refinement::{
+    DEFAULT_REFINE_BUDGET_MS, LiveRefinementOptions, MAX_CELF_TOKEN_BUDGET, MAX_REFINE_BUDGET_MS,
+    RefineMode, render_related_refinement_json,
+};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName};
 use std::collections::BTreeSet;
 
@@ -27,6 +31,7 @@ struct Query {
     expected_head: Option<RepositoryAuthorityHeadId>,
     expected_commit: Option<GitOid>,
     options: RelatedOptions,
+    refinement: Option<LiveRefinementOptions>,
 }
 
 fn bound(args: &Object, name: &str, default: usize, maximum: usize) -> Result<usize, ToolError> {
@@ -57,6 +62,9 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, ToolError> {
             "expected_commit",
             "max_commits",
             "limit",
+            "refine_mode",
+            "refine_budget_ms",
+            "celf_token_budget",
         ],
     )?;
     let reference = match (string(args, "reference")?, string(args, "reference_hex")?) {
@@ -111,11 +119,44 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, ToolError> {
             Ok(id)
         })
         .transpose()?;
+    let refinement = if args.contains_key("refine_mode")
+        || args.contains_key("refine_budget_ms")
+        || args.contains_key("celf_token_budget")
+    {
+        let mode = match string(args, "refine_mode")? {
+            None => RefineMode::Hybrid,
+            Some(raw) => RefineMode::parse(raw).ok_or(ToolError::invalid("invalid_refine_mode"))?,
+        };
+        let refine_budget_ms = match args.get("refine_budget_ms") {
+            None => DEFAULT_REFINE_BUDGET_MS,
+            Some(val) => val
+                .unsigned()
+                .filter(|&v| v <= MAX_REFINE_BUDGET_MS)
+                .ok_or(ToolError::invalid("invalid_refine_budget_ms"))?,
+        };
+        let celf_token_budget = match args.get("celf_token_budget") {
+            None => None,
+            Some(val) => Some(
+                val.unsigned()
+                    .filter(|&v| (1..=MAX_CELF_TOKEN_BUDGET).contains(&v))
+                    .ok_or(ToolError::invalid("invalid_celf_token_budget"))?,
+            ),
+        };
+        Some(LiveRefinementOptions {
+            mode,
+            refine_budget_ms,
+            celf_token_budget,
+            ..LiveRefinementOptions::default()
+        })
+    } else {
+        None
+    };
     Ok(Query {
         reference,
         expected_head,
         expected_commit,
         options,
+        refinement,
     })
 }
 
@@ -155,6 +196,29 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         })?;
     let mut result = backend.header(head);
     result.extend(output(backend.options.format, &query, head, &report)?);
+    if let Some(ref_opts) = query.refinement {
+        let live_ref = backend
+            .node
+            .refine_related_report_local_in(head, &report, ref_opts, &mut |_| !request.is_live())
+            .map_err(|_| ToolError::failed("related_refinement_failed"))?;
+        let rendered = render_related_refinement_json(&live_ref);
+        let ref_val = json::parse_with(
+            rendered.as_bytes(),
+            json::Limits {
+                input: MAX_RESPONSE_BYTES,
+                depth: 16,
+                nodes: 1 << 16,
+                items: 8_192,
+                string: 65_536,
+            },
+        )
+        .map_err(|_| ToolError::failed("invalid_related_report"))?;
+        result.insert(
+            "semantic_refinement".into(),
+            Value::Bool(live_ref.semantic_refinement),
+        );
+        result.insert("refinement".into(), ref_val);
+    }
     let result = Value::Object(result);
     result
         .encode(MAX_RESPONSE_BYTES)
@@ -333,6 +397,32 @@ fn input_schema() -> Value {
                 ),
                 ("max_commits", integer_schema(64, 100)),
                 ("limit", integer_schema(10, 32)),
+                (
+                    "refine_mode",
+                    object([
+                        ("type", text("string")),
+                        (
+                            "enum",
+                            Value::Array(vec![text("hybrid"), text("lexical-only")]),
+                        ),
+                    ]),
+                ),
+                (
+                    "refine_budget_ms",
+                    object([
+                        ("type", text("integer")),
+                        ("minimum", json::number(0)),
+                        ("maximum", json::number(MAX_REFINE_BUDGET_MS)),
+                    ]),
+                ),
+                (
+                    "celf_token_budget",
+                    object([
+                        ("type", text("integer")),
+                        ("minimum", json::number(1)),
+                        ("maximum", json::number(MAX_CELF_TOKEN_BUDGET)),
+                    ]),
+                ),
             ]),
         ),
         ("required", Value::Array(vec![text("paths_hex")])),

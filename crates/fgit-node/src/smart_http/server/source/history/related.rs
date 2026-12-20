@@ -1,10 +1,14 @@
 //! Exact cochange witnesses under the source-history read grant.
 
+use super::super::retrieval::parse_live_refinement_fields;
 use super::{
     ApiError, BTreeMap, BTreeSet, GitDaemonSessionDeadline, GitDaemonSessionWorkScaling,
     GitHashAlgorithm, LoopbackReceiveSession, MAX_REPLY_BYTES, OneNode, Output, RefVisibility,
     Reply, RepositoryAuthorityHeadId, Selection, Status, checkpoint, drive_request_while, failure,
     identity, number, parse_form, path_hex, quote, selection, valid_oid,
+};
+use crate::source_retrieval::context::refinement::{
+    LiveRefinementOptions, RelatedLiveRefinement, render_related_refinement_json,
 };
 use fgit_forge::history::related::{MAX_SEEDS, PROFILE, RelatedOptions, RelatedReport};
 
@@ -12,6 +16,7 @@ use fgit_forge::history::related::{MAX_SEEDS, PROFILE, RelatedOptions, RelatedRe
 struct RelatedCommand {
     selection: Selection,
     options: RelatedOptions,
+    refinement: Option<LiveRefinementOptions>,
 }
 
 impl RelatedCommand {
@@ -39,6 +44,9 @@ impl RelatedCommand {
                     | "max_cached_bytes"
                     | "max_work_units"
                     | "max_metadata_bytes"
+                    | "refine_mode"
+                    | "refine_budget_ms"
+                    | "celf_token_budget"
             ) {
                 return Err(ApiError::bad("unknown_or_inapplicable_field"));
             }
@@ -63,7 +71,12 @@ impl RelatedCommand {
         options
             .validate()
             .map_err(|_| ApiError::bad("invalid_related_options"))?;
-        Ok(Self { selection, options })
+        let refinement = parse_live_refinement_fields(&mut fields)?;
+        Ok(Self {
+            selection,
+            options,
+            refinement,
+        })
     }
 }
 
@@ -100,12 +113,27 @@ pub(super) fn execute(
             error.history_error(),
         )
     })?;
+    let live_refinement = match command.refinement {
+        Some(ref_opts) => Some(
+            node.refine_related_report_local_in(head, &report, ref_opts, &mut |_| !live())
+                .map_err(|_| ApiError::unavailable())?,
+        ),
+        None => None,
+    };
     let maximum = usize::try_from(maximum_response)
         .unwrap_or(usize::MAX)
         .min(MAX_REPLY_BYTES);
     Ok(Reply {
         status: Status::Success,
-        body: render(node, &command, head, &report, maximum, &mut live)?,
+        body: render_with_refinement(
+            node,
+            &command,
+            head,
+            &report,
+            live_refinement.as_ref(),
+            maximum,
+            &mut live,
+        )?,
         terminal: None,
     })
 }
@@ -175,11 +203,24 @@ fn validate_report(
     Ok(())
 }
 
+#[cfg(test)]
 fn render(
     node: &OneNode,
     command: &RelatedCommand,
     head: RepositoryAuthorityHeadId,
     report: &RelatedReport,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    render_with_refinement(node, command, head, report, None, maximum, live)
+}
+
+fn render_with_refinement(
+    node: &OneNode,
+    command: &RelatedCommand,
+    head: RepositoryAuthorityHeadId,
+    report: &RelatedReport,
+    live_refinement: Option<&RelatedLiveRefinement>,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
@@ -245,7 +286,15 @@ fn render(
         }
         out.append("]}")?;
     }
-    out.append("]}")?;
+    out.append("]")?;
+    if let Some(refinement) = live_refinement {
+        out.append(&format!(
+            ",\"semantic_refinement\":{},\"refinement\":",
+            refinement.semantic_refinement
+        ))?;
+        out.append(&render_related_refinement_json(refinement))?;
+    }
+    out.append("}")?;
     out.finish(live)
 }
 

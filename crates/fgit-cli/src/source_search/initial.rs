@@ -2,6 +2,9 @@
 //! context-packet read (the HTTP search-initial/context-initial grammar) for a
 //! trusted local operator. Persisted indexes are read, never built.
 use super::{set_once, write_report};
+use fgit_node::source_retrieval::context::refinement::{
+    DEFAULT_REFINE_BUDGET_MS, MAX_CELF_TOKEN_BUDGET, MAX_REFINE_BUDGET_MS, RefineMode,
+};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 
@@ -9,7 +12,9 @@ const MAX_FIELDS: usize = 198;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const USAGE: &str =
     "usage: fg search (--initial | --context | --progressive) <storage-root> <tenant-id> <repository-id>
-  --trusted-local [--object-format sha1|sha256] <field>=<value>...
+  --trusted-local [--object-format sha1|sha256]
+  [--refine-mode hybrid|lexical-only] [--refine-budget-ms <0..60000>]
+  [--celf-token-budget <1..1048576>] <field>=<value>...
 
 Fields use the HTTP search-initial/context-initial grammar exactly, for example
   ref=refs/heads/main term_hex=5468696e67 path_prefix_hex=737263
@@ -42,13 +47,16 @@ pub(super) fn run(arguments: &[String], mode: Mode) -> Result<u8, String> {
         write_report(&mut std::io::stdout().lock(), USAGE)?;
         return Ok(0);
     }
-    if arguments.len() < 4 || arguments.len() > 4 + 2 + MAX_FIELDS {
+    if arguments.len() < 4 || arguments.len() > 4 + 8 + MAX_FIELDS {
         return Err(USAGE.into());
     }
     let tenant = TenantId::from_hex(&arguments[1]).map_err(|_| "invalid tenant ID")?;
     let repository = RepositoryId::from_hex(&arguments[2]).map_err(|_| "invalid repository ID")?;
     let mut trusted = false;
     let mut format = None;
+    let mut refine_mode: Option<RefineMode> = None;
+    let mut refine_budget_ms: Option<u64> = None;
+    let mut celf_token_budget: Option<u64> = None;
     let mut fields = Vec::new();
     let mut at = 3;
     while at < arguments.len() {
@@ -65,6 +73,48 @@ pub(super) fn run(arguments: &[String], mode: Mode) -> Result<u8, String> {
                 set_once(&mut format, value, "--object-format")?;
                 at += 1;
             }
+            "--refine-mode" => {
+                let raw = arguments
+                    .get(at)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --refine-mode".to_owned())?;
+                let parsed = RefineMode::parse(raw)
+                    .ok_or_else(|| "refine mode must be hybrid or lexical-only".to_owned())?;
+                set_once(&mut refine_mode, parsed, "--refine-mode")?;
+                at += 1;
+            }
+            "--refine-budget-ms" => {
+                let raw = arguments
+                    .get(at)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --refine-budget-ms".to_owned())?;
+                let parsed: u64 = raw
+                    .parse()
+                    .ok()
+                    .filter(|&v| v <= MAX_REFINE_BUDGET_MS)
+                    .ok_or_else(|| {
+                        format!("refine budget must be an integer in 0..={MAX_REFINE_BUDGET_MS}")
+                    })?;
+                set_once(&mut refine_budget_ms, parsed, "--refine-budget-ms")?;
+                at += 1;
+            }
+            "--celf-token-budget" => {
+                let raw = arguments
+                    .get(at)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --celf-token-budget".to_owned())?;
+                let parsed: u64 = raw
+                    .parse()
+                    .ok()
+                    .filter(|&v| (1..=MAX_CELF_TOKEN_BUDGET).contains(&v))
+                    .ok_or_else(|| {
+                        format!(
+                            "celf token budget must be an integer in 1..={MAX_CELF_TOKEN_BUDGET}"
+                        )
+                    })?;
+                set_once(&mut celf_token_budget, parsed, "--celf-token-budget")?;
+                at += 1;
+            }
             _ => {
                 let (name, value) = argument
                     .split_once('=')
@@ -76,6 +126,18 @@ pub(super) fn run(arguments: &[String], mode: Mode) -> Result<u8, String> {
     }
     if !trusted {
         return Err("--trusted-local is required for a local retrieval read".into());
+    }
+    if fields.len() > MAX_FIELDS {
+        return Err(USAGE.into());
+    }
+    if refine_mode.is_some() || refine_budget_ms.is_some() || celf_token_budget.is_some() {
+        let mode_val = refine_mode.unwrap_or(RefineMode::Hybrid);
+        let budget_val = refine_budget_ms.unwrap_or(DEFAULT_REFINE_BUDGET_MS);
+        fields.push(("refine_mode".into(), mode_val.as_str().into()));
+        fields.push(("refine_budget_ms".into(), budget_val.to_string()));
+        if let Some(tokens) = celf_token_budget {
+            fields.push(("celf_token_budget".into(), tokens.to_string()));
+        }
     }
     let mut node = OneNode::open_existing(
         NodeConfig::new(arguments[0].clone().into(), tenant, repository)

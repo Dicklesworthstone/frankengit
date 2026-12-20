@@ -20,20 +20,25 @@ mod view;
 use view::ContextView;
 
 use crate::source_retrieval::context::ranked::{self, ContextRanking};
+use crate::source_retrieval::context::refinement::{
+    LiveRefinementOptions, LiveRefinementResult, render_live_refinement_json,
+};
+use fgit_graph::refinement::AllowAllAuthorizer;
 
 pub(super) struct ContextCommand {
     pub(super) initial: Command,
     pub(super) limits: ContextLimits,
     pub(super) ranked: bool,
+    pub(super) refinement: Option<LiveRefinementOptions>,
 }
 fn command(bytes: &[u8], format: GitHashAlgorithm) -> Result<ContextCommand, ApiError> {
-    command_fields(parse_form(bytes, 198)?, format)
+    command_fields(parse_form(bytes, 201)?, format)
 }
 pub(super) fn command_fields(
     parsed: Vec<(String, String)>,
     format: GitHashAlgorithm,
 ) -> Result<ContextCommand, ApiError> {
-    if parsed.len() > 198 {
+    if parsed.len() > 201 {
         return Err(ApiError::too_large());
     }
     let mut fields = BTreeMap::new();
@@ -44,7 +49,10 @@ pub(super) fn command_fields(
             | "context_radius_bytes"
             | "context_max_source_bytes"
             | "context_max_excerpt_bytes"
-            | "context_selection" => {
+            | "context_selection"
+            | "refine_mode"
+            | "refine_budget_ms"
+            | "celf_token_budget" => {
                 if fields.insert(name, value).is_some() {
                     return Err(ApiError::bad("duplicate_field"));
                 }
@@ -52,6 +60,7 @@ pub(super) fn command_fields(
             _ => initial.push((name, value)),
         }
     }
+    let refinement = super::parse_live_refinement_fields(&mut fields)?;
     let ranked = match fields
         .remove("context_selection")
         .as_deref()
@@ -101,6 +110,7 @@ pub(super) fn command_fields(
         initial,
         limits,
         ranked,
+        refinement,
     })
 }
 pub(super) fn execute(
@@ -184,6 +194,22 @@ fn run_context(
         // Revalidation selects one current source and retains the original
         // index receipts. Flush those exact rows before moving the same owned
         // report into hydration; neither phase retries a moved source.
+        let live_refinement = match command.refinement {
+            Some(ref_opts) => Some(
+                node.execute_live_revalidated_refinement_in(
+                    read,
+                    &report,
+                    command.initial.query.content().terms(),
+                    command.limits,
+                    ref_opts,
+                    &AllowAllAuthorizer,
+                    None,
+                    &mut |_| !live(),
+                )
+                .map_err(failure)?,
+            ),
+            None => None,
+        };
         let (context, ranking) = drive_request_while(
             node,
             &request,
@@ -219,6 +245,7 @@ fn run_context(
             command,
             ContextView::Current(&context),
             ranking.as_ref(),
+            live_refinement.as_ref(),
             maximum,
             &mut live,
         )
@@ -254,6 +281,22 @@ fn run_context(
     }
     // The same request, deadline and labeled report span both phases. A moved
     // source or an expired read grant refuses hydration of the captured rows.
+    let live_refinement = match command.refinement {
+        Some(ref_opts) => Some(
+            node.execute_live_source_refinement_in(
+                read,
+                &report,
+                command.initial.query.content().terms(),
+                command.limits,
+                ref_opts,
+                &AllowAllAuthorizer,
+                None,
+                &mut |_| !live(),
+            )
+            .map_err(failure)?,
+        ),
+        None => None,
+    };
     let (context, ranking) = drive_request_while(
         node,
         &request,
@@ -279,6 +322,7 @@ fn run_context(
         command,
         &context,
         ranking.as_ref(),
+        live_refinement.as_ref(),
         maximum,
         &mut live,
     )
@@ -312,6 +356,7 @@ fn render(
     command: &ContextCommand,
     context: &InitialContext,
     ranking: Option<&ContextRanking>,
+    live_refinement: Option<&LiveRefinementResult>,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
@@ -321,6 +366,7 @@ fn render(
         command,
         ContextView::Exact(context),
         ranking,
+        live_refinement,
         maximum,
         live,
     )
@@ -332,6 +378,7 @@ fn render_view(
     command: &ContextCommand,
     context: ContextView<'_>,
     ranking: Option<&ContextRanking>,
+    live_refinement: Option<&LiveRefinementResult>,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
@@ -495,6 +542,18 @@ fn render_view(
     append(&mut out, "]", maximum)?;
     if let Some(ranking) = ranking {
         append_ranking(&mut out, context, ranking, maximum, live)?;
+    }
+    if let Some(refinement) = live_refinement {
+        append(
+            &mut out,
+            &format!(
+                ",\"semantic_refinement\":{},\"refinement\":",
+                refinement.semantic_refinement
+            ),
+            maximum,
+        )?;
+        let rendered = render_live_refinement_json(refinement);
+        append(&mut out, &rendered, maximum)?;
     }
     append(&mut out, "}", maximum)?;
     check(live)?;
