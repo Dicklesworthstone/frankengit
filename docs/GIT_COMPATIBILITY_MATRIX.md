@@ -268,21 +268,51 @@ requests retain one all-or-nothing decision. This is combining within one
 session, not a cross-session scheduler or an end-to-end throughput claim.
 
 The repository-owned stock-Git campaign is
-`scripts/e2e/helpers/many_ref_admission.py`. It creates a mixed branch,
-lightweight-tag and annotated-tag corpus in both hash formats, verifies the
-complete ref map after imports and atomic/mirror pushes, and repeats each
-operation. For example:
+`scripts/e2e/helpers/many_ref_admission.py`, wrapped by the pinned-oracle E2E
+suite [`scripts/e2e/suites/transport/many_ref_admission.sh`](../scripts/e2e/suites/transport/many_ref_admission.sh).
+It creates a mixed branch, lightweight-tag and annotated-tag corpus in both
+hash formats, verifies the complete ref map against both the source
+`for-each-ref` and a pinned upstream `git daemon` `ls-remote` (including
+peeled tags and `HEAD`), tests `git push --tags` (500 tags) plus atomic
+(`4,096`/`4,097`) and non-atomic (`64`/`16,385`) boundary twins, measures
+wall time, CPU time and peak RSS (`VmHWM`), and repeats each operation. For
+example:
 
 ```sh
-python3 scripts/e2e/helpers/many_ref_admission.py \
-  --fg /absolute/path/to/fg --counts 64,256,1024,4096 \
-  --summary /tmp/many-ref-admission.json
+FG_BIN=/absolute/path/to/fg FGIT_ORACLE_ROOT=/absolute/path/to/git-oracle \
+  bash scripts/e2e/suites/transport/many_ref_admission.sh \
+  --counts 64,256,1024,4096 --formats sha1 --transports git \
+  --operations import,atomic,mirror --aa-repeats 2
 ```
 
-Its default is 1,000 refs over the existing git://, HTTP and SSH helpers.
-Recorded elapsed times describe the supplied binary and host; they do not
-establish a release performance envelope. This authored campaign and the new
-native/model regressions are not included in historical executed totals.
+Measured release-build cost sweep (`frankengit-p9b5`, `fg` release binary built
+from `04f96b86baa0d2fdeca64bdd9cb583b37d9e32a4`,
+`sha256:7b6f7aa197b87481403449fa204cabca786bf86b33f38fca970e153ba021db8b`,
+pinned upstream Git `2.54.0`
+`sha256:56bc0af7515e4a5a9a35b6b49f4a2e8952aa302d1d193957170f58188277df11`,
+Linux `7.0.0-44-generic` `x86_64`, 64 CPUs, shared-host loadavg `24.9–26.5`,
+SHA-1 over loopback `git://`, 2 back-to-back A/A repeats per cell, 24/24 cases
+`ok=true` with exact oracle `ls-remote` parity):
+
+| Commands | `fg import` (wall R1 / R2 · CPU · peak RSS) | `git push --atomic --mirror` (wall R1 / R2 · CPU · peak RSS) | `git push --mirror` non-atomic (wall R1 / R2 · CPU · peak RSS) |
+| ---: | --- | --- | --- |
+| 64 | `0.041 / 0.031 s` · `0.042 / 0.032 s` · `38,152 / 37,588 KiB` | `0.066 / 0.065 s` · `0.030 / 0.030 s` · `40,260 / 41,436 KiB` | `0.100 / 0.100 s` · `0.070 / 0.070 s` · `43,556 / 43,796 KiB` |
+| 256 | `0.051 / 0.051 s` · `0.053 / 0.053 s` · `37,592 / 38,624 KiB` | `0.071 / 0.071 s` · `0.030 / 0.030 s` · `42,480 / 42,480 KiB` | `0.283 / 0.296 s` · `0.250 / 0.280 s` · `56,060 / 55,808 KiB` |
+| 1,024 | `0.134 / 0.133 s` · `0.136 / 0.135 s` · `40,664 / 40,212 KiB` | `0.118 / 0.118 s` · `0.060 / 0.060 s` · `45,464 / 45,796 KiB` | `1.649 / 1.751 s` · `1.740 / 1.850 s` · `75,892 / 76,120 KiB` |
+| 4,096 | `0.446 / 0.460 s` · `0.448 / 0.462 s` · `48,992 / 49,452 KiB` | `0.260 / 0.266 s` · `0.150 / 0.140 s` · `56,416 / 56,940 KiB` | `15.584 / 16.614 s` · `16.780 / 17.850 s` · `136,232 / 138,024 KiB` |
+
+On the same release binary and pinned Git `2.54.0` oracle, the full dual-hash
+(`sha1`, `sha256`), all-transport (`git://`, `http`, `ssh`) acceptance matrix
+passed **44/44 cases (48/48 suite assertions, 0 orphans)**: 1,000-ref `fg import`
+(`0.139 / 0.138 s`), 1,000-ref `--atomic --mirror` (`0.114–0.534 s`), 1,000-ref
+non-atomic `--mirror` (`1.460–2.155 s`), 500-tag `git push --tags`
+(`0.591–0.867 s`), 4,096-ref atomic permitted twins paired with 4,097-ref typed
+refusals (`0` refs published), and 64-ref non-atomic permitted twins paired with
+16,385-ref typed refusals (`0` refs published; note HTTP `16,385` refusal spent
+`111–114 s` wall / `1.01–1.04 s` fg CPU waiting on stock `git-remote-http`
+request-body transmission). These measurements describe the supplied release
+binary and host; they do not claim multi-transaction atomic import above 4,096
+refs or a hosted release throughput envelope.
 
 ## Tier A: the declared differential tier
 
