@@ -871,7 +871,6 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     produced, = producer_receipt["manifest"]["outputs"]
     producer = producer_receipt["manifest"]["producer"]
     original_run = Path(watched["native_directory"])
-    original_run.rename(home / "archived-producer-dispatch")
     consumer_marker = home / "retained-artifact-consumed"
     consumer_workflow = ("name: retained-package\non: push\njobs:\n"
         "  package:\n    runs-on: fgit-trusted-local\n    steps:\n"
@@ -894,19 +893,48 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
         artifact_id_sha256=produced["artifact_id_sha256"], output_path_hex=produced["path_hex"],
         destination_hex=b"prior/program".hex())
 
-    def consumer_configuration(label, selection):
+    def consumer_configuration(label):
         state = home / label
         state.mkdir(mode=0o700)
         for name in ("watch", "runs", "publisher"):
             (state / name).mkdir(mode=0o700)
-        return dict(config, state_directory=str(state / "watch"), run_parent=str(state / "runs"),
-            artifacts=dict(root=config["artifacts"]["root"], selections=[], retained_inputs=[selection]))
+        return dict({k: v for k, v in config.items() if k != "artifacts"},
+                    state_directory=str(state / "watch"), run_parent=str(state / "runs"))
+
+    # The actual input comes from the earlier public list selector. The saved
+    # native receipt above is an independent comparison, never a CLI argument.
+    authority = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    template = consumer_configuration("retained-consumer")
+    template_path, ready = home / "template.json", home / "consumer.json"
+    template_path.write_text(json.dumps(template))
+    bind = ["artifact-bind", *saved_lane, "--select", found["selector"], "--consumer-config", str(template_path),
+            "--artifact-root", config["artifacts"]["root"], "--workflow-path-hex", consumer_path.hex(),
+            "--consumer-job", "package", "--destination-hex", b"prior/program".hex(), "--total-delivery-mib", "1", "--output"]
+    lost_path = home / "lost-consumer-reply.json"
+    lost = c.node_command(watch_cli, [*bind, str(lost_path)], 3, block_stdout=True, error_reply=True)
+    require(lost["type"] == "workflow_artifact_bind_error" and lost["output_may_exist"] and lost_path.is_file()
+            and not lost["execution_performed"], "lost binding reply hid an already installed consumer configuration")
+    conflict = c.node_command(watch_cli, [*bind, str(lost_path)], 2, error_reply=True)
+    result = c.node_command(watch_cli, [*bind, str(ready)])
+    consumer = json.loads(ready.read_bytes())
+    require(conflict["code"] == "artifact_output_exists" and ready.read_bytes() == lost_path.read_bytes()
+            and result["configuration_sha256"] == file_sha256(ready) and result["watch_id"] == watched["id"]
+            and found["executable"] and result["executable"] and not result["payload_sha256_verified"]
+            and not result["cache_reuse_authorized"]
+            and result["retained_input"] == retained and consumer["artifacts"]["retained_inputs"] == [retained]
+            and consumer["artifacts"]["total_delivery_mib"] == 1 and not consumer_marker.exists()
+            and not any(Path(consumer["state_directory"]).iterdir()) and not any(Path(consumer["run_parent"]).iterdir())
+            and c.run("at", repository, TENANT, REPOSITORY, "latest") == authority,
+            "binding changed the original producer, started a script, published a check or failed offline recovery")
+    c.facts[f"{fmt}_retained_artifact_binding"] = True
+    original_run.rename(home / "archived-producer-dispatch")
 
     wrong_dir = home / "wrong-retained-consumer"
-    wrong_consumer = consumer_configuration(wrong_dir.name, dict(retained, artifact_id_sha256=retained["producer_manifest_id_sha256"]))
+    wrong_consumer = consumer_configuration(wrong_dir.name)
+    wrong_consumer["artifacts"] = dict(consumer["artifacts"], retained_inputs=[
+        dict(retained, artifact_id_sha256=retained["producer_manifest_id_sha256"])])
     wrong_path = wrong_dir / "config.json"
     wrong_path.write_text(json.dumps(wrong_consumer))
-    authority = c.run("at", repository, TENANT, REPOSITORY, "latest")
     rejected = c.node_command(watch_cli, ["once", "--config", str(wrong_path), "--trusted-local"], 1)
     failed_report = json.loads((Path(rejected["native_directory"]) / "report.json").read_bytes())
     failed_job, = failed_report["runs"][0]["execution"]["jobs"]
@@ -918,7 +946,6 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
             and c.run("at", repository, TENANT, REPOSITORY, "latest") == authority,
             "a substituted retained artifact entered the consumer or published a result")
 
-    consumer = consumer_configuration("retained-consumer", retained)
     selection = supervisor_selection(home / "retained-consumer", consumer)
     supervisor_cli = ROOT / "scripts/fg_workflow_supervisor.mjs"
     supervisor_args = ["once", "--config", str(selection), "--trusted-local"]

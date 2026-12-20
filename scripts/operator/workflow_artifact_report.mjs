@@ -5,6 +5,16 @@ import { fail } from './workflow_watch_io.mjs';
 import { verifyArtifactLogs } from './workflow_artifact_logs.mjs';
 
 const MIB = 1024 * 1024;
+const WORKSPACE_BYTES = 64 * MIB;
+// Retained files and same-run outputs enter the same bounded job workspace.
+const artifactInputFileLimit = config => Math.min(config.maximum_file_mib, 16) * MIB;
+export function retainedInputFits(config, input, bytes) {
+  // Every destination in this job needs its own copy. Other payload sizes
+  // and the set of jobs actually reached are known only at dispatch.
+  const copies = config.retained_inputs.filter(row => row.workflow_path_hex === input.workflow_path_hex &&
+    row.consumer_job_id === input.consumer_job_id && row.artifact_id_sha256 === input.artifact_id_sha256).length;
+  return bytes <= artifactInputFileLimit(config) && copies * bytes <= Math.min(WORKSPACE_BYTES, config.total_delivery_mib * MIB);
+}
 const NAMESPACE = Buffer.from('.fgit-artifacts/').toString('hex');
 const OUTPUT = ['path_hex', 'artifact_id_sha256', 'payload_sha256', 'payload_bytes', 'executable'];
 const INPUT = ['producer_job_id_hex', 'producer_manifest_id_sha256', 'output', 'destination_path_hex'];
@@ -122,7 +132,7 @@ export function verifyArtifactReceipts(config, run, totals) {
       if (!requested || destinations.has(input.destination_path_hex)) fail('Unexpected or duplicate native artifact destination.');
       const retained = Object.hasOwn(requested, 'artifact_id_sha256');
       fields(input, retained ? [...INPUT, 'retained_producer'] : INPUT);
-      output(input.output, requested.output_path_hex, Math.min(config.maximum_file_mib, 16) * MIB);
+      output(input.output, requested.output_path_hex, artifactInputFileLimit(config));
       if (retained) {
         verifyRetainedProducer(input, requested, run.object_format);
       } else {
@@ -137,7 +147,7 @@ export function verifyArtifactReceipts(config, run, totals) {
       destinations.add(input.destination_path_hex);
       charge(totals, 'artifactDelivery', input.output.payload_bytes, config.total_delivery_mib * MIB);
       workspaceBytes += input.output.payload_bytes;
-      if (workspaceBytes > 64 * MIB) fail('Native artifact deliveries exceed one workspace payload allowance.');
+      if (workspaceBytes > WORKSPACE_BYTES) fail('Native artifact deliveries exceed one workspace payload allowance.');
     }
     delivered.add(receipt.job_id_hex);
   }

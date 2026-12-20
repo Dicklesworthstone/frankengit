@@ -2,7 +2,7 @@
 // Repository code is executed only after the operator selects the trusted-host profile.
 import { pathToFileURL } from 'node:url';
 import { loadConfiguration, once, reconcile, serve, status } from './operator/workflow_watch.mjs';
-import { artifactDownloadCommand, artifactListCommand, artifactVerifyCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
+import { artifactBindCommand, artifactDownloadCommand, artifactListCommand, artifactVerifyCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
 
 const USAGE = `usage: node scripts/fg_workflow_watch.mjs <once|serve|status|reconcile> --config <absolute-private-file> --trusted-local
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
@@ -18,7 +18,13 @@ node scripts/fg_workflow_watch.mjs artifact-verify --watch-config PRIVATE_JSON -
   --select SELECTOR --output EXISTING_PRIVATE_FILE [--timeout-ms 1..300000]
 Both commands check the original job receipt and attempt against the settled report.
 Supply the endpoint independently. Verification runs offline.
-For a bound supervisor, replace --watch-config PRIVATE_JSON in any of these three
+node scripts/fg_workflow_watch.mjs artifact-bind --watch-config PRIVATE_JSON --watch-id WATCH_ID
+  --select FILE_SELECTOR --consumer-config PRIVATE_WATCH_JSON --artifact-root PRIVATE_DIR
+  --workflow-path-hex HEX --consumer-job JOB --destination-hex HEX --output NEW_PRIVATE_WATCH_JSON
+  [--total-delivery-mib 1..512] [--timeout-ms 1..300000]
+Adds a retained input to a copy of a fresh consumer watch configuration. Set the
+allowance only on the first input. No job runs and no payload is read. Review before dispatch.
+For a bound supervisor, replace --watch-config PRIVATE_JSON in any of these four
 commands with --supervisor-config PRIVATE_JSON --lane NAME. Keep --watch-id.
 
 node scripts/fg_workflow_watch.mjs artifact-download --input PRIVATE_JSON
@@ -68,6 +74,7 @@ function write(stream, value) {
   });
 }
 const artifactCommands = {
+  'artifact-bind': ['bind', artifactBindCommand],
   'artifact-download': ['download', artifactDownloadCommand],
   'artifact-verify': ['verification', artifactVerifyCommand],
   'artifact-list': ['list', artifactListCommand],
@@ -84,7 +91,7 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     } catch (error) {
       const code = error instanceof ArtifactDownloadError ? error.code : `artifact_${kind}_local_or_output_failure`;
       try { await write(stderr, { type: `workflow_artifact_${kind}_error`, schema_version: 1, code,
-        ...(kind === 'download' ? { output_may_exist: true } : { read_only: true }),
+        ...(kind === 'download' || kind === 'bind' ? { output_may_exist: true } : { read_only: true }),
         execution_performed: false, canonical_repository_published: false }); } catch { /* Preserve any published file. */ }
       return /cancelled|timeout|local_or_output/.test(code) ? 3 : 2;
     } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }

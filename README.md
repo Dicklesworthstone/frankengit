@@ -616,6 +616,40 @@ what was captured. Only a successful download establishes that the
 server still supplied those bytes, and the last command can verify your
 local copy even when the server is offline.
 
+### Feed a saved build into a later packaging job
+
+Suppose a build produced a binary and an unrelated test failed. You can
+run a packaging workflow against that exact build after reviewing the
+failure. Choose a **file** from the list above. Check its producer, path,
+size, digest, `executable` flag and job outcome. The producer's original
+run directory must still be available when you make the selection.
+
+`artifact-bind` writes a new watcher configuration. Start with a
+[consumer watch configuration](docs/TRUSTED_WORKFLOW_WATCH.md#configure-and-run)
+for a trusted branch, with its own empty state directory and separate run
+parent. This example selects the `package` job in `ci/package.yml` and
+places the file at `.fgit-artifacts/prior/program` in that job's workspace.
+The consumer must select `ci` as its workflow directory.
+
+```sh
+node scripts/fg_workflow_watch.mjs artifact-bind \
+  --watch-config "$WATCH" --watch-id "$WATCH_ID" --select "$SELECTOR" \
+  --consumer-config "$CONSUMER" --artifact-root "$ARTIFACT_ROOT" \
+  --workflow-path-hex 63692f7061636b6167652e796d6c --consumer-job package \
+  --destination-hex 7072696f722f70726f6772616d --total-delivery-mib 16 \
+  --output "$PRIVATE_DIR/package.json"
+```
+
+The command takes the manifest ID, artifact ID and original path from the
+same checked receipt. The manifest identifies the build that supplied the
+file. The artifact ID and path identify which output to copy. Review the
+new configuration before [running the consumer](docs/TRUSTED_WORKFLOW_WATCH.md#use-an-artifact-from-an-earlier-run).
+At dispatch, the native runner reopens the retained manifest and file,
+checks their identities, bytes and mode, and runs the consumer with its
+own inputs. The producer's workspace and run directory can be offline by
+then. The artifact store must still have the objects. Only the consumer's
+own execution can supply its check result.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

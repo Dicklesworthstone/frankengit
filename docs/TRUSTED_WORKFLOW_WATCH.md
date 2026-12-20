@@ -140,6 +140,49 @@ namespaces; partly overlapping roots are refused.
 
 ### Use an artifact from an earlier run
 
+To build this selection from a saved run, use the
+[`artifact-bind` example](../README.md#feed-a-saved-build-into-a-later-packaging-job).
+The command accepts a standalone watch or a bound supervisor lane as the
+producer. Use the exact file selector returned by [`artifact-list`](OPERATOR_WORKFLOW_LOG_CUSTODY.md#select-a-saved-run).
+Only files can become retained inputs. Step streams remain available for
+inspection and download.
+
+Supply a separate private watcher configuration as `--consumer-config`.
+It selects the branch, input prefixes, executable and trust policy for the
+new run. Keep its empty state directory and run parent outside the producing
+watcher's directories and any sibling lanes. Both directories must already
+exist with mode 0700. Use the same tenant, repository, incarnation, object
+format and absolute artifact root. The receiving job and destination come
+from the operator. Neither is inferred from a filename in the report.
+
+The consumer can start without an `artifacts` section. In that case the
+command selects no new captures. It adds the retained file and applies the
+usual watcher defaults. Set `--total-delivery-mib` on the first input to
+choose a shared allowance of 1 to 512 MiB (default 64). To add another
+file, use the generated configuration as the next `--consumer-config`,
+omit the allowance and choose a fresh output. Each copy in a job counts
+towards the limit. The operator checks the selected file and known copies,
+destination conflicts and native argument limits. The runner accounts
+for all delivered bytes across the jobs that actually run.
+
+The output is a create-only private file in a 0700 directory. The result
+includes `configuration_sha256` over the exact file bytes, including the final
+newline. If the reply is lost, repeat the selection with another unused
+output path and compare the two files. Keep the original report and job
+receipt available for this step. No executable, artifact store access or
+network credential is needed to prepare the configuration.
+
+After review, run the consumer only if you trust both the selected file
+and the branch with the host user's privileges. A retained executable can
+come from a failed job. The configuration pins that file for every future
+dispatch under this watch. A different build needs fresh watcher state.
+
+```sh
+node scripts/fg_workflow_watch.mjs once --config "$PRIVATE_DIR/package.json" --trusted-local
+```
+
+#### Specify a retained input directly
+
 Set `artifacts.retained_inputs` to select an immutable output from the same
 repository incarnation and artifact root. Each entry names `workflow_path_hex`
 and `consumer_job_id`, the original `producer_manifest_id_sha256` and
@@ -156,7 +199,8 @@ the input count, delivery budget and collision rules. The supervisor publishes
 checks for the consumer's actual execution. The retained producer lineage keeps
 its original run and commit and carries no assertion of producer success.
 
-Native execution still verifies producer success, provenance, payload digests,
+For a same-run dependency, native execution also verifies producer success.
+Both delivery kinds check provenance, payload digests,
 copy budgets, cancellation and workspace cleanup as described in
 [`TRUSTED_WORKFLOW_ARTIFACTS.md`](TRUSTED_WORKFLOW_ARTIFACTS.md). Watcher status and
 reconciliation remain available when the executable, source store or artifact

@@ -9,8 +9,9 @@ import { lstat, open, link, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { outcomeEndpoint } from './transaction_outcome.mjs';
-import { absolute, contains, directory, readPrivate, parseJson, syncDirectory } from './workflow_watch_io.mjs';
-import { loadConfiguration, settledDispatch } from './workflow_watch.mjs';
+import { absolute, contains, directory, names, readPrivate, parseJson, syncDirectory } from './workflow_watch_io.mjs';
+import { configuration, loadConfiguration, settledDispatch, validateDispatchEnvelope } from './workflow_watch.mjs';
+import { retainedInputFits } from './workflow_artifact_report.mjs';
 import { markerMatches } from './workflow_attempt_report.mjs';
 import { nativeController } from './workflow_supervisor.mjs';
 
@@ -398,7 +399,7 @@ async function watchedItems(flags, checkpoint, destination) {
       for (const row of group.outputs ?? group.logs) items.push({ run, group, job, row });
     }
   }
-  return { config, batch, items, commit, watch_id: watchId, report_sha256: result.report_sha256 };
+  return { config, roots, batch, items, commit, watch_id: watchId, report_sha256: result.report_sha256 };
 }
 function position(watched, selector) {
   const match = /^([0-9a-f]{64})\.(0|[1-9][0-9]{0,3})$/.exec(selector);
@@ -430,7 +431,7 @@ export async function artifactListCommand(args, { signal } = {}) {
     manifest_id_sha256: group.manifest_id_sha256,
     ...locator(row), artifact_id: row.artifact_id_sha256, payload_sha256: row.payload_sha256, payload_bytes: row.payload_bytes,
     ...(row.stream ? { observed_job_outcome: group.observed_job_outcome, observed_step_outcome: row.observed_step_outcome,
-      exit_code: row.exit_code, output_complete: row.output_complete } : {}),
+      exit_code: row.exit_code, output_complete: row.output_complete } : { executable: row.executable }),
   }));
   checkpoint();
   return { type: 'workflow_artifact_list', schema_version: 1, watch_id: watched.watch_id, commit: watched.commit,
@@ -439,10 +440,12 @@ export async function artifactListCommand(args, { signal } = {}) {
     execution_performed: false, canonical_repository_published: false };
 }
 
-async function watchedSelection(flags, checkpoint, downloading) {
-  const watched = await watchedItems(flags, checkpoint, downloading ? flags['--output'] : undefined);
+async function watchedSelection(flags, checkpoint, operation) {
+  const downloading = operation === 'download';
+  const watched = await watchedItems(flags, checkpoint, operation === 'verify' ? undefined : flags['--output']);
   const { config, batch, items } = watched;
   const selector = flags['--select'], { run, group, job, row } = items[position(watched, selector)];
+  if (operation === 'bind' && row.stream) refuse('artifact_file_required');
   // The native worker names receipts by the job's position in the full
   // execution plan, including skipped jobs. No report-supplied local path.
   const dir = join(batch, 'workflow-' + run.run_id);
@@ -467,8 +470,76 @@ async function watchedSelection(flags, checkpoint, downloading) {
   const input = { scope, job_id_hex: group.job_id_hex, ...locator(row), ...(downloading ? { endpoint: flags['--endpoint'] } : {}) };
   const selected = selectReceipt(input, receipt, !downloading);
   checkpoint();
-  return { selected, binding: { watch_id: watched.watch_id, selector, manifest_id_sha256: group.manifest_id_sha256,
+  return { selected, config, roots: watched.roots, binding: { watch_id: watched.watch_id, selector, manifest_id_sha256: group.manifest_id_sha256,
     final_job_outcome: run.execution.jobs[job].outcome } };
+}
+
+// Only the immutable selector comes from the producer. The operator supplies
+// the consumer's execution policy, local paths, job and destination separately.
+async function bindConsumer(flags, producer, input, checkpoint) {
+  let consumer;
+  const root = flags['--artifact-root'], allowance = flags['--total-delivery-mib'];
+  try {
+    const base = await loadConfiguration(flags['--consumer-config']);
+    const artifacts = base.artifacts ?? { root, selections: [] };
+    if (root !== producer.config.artifacts.root || root !== artifacts.root ||
+        ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format'].some(key => base[key] !== producer.config[key])) {
+      refuse('artifact_consumer_scope_mismatch');
+    }
+    // A subsequent selection may append a row, never replace a prior budget.
+    if (allowance && (artifacts.total_delivery_mib !== undefined || !/^[1-9][0-9]{0,2}$/.test(allowance))) {
+      refuse('artifact_consumer_invalid');
+    }
+    consumer = configuration({ ...base, artifacts: { ...artifacts,
+      ...(allowance ? { total_delivery_mib: Number(allowance) } : {}),
+      retained_inputs: [...(artifacts.retained_inputs ?? []), input] } });
+    validateDispatchEnvelope(consumer);
+  } catch (error) {
+    if (error instanceof ArtifactDownloadError) throw error;
+    refuse('artifact_consumer_invalid');
+  }
+  if (!retainedInputFits(consumer.artifacts, input, producer.selected.output.payload_bytes)) {
+    refuse('artifact_consumer_limit');
+  }
+  if (watchRoots(consumer).some(path => contains(path, flags['--output']))) refuse('artifact_output_invalid');
+  // Avoid writing an unusable configuration for an already-bound watcher.
+  // This is a preflight only. Execution still owns the lock and binding check.
+  for (const dir of [consumer.state_directory, consumer.run_parent]) {
+    if ([...producer.roots, consumer.fg].some(path => contains(path, dir) || contains(dir, path))) {
+      refuse('artifact_consumer_custody');
+    }
+    checkpoint();
+    try {
+      await directory(dir);
+      if (dir === consumer.state_directory) await names(dir, 0);
+    }
+    catch { refuse('artifact_consumer_custody'); }
+  }
+  return consumer;
+}
+
+export async function artifactBindCommand(args, { signal } = {}) {
+  const flags = commandFlags(args, [...watchFlags(args), '--select', '--consumer-config', '--artifact-root',
+    '--workflow-path-hex', '--consumer-job', '--destination-hex', '--output'], ['--total-delivery-mib']);
+  const checkpoint = deadlineCheckpoint(signal, Number(flags['--timeout-ms'] ?? 30000), 'bind');
+  const destination = flags['--output'];
+  try { absolute(destination); } catch { refuse('artifact_output_invalid'); }
+  const producer = await custody(() => watchedSelection(flags, checkpoint, 'bind'));
+  const { selected, binding } = producer;
+  const input = { workflow_path_hex: flags['--workflow-path-hex'], consumer_job_id: flags['--consumer-job'],
+    producer_manifest_id_sha256: selected.manifest_id_sha256, artifact_id_sha256: selected.output.artifact_id_sha256,
+    output_path_hex: selected.output.path_hex, destination_hex: flags['--destination-hex'] };
+  const consumer = await bindConsumer(flags, producer, input, checkpoint);
+  const bytes = Buffer.from(JSON.stringify(consumer) + '\n');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  checkpoint();
+  await absent(destination);
+  await publishArtifactStream(destination, { payload_bytes: bytes.length, payload_sha256: digest }, [bytes], checkpoint);
+  return { type: 'workflow_artifact_binding', schema_version: 1, ...binding, retained_input: input,
+    output: destination, configuration_sha256: digest, total_delivery_mib: consumer.artifacts.total_delivery_mib,
+    executable: selected.output.executable, payload_bytes: selected.output.payload_bytes, payload_sha256: selected.output.payload_sha256,
+    payload_sha256_verified: false, provenance_authenticated: false, cache_reuse_authorized: false,
+    execution_performed: false, canonical_repository_published: false, job_success_asserted: false };
 }
 async function artifactCommandSelection(args, downloading, signal) {
   const watched = args.includes('--watch-config') || args.includes('--supervisor-config');
@@ -480,7 +551,7 @@ async function artifactCommandSelection(args, downloading, signal) {
     if (downloading) {
       try { outcomeEndpoint(flags['--endpoint']); } catch { refuse('artifact_endpoint_invalid'); }
     }
-    return { flags, checkpoint, ...await custody(() => watchedSelection(flags, checkpoint, downloading)) };
+    return { flags, checkpoint, ...await custody(() => watchedSelection(flags, checkpoint, downloading ? 'download' : 'verify')) };
   }
   const input = parseJson(await privateBytes(flags['--input'], JSON_MAX), JSON_MAX);
   const receipt = parseJson(await privateBytes(flags['--receipt'], RECEIPT_MAX), RECEIPT_MAX);

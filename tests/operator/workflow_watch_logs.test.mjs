@@ -2,13 +2,13 @@
 // peer, not fg. Offline reconciliation must not need that peer or source storage.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rename, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rename, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configuration, once, reconcile, status, serve, dispatchReport } from '../../scripts/operator/workflow_watch.mjs';
 import { markerMatches } from '../../scripts/operator/workflow_attempt_report.mjs';
 import { watchConfig, intentFor, encode, hex, sha256, nativeReport, attemptMarker } from './fixtures/workflow_log_native.mjs';
-import { artifactListCommand, artifactVerifyCommand, artifactDownloadCommand } from '../../scripts/operator/workflow_artifact_download.mjs';
+import { artifactBindCommand, artifactListCommand, artifactVerifyCommand, artifactDownloadCommand } from '../../scripts/operator/workflow_artifact_download.mjs';
 import { nativeController } from '../../scripts/operator/workflow_supervisor.mjs';
 const LINUX_WORKFLOW = { skip: process.platform !== 'linux' && 'requires explicit trusted-local Linux workflow profile' };
 
@@ -96,10 +96,11 @@ test('continuous polling preserves one log-producing dispatch across idle polls'
 
 // Native-schema fixture with a complete close record but no watcher reply.
 // Real producer, authenticated transport and both formats run in operator/workflow.
-async function retainedArtifacts(t, { skippedFirst = false } = {}) {
+async function retainedArtifacts(t, { skippedFirst = false, fileBytes = 4 } = {}) {
   const { config, intent, root } = await fixture(t, 'sha256', 'push', { files: true });
   const { batch, childDirectory, report } = nativeReport(config, intent);
   const run = report.runs[0];
+  run.artifacts[0].outputs[0].payload_bytes = fileBytes;
   run.source_rcr = report.plan.source_rcr = 'frankengit/rcr/v1/v1.0/alg:2/' + '5'.repeat(64);
   if (skippedFirst) {
     run.execution.jobs.unshift({ id: 'ignored', outcome: 'skipped', steps: [], failure: null });
@@ -126,9 +127,121 @@ async function retainedArtifacts(t, { skippedFirst = false } = {}) {
   await save(childDirectory, 'attempt.json', marker);
   const receipt = value => save(childDirectory, skippedFirst ? 'job-001-logs.json' : 'job-000-logs.json', value);
   await receipt(logs);
+  const file = { type: 'trusted_workflow_artifact_receipt', manifest_id_sha256: run.artifacts[0].manifest_id_sha256,
+    manifest: { ...identity, type: 'trusted_workflow_artifact_provenance', outputs: run.artifacts[0].outputs } };
+  await save(childDirectory, skippedFirst ? 'job-001-artifacts.json' : 'job-000-artifacts.json', file);
   const args = ['--watch-config', join(root, 'watch.json'), '--watch-id', intent.id];
-  return { args, config, root, batch, report, save, receipt, logs, marker, childDirectory };
+  return { args, config, root, batch, report, save, receipt, logs, file, marker, childDirectory };
 }
+
+async function bindingFixture(t, fileBytes) {
+  const f = await retainedArtifacts(t, { skippedFirst: true, fileBytes });
+  const { args, config, root, save } = f;
+  await reconcile(config);
+  const { items: [file, log] } = await artifactListCommand(args);
+  const { artifacts, ...base } = config;
+  const consumer = { ...base, ref_hex: hex('refs/heads/package'),
+    state_directory: join(root, 'package-state'), run_parent: join(root, 'package-runs') };
+  for (const dir of [consumer.state_directory, consumer.run_parent]) await mkdir(dir, { mode: 0o700 });
+  await save(root, 'consumer.json', consumer);
+  const output = join(root, 'bound.json');
+  const bind = [...args, '--select', file.selector, '--consumer-config', join(root, 'consumer.json'),
+    '--artifact-root', artifacts.root, '--workflow-path-hex', hex('ci/package.yml'), '--consumer-job', 'package',
+    '--destination-hex', 'ff2f62', '--output', output];
+  return { ...f, consumer, output, bind, log };
+}
+test('bind a pinned file offline into a new consumer without opening its payload or starting a job', LINUX_WORKFLOW, async t => {
+  const { root, config, consumer, output, bind, args } = await bindingFixture(t);
+  for (const path of [config.storage_root, config.artifacts.root, config.fg]) await rename(path, path + '-offline');
+  const original = await readFile(args[1]);
+  const result = await artifactBindCommand(bind);
+  const input = { workflow_path_hex: hex('ci/package.yml'), consumer_job_id: 'package',
+    producer_manifest_id_sha256: sha256('file-manifest'), artifact_id_sha256: sha256('file-id'),
+    output_path_hex: hex('dist/result'), destination_hex: 'ff2f62' };
+  const bytes = await readFile(output);
+  assert.deepEqual(bytes, encode(configuration({ ...consumer, artifacts: {
+    root: config.artifacts.root, selections: [], retained_inputs: [input] } })));
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  assert.equal(result.configuration_sha256, sha256(bytes));
+  assert.deepEqual(result.retained_input, input);
+  assert.equal(result.watch_id, args[3]);
+  for (const key of ['payload_sha256_verified', 'execution_performed', 'canonical_repository_published',
+    'job_success_asserted', 'cache_reuse_authorized', 'provenance_authenticated']) assert.equal(result[key], false, key);
+  await assert.rejects(artifactBindCommand(bind), /artifact_output_exists/);
+  assert.deepEqual(await readFile(output), bytes);
+  const another = join(root, 'again.json');
+  await artifactBindCommand([...bind.slice(0, -1), another]);
+  assert.deepEqual(await readFile(another), bytes);
+  assert.deepEqual(await readFile(args[1]), original);
+  assert.deepEqual(await readFile(join(root, 'consumer.json')), encode(consumer));
+  assert.deepEqual(await readdir(consumer.state_directory), []);
+  assert.deepEqual(await readdir(consumer.run_parent), []);
+});
+test('binding rejects stream selectors, scope drift, aliases, stale reports and substituted file receipts', LINUX_WORKFLOW, async t => {
+  const { root, config, consumer, output, bind, log, save, childDirectory, file } = await bindingFixture(t);
+  const set = (flag, value) => bind.includes(flag) ? bind.with(bind.indexOf(flag) + 1, value) : [...bind, flag, value];
+  await assert.rejects(artifactBindCommand(bind, { signal: AbortSignal.abort() }), /bind_cancelled/);
+  await assert.rejects(artifactBindCommand([...bind, '--select', log.selector]), /arguments_invalid/);
+  await assert.rejects(artifactBindCommand(set('--select', log.selector)), /file_required/);
+  await assert.rejects(artifactBindCommand(set('--select', sha256('other') + '.0')), /selector_invalid/);
+  await assert.rejects(artifactBindCommand(set('--artifact-root', join(root, 'other'))), /scope_mismatch/);
+  for (const path of [config.fg, config.state_directory, consumer.state_directory, consumer.run_parent, config.artifacts.root]) {
+    await assert.rejects(artifactBindCommand(set('--output', join(path, 'config'))), /output_invalid/);
+  }
+  for (const [flag, value] of [['--workflow-path-hex', hex('ci/sub/job.yml')], ['--consumer-job', 'wrong job'],
+    ['--destination-hex', hex('../escape')], ['--total-delivery-mib', '513']]) {
+    await assert.rejects(artifactBindCommand(set(flag, value)), /consumer_invalid/);
+  }
+  for (const change of [{ tenant_id: '7'.repeat(32) }, { repository_id: '7'.repeat(32) },
+    { repository_incarnation: '7'.repeat(32) }, { object_format: 'sha1' },
+    { artifacts: { ...config.artifacts, root: join(root, 'other') } }]) {
+    await save(root, 'consumer.json', { ...consumer, ...change });
+    await assert.rejects(artifactBindCommand(bind), /scope_mismatch/);
+  }
+  await save(root, 'consumer.json', { ...consumer, run_parent: join(config.run_parent, 'nested') });
+  await assert.rejects(artifactBindCommand(bind), /consumer_custody/);
+  await save(root, 'consumer.json', consumer);
+  await save(consumer.state_directory, 'binding.json', consumer);
+  await assert.rejects(artifactBindCommand(bind), /consumer_custody/);
+  await rename(join(consumer.state_directory, 'binding.json'), join(root, 'old-binding'));
+  file.manifest.outputs[0].executable = true;
+  await save(childDirectory, 'job-001-artifacts.json', file);
+  await assert.rejects(artifactBindCommand(bind), /watch_custody_invalid/);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+});
+test('binding checks known bytes against the delivery allowance and the native per-file limit', LINUX_WORKFLOW, async t => {
+  const mib = 1024 * 1024;
+  const { bind, output, config, root, consumer, save } = await bindingFixture(t, mib + 1);
+  await assert.rejects(artifactBindCommand([...bind, '--total-delivery-mib', '1']), /consumer_limit/);
+  await save(root, 'consumer.json', { ...consumer, artifacts: { ...config.artifacts, maximum_file_mib: 1 } });
+  await assert.rejects(artifactBindCommand(bind), /consumer_limit/);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+  await save(root, 'consumer.json', { ...consumer, artifacts: { ...config.artifacts, maximum_file_mib: 2 } });
+  const result = await artifactBindCommand([...bind, '--total-delivery-mib', '2']);
+  assert.equal(result.payload_bytes, mib + 1);
+  const second = bind.with(bind.indexOf('--consumer-config') + 1, output)
+    .with(bind.indexOf('--destination-hex') + 1, hex('other')).with(-1, join(root, 'other.json'));
+  await assert.rejects(artifactBindCommand(second), /consumer_limit/);
+});
+test('binding preserves existing selectors, rejects collisions and never raises a saved delivery allowance', LINUX_WORKFLOW, async t => {
+  const { root, bind, config, consumer, output, save } = await bindingFixture(t);
+  await save(root, 'consumer.json', { ...consumer, artifacts: config.artifacts });
+  await artifactBindCommand([...bind, '--total-delivery-mib', '2']);
+  const first = JSON.parse(await readFile(output));
+  assert.equal(first.artifacts.total_delivery_mib, 2);
+  assert.deepEqual(first.artifacts.selections, config.artifacts.selections);
+  assert.equal(first.artifacts.capture_logs, true);
+  const next = join(root, 'second.json');
+  const again = bind.with(bind.indexOf('--consumer-config') + 1, output).with(-1, next);
+  await assert.rejects(artifactBindCommand(again), /consumer_invalid/);
+  await assert.rejects(artifactBindCommand(again.with(again.indexOf('--destination-hex') + 1, 'ff')), /consumer_invalid/);
+  const other = again.with(again.indexOf('--destination-hex') + 1, hex('other'));
+  await assert.rejects(artifactBindCommand([...other, '--total-delivery-mib', '3']), /consumer_invalid/);
+  await artifactBindCommand(other);
+  const second = JSON.parse(await readFile(next));
+  assert.equal(second.artifacts.total_delivery_mib, 2);
+  assert.deepEqual(second.artifacts.retained_inputs.map(row => row.destination_hex), [hex('other'), 'ff2f62']);
+});
 test('only settled artifacts can be listed, with bounded pinned pages and no payload or custody path', LINUX_WORKFLOW, async t => {
   const { args, config, report, root, batch, save } = await retainedArtifacts(t);
   await assert.rejects(artifactListCommand(args), /artifact_watch_unsettled/);
@@ -137,6 +250,8 @@ test('only settled artifacts can be listed, with bounded pinned pages and no pay
   assert.equal(page.report_sha256, sha256(encode(report)));
   assert.equal(page.next_after, null);
   assert.deepEqual(page.items.map(row => row.path_hex ?? row.stream), [hex('dist/result'), 'stdout', 'stderr']);
+  assert.equal(page.items[0].executable, false);
+  assert.equal(Object.hasOwn(page.items[1], 'executable'), false);
   assert.equal(page.items[1].step_index, 2);
   assert.equal(page.items[1].final_job_outcome, 'succeeded');
   assert.equal(page.items[2].payload_bytes, 0);

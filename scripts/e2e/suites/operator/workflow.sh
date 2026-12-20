@@ -53,6 +53,8 @@ print(str(result).lower())
 PY
 }
 for format in sha1 sha256; do
+  fge_assert_eq "OPERATOR-WORKFLOW-$format-retained_artifact_binding" true "$(fact "${format}_retained_artifact_binding")" \
+    'frankengit-root-doctrine-x2mv.4.12 AC5 supervised file selector, private consumer configuration and lost reply recovery'
   fge_assert_eq "OPERATOR-WORKFLOW-$format-supervised_artifact_verification" true "$(fact "${format}_supervised_artifact_verification")" \
     'frankengit-root-doctrine-x2mv.4.12 AC5 detached watcher configuration and missing terminal check replies'
   fge_assert_eq "OPERATOR-WORKFLOW-$format-watched_artifact_round_trip" true "$(fact "${format}_watched_artifact_round_trip")" \
