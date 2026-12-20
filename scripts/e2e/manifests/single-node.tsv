@@ -159,6 +159,7 @@ suites-security-private_edge_pages	frankengit-epic-zy8q.70	single-node	scripts/e
 suites-security-private_read_surfaces	frankengit-epic-zy8q.28	single-node	scripts/e2e/suites/security/private_read_surfaces.sh	linux	optional	security	pass
 suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	scripts/e2e/suites/security/resource_ceilings.sh	linux	required	security	pass
 suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	scripts/e2e/suites/security/submodule_nondelegation.sh	linux	required	security	pass
+suites-security-wave3_hardening_companion	frankengit-89ax	single-node	scripts/e2e/suites/security/wave3_hardening_companion.sh	linux	optional	security	pass
 suites-security-webhook_ssrf_corpus	frankengit-fg046b-webhook-ssrf-rdro	g5	scripts/e2e/suites/security/webhook_ssrf_corpus.sh	linux	required	security	pass
 suites-smokes-branch	frankengit-root-doctrine-x2mv.4.18	single-node	scripts/e2e/suites/smokes/branch.sh	linux	optional	mechanism	pass
 suites-smokes-branch_transaction	frankengit-root-doctrine-x2mv.4.18	single-node	scripts/e2e/suites/smokes/branch_transaction.sh	linux	optional	mechanism	pass
