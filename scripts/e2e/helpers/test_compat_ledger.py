@@ -19,6 +19,72 @@ REV_OLD = "b" * 40
 
 
 class TestCompatLedger(unittest.TestCase):
+    def test_tier_a_owner_in_a_complete_single_node_campaign(self):
+        """Use a real profiled runner with two controls. Neither exercises Git."""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        try:
+            from test_verify_release_single_node import build_fixture_workspace, make_passing_suite
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            fixture = build_fixture_workspace(root)
+            # Supply the normal harness root markers and its read-only revision
+            # input. The fixture has no object store, index or branch.
+            for name in ("AGENTS.md", "Cargo.toml"):
+                (root / name).touch()
+            revision = subprocess.check_output(
+                ["bash", "-c", '. scripts/e2e/lib.sh && fge__git_revision "$PWD"'],
+                cwd=REPO_ROOT, text=True, timeout=10)
+            (root / ".git").mkdir()
+            (root / ".git/HEAD").write_text(revision + "\n")
+            helper = root / "scripts/e2e/helpers/tier_a_receipt.py"
+            helper.parent.mkdir()
+            shutil.copyfile(REPO_ROOT / helper.relative_to(root), helper)
+            for name in ("verify_release_single_node.py", "single_node_campaign.py", "prepare_operator_native.py"):
+                shutil.copyfile(REPO_ROOT / "scripts" / name, root / "scripts" / name)
+            suite = fixture["suite_a"]
+            make_passing_suite(suite, "FIX-A-001",
+                               extra_setup='fge_context fg_digest "$(fge_digest_file "$0")"')
+            registry = root / "rows.tsv"
+            registry.write_text(
+                "id\tgcm_surfaces\tservice\ttransport\tprotocol\tobject_format\toperation\toracle_pin\towning_suite\n"
+                f"FIX-A-001\tcontrol\t-\t-\t-\t-\t-\t-\t{suite.relative_to(root)}\n"
+            )
+            out = root / "run"
+            subprocess.run([fixture["run_all"], "--out", out, "--profile", "single-node"],
+                           check=True, cwd=root, capture_output=True, timeout=60)
+            receipt = out / "receipt.ndjson"
+            original = [json.loads(line) for line in receipt.read_text().splitlines()]
+            self.assertEqual({row["script"] for row in original[1:-1]},
+                             {str(suite), str(fixture["suite_b"])})
+
+            def grade(expected):
+                result = subprocess.run([sys.executable, "-IB", helper, registry, receipt, suite, registry],
+                                        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                row, = json.loads(result.stdout)["rows"]
+                self.assertEqual(row["status"] == "pass", expected == 0)
+                self.assertEqual(row["owning_suite"], str(suite.relative_to(root)))
+
+            grade(0)
+            for index, change in [(0, {"suite_profile": ""}), (0, {"suite_profile": "unknown"}),
+                                  (0, {"suite_dir": str(root)}), (0, {"manifest_path": str(registry)}),
+                                  (1, {"script": str(fixture["suite_b"])}),
+                                  (2, {"first_attempt_disposition": "failed"}),
+                                  (-1, {"manifest_required": ["suites-alpha-check_a"]}),
+                                  (-1, {"passed": ["suites-alpha-check_a"]})]:
+                modified = original.copy()
+                modified[index] = {**original[index], **change}
+                receipt.write_text("".join(json.dumps(row) + "\n" for row in modified))
+                grade(1)
+            receipt.write_text("".join(json.dumps(row) + "\n" for row in original))
+            peer_log = pathlib.Path(next(row["log_path"] for row in original[1:-1]
+                                         if row["script"] == str(fixture["suite_b"])))
+            with peer_log.open("a") as child:
+                child.write("\n")
+            grade(1)
+
     def test_tier_a_requires_a_complete_run_and_the_recorded_child_bytes(self):
         """Exercise the receipt reader with a real runner, without claiming a Git comparison."""
         e2e = REPO_ROOT / "scripts/e2e"
@@ -187,7 +253,10 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(incomplete[rid]["blocking"], True)
 
     def check_runner_receipt(self):
-        receipt = self.work / "runner" / "receipt.ndjson"
+        # The collector resolves --workdir before starting run_all.sh. Match
+        # its recorded root even when FGE_RUN_DIR has a symlinked ancestor.
+        # Leave the receipt and its children untouched for native validation.
+        receipt = self.work.resolve(strict=True) / "runner" / "receipt.ndjson"
         original = receipt.read_bytes()
         out = self.work / "ledger-runner"
         for operation in ("generate", "verify"):

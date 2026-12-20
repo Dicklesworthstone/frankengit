@@ -41,7 +41,7 @@ def read_log(path, expected_digest=None):
             return []
         records = [json.loads(line) for line in data.splitlines()]
         return records if all(isinstance(record, dict) for record in records) else []
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
 
 
@@ -52,17 +52,67 @@ lines = [line for line in registry.read_text().splitlines() if line and not line
 header = lines[0].split('\t')
 rows = [dict(zip(header, line.split('\t'))) for line in lines[1:]]
 
+
+def owning_logs(records, owners):
+    """Bind explicit suite names or extract owners from a validated release campaign."""
+    if not records:
+        return {}
+    profile = records[0].get('suite_profile')
+    if profile == '':
+        # The standalone Tier A lane runs exactly the registered scripts.
+        expected = {name: name for name in owners}
+    elif profile == 'single-node':
+        # Discovery records absolute paths for the whole profile. Validate the
+        # entire campaign before selecting Tier A, including non-owner logs.
+        root = pathlib.Path(__file__).resolve().parents[3]
+        e2e = root / 'scripts/e2e'
+        manifest = e2e / 'manifests/single-node.tsv'
+        if (records[0].get('suite_dir') != str(e2e / 'suites')
+                or records[0].get('manifest_path') != str(manifest)):
+            return {}
+        sys.path.insert(0, str(root / 'scripts'))
+        try:
+            from single_node_campaign import CampaignError, validate_receipt
+            from verify_release_single_node import ProfileValidationError, parse_manifest
+        finally:
+            sys.path.pop(0)
+        try:
+            checked = validate_receipt(run_receipt, root, parse_manifest(manifest), profile, fg_digest)
+        except (CampaignError, ProfileValidationError, OSError, ValueError,
+                TypeError, KeyError, AttributeError, RecursionError) as error:
+            print(f'Tier A campaign validation failed: {error}', file=sys.stderr)
+            return {}
+        # The validator read the envelope independently. Bind this extraction
+        # to those exact bytes even if a campaign directory changes mid-read.
+        if read_log(run_receipt, 'sha256:' + checked) != records:
+            return {}
+        expected = {str(root / name): name for name in owners}
+    else:
+        return {}
+    found = {}
+    for record in records[1:-1]:
+        script = record.get('script')
+        if record.get('kind') != 'suite_script' or not isinstance(script, str):
+            return {}
+        if script in expected:
+            owner = expected[script]
+            if owner in found:
+                return {}
+            found[owner] = record
+        elif not profile:
+            return {}
+    return found if set(found) == owners else {}
+
+
 # A passing row can precede an interruption, cleanup failure or failed
 # aggregate. Keep the individual non-pass observations, but only credit a
 # pass from one complete runner invocation and the bytes it actually graded.
 records = read_log(run_receipt)
-scripts = records[1:-1]
-logs = {record['script']: record for record in scripts
-        if record.get('kind') == 'suite_script' and isinstance(record.get('script'), str)}
+logs = owning_logs(records, {row['owning_suite'] for row in rows})
 complete = (
     len(records) >= 3 and records[0].get('kind') == 'suite_begin'
     and records[-1].get('kind') == 'suite_terminal' and records[0].get('run_id')
-    and len(logs) == len(scripts) and set(logs) == {row['owning_suite'] for row in rows}
+    and bool(logs)
     and all(record.get('schema') == 'frankengit.e2e.suite.v1'
             and isinstance(record.get('env'), dict) and record['env'].get('revision') == revision
             and record.get('run_id') == records[0]['run_id'] and record.get('seq') == seq
