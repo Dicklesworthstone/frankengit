@@ -51,17 +51,33 @@ struct JoinOptions {
     engine: Option<JoinEngineMode>,
     seeks: Option<u64>,
     tuples: Option<usize>,
+    witnesses: bool,
 }
 
 impl JoinOptions {
     fn specified(&self) -> bool {
-        self.engine.is_some() || self.seeks.is_some() || self.tuples.is_some()
+        self.engine.is_some() || self.seeks.is_some() || self.tuples.is_some() || self.witnesses
     }
 
-    fn parse_option(&mut self, flag: &str, value: Option<&String>) -> Result<bool, String> {
-        let required = || value.ok_or_else(|| format!("missing value for {flag}"));
+    fn parse_option(
+        &mut self,
+        flag: &str,
+        args: &[String],
+        idx: &mut usize,
+    ) -> Result<bool, String> {
+        let required = || {
+            args.get(*idx)
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
         let defaults = JoinBudgets::default();
         match flag {
+            "--join-witnesses" => {
+                if self.witnesses {
+                    return Err(format!("duplicate {flag}"));
+                }
+                self.witnesses = true;
+                return Ok(true);
+            }
             "--join-engine" => {
                 let value = required()?;
                 let engine = JoinEngineMode::parse(value).ok_or_else(|| {
@@ -89,6 +105,7 @@ impl JoinOptions {
             }
             _ => return Ok(false),
         }
+        *idx += 1;
         Ok(true)
     }
 

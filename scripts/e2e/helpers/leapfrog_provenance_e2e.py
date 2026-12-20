@@ -68,6 +68,35 @@ def expect_same(actual, expected, case):
         raise AssertionError(f"{case} differs at byte {offset}")
 
 
+def edge_id(domain, u, v, *parts):
+    h = sha256(domain + u.to_bytes(4, "big") + v.to_bytes(4, "big"))
+    for part in parts:
+        h.update(part)
+    return h.hexdigest()[:16]
+
+
+def witness(*ids):
+    require(len(set(ids)) == len(ids), "repeated edge ID in fixture")
+    return {"truncated": False, "derivations": [sorted(ids)]}
+
+
+def diamond_edge_ids(doc):
+    # Each small diamond repo contains exactly one source commit. The same
+    # ordering cannot be assumed for multi-revision fanout or other node kinds.
+    repos = sorted(doc["bound_repositories"], key=lambda r: r["repository_id"])
+    positions = {r["repository_id"]: i for i, r in enumerate(repos)}
+    generations = [bytes.fromhex(r["graph_generation_id"]) for r in repos]
+    ids = {}
+    for path in doc["paths"]:
+        for edge in path["edges"]:
+            src, dst = edge["from"], edge["to"]
+            u, v = (positions[node.split(":")[1]] for node in (src, dst))
+            ids[src, dst] = edge_id(b"fgit-org-impact-edge-v1\0", u, v,
+                                    bytes.fromhex(edge["provenance_digest"]),
+                                    generations[u], generations[v])
+    return ids
+
+
 def stats(raw, samples):
     report = telemetry(decode(raw))
     times = sorted(s["wall_ns"] for s in samples if s["engine"] == report["join_engine"])
@@ -148,6 +177,17 @@ class Campaign:
             checks[engine] = {"seeks": seeks, "tuples": tuples, "refusals": refusals}
         self.results[-1]["join_limits"] = checks
 
+    def check_default_output(self, args, replies):
+        for engine, raw in replies.items():
+            default = self.run([*args, "--join-engine", engine]).stdout
+            report = telemetry(decode(raw))
+            for group in ("matches", "cycles_3way", "diamonds_4way"):
+                for match in report.get(group, []):
+                    field = json.dumps(match["why_witness"], separators=(",", ":")).encode()
+                    raw = raw.replace(b',"why_witness":' + field, b"", 1)
+            require(b'"why_witness":' not in default, "default exposed witness details")
+            expect_same(default, raw, f"{engine} default vs detailed join")
+
     def leases(self):
         # Use the existing native task fixture for persisted claims. The
         # controls bind one store in both cases so omission classes agree.
@@ -163,7 +203,7 @@ class Campaign:
                 str(self.fg), self.work, repo[0], ISSUES, incarnation, self.fmt, sponsor, label)
             stores[sponsor] = ["--agent-task-dir", task["task_dir"]]
         view = ["graph", "view", *repo, "--trusted-local", "--view", "graph-007",
-                "--object-format", self.fmt]
+                "--object-format", self.fmt, "--join-witnesses"]
         both = [*stores[agent.OWNER], *stores[agent.NON_OWNER]]
         admin = self.compare("all-leases", [*view, *both])
         full = decode(admin[ENGINES[0]])
@@ -201,7 +241,8 @@ class Campaign:
             versions[issue] = version + 1
 
         def check(case):
-            raw = self.compare(case, view)
+            detailed = [*view, "--join-witnesses"]
+            raw = self.compare(case, detailed)
             doc = decode(raw[ENGINES[0]])
             require(doc["registry_id"] == "GRAPH-007" and doc["advisory_only"]
                     and doc["authority_grant_forbidden"] and doc["directed"]
@@ -217,10 +258,14 @@ class Campaign:
             expected = []
             for i, j, k in permutations(versions, 3):
                 if ids[i] < min(ids[j], ids[k]) and {(i, j), (j, k), (k, i)} <= edges:
+                    proof = witness(*(edge_id(b"fgit-graph007-edge-v1\0", ids[u], ids[v],
+                                               b"cross_references")
+                                      for u, v in ((i, j), (j, k), (k, i))))
                     expected.append({
                         "pattern": "deadlock_triangle_3way", "nodes": [ids[i], ids[j], ids[k]],
                         "labels": [f"issue:{x}" for x in (i, j, k)],
                         "min_auth_epoch": doc["head_generation"], "witness_count": 3,
+                        "why_witness": proof,
                     })
             report = telemetry(doc)
             require(report["matches"] == sorted(expected, key=lambda m: m["nodes"])
@@ -228,7 +273,8 @@ class Campaign:
                     and report["why_witness_count"] == 3 * len(expected),
                     f"{case} triangle oracle: {report} expected {expected}")
             if case == "complete":
-                self.check_join_limits(view, raw, len(expected))
+                self.check_default_output(view, raw)
+                self.check_join_limits(detailed, raw, len(expected))
             return doc
 
         empty = check("empty")
@@ -242,7 +288,7 @@ class Campaign:
             edges.add((i, j))
         full = check("complete")
         for engine in ENGINES:
-            command = [*view, "--join-engine", engine]
+            command = [*view, "--join-engine", engine, "--join-witnesses"]
             for flag, resource_name, count in (
                 ("--max-nodes", "graph_nodes", full["node_count"]),
                 ("--max-edges", "graph_edges", full["edge_count"]),
@@ -353,7 +399,7 @@ class Organization(Campaign):
         all_repos = self.query(specs.values())
 
         def check(case, query, branches, edge_count):
-            raw = self.compare(case, [*query, *seed])
+            raw = self.compare(case, [*query, *seed, "--join-witnesses"])
             doc = decode(raw[ENGINES[0]])
             require(doc["status"] == "completed" and doc["advisory_fence"] == "advisory_only"
                     and doc["seed"] == key(1) and doc["seed_not_disclosable"] is False
@@ -361,7 +407,10 @@ class Organization(Campaign):
                     and all(r["retained_generation"] for r in doc["bound_repositories"]),
                     f"{case} wrong scope, seed or edge count: {doc['counters']}")
             pairs = list(combinations(branches, 2))
+            ids = diamond_edge_ids(doc)
             expected = [{"root": key(1), "left": key(i), "right": key(j), "sink": key(5),
+                         "why_witness": witness(ids[key(1), key(i)], ids[key(1), key(j)],
+                                                ids[key(i), key(5)], ids[key(j), key(5)]),
                          "min_auth_epoch": doc["witness"]["policy_epoch"], "witness_count": 4}
                         for i, j in pairs]
             joins = telemetry(doc)
@@ -380,7 +429,8 @@ class Organization(Campaign):
         self.publish("account repo grant-collaborator", "grant",
                      "--repo-id", rid(private), "--account", 2, "--permission", "read")
         visible = check("granted", all_repos, [2, 3, 4], 6)
-        self.check_join_limits([*all_repos, *seed], visible, 3)
+        self.check_default_output([*all_repos, *seed], visible)
+        self.check_join_limits([*all_repos, *seed, "--join-witnesses"], visible, 3)
         checkpoint = self.work / "granted.checkpoint"
         paused = decode(self.run([*all_repos, *seed, "--max-edges-per-step", 1,
                                   "--checkpoint-out", checkpoint]).stdout)
@@ -394,8 +444,9 @@ class Organization(Campaign):
                 and "paths" not in stale and "cycle_analysis" not in stale,
                 f"stale checkpoint yielded a result: {stale}")
         revoked = check("revoked", all_repos, [2, 3], 4)
-        denied = self.compare("private-seed", [*all_repos, "--seed", key(private)])
-        unknown = self.compare("absent-seed", [*public, "--seed", key(private)])
+        private_seed = ["--seed", key(private), "--join-witnesses"]
+        denied = self.compare("private-seed", [*all_repos, *private_seed])
+        unknown = self.compare("absent-seed", [*public, *private_seed])
         for engine in ENGINES:
             hide_private(revoked[engine], absent[engine], markers)
             hide_private(denied[engine], unknown[engine], markers)

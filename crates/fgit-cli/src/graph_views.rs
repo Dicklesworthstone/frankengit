@@ -30,7 +30,7 @@ const USAGE: &str = "usage:
       [--expected-head <head-id|alg:2:<64hex>|<64hex>>]
       [--changed-path <relative-path>]...
       [--agent-task-dir <dir>]... [--agent-journal-dir <dir>]...
-      [--join-engine leapfrog|pairwise_reference]
+      [--join-engine leapfrog|pairwise_reference] [--join-witnesses]
       [--max-join-seeks <n>] [--max-join-tuples <n>]
       [--certified-rewrites on|off]
       [--max-nodes <1..4096>] [--max-edges <1..65536>]
@@ -59,6 +59,7 @@ struct ParsedArgs {
     agent_journal_dirs: Vec<PathBuf>,
     join_engine: JoinEngineMode,
     join_budgets: JoinBudgets,
+    join_witnesses: bool,
     certified_rewrites: CertifiedRewriteMode,
     limits: GraphLimits,
     identity: Option<IdentityAuthorityConfig>,
@@ -106,8 +107,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     while idx < args.len() {
         let flag = args[idx].as_str();
         idx += 1;
-        if joins.parse_option(flag, args.get(idx))? {
-            idx += 1;
+        if joins.parse_option(flag, args, &mut idx)? {
             continue;
         }
         match flag {
@@ -284,6 +284,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         agent_journal_dirs,
         join_engine: joins.engine.unwrap_or_default(),
         join_budgets: joins.budgets(),
+        join_witnesses: joins.witnesses,
         certified_rewrites: certified_rewrites.unwrap_or(CertifiedRewriteMode::Enabled),
         limits: GraphLimits {
             nodes: max_nodes.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_NODES),
@@ -334,8 +335,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     match outcome {
         Ok(report) => {
             shutdown?;
-            writeln!(std::io::stdout().lock(), "{}", report.to_json())
-                .map_err(|e| e.to_string())?;
+            let json = if parsed.join_witnesses {
+                report.to_json_with_join_witnesses()
+            } else {
+                report.to_json()
+            };
+            writeln!(std::io::stdout().lock(), "{json}").map_err(|e| e.to_string())?;
             Ok(0)
         }
         Err(refusal) => {
@@ -401,6 +406,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrow.join_engine, JoinEngineMode::PairwiseReference);
+        assert!(!narrow.join_witnesses);
+        let details = parse("graph-007", &["--join-witnesses", "--max-join-tuples", "5"]).unwrap();
+        assert!(details.join_witnesses);
+        assert_eq!(details.join_budgets.max_output_tuples, 5);
+        assert!(parse("graph-007", &["--join-witnesses", "--join-witnesses"]).is_err());
+        assert!(parse("graph-004", &["--join-witnesses"]).is_err());
         assert_eq!(
             narrow.join_budgets,
             JoinBudgets {

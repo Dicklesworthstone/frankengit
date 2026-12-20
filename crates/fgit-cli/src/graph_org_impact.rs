@@ -40,7 +40,7 @@ const USAGE: &str = "usage:
       (--seed <node-spec> | --checkpoint-in <path>)
       [--max-depth <n>] [--max-paths <n>] [--max-visited-edges <n>] [--max-output-bytes <n>]
       [--max-edges-per-step <n>] [--checkpoint-out <path>] [--repeat <1..200>]
-      [--join-engine leapfrog|pairwise_reference]
+      [--join-engine leapfrog|pairwise_reference] [--join-witnesses]
       [--max-join-seeks <n>] [--max-join-tuples <n>]
       [--allow-unindexed]
 
@@ -95,8 +95,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     while idx < args.len() {
         let flag = args[idx].as_str();
         idx += 1;
-        if joins.parse_option(flag, args.get(idx))? {
-            idx += 1;
+        if joins.parse_option(flag, args, &mut idx)? {
             continue;
         }
         match flag {
@@ -277,7 +276,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             Ok(out) => out,
             Err(err) => return emit_refusal(&err),
         };
-        return emit_outcome(outcome, checkpoint_out.as_deref(), None, None);
+        return emit_outcome(outcome, checkpoint_out.as_deref(), None, None, false);
     }
 
     if let Some(v) = max_depth {
@@ -336,6 +335,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         checkpoint_out.as_deref(),
         emitted_samples,
         last_cycle_report.as_ref(),
+        joins.witnesses,
     )
 }
 
@@ -388,6 +388,7 @@ fn emit_outcome(
     checkpoint_out: Option<&Path>,
     latency_samples: Option<&[u64]>,
     cycle_report: Option<&OrgImpactCycleReport>,
+    join_witnesses: bool,
 ) -> Result<u8, String> {
     let line = match outcome {
         NodeOrgImpactOutcome::Completed {
@@ -399,9 +400,13 @@ fn emit_outcome(
                 fgit_node::org_impact::ArchitectureAdvisoryFence::AdvisoryOnly => "advisory_only",
             };
             match exec_outcome {
-                OrgImpactExecutionOutcome::Explained(report) => {
-                    render_completed_json(&report, fence_str, latency_samples, cycle_report)
-                }
+                OrgImpactExecutionOutcome::Explained(report) => render_completed_json(
+                    &report,
+                    fence_str,
+                    latency_samples,
+                    cycle_report,
+                    join_witnesses,
+                ),
                 OrgImpactExecutionOutcome::SeedNotDisclosable { counters, witness } => {
                     let mut out = String::new();
                     out.push_str("{\"type\":\"graph_org_impact\",\"schema_version\":1,\"status\":\"completed\",\"seed_not_disclosable\":true,\"advisory_fence\":");
@@ -414,7 +419,7 @@ fn emit_outcome(
                     push_counters_json(&mut out, &counters, 0, 0);
                     if let Some(cycles) = cycle_report {
                         out.push_str(",\"cycle_analysis\":");
-                        push_cycle_report_json(&mut out, cycles);
+                        push_cycle_report_json(&mut out, cycles, join_witnesses);
                     }
                     if let Some(samples) = latency_samples {
                         out.push_str(",\"latency_us\":");
@@ -458,6 +463,7 @@ fn render_completed_json(
     fence_str: &str,
     latency_samples: Option<&[u64]>,
     cycle_report: Option<&OrgImpactCycleReport>,
+    join_witnesses: bool,
 ) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("{\"type\":\"graph_org_impact\",\"schema_version\":1,\"status\":\"completed\",\"seed_not_disclosable\":false,\"advisory_fence\":");
@@ -500,7 +506,7 @@ fn render_completed_json(
     );
     if let Some(cycles) = cycle_report {
         out.push_str(",\"cycle_analysis\":");
-        push_cycle_report_json(&mut out, cycles);
+        push_cycle_report_json(&mut out, cycles, join_witnesses);
     }
     if let Some(samples) = latency_samples {
         out.push_str(",\"latency_us\":");
@@ -510,7 +516,7 @@ fn render_completed_json(
     out
 }
 
-fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport) {
+fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport, join_witnesses: bool) {
     let _ = write!(
         out,
         "{{\"join_engine\":{},\"cycles_3way_count\":{},\"diamonds_4way_count\":{},\"seeks\":{},\"why_witness_count\":{},\"fallback_activated\":{},\"cycles_3way\":[",
@@ -534,10 +540,15 @@ fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport) {
         }
         let _ = write!(
             out,
-            "],\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            "],\"min_auth_epoch\":{},\"witness_count\":{}",
             c.provenance.effective_min_auth_epoch(),
             c.provenance.distinct_witness_count(),
         );
+        if join_witnesses {
+            out.push_str(",\"why_witness\":");
+            fgit_node::graph_views::write_join_witness_json(out, &c.provenance);
+        }
+        out.push('}');
     }
     out.push_str("],\"diamonds_4way\":[");
     for (idx, d) in cycles.diamonds_4way.iter().enumerate() {
@@ -546,7 +557,7 @@ fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport) {
         }
         let _ = write!(
             out,
-            "{{\"root\":{},\"left\":{},\"right\":{},\"sink\":{},\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            "{{\"root\":{},\"left\":{},\"right\":{},\"sink\":{},\"min_auth_epoch\":{},\"witness_count\":{}",
             quote(&format_node_key(&d.root)),
             quote(&format_node_key(&d.left)),
             quote(&format_node_key(&d.right)),
@@ -554,6 +565,11 @@ fn push_cycle_report_json(out: &mut String, cycles: &OrgImpactCycleReport) {
             d.provenance.effective_min_auth_epoch(),
             d.provenance.distinct_witness_count(),
         );
+        if join_witnesses {
+            out.push_str(",\"why_witness\":");
+            fgit_node::graph_views::write_join_witness_json(out, &d.provenance);
+        }
+        out.push('}');
     }
     out.push_str("]}");
 }
@@ -1294,6 +1310,13 @@ mod tests {
 
         // Resume only advances the pinned traversal, so these switches
         // must fail before the command tries to open the checkpoint.
+        let mut detailed = base.clone();
+        detailed.extend([
+            "--checkpoint-in".to_owned(),
+            "missing.bin".to_owned(),
+            "--join-witnesses".to_owned(),
+        ]);
+        assert!(run(&detailed).unwrap_err().contains("--checkpoint-in"));
         for (flag, value) in [
             ("--max-join-seeks", "1"),
             ("--max-join-tuples", "1"),

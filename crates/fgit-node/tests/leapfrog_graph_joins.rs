@@ -426,6 +426,19 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
     assert!(ndjson.contains("\"orphans\":[]"));
     assert!(ndjson.contains("\"obligations_outstanding\":0"));
     assert!(lf_report.to_json().contains("\"coordination_joins\""));
+    assert!(!lf_report.to_json().contains("\"why_witness\""));
+    let detailed = lf_report.to_json_with_join_witnesses();
+    assert_eq!(
+        detailed.matches("\"why_witness\"").count(),
+        lf_joins.matches.len()
+    );
+    for item in &lf_joins.matches {
+        for term in item.provenance.monomials() {
+            for id in &term.witness_ids {
+                assert!(detailed.contains(&format!("\"{:016x}\"", id.0)));
+            }
+        }
+    }
 
     // Both patterns contribute. Each fits alone at total - 1, but the
     // combined report may only be returned at the inclusive total.

@@ -759,6 +759,16 @@ impl GraphViewReport {
     /// Deterministic canonical JSON representation shared across CLI, Smart HTTP, and MCP.
     #[must_use]
     pub fn to_json(&self) -> String {
+        self.render_json(false)
+    }
+
+    /// Include the supporting edge sets of already-authorized GRAPH-007 matches.
+    #[must_use]
+    pub fn to_json_with_join_witnesses(&self) -> String {
+        self.render_json(true)
+    }
+
+    fn render_json(&self, join_witnesses: bool) -> String {
         let mut out = String::with_capacity(1024);
         let head_id = self.authority_head.as_internal_object_id();
         let snapshot_token = format!(
@@ -814,7 +824,7 @@ impl GraphViewReport {
             );
         }
         out.push_str("],\"analysis\":");
-        write_analysis_json(&mut out, &self.analysis);
+        write_analysis_json(&mut out, &self.analysis, join_witnesses);
         out.push_str(",\"witnesses\":[");
         for (idx, w) in self.witnesses.iter().enumerate() {
             if idx > 0 {
@@ -3286,7 +3296,7 @@ fn write_rank_list(out: &mut String, items: &[GraphRankEntry]) {
     out.push(']');
 }
 
-fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
+fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis, join_witnesses: bool) {
     match analysis {
         GraphViewAnalysis::ObjectClosure {
             visible_ref_roots,
@@ -3492,7 +3502,7 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
             out.push_str(",\"authority_ranks\":");
             write_rank_list(out, authority_ranks);
             out.push_str(",\"coordination_joins\":");
-            write_coordination_joins_json(out, coordination_joins);
+            write_coordination_joins_json(out, coordination_joins, join_witnesses);
             out.push('}');
         }
         GraphViewAnalysis::PlacementRepair {
@@ -3877,7 +3887,34 @@ impl OneNode {
     }
 }
 
-fn write_coordination_joins_json(out: &mut String, report: &CoordinationJoinReport) {
+/// Append one JSON value for a pre-authorized join match. Each inner list
+/// is one sufficient set of edges unless truncation is reported. Use hex
+/// strings so JavaScript readers preserve all 64 bits of each local ID.
+pub fn write_join_witness_json(out: &mut String, provenance: &ProvenancePolynomial) {
+    let terms = provenance.monomials();
+    let truncated = provenance.is_truncated() || terms.iter().any(|term| term.truncated);
+    let _ = write!(out, "{{\"truncated\":{truncated},\"derivations\":[");
+    for (idx, term) in terms.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        out.push('[');
+        for (pos, id) in term.witness_ids.iter().enumerate() {
+            if pos != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{:016x}\"", id.0);
+        }
+        out.push(']');
+    }
+    out.push_str("]}");
+}
+
+fn write_coordination_joins_json(
+    out: &mut String,
+    report: &CoordinationJoinReport,
+    join_witnesses: bool,
+) {
     let _ = write!(
         out,
         "{{\"join_engine\":{},\"match_count\":{},\"seeks\":{},\"why_witness_count\":{},\"fallback_activated\":{},\"matches\":[",
@@ -3902,10 +3939,39 @@ fn write_coordination_joins_json(out: &mut String, report: &CoordinationJoinRepo
         }
         let _ = write!(
             out,
-            "],\"min_auth_epoch\":{},\"witness_count\":{}}}",
+            "],\"min_auth_epoch\":{},\"witness_count\":{}",
             m.provenance.effective_min_auth_epoch(),
             m.provenance.distinct_witness_count(),
         );
+        if join_witnesses {
+            out.push_str(",\"why_witness\":");
+            write_join_witness_json(out, &m.provenance);
+        }
+        out.push('}');
     }
     out.push_str("]}");
+}
+
+#[cfg(test)]
+mod join_witness_tests {
+    use super::*;
+
+    #[test]
+    fn why_witness_keeps_alternatives_separate_and_marks_incomplete_sets() {
+        let edge = |id| ProvenancePolynomial::singleton(ProvenanceWitnessId::new(id), 4, 2);
+        let alternatives = edge(1).mul(&edge(3)).add(&edge(u64::MAX));
+        let mut json = String::new();
+        write_join_witness_json(&mut json, &alternatives);
+        assert_eq!(
+            json,
+            r#"{"truncated":false,"derivations":[["ffffffffffffffff"],["0000000000000001","0000000000000003"]]}"#
+        );
+        let many = (1..=100).fold(edge(0), |p, id| p.add(&edge(id)));
+        let large = (1..=100).fold(edge(0), |p, id| p.mul(&edge(id)));
+        for incomplete in [many, large] {
+            json.clear();
+            write_join_witness_json(&mut json, &incomplete);
+            assert!(json.starts_with(r#"{"truncated":true,"derivations":[["#));
+        }
+    }
 }

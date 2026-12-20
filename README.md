@@ -1981,6 +1981,32 @@ repeat with `--join-engine pairwise_reference` and pass the first reply's
 `snapshot_token` as `--expected-head`. A moved head invalidates
 the comparison. Either result is advisory.
 
+#### Which edges support a match?
+
+Append `--join-witnesses` to the command above or to a fresh
+`graph org-impact --seed` query. Each match gains a `why_witness`
+object. Read `derivations` as alternatives. Within one list, all the
+edges are needed together. A second list describes another route to the
+same result. Removing an edge that occurs in just one alternative leaves
+the other alternative intact. If `truncated` is true, the engine reached
+its [provenance limits](crates/fgit-graph/src/provenance_semiring.rs).
+The lists can then omit edges or entire alternatives.
+
+The IDs are fixed-width hexadecimal strings so a JSON reader can retain
+all 64 bits. Compare them within the same authorized snapshot. For issue
+links, the [coordination query](crates/fgit-node/src/graph_views.rs)
+uses the directed node IDs and relation name. For a dependency diamond,
+the [org-impact query](crates/fgit-node/src/org_impact.rs) numbers
+authorized nodes in sorted order and binds the edge provenance digest
+and both endpoint generations. A change in visibility can renumber
+those nodes. The IDs are local explanations and confer no authority.
+
+To check a triangle, pick the three directed edges in the reported
+node order and close the loop from the last node to the first. The
+[test helper](scripts/e2e/helpers/leapfrog_provenance_e2e.py) recomputes
+their IDs, compares the complete set with both engines, and removes
+each link in turn to check exactly which matches disappear.
+
 #### How much work can a graph join do?
 
 On `graph view --view graph-007` and `graph org-impact --seed`, you can
