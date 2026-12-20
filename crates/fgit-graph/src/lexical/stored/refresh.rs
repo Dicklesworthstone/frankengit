@@ -7,10 +7,10 @@ use super::{
     AsyncAuthorityStore, AuthorityStore, BTreeMap, Entry, GenerationActivation, GitOid,
     ImmutableRead, IndexError, IndexedDocument, LexicalError, LexicalIndexStore, LexicalOmission,
     LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, LexicalTokenProfile,
-    MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS, MAX_SEGMENT_BUILD_WORK,
-    MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex, SegmentRef,
-    SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid,
-    payload, payload_key,
+    MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS,
+    MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings,
+    PreparedLexicalIndex, SegmentRef, SourceDocument, StoreInstanceId, Term, before_read,
+    bounded_add, check, omissions, path_valid, payload, payload_key,
 };
 #[cfg(test)]
 use crate::lexical::pack_segments;
@@ -60,6 +60,7 @@ pub struct LexicalReuse {
     source: LexicalSource,
     activation: GenerationActivation,
     dictionary: Vec<Term>,
+    term_ids: BTreeMap<Term, usize>,
     documents: BTreeMap<Vec<u8>, SavedDocument>,
     omissions: Vec<LexicalOmission>,
     non_regular_entries: usize,
@@ -75,6 +76,7 @@ impl LexicalReuse {
             source: selection.source().clone(),
             activation: selection.activation().clone(),
             dictionary: Vec::new(),
+            term_ids: BTreeMap::new(),
             documents: BTreeMap::new(),
             omissions: selection.manifest.omissions.clone(),
             non_regular_entries: selection.manifest.non_regular_entries,
@@ -161,13 +163,22 @@ impl LexicalReuse {
                 copy_bytes: 64 + d.path.len(),
             })
             .collect();
-        // Invert once, not a dictionary scan for every document reused later.
+        let first_doc_id = segment.documents.first().map(|d| d.id);
+        // Invert once, deduplicating terms across predecessor segments so
+        // segment() can accumulate postings in an O(1) dense Vec by term_id.
         for (term, columns) in segment.terms {
             check(live)?;
             self.retain(13 + term.bytes.len())?;
-            let index = self.dictionary.len();
             let term_bytes = term.bytes.len();
-            self.dictionary.push(term);
+            let index = match self.term_ids.entry(term) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let idx = self.dictionary.len();
+                    self.dictionary.push(entry.key().clone());
+                    entry.insert(idx);
+                    idx
+                }
+            };
             for ((id, offset), length) in columns
                 .documents
                 .into_iter()
@@ -175,10 +186,17 @@ impl LexicalReuse {
                 .zip(columns.lengths)
             {
                 check(live)?;
-                let at = segment
-                    .documents
-                    .binary_search_by_key(&id, |d| d.id)
-                    .map_err(|_| LexicalError::Invalid("refresh posting document"))?;
+                let at = match first_doc_id
+                    .and_then(|base| id.checked_sub(base))
+                    .and_then(|delta| usize::try_from(delta).ok())
+                    .filter(|&idx| segment.documents.get(idx).is_some_and(|d| d.id == id))
+                {
+                    Some(idx) => idx,
+                    None => segment
+                        .documents
+                        .binary_search_by_key(&id, |d| d.id)
+                        .map_err(|_| LexicalError::Invalid("refresh posting document"))?,
+                };
                 self.retain(14)?;
                 rows[at].postings.push((index, offset, length));
                 bounded_add(
@@ -211,53 +229,6 @@ impl LexicalReuse {
             ))
     }
 
-    fn singleton(
-        &self,
-        row: RefreshDocument<'_>,
-        id: u64,
-        live: &mut impl FnMut() -> bool,
-    ) -> Result<LexicalSegment, LexicalError> {
-        check(live)?;
-        if let Some(content) = row.content {
-            // Keep native verification and tokenization on the existing engine.
-            return LexicalSegment::build_with_profile(
-                self.token_profile,
-                self.source.namespace,
-                id,
-                [SourceDocument {
-                    path: row.path,
-                    blob: row.blob,
-                    content,
-                }],
-                live,
-            );
-        }
-        let old = self.reused(row)?;
-        let mut terms = BTreeMap::new();
-        for &(term, offset, length) in &old.postings {
-            check(live)?;
-            terms.insert(
-                self.dictionary[term].clone(),
-                Postings {
-                    documents: vec![id],
-                    offsets: vec![offset],
-                    lengths: vec![length],
-                },
-            );
-        }
-        Ok(LexicalSegment {
-            namespace: self.source.namespace,
-            token_profile: self.token_profile,
-            documents: vec![IndexedDocument {
-                id,
-                path: row.path.to_vec(),
-                blob: row.blob,
-                content_bytes: old.content_bytes as u32,
-            }],
-            terms,
-        })
-    }
-
     /// Builds one segment from `rows`, recording in `admitted` how many leading
     /// rows were completely admitted when it refuses (all of them when the
     /// final encoding refuses), which is where packing cuts (frankengit-1v5k).
@@ -272,65 +243,174 @@ impl LexicalReuse {
         let mut result = LexicalSegment {
             namespace: self.source.namespace,
             token_profile: self.token_profile,
-            documents: Vec::new(),
+            documents: Vec::with_capacity(rows.len().min(MAX_DOCUMENTS)),
             terms: BTreeMap::new(),
         };
-        let (mut postings, mut encoded_bytes) = (0, SEGMENT_FRAME_BYTES);
+        let (mut source_bytes, mut postings, mut encoded_bytes) =
+            (0usize, 0usize, SEGMENT_FRAME_BYTES);
+        let posting_bytes = self.token_profile.posting_bytes();
+        // Dense O(1) posting accumulator indexed by canonical `term_id` for
+        // all predecessor dictionary terms; only genuinely new terms from fresh
+        // documents enter `extra_terms`, preserving bit-identical output order.
+        let mut dense_postings: Vec<Option<Postings>> = std::iter::repeat_with(|| None)
+            .take(self.dictionary.len())
+            .collect();
+        let mut touched_terms: Vec<usize> = Vec::new();
+        let mut extra_terms: BTreeMap<Term, Postings> = BTreeMap::new();
+        let mut unique_terms: usize = 0;
         for (offset, &row) in rows.iter().enumerate() {
             *admitted = offset;
             check(live)?;
-            let cost = match row.content {
-                Some(bytes) => bytes.len() + row.path.len() + 64,
-                None => self.reused(row)?.copy_bytes,
-            };
-            bounded_add(work, cost, MAX_SEGMENT_BUILD_WORK, "refresh build work")?;
-            let single = self.singleton(row, (first + offset + 1) as u64, live)?;
-            let document = single
-                .documents
-                .into_iter()
-                .next()
-                .ok_or(LexicalError::Invalid("empty refresh document"))?;
-            bounded_add(
-                &mut encoded_bytes,
-                document_frame_bytes(&document.path, &document.blob),
-                MAX_SEGMENT_BYTES,
-                "segment bytes",
-            )?;
-            result.documents.push(document);
-            // Same column concatenation and bounds as LexicalSegment::concatenate,
-            // but consume one row at a time instead of retaining N full maps.
-            for (term, columns) in single.terms {
-                check(live)?;
-                bounded_add(&mut postings, 1, MAX_POSTINGS, "postings")?;
-                let count = result.terms.len();
-                let target = match result.terms.entry(term) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        if count == MAX_TERMS {
+            if result.documents.len() == MAX_DOCUMENTS {
+                return Err(LexicalError::Limit("documents"));
+            }
+            let id = (first + offset + 1) as u64;
+            if let Some(content) = row.content {
+                let cost = content.len() + row.path.len() + 64;
+                bounded_add(work, cost, MAX_SEGMENT_BUILD_WORK, "refresh build work")?;
+                bounded_add(
+                    &mut source_bytes,
+                    content.len(),
+                    MAX_SOURCE_BYTES,
+                    "source bytes",
+                )?;
+                let single = LexicalSegment::build_with_profile(
+                    self.token_profile,
+                    self.source.namespace,
+                    id,
+                    [SourceDocument {
+                        path: row.path,
+                        blob: row.blob,
+                        content,
+                    }],
+                    live,
+                )?;
+                let document = single
+                    .documents
+                    .into_iter()
+                    .next()
+                    .ok_or(LexicalError::Invalid("empty refresh document"))?;
+                bounded_add(
+                    &mut encoded_bytes,
+                    document_frame_bytes(&document.path, &document.blob),
+                    MAX_SEGMENT_BYTES,
+                    "segment bytes",
+                )?;
+                result.documents.push(document);
+                for (term, columns) in single.terms {
+                    check(live)?;
+                    bounded_add(&mut postings, 1, MAX_POSTINGS, "postings")?;
+                    let target = if let Some(&term_idx) = self.term_ids.get(&term) {
+                        if let Some(existing) = dense_postings[term_idx].as_mut() {
+                            existing
+                        } else {
+                            if unique_terms == MAX_TERMS {
+                                return Err(LexicalError::Limit("dictionary terms"));
+                            }
+                            bounded_add(
+                                &mut encoded_bytes,
+                                term_frame_bytes(&term.bytes),
+                                MAX_SEGMENT_BYTES,
+                                "segment bytes",
+                            )?;
+                            unique_terms += 1;
+                            touched_terms.push(term_idx);
+                            dense_postings[term_idx].insert(Postings::default())
+                        }
+                    } else {
+                        match extra_terms.entry(term) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                if unique_terms == MAX_TERMS {
+                                    return Err(LexicalError::Limit("dictionary terms"));
+                                }
+                                bounded_add(
+                                    &mut encoded_bytes,
+                                    term_frame_bytes(&entry.key().bytes),
+                                    MAX_SEGMENT_BYTES,
+                                    "segment bytes",
+                                )?;
+                                unique_terms += 1;
+                                entry.insert(Postings::default())
+                            }
+                        }
+                    };
+                    bounded_add(
+                        &mut encoded_bytes,
+                        posting_bytes,
+                        MAX_SEGMENT_BYTES,
+                        "segment bytes",
+                    )?;
+                    target.documents.extend(columns.documents);
+                    target.offsets.extend(columns.offsets);
+                    target.lengths.extend(columns.lengths);
+                }
+            } else {
+                // Reused document fast path: O(1) dense Vec accumulation by
+                // canonical `term_idx` with zero BTreeMap lookups per posting.
+                let old = self.reused(row)?;
+                bounded_add(
+                    work,
+                    old.copy_bytes,
+                    MAX_SEGMENT_BUILD_WORK,
+                    "refresh build work",
+                )?;
+                bounded_add(
+                    &mut source_bytes,
+                    old.content_bytes,
+                    MAX_SOURCE_BYTES,
+                    "source bytes",
+                )?;
+                bounded_add(
+                    &mut encoded_bytes,
+                    document_frame_bytes(row.path, &row.blob),
+                    MAX_SEGMENT_BYTES,
+                    "segment bytes",
+                )?;
+                result.documents.push(IndexedDocument {
+                    id,
+                    path: row.path.to_vec(),
+                    blob: row.blob,
+                    content_bytes: old.content_bytes as u32,
+                });
+                for &(term_idx, pos_offset, length) in &old.postings {
+                    check(live)?;
+                    bounded_add(&mut postings, 1, MAX_POSTINGS, "postings")?;
+                    let target = if let Some(existing) = dense_postings[term_idx].as_mut() {
+                        existing
+                    } else {
+                        if unique_terms == MAX_TERMS {
                             return Err(LexicalError::Limit("dictionary terms"));
                         }
                         bounded_add(
                             &mut encoded_bytes,
-                            term_frame_bytes(&entry.key().bytes),
+                            term_frame_bytes(&self.dictionary[term_idx].bytes),
                             MAX_SEGMENT_BYTES,
                             "segment bytes",
                         )?;
-                        entry.insert(Postings::default())
-                    }
-                };
-                bounded_add(
-                    &mut encoded_bytes,
-                    self.token_profile.posting_bytes(),
-                    MAX_SEGMENT_BYTES,
-                    "segment bytes",
-                )?;
-                target.documents.extend(columns.documents);
-                target.offsets.extend(columns.offsets);
-                target.lengths.extend(columns.lengths);
+                        unique_terms += 1;
+                        touched_terms.push(term_idx);
+                        dense_postings[term_idx].insert(Postings::default())
+                    };
+                    bounded_add(
+                        &mut encoded_bytes,
+                        posting_bytes,
+                        MAX_SEGMENT_BYTES,
+                        "segment bytes",
+                    )?;
+                    target.documents.push(id);
+                    target.offsets.push(pos_offset);
+                    target.lengths.push(length);
+                }
+            }
+        }
+        result.terms = extra_terms;
+        for term_idx in touched_terms {
+            if let Some(cols) = dense_postings[term_idx].take() {
+                result.terms.insert(self.dictionary[term_idx].clone(), cols);
             }
         }
         *admitted = rows.len();
-        result.encode(live)?;
         check(live)?;
         Ok(result)
     }
@@ -449,16 +529,6 @@ impl LexicalReuse {
             },
             live,
         )?;
-        let mut encoded_bytes = 0;
-        for segment in &packing.segments {
-            check(live)?;
-            bounded_add(
-                &mut encoded_bytes,
-                segment.encode(live)?.len(),
-                MAX_INDEX_BYTES,
-                "index bytes",
-            )?;
-        }
         omissions.extend(packing.omissions);
         let parts = packing.segments;
         omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));

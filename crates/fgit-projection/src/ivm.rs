@@ -2051,6 +2051,27 @@ impl<C: Connection> IvmProjectionStore<C> {
         cx: &Cx,
         batch: &ForgeDeltaBatch,
     ) -> Result<ForgeDeltaApplyReport, IvmError> {
+        self.apply_forge_delta_batch_with_pre_commit_hook(cx, batch, || Ok(()))
+            .await
+    }
+
+    /// Applies one incremental [`ForgeDeltaBatch`] and invokes `before_commit`
+    /// right after staging all row/watermark mutations inside the SQLite
+    /// transaction and immediately before `COMMIT` (used by crash-recovery
+    /// tests to prove atomic rollback under real `SIGKILL` mid-transaction).
+    ///
+    /// # Errors
+    /// Returns typed [`IvmError`] on any refusal, hook error, underflow,
+    /// conflict, or driver failure.
+    pub async fn apply_forge_delta_batch_with_pre_commit_hook<F>(
+        &mut self,
+        cx: &Cx,
+        batch: &ForgeDeltaBatch,
+        mut before_commit: F,
+    ) -> Result<ForgeDeltaApplyReport, IvmError>
+    where
+        F: FnMut() -> Result<(), IvmError>,
+    {
         check_cx_live(cx)?;
         if batch.seq == ProjectionPosition::genesis() {
             return Err(WatermarkRefusal::Gap {
@@ -2343,6 +2364,10 @@ impl<C: Connection> IvmProjectionStore<C> {
             "ivm_tx_upsert_watermark"
         ));
 
+        if let Err(err) = before_commit() {
+            return Err(rollback_ivm(tx, cx, err).await);
+        }
+
         match flatten(tx.commit(cx).await, "ivm_commit") {
             Ok(()) => {
                 self.watermark = next_wm;
@@ -2606,6 +2631,35 @@ impl<C: Connection> IvmProjectionStore<C> {
             }
         }
         Ok(out)
+    }
+
+    /// Computes the exact live reconciliation digest of `fgit_ivm_zset_rows`
+    /// without mutating storage, enabling fail-closed corruption detection even
+    /// when the authority head has not advanced.
+    ///
+    /// # Errors
+    /// Returns [`IvmError`] on storage or row-decoding corruption.
+    pub async fn stored_reconciliation_digest(&self, cx: &Cx) -> Result<String, IvmError> {
+        check_cx_live(cx)?;
+        let rows = flatten(
+            self.connection
+                .query(
+                    cx,
+                    "SELECT domain, entity_id, scope_key, payload_digest, state_tag, version, \
+                     visibility_principal, summary, weight \
+                     FROM fgit_ivm_zset_rows \
+                     ORDER BY domain ASC, entity_id ASC, scope_key ASC, payload_digest ASC",
+                    &[],
+                )
+                .await,
+            "ivm_stored_digest_select",
+        )?;
+        let mut stored_state = ZSetState::<ForgeRowKey, ForgeRowValue>::new();
+        for row in &rows {
+            let decoded = decode_projected_row(row)?;
+            stored_state.insert_multiplicity(decoded.key, decoded.value, decoded.weight)?;
+        }
+        Ok(digest_hex(&stored_state.reconciliation_digest()))
     }
 
     /// Reconciles the stored incremental SQLite state against a caller-supplied

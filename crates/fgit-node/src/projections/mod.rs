@@ -131,6 +131,27 @@ async fn lock_ivm_file(
     result.map_err(|_| IvmError::Cancelled)
 }
 
+fn remove_corrupt_projection_files(path: &Path) {
+    if let (Some(parent), Some(base)) = (path.parent(), path.file_name().and_then(|s| s.to_str()))
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(base)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    if let Some(raw) = path.to_str() {
+        for suffix in ["", "-journal", "-wal", "-wal-fec", "-shm", ".fsqlite-shm"] {
+            let _ = fs::remove_file(format!("{raw}{suffix}"));
+        }
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -744,16 +765,45 @@ impl OneNode {
         let _file_guard = lock_ivm_file(&proj_path, request, native_cx).await?;
 
         let incarnation_str = hex_lower(self.repository_incarnation_id.as_bytes());
-        let mut store = IvmProjectionStore::open_file(&proj_path, "fresh")?;
-        let install_res = store.install_schema(native_cx).await;
-        if let Err(err) = install_res {
-            let _ = store.close(native_cx).await;
-            return Err(err);
-        }
+        let mut corrupt_store_recovered = false;
+        let mut store = match IvmProjectionStore::open_file(&proj_path, "fresh") {
+            Ok(s) => match s.install_schema(native_cx).await {
+                Ok(()) => s,
+                Err(_) if proj_path.exists() => {
+                    let _ = s.close(native_cx).await;
+                    remove_corrupt_projection_files(&proj_path);
+                    corrupt_store_recovered = true;
+                    let fresh = IvmProjectionStore::open_file(&proj_path, "fresh")?;
+                    if let Err(err) = fresh.install_schema(native_cx).await {
+                        let _ = fresh.close(native_cx).await;
+                        return Err(err);
+                    }
+                    fresh
+                }
+                Err(err) => {
+                    let _ = s.close(native_cx).await;
+                    return Err(err);
+                }
+            },
+            Err(_) if proj_path.exists() => {
+                remove_corrupt_projection_files(&proj_path);
+                corrupt_store_recovered = true;
+                let fresh = IvmProjectionStore::open_file(&proj_path, "fresh")?;
+                if let Err(err) = fresh.install_schema(native_cx).await {
+                    let _ = fresh.close(native_cx).await;
+                    return Err(err);
+                }
+                fresh
+            }
+            Err(err) => return Err(err),
+        };
 
         let existing_wm = match store.load_watermark(native_cx).await {
             Ok(wm) => wm,
-            Err(_) => None,
+            Err(_) => {
+                corrupt_store_recovered = true;
+                None
+            }
         };
         let prev_head_id = existing_wm.as_ref().and_then(|wm| {
             let mut bytes = [0u8; 32];
@@ -794,15 +844,24 @@ impl OneNode {
             .as_ref()
             .and_then(|w| w.last_position)
             .map_or(0, ProjectionPosition::get);
+        let total_existing_rows = store.total_row_count(native_cx).await.unwrap_or(0);
+        let stored_digest_matches_wm = match &existing_wm {
+            None => true,
+            Some(w) => store
+                .stored_reconciliation_digest(native_cx)
+                .await
+                .is_ok_and(|live_digest| live_digest == w.reconciliation_digest),
+        };
         let (watermark_intact, is_strict_ancestor) = match &existing_wm {
-            None => (true, true),
+            None => (!corrupt_store_recovered && total_existing_rows == 0, true),
             Some(w) => (
-                w.schema_generation == fgit_projection::ivm::IVM_SCHEMA_GENERATION
+                !corrupt_store_recovered
+                    && stored_digest_matches_wm
+                    && w.schema_generation == fgit_projection::ivm::IVM_SCHEMA_GENERATION
                     && w.source_incarnation == incarnation_str,
                 slice.reached_stop_head,
             ),
         };
-        let total_existing_rows = store.total_row_count(native_cx).await.unwrap_or(0);
 
         // If already caught up at the exact canonical head with an intact watermark,
         // emit an exact zero-work incremental_delta receipt without touching storage!
