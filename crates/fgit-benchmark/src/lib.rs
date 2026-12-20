@@ -32,6 +32,7 @@ pub mod authority;
 pub mod delta_prototype;
 pub mod e_process_gate;
 pub mod entropy_floor;
+pub mod tail_budget_gate;
 pub mod transport;
 
 /// Pinned schema name for a benchmark evidence artifact.

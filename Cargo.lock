@@ -1156,6 +1156,7 @@ version = "0.0.1"
 dependencies = [
  "fgit-authority",
  "fgit-node",
+ "fgit-statistics",
  "fgit-types",
  "fgit-wire",
 ]

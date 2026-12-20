@@ -1838,6 +1838,70 @@ class IndependentSemanticAndCostReplayTests(unittest.TestCase):
         self.assertEqual(gates["PERF-007"]["verdict"], "insufficient_support_fallback")
         self.assertEqual(gates["PERF-007"]["fallback_reason"], "evidence_gap")
 
+    def test_cvar_dro_tail_gates_catch_rare_spike_fallback_and_rollback(self) -> None:
+        # 1. Clean 100-sample distribution well under budget -> admitted under cvar-dro.
+        clean_a1 = [10] * 50
+        clean_a2 = [10] * 50
+        # 2. Planted 1% rare-tail cliff (99 @ 10ms + 1 @ 8000ms): p50=p95=p99=10ms green,
+        #    but CVaR_0.99 = 8_000_000 us -> MUST fail closed under cvar-dro while fixed-p99 admits!
+        spike_a1 = [10] * 50
+        spike_a2 = [10] * 49 + [8000]
+        # 3. Low sample count (< 20) triggers deterministic conservative max + eps fallback.
+        low_a1 = [10, 12, 11]
+        low_a2 = [10, 11, 13]
+        rows = [
+            {
+                "id": "PERF-001",
+                "unit": "ms",
+                "object_format": "sha1",
+                "threshold": "<= 2000 ms",
+                "raw_samples_a1": clean_a1,
+                "raw_samples_a2": clean_a2,
+            },
+            {
+                "id": "PERF-005",
+                "unit": "ms",
+                "object_format": "sha256",
+                "threshold": "<= 1000 ms",
+                "raw_samples_a1": spike_a1,
+                "raw_samples_a2": spike_a2,
+            },
+            {
+                "id": "PERF-004",
+                "unit": "ms",
+                "object_format": "sha1",
+                "threshold": "<= 1000 ms",
+                "raw_samples_a1": low_a1,
+                "raw_samples_a2": low_a2,
+            },
+        ]
+        dro_gates = pt.compute_cvar_dro_tail_gates(rows, tail_gate_mode="cvar-dro")
+        self.assertEqual(dro_gates["PERF-001"]["verdict"], "admitted")
+        self.assertEqual(dro_gates["PERF-005"]["verdict"], "refused_tail_budget_exceeded")
+        self.assertFalse(dro_gates["PERF-005"]["admitted"])
+        self.assertEqual(dro_gates["PERF-005"]["tail_risk_card"]["p50_us"], 10_000)
+        self.assertEqual(dro_gates["PERF-005"]["tail_risk_card"]["p95_us"], 10_000)
+        self.assertEqual(dro_gates["PERF-005"]["tail_risk_card"]["p99_us"], 10_000)
+        self.assertEqual(dro_gates["PERF-005"]["tail_risk_card"]["cvar_99_us"], 8_000_000)
+        self.assertGreater(
+            dro_gates["PERF-005"]["tail_risk_card"]["cvar_dro_us"],
+            dro_gates["PERF-005"]["tail_risk_card"]["cvar_99_us"],
+        )
+        self.assertEqual(dro_gates["PERF-004"]["verdict"], "fallback_admitted")
+        self.assertEqual(
+            dro_gates["PERF-004"]["tail_risk_card"]["fallback_reason"],
+            "insufficient_tail_support_fallback",
+        )
+
+        # Explicit --tail-gate fixed-p99 rollback admits the same 1% spike because p99 == 10ms!
+        p99_gates = pt.compute_cvar_dro_tail_gates(rows, tail_gate_mode="fixed-p99")
+        self.assertEqual(p99_gates["PERF-005"]["verdict"], "fallback_admitted")
+        self.assertTrue(p99_gates["PERF-005"]["admitted"])
+        self.assertEqual(
+            p99_gates["PERF-005"]["tail_risk_card"]["fallback_reason"],
+            "rollback_fixed_p99",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

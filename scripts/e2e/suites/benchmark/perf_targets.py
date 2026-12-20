@@ -2450,7 +2450,13 @@ def main(argv: list[str] | None = None) -> int:
         "--fgit-benchmark",
         type=Path,
         default=None,
-        help="Optional prebuilt fgit-benchmark binary for anytime-valid e-process A/A gates",
+        help="Optional prebuilt fgit-benchmark binary for anytime-valid e-process and CVaR-DRO tail gates",
+    )
+    parser.add_argument(
+        "--tail-gate",
+        choices=("cvar-dro", "fixed-p99"),
+        default="cvar-dro",
+        help="Tail-budget gating mode: integer CVaR_0.99 + 1-Wasserstein DRO (default) or fixed-p99 rollback",
     )
     args = parser.parse_args(argv)
     try:
@@ -2657,6 +2663,13 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         fgit_benchmark_bin=getattr(args, "fgit_benchmark", None),
         git_sha=sha,
     )
+    tail_gate_mode = getattr(args, "tail_gate", "cvar-dro")
+    cvar_dro_tail_gates = compute_cvar_dro_tail_gates(
+        row_reports,
+        tail_gate_mode=tail_gate_mode,
+        fgit_benchmark_bin=getattr(args, "fgit_benchmark", None),
+        git_sha=sha,
+    )
 
     report = {
         "schema": "frankengit.perf_targets_report.v1",
@@ -2697,6 +2710,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "pipeline_budget_certificates": pipeline_budget_certificates,
         "info_budget_cards": info_budget_cards,
         "e_process_aa_gates": e_process_aa_gates,
+        "tail_gate_mode": tail_gate_mode,
+        "cvar_dro_tail_gates": cvar_dro_tail_gates,
         "rows": row_reports,
     }
 
@@ -3185,6 +3200,234 @@ def compute_e_process_aa_gates(
                     continue
 
         gates[row_id] = _exact_integer_e_process_eval(pairs_us)
+    return gates
+
+
+def _extract_tail_budget_us(row_rec: dict[str, Any]) -> int | None:
+    """Extracts the registered upper latency ceiling in microseconds for ms rows."""
+    if row_rec.get("unit") != "ms":
+        return None
+    spec = str(row_rec.get("threshold", "")).strip()
+    m_writer = re.fullmatch(r">=\s*(\d+)\s+pushes/min\s+and\s+p99\s*<=\s*(\d+)\s+ms", spec)
+    if m_writer:
+        return int(m_writer.group(2)) * 1_000
+    m_search = re.fullmatch(r"<=\s*(\d+)\s+ms\s+index\s+lag\s+and\s*<=\s*(\d+)\s+ms\s+query", spec)
+    if m_search:
+        return int(m_search.group(2)) * 1_000
+    m_single = re.fullmatch(r"<=\s*(\d+)\s+ms", spec)
+    if m_single:
+        return int(m_single.group(1)) * 1_000
+    return None
+
+
+def _exact_integer_cvar_dro_eval(
+    samples_us: list[int],
+    tail_budget_us: int,
+    *,
+    alpha_ppm: int = 990_000,
+    min_samples: int = 20,
+    prior_radius_us: int = 5_000,
+    prior_strength: int = 20,
+    empirical_calibration_error_us: int = 0,
+    calibration_error_ppm: int = 0,
+    max_calibration_error_ppm: int = 100_000,
+    mode: str = "cvar-dro",
+) -> dict[str, Any]:
+    """Bit-exact integer mirror of `fgit_statistics::tail_budget::evaluate_tail_budget`
+    (`frankengit-7mfqd`, zero floating point)."""
+    if not samples_us or tail_budget_us <= 0 or not (0 < alpha_ppm < 1_000_000):
+        raise ValueError("invalid integer CVaR-DRO inputs")
+    if mode not in ("cvar-dro", "fixed-p99"):
+        raise ValueError(f"unsupported tail gate mode {mode!r}")
+
+    ordered = sorted(samples_us)
+    n = len(ordered)
+    ppm = 1_000_000
+    tail_mass_ppm = ppm - alpha_ppm
+    p50_us = ordered[((n - 1) * 500_000) // ppm]
+    p95_us = ordered[((n - 1) * 950_000) // ppm]
+    p99_us = ordered[((n - 1) * 990_000) // ppm]
+    max_obs_us = ordered[-1]
+
+    total_tail_weight = n * tail_mass_ppm
+    remaining = total_tail_weight
+    weighted_sum = 0
+    for sample in reversed(ordered):
+        if remaining == 0:
+            break
+        take = min(remaining, ppm)
+        weighted_sum += take * sample
+        remaining -= take
+    cvar_99_us = (weighted_sum + total_tail_weight - 1) // total_tail_weight
+
+    denom = prior_strength + n
+    prior_num = prior_radius_us * prior_strength
+    prior_term = 0 if prior_num == 0 else (prior_num + denom - 1) // denom
+    radius_us = prior_term + empirical_calibration_error_us
+    dro_penalty_us = (
+        0 if radius_us == 0 else (radius_us * ppm + tail_mass_ppm - 1) // tail_mass_ppm
+    )
+    cvar_dro_us = cvar_99_us + dro_penalty_us
+
+    if mode == "fixed-p99":
+        fallback_reason = "rollback_fixed_p99"
+        gated_metric_us = p99_us
+        admitted = gated_metric_us <= tail_budget_us
+        verdict = "fallback_admitted" if admitted else "fallback_refused_tail_budget_exceeded"
+        equation = "p99(P_hat) <= tail_budget_us [rollback: --tail-gate fixed-p99]"
+        substituted = (
+            f"p99={p99_us} us {'<=' if admitted else '>'} budget={tail_budget_us} us (n={n})"
+        )
+    elif n < min_samples:
+        fallback_reason = "insufficient_tail_support_fallback"
+        gated_metric_us = max_obs_us + radius_us
+        admitted = gated_metric_us <= tail_budget_us
+        verdict = "fallback_admitted" if admitted else "fallback_refused_tail_budget_exceeded"
+        equation = "max(X) + eps <= tail_budget_us [fallback: n < n_min]"
+        substituted = (
+            f"{max_obs_us} + {radius_us} = {gated_metric_us} us "
+            f"{'<=' if admitted else '>'} budget={tail_budget_us} us (n={n} < {min_samples})"
+        )
+    elif calibration_error_ppm > max_calibration_error_ppm:
+        fallback_reason = "radius_calibration_degraded"
+        gated_metric_us = max_obs_us + radius_us
+        admitted = gated_metric_us <= tail_budget_us
+        verdict = "fallback_admitted" if admitted else "fallback_refused_tail_budget_exceeded"
+        equation = "max(X) + eps <= tail_budget_us [fallback: radius_calibration_degraded]"
+        substituted = (
+            f"{max_obs_us} + {radius_us} = {gated_metric_us} us "
+            f"{'<=' if admitted else '>'} budget={tail_budget_us} us "
+            f"(cal_err_ppm={calibration_error_ppm} > {max_calibration_error_ppm})"
+        )
+    else:
+        fallback_reason = "none"
+        gated_metric_us = cvar_dro_us
+        admitted = gated_metric_us <= tail_budget_us
+        verdict = "admitted" if admitted else "refused_tail_budget_exceeded"
+        equation = "CVaR_alpha_dro = CVaR_alpha(P_hat) + ceil(eps * 1e6 / (1e6 - alpha_ppm)) <= tail_budget_us"
+        substituted = (
+            f"{cvar_99_us} + ceil({radius_us} * 1000000 / {tail_mass_ppm}) = "
+            f"{cvar_99_us} + {dro_penalty_us} = {cvar_dro_us} us "
+            f"{'<=' if admitted else '>'} budget={tail_budget_us} us (n={n})"
+        )
+
+    return {
+        "schema": "frankengit.benchmark.tail_budget_gate.v1",
+        "evaluator": "exact-integer-mirror",
+        "verdict": verdict,
+        "admitted": admitted,
+        "exit_code": 0 if admitted else 1,
+        "tail_risk_card": {
+            "schema": "frankengit.tail_risk_card.v1",
+            "mode": mode,
+            "verdict": verdict,
+            "admitted": admitted,
+            "sample_count": n,
+            "alpha_ppm": alpha_ppm,
+            "p50_us": p50_us,
+            "p95_us": p95_us,
+            "p99_us": p99_us,
+            "max_observed_us": max_obs_us,
+            "cvar_99_us": cvar_99_us,
+            "wasserstein_radius_us": radius_us,
+            "dro_penalty_us": dro_penalty_us,
+            "cvar_dro_us": cvar_dro_us,
+            "gated_metric_us": gated_metric_us,
+            "tail_budget_us": tail_budget_us,
+            "fallback_reason": fallback_reason,
+            "equation": equation,
+            "substituted": substituted,
+        },
+    }
+
+
+def compute_cvar_dro_tail_gates(
+    row_reports: list[dict[str, Any]],
+    *,
+    tail_gate_mode: str = "cvar-dro",
+    fgit_benchmark_bin: Path | None = None,
+    git_sha: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate every latency row (`unit == 'ms'`) under exact integer `CVaR_0.99`
+    + posterior-centered 1-Wasserstein DRO (`frankengit-7mfqd`), invoking the
+    compiled `fgit-benchmark tail-budget-gate` binary when supplied and falling
+    back to its bit-exact integer mirror otherwise."""
+    bench_bin: Path | None = None
+    if fgit_benchmark_bin is not None:
+        candidate = Path(fgit_benchmark_bin)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            bench_bin = candidate.resolve()
+
+    gates: dict[str, dict[str, Any]] = {}
+    for rec in row_reports:
+        budget_us = _extract_tail_budget_us(rec)
+        if budget_us is None:
+            continue
+        row_id = rec["id"]
+        combined = list(rec.get("raw_samples_a1") or []) + list(rec.get("raw_samples_a2") or [])
+        if not combined:
+            continue
+        samples_us = [_to_exact_positive_int_units(x, "ms") for x in combined]
+        obj_fmt = rec.get("object_format", "sha1")
+        if obj_fmt not in ("sha1", "sha256"):
+            obj_fmt = "sha1"
+
+        if bench_bin is not None:
+            expected_len = 64 if obj_fmt == "sha256" else 40
+            raw_sha = (git_sha or "").lower()
+            valid_sha = (
+                raw_sha
+                if len(raw_sha) == expected_len and all(c in "0123456789abcdef" for c in raw_sha)
+                else ("0" * expected_len)
+            )
+            with tempfile.TemporaryDirectory(prefix="fgit-tail-gate-") as tmp:
+                tmp_path = Path(tmp)
+                samples_file = tmp_path / f"{row_id}.samples"
+                out_path = tmp_path / f"{row_id}.json"
+                samples_file.write_text(
+                    "".join(f"{s}\n" for s in samples_us),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        str(bench_bin),
+                        "tail-budget-gate",
+                        "--samples-file",
+                        str(samples_file),
+                        "--tail-budget-us",
+                        str(budget_us),
+                        "--tail-gate",
+                        tail_gate_mode,
+                        "--out",
+                        str(out_path),
+                        "--population",
+                        f"perf_{row_id.lower().replace('-', '_')}",
+                        "--selection",
+                        "aa_combined_latency",
+                        "--evidence-id",
+                        f"ev-tail-{row_id.lower()}",
+                        "--trace-id",
+                        f"trace-tail-{row_id.lower()}",
+                        "--git-sha",
+                        valid_sha,
+                        "--object-format",
+                        obj_fmt,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode in (0, 1) and out_path.is_file():
+                    payload = json.loads(out_path.read_text(encoding="utf-8"))
+                    payload["evaluator"] = "fgit-benchmark-binary"
+                    gates[row_id] = payload
+                    continue
+
+        gates[row_id] = _exact_integer_cvar_dro_eval(
+            samples_us,
+            budget_us,
+            mode=tail_gate_mode,
+        )
     return gates
 
 

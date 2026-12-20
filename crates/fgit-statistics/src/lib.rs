@@ -142,6 +142,7 @@ pub mod fallback;
 pub mod lyapunov;
 pub mod off_policy;
 pub mod regime;
+pub mod tail_budget;
 
 pub use authority::{
     AdmissibleShape, AdvisoryDecision, DecisionRefusal, EffectClass, ForbiddenTarget,
@@ -182,3 +183,10 @@ pub use off_policy::{
     OpeRefusal,
 };
 pub use regime::{AssumptionFailure, Cusum, CusumConfig, Scaled, Shift};
+pub use tail_budget::{
+    DEFAULT_CVAR_ALPHA_PPM, DEFAULT_MAX_CALIBRATION_ERROR_PPM, DEFAULT_MIN_TAIL_SAMPLES,
+    DEFAULT_PRIOR_RADIUS_US, DEFAULT_PRIOR_STRENGTH, PosteriorRadiusSpec, TAIL_PPM_SCALE,
+    TailBudgetConfig, TailBudgetEvaluation, TailBudgetRefusal, TailBudgetVerdict,
+    TailEvidenceIdentity, TailFallbackReason, TailGateMode, TailRiskCard, evaluate_tail_budget,
+    exact_cvar_us, sorted_percentile_us, wasserstein_dro_penalty_us,
+};

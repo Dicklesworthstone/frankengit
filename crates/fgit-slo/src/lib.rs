@@ -38,6 +38,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use fgit_node::OneNode;
+use fgit_statistics::tail_budget::{
+    PosteriorRadiusSpec, TailBudgetConfig, TailBudgetEvaluation, TailBudgetRefusal,
+    TailEvidenceIdentity, evaluate_tail_budget,
+};
+use fgit_types::AsciiSlug;
 use fgit_types::cell::{CellState, ReadLabel, StalenessBound, StalenessObservation};
 use fgit_wire::WireLimits;
 use fgit_wire::visibility::RefVisibility;
@@ -270,6 +275,38 @@ pub fn ops_per_second(served: u64, elapsed_ns: u128) -> u64 {
     }
     let rate = u128::from(served).saturating_mul(1_000_000_000) / elapsed_ns;
     u64::try_from(rate).unwrap_or(u64::MAX)
+}
+
+/// Evaluates the integer-only `CVaR_α` + Posterior-Centered 1-Wasserstein DRO
+/// tail-budget gate (`frankengit-7mfqd`) over arrival-ordered nanosecond SLO
+/// samples without mutating the caller's arrival order.
+///
+/// Nanosecond observations are conservatively rounded up to integer
+/// microseconds (`ceil(ns / 1000)`) so sub-microsecond work never understates
+/// tail latency.
+///
+/// # Errors
+///
+/// Returns typed [`TailBudgetRefusal`] if configuration or samples are invalid.
+pub fn evaluate_slo_tail_budget(
+    arrival_samples_ns: &[u128],
+    config: TailBudgetConfig,
+    radius_spec: PosteriorRadiusSpec,
+    population: AsciiSlug,
+    fingerprint_tag: impl Into<String>,
+) -> Result<TailBudgetEvaluation, TailBudgetRefusal> {
+    let mut samples_us = Vec::with_capacity(arrival_samples_ns.len());
+    for &ns in arrival_samples_ns {
+        let us = ns.saturating_add(999) / 1_000;
+        let us_u64 = u64::try_from(us).map_err(|_| TailBudgetRefusal::Overflow)?;
+        samples_us.push(us_u64);
+    }
+    let identity = TailEvidenceIdentity::new(
+        population,
+        AsciiSlug::from_static("slo-arrival-ordered-block"),
+        fingerprint_tag.into(),
+    );
+    evaluate_tail_budget(&samples_us, config, radius_spec, &identity)
 }
 
 #[cfg(test)]

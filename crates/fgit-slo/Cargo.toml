@@ -12,6 +12,7 @@ publish = false
 # work — it is L2, and L2 may not depend on L4.
 [dependencies]
 fgit-node.workspace = true
+fgit-statistics.workspace = true
 fgit-types.workspace = true
 fgit-authority.workspace = true
 fgit-wire.workspace = true

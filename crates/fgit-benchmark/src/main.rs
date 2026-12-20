@@ -134,8 +134,9 @@ fn run() -> Result<u8, BenchmarkRefusal> {
             Ok(0)
         }
         Some("e-process-gate") => run_e_process_gate(arguments),
+        Some("tail-budget-gate") => run_tail_budget_gate(arguments),
         _ => Err(BenchmarkRefusal::MissingRequiredField(
-            "command: self-test | transport-baseline | authority-baseline | delta-prototype | e-process-gate",
+            "command: self-test | transport-baseline | authority-baseline | delta-prototype | e-process-gate | tail-budget-gate",
         )),
     }
 }
@@ -164,6 +165,199 @@ fn default_toolchain_fingerprint() -> String {
         std::env::consts::ARCH,
         std::env::consts::OS
     )
+}
+
+fn run_tail_budget_gate(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<u8, BenchmarkRefusal> {
+    use fgit_benchmark::tail_budget_gate::{TailGateMetadata, evaluate_benchmark_tail_gate};
+    use fgit_statistics::tail_budget::{PosteriorRadiusSpec, TailBudgetConfig, TailGateMode};
+
+    const MAX_SAMPLES_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_SAMPLES_COUNT: usize = 200_000;
+
+    let mut samples_file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut tail_budget_us: Option<u64> = None;
+    let mut alpha_ppm: u32 = fgit_statistics::tail_budget::DEFAULT_CVAR_ALPHA_PPM;
+    let mut min_samples: usize = fgit_statistics::tail_budget::DEFAULT_MIN_TAIL_SAMPLES;
+    let mut mode = TailGateMode::CvarDro;
+    let mut fixed_radius_us: Option<u64> = None;
+    let mut empirical_cal_us: u64 = 0;
+    let mut cal_error_ppm: u32 = 0;
+    let mut population = "tail-budget".to_owned();
+    let mut selection = "arrival-ordered".to_owned();
+    let mut claim_id = "CLAIM-006".to_owned();
+    let mut evidence_id = "tail-budget-gate-run".to_owned();
+    let mut trace_id = "tail-budget-gate-trace".to_owned();
+    let mut git_sha: Option<String> = None;
+    let mut object_format = "sha1".to_owned();
+    let mut toolchain = default_toolchain_fingerprint();
+
+    while let Some(flag) = arguments.next() {
+        let mut next_val = |name: &'static str| -> Result<String, BenchmarkRefusal> {
+            arguments
+                .next()
+                .ok_or(BenchmarkRefusal::MissingRequiredField(name))
+        };
+        match flag.as_str() {
+            "--samples-file" => samples_file = Some(PathBuf::from(next_val("--samples-file")?)),
+            "--out" => out_path = Some(PathBuf::from(next_val("--out")?)),
+            "--tail-budget-us" => {
+                let raw = next_val("--tail-budget-us")?;
+                tail_budget_us =
+                    Some(raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                        field: "--tail-budget-us",
+                        detail: format!("invalid u64: {raw}"),
+                    })?);
+            }
+            "--alpha-ppm" => {
+                let raw = next_val("--alpha-ppm")?;
+                alpha_ppm = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--alpha-ppm",
+                    detail: format!("invalid u32: {raw}"),
+                })?;
+            }
+            "--min-samples" => {
+                let raw = next_val("--min-samples")?;
+                min_samples = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--min-samples",
+                    detail: format!("invalid usize: {raw}"),
+                })?;
+            }
+            "--tail-gate" => {
+                let raw = next_val("--tail-gate")?;
+                mode = TailGateMode::parse(&raw).map_err(|detail| {
+                    BenchmarkRefusal::InvalidMetric {
+                        field: "--tail-gate",
+                        detail: detail.to_owned(),
+                    }
+                })?;
+            }
+            "--wasserstein-radius-us" => {
+                let raw = next_val("--wasserstein-radius-us")?;
+                fixed_radius_us =
+                    Some(raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                        field: "--wasserstein-radius-us",
+                        detail: format!("invalid u64: {raw}"),
+                    })?);
+            }
+            "--empirical-cal-us" => {
+                let raw = next_val("--empirical-cal-us")?;
+                empirical_cal_us = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--empirical-cal-us",
+                    detail: format!("invalid u64: {raw}"),
+                })?;
+            }
+            "--cal-error-ppm" => {
+                let raw = next_val("--cal-error-ppm")?;
+                cal_error_ppm = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--cal-error-ppm",
+                    detail: format!("invalid u32: {raw}"),
+                })?;
+            }
+            "--population" => population = next_val("--population")?,
+            "--selection" => selection = next_val("--selection")?,
+            "--claim-id" => claim_id = next_val("--claim-id")?,
+            "--evidence-id" => evidence_id = next_val("--evidence-id")?,
+            "--trace-id" => trace_id = next_val("--trace-id")?,
+            "--git-sha" => git_sha = Some(next_val("--git-sha")?),
+            "--object-format" => object_format = next_val("--object-format")?,
+            "--toolchain" => toolchain = next_val("--toolchain")?,
+            other => {
+                return Err(BenchmarkRefusal::InvalidMetric {
+                    field: "flag",
+                    detail: format!("unknown tail-budget-gate option: {other}"),
+                });
+            }
+        }
+    }
+
+    let samples_path =
+        samples_file.ok_or(BenchmarkRefusal::MissingRequiredField("--samples-file"))?;
+    let budget =
+        tail_budget_us.ok_or(BenchmarkRefusal::MissingRequiredField("--tail-budget-us"))?;
+    let git_sha = git_sha.ok_or(BenchmarkRefusal::MissingRequiredField("--git-sha"))?;
+
+    let meta_fs = std::fs::metadata(&samples_path).map_err(|e| BenchmarkRefusal::Io {
+        operation: "stat --samples-file",
+        detail: e.to_string(),
+    })?;
+    if meta_fs.len() > MAX_SAMPLES_FILE_BYTES {
+        return Err(BenchmarkRefusal::InvalidMetric {
+            field: "--samples-file",
+            detail: format!(
+                "samples file exceeds {} byte ceiling",
+                MAX_SAMPLES_FILE_BYTES
+            ),
+        });
+    }
+    let raw_text = std::fs::read_to_string(&samples_path).map_err(|e| BenchmarkRefusal::Io {
+        operation: "read --samples-file",
+        detail: e.to_string(),
+    })?;
+    let mut samples_us = Vec::new();
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if samples_us.len() >= MAX_SAMPLES_COUNT {
+            return Err(BenchmarkRefusal::InvalidMetric {
+                field: "--samples-file",
+                detail: format!("samples count exceeds {} ceiling", MAX_SAMPLES_COUNT),
+            });
+        }
+        let val: u64 = trimmed
+            .parse()
+            .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                field: "--samples-file",
+                detail: format!("invalid u64 microsecond sample: {trimmed}"),
+            })?;
+        samples_us.push(val);
+    }
+
+    let mut config = TailBudgetConfig::new(budget);
+    config.alpha_ppm = alpha_ppm;
+    config.min_samples = min_samples;
+    config.mode = mode;
+
+    let radius_spec = if let Some(eps) = fixed_radius_us {
+        PosteriorRadiusSpec {
+            prior_radius_us: 0,
+            prior_strength: 1,
+            empirical_calibration_error_us: eps,
+            calibration_error_ppm: cal_error_ppm,
+        }
+    } else {
+        PosteriorRadiusSpec {
+            empirical_calibration_error_us: empirical_cal_us,
+            calibration_error_ppm: cal_error_ppm,
+            ..PosteriorRadiusSpec::default()
+        }
+    };
+
+    let meta = TailGateMetadata {
+        population,
+        selection,
+        claim_id,
+        evidence_id,
+        trace_id,
+        git_sha,
+        object_format,
+        toolchain_fingerprint: toolchain,
+    };
+
+    let receipt = evaluate_benchmark_tail_gate(&samples_us, config, radius_spec, &meta)?;
+    let rendered = format!("{}\n", receipt.to_json());
+    if let Some(out_file) = out_path {
+        std::fs::write(&out_file, rendered.as_bytes()).map_err(|e| BenchmarkRefusal::Io {
+            operation: "write tail-budget-gate JSON report",
+            detail: e.to_string(),
+        })?;
+    }
+    print!("{rendered}");
+    Ok(receipt.exit_code())
 }
 
 fn run_e_process_gate(mut arguments: impl Iterator<Item = String>) -> Result<u8, BenchmarkRefusal> {
