@@ -52,7 +52,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--combiner-window-mode adaptive|static] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
@@ -646,6 +646,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--eviction-policy"
                     | "--object-decode-cache-kib"
                     | "--budget-controller"
+                    | "--combiner-window-mode"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
@@ -1062,6 +1063,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     if let Some(value) = flags.get("--budget-controller") {
         config = config.with_budget_controller_mode(
             fgit_node::BudgetControllerMode::parse(value).map_err(str::to_owned)?,
+        );
+    }
+    if let Some(value) = flags.get("--combiner-window-mode") {
+        config = config.with_combiner_window_mode(
+            fgit_node::CombinerWindowMode::parse(value).map_err(str::to_owned)?,
         );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {

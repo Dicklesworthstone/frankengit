@@ -191,6 +191,8 @@ use fgit_admission::{
 pub use fgit_pack::full_bundle::fetch::BundleRefMapping;
 #[path = "smart_http/receive_session/bounded_intake.rs"]
 mod bounded_receive_intake;
+mod adaptive_combiner;
+pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
 mod capsule_history;
 mod closure_selection;
 mod evidence_staging;
@@ -9709,6 +9711,12 @@ pub struct NodeConfig {
     /// Shared Lyapunov + Mondrian conformal governance state inherited by all
     /// service children opened from this config (`frankengit-3a9ci`).
     lyapunov_governance: Arc<joint_budget::SharedLyapunovGovernance>,
+    /// Selectable FlatCombiner adaptive window mode (`adaptive` default vs
+    /// `static` instant rollback, `frankengit-x3lm`).
+    combiner_window_mode: adaptive_combiner::CombinerWindowMode,
+    /// Shared Mondrian CRC + Ramdas e-process + CUSUM + `fgit-witness`
+    /// adaptive combiner coordinator inherited by service children (`frankengit-x3lm`).
+    adaptive_combiner: Arc<adaptive_combiner::SharedAdaptiveCombiner>,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -9816,6 +9824,11 @@ impl NodeConfig {
             lyapunov_governance: Arc::new(joint_budget::SharedLyapunovGovernance::new(
                 joint_budget::BudgetControllerMode::Lyapunov,
             )),
+            combiner_window_mode: adaptive_combiner::CombinerWindowMode::Adaptive,
+            adaptive_combiner: Arc::new(adaptive_combiner::SharedAdaptiveCombiner::new(
+                adaptive_combiner::CombinerWindowMode::Adaptive,
+                GitHashAlgorithm::Sha1,
+            )),
         }
     }
 
@@ -9899,6 +9912,38 @@ impl NodeConfig {
     #[must_use]
     pub const fn budget_controller_mode(&self) -> joint_budget::BudgetControllerMode {
         self.budget_controller_mode
+    }
+
+    /// Selects the FlatCombiner adaptive microbatch window mode (`adaptive`
+    /// default or `static` instant rollback comparator, `frankengit-x3lm`).
+    #[must_use]
+    pub fn with_combiner_window_mode(
+        mut self,
+        mode: adaptive_combiner::CombinerWindowMode,
+    ) -> Self {
+        self.combiner_window_mode = mode;
+        self.adaptive_combiner = Arc::new(adaptive_combiner::SharedAdaptiveCombiner::new(
+            mode,
+            self.object_format.unwrap_or(GitHashAlgorithm::Sha1),
+        ));
+        self
+    }
+
+    /// Attaches an explicit pre-configured [`SharedAdaptiveCombiner`] to this
+    /// node configuration and all reopened service children (`frankengit-x3lm`).
+    #[must_use]
+    pub fn with_shared_adaptive_combiner(
+        mut self,
+        combiner: Arc<adaptive_combiner::SharedAdaptiveCombiner>,
+    ) -> Self {
+        self.adaptive_combiner = combiner;
+        self
+    }
+
+    /// Returns the configured FlatCombiner adaptive window mode.
+    #[must_use]
+    pub const fn combiner_window_mode(&self) -> adaptive_combiner::CombinerWindowMode {
+        self.combiner_window_mode
     }
 
     /// Selects the native Git object identity domain.
@@ -11199,6 +11244,9 @@ pub struct OneNode {
     /// Shared joint foreground/repair/checkpoint/outbox budget controller
     /// (`frankengit-6cyf`).
     pub(crate) joint_budget: joint_budget::NodeJointBudget,
+    /// Shared Mondrian CRC + Ramdas e-process + CUSUM + `fgit-witness`
+    /// microbatch window controller (`frankengit-x3lm`).
+    pub(crate) adaptive_combiner: Arc<adaptive_combiner::SharedAdaptiveCombiner>,
     runtime: NodeRuntime,
     workspaces: treefs_workspace::NodeWorkspaceSessions,
     atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
@@ -11672,6 +11720,7 @@ impl OneNode {
             &config.joint_budget_profile,
             Arc::clone(&config.lyapunov_governance),
         );
+        let adaptive_combiner = Arc::clone(&config.adaptive_combiner);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),
@@ -11717,6 +11766,7 @@ impl OneNode {
             workflow_control: workflow_watch::WorkflowWatchControl::default(),
             push_quota: PushQuota::default(),
             joint_budget,
+            adaptive_combiner,
         })
     }
 
@@ -11736,6 +11786,20 @@ impl OneNode {
     #[must_use]
     pub fn upload_visibility_cache_stats(&self) -> (u64, u64) {
         self.service_config.upload_visibility_cache.stats()
+    }
+
+    /// Accesses this node's shared Mondrian CRC + Ramdas e-process + CUSUM +
+    /// `fgit-witness` adaptive microbatch coordinator (`frankengit-x3lm`).
+    #[must_use]
+    pub fn adaptive_combiner(&self) -> &Arc<adaptive_combiner::SharedAdaptiveCombiner> {
+        &self.adaptive_combiner
+    }
+
+    /// Returns the deterministic derived telemetry JSON snapshot of the
+    /// adaptive combiner controller (`frankengit-x3lm`).
+    #[must_use]
+    pub fn adaptive_combiner_snapshot_json(&self) -> String {
+        self.adaptive_combiner.snapshot_json()
     }
 
     /// Observes detailed counters for this service's shared visible upload-pack
@@ -16212,7 +16276,9 @@ mod tests {
     mod agent_revocation_genesis;
     pub mod authority_read_fault;
     mod canonical_genesis;
-    mod capsule_history;
+    mod adaptive_combiner;
+pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
+mod capsule_history;
     mod closure_selection;
     mod evidence_staging;
     mod fabric_read_budget;

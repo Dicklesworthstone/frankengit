@@ -34,6 +34,7 @@
 //! It does not replace the reference folder's evaluation rules or narrow any
 //! admission policy, authorization, namespace or object-closure checks.
 
+pub mod adaptive_window;
 pub mod combiner;
 pub mod derivation_receipt;
 pub mod lanes;

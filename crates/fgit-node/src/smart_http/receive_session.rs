@@ -120,6 +120,18 @@ impl OneNode {
                 })
             }
         };
+        let combiner_guard = match self.adaptive_combiner.try_enter() {
+            Ok(guard) => guard,
+            Err(shed) => {
+                self.adaptive_combiner.flush_telemetry(&self.storage_root);
+                return Err(NodeReceiveTransportRefusal::QuotaContained {
+                    code: "combiner_overload_shed",
+                    expires_secs: (shed.retry_after_ms / 1_000).max(1),
+                }
+                .into());
+            }
+        };
+        let combiner_started = std::time::Instant::now();
         let joint_permit = if matches!(
             checkpoint_pack_context(request.authority()),
             PackContextCheckpoint::Live
@@ -157,6 +169,41 @@ impl OneNode {
                 Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
             }
         }
+        let elapsed_us = u64::try_from(combiner_started.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let batch_size = u32::try_from(validated.request().commands.len().max(1)).unwrap_or(u32::MAX);
+        let payload_bytes: u64 = validated
+            .request()
+            .commands
+            .iter()
+            .map(|c| u64::try_from(c.ref_name.len().saturating_add(64)).unwrap_or(64))
+            .sum();
+        let entered_depth = combiner_guard.entered_depth();
+        drop(combiner_guard);
+        let head_sha_hex = match &result {
+            Ok(adm) => validated
+                .request()
+                .commands
+                .iter()
+                .zip(adm.commands.iter())
+                .rev()
+                .find_map(|(cmd, outcome)| match &outcome.terminal.outcome {
+                    fgit_types::DecisionOutcome::Committed { .. } => Some(cmd.new.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let _ = self.adaptive_combiner.record_commit(
+            &self.storage_root,
+            self.object_format,
+            payload_bytes,
+            batch_size,
+            entered_depth,
+            elapsed_us,
+            head_sha_hex,
+        );
         let result = result?;
         if result.commands.iter().any(|command| {
             matches!(

@@ -289,6 +289,19 @@ impl FlatCombiner {
         self.bounds
     }
 
+    /// Cuts and orders a sealed lane using the active [`BatchBounds`] selected
+    /// by an [`crate::adaptive_window::AdaptiveCombinerController`].
+    ///
+    /// Adaptive bounds tune physical batch grouping only; canonical `TxId`
+    /// ordering, conflict edges, and authority CAS remain strictly invariant.
+    pub fn combine_adaptive(
+        lane: CombiningLane,
+        logical_now_tick: u64,
+        controller: &crate::adaptive_window::AdaptiveCombinerController,
+    ) -> Result<Combination, CombineFailure> {
+        Self::new(controller.select_batch_bounds()).combine(lane, logical_now_tick)
+    }
+
     /// Cuts and orders a sealed lane using only its stable capsule fields.
     ///
     /// The result retains every preparation slot: selected entries are owned by
