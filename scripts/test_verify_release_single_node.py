@@ -306,7 +306,8 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
     def test_retained_real_receipt_detects_corruption_and_stale_candidate(self):
         from single_node_campaign import CampaignError, validate_receipt
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # Match the driver's canonical repo_root even under a symlinked TMPDIR.
+            root = Path(tmp).resolve()
             paths = build_fixture_workspace(root)
             candidate = root / "fg"
             candidate.write_text("#!/bin/sh\nexit 17\n")
@@ -318,12 +319,23 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             receipt = Path(rec["campaign"]["receipt"])
             self.assertEqual(rec["campaign"]["receipt_sha256"], sha256_file(receipt))
             manifest = parse_manifest(paths["manifest"])
+            self.assertEqual(validate_receipt(receipt, root, manifest, "single-node"),
+                             rec["campaign"]["receipt_sha256"])
             original = [json.loads(line) for line in receipt.read_text().splitlines()]
             planted = receipt.with_name("corrupt.ndjson")
             self.assertEqual(original[-1]["manifest_optional"], ["suites-alpha-optional_note"])
             self.assertIn("suites-alpha-optional_note", original[-1]["filtered"])
-            for defect in ("selected", "started", "passed", "manifest_required",
-                           "duplicate", "omitted", "script", "log", "zero"):
+            for defect, cause in (
+                ("selected", "receipt_selected"),
+                ("started", "receipt_started"),
+                ("passed", "receipt_passed"),
+                ("manifest_required", "receipt_manifest_required"),
+                ("duplicate", "receipt_terminal"),
+                ("omitted", "receipt_terminal"),
+                ("script", "receipt_scripts"),
+                ("log", "child_log_digest"),
+                ("zero", "receipt_passed"),
+            ):
                 rows = json.loads(json.dumps(original))
                 if defect == "duplicate":
                     rows.append(rows[-1])
@@ -338,7 +350,7 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                 else:
                     rows[-1][defect][0] = "suites-alpha-optional_note"
                 planted.write_text("".join(json.dumps(r) + "\n" for r in rows))
-                with self.subTest(defect=defect), self.assertRaises(CampaignError):
+                with self.subTest(defect=defect), self.assertRaisesRegex(CampaignError, f"^{cause}$"):
                     validate_receipt(planted, root, manifest, "single-node")
             suite = paths["suite_a"]
             suite.write_text(suite.read_text().replace("fge_phase assert",
@@ -1455,12 +1467,14 @@ fge_phase teardown
         # 4. Partial-receipt summarizer refuses to credit an 'ok' suite with a corrupted child log,
         #    and validate_receipt refuses a swapped child log script path even in diagnostic mode.
         with tempfile.TemporaryDirectory(prefix="fg-d8bn-child-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             paths = build_fixture_workspace(root)
             ok_rec = self.diagnostic(root, code=0)
             receipt = Path(ok_rec["campaign"]["receipt"])
             manifest = parse_manifest(paths["manifest"])
             bindings = parse_suite_bindings(paths["bindings"])
+            self.assertEqual(validate_receipt(receipt, root, manifest, "single-node", bindings=bindings),
+                             ok_rec["campaign"]["receipt_sha256"])
 
             # Corrupt suite_a child log -> _summarize_partial_scripts must drop suite_a from passed_ok.
             log_a = receipt.parent / "scripts" / "suites-alpha-check_a" / "attempt-1" / "e2e.ndjson"
