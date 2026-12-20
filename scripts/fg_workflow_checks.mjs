@@ -6,7 +6,7 @@ import { dirname } from 'node:path';
 import { absolute, directory, readPrivate } from './operator/workflow_watch_io.mjs';
 import { configuration, once, serve, status, recover } from './operator/workflow_check_publish.mjs';
 import { nativeController } from './operator/workflow_supervisor.mjs';
-import { ANCESTOR_SOURCE_POLICY } from './operator/workflow_check_protocol.mjs';
+import { ANCESTOR_SOURCE_POLICY, digest } from './operator/workflow_check_protocol.mjs';
 
 const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|status|recover>
   --watch-config <absolute-private-watcher-config> --state <absolute-private-empty-directory>
@@ -15,7 +15,9 @@ const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|sta
   [--reconcile-completed] (once only)
   [--allow-ancestor] (standalone selection only)
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
+  [--watch-id <saved-watch-id>] (status only)
   --endpoint <https-repository-url> --token-file <absolute-private-token> (recover)
+  [--request-sha256 <saved-start-digest>] (recover only)
   --supervisor-config <absolute-private-config> --lane <bound-name> --trusted-local
     (once/resume/status/recover only, replaces --watch-config, --state and --principal-id)
   [--ca-file <absolute-private-PEM>] (recover; TLS verification stays enabled)
@@ -30,6 +32,9 @@ admission. The default requires the exact current branch tip. Explicit
 reachable from the same branch. Use the original selection on resume and recover.
 Resume reuses saved requests and NEVER runs a workflow. Uncertain publication
 stops automatic work; use resume explicitly with the original principal.
+Status --watch-id adds offline job details for one saved run. Use its
+request_sha256 with recover --request-sha256 to query only that started job.
+Both commands keep all saved runs in the summary and exit status.
 Recover uses only the original saved keys and the remote outcome API. It needs
 no fg executable, local node, source checkout or workflow files, and sends no
 publication. The current token must identify the original publisher principal
@@ -66,24 +71,31 @@ function options(args) {
   const publisherFlags = ['--watch-config', '--state', '--principal-id'];
   const supervisorFlags = ['--supervisor-config', '--lane'];
   const switches = ['--trusted-local', '--reconcile-completed', '--allow-ancestor'];
+  const recoveryFlags = ['--endpoint', '--token-file', '--ca-file', '--request-sha256', '--max-lookups', '--timeout-ms', '--request-timeout-ms'];
+  const supported = new Set([...publisherFlags, ...supervisorFlags, ...switches, ...recoveryFlags,
+    '--watch-id', '--max-publications', '--poll-millis', '--max-polls']);
   for (let index = 1; index < args.length;) {
     const flag = args[index++];
-    if (![...publisherFlags, ...supervisorFlags, ...switches, '--max-publications', '--poll-millis', '--max-polls', '--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'].includes(flag) || fields.has(flag)) throw new Error(USAGE);
+    if (!supported.has(flag) || fields.has(flag)) throw new Error(USAGE);
     const value = switches.includes(flag) ? true : args[index++];
     if (value === undefined || value === '' || (typeof value === 'string' && value.startsWith('--'))) throw new Error(USAGE);
     fields.set(flag, value);
   }
   if (!fields.has('--trusted-local')) throw new Error(USAGE);
+  if (fields.has('--watch-id')) {
+    if (args[0] !== 'status') throw new Error(USAGE);
+    digest(fields.get('--watch-id'));
+  }
   if (fields.has('--reconcile-completed') && args[0] !== 'once') throw new Error(USAGE);
   if (supervisorFlags.some(flag => fields.has(flag))) {
     if (!['once', 'resume', 'status', 'recover'].includes(args[0]) || !supervisorFlags.every(flag => fields.has(flag)) ||
         publisherFlags.some(flag => fields.has(flag)) || fields.has('--allow-ancestor')) throw new Error(USAGE);
   } else if (!publisherFlags.every(flag => fields.has(flag))) throw new Error(USAGE);
   if (args[0] !== 'serve' && (fields.has('--poll-millis') || fields.has('--max-polls')) || args[0] === 'status' && fields.has('--max-publications')) throw new Error(USAGE);
-  const recoveryFlags = ['--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'];
   if (args[0] === 'recover' ? !fields.has('--endpoint') || !fields.has('--token-file') || fields.has('--max-publications')
     : recoveryFlags.some(flag => fields.has(flag))) throw new Error(USAGE);
   const loop = {};
+  if (fields.has('--request-sha256')) loop.requestSha256 = digest(fields.get('--request-sha256'));
   for (const [flag, name, min, max] of [['--poll-millis', 'pollMs', 100, 60000], ['--max-polls', 'maxPolls', 1, 1000000], ['--max-publications', 'maxPublications', 1, 128],
     ['--max-lookups', 'maxLookups', 1, 128], ['--timeout-ms', 'timeoutMs', 1, 660000], ['--request-timeout-ms', 'requestTimeoutMs', 1, 300000]]) {
     if (!fields.has(flag)) continue;
@@ -120,7 +132,9 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
         const path = absolute(fields.get('--ca-file')); await directory(dirname(path)); ca = await readPrivate(path, 128 * 1024);
       }
     }
-    result = await (operation === 'recover' ? recover(config, fields.get('--endpoint'), token, { ...request, ca }) : operation === 'status' ? status(config) : operation === 'serve' ? serve(config, request)
+    result = await (operation === 'recover' ? recover(config, fields.get('--endpoint'), token, { ...request, ca })
+      : operation === 'status' ? status(config, () => stop.signal.throwIfAborted(), fields.get('--watch-id'))
+      : operation === 'serve' ? serve(config, request)
       : once(config, { ...request, resume: operation === 'resume', reconcileCompleted: fields.has('--reconcile-completed') }));
     await write(stdout, result);
     const view = result.last ?? result;

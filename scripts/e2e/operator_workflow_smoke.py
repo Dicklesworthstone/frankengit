@@ -635,11 +635,39 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
                     and not list(pub_state.glob("observed-*.json")),
                     "outcomes denial invented a terminal observation")
             grants("outcomes-read")
+            # Use only the public status selector to reach a later lost reply.
+            inspect = ["status", "--supervisor-config", str(selection), "--lane", "selected",
+                       "--trusted-local", "--watch-id", plan["watch_id"]]
+            detail = node_rows(c, check_cli, inspect, 3)[-1]["selected_run"]
+            chosen = detail["jobs"][1]
+            name = plan["jobs"][1]["job"]
+            require(chosen["job"] == name and chosen["publication"] == "unknown"
+                    and chosen["planned_conclusion"] == checks[name]["conclusion"]
+                    and chosen["request_sha256"] == expected_outcomes[name]["request_sha256"],
+                    "offline job selection changed the original request")
+            selected_lookup = [*recovery, "--request-sha256", chosen["request_sha256"]]
+            event, partial = node_rows(c, check_cli, selected_lookup, 3)
+            require(event["job"] == name and event["tx_id"] == expected_outcomes[name]["tx_id"]
+                    and partial["lookups"] == 1 and partial["runs"][0]["unknown"] == 2
+                    and partial["remote_read_only"] and not partial["request_reexecuted"],
+                    "single-request recovery settled the wrong publication or hid outstanding work")
+            later = node_rows(c, check_cli, inspect, 3)[-1]["selected_run"]["jobs"]
+            require([row["publication"] for row in later] == ["unknown", "committed", "unknown"]
+                    and later[1]["check_id"] is None and later[1]["decision_source"] == "original_key_outcome"
+                    and later[1]["decision_sequence"] == expected_outcomes[name]["decision_sequence"]
+                    and node_rows(c, check_cli, selected_lookup, 3)[-1]["lookups"] == 0,
+                    "selected outcome was not retained exactly across restart")
+            # Withhold the new receipt too, then exercise the original full recovery.
+            single, = pub_state.glob("observed-*.json")
+            single.rename(saved / single.name)
             *observations, recovered = node_rows(c, check_cli, recovery)
             require(recovered["remote_read_only"] is True and recovered["request_reexecuted"] is False
                     and recovered["lookups"] == 3 and recovered["runs"][0]["committed"] == 3
                     and len(observations) == 3 and {row["job"] for row in observations} == set(expected_outcomes),
                     "original-key outcome recovery lost terminal identity or resubmitted")
+            require(single.read_bytes() == (saved / single.name).read_bytes(),
+                    "selected and full recovery retained different original outcomes")
+            c.facts[f"{fmt}_targeted_original_request_recovery"] = True
             for observation in observations:
                 expected = expected_outcomes[observation["job"]]
                 require(observation["type"] == "workflow_check_outcome_observed"

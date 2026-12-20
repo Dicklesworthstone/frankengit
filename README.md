@@ -607,6 +607,28 @@ candidate custody across restarts and refuses configuration changes or observed
 PR branches that overlap its operator-exclusive CI namespace. Fixed-PR and queue
 profiles remain available for explicit selection and queue landing.
 
+### Recover one workflow check after a lost reply
+
+The trusted-local JavaScript publisher saves each request before it hands the
+job to native admission. If the node commits a check and the publisher loses
+the reply, rerunning the workflow could repeat its side effects. You can
+inspect the saved jobs offline, even with the original node stopped.
+
+1. Run `node scripts/fg_workflow_checks.mjs status --supervisor-config "$CONFIG" --lane main --trusted-local`
+   and copy the relevant `runs[].id`. Repeat with `--watch-id "$WATCH_ID"`.
+2. In `selected_run.jobs`, match the source commit, graph, attempt and job.
+   A `committed` publication can record a failing test. An `unsent` job has
+   no start record. For an `unknown` publication, copy its `request_sha256`.
+3. Use [single-request recovery](docs/WORKFLOW_CHECK_OUTCOME_RECOVERY.md#recover-one-saved-job)
+   to look up just that decision using the original publisher's credentials.
+   The lookup leaves other jobs alone, even if an earlier job is still undecided.
+
+The digest selects a validated local start record. The client gets the original
+key from the saved plan and queries the node without running a job or sending a
+publication. The summary still counts every saved run, so exit 3 can mean that
+the selected job settled while another remains outstanding. Consult the current
+PR checks for merge readiness.
+
 ### Reuse verified packs in bundle exports
 
 Streaming full and incremental bundle exports accept `--reuse-verified-packs`

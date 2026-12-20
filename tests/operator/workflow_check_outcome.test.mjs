@@ -186,6 +186,111 @@ test('bounded multi-job recovery preserves all original keys across independent 
   const second = await recover(f.config, server.address, token); assert.equal(second.lookups, 2); assert.equal(second.runs[0].committed, 3);
   assert.deepEqual(server.calls.map(call => call.headers['idempotency-key']), f.jobs.map(job => job.key));
 });
+test('a bound operator can inspect and resolve a later job when the first lookup stays undecided', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha256', 3), supervisor = await supervisorFixture(f);
+  await supervisor.bind();
+  const server = await peer(t, f, ({ job }) => outcome(f, job, job === f.jobs[0] ? 'undecided' : 'refused'));
+  const args = [...supervisor.args(server.address), '--max-lookups', '1'];
+  const inspect = ['status', '--supervisor-config', supervisor.path, '--lane', 'selected', '--trusted-local', '--watch-id', f.id];
+  const pending = async argv => {
+    const result = await child(t, argv).done;
+    assert.equal(result.code, 3, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.ok(![token, f.root, ...f.jobs.map(job => job.key)].some(secret => result.stdout.includes(secret)));
+    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  };
+  // Two bounded sweeps still leave the later jobs untouched.
+  for (let i = 0; i < 2; i++) {
+    const [event, report] = await pending(args);
+    assert.equal(event.state, 'undecided'); assert.equal(report.lookups, 1); assert.equal(report.runs[0].unknown, 3);
+  }
+  const [before] = await pending(inspect);
+  assert.equal(before.selected_run.id, f.id);
+  assert.equal(before.selected_run.object_format, 'sha256');
+  assert.equal(before.selected_run.jobs[0].tx_id, outcome(f).transaction.tx_id);
+  assert.equal(before.selected_run.jobs[1].tx_id, null);
+  const selector = sha256(encode(f.jobs[1]));
+  assert.equal(before.selected_run.jobs[1].request_sha256, selector);
+  const target = [...args, '--request-sha256', selector];
+  const [event, partial] = await pending(target);
+  assert.equal(event.job, f.jobs[1].job); assert.equal(event.state, 'refused');
+  assert.equal(partial.lookups, 1); assert.equal(partial.limit_reached, false);
+  assert.equal(partial.selected_request_sha256, selector);
+  assert.equal(partial.runs[0].unknown, 2);
+  const [after] = await pending(inspect);
+  assert.deepEqual(after.selected_run.jobs.map(job => job.publication), ['unknown', 'refused', 'unknown']);
+  const job = after.selected_run.jobs[1];
+  assert.equal(job.decision_source, 'original_key_outcome'); assert.equal(job.check_id, null);
+  assert.equal(job.decision_sequence, '18446744073709551615'); assert.equal(job.refusal_code, 'EvidenceStale');
+  assert.equal(job.planned_conclusion, 'action_required');
+  const [repeat] = await pending(target);
+  assert.equal(repeat.lookups, 0);
+  assert.deepEqual(server.calls.map(call => call.job), [f.jobs[0], f.jobs[0], f.jobs[1]]);
+});
+
+test('offline detail keeps unsent, unknown and published failure distinct without changing compact status', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', 3);
+  await rm(f.path('started', 2));
+  const job = f.jobs[0];
+  job.conclusion = 'failure';
+  job.key = jobKey(f.plan.binding_sha256, f.id, job);
+  await save(f.planPath, f.plan);
+  await save(f.path('started'), { schema: 'frankengit-workflow-check-start-v1', request_sha256: sha256(encode(job)) });
+  const receipt = nativeTerminal(f);
+  await save(f.path('terminal'), receipt);
+  const compact = await status(f.config);
+  assert.ok(!Object.hasOwn(compact, 'selected_run'));
+  const result = await child(t, argumentsFor(f, null, 'status', ['--watch-id', f.id])).done;
+  assert.equal(result.code, 3, result.stderr);
+  const { selected_run: detail, ...summary } = JSON.parse(result.stdout);
+  assert.deepEqual(summary, compact);
+  assert.deepEqual(detail.jobs.map(row => row.publication), ['committed', 'unknown', 'unsent']);
+  assert.equal(detail.object_format, 'sha1');
+  assert.equal(detail.jobs[0].planned_conclusion, 'failure');
+  assert.equal(detail.jobs[0].check_id, receipt.check_id);
+  assert.equal(detail.jobs[0].decision_source, 'native_publication');
+  assert.equal(detail.jobs[0].source_commit, job.source_commit);
+  assert.equal(detail.jobs[1].decision_source, null);
+  assert.equal(detail.jobs[2].decision_sequence, null);
+});
+
+test('invalid selectors cannot bind an endpoint, broaden recovery, or launch publication', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', 2), server = await peer(t, f);
+  await rm(f.path('started', 1));
+  const before = (await readdir(f.config.state_directory)).sort();
+  const target = ['--request-sha256', sha256(encode(f.jobs[0]))], view = ['--watch-id', f.id];
+  for (const requestSha256 of [undefined, null, '', false, 'A'.repeat(64)]) {
+    await assert.rejects(recover(f.config, server.address, token, { requestSha256 }), /Invalid SHA-256/);
+  }
+  for (const [operation, extra] of [
+    ['recover', ['--request-sha256', '0'.repeat(64)]], ['recover', ['--request-sha256', sha256(encode(f.jobs[1]))]],
+    ['recover', ['--request-sha256', f.jobs[0].key]], ['recover', [...target, ...target]], ['recover', view],
+    ['status', target], ['status', ['--watch-id', '0'.repeat(64)]], ['status', [...view, ...view]],
+    ['status', ['--watch-id', '../plan']], ['resume', target], ['once', view], ['serve', target],
+  ]) {
+    const result = await child(t, argumentsFor(f, server.address, operation, extra)).done;
+    assert.equal(result.code, 2, result.stderr); assert.equal(result.stdout, '');
+  }
+  assert.deepEqual((await readdir(f.config.state_directory)).sort(), before);
+  assert.equal(server.calls.length, 0);
+});
+test('a selected receipt survives cancellation and cannot bypass a damaged sibling start', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', 2), server = await peer(t, f);
+  const requestSha256 = sha256(encode(f.jobs[1])), stop = new AbortController();
+  const result = await recover(f.config, server.address, token, {
+    requestSha256, signal: stop.signal, onObservation: () => stop.abort(),
+  });
+  assert.equal(result.stopped, true); assert.equal(result.runs[0].unknown, 1);
+  assert.equal(result.recovered_terminals, 1); assert.equal(server.calls[0].job, f.jobs[1]);
+  const receipt = await readFile(f.path('observed', 1));
+  const repeat = await recover(f.config, server.address, token, { requestSha256 });
+  assert.equal(repeat.lookups, 0); assert.deepEqual(await readFile(f.path('observed', 1)), receipt);
+  await save(f.path('started'), await json(f.path('started', 1)));
+  await assert.rejects(status(f.config, undefined, f.id), /start identity changed/);
+  await assert.rejects(recover(f.config, server.address, token, { requestSha256 }), /start identity changed/);
+  assert.equal(server.calls.length, 1);
+});
+
 test('a prepared but never-started job is not looked up or accidentally submitted', LINUX_WORKFLOW, async t => {
   const f = await fixture(t, 'sha1', 2), server = await peer(t, f); await rm(f.path('started', 1));
   const result = await recover(f.config, server.address, token);

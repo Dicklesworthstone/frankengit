@@ -80,6 +80,59 @@ checks. Cleartext HTTP is permitted only for numeric loopback addresses
 Redirects, ambient cookies, connection pooling, automatic retries, compressed
 responses, and mutation body/endpoint options are not supported.
 
+## Recover one saved job
+
+If an earlier request remains undecided, repeated sweeps with
+`--max-lookups 1` can keep spending their only lookup on it. To reach a
+different job directly, list the saved runs and select the full `runs[].id`
+of the relevant plan. This example uses a bound supervisor lane in Bash.
+
+```bash
+publisher=(node scripts/fg_workflow_checks.mjs)
+lane=(--supervisor-config /srv/ci/supervisor.json --lane main --trusted-local)
+"${publisher[@]}" status "${lane[@]}"
+# Set WATCH_ID from runs[].id in the first response.
+"${publisher[@]}" status "${lane[@]}" --watch-id "$WATCH_ID"
+```
+
+`selected_run.jobs` lists at most 128 jobs in saved plan order. Match
+`source_commit` in the indicated `object_format`, then `graph_root`, `run_id`,
+`attempt_id` and `job`. The same job name can occur in different workflows.
+`planned_conclusion` is what the publisher intended to record. Inspect
+`publication` separately.
+
+| Publication | What the publisher retained | Next step |
+| --- | --- | --- |
+| `unsent` | No start record, so `request_sha256` is null | Use the normal publisher when ready to submit |
+| `unknown` | A start record, possibly a transaction ID, and no terminal decision | Query the saved request digest |
+| `committed` | Admission accepted the publication, including possible failure or skip | Check the current PR before relying on the result |
+| `refused` | Admission rejected the publication | Inspect `refusal_code` and the original decision |
+
+For an unknown publication set `REQUEST_SHA256` to its full `request_sha256`.
+Both selectors are 64 lowercase hexadecimal characters, including for SHA-1
+repositories. Keep the original publisher configuration.
+
+```bash
+"${publisher[@]}" recover "${lane[@]}" --request-sha256 "$REQUEST_SHA256" \
+  --endpoint https://forge.example/team/repo.git \
+  --token-file /srv/credentials/outcome.token
+"${publisher[@]}" status "${lane[@]}" --watch-id "$WATCH_ID"
+```
+
+The same options work with the standalone publisher flags. The client checks
+the entire inventory, then matches the digest against exactly one original
+start record in that publisher. A missing match fails before binding a new
+endpoint or sending a request. An already settled match takes zero lookups.
+The recovery summary echoes `selected_request_sha256`. Both commands keep
+the full set of run counts and exit codes, including exit 3 for other pending
+jobs. Without selectors the compact status and normal sweep are unchanged.
+
+In the detailed view, `decision_source` is `native_publication` for a saved
+native receipt and `original_key_outcome` when only the remote decision is
+available. The latter leaves `check_id` null. Both preserve the exact decimal
+`decision_sequence` as a string. Neither form prints the original publication
+key or workflow paths.
+
 ## What recovery establishes
 
 Only jobs whose original start responsibility has been persisted and whose
@@ -107,8 +160,10 @@ explicit mutation operation for requests that are still unresolved, using its
 original principal, keys and required native files. Recovery never invokes it.
 
 A terminal outcome does not establish current branch state, process containment,
-workflow reaping, downstream delivery, or passing required checks. Successful
-trusted-local jobs continue to be `action_required`. Nothing here introduces
+workflow reaping, downstream delivery, or passing required checks. The local
+journal records `action_required` for successful and skipped jobs. Native
+publication can record `success` for a verified successful job. Skipped jobs
+remain `action_required`. Nothing here introduces
 PR triggers, hostile-code isolation, signed runner attestation, or merge
 permission.
 

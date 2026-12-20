@@ -115,6 +115,7 @@ async function inventory(config, initialize = false, checkpoint) {
           keys(value, ['schema', 'request_sha256']);
           if (value.schema !== 'frankengit-workflow-check-start-v1' || value.request_sha256 !== sha256(encode(job))) fail('Original publication-start identity changed.');
           row.started = true;
+          row.requestSha256 = value.request_sha256;
         } else if (kind === 'terminal') row.terminal = validateTerminal(value, job);
         else {
           if (!remote) fail('Saved outcome lost its independent endpoint binding.');
@@ -274,14 +275,31 @@ function summary(groups) {
       pending: group.rows.filter(row => !row.terminal).length,
       unknown: group.rows.filter(row => row.started && !row.terminal).length })) };
 }
-export async function status(config, checkpoint) {
+// A committed publication can record a failure. Keep the planned conclusion
+// separate from both the transaction decision and the live PR's check state.
+function runDetail(groups, watchId, format) {
+  const group = groups.find(group => group.plan.watch_id === watchId);
+  if (!group) fail('No saved publisher plan for this watch ID.');
+  return { id: watchId, object_format: format, jobs: group.rows.map(({ job, started, terminal, observed, requestSha256 }) => ({
+    job: job.job, source_commit: job.source_commit, graph_root: job.graph_root, run_id: job.run_id, attempt_id: job.attempt_id,
+    planned_conclusion: job.conclusion, request_sha256: requestSha256 ?? null,
+    publication: terminal?.outcome ?? (started ? 'unknown' : 'unsent'),
+    decision_source: terminal ? terminal.observation_source ?? 'native_publication' : null,
+    tx_id: terminal?.tx_id ?? observed?.reply.transaction.tx_id ?? null,
+    decision_sequence: terminal?.decision_sequence ?? null, check_id: terminal?.check_id ?? null,
+    refusal_code: terminal?.refusal_code ?? null,
+  })) };
+}
+export async function status(config, checkpoint, watchId) {
   config = configuration(config);
+  if (watchId !== undefined) digest(watchId);
   const groups = await inventory(config, false, checkpoint);
   const owner = await lstat(join(config.state_directory, 'owner.lock')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
   checkpoint?.();
   const recovering = await lstat(join(config.state_directory, 'recovery.lock')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
   checkpoint?.();
-  return { ...summary(groups), read_only: true, owner_present: owner, recovery_owner_present: recovering };
+  return { ...summary(groups), read_only: true, owner_present: owner, recovery_owner_present: recovering,
+    ...(watchId === undefined ? {} : { selected_run: runDetail(groups, watchId, config.watch.object_format) }) };
 }
 async function owned(config, signal, work) {
   await directory(config.state_directory); await executable(config.watch.fg);
@@ -406,6 +424,17 @@ export async function serve(config, options = {}) {
 }
 
 
+// The selector can only narrow a validated inventory. Never accept a key
+// from the caller or interpret a missing start as a request to sweep all jobs.
+function requireStartedRequest(groups, selector) {
+  if (selector === undefined) return;
+  let matches = 0;
+  for (const group of groups) for (const row of group.rows) {
+    if (row.requestSha256 === selector) matches++;
+  }
+  if (matches !== 1) fail('Expected exactly one saved publication start for this request digest.');
+}
+
 // This lock protects only local recovery observations. A retained publisher
 // owner.lock is deliberately neither acquired nor removed: an outcome receipt
 // cannot prove that a crashed native process was reaped or its node closed.
@@ -413,7 +442,9 @@ export async function recover(config, address, token, options = {}) {
   config = configuration(config); address = outcomeEndpoint(address);
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) fail('A current same-principal outcome credential is required.');
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Object.keys(options).some(key => !['maxLookups', 'timeoutMs', 'requestTimeoutMs', 'signal', 'ca', 'onObservation'].includes(key))) fail('Unsupported workflow recovery options.');
+      Object.keys(options).some(key => !['requestSha256', 'maxLookups', 'timeoutMs', 'requestTimeoutMs', 'signal', 'ca', 'onObservation'].includes(key))) fail('Unsupported workflow recovery options.');
+  const selector = 'requestSha256' in options ? digest(options.requestSha256) : undefined;
+  const eligible = row => row.started && !row.terminal && (selector === undefined || row.requestSha256 === selector);
   const maxLookups = integer(options.maxLookups ?? 128, 1, 128), requestTimeout = integer(options.requestTimeoutMs ?? 30000, 1, 300000);
   const timeout = integer(options.timeoutMs ?? 660000, 1, 660000), signal = options.signal;
   if (signal !== undefined && !(signal instanceof AbortSignal)) fail('Invalid recovery cancellation signal.');
@@ -428,7 +459,12 @@ export async function recover(config, address, token, options = {}) {
   };
   // Refuse accidental initialization: only existing, verified publisher plans
   // can select original keys. No original run files or executable are read.
-  await inventory(config, false, check);
+  const readGroups = async () => {
+    const groups = await inventory(config, false, check);
+    requireStartedRequest(groups, selector);
+    return groups;
+  };
+  await readGroups();
   check();
   if (!await readPrivate(join(config.state_directory, 'binding.json'), 128 * 1024, true)) fail('Retain the original publisher binding and plans before recovery.');
   check();
@@ -437,17 +473,18 @@ export async function recover(config, address, token, options = {}) {
   const snapshot = () => ({ ...summary(groups), type: 'workflow_check_recovery', remote_read_only: true,
     request_reexecuted: false, absence_proves_non_commit: false, process_containment_asserted: false,
     local_observations_persisted: true, lookups, recovered_terminals: terminalCount,
-    limit_reached: groups.some(group => group.rows.some(row => row.started && !row.terminal)) && lookups === maxLookups,
+    ...(selector === undefined ? {} : { selected_request_sha256: selector }),
+    limit_reached: groups.some(group => group.rows.some(eligible)) && lookups === maxLookups,
     stopped: signal?.aborted === true });
   try {
-    groups = await inventory(config, false, check);
+    groups = await readGroups();
     const endpointPath = join(config.state_directory, 'recovery-binding.json');
     const expected = encode({ schema: 'frankengit-workflow-check-recovery-binding-v1', publisher_binding_sha256: binding(config), endpoint: address });
     const saved = await readPrivate(endpointPath, 8192, true);
     if (saved && !saved.equals(expected)) fail('Recovery endpoint changed; retain the independently selected original endpoint.');
     check(); if (!saved) await writeNew(endpointPath, expected);
     for (const group of groups) for (const row of group.rows) {
-      if (!row.started || row.terminal) continue;
+      if (!eligible(row)) continue;
       if (signal?.aborted) { result = snapshot(); return result; }
       check();
       if (lookups === maxLookups) { result = snapshot(); return result; }
@@ -487,7 +524,7 @@ export async function recover(config, address, token, options = {}) {
     // Reconcile concurrent native receipts while time remains. If stopped,
     // report the last verified inventory with any terminals already saved.
     if (!signal?.aborted) {
-      try { groups = await inventory(config, false, check); }
+      try { groups = await readGroups(); }
       catch (error) { if (!signal?.aborted || error !== signal.reason) throw error; }
     }
     result = snapshot(); return result;

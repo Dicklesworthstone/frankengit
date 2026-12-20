@@ -451,6 +451,14 @@ for fmt in ('sha1', 'sha256'):
             original, = [run for run in local['runs'] if run['id'] == plan['watch_id']]
             assert original == {'id': plan['watch_id'], 'jobs': 4, 'committed': 0,
                                 'refused': 0, 'pending': 4, 'unknown': 1}
+            selection = ['--watch-id', plan['watch_id']]
+            detail, = publish_recovered('bound-job-status-offline', 'status', expected=3, extra=selection)
+            assert detail['runs'] == local['runs'] and detail['owner_present']
+            saved_jobs = detail['selected_run']['jobs']
+            assert [job['publication'] for job in saved_jobs] == ['unknown', 'unsent', 'unsent', 'unsent']
+            assert saved_jobs[0]['request_sha256'] == json.loads(start_bytes)['request_sha256']
+            assert all(job['request_sha256'] is None for job in saved_jobs[1:])
+            assert all(job['check_id'] is None and job['decision_sequence'] is None for job in saved_jobs)
             assert snapshot(base / 'publication') == unresolved and snapshot(base / 'runs') == retained
             assert snapshot(base / 'watch') == watcher_after
             assert (supervisor_lock.stat().st_ino, watcher_lock.stat().st_ino) == original_locks
@@ -513,6 +521,14 @@ for fmt in ('sha1', 'sha256'):
     settled_status, = publish_recovered('bound-status-after-recovery', 'status')
     assert settled_status['read_only'] and not settled_status['owner_present']
     assert settled_status['runs'] == published['runs']
+    detail, = publish_recovered('bound-job-status-after-recovery', 'status', extra=selection)
+    assert detail['selected_run']['object_format'] == fmt and detail['runs'] == published['runs']
+    settled_jobs = detail['selected_run']['jobs']
+    assert {job['check_id'] for job in settled_jobs} == original_check_ids
+    for job, receipt in zip(settled_jobs, [resumed, *observations], strict=True):
+        assert job['publication'] == 'committed' and job['decision_source'] == 'native_publication'
+        assert job['planned_conclusion'] == receipt['conclusion'] and job['source_commit'] == tip
+        assert all(job[field] == receipt[field] for field in ('job', 'request_sha256', 'tx_id', 'check_id', 'decision_sequence'))
     assert snapshot(base / 'publication') == after_publication
     repeated, = publish_recovered('repeat-recovered-publication')
     assert repeated['publications'] == 0
