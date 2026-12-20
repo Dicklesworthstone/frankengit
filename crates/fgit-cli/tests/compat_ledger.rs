@@ -284,7 +284,8 @@ fn complete_registered_profiles_round_trip_every_canonical_claim_and_require_tie
             let body = decode_body(&bytes, DecodeLimits::DEFAULT).unwrap();
             let rebuilt = EvidenceRecord::new(body).unwrap();
             assert_eq!(lowercase_hex(rebuilt.frame()), encoded);
-            let id = rebuilt.id().as_internal_object_id();
+            let record_id = rebuilt.id();
+            let id = record_id.as_internal_object_id();
             assert_eq!(
                 fields["id"],
                 text(format!(
