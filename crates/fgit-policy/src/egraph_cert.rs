@@ -490,11 +490,17 @@ pub fn apply_sound_rule(rule: RewriteRuleId, expr: &PolicyQueryExpr) -> Option<P
                     _ => return None,
                 }
             }
-            // Find common operands appearing in EVERY branch; pick the highest-cost
-            // canonical factor whose extraction strictly lowers or preserves cost.
+            // Find common operands appearing in EVERY branch using sorted sets
+            // (O(N log N) instead of quadratic linear scans) and pick the
+            // highest-cost canonical factor whose extraction strictly lowers cost.
+            let branch_sets: Vec<BTreeSet<&PolicyQueryExpr>> =
+                branches[1..].iter().map(|b| b.iter().collect()).collect();
+            let mut seen_first: BTreeSet<&PolicyQueryExpr> = BTreeSet::new();
             let mut common: Vec<&PolicyQueryExpr> = branches[0]
                 .iter()
-                .filter(|cand| branches[1..].iter().all(|b| b.contains(cand)))
+                .filter(|cand| {
+                    seen_first.insert(*cand) && branch_sets.iter().all(|s| s.contains(*cand))
+                })
                 .collect();
             common.sort_by(|a, b| b.expr_cost().cmp(&a.expr_cost()).then_with(|| a.cmp(b)));
             let factor = (*common.first()?).clone();
@@ -1032,6 +1038,7 @@ impl BoundedEGraph {
             return (0, SaturationStop::IterationLimitReached);
         }
 
+        let mut seen_best: BTreeSet<(EClassId, ENode)> = BTreeSet::new();
         for iter in 1..=max_iters {
             if is_cancelled() {
                 return (iter.saturating_sub(1), SaturationStop::Cancelled);
@@ -1040,14 +1047,26 @@ impl BoundedEGraph {
                 return (iter.saturating_sub(1), SaturationStop::WallTimeoutExceeded);
             }
 
-            // Extract current best AST representative for every e-class to
-            // match audited sound rules without exponential combinatorial search.
-            let best_exprs = self.extract_all_best_exprs();
+            // Extract current best ENode per e-class and memoize AST materialization
+            // so shared subtrees are never re-cloned quadratically. Skip any
+            // (eclass, best_enode) already matched in a prior iteration.
+            let best_nodes = self.compute_best_enodes();
+            let mut memo: BTreeMap<EClassId, PolicyQueryExpr> = BTreeMap::new();
             let mut pending_unions: Vec<(EClassId, PolicyQueryExpr)> = Vec::new();
-            for (&cid, rep_expr) in &best_exprs {
+            for (&cid, (_, best_node)) in &best_nodes {
+                if !seen_best.insert((cid, best_node.clone())) {
+                    continue;
+                }
+                let Some(rep_expr) = self.materialize_best(cid, &best_nodes, &mut memo, 0) else {
+                    continue;
+                };
                 for &rule in &RewriteRuleId::SIMPLIFICATION_ORDER {
-                    if let Some(rewritten) = apply_sound_rule(rule, rep_expr) {
+                    if let Some(rewritten) = apply_sound_rule(rule, &rep_expr) {
                         pending_unions.push((cid, rewritten));
+                        // Apply the highest-priority sound rule per e-class per iteration
+                        // so cheaper deduplication/epoch/absorption passes run before
+                        // distributive factoring on un-normalized multi-clause branches.
+                        break;
                     }
                 }
             }
@@ -1070,8 +1089,9 @@ impl BoundedEGraph {
         (max_iters, SaturationStop::IterationLimitReached)
     }
 
-    /// Bottom-up monotone fixed-point cost extractor over all e-classes.
-    fn extract_all_best_exprs(&mut self) -> BTreeMap<EClassId, PolicyQueryExpr> {
+    /// Bottom-up monotone fixed-point cost extractor computing the cheapest
+    /// canonical [`ENode`] per e-class without redundant AST cloning.
+    fn compute_best_enodes(&mut self) -> BTreeMap<EClassId, (u64, ENode)> {
         let mut best: BTreeMap<EClassId, (u64, ENode)> = BTreeMap::new();
         let class_ids: Vec<EClassId> = self.classes.keys().copied().collect();
         for _ in 0..=class_ids.len() {
@@ -1127,57 +1147,62 @@ impl BoundedEGraph {
                 break;
             }
         }
+        best
+    }
 
-        let mut out = BTreeMap::new();
-        for &cid in &class_ids {
-            let root = self.uf.find(cid);
-            if let Some(expr) = self.materialize_best(root, &best, 0) {
-                out.insert(root, expr);
-            }
-        }
-        out
+    /// Extracts the single best AST for `root_id` with memoized DAG traversal.
+    fn extract_best_expr(&mut self, root_id: EClassId) -> Option<PolicyQueryExpr> {
+        let best = self.compute_best_enodes();
+        let mut memo = BTreeMap::new();
+        self.materialize_best(root_id, &best, &mut memo, 0)
     }
 
     fn materialize_best(
         &mut self,
         cid: EClassId,
         best: &BTreeMap<EClassId, (u64, ENode)>,
+        memo: &mut BTreeMap<EClassId, PolicyQueryExpr>,
         depth: usize,
     ) -> Option<PolicyQueryExpr> {
         if depth > crate::canonical_ast::MAX_EXPR_DEPTH {
             return None;
         }
         let root = self.uf.find(cid);
+        if let Some(cached) = memo.get(&root) {
+            return Some(cached.clone());
+        }
         let (_, node) = best.get(&root)?;
-        match node {
-            ENode::Deny => Some(PolicyQueryExpr::Deny),
-            ENode::Allow => Some(PolicyQueryExpr::Allow),
-            ENode::EpochAtLeast(e) => Some(PolicyQueryExpr::EpochAtLeast(*e)),
-            ENode::HasRole(s) => Some(PolicyQueryExpr::HasRole(s.clone())),
-            ENode::RefMatches(s) => Some(PolicyQueryExpr::RefMatches(s.clone())),
-            ENode::CaveatHolds(s) => Some(PolicyQueryExpr::CaveatHolds(s.clone())),
+        let expr = match node {
+            ENode::Deny => PolicyQueryExpr::Deny,
+            ENode::Allow => PolicyQueryExpr::Allow,
+            ENode::EpochAtLeast(e) => PolicyQueryExpr::EpochAtLeast(*e),
+            ENode::HasRole(s) => PolicyQueryExpr::HasRole(s.clone()),
+            ENode::RefMatches(s) => PolicyQueryExpr::RefMatches(s.clone()),
+            ENode::CaveatHolds(s) => PolicyQueryExpr::CaveatHolds(s.clone()),
             ENode::FilterPushdown(rel, child) => {
-                let p = self.materialize_best(*child, best, depth + 1)?;
-                Some(PolicyQueryExpr::FilterPushdown {
+                let p = self.materialize_best(*child, best, memo, depth + 1)?;
+                PolicyQueryExpr::FilterPushdown {
                     relation: rel.clone(),
                     predicate: Box::new(p),
-                })
+                }
             }
             ENode::And(children) => {
                 let mut out = Vec::with_capacity(children.len());
                 for &ch in children {
-                    out.push(self.materialize_best(ch, best, depth + 1)?);
+                    out.push(self.materialize_best(ch, best, memo, depth + 1)?);
                 }
-                Some(PolicyQueryExpr::And(out))
+                PolicyQueryExpr::And(out)
             }
             ENode::Or(children) => {
                 let mut out = Vec::with_capacity(children.len());
                 for &ch in children {
-                    out.push(self.materialize_best(ch, best, depth + 1)?);
+                    out.push(self.materialize_best(ch, best, memo, depth + 1)?);
                 }
-                Some(PolicyQueryExpr::Or(out))
+                PolicyQueryExpr::Or(out)
             }
-        }
+        };
+        memo.insert(root, expr.clone());
+        Some(expr)
     }
 }
 
@@ -1294,9 +1319,7 @@ pub fn optimize_and_certify(
     }
 
     // Confirm root e-class extracted representation exists.
-    let best_map = egraph.extract_all_best_exprs();
-    let root_canon = egraph.uf.find(root_id);
-    let _egraph_best = best_map.get(&root_canon);
+    let _egraph_best = egraph.extract_best_expr(root_id);
 
     // Phase 2: Emit an exact linear replayable proof trace from `orig_ast`
     // using the closed audited sound rule table, enforcing `max_proof_steps`.
