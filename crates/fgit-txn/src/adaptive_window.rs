@@ -962,7 +962,12 @@ impl AdaptiveCombinerController {
         if matches!(self.config.mode, AdaptiveCombinerMode::StaticRollback { .. }) {
             return Ok(());
         }
-        if self.last_witness_shed && queue_depth >= (self.config.hard_queue_ceiling / 4).max(2) {
+        if self.last_witness_shed && queue_depth >= 1 {
+            // One-shot backpressure shed: refuse this overloaded arrival with
+            // typed `503 Retry-After` and allow the subsequent probe arrival to
+            // re-measure whether the stall has cleared (preventing permanent
+            // lockout under `WriterGate(1)` serialized ingress).
+            self.last_witness_shed = false;
             self.shed_count = self.shed_count.saturating_add(1);
             return Err(OverloadShedReceipt {
                 reason: OverloadShedReason::WitnessSaturationEnvelopeBreached,
@@ -1102,7 +1107,14 @@ impl AdaptiveCombinerController {
             arrival,
         );
         self.last_witness_rho_ppm = witness_cert.metrics.rho_ppm;
-        self.last_witness_shed = matches!(witness_cert.shedding, SheddingAction::ShedWith503 { .. });
+        let sustained_stall_alarm = self.observations >= 12
+            && obs.observed_commit_us > self.config.slo_p99_us
+            && (cusum_alarmed
+                || e_process_alarmed
+                || selected_rec.ece_ppm > self.config.max_ece_ppm);
+        self.last_witness_shed =
+            matches!(witness_cert.shedding, SheddingAction::ShedWith503 { .. })
+                || sustained_stall_alarm;
 
         // 4. Construct exact integer posterior `[steady, bursty, io_stall]` summing to 1_000_000.
         let posterior_ppm = compute_integer_regime_posterior(RegimePosteriorInputs {
