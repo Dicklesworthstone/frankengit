@@ -27,6 +27,10 @@
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/forge/release_attachment_records.sh
 set -euo pipefail
+# Keep the Node fixture's Git children and fg's loopback listener in the
+# same isolated namespace, with only the verified client on PATH.
+# shellcheck source=../../oracle/suite.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -46,6 +50,9 @@ fge_assert_cmd RELATT-002 "node is available as HTTP client/verification driver"
   command -v node
 fge_assert_cmd RELATT-003 "git is available to seed standard Git tags in a fixture repository" \
   command -v git
+fge_assert_eq RELATT-ORACLE "$GIT_ORACLE_BIN" "$(command -v git)" \
+  "the fixture uses the pinned Git executable"
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
 WORK="$(fge_tempdir forge-release-attachment-records)"
@@ -70,6 +77,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
 const FG_BIN = process.env.FG_BIN;
+const GIT_BIN = process.env.GIT_ORACLE_BIN;
 const WORK = process.env.WORK_DIR;
 const SUMMARY_JSON = process.env.SUMMARY_JSON;
 const AUDIT_NDJSON = process.env.AUDIT_NDJSON;
@@ -103,15 +111,15 @@ function seedGitBareWithTags(dir) {
   const work = path.join(dir, "work");
   const bare = path.join(dir, "bare.git");
   fs.mkdirSync(work, { recursive: true });
-  runCmd("git", ["init", "-b", "main", work]);
-  runCmd("git", ["-C", work, "config", "user.name", "E2E Tester"]);
-  runCmd("git", ["-C", work, "config", "user.email", "e2e@example.invalid"]);
+  runCmd(GIT_BIN, ["init", "-b", "main", work]);
+  runCmd(GIT_BIN, ["-C", work, "config", "user.name", "E2E Tester"]);
+  runCmd(GIT_BIN, ["-C", work, "config", "user.email", "e2e@example.invalid"]);
   fs.writeFileSync(path.join(work, "README.md"), "FrankenGit release/attachment E2E\n");
-  runCmd("git", ["-C", work, "add", "README.md"]);
-  runCmd("git", ["-C", work, "commit", "-m", "initial commit"]);
-  runCmd("git", ["-C", work, "tag", "v1.0.0"]);
-  runCmd("git", ["-C", work, "tag", "v2.0.0"]);
-  runCmd("git", ["clone", "--bare", work, bare]);
+  runCmd(GIT_BIN, ["-C", work, "add", "README.md"]);
+  runCmd(GIT_BIN, ["-C", work, "commit", "-m", "initial commit"]);
+  runCmd(GIT_BIN, ["-C", work, "tag", "v1.0.0"]);
+  runCmd(GIT_BIN, ["-C", work, "tag", "v2.0.0"]);
+  runCmd(GIT_BIN, ["clone", "--bare", work, bare]);
   return bare;
 }
 

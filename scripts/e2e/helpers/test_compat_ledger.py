@@ -164,7 +164,7 @@ class NativeCampaign(unittest.TestCase):
         with open(self.fg, "rb") as binary:
             expected = hashlib.file_digest(binary, "sha256").hexdigest()
         logs = sorted(self.receipts.glob("*.ndjson"))
-        self.assertEqual(len(logs), 15)
+        self.assertEqual(len(logs), 18)
         for log in logs:
             with self.subTest(producer=log.name):
                 for event in log.read_bytes().splitlines():
@@ -216,6 +216,11 @@ class NativeCampaign(unittest.TestCase):
             for rid in ("GCM-007", "GCM-018"):
                 self.assertEqual(rows[rid]["status"], "unsupported")
                 self.assertIs(rows[rid]["blocking"], False)
+            # The fallback evidence must not promote experimental ATP surfaces.
+            for rid in ("GCM-037", "GCM-038", "GCM-041"):
+                self.assertIs(rows[rid]["claimed"], False)
+                self.assertIs(rows[rid]["blocking"], False)
+                self.assertEqual(rows[rid]["transition"], "not_claimed")
             self.assertIs(rows["GCM-043"]["claimed"], False)
             self.assertIs(rows["GCM-043"]["blocking"], False)
             self.assertEqual(rows["GCM-035"]["status"], "present")
@@ -229,7 +234,7 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(tags["blocking"], True)
             if label == "regressed":
                 self.assertIn("failing assertions", " ".join(tags["demotions"]))
-            for rid in ("GCM-003", "GCM-048", "GCM-049", "GCM-050", "GCM-052"):
+            for rid in ("GCM-003", "GCM-042", "GCM-048", "GCM-049", "GCM-050", "GCM-052", "GCM-053"):
                 removed = label == "withdrawn" and rid == "GCM-052"
                 self.assertEqual(rows[rid]["status"], "missing" if removed else "present")
                 self.assertIs(rows[rid]["blocking"], removed)
@@ -240,7 +245,8 @@ class NativeCampaign(unittest.TestCase):
         # One successful suite from each multi-producer row cannot promote it.
         subset = self.work / "incomplete"
         subset.mkdir()
-        for name in ("node_stock_http_receive", "forge_issues_notifications", "smokes_source_review"):
+        for name in ("node_stock_http_receive", "forge_issues_notifications", "smokes_source_review",
+                     "policy_degradation_matrix"):
             shutil.copyfile(self.receipts / f"{name}.ndjson", subset / f"{name}.ndjson")
         out = self.work / "ledger-incomplete"
         for operation in ("generate", "verify"):
@@ -248,7 +254,9 @@ class NativeCampaign(unittest.TestCase):
         incomplete = self.read_rows(out, self.revision, "single-node")
         self.assertEqual(incomplete["GCM-035"]["status"], "missing")
         self.assertIs(incomplete["GCM-035"]["blocking"], True)
-        for rid in ("GCM-003", "GCM-049", "GCM-050"):
+        self.assertEqual(incomplete["GCM-053"]["status"], "missing")
+        self.assertIs(incomplete["GCM-053"]["blocking"], True)
+        for rid in ("GCM-003", "GCM-042", "GCM-049", "GCM-050"):
             self.assertEqual(incomplete[rid]["status"], "partial")
             self.assertIs(incomplete[rid]["blocking"], True)
 
@@ -361,16 +369,21 @@ class NativeCampaign(unittest.TestCase):
             out = self.work / "invalid-out"
             self.run_fg("generate", self.receipts, out, 2, registry=invalid, reason="registry differs")
             self.assertFalse(out.exists())
-        for rid in ("GCM-018", "GCM-053"):
+        # Use the subset without the attachment producer for the optimistic
+        # edit. Its real verdict in the larger campaign is already present.
+        for rid, selection in (("GCM-018", "partial"), ("GCM-042", "incomplete"),
+                               ("GCM-053", "incomplete")):
             out = self.work / f"forged-{rid}"
-            shutil.copytree(self.baseline, out)
+            shutil.copytree(self.work / f"ledger-{selection}", out)
             claims = out / "claims.json"
             data = json.loads(claims.read_bytes())
             row = next(r for r in data["rows"] if r["id"] == rid)
+            self.assertNotEqual(row["status"], "present")
             row.update(status="present", claimed=True, blocking=False)
             fake = json.dumps(data, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            self.assertNotEqual(claims.read_bytes(), fake)
             claims.write_bytes(fake)
-            self.run_fg("verify", self.receipts, out, 2, reason="projection_mismatch: claims.json")
+            self.run_fg("verify", self.work / selection, out, 2, reason="projection_mismatch: claims.json")
             self.assertEqual(claims.read_bytes(), fake)
         repeated = self.work / "repeat"
         self.run_fg("generate", self.receipts, repeated, 1)

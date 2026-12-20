@@ -25,7 +25,10 @@ SUITES = (
     "transport/stock_http_push_faults",
     "transport/stock_push_verdicts",
     "forge/webhook_delivery",
+    "forge/release_attachment_records",
     "workflow/merge_queue_races",
+    "policy/degradation_matrix",
+    "transport/atp_transfer_e2e",
 )
 # The two multi-producer rows in the README share one run_all.sh receipt.
 RUNNER_SUITES = (
@@ -70,6 +73,10 @@ def run_live_suite_to_ndjson(
             "stock_http_push_faults.sh": "2800s",
             "stock_push_verdicts.sh": "950s",
             "webhook_delivery.sh": "1250s",
+            # The degradation suite has a 120s unit phase and a 600s live
+            # phase. The ATP suite owns a 420s dual-format campaign.
+            "degradation_matrix.sh": "750s",
+            "atp_transfer_e2e.sh": "450s",
         }.get(pathlib.Path(suite_rel).name, "120s")
         proc = subprocess.run(
             ["timeout", "-k", "15s", deadline, "bash", str(repo_root / suite_rel)],
