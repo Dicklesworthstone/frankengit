@@ -15,6 +15,7 @@ use fgit_node::outcome_checkpoint::{
     DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD, DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD,
     MAX_REPLAY_BATCHES_LIMIT, OutcomeCheckpointLimits,
 };
+use fgit_node::s3_fifo::EvictionPolicy;
 use fgit_node::{
     AuthorityRetryPolicy, GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits,
     GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
@@ -51,7 +52,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
@@ -642,6 +643,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--pack-max-blob-mib"
                     | "--pack-compression"
                     | "--delta-base-mode"
+                    | "--eviction-policy"
+                    | "--object-decode-cache-kib"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
@@ -1049,6 +1052,12 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             fgit_cli::parse_delta_base_mode(value).map_err(|error| error.to_string())?,
         );
     }
+    if let Some(value) = flags.get("--eviction-policy") {
+        config = config.with_eviction_policy(parse_eviction_policy(value)?);
+    }
+    if let Some(value) = flags.get("--object-decode-cache-kib") {
+        config = config.with_object_decode_cache_bytes(parse_object_decode_cache_kib(value)?);
+    }
     if let Some(value) = flags.get("--pack-cache-mib") {
         config = config.with_pack_cache_bytes(
             fgit_cli::parse_pack_cache_mib(value).map_err(|error| error.to_string())?,
@@ -1276,6 +1285,30 @@ fn parse_authority_retry_policy(value: &str) -> Result<AuthorityRetryPolicy, Str
             "unsupported --authority-retry-policy {value:?}: expected adaptive or fixed"
         )),
     }
+}
+
+fn parse_eviction_policy(value: &str) -> Result<EvictionPolicy, String> {
+    match value {
+        "s3-fifo-adaptive" => Ok(EvictionPolicy::S3FifoAdaptive),
+        "s3-fifo-static" => Ok(EvictionPolicy::S3FifoStatic),
+        "lru-baseline" => Ok(EvictionPolicy::LruBaseline),
+        _ => Err(format!(
+            "unsupported --eviction-policy {value:?}: expected s3-fifo-adaptive, s3-fifo-static, or lru-baseline"
+        )),
+    }
+}
+
+fn parse_object_decode_cache_kib(value: &str) -> Result<usize, String> {
+    let kib = value.parse::<usize>().map_err(|_| {
+        format!("invalid --object-decode-cache-kib {value:?}: expected integer 0..=4194304")
+    })?;
+    if kib > 4_194_304 {
+        return Err(format!(
+            "--object-decode-cache-kib {kib} exceeds maximum 4194304 (4 GiB)"
+        ));
+    }
+    kib.checked_mul(1024)
+        .ok_or_else(|| "object decode cache byte budget overflow".to_owned())
 }
 
 fn token_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -1614,6 +1647,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         .transpose()
         .map_err(|e| e.to_string());
     let retry_snapshot = node.authority_retry_snapshot();
+    let cache_stats = node.object_decode_cache_stats();
     let cleanup = node.shutdown().map_err(|e| e.to_string());
     {
         let mut diag = io::stderr().lock();
@@ -1621,6 +1655,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             let _ = writeln!(diag, "{}", epoch.to_json_line());
         }
         let _ = writeln!(diag, "{}", retry_snapshot.summary_json_line());
+        let _ = writeln!(diag, "{}", cache_stats.to_ndjson_json("object_decode"));
         let _ = diag.flush();
     }
     let receipt = match (serving, auto_checkpoint_drain, cleanup) {
