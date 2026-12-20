@@ -2446,6 +2446,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-ndjson", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--strict-thresholds", action="store_true")
+    parser.add_argument(
+        "--fgit-benchmark",
+        type=Path,
+        default=None,
+        help="Optional prebuilt fgit-benchmark binary for anytime-valid e-process A/A gates",
+    )
     args = parser.parse_args(argv)
     try:
         check_outputs(args)
@@ -2646,6 +2652,11 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
 
     pipeline_budget_certificates = compute_pipeline_budget_certificates(row_reports)
     info_budget_cards = compute_info_budget_cards(row_reports, ndjson_lines)
+    e_process_aa_gates = compute_e_process_aa_gates(
+        row_reports,
+        fgit_benchmark_bin=getattr(args, "fgit_benchmark", None),
+        git_sha=sha,
+    )
 
     report = {
         "schema": "frankengit.perf_targets_report.v1",
@@ -2685,6 +2696,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "specified_threshold_exceeded": specified_threshold_exceeded,
         "pipeline_budget_certificates": pipeline_budget_certificates,
         "info_budget_cards": info_budget_cards,
+        "e_process_aa_gates": e_process_aa_gates,
         "rows": row_reports,
     }
 
@@ -2954,6 +2966,226 @@ def compute_info_budget_cards(
                     "diminishing_returns_reached": (fg_bytes * 100) <= (git_bytes * 115),
                 }
     return cards
+
+
+def _exact_integer_e_process_eval(
+    pairs_us: list[tuple[int, int]],
+    *,
+    alpha_ppm: int = 10_000,
+    delta_0_ppm: int = 0,
+    bound_ppm: int = 2_000_000,
+    min_samples: int = 8,
+    bernoulli_bet_ppm: int = 500_000,
+) -> dict[str, Any]:
+    """Exact integer mirror of `fgit_statistics::{EProcess, BoundedRatioEProcess,
+    mix_e_wealth_ppm, PolicyGate}` (`frankengit-15zs`, zero floating point)."""
+    ppm = 1_000_000
+    null_mean = ppm + delta_0_ppm
+    threshold_ppm = (ppm * ppm + alpha_ppm - 1) // alpha_ppm
+    comp_alpha = max(1, alpha_ppm // 2)
+    comp_threshold = (ppm * ppm + comp_alpha - 1) // comp_alpha
+    # Mirror `fgit_statistics::e_process::BoundedRatioEProcess` predictable bet caps.
+    neg_cap = (500_000 * ppm) // max(1, bound_ppm - null_mean)
+    pos_cap = (500_000 * ppm) // max(1, null_mean)
+    bet_cap = max(1, min(neg_cap, pos_cap))
+
+    fallback_reason: str | None = None
+    if len(pairs_us) < min_samples:
+        fallback_reason = "evidence_gap"
+
+    bern_wealth = ppm
+    ratio_wealth = ppm
+    mix_wealth = ppm
+    bern_latched = False
+    ratio_latched = False
+    alarm_step: int | None = None
+    reg_pairs = 0
+    obs_count = 0
+    sum_centered = 0
+    sum_sq = 0
+
+    for idx, (base_us, cand_us) in enumerate(pairs_us):
+        if base_us <= 0 or cand_us <= 0:
+            if fallback_reason is None:
+                fallback_reason = "support_failure"
+            continue
+
+        lhs = cand_us * ppm
+        rhs = base_us * null_mean
+        is_reg = lhs > rhs
+        if is_reg:
+            reg_pairs += 1
+        ratio_ppm = min(bound_ppm, lhs // base_us)
+
+        if alarm_step is None:
+            # 1. Exact Bernoulli sign EProcess (directed lower-bound floor).
+            if not bern_latched:
+                if is_reg:
+                    # 1 + lambda * (1 - 0.5) = 1 + lambda / 2
+                    factor = ppm + (bernoulli_bet_ppm * (ppm - 500_000)) // ppm
+                    bern_wealth = (bern_wealth * factor) // ppm
+                else:
+                    # 1 - ceil(lambda * 0.5)
+                    loss = (bernoulli_bet_ppm * 500_000 + ppm - 1) // ppm
+                    bern_wealth = (bern_wealth * max(0, ppm - loss)) // ppm
+                if bern_wealth >= comp_threshold:
+                    bern_latched = True
+
+            # 2. Exact BoundedRatioEProcess (predictable Kelly bet from X_1..X_{t-1}).
+            if not ratio_latched:
+                if obs_count == 0 or sum_centered <= 0:
+                    bet_ppm = min(100_000, bet_cap)
+                else:
+                    mean_diff = sum_centered // obs_count
+                    second_moment = max(sum_sq // obs_count, (100_000 * 100_000) // ppm)
+                    raw_bet = (mean_diff * ppm) // max(1, second_moment)
+                    bet_ppm = max(1, min(raw_bet, bet_cap))
+
+                diff = ratio_ppm - null_mean
+                if diff >= 0:
+                    gain = (bet_ppm * diff) // ppm
+                    ratio_wealth = (ratio_wealth * (ppm + gain)) // ppm
+                else:
+                    loss = (bet_ppm * (-diff) + ppm - 1) // ppm
+                    ratio_wealth = (ratio_wealth * max(0, ppm - loss)) // ppm
+
+                obs_count += 1
+                sum_centered += diff
+                sum_sq += (diff * diff) // ppm
+                if ratio_wealth >= comp_threshold:
+                    ratio_latched = True
+
+            mix_wealth = (bern_wealth + ratio_wealth) // 2
+            if mix_wealth >= threshold_ppm:
+                alarm_step = idx + 1
+
+    if fallback_reason is not None:
+        verdict = "insufficient_support_fallback"
+    elif alarm_step is not None:
+        verdict = "regression_detected"
+    else:
+        verdict = "admitted"
+
+    return {
+        "schema": "frankengit.e_process_perf_gate.v1",
+        "evaluator": "exact-integer-mirror",
+        "verdict": verdict,
+        "sample_count": len(pairs_us),
+        "regression_pair_count": reg_pairs,
+        "wealth_ppm": mix_wealth,
+        "bernoulli_wealth_ppm": bern_wealth,
+        "ratio_wealth_ppm": ratio_wealth,
+        "threshold_ppm": threshold_ppm,
+        "alarm_step": alarm_step,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _to_exact_positive_int_units(value: Sample, unit: str) -> int:
+    frac = Fraction(value)
+    if unit == "ms":
+        return int(frac * 1_000)
+    if unit == "s":
+        return int(frac * 1_000_000)
+    return int(frac * 1_000)
+
+
+def compute_e_process_aa_gates(
+    row_reports: list[dict[str, Any]],
+    *,
+    fgit_benchmark_bin: Path | None = None,
+    git_sha: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate every measured perf_targets.py A1/A2 row under the anytime-valid
+    integer e-process gate (`frankengit-15zs`), invoking the compiled
+    `fgit-benchmark e-process-gate` binary when supplied and falling back to its
+    bit-exact integer mirror otherwise."""
+    bench_bin: Path | None = None
+    if fgit_benchmark_bin is not None:
+        candidate = Path(fgit_benchmark_bin)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            bench_bin = candidate.resolve()
+
+    gates: dict[str, dict[str, Any]] = {}
+    for rec in row_reports:
+        row_id = rec["id"]
+        a1 = rec.get("raw_samples_a1") or []
+        a2 = rec.get("raw_samples_a2") or []
+        unit = rec.get("unit", "ms")
+        obj_fmt = rec.get("object_format", "sha1")
+        if obj_fmt not in ("sha1", "sha256"):
+            obj_fmt = "sha1"
+        if len(a1) != len(a2):
+            gates[row_id] = {
+                "schema": "frankengit.e_process_perf_gate.v1",
+                "evaluator": "fgit-benchmark-binary" if bench_bin else "exact-integer-mirror",
+                "verdict": "insufficient_support_fallback",
+                "sample_count": min(len(a1), len(a2)),
+                "regression_pair_count": 0,
+                "wealth_ppm": 1_000_000,
+                "bernoulli_wealth_ppm": 1_000_000,
+                "ratio_wealth_ppm": 1_000_000,
+                "threshold_ppm": 100_000_000,
+                "alarm_step": None,
+                "fallback_reason": "evidence_gap",
+            }
+            continue
+
+        pairs_us = [
+            (_to_exact_positive_int_units(x, unit), _to_exact_positive_int_units(y, unit))
+            for x, y in zip(a1, a2)
+        ]
+
+        if bench_bin is not None and pairs_us:
+            expected_len = 64 if obj_fmt == "sha256" else 40
+            raw_sha = (git_sha or "").lower()
+            valid_sha = (
+                raw_sha
+                if len(raw_sha) == expected_len and all(c in "0123456789abcdef" for c in raw_sha)
+                else ("0" * expected_len)
+            )
+            with tempfile.TemporaryDirectory(prefix="fgit-eproc-gate-") as tmp:
+                tmp_path = Path(tmp)
+                tsv_path = tmp_path / f"{row_id}.tsv"
+                out_path = tmp_path / f"{row_id}.json"
+                tsv_path.write_text(
+                    "".join(f"{b}\t{c}\n" for b, c in pairs_us),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        str(bench_bin),
+                        "e-process-gate",
+                        "--pairs-tsv",
+                        str(tsv_path),
+                        "--out",
+                        str(out_path),
+                        "--population",
+                        f"perf_{row_id.lower().replace('-', '_')}",
+                        "--selection",
+                        "aa_control_paired",
+                        "--evidence-id",
+                        f"ev-eproc-{row_id.lower()}",
+                        "--trace-id",
+                        f"trace-eproc-{row_id.lower()}",
+                        "--git-sha",
+                        valid_sha,
+                        "--object-format",
+                        obj_fmt,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode in (0, 3, 4) and out_path.is_file():
+                    payload = json.loads(out_path.read_text(encoding="utf-8"))
+                    payload["schema"] = "frankengit.e_process_perf_gate.v1"
+                    payload["evaluator"] = "fgit-benchmark-binary"
+                    gates[row_id] = payload
+                    continue
+
+        gates[row_id] = _exact_integer_e_process_eval(pairs_us)
+    return gates
 
 
 def print_report(report: dict) -> None:

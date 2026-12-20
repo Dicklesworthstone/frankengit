@@ -308,3 +308,298 @@ impl EProcess {
         self.observations
     }
 }
+
+/// Configuration for [`BoundedRatioEProcess`], an anytime-valid betting
+/// e-process over bounded nonnegative integer observations `X_t` in
+/// `[0, bound_ppm]` under the null `E[X_t | F_{t-1}] <= null_mean_ppm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BoundedRatioEProcessConfig {
+    /// Upper support bound `B` in parts per million (strictly positive).
+    pub bound_ppm: u32,
+    /// Null upper bound on the conditional mean `mu_0`, strictly inside `(0, bound_ppm)`.
+    pub null_mean_ppm: u32,
+    /// Alarm level `alpha` in parts per million, strictly inside `(0, 1_000_000)`.
+    /// The alarm fires when wealth reaches `ceil(1e12 / alpha_ppm)`.
+    pub alarm_alpha_parts_per_million: u32,
+}
+
+/// Why a [`BoundedRatioEProcessConfig`] cannot be constructed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BoundedRatioAssumptionFailure {
+    /// `bound_ppm == 0` leaves no non-degenerate support.
+    BoundNotPositive,
+    /// `null_mean_ppm` is not strictly inside `(0, bound_ppm)`.
+    NullMeanOutOfSupport {
+        /// Offered null mean in ppm.
+        null_mean_ppm: u32,
+        /// Offered upper bound in ppm.
+        bound_ppm: u32,
+    },
+    /// `alpha` is not strictly inside `(0, 1_000_000)`.
+    AlarmLevelNotInsideUnitInterval {
+        /// Offered level in ppm.
+        alarm_alpha_parts_per_million: u32,
+    },
+    /// The maximum positive predictable bet allowed by `bound_ppm` and
+    /// `null_mean_ppm` is zero, so wealth could never move safely.
+    BetRangeEmpty {
+        /// Offered bound in ppm.
+        bound_ppm: u32,
+        /// Offered null mean in ppm.
+        null_mean_ppm: u32,
+    },
+}
+
+/// Why an observation could not be absorbed by [`BoundedRatioEProcess`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BoundedRatioEProcessRefusal {
+    /// Observation exceeded `[0, bound_ppm]`. Refused rather than silently
+    /// clamped so support assumptions remain falsifiable.
+    ObservationOutOfBounds {
+        /// Offered observation in ppm.
+        observed_ppm: u32,
+        /// Configured upper bound in ppm.
+        bound_ppm: u32,
+    },
+    /// Wealth exceeded `u128` capacity; refused rather than saturated.
+    WealthOverflow,
+}
+
+/// Outcome of one predictable betting step in [`BoundedRatioEProcess`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BoundedRatioStep {
+    /// Predictable integer betting fraction `lambda_t` (in ppm per 1.0 unit)
+    /// computed strictly from past observations `X_1..X_{t-1}` before seeing `X_t`.
+    pub bet_ppm: u32,
+    /// Wealth after the step, in parts per million (`W'_t <= W_t`).
+    pub wealth_parts_per_million: u128,
+    /// Whether the alarm has fired (`wealth_parts_per_million >= threshold`).
+    pub alarmed: bool,
+}
+
+/// An anytime-valid betting e-process over bounded integer observations
+/// `X_t in [0, bound_ppm]` with strictly predictable integer betting fractions
+/// and directed lower-bound rounding (`W'_t <= W_t`).
+///
+/// Under any distribution with `E[X_t | F_{t-1}] <= null_mean_ppm` and
+/// `0 <= X_t <= bound_ppm`:
+/// - `lambda_t` depends ONLY on `X_1..X_{t-1}` and is clamped strictly inside
+///   `[1, min(500_000 * 1_000_000 / bound_ppm, pos_cap)]`;
+/// - positive gains floor, negative losses ceil, wealth products floor, and
+///   the threshold `1 / alpha` ceils;
+/// - therefore `P(exists t >= 1: W'_t >= threshold) <= P(exists t >= 1: W_t >= 1/alpha) <= alpha`
+///   holds exactly in integer arithmetic with zero floating-point operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BoundedRatioEProcess {
+    config: BoundedRatioEProcessConfig,
+    max_bet_ppm: u32,
+    wealth: u128,
+    threshold: u128,
+    observations: u32,
+    past_sum_ppm: u128,
+    past_sum_sq_dev_ppm2: u128,
+    last_bet_ppm: u32,
+    alarmed: bool,
+}
+
+impl BoundedRatioEProcess {
+    /// Regularized variance floor in `ppm^2` (`(0.10)^2 = 1e10 ppm^2`) preventing
+    /// early small-sample variance collapse from saturating the Kelly fraction.
+    const VARIANCE_FLOOR_PPM2: u128 = 10_000_000_000;
+
+    /// Constructs a [`BoundedRatioEProcess`] after validating support, null mean,
+    /// alpha level, and strict wealth positivity at `X_t = 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedRatioAssumptionFailure`] when any assumption is violated.
+    pub fn new(config: BoundedRatioEProcessConfig) -> Result<Self, BoundedRatioAssumptionFailure> {
+        let bound = u128::from(config.bound_ppm);
+        let null_mean = u128::from(config.null_mean_ppm);
+        let alpha = u128::from(config.alarm_alpha_parts_per_million);
+
+        if bound == 0 {
+            return Err(BoundedRatioAssumptionFailure::BoundNotPositive);
+        }
+        if null_mean == 0 || null_mean >= bound {
+            return Err(BoundedRatioAssumptionFailure::NullMeanOutOfSupport {
+                null_mean_ppm: config.null_mean_ppm,
+                bound_ppm: config.bound_ppm,
+            });
+        }
+        if alpha == 0 || alpha >= PARTS_PER_MILLION {
+            return Err(
+                BoundedRatioAssumptionFailure::AlarmLevelNotInsideUnitInterval {
+                    alarm_alpha_parts_per_million: config.alarm_alpha_parts_per_million,
+                },
+            );
+        }
+
+        // Spec upper bound: `500_000 * 1_000_000 / bound_ppm`.
+        let spec_cap = (500_000 * PARTS_PER_MILLION) / bound;
+        // Strict positivity at worst-case `X_t = 0`:
+        // `div_ceil(bet * null_mean, 1_000_000) < 1_000_000`
+        // <=> `bet * null_mean <= 1_000_000 * 999_999`.
+        let pos_cap = (PARTS_PER_MILLION * (PARTS_PER_MILLION - 1)) / null_mean;
+        let raw_cap = spec_cap.min(pos_cap);
+        let max_bet_ppm = u32::try_from(raw_cap).unwrap_or(u32::MAX);
+        if max_bet_ppm == 0
+            || div_ceil(u128::from(max_bet_ppm) * null_mean, PARTS_PER_MILLION) >= PARTS_PER_MILLION
+        {
+            return Err(BoundedRatioAssumptionFailure::BetRangeEmpty {
+                bound_ppm: config.bound_ppm,
+                null_mean_ppm: config.null_mean_ppm,
+            });
+        }
+
+        let threshold = div_ceil(PARTS_PER_MILLION * PARTS_PER_MILLION, alpha);
+
+        Ok(Self {
+            config,
+            max_bet_ppm,
+            wealth: PARTS_PER_MILLION,
+            threshold,
+            observations: 0,
+            past_sum_ppm: 0,
+            past_sum_sq_dev_ppm2: 0,
+            last_bet_ppm: 0,
+            alarmed: false,
+        })
+    }
+
+    /// Computes the next strictly predictable integer bet `lambda_t` using ONLY
+    /// past observations `X_1..X_{t-1}` (clamped strictly inside `[1, max_bet_ppm]`).
+    #[must_use]
+    pub fn next_predictable_bet_ppm(&self) -> u32 {
+        let cap = u128::from(self.max_bet_ppm);
+        if self.observations == 0 {
+            return (self.max_bet_ppm / 4).max(1);
+        }
+        let n = u128::from(self.observations);
+        let past_mean = self.past_sum_ppm / n;
+        let null_mean = u128::from(self.config.null_mean_ppm);
+        if past_mean <= null_mean {
+            return 1;
+        }
+        let excess = past_mean - null_mean;
+        let emp_var = self.past_sum_sq_dev_ppm2 / n;
+        let var_est = emp_var.max(Self::VARIANCE_FLOOR_PPM2);
+        // Kelly-regularized integer bet: `excess * 1e12 / var_est`, clamped to `[1, cap]`.
+        let numer = excess.saturating_mul(PARTS_PER_MILLION * PARTS_PER_MILLION);
+        let raw_bet = numer / var_est;
+        let clamped = raw_bet.clamp(1, cap);
+        u32::try_from(clamped).unwrap_or(self.max_bet_ppm)
+    }
+
+    /// Absorbs one bounded observation `observation_ppm in [0, bound_ppm]`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses out-of-support observations or `u128` wealth overflow.
+    pub fn observe(
+        &mut self,
+        observation_ppm: u32,
+    ) -> Result<BoundedRatioStep, BoundedRatioEProcessRefusal> {
+        if observation_ppm > self.config.bound_ppm {
+            return Err(BoundedRatioEProcessRefusal::ObservationOutOfBounds {
+                observed_ppm: observation_ppm,
+                bound_ppm: self.config.bound_ppm,
+            });
+        }
+        if self.alarmed {
+            return Ok(BoundedRatioStep {
+                bet_ppm: self.last_bet_ppm,
+                wealth_parts_per_million: self.wealth,
+                alarmed: true,
+            });
+        }
+
+        // Predictable bet computed strictly BEFORE incorporating `observation_ppm`.
+        let bet_u32 = self.next_predictable_bet_ppm();
+        let bet = u128::from(bet_u32);
+        let obs = u128::from(observation_ppm);
+        let null_mean = u128::from(self.config.null_mean_ppm);
+
+        // Directed lower-bound rounding: floor gain, ceil loss, floor product.
+        let multiplier = if obs >= null_mean {
+            let gain = (bet * (obs - null_mean)) / PARTS_PER_MILLION;
+            PARTS_PER_MILLION + gain
+        } else {
+            let loss = div_ceil(bet * (null_mean - obs), PARTS_PER_MILLION);
+            PARTS_PER_MILLION - loss
+        };
+
+        let Some(scaled) = self.wealth.checked_mul(multiplier) else {
+            return Err(BoundedRatioEProcessRefusal::WealthOverflow);
+        };
+        self.wealth = scaled / PARTS_PER_MILLION;
+        self.last_bet_ppm = bet_u32;
+
+        // Update filtration summaries strictly AFTER wealth update for step t+1.
+        self.observations = self.observations.saturating_add(1);
+        self.past_sum_ppm = self.past_sum_ppm.saturating_add(obs);
+        let dev = obs.abs_diff(null_mean);
+        self.past_sum_sq_dev_ppm2 = self
+            .past_sum_sq_dev_ppm2
+            .saturating_add(dev.saturating_mul(dev));
+
+        if self.wealth >= self.threshold {
+            self.alarmed = true;
+        }
+        Ok(BoundedRatioStep {
+            bet_ppm: bet_u32,
+            wealth_parts_per_million: self.wealth,
+            alarmed: self.alarmed,
+        })
+    }
+
+    /// Maximum permitted predictable bet in ppm per 1.0 unit.
+    #[must_use]
+    pub const fn max_bet_ppm(self) -> u32 {
+        self.max_bet_ppm
+    }
+
+    /// Current wealth in parts per million (`W'_t <= W_t`).
+    #[must_use]
+    pub const fn wealth_parts_per_million(self) -> u128 {
+        self.wealth
+    }
+
+    /// Threshold `ceil(1e12 / alpha_ppm)` at which the alarm fires.
+    #[must_use]
+    pub const fn alarm_threshold_parts_per_million(self) -> u128 {
+        self.threshold
+    }
+
+    /// Whether the alarm has latched.
+    #[must_use]
+    pub const fn alarmed(self) -> bool {
+        self.alarmed
+    }
+
+    /// Number of absorbed observations.
+    #[must_use]
+    pub const fn observations(self) -> u32 {
+        self.observations
+    }
+
+    /// Most recently applied predictable bet, or `0` before the first step.
+    #[must_use]
+    pub const fn last_bet_ppm(self) -> u32 {
+        self.last_bet_ppm
+    }
+}
+
+/// Combines two independent valid e-process wealths (`u128` ppm) by exact
+/// floored average `floor((w_a + w_b) / 2)`.
+///
+/// Any convex combination of valid nonnegative supermartingales starting at 1
+/// is itself a valid nonnegative supermartingale starting at 1, and flooring
+/// preserves the lower-bound soundness `W'_mix <= W_mix`.
+#[must_use]
+pub const fn mix_e_wealth_ppm(wealth_a_ppm: u128, wealth_b_ppm: u128) -> u128 {
+    let half_a = wealth_a_ppm / 2;
+    let half_b = wealth_b_ppm / 2;
+    let rem_carry = ((wealth_a_ppm & 1) + (wealth_b_ppm & 1)) / 2;
+    half_a + half_b + rem_carry
+}

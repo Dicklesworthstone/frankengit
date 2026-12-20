@@ -18,13 +18,20 @@ use fgit_benchmark::{
 use fgit_types::TenantId;
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("fgit-benchmark: {error}");
-        std::process::exit(2);
+    match run() {
+        Ok(code) => {
+            if code != 0 {
+                std::process::exit(i32::from(code));
+            }
+        }
+        Err(error) => {
+            eprintln!("fgit-benchmark: {error}");
+            std::process::exit(2);
+        }
     }
 }
 
-fn run() -> Result<(), BenchmarkRefusal> {
+fn run() -> Result<u8, BenchmarkRefusal> {
     let mut arguments = env::args().skip(1);
     match arguments.next().as_deref() {
         Some("self-test") => {
@@ -44,7 +51,7 @@ fn run() -> Result<(), BenchmarkRefusal> {
             if let Some(ledger) = written.negative_evidence_path {
                 println!("negative_evidence={}", ledger.display());
             }
-            Ok(())
+            Ok(0)
         }
         Some("transport-baseline") => {
             let output = parse_output(arguments)?;
@@ -75,7 +82,7 @@ fn run() -> Result<(), BenchmarkRefusal> {
             if let Some(ledger) = written.negative_evidence_path {
                 println!("negative_evidence={}", ledger.display());
             }
-            Ok(())
+            Ok(0)
         }
         Some("authority-baseline") => {
             let output = parse_output(arguments)?;
@@ -120,13 +127,219 @@ fn run() -> Result<(), BenchmarkRefusal> {
             if let Some(ledger) = written.negative_evidence_path {
                 println!("negative_evidence={}", ledger.display());
             }
-            Ok(())
+            Ok(0)
         }
-        Some("delta-prototype") => run_delta_prototype(arguments),
+        Some("delta-prototype") => {
+            run_delta_prototype(arguments)?;
+            Ok(0)
+        }
+        Some("e-process-gate") => run_e_process_gate(arguments),
         _ => Err(BenchmarkRefusal::MissingRequiredField(
-            "command: self-test | transport-baseline | authority-baseline | delta-prototype",
+            "command: self-test | transport-baseline | authority-baseline | delta-prototype | e-process-gate",
         )),
     }
+}
+
+fn default_toolchain_fingerprint() -> String {
+    const TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain.toml");
+    for line in TOOLCHAIN_TOML.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("channel")
+            && let Some((_, rhs)) = rest.split_once('=')
+        {
+            let channel = rhs.trim().trim_matches('"');
+            if !channel.is_empty() {
+                return format!(
+                    "{channel}:{}-{}",
+                    std::env::consts::ARCH,
+                    std::env::consts::OS
+                );
+            }
+        }
+    }
+    format!(
+        "{}-{}:{}-{}",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
+}
+
+fn run_e_process_gate(mut arguments: impl Iterator<Item = String>) -> Result<u8, BenchmarkRefusal> {
+    use fgit_benchmark::e_process_gate::{
+        PairedLatencySample, PerfEProcessGateConfig, PerfGateMetadata, evaluate_paired_perf_gate,
+    };
+
+    const MAX_PAIRS_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_PAIRS_COUNT: usize = 100_000;
+
+    let mut pairs_tsv: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut config = PerfEProcessGateConfig::default();
+    let mut population = "perf_paired".to_owned();
+    let mut selection = "interleaved_ab".to_owned();
+    let mut claim_id = "CLAIM-006".to_owned();
+    let mut evidence_id = "e-process-gate-run".to_owned();
+    let mut trace_id = "e-process-gate-trace".to_owned();
+    let mut git_sha: Option<String> = None;
+    let mut object_format = "sha1".to_owned();
+    let mut toolchain = default_toolchain_fingerprint();
+
+    while let Some(flag) = arguments.next() {
+        let mut next_val = |name: &'static str| -> Result<String, BenchmarkRefusal> {
+            arguments
+                .next()
+                .ok_or(BenchmarkRefusal::MissingRequiredField(name))
+        };
+        match flag.as_str() {
+            "--pairs-tsv" => pairs_tsv = Some(PathBuf::from(next_val("--pairs-tsv")?)),
+            "--out" => out_path = Some(PathBuf::from(next_val("--out")?)),
+            "--population" => population = next_val("--population")?,
+            "--selection" => selection = next_val("--selection")?,
+            "--claim-id" => claim_id = next_val("--claim-id")?,
+            "--evidence-id" => evidence_id = next_val("--evidence-id")?,
+            "--trace-id" => trace_id = next_val("--trace-id")?,
+            "--git-sha" => git_sha = Some(next_val("--git-sha")?),
+            "--object-format" => object_format = next_val("--object-format")?,
+            "--toolchain" => toolchain = next_val("--toolchain")?,
+            "--alpha-ppm" => {
+                let raw = next_val("--alpha-ppm")?;
+                config.alpha_ppm = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--alpha-ppm",
+                    detail: format!("invalid u32: {raw}"),
+                })?;
+            }
+            "--delta0-ppm" => {
+                let raw = next_val("--delta0-ppm")?;
+                config.delta_0_ppm = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--delta0-ppm",
+                    detail: format!("invalid u32: {raw}"),
+                })?;
+            }
+            "--bound-ppm" => {
+                let raw = next_val("--bound-ppm")?;
+                config.bound_ppm = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--bound-ppm",
+                    detail: format!("invalid u32: {raw}"),
+                })?;
+            }
+            "--min-samples" => {
+                let raw = next_val("--min-samples")?;
+                config.min_samples = raw.parse().map_err(|_| BenchmarkRefusal::InvalidMetric {
+                    field: "--min-samples",
+                    detail: format!("invalid usize: {raw}"),
+                })?;
+            }
+            other => {
+                return Err(BenchmarkRefusal::InvalidMetric {
+                    field: "flag",
+                    detail: format!("unknown e-process-gate option: {other}"),
+                });
+            }
+        }
+    }
+
+    let pairs_path = pairs_tsv.ok_or(BenchmarkRefusal::MissingRequiredField("--pairs-tsv"))?;
+    let out_file = out_path.ok_or(BenchmarkRefusal::MissingRequiredField("--out"))?;
+    let git_sha = git_sha.ok_or(BenchmarkRefusal::MissingRequiredField("--git-sha"))?;
+
+    let meta_fs = std::fs::metadata(&pairs_path).map_err(|e| BenchmarkRefusal::Io {
+        operation: "stat --pairs-tsv",
+        detail: e.to_string(),
+    })?;
+    if meta_fs.len() > MAX_PAIRS_FILE_BYTES {
+        return Err(BenchmarkRefusal::InvalidMetric {
+            field: "--pairs-tsv",
+            detail: format!("input exceeds {MAX_PAIRS_FILE_BYTES} bytes"),
+        });
+    }
+    let raw = std::fs::read_to_string(&pairs_path).map_err(|e| BenchmarkRefusal::Io {
+        operation: "read --pairs-tsv",
+        detail: e.to_string(),
+    })?;
+    let mut samples = Vec::new();
+    for (line_idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if samples.len() >= MAX_PAIRS_COUNT {
+            return Err(BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("exceeded max paired samples ({MAX_PAIRS_COUNT})"),
+            });
+        }
+        let mut parts = trimmed.split_whitespace();
+        let b_str = parts
+            .next()
+            .ok_or_else(|| BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("line {}: missing baseline_us", line_idx + 1),
+            })?;
+        let c_str = parts
+            .next()
+            .ok_or_else(|| BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("line {}: missing candidate_us", line_idx + 1),
+            })?;
+        if parts.next().is_some() {
+            return Err(BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("line {}: unexpected extra columns", line_idx + 1),
+            });
+        }
+        let baseline_us = b_str
+            .parse::<u64>()
+            .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("line {}: invalid baseline_us '{b_str}'", line_idx + 1),
+            })?;
+        let candidate_us = c_str
+            .parse::<u64>()
+            .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                field: "--pairs-tsv",
+                detail: format!("line {}: invalid candidate_us '{c_str}'", line_idx + 1),
+            })?;
+        samples.push(PairedLatencySample {
+            baseline_us,
+            candidate_us,
+        });
+    }
+
+    let meta = PerfGateMetadata {
+        population,
+        selection,
+        claim_id,
+        evidence_id,
+        trace_id,
+        git_sha,
+        object_format,
+        toolchain_fingerprint: toolchain,
+    };
+    let report = evaluate_paired_perf_gate(config, &samples, &meta)?;
+    if let Some(parent) = out_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| BenchmarkRefusal::Io {
+            operation: "create --out parent directory",
+            detail: e.to_string(),
+        })?;
+    }
+    let mut json = report.to_canonical_json();
+    json.push('\n');
+    std::fs::write(&out_file, json).map_err(|e| BenchmarkRefusal::Io {
+        operation: "write e-process-gate JSON report",
+        detail: e.to_string(),
+    })?;
+
+    println!("verdict={}", report.verdict.as_str());
+    println!("wealth_ppm={}", report.wealth_ppm);
+    println!("threshold_ppm={}", report.threshold_ppm);
+    println!("sample_count={}", report.sample_count);
+    println!("evidence_body_sha256={}", report.evidence_body_sha256);
+    println!("card_sha256={}", report.galaxy_brain_card.card_sha256);
+    Ok(report.verdict.exit_code())
 }
 
 // The output is written after the read-only digest. Check the closest

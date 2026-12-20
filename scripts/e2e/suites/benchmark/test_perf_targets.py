@@ -1815,6 +1815,29 @@ class IndependentSemanticAndCostReplayTests(unittest.TestCase):
         self.assertEqual(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: --limit must be 1..100"), [])
         self.assertTrue(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: storage root not found"))
 
+    def test_e_process_aa_gates_admit_aa_alarm_regression_and_fallback_low_n(self) -> None:
+        # 1. Interleaved A/A pairs stay well below 100_000_000 ppm (alpha = 0.01) and admit.
+        aa_a1 = [100 + (i % 5) for i in range(32)]
+        aa_a2 = [100 + ((i + 1) % 5) for i in range(32)]
+        # 2. Planted +20% shift triggers fail-closed regression_detected with wealth_ppm >= 100_000_000.
+        reg_a1 = [100] * 40
+        reg_a2 = [120] * 40
+        # 3. Insufficient support (< 8 pairs) deterministically triggers fallback.
+        few_a1 = [100, 101, 102, 103]
+        few_a2 = [120, 121, 122, 123]
+        gates = pt.compute_e_process_aa_gates([
+            {"id": "PERF-001", "unit": "ms", "object_format": "sha1", "raw_samples_a1": aa_a1, "raw_samples_a2": aa_a2},
+            {"id": "PERF-005", "unit": "ms", "object_format": "sha256", "raw_samples_a1": reg_a1, "raw_samples_a2": reg_a2},
+            {"id": "PERF-007", "unit": "ms", "object_format": "sha1", "raw_samples_a1": few_a1, "raw_samples_a2": few_a2},
+        ])
+        self.assertEqual(gates["PERF-001"]["verdict"], "admitted")
+        self.assertLess(gates["PERF-001"]["wealth_ppm"], 100_000_000)
+        self.assertEqual(gates["PERF-005"]["verdict"], "regression_detected")
+        self.assertGreaterEqual(gates["PERF-005"]["wealth_ppm"], 100_000_000)
+        self.assertIsNotNone(gates["PERF-005"]["alarm_step"])
+        self.assertEqual(gates["PERF-007"]["verdict"], "insufficient_support_fallback")
+        self.assertEqual(gates["PERF-007"]["fallback_reason"], "evidence_gap")
+
 
 if __name__ == "__main__":
     unittest.main()

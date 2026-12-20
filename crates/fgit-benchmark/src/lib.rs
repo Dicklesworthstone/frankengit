@@ -30,6 +30,7 @@ use fgit_crypto::sha256_digest;
 
 pub mod authority;
 pub mod delta_prototype;
+pub mod e_process_gate;
 pub mod entropy_floor;
 pub mod transport;
 

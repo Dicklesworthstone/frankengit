@@ -157,13 +157,15 @@ pub use conformal::{
 pub use controller::{ControllerConfig, ControllerRefusal, ControllerStep, RetryBackoffController};
 pub use decision_core::{
     ALL_COMPILED_MATRICES, COMBINER_BATCHING_MATRIX, CompiledLossMatrix, CounterfactualFlip,
-    DecisionDomain, DecisionFallbackReason, DecisionInput, DecisionOutcome,
-    IVM_MAINTENANCE_MATRIX, LOSS_MATRIX_SCHEMA_VERSION, MAX_EVIDENCE_TERMS,
-    MAX_LOSS_MATRIX_ACTIONS, MAX_LOSS_MATRIX_STATES, MAX_LOSS_VALUE, POLICY_DELIVERY_MATRIX,
-    PPM_SCALE, S3_FIFO_ADMISSION_MATRIX, STORAGE_REPAIR_MATRIX, compiled_matrix,
+    DecisionDomain, DecisionFallbackReason, DecisionInput, DecisionOutcome, IVM_MAINTENANCE_MATRIX,
+    LOSS_MATRIX_SCHEMA_VERSION, MAX_EVIDENCE_TERMS, MAX_LOSS_MATRIX_ACTIONS,
+    MAX_LOSS_MATRIX_STATES, MAX_LOSS_VALUE, POLICY_DELIVERY_MATRIX, PPM_SCALE,
+    S3_FIFO_ADMISSION_MATRIX, STORAGE_REPAIR_MATRIX, compiled_matrix,
 };
 pub use e_process::{
-    EProcess, EProcessAssumptionFailure, EProcessConfig, EProcessRefusal, EProcessStep,
+    BoundedRatioAssumptionFailure, BoundedRatioEProcess, BoundedRatioEProcessConfig,
+    BoundedRatioEProcessRefusal, BoundedRatioStep, EProcess, EProcessAssumptionFailure,
+    EProcessConfig, EProcessRefusal, EProcessStep, mix_e_wealth_ppm,
 };
 pub use elimination::{
     EliminationAssumptionFailure, EliminationRefusal, RoundOutcome, SuccessiveElimination,
