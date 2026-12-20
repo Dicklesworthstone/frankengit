@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { configuration as watchConfiguration, status as watchStatus, reconcile as reconcileWatch, dispatchReport } from './workflow_watch.mjs';
-import { absolute, contains, directory, executable, fail, lock, names, parseJson, readPrivate, runNative, writeNew } from './workflow_watch_io.mjs';
+import { absolute, contains, directory, executable, fail, lock, names, parseJson, readPrivate, releaseOwner, runNative, writeNew } from './workflow_watch_io.mjs';
 import { encode, sha256, hex, record, keys, integer, text, digest, principal, oid, pin,
   conclusion, journalConclusion, historyPage, jobKey, validateJob, publication, validateTerminal, ANCESTOR_SOURCE_POLICY } from './workflow_check_protocol.mjs';
 import { verifyPlannedConclusions } from './workflow_check_submission.mjs';
@@ -305,22 +305,11 @@ async function owned(config, signal, work) {
   await directory(config.state_directory); await executable(config.watch.fg);
   await directory(config.watch.storage_root, false);
   const release = await lock(join(config.state_directory, 'owner.lock'));
-  let failure;
-  try { return await work(); } catch (error) { failure = error; throw error; }
+  let result, failure;
+  try { result = await work(); return result; }
+  catch (error) { failure = error; throw error; }
   finally {
-    if (!failure?.containment_unknown) {
-      try { await release(); }
-      catch (error) {
-        if (!failure) throw error;
-        // Every lane can share the same abort reason. Report this owner's
-        // cleanup error without attaching it to that shared reason.
-        if (signal?.aborted && Object.is(failure, signal.reason)) {
-          if (failure.retained_terminal) error.retained_terminal = failure.retained_terminal;
-          throw error;
-        }
-        failure.cleanup_error = error.message;
-      }
-    }
+    if (!failure?.containment_unknown) await releaseOwner(release, signal, failure, { retained_operation: result });
   }
 }
 async function sweep(config, options) {
@@ -533,10 +522,6 @@ export async function recover(config, address, token, options = {}) {
     if (groups) error.retained_recovery = snapshot();
     throw error;
   } finally {
-    try { await release(); }
-    catch (error) {
-      if (failure) failure.cleanup_error = error.message;
-      else { error.retained_recovery = result; throw error; }
-    }
+    await releaseOwner(release, signal, failure, { retained_recovery: result });
   }
 }

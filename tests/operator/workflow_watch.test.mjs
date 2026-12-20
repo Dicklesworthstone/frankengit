@@ -612,6 +612,36 @@ for (const signal of [null, 'SIGINT', 'SIGTERM']) {
   });
 }
 
+for (const outputFails of [false, true]) {
+  test(`watcher lock cleanup failure preserves completed work (output failure: ${outputFails})`, LINUX_WORKFLOW, async t => {
+    const f = await fixture(t);
+    let diagnostic = '';
+    const stdout = new Writable({ write(chunk, _encoding, callback) {
+      assert.equal(JSON.parse(chunk).outcome, 'observed_succeeded');
+      writeFile(join(f.config.state_directory, 'owner.lock/held'), 'retain owner')
+        .then(() => callback(outputFails ? new Error('watch output lost') : null), callback);
+    } });
+    const stderr = new Writable({ write(chunk, _encoding, callback) { diagnostic += chunk; callback(); } });
+    const exit = await main(['serve', '--config', f.configFile, '--trusted-local', '--max-polls', '1'], { stdout, stderr });
+    assert.equal(exit, 2, diagnostic);
+    const error = JSON.parse(diagnostic);
+    assert.equal(error.absence_proves_non_execution, false);
+    if (outputFails) {
+      assert.equal(error.message, 'watch output lost');
+      assert.equal(error.retained_observation.outcome, 'observed_succeeded');
+      assert.match(error.cleanup_error, /ENOTEMPTY/);
+    } else {
+      assert.match(error.message, /ENOTEMPTY/);
+      assert.equal(error.retained_observation.runs, 1);
+      assert.equal(error.retained_observation.failed_runs, 0);
+    }
+    const view = await status(f.config);
+    assert.equal(view.owner_present, true); assert.equal(view.records[0].state, 'observed_succeeded');
+    await assert.rejects(once(f.config), { code: 'EEXIST' });
+    assert.equal((await f.lines('effects.ndjson')).length, 1);
+  });
+}
+
 test('CLI output failure after native completion retains the result and reports delivery failure', LINUX_WORKFLOW, async t => {
   const f = await fixture(t); let diagnostic = '';
   const stdout = new Writable({ write(_chunk, _encoding, callback) { callback(Object.assign(new Error('broken output'), { code: 'EPIPE' })); } });

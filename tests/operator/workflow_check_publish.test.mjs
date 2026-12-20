@@ -555,6 +555,37 @@ test('actual CLI SIGKILL retains the owner lock; status works but restart never 
   const view = await child(f, 'status').done; assert.equal(view.code, 0, view.errors); assert.equal(JSON.parse(view.output).owner_present, true);
 });
 
+for (const outputFails of [false, true]) {
+  test(`publisher lock cleanup failure preserves completed work (output failure: ${outputFails})`, LINUX_WORKFLOW, async t => {
+    const f = await fixture(t); await f.run();
+    let diagnostic = '';
+    const stdout = new Writable({ write(chunk, _encoding, callback) {
+      assert.equal(JSON.parse(chunk).type, 'workflow_check_observed');
+      writeFile(join(f.config.state_directory, 'owner.lock/held'), 'retain owner')
+        .then(() => callback(outputFails ? new Error('publication output lost') : null), callback);
+    } });
+    const stderr = new Writable({ write(chunk, _encoding, callback) { diagnostic += chunk; callback(); } });
+    const exit = await main(['once', '--watch-config', f.watchFile, '--state', f.config.state_directory,
+      '--principal-id', f.config.principal_id, '--trusted-local'], { stdout, stderr });
+    assert.equal(exit, 4, diagnostic);
+    const error = JSON.parse(diagnostic);
+    assert.equal(error.publication_unknown, false);
+    if (outputFails) {
+      assert.equal(error.message, 'publication output lost');
+      assert.equal(error.retained_terminal.outcome, 'committed');
+      assert.match(error.cleanup_error, /ENOTEMPTY/);
+    } else {
+      assert.match(error.message, /ENOTEMPTY/);
+      assert.equal(error.retained_operation.publications, 1);
+      assert.equal(error.retained_operation.runs[0].committed, 1);
+    }
+    const view = await status(f.config);
+    assert.equal(view.owner_present, true); assert.equal(view.runs[0].committed, 1);
+    await assert.rejects(once(f.config), { code: 'EEXIST' });
+    assert.equal((await f.lines('published.ndjson')).length, 1);
+  });
+}
+
 test('output failure after publication retains its decision and the CLI reports delivery failure', LINUX_WORKFLOW, async t => {
   const f = await fixture(t); await f.run(); let diagnostic = '';
   const stdout = new Writable({ write(_chunk, _encoding, callback) { callback(new Error('broken output')); } });

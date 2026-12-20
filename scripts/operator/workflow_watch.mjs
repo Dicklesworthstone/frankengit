@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { absolute, contains, directory, executable, fail, lock, names, parseJson,
-  readPrivate, runNative, writeNew } from './workflow_watch_io.mjs';
+  readPrivate, releaseOwner, runNative, writeNew } from './workflow_watch_io.mjs';
 import { artifactArguments, artifactConfiguration, verifyArtifactContract, verifyArtifactWorkflows } from './workflow_watch_artifacts.mjs';
 import { verifyArtifactReceipts } from './workflow_artifact_report.mjs';
 
@@ -519,16 +519,18 @@ async function owned(config, signal, work) {
   await preflight(config);
   if (!signal?.aborted) validateDispatchEnvelope(config);
   const release = await lock(join(config.state_directory, 'owner.lock'));
-  let containmentUnknown = false;
-  try { return await work(); }
+  let result, failure;
+  try { result = await work(); return result; }
   catch (error) {
     // Only the watcher that admitted this dispatch must retain an execution
     // fence. Readers of the same report still refuse to settle it.
     if (error.code === 'containment_unproved') error.containment_unknown = true;
-    containmentUnknown = error.containment_unknown === true;
+    failure = error;
     throw error;
   }
-  finally { if (!containmentUnknown) await release(); }
+  finally {
+    if (!failure?.containment_unknown) await releaseOwner(release, signal, failure, { retained_observation: result });
+  }
 }
 async function sweep(config, options) {
   const records = await inventory(config, true, () => checkpoint(options.signal));

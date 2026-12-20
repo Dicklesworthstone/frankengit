@@ -97,6 +97,7 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
   } catch (error) {
     const diagnostic = { type: 'workflow_watch_error', schema_version: 1, message: error.message,
       execution_retried: false, absence_proves_non_execution: false,
+      ...(error.cleanup_error ? { cleanup_error: error.cleanup_error } : {}),
       ...(error.native_stderr_hex ? { native_stderr_hex: error.native_stderr_hex } : {}),
       ...(value || error.retained_observation ? { retained_observation: value ?? error.retained_observation } : {}) };
     try { await write(stderr, diagnostic); } catch { /* Custody files remain the recovery source. */ }

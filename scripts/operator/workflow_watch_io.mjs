@@ -99,6 +99,23 @@ export async function lock(path) {
     await rmdir(path); await syncDirectory(dirname(path));
   };
 }
+// Releasing a local owner can fail after execution, publication or delivery.
+// Preserve the completed result or the original failure alongside that error.
+export async function releaseOwner(release, signal, failure, completed) {
+  try { await release(); }
+  catch (error) {
+    if (!failure) throw Object.assign(error, completed);
+    // All supervisor lanes can share a stop reason. Keep cleanup local to
+    // this owner and carry forward any observation already made in this lane.
+    if (signal?.aborted && Object.is(failure, signal.reason)) {
+      if (failure.retained_terminal) error.retained_terminal = failure.retained_terminal;
+      if (failure.retained_observation) error.retained_observation = failure.retained_observation;
+      if (failure.retained_recovery) error.retained_recovery = failure.retained_recovery;
+      throw error;
+    }
+    failure.cleanup_error = error.message;
+  }
+}
 export async function executable(path) {
   absolute(path);
   const stat = await lstat(path);

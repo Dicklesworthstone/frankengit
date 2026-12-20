@@ -141,14 +141,16 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     if (view.limit_reached || view.runs?.some(run => run.pending > 0)) return 3;
     return view.runs?.some(run => run.refused > 0) ? 1 : 0;
   } catch (error) {
+    const retained = result ?? error.retained_operation;
     try { await write(stderr, { type: 'workflow_check_error', schema_version: 1, message: error.message,
       execution_retried: false, absence_proves_non_commit: false, publication_unknown: error.publication_unknown === true || error.outcomeUnknown === true,
+      ...(error.cleanup_error ? { cleanup_error: error.cleanup_error } : {}),
       ...(error.retained_terminal ? { retained_terminal: error.retained_terminal } : {}),
-      ...(result ? { retained_operation: result } : {}),
+      ...(retained ? { retained_operation: retained } : {}),
       ...(error.retained_recovery ? { retained_recovery: error.retained_recovery } : {}),
       ...(error.native_stderr_hex ? { native_stderr_hex: error.native_stderr_hex } : {}) }); } catch { /* Original custody remains. */ }
     const recoveredTerminalKnown = error.retained_recovery?.runs?.some(run => run.committed > 0 || run.refused > 0);
-    return error.retained_terminal || result || (recoveredTerminalKnown && !error.outcomeUnknown) ? 4 : error.publication_unknown || error.outcomeUnknown || error.containment_unknown || /unresolved|stop requested/i.test(error.message) ? 3 : 2;
+    return error.retained_terminal || retained || (recoveredTerminalKnown && !error.outcomeUnknown) ? 4 : error.publication_unknown || error.outcomeUnknown || error.containment_unknown || /unresolved|stop requested/i.test(error.message) ? 3 : 2;
   } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
 // main has awaited its owners, output callbacks and finalizers. A failed stdio
