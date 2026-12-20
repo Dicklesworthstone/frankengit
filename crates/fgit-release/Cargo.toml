@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 fgit-crypto.workspace = true
+fgit-evidence.workspace = true
 fgit-git-object.workspace = true
 fgit-pack.workspace = true
 fgit-types.workspace = true

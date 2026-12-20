@@ -164,13 +164,83 @@ fn checked_in_57_row_matrix_matches_registry_and_existing_producer_files() {
             );
         }
     }
-    // Honest gap check: Archive generation (GCM-035) has no producer yet -> stays Missing, never fabricated.
+    // GCM-035 Archive generation is now bound to its real archive E2E producer (frankengit-p1rs).
     let archive = matrix.get("GCM-035").expect("GCM-035 Archive generation");
-    assert!(archive.producer_suites.is_empty());
+    assert_eq!(
+        archive.producer_suites,
+        vec!["scripts/e2e/suites/node/source_tree_archive.sh".to_owned()]
+    );
+    // GCM-053 Releases and assets is bound strictly to forge release attachments, not DSR.
+    let releases = matrix.get("GCM-053").expect("GCM-053 Releases and assets");
+    assert_eq!(
+        releases.producer_suites,
+        vec!["scripts/e2e/suites/forge/release_attachment_records.sh".to_owned()]
+    );
+    // Every single-node claimed row must bind at least one real producer suite (zero `none` gaps).
+    for row in matrix.rows() {
+        if row.is_claimed_by(ReleaseProfile::SingleNode) {
+            assert!(
+                !row.producer_suites.is_empty(),
+                "single-node row {} must declare at least one producer suite",
+                row.id
+            );
+        }
+    }
     // LFS (GCM-043) is claimed by v1-full only, excluded from single-node per Dec 9 ruling.
     let lfs = matrix.get("GCM-043").expect("GCM-043 Git LFS batch API");
     assert!(!lfs.is_claimed_by(ReleaseProfile::SingleNode));
     assert!(lfs.is_claimed_by(ReleaseProfile::V1Full));
+}
+
+#[test]
+fn real_57_row_single_node_matrix_promotes_all_31_claimed_rows_without_mini_matrix_substitution() {
+    let (matrix, md, _tsv) = load_live_matrix();
+    let ctx = base_context(&md, ReleaseProfile::SingleNode);
+    let mut verdicts = Vec::new();
+    for row in matrix.rows() {
+        if !row.is_claimed_by(ReleaseProfile::SingleNode) {
+            continue;
+        }
+        for suite in &row.producer_suites {
+            verdicts.push(passing_verdict(
+                &row.id,
+                suite,
+                ReleaseProfile::SingleNode,
+                ART_SHA_A,
+            ));
+        }
+    }
+    let ledger = CompatibilityLedger::generate(&matrix, &ctx, &verdicts, None)
+        .expect("generate 57-row ledger");
+    let bundle = ledger
+        .emit_release_claims()
+        .expect("complete 57-row single-node verdicts must emit FG-055 release claims");
+    assert_eq!(bundle.claim_records.len(), 31);
+    assert_eq!(
+        ledger.get("GCM-035").expect("GCM-035").status,
+        CompatStatus::Present
+    );
+    assert_eq!(
+        ledger.get("GCM-053").expect("GCM-053").status,
+        CompatStatus::Present
+    );
+
+    // Dropping GCM-035 producer demotes GCM-035 and blocks release-claim emission!
+    let without_archive: Vec<ProducerVerdict> = verdicts
+        .into_iter()
+        .filter(|v| v.row_id != "GCM-035")
+        .collect();
+    let blocked = CompatibilityLedger::generate(&matrix, &ctx, &without_archive, None)
+        .expect("generate blocked ledger");
+    assert_eq!(
+        blocked.get("GCM-035").expect("GCM-035").status,
+        CompatStatus::Missing
+    );
+    assert!(blocked.get("GCM-035").expect("GCM-035").blocking_release);
+    assert!(matches!(
+        blocked.emit_release_claims(),
+        Err(CompatLedgerRefusal::ReleaseGateBlocked { .. })
+    ));
 }
 
 #[test]

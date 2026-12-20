@@ -36,9 +36,10 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use fgit_crypto::{
-    DetachedSignature, IdentityDomain, KeyEpoch, KeyPurpose, PUBLIC_KEY_BYTES, PackageRelease,
-    SIGNATURE_BYTES, SecretKey, VerifyingKey,
+    DetachedSignature, Digest, IdentityDomain, KeyEpoch, KeyPurpose, PUBLIC_KEY_BYTES,
+    PackageRelease, SIGNATURE_BYTES, SecretKey, VerifyingKey,
 };
+use fgit_evidence::compat_ledger::{CompatibilityLedger, ReleaseProfile};
 use fgit_types::label::{SchemaFamily, SchemaId};
 use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 
@@ -174,6 +175,21 @@ pub enum ReleaseRefusal {
         /// The gate that must exist first.
         missing_gate: &'static str,
     },
+    /// The FG-090 compatibility ledger does not satisfy the selected release profile.
+    CompatibilityLedgerUnsatisfied {
+        /// Release profile evaluated by the ledger.
+        profile: ReleaseProfile,
+        /// Exact typed refusal reason from `fgit_evidence::compat_ledger`.
+        detail: String,
+    },
+    /// The compatibility ledger was evaluated for a different source commit than
+    /// the release manifest's pinned attempt identity.
+    CompatibilityLedgerRevisionMismatch {
+        /// Source commit pinned by `ReleaseManifest`.
+        manifest_commit: String,
+        /// Revision evaluated by `CompatibilityLedger`.
+        ledger_revision: String,
+    },
 }
 
 impl fmt::Display for ReleaseRefusal {
@@ -237,6 +253,18 @@ impl fmt::Display for ReleaseRefusal {
                 f,
                 "release publication is unavailable until {missing_gate} exists; \
                  this repository must not publish a release manifest"
+            ),
+            Self::CompatibilityLedgerUnsatisfied { profile, detail } => write!(
+                f,
+                "compatibility ledger gate failed for profile {profile}: {detail}"
+            ),
+            Self::CompatibilityLedgerRevisionMismatch {
+                manifest_commit,
+                ledger_revision,
+            } => write!(
+                f,
+                "compatibility ledger revision {ledger_revision} does not match manifest \
+                 source commit {manifest_commit}"
             ),
         }
     }
@@ -718,6 +746,133 @@ impl ReleaseManifest {
             signature,
         })
     }
+
+    /// Validates both complete asset signature coverage and FG-090
+    /// compatibility-ledger admissibility for the exact pinned source commit
+    /// (`frankengit-p1rs`).
+    ///
+    /// Fails closed whenever any claimed row in `ledger` is missing, partial,
+    /// failed, regressed, or stale, or when `ledger` was evaluated against a
+    /// different commit revision than `self.attempt().source_commit()`.
+    pub fn validate_with_compatibility_ledger(
+        &self,
+        ledger: &CompatibilityLedger,
+    ) -> Result<CompatibilityGateAttestation, ReleaseRefusal> {
+        self.validate()?;
+        verify_compatibility_ledger_gate(self, ledger)
+    }
+
+    /// Validates asset coverage AND the FG-090 compatibility ledger before
+    /// signing the release manifest (`frankengit-p1rs`), preventing any signed
+    /// manifest from being minted over an unsatisfied compatibility ledger.
+    pub fn sign_with_compatibility_ledger(
+        self,
+        key: &SecretKey<PackageRelease>,
+        ledger: &CompatibilityLedger,
+    ) -> Result<(SignedReleaseManifest, CompatibilityGateAttestation), ReleaseRefusal> {
+        let attestation = self.validate_with_compatibility_ledger(ledger)?;
+        let signed = self.sign(key)?;
+        Ok((signed, attestation))
+    }
+}
+
+/// Verified FG-090 compatibility-ledger gate attestation bound to one release
+/// manifest's exact source commit (`frankengit-p1rs`).
+///
+/// Constructible only through [`ReleaseManifest::validate_with_compatibility_ledger`]
+/// or [`ReleaseManifest::sign_with_compatibility_ledger`] after `fgit_evidence::compat_ledger`
+/// proves zero blocking rows and emits valid FG-055 `EvidenceRecord` claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatibilityGateAttestation {
+    profile: ReleaseProfile,
+    revision: String,
+    toolchain: String,
+    target_digest: Digest,
+    generated_digest: Digest,
+    claim_record_count: usize,
+}
+
+impl CompatibilityGateAttestation {
+    /// Release profile cleared by the compatibility ledger.
+    #[must_use]
+    pub const fn profile(&self) -> ReleaseProfile {
+        self.profile
+    }
+
+    /// Exact source commit revision cleared by the compatibility ledger.
+    #[must_use]
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Dated toolchain pinned by the compatibility ledger.
+    #[must_use]
+    pub fn toolchain(&self) -> &str {
+        &self.toolchain
+    }
+
+    /// Canonical digest of the 57-row target matrix.
+    #[must_use]
+    pub const fn target_digest(&self) -> &Digest {
+        &self.target_digest
+    }
+
+    /// Canonical digest of the generated compatibility ledger.
+    #[must_use]
+    pub const fn generated_digest(&self) -> &Digest {
+        &self.generated_digest
+    }
+
+    /// Number of admissible FG-055 `EvidenceRecord` claim records emitted.
+    #[must_use]
+    pub const fn claim_record_count(&self) -> usize {
+        self.claim_record_count
+    }
+}
+
+fn verify_compatibility_ledger_gate(
+    manifest: &ReleaseManifest,
+    ledger: &CompatibilityLedger,
+) -> Result<CompatibilityGateAttestation, ReleaseRefusal> {
+    let manifest_commit = manifest.attempt().source_commit().to_string();
+    let ledger_revision = ledger.context().expected_revision.clone();
+    if manifest_commit != ledger_revision {
+        return Err(ReleaseRefusal::CompatibilityLedgerRevisionMismatch {
+            manifest_commit,
+            ledger_revision,
+        });
+    }
+    let profile = ledger.context().selected_profile;
+    let bundle = ledger.emit_release_claims().map_err(|error| {
+        let detail = match &error {
+            fgit_evidence::compat_ledger::CompatLedgerRefusal::ReleaseGateBlocked {
+                blocking_rows,
+                ..
+            } => {
+                let ids: Vec<String> = blocking_rows
+                    .iter()
+                    .map(|(id, status, _)| format!("{id} ({status})"))
+                    .collect();
+                format!("{error}: {}", ids.join(", "))
+            }
+            _ => error.to_string(),
+        };
+        ReleaseRefusal::CompatibilityLedgerUnsatisfied { profile, detail }
+    })?;
+    if bundle.claim_records.is_empty() {
+        return Err(ReleaseRefusal::CompatibilityLedgerUnsatisfied {
+            profile,
+            detail: "compatibility ledger emitted zero release claim records".to_owned(),
+        });
+    }
+    Ok(CompatibilityGateAttestation {
+        profile: bundle.profile,
+        revision: bundle.revision,
+        toolchain: bundle.toolchain,
+        target_digest: bundle.target_digest,
+        generated_digest: bundle.generated_digest,
+        claim_record_count: bundle.claim_records.len(),
+    })
 }
 
 /// A complete release-manifest body and its detached release-purpose signature.
@@ -1042,4 +1197,16 @@ pub fn publish(manifest: &ReleaseManifest) -> Result<(), ReleaseRefusal> {
     Err(ReleaseRefusal::PublicationUnsupported {
         missing_gate: "the FG-091 run_all.sh release gate and the native-artifact matrix",
     })
+}
+
+/// Pre-publication release gate requiring BOTH complete asset contract
+/// validation AND a passing FG-090 compatibility ledger bound to the exact
+/// pinned source commit before reaching the publication boundary
+/// (`frankengit-p1rs`).
+pub fn publish_with_compatibility_ledger(
+    manifest: &ReleaseManifest,
+    ledger: &CompatibilityLedger,
+) -> Result<(), ReleaseRefusal> {
+    manifest.validate_with_compatibility_ledger(ledger)?;
+    publish(manifest)
 }

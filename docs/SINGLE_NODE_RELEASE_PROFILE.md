@@ -40,15 +40,15 @@ No other FG-091 blocker is excluded. All 16 single-node blockers that were open 
 
 `scripts/e2e/run_all.sh --profile single-node` enforces set equality on every top-level suite directory under `scripts/e2e/suites/` that contains at least one `required` row in [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv).
 
-### Claimed Areas (28)
+### Claimed Areas (31)
 
-`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `transport`, `treefs`, `wire`, `workflow`.
+`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `pack`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `smokes`, `tier-a`, `transport`, `treefs`, `wire`, `workflow`.
 
-The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 58 required campaigns covering 45 kept owners and records 137 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 82 required campaigns covering 45 kept owners and records 163 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
 The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 
-### Unclaimed Areas (41) and Reasons
+### Unclaimed Areas (38) and Reasons
 
 | Area(s) | Reason Not Claimed by `single-node` |
 | --- | --- |
@@ -57,8 +57,8 @@ The required [root-last compaction campaign](../scripts/e2e/suites/repair/compac
 | `raptorq` | The separate microsegment and drill suites are optional. The required failure-domain hardening campaign lives in `repair`. |
 | `federation`, `hosted` | Multi-node federation and hosted control-plane topologies are outside the single-node profile. |
 | `benchmark`, `statistics` | Performance and statistical benchmark campaigns run on dedicated benchmark hardware/lanes rather than the functional single-node gate. |
-| `browser`, `ftui`, `mcp`, `operator`, `packages`, `porcelain`, `product`, `smokes`, `workspace` | UI, operator, TUI, MCP, porcelain CLI, and exploratory smoke suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
-| `admission`, `bisection`, `chronicle`, `claims`, `codec`, `evidence`, `fabric`, `graph`, `lab`, `model`, `object-fabric`, `objectstore`, `oracle`, `pack`, `proof`, `quota`, `resource`, `schema`, `search`, `storage`, `tier-a`, `toolchain`, `txn`, `verify`, `witness` | Subsystem-internal or separate-lane verification suites (`proof`, `tier-a`, `lab-admission`, unit/model lanes) whose parent FG-091 release obligations are gated through the 45 kept owners above. |
+| `browser`, `ftui`, `mcp`, `operator`, `packages`, `porcelain`, `product`, `workspace` | UI, operator, TUI, MCP, porcelain CLI, and product suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
+| `admission`, `bisection`, `chronicle`, `claims`, `codec`, `evidence`, `fabric`, `graph`, `lab`, `model`, `object-fabric`, `objectstore`, `oracle`, `proof`, `quota`, `resource`, `schema`, `search`, `storage`, `toolchain`, `txn`, `verify`, `witness` | Subsystem-internal or separate-lane verification suites (`proof`, `lab-admission`, unit/model lanes) whose parent FG-091 release obligations are gated through the 45 kept owners above. |
 
 ## 5. Verification Command and Structured Evidence
 

@@ -98,7 +98,7 @@ class NativeCampaign(unittest.TestCase):
         with open(self.fg, "rb") as binary:
             expected = hashlib.file_digest(binary, "sha256").hexdigest()
         logs = sorted(self.receipts.glob("*.ndjson"))
-        self.assertEqual(len(logs), 14)
+        self.assertEqual(len(logs), 15)
         for log in logs:
             with self.subTest(producer=log.name):
                 for event in log.read_bytes().splitlines():
@@ -152,8 +152,9 @@ class NativeCampaign(unittest.TestCase):
                 self.assertIs(rows[rid]["blocking"], False)
             self.assertIs(rows["GCM-043"]["claimed"], False)
             self.assertIs(rows["GCM-043"]["blocking"], False)
-            self.assertEqual(rows["GCM-035"]["status"], "missing")
-            self.assertIs(rows["GCM-035"]["blocking"], True)
+            self.assertEqual(rows["GCM-035"]["status"], "present")
+            self.assertIs(rows["GCM-035"]["blocking"], False)
+            self.assertEqual(rows["GCM-035"]["transition"], "promoted")
             for rid in ("GCM-008", "GCM-009", "GCM-022"):
                 self.assertEqual(rows[rid]["status"], "partial")
                 self.assertIs(rows[rid]["blocking"], True)
@@ -179,6 +180,8 @@ class NativeCampaign(unittest.TestCase):
         for operation in ("generate", "verify"):
             self.run_fg(operation, subset, out, 1)
         incomplete = self.read_rows(out, self.revision, "single-node")
+        self.assertEqual(incomplete["GCM-035"]["status"], "missing")
+        self.assertIs(incomplete["GCM-035"]["blocking"], True)
         for rid in ("GCM-003", "GCM-049", "GCM-050"):
             self.assertEqual(incomplete[rid]["status"], "partial")
             self.assertIs(incomplete[rid]["blocking"], True)
@@ -289,7 +292,7 @@ class NativeCampaign(unittest.TestCase):
             out = self.work / "invalid-out"
             self.run_fg("generate", self.receipts, out, 2, registry=invalid, reason="registry differs")
             self.assertFalse(out.exists())
-        for rid in ("GCM-018", "GCM-035"):
+        for rid in ("GCM-018", "GCM-053"):
             out = self.work / f"forged-{rid}"
             shutil.copytree(self.baseline, out)
             claims = out / "claims.json"

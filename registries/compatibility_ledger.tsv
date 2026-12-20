@@ -42,7 +42,7 @@ GCM-031	git_semantics	Alternates	explicitly-out-of-scope production authority	ou
 GCM-032	git_semantics	Git bundles / bundle URI	planned	planned_other	none	scripts/e2e/suites/recovery/bundle_verify_differential.sh	e2e_ndjson	none	frankengit-fg098-planned-git-compat-l9w4	active
 GCM-033	git_semantics	Server-side hooks	planned typed subset	planned_other	none	none	none	none	frankengit-fg098-planned-git-compat-l9w4	active
 GCM-034	git_semantics	Arbitrary user wire hooks	explicitly-out-of-scope	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
-GCM-035	git_semantics	Archive generation	required-v1 subset	object	single-node,v1-full	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-035	git_semantics	Archive generation	required-v1 subset	object	single-node,v1-full	scripts/e2e/suites/node/source_tree_archive.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-036	git_semantics	Diff/merge	required-v1 core	diff	single-node,v1-full	scripts/e2e/suites/diff/merge_differential.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-037	atp_git	ATP-Git capability negotiation	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
 GCM-038	atp_git	Have-summary delta planning	experimental-v1	atp	none	scripts/e2e/suites/transport/atp_transfer_e2e.sh	e2e_ndjson	none	frankengit-root-doctrine-x2mv.4.88	active
@@ -60,7 +60,7 @@ GCM-049	forge_ecosystem	Issues and pull requests	required-v1	forge	single-node,v
 GCM-050	forge_ecosystem	Review comments / suggestions	required-v1	forge	single-node,v1-full	scripts/e2e/suites/smokes/candidate_review.sh;scripts/e2e/suites/smokes/source_review.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-051	forge_ecosystem	Branch protection	required-v1	forge	single-node,v1-full	scripts/e2e/suites/policy/protected_refs_breakglass.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-052	forge_ecosystem	Merge queue	required-v1	forge	single-node,v1-full	scripts/e2e/suites/workflow/merge_queue_races.sh	e2e_ndjson	none	frankengit-fg083b-merge-queue-races-ipfh	active
-GCM-053	forge_ecosystem	Releases and assets	required-v1	forge	single-node,v1-full	scripts/e2e/suites/forge/release_attachment_records.sh;scripts/e2e/suites/release/dsr_release_contract.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-053	forge_ecosystem	Releases and assets	required-v1	forge	single-node,v1-full	scripts/e2e/suites/forge/release_attachment_records.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-054	forge_ecosystem	Package registry	planned	forge	none	scripts/e2e/suites/packages/artifact_provenance.sh	e2e_ndjson	none	frankengit-fg100-package-registries-sbn3	active
 GCM-055	forge_ecosystem	Pages / arbitrary site hosting	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-056	forge_ecosystem	Codespaces-like hosted IDE	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active

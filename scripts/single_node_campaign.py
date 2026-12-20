@@ -15,7 +15,8 @@ from prepare_operator_native import MAX_EXECUTABLE_BYTES, identity, prepare, str
 
 # These native suites report the executable they used in their own terminal.
 NATIVE_SUITES = {
-    "suites-node-first_clone", "suites-node-incremental_fetch", "suites-node-tag_lifecycle",
+    "suites-node-first_clone", "suites-node-incremental_fetch", "suites-node-source_tree_archive",
+    "suites-node-tag_lifecycle",
     "suites-repair-compaction_e2e", "suites-repair-raptorq_hardening_e2e",
     "suites-repair-storage_maintenance_e2e",
 }
@@ -447,7 +448,9 @@ def execute(
         if args.skip_prereqs:
             require(args.diagnostic_sha256 == digest, "candidate_digest_mismatch")
         details["fg_sha256"] = digest
+        details["fg_binary"] = str(binary)
         env["FG_BIN"] = str(binary)
+    env["FGE_RELEASE_PROFILE"] = args.profile
 
     if cancel_ctrl is not None and cancel_ctrl.cancelled:
         details["cancelled_stage"] = cancel_ctrl.stage or "pre_execution"

@@ -1087,6 +1087,7 @@ version = "0.0.1"
 dependencies = [
  "fgit-crypto",
  "fgit-deflate",
+ "fgit-evidence",
  "fgit-git-object",
  "fgit-pack",
  "fgit-types",
@@ -1099,6 +1100,7 @@ dependencies = [
  "asupersync",
  "fgit-chronicle",
  "fgit-codec",
+ "fgit-crypto",
  "fgit-object-fabric",
  "fgit-raptorq",
  "fgit-resource",

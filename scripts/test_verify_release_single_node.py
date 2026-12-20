@@ -472,17 +472,38 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
         required = [r for r in manifest if r.classification == "required"]
         self.assertEqual(len(bindings), len(required))
         shared = {sid: b for sid, b in bindings.items() if b.attribution_kind == "shared"}
-        self.assertEqual(
-            set(shared),
-            {
-                "suites-release-dsr_release_contract",
-                "suites-repair-storage_maintenance_e2e",
-                "suites-security-resource_ceilings",
-                "suites-treefs-export_crash",
-            },
-        )
-        for b in shared.values():
-            self.assertEqual(b.consumer, "frankengit-fxol")
+        fxol_shared = {
+            "suites-release-dsr_release_contract",
+            "suites-repair-storage_maintenance_e2e",
+            "suites-security-resource_ceilings",
+            "suites-treefs-export_crash",
+        }
+        p1rs_shared = {
+            "suites-forge-issues_notifications",
+            "suites-forge-pr_workflow_gaps",
+            "suites-forge-release_attachment_records",
+            "suites-forge-webhook_delivery",
+            "suites-git-object-object_differential",
+            "suites-pack-pack_differential",
+            "suites-pack-pack_writer_roundtrip",
+            "suites-smokes-candidate_review",
+            "suites-smokes-source_review",
+            "suites-tier-a-git_daemon_differential",
+            "suites-transport-atp_transfer_e2e",
+            "suites-transport-capability_parity",
+            "suites-transport-smart_http_smoke",
+            "suites-transport-ssh_git_compat",
+            "suites-transport-stock_http_push_faults",
+            "suites-transport-stock_push_verdicts",
+            "suites-transport-stock_transport_capabilities",
+            "suites-wire-shallow_partial_corpus",
+            "suites-wire-submodule_gitlink",
+            "suites-wire-uploadpack_differential",
+        }
+        self.assertEqual(set(shared), fxol_shared | p1rs_shared)
+        for sid, b in shared.items():
+            expected_consumer = "frankengit-fxol" if sid in fxol_shared else "frankengit-p1rs"
+            self.assertEqual(b.consumer, expected_consumer, sid)
             self.assertNotEqual(b.attribution_reason, "-")
             self.assertNotEqual(b.script_bead, b.owning_bead)
 
@@ -1604,7 +1625,7 @@ fge_phase teardown
         manifest = parse_manifest(e2e / "manifests/single-node.tsv")
         required = [r for r in manifest if r.classification == "required"]
         optional = [r for r in manifest if r.classification == "optional"]
-        self.assertEqual(len(required), 58)
+        self.assertEqual(len(required), 82)
         self.assertEqual(len({r.owning_bead for r in required}), 45)
 
         proc = subprocess.run(
@@ -1891,6 +1912,120 @@ fge_phase teardown
             )
             rec = self.diagnostic(root, "--graph-only", code=0)
             self.assertEqual(rec["outcome"], "graph_checked")
+
+    def test_compatibility_ledger_coverage_gate_enforces_required_producers_and_blocks_gaps(self) -> None:
+        """FG-090 / frankengit-p1rs: live single-node compatibility_ledger.tsv has 0 unbound
+        rows and 0 non-required producers; planted `none` or `optional` producers fail closed."""
+        from verify_release_single_node import verify_compatibility_ledger_coverage
+
+        live_manifest = parse_manifest(REPO_ROOT / "scripts/e2e/manifests/single-node.tsv")
+        live_compat = REPO_ROOT / "registries/compatibility_ledger.tsv"
+        claimed = verify_compatibility_ledger_coverage(live_compat, live_manifest, "single-node")
+        self.assertEqual(len(claimed), 31)
+        self.assertEqual(claimed["GCM-035"], ["scripts/e2e/suites/node/source_tree_archive.sh"])
+        self.assertEqual(
+            claimed["GCM-053"],
+            ["scripts/e2e/suites/forge/release_attachment_records.sh"],
+        )
+
+        # Planted unbound producer (producer_suites=none) fails closed.
+        with tempfile.TemporaryDirectory(prefix="fg-p1rs-unbound-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            compat = root / "registries" / "compatibility_ledger.tsv"
+            compat.write_text(
+                "# franken-registry-v1\n"
+                "id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n"
+                "GCM-035\tgit_semantics\tArchive generation\trequired-v1 subset\tobject\tsingle-node,v1-full\tnone\tnone\tnone\tfrankengit-owner-a\tactive\n",
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", "--compat-registry", str(compat), code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "compat_ledger_unbound_producer")
+
+        # Planted optional-only producer fails closed.
+        with tempfile.TemporaryDirectory(prefix="fg-p1rs-optional-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            compat = root / "registries" / "compatibility_ledger.tsv"
+            compat.write_text(
+                "# franken-registry-v1\n"
+                "id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n"
+                "GCM-001\tgit_semantics\tSmart HTTP\trequired-v1\tupload\tsingle-node,v1-full\tscripts/e2e/suites/alpha/optional_note.sh\te2e_ndjson\tnone\tfrankengit-owner-a\tactive\n",
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--graph-only", "--compat-registry", str(compat), code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "compat_ledger_unrequired_producer")
+
+    def test_runtime_compatibility_ledger_gate_blocks_on_blocked_or_refused_and_passes_admissible(self) -> None:
+        """FG-090 / frankengit-p1rs: verify_release_single_node invokes `fg compat-ledger` on
+        the campaign's actual receipt.ndjson, failing closed on blocked (exit 1) or refused
+        (exit 2) ledgers and passing only when both generate and verify exit 0."""
+        with tempfile.TemporaryDirectory(prefix="fg-p1rs-runtime-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            compat = root / "registries" / "compatibility_ledger.tsv"
+            compat.write_text(
+                "# franken-registry-v1\n"
+                "id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n"
+                "GCM-001\tgit_semantics\tAlpha Check\trequired-v1\tupload\tsingle-node,v1-full\tscripts/e2e/suites/alpha/check_a.sh\te2e_ndjson\tnone\tfrankengit-owner-a\tactive\n",
+                encoding="utf-8",
+            )
+            for mode_name, gen_rc, ver_rc, expect_rc, expect_cause in (
+                ("blocked", 1, 0, 1, "compat_ledger_blocked"),
+                ("refused", 0, 2, 1, "compat_ledger_refused"),
+                ("admissible", 0, 0, 0, None),
+            ):
+                fake_fg = root / f"fake-fg-{mode_name}.sh"
+                blocked_json = "true" if gen_rc == 1 else "false"
+                fake_fg.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    'if [[ "${1:-}" != "compat-ledger" ]]; then exit 2; fi\n'
+                    'op="${2:-}"\n'
+                    'out_dir=""\n'
+                    'receipts=""\n'
+                    'shift 2\n'
+                    'while [[ $# -gt 0 ]]; do\n'
+                    '  case "$1" in\n'
+                    '    --out) out_dir="$2"; shift 2 ;;\n'
+                    '    --receipts) receipts="$2"; shift 2 ;;\n'
+                    '    *) shift ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    'test -f "$receipts"\n'
+                    'if [[ "$op" == "generate" ]]; then\n'
+                    '  mkdir -p "$out_dir"\n'
+                    f'  printf \'{{"blocked":{blocked_json},"rows":[{{"id":"GCM-001","blocking":{blocked_json}}}]}}\\n\' > "$out_dir/claims.json"\n'
+                    f'  exit {gen_rc}\n'
+                    'fi\n'
+                    f'exit {ver_rc}\n',
+                    encoding="utf-8",
+                )
+                fake_fg.chmod(0o755)
+                fg_sha = hashlib.sha256(fake_fg.read_bytes()).hexdigest()
+                rec = self.diagnostic(
+                    root,
+                    "--compat-registry",
+                    str(compat),
+                    "--diagnostic-fg",
+                    str(fake_fg),
+                    "--diagnostic-sha256",
+                    fg_sha,
+                    code=expect_rc,
+                )
+                self.assertEqual(rec["refusal_cause"], expect_cause, mode_name)
+                cl = rec["campaign"].get("compat_ledger")
+                self.assertIsNotNone(cl, mode_name)
+                if mode_name == "blocked":
+                    self.assertEqual(cl["status"], "blocked")
+                    self.assertEqual(cl["blocking_rows"], ["GCM-001"])
+                elif mode_name == "refused":
+                    self.assertEqual(cl["status"], "verify_refused")
+                else:
+                    self.assertEqual(cl["status"], "admissible")
+                    self.assertEqual(cl["blocking_rows"], [])
 
 
 if __name__ == "__main__":

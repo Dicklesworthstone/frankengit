@@ -13,7 +13,8 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fge_init stock-push-verdicts
 fge_context helper_runtime python3
 fge_kind e2e-binary
-fge_context bead 'frankengit-87c7 frankengit-root-doctrine-x2mv.4.49'
+fge_context bead frankengit-87c7
+fge_context related_beads frankengit-root-doctrine-x2mv.4.49
 fge_context evidence_class e2e_binary_stock_client
 fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'One SHA-1 node per transport over loopback and one refused graph class (a file-mode entry naming a tree, EvidenceInvalid). Stock git cannot push a ref at a missing object; the other verdict codes share the same classification and are covered by unit and in-process HTTP tests, not pushed here.'

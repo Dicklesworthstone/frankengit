@@ -10,5 +10,6 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=campaign.bash
 . "$E2E_ROOT/suites/smokes/campaign.bash"
 fge_init
+fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.18
 fge_smoke_campaign source_review_smoke SMOKE-SOURCE-REVIEW 'source_review_smoke completes its campaign against the product binary'

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
@@ -942,6 +943,200 @@ def verify_suite_bindings(
             )
 
 
+def verify_compatibility_ledger_coverage(
+    compat_registry_path: Path,
+    manifest_rows: list[ManifestRow],
+    profile: str,
+) -> dict[str, list[str]]:
+    """Fail closed if any active compatibility_ledger row claiming `profile` has no producer
+    or relies on a producer suite that is absent or not marked `required` in the profile manifest
+    (`frankengit-p1rs`)."""
+    if not compat_registry_path.is_file():
+        raise ProfileValidationError(
+            "compat_ledger_registry_missing",
+            f"compatibility ledger registry missing: {compat_registry_path}",
+        )
+    required_scripts = {
+        r.script_path for r in manifest_rows if r.classification == "required"
+    }
+    claimed_producers: dict[str, list[str]] = {}
+    in_header = True
+    for line_no, raw in enumerate(
+        compat_registry_path.read_text(encoding="utf-8").splitlines(), 1
+    ):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if in_header:
+            in_header = False
+            continue
+        cols = raw.split("\t")
+        if len(cols) != 11:
+            raise ProfileValidationError(
+                "compat_ledger_malformed",
+                f"{compat_registry_path}:{line_no}: expected 11 columns, got {len(cols)}",
+            )
+        row_id, _sec, _surf, _tstat, _cohort, profiles_raw, suites_raw, _tiera, _divs, _bead, status = (
+            c.strip() for c in cols
+        )
+        if status != "active" or profiles_raw == "none":
+            continue
+        profiles = [p.strip() for p in profiles_raw.split(",") if p.strip()]
+        if profile not in profiles:
+            continue
+        if suites_raw == "none" or not suites_raw:
+            raise ProfileValidationError(
+                "compat_ledger_unbound_producer",
+                f"{compat_registry_path}:{line_no}: claimed {profile} row {row_id} has producer_suites=none",
+            )
+        producers = [s.strip() for s in suites_raw.split(";") if s.strip()]
+        if not producers:
+            raise ProfileValidationError(
+                "compat_ledger_unbound_producer",
+                f"{compat_registry_path}:{line_no}: claimed {profile} row {row_id} has empty producer_suites",
+            )
+        unrequired = [s for s in producers if s not in required_scripts]
+        if unrequired:
+            raise ProfileValidationError(
+                "compat_ledger_unrequired_producer",
+                f"{compat_registry_path}:{line_no}: claimed {profile} row {row_id} references producer(s) "
+                f"not marked required in manifest: {unrequired}",
+            )
+        claimed_producers[row_id] = producers
+    return claimed_producers
+
+
+def evaluate_compatibility_ledger_gate(
+    repo_root: Path,
+    compat_registry_path: Path,
+    profile: str,
+    sha: str,
+    receipt_path: Path,
+    fg_binary: Path,
+    required_rows: list[ManifestRow],
+    campaign: dict,
+) -> str | None:
+    """Invoke the authoritative native Rust `fg compat-ledger generate|verify` CLI against
+    the candidate campaign's actual `receipt.ndjson` (`frankengit-p1rs`). Returns `None` on
+    admissible claims (exit 0) or a typed refusal cause on any blocked/invalid ledger."""
+    out_root = receipt_path.parent
+    ledger_dir = out_root / "compat-ledger"
+
+    # If the campaign ran the Tier A differential suite, materialize sibling tier_a_receipt.json
+    # using the repository-owned receipt generator so `fg compat-ledger` can verify Tier A rows.
+    has_tier_a = any(
+        r.script_path.startswith("scripts/e2e/suites/tier-a/") for r in required_rows
+    )
+    if has_tier_a:
+        tier_registry = repo_root / "registries" / "compatibility_tiers.tsv"
+        tier_helper = repo_root / "scripts" / "e2e" / "helpers" / "tier_a_receipt.py"
+        oracle_root = os.environ.get("FGIT_ORACLE_ROOT", "")
+        oracle_pin = os.environ.get("FGIT_ORACLE_PIN", "git-2.54.0")
+        oracle_receipt = (
+            Path(oracle_root) / "installs" / oracle_pin / "receipt.tsv"
+            if oracle_root
+            else Path("/nonexistent-oracle-receipt")
+        )
+        if not oracle_receipt.is_file():
+            campaign["compat_ledger"] = {
+                "status": "refused",
+                "reason": "tier_a_oracle_receipt_missing",
+                "oracle_receipt": str(oracle_receipt),
+            }
+            return "compat_ledger_tier_a_failed"
+        tier_proc = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(tier_helper),
+                str(tier_registry),
+                str(receipt_path),
+                str(fg_binary),
+                str(oracle_receipt),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if tier_proc.returncode != 0 or not tier_proc.stdout.strip():
+            campaign["compat_ledger"] = {
+                "status": "refused",
+                "reason": "tier_a_receipt_failed",
+                "tier_a_exit": tier_proc.returncode,
+            }
+            return "compat_ledger_tier_a_failed"
+        (out_root / "tier_a_receipt.json").write_text(tier_proc.stdout, encoding="utf-8")
+
+    base_args = [
+        "--profile",
+        profile,
+        "--revision",
+        sha,
+        "--receipts",
+        str(receipt_path),
+        "--registry",
+        str(compat_registry_path),
+        "--out",
+        str(ledger_dir),
+    ]
+    gen = subprocess.run(
+        [str(fg_binary), "compat-ledger", "generate", *base_args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    info: dict = {
+        "out_dir": str(ledger_dir),
+        "generate_exit": gen.returncode,
+    }
+    claims_file = ledger_dir / "claims.json"
+    if claims_file.is_file():
+        try:
+            claims_bytes = claims_file.read_bytes()
+            info["claims_sha256"] = hashlib.sha256(claims_bytes).hexdigest()
+            claims_doc = json.loads(claims_bytes.decode("utf-8"))
+            info["blocked"] = bool(claims_doc.get("blocked", True))
+            info["blocking_rows"] = [
+                row["id"]
+                for row in claims_doc.get("rows", [])
+                if row.get("blocking")
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            info["claims_parse_error"] = True
+    if gen.returncode == 1:
+        info["status"] = "blocked"
+        campaign["compat_ledger"] = info
+        return "compat_ledger_blocked"
+    if gen.returncode != 0:
+        info["status"] = "refused"
+        info["stderr"] = gen.stderr.strip()[:512]
+        campaign["compat_ledger"] = info
+        return "compat_ledger_refused"
+
+    ver = subprocess.run(
+        [str(fg_binary), "compat-ledger", "verify", *base_args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    info["verify_exit"] = ver.returncode
+    if ver.returncode != 0:
+        info["status"] = "verify_refused"
+        info["stderr"] = ver.stderr.strip()[:512]
+        campaign["compat_ledger"] = info
+        return "compat_ledger_refused"
+
+    info["status"] = "admissible"
+    campaign["compat_ledger"] = info
+    return None
+
+
 def verify_target_applicability(
     manifest_rows: list[ManifestRow],
     declared_target_raw: str | None,
@@ -1331,6 +1526,11 @@ def run_lane(args: argparse.Namespace) -> int:
         if args.profiles_registry
         else repo_root / "registries" / "release_profiles.tsv"
     )
+    compat_registry_path = (
+        args.compat_registry.resolve()
+        if args.compat_registry
+        else repo_root / "registries" / "compatibility_ledger.tsv"
+    )
     beads_path = (
         args.beads_jsonl.resolve()
         if args.beads_jsonl
@@ -1365,6 +1565,7 @@ def run_lane(args: argparse.Namespace) -> int:
         or args.manifest
         or args.bindings
         or args.profiles_registry
+        or args.compat_registry
         or args.beads_jsonl
         or args.host_target is not None
         or args.max_log_bytes != MAX_LOG
@@ -1444,6 +1645,10 @@ def run_lane(args: argparse.Namespace) -> int:
         )
         bindings = parse_suite_bindings(bindings_path)
         verify_suite_bindings(manifest_rows, bindings, beads, repo_root)
+        if args.compat_registry is not None or compat_registry_path.is_file():
+            verify_compatibility_ledger_coverage(
+                compat_registry_path, manifest_rows, profile
+            )
         target_check = verify_target_applicability(
             manifest_rows, args.target, host_target_raw
         )
@@ -1541,6 +1746,23 @@ def run_lane(args: argparse.Namespace) -> int:
                             cause = "bindings_changed"
                         else:
                             suites_passed = suites_required
+                            if compat_registry_path.is_file() and (
+                                mode == "release" or campaign.get("fg_binary")
+                            ):
+                                fg_bin_raw = campaign.get("fg_binary")
+                                if not fg_bin_raw:
+                                    cause = "compat_ledger_refused"
+                                else:
+                                    cause = evaluate_compatibility_ledger_gate(
+                                        repo_root,
+                                        compat_registry_path,
+                                        profile,
+                                        sha,
+                                        Path(campaign["receipt"]),
+                                        Path(fg_bin_raw),
+                                        required_rows,
+                                        campaign,
+                                    )
         except CampaignError as exc:
             cause = str(exc)
             if cause == "run_all_failed" and "receipt_sha256" in campaign:
@@ -1677,6 +1899,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Reviewed suite bindings TSV (defaults to <manifest_stem>.bindings.tsv; refused as override in release mode).",
     )
     parser.add_argument("--profiles-registry", type=Path, default=None)
+    parser.add_argument(
+        "--compat-registry",
+        type=Path,
+        default=None,
+        help="FG-090 compatibility ledger registry TSV (defaults to registries/compatibility_ledger.tsv; refused as override in release mode).",
+    )
     parser.add_argument("--beads-jsonl", type=Path, default=None)
     parser.add_argument("--run-all", type=Path, default=None)
     parser.add_argument("--gate-bead", default=FG091_BEAD_ID)

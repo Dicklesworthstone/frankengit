@@ -7,7 +7,8 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 fge_init fg046-webhook-delivery
 fge_context helper_runtime python3
 fge_kind e2e-binary
-fge_context bead 'frankengit-fg046-webhooks-qs6 frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
+fge_context bead frankengit-fg046-webhooks-qs6
+fge_context related_beads 'frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
 fge_context evidence_class native_cli_loopback_http
 fge_context non_claim 'No outbound HTTPS/TLS, receiver-side exactly-once delivery, Rust unit-test result, automatic backoff timing or power-loss proof.'
 fge_phase setup

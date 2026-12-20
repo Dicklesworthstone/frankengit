@@ -735,7 +735,23 @@ pub(super) fn load(
                     row.get("schema").and_then(Value::text) == Some("frankengit.e2e.suite.v1")
                 })
         {
-            return bind(target, runner(&bytes, name, deadline, check)?, None);
+            let runs = runner(&bytes, name, deadline, check)?;
+            let sibling_tier = path
+                .parent()
+                .map(|dir| dir.join("tier_a_receipt.json"))
+                .filter(|candidate| fs::symlink_metadata(candidate).is_ok_and(|m| m.is_file()));
+            let tier_summary = match sibling_tier {
+                Some(tier_path) => {
+                    let tier_name = tier_path
+                        .to_str()
+                        .filter(|s| s.len() <= 1024 && s.bytes().all(|b| (32..=126).contains(&b)))
+                        .ok_or("invalid Tier A receipt path")?;
+                    let tier_bytes = read(&tier_path, budget, deadline)?;
+                    Some(tier(&tier_bytes, tier_name)?)
+                }
+                None => None,
+            };
+            return bind(target, runs, tier_summary);
         }
         if name.ends_with(".json") {
             if summary.is_some() {

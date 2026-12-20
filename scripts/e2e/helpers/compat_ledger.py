@@ -18,6 +18,7 @@ SUITES = (
     "node/first_clone",
     "node/first_push",
     "node/sha256_repo_roundtrip",
+    "node/source_tree_archive",
     "node/tag_lifecycle",
     "transport/smart_http_smoke",
     "node/stock_http_receive",
