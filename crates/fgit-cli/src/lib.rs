@@ -322,6 +322,8 @@ pub enum CliRefusal {
         /// The failed explicit node shutdown.
         cleanup: Box<fgit_node::NodeRefusal>,
     },
+    /// Unknown `--delta-base-mode` value (`linear` or `arborescence` expected).
+    InvalidDeltaBaseMode(String),
 }
 
 impl Display for CliRefusal {
@@ -374,6 +376,10 @@ impl Display for CliRefusal {
             Self::InvalidPackCompression(value) => write!(
                 formatter,
                 "invalid --pack-compression `{value}`: expected default or adaptive"
+            ),
+            Self::InvalidDeltaBaseMode(value) => write!(
+                formatter,
+                "invalid --delta-base-mode `{value}`: expected linear or arborescence"
             ),
             Self::ExportMaterialization(error) => {
                 write!(
@@ -513,6 +519,7 @@ impl Error for CliRefusal {
             | Self::ImportRefused(_)
             | Self::InvalidServeLimit { .. }
             | Self::InvalidPackCompression(_)
+            | Self::InvalidDeltaBaseMode(_)
             | Self::InvalidPosition(_) => None,
         }
     }
@@ -1455,6 +1462,8 @@ struct ServeEnvelope {
     pack_max_blob_bytes: Option<usize>,
     /// Explicit encoder choice; absence preserves the node's configuration.
     adaptive_pack_compression: Option<bool>,
+    /// Explicit delta-base topology selector (`linear` or `arborescence`).
+    delta_base_mode: Option<fgit_pack::DeltaBaseMode>,
     /// Shared, process-local pack computation cache; zero disables retention.
     pack_cache_bytes: Option<usize>,
     /// Shared received-pack representations, independent of computation cache.
@@ -1541,6 +1550,9 @@ impl ServeEnvelope {
         if let Some(enabled) = self.adaptive_pack_compression {
             configuration = configuration.with_adaptive_pack_compression(enabled);
         }
+        if let Some(mode) = self.delta_base_mode {
+            configuration = configuration.with_delta_base_mode(mode);
+        }
         Ok(configuration)
     }
 }
@@ -1566,6 +1578,17 @@ pub fn parse_pack_compression(value: &str) -> Result<bool, CliRefusal> {
         "adaptive" => Ok(true),
         _ => Err(CliRefusal::InvalidPackCompression(value.to_owned())),
     }
+}
+
+/// Parses `--delta-base-mode` shared by `fg export`, `fg serve`, `fg serve-http`,
+/// and `fg serve-ssh` (`frankengit-szl7`).
+///
+/// Only `linear` (rollback/default) and `arborescence` (depth-bounded `<= 50`
+/// Chu-Liu/Edmonds optimal delta-base selection) are accepted; all other values
+/// fail closed.
+pub fn parse_delta_base_mode(value: &str) -> Result<fgit_pack::DeltaBaseMode, CliRefusal> {
+    fgit_pack::DeltaBaseMode::parse(value)
+        .map_err(|_| CliRefusal::InvalidDeltaBaseMode(value.to_owned()))
 }
 
 /// Parses the selected-blob serving/export flag shared by every transport.
@@ -1667,6 +1690,15 @@ fn extract_serve_envelope(
             }
             let value = arguments.get(index + 1).ok_or(CliRefusal::Usage)?;
             envelope.adaptive_pack_compression = Some(parse_pack_compression(value)?);
+            index += 2;
+            continue;
+        }
+        if (is_serve || is_export) && argument == "--delta-base-mode" {
+            if envelope.delta_base_mode.is_some() {
+                return Err(CliRefusal::Usage);
+            }
+            let value = arguments.get(index + 1).ok_or(CliRefusal::Usage)?;
+            envelope.delta_base_mode = Some(parse_delta_base_mode(value)?);
             index += 2;
             continue;
         }

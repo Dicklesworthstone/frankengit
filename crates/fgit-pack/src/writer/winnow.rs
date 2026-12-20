@@ -223,7 +223,7 @@ impl WinnowStream {
 /// Bounded open-addressed compact `u32` fingerprint table over one candidate
 /// delta base.
 #[derive(Clone, Debug)]
-pub(super) struct WinnowIndex {
+pub(crate) struct WinnowIndex {
     slot_fingerprints: Vec<u32>,
     slot_offsets: Vec<u32>,
     mask: u32,
@@ -587,6 +587,61 @@ pub(super) fn scan_winnowed_delta_program(
 
     emit_insert_run(&target[literal_start..], &mut program)?;
     Ok((program.len() < limit).then_some(program))
+}
+
+/// Computes a deterministic bottom-`sketch_size` Robust Winnowing fingerprint
+/// sketch over `data` using the exact same 16-byte cyclic Buzhash and sliding
+/// window used by [`WinnowIndex::build`]. Pure integer math, zero `HashMap`.
+pub(super) fn winnowed_sketch_hashes(
+    data: &[u8],
+    sketch_size: usize,
+    deadline: &mut impl Deadline,
+) -> Result<Vec<u32>, PackWriteError> {
+    if data.len() < DELTA_INDEX_BLOCK_BYTES || sketch_size == 0 {
+        return Ok(Vec::new());
+    }
+    let window = if data.len() < 1024 {
+        4
+    } else if data.len() <= WINNOWING_SMALL_BASE_THRESHOLD {
+        WINNOWING_SMALL_WINDOW_BYTES
+    } else {
+        WINNOWING_WINDOW_BYTES
+    };
+    let mut stream = WinnowStream::new(window)?;
+    let last_pos = data.len() - DELTA_INDEX_BLOCK_BYTES;
+    let mut hash = buzhash_block(&data[..DELTA_INDEX_BLOCK_BYTES]);
+    let mut bottom: Vec<u32> = Vec::with_capacity(sketch_size.min(64));
+
+    let mut insert_bottom = |fp: u32| {
+        if bottom.len() == sketch_size && fp >= bottom[sketch_size - 1] {
+            return;
+        }
+        match bottom.binary_search(&fp) {
+            Ok(_) => {}
+            Err(pos) => {
+                if bottom.len() < sketch_size {
+                    bottom.insert(pos, fp);
+                } else if pos < sketch_size {
+                    bottom.pop();
+                    bottom.insert(pos, fp);
+                }
+            }
+        }
+    };
+
+    if let Some((_, fp)) = stream.push(0, hash) {
+        insert_bottom(fp);
+    }
+    for pos in 1..=last_pos {
+        if pos % DELTA_INDEX_CHECKPOINT_STRIDE == 0 {
+            checkpoint(deadline)?;
+        }
+        hash = buzhash_roll(hash, data[pos - 1], data[pos + DELTA_INDEX_BLOCK_BYTES - 1]);
+        if let Some((_, fp)) = stream.push(pos, hash) {
+            insert_bottom(fp);
+        }
+    }
+    Ok(bottom)
 }
 
 #[cfg(test)]

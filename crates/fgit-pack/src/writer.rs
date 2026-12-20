@@ -37,6 +37,10 @@ use fgit_deflate::{
 };
 use fgit_git_object::{AcceptanceProfile, ObjectError, ObjectType, ParseLimits};
 
+use crate::delta_arborescence::{
+    ArborescenceClusterPlan, ArborescenceConfig, DeltaBaseMode, MAX_ARBORESCENCE_DELTA_DEPTH,
+    plan_cluster_delta_arborescence,
+};
 use crate::{
     Deadline, ObjectFormat, ObjectId, PackError, PackLimits, checkpoint, object_id_from_bytes,
     verify_native_object_structure,
@@ -541,6 +545,38 @@ impl PackWriteProfile {
         ..Self::COMPRESSED_WINNOWED_V1
     };
 
+    /// [`Self::COMPRESSED_WINNOWED_V1`] paired with depth-bounded (`<= 50`)
+    /// Chu-Liu/Edmonds optimal delta-base arborescence (`frankengit-szl7`).
+    pub const COMPRESSED_ARBORESCENCE_V1: Self = Self {
+        id: "git-pack-compressed-arborescence-v1",
+        max_delta_depth: MAX_ARBORESCENCE_DELTA_DEPTH,
+        ..Self::COMPRESSED_WINNOWED_V1
+    };
+
+    /// [`Self::COMPRESSED_ARBORESCENCE_V1`] with independently proven client-held
+    /// thin bases (`REF_DELTA`).
+    pub const COMPRESSED_ARBORESCENCE_V1_THIN: Self = Self {
+        id: "git-pack-compressed-arborescence-v1-thin",
+        thin: true,
+        ..Self::COMPRESSED_ARBORESCENCE_V1
+    };
+
+    /// [`Self::ADAPTIVE_WINNOWED_V1`] paired with depth-bounded (`<= 50`)
+    /// Chu-Liu/Edmonds optimal delta-base arborescence (`frankengit-szl7`).
+    pub const ADAPTIVE_ARBORESCENCE_V1: Self = Self {
+        id: "git-pack-adaptive-arborescence-v1",
+        max_delta_depth: MAX_ARBORESCENCE_DELTA_DEPTH,
+        ..Self::ADAPTIVE_WINNOWED_V1
+    };
+
+    /// [`Self::ADAPTIVE_ARBORESCENCE_V1`] with independently proven client-held
+    /// thin bases (`REF_DELTA`).
+    pub const ADAPTIVE_ARBORESCENCE_V1_THIN: Self = Self {
+        id: "git-pack-adaptive-arborescence-v1-thin",
+        thin: true,
+        ..Self::ADAPTIVE_ARBORESCENCE_V1
+    };
+
     const fn streams_blob(self, kind: ObjectType, length: usize) -> bool {
         matches!(kind, ObjectType::Blob)
             && match self.stream_blob_threshold {
@@ -704,6 +740,8 @@ pub struct PackPlanner {
     profile: PackWriteProfile,
     limits: PackLimits,
     cache: Option<Arc<PackComputationCache>>,
+    delta_base_mode: DeltaBaseMode,
+    arborescence_config: ArborescenceConfig,
 }
 
 impl PackPlanner {
@@ -715,7 +753,35 @@ impl PackPlanner {
             profile,
             limits,
             cache: None,
+            delta_base_mode: DeltaBaseMode::Linear,
+            arborescence_config: ArborescenceConfig {
+                out_degree: crate::delta_arborescence::DEFAULT_ARBORESCENCE_OUT_DEGREE,
+                max_delta_depth: MAX_ARBORESCENCE_DELTA_DEPTH,
+                max_workspace_bytes: crate::delta_arborescence::MAX_ARBORESCENCE_WORKSPACE_BYTES,
+            },
         }
+    }
+
+    /// Selects linear sliding-window (`Linear`, default) or depth-bounded
+    /// Chu-Liu/Edmonds optimal delta-base arborescence (`Arborescence`).
+    #[must_use]
+    pub const fn with_delta_base_mode(mut self, mode: DeltaBaseMode) -> Self {
+        self.delta_base_mode = mode;
+        self
+    }
+
+    /// Configures depth, out-degree, and `<= 16 MiB` workspace RAM caps for
+    /// [`DeltaBaseMode::Arborescence`].
+    #[must_use]
+    pub const fn with_arborescence_config(mut self, config: ArborescenceConfig) -> Self {
+        self.arborescence_config = config;
+        self
+    }
+
+    /// Returns the active [`DeltaBaseMode`].
+    #[must_use]
+    pub const fn delta_base_mode(&self) -> DeltaBaseMode {
+        self.delta_base_mode
     }
 
     /// Reuse pure delta computations after ordinary selection and validation.
@@ -999,6 +1065,469 @@ impl PackPlanner {
         selector.cache.clone_from(&self.cache);
         let mut total_object_bytes = 0_usize;
         let mut delta_count = 0_usize;
+
+        if self.delta_base_mode == DeltaBaseMode::Arborescence && self.profile.max_delta_depth > 0 {
+            let mut run_start = 0_usize;
+            while run_start < order.len() {
+                let run_type = order[run_start].object_type;
+                let mut run_end = run_start + 1;
+                while run_end < order.len() && order[run_end].object_type == run_type {
+                    run_end += 1;
+                }
+                let run = &order[run_start..run_end];
+                let mut cluster_objects: Vec<CanonicalPackObject> = Vec::new();
+                let mut cluster_bytes = 0_usize;
+                let mut exceeded_cache = false;
+                let mut consumed_in_run = 0_usize;
+
+                for &key in run {
+                    checkpoint(deadline)?;
+                    let stream = if self.profile.stream_blob_threshold.is_some()
+                        && key.object_type == ObjectType::Blob
+                    {
+                        let opened = source.open_blob(&key.id);
+                        checkpoint(deadline)?;
+                        opened?
+                    } else {
+                        None
+                    };
+                    let object = if let Some(blob) = stream {
+                        blob.validate_key(key)?;
+                        let next_total = selected_object_total(
+                            blob.length(),
+                            total_object_bytes,
+                            &self.limits,
+                            &writer.limits,
+                        )?;
+                        if self.profile.streams_blob(ObjectType::Blob, blob.length()) {
+                            total_object_bytes = next_total;
+                            compression.push(blob_stream::emit_blob(
+                                &mut emitter,
+                                blob,
+                                &mut offsets,
+                                encoder,
+                                self.profile,
+                                deadline,
+                            )?);
+                            consumed_in_run += 1;
+                            continue;
+                        }
+                        blob.into_buffered(deadline)?
+                    } else {
+                        let loaded = source.load(&key.id);
+                        checkpoint(deadline)?;
+                        loaded?
+                    };
+                    if object.id != key.id {
+                        return Err(PackWriteError::SourceIdentityMismatch {
+                            requested: key.id,
+                            returned: object.id,
+                        });
+                    }
+                    if object.object_type != key.object_type
+                        || object.recency != key.recency
+                        || object.path_hash != key.path_hash
+                    {
+                        return Err(PackWriteError::SourceOrderMismatch(key.id));
+                    }
+                    total_object_bytes = selected_object_total(
+                        object.body.len(),
+                        total_object_bytes,
+                        &self.limits,
+                        &writer.limits,
+                    )?;
+                    if self
+                        .profile
+                        .streams_blob(object.object_type, object.body.len())
+                    {
+                        compression.push(blob_stream::emit_blob(
+                            &mut emitter,
+                            CanonicalBlobStream::from_buffered(object),
+                            &mut offsets,
+                            encoder,
+                            self.profile,
+                            deadline,
+                        )?);
+                        consumed_in_run += 1;
+                        continue;
+                    }
+                    verify_native_object_structure(
+                        self.format,
+                        object.object_type,
+                        &object.body,
+                        &object.id,
+                        AcceptanceProfile::GitCompatibleImport,
+                        &object_parse_limits(self.format, &self.limits),
+                    )?;
+                    cluster_bytes = cluster_bytes.saturating_add(object.body.len());
+                    cluster_objects.push(object);
+                    consumed_in_run += 1;
+                    if cluster_bytes > self.limits.max_cached_bytes {
+                        exceeded_cache = true;
+                        break;
+                    }
+                }
+
+                if !exceeded_cache && cluster_objects.len() >= 2 {
+                    let effective_cfg = ArborescenceConfig {
+                        out_degree: self.arborescence_config.out_degree,
+                        max_delta_depth: self
+                            .arborescence_config
+                            .max_delta_depth
+                            .min(self.profile.max_delta_depth)
+                            .min(self.limits.max_delta_depth)
+                            .min(MAX_ARBORESCENCE_DELTA_DEPTH),
+                        max_workspace_bytes: self.arborescence_config.max_workspace_bytes,
+                    };
+                    if let ArborescenceClusterPlan::Arborescence { items, .. } =
+                        plan_cluster_delta_arborescence(
+                            &cluster_objects,
+                            effective_cfg,
+                            &self.limits,
+                            deadline,
+                        )?
+                    {
+                        let base_offset = offsets.len();
+                        let mut slots: Vec<Option<CanonicalPackObject>> =
+                            cluster_objects.into_iter().map(Some).collect();
+                        let mut has_children = vec![false; items.len()];
+                        for item in &items {
+                            if let Some(d) = &item.delta {
+                                has_children[d.base_emission_index] = true;
+                            }
+                        }
+                        for (emit_pos, item) in items.into_iter().enumerate() {
+                            checkpoint(deadline)?;
+                            let object = slots[item.object_index]
+                                .take()
+                                .expect("arborescence visits each object exactly once");
+                            let delta = match item.delta {
+                                Some(d) => Some(PlannedDelta {
+                                    base: PlannedDeltaBase::Pack(
+                                        base_offset + d.base_emission_index,
+                                    ),
+                                    depth: d.depth,
+                                    program: d.program,
+                                }),
+                                None if self.profile.thin
+                                    && !offers.is_empty()
+                                    && !has_children[emit_pos] =>
+                                {
+                                    let external = self.load_target_thin_bases(
+                                        source,
+                                        &offers,
+                                        object.id,
+                                        &mut counted_bases,
+                                        &mut total_base_bytes,
+                                        deadline,
+                                    )?;
+                                    let mut best_thin: Option<PlannedDelta> = None;
+                                    for base in &external.objects {
+                                        if base.object_type != object.object_type {
+                                            continue;
+                                        }
+                                        let bound = best_thin
+                                            .as_ref()
+                                            .map_or(object.body.len(), |c| {
+                                                c.effective_len().min(object.body.len())
+                                            })
+                                            .saturating_sub(base.id.as_bytes().len());
+                                        let idx = build_winnowed_index_for_arborescence(
+                                            &base.body,
+                                            &self.limits,
+                                            deadline,
+                                        )?;
+                                        if let Some(prog) = compute_winnowed_delta_for_arborescence(
+                                            &base.body,
+                                            &object.body,
+                                            idx.as_ref(),
+                                            bound,
+                                            deadline,
+                                        )? && best_thin.as_ref().is_none_or(|c| {
+                                            prog.len() + base.id.as_bytes().len()
+                                                < c.effective_len()
+                                        }) {
+                                            best_thin = Some(PlannedDelta {
+                                                base: PlannedDeltaBase::Client(base.id),
+                                                depth: 1,
+                                                program: prog,
+                                            });
+                                        }
+                                    }
+                                    best_thin
+                                }
+                                None => None,
+                            };
+                            let entry = PackPlanEntry { object, delta };
+                            if let Some(delta) = entry.delta.as_ref() {
+                                writer.limits.object_size(delta.program.len())?;
+                                if delta.base_index().is_none() && !self.profile.thin {
+                                    return Err(PackWriteError::ThinBasesNotPermitted);
+                                }
+                            }
+                            let (receipt, is_delta) = emit_planned_entry(
+                                &mut emitter,
+                                &entry,
+                                &mut offsets,
+                                encoder,
+                                deadline,
+                            )?;
+                            if is_delta {
+                                delta_count = delta_count.checked_add(1).ok_or(
+                                    PackError::IntegerOverflow {
+                                        context: "pack delta count",
+                                    },
+                                )?;
+                            }
+                            compression.push(receipt);
+                        }
+                        // Arborescence cluster emitted directly into `offsets`.
+                    } else {
+                        // MemoryBudgetExceeded fallback: re-use loaded cluster_objects linearly below,
+                        // anchored at `offsets.len()` so OFS_DELTA base indices address this cluster.
+                        let mut fallback_selector = DeltaSelector::new_at_offset(
+                            self.profile,
+                            &self.limits,
+                            None,
+                            offsets.len(),
+                        )?;
+                        fallback_selector.cache.clone_from(&self.cache);
+                        for object in cluster_objects {
+                            let external = self.load_target_thin_bases(
+                                source,
+                                &offers,
+                                object.id,
+                                &mut counted_bases,
+                                &mut total_base_bytes,
+                                deadline,
+                            )?;
+                            let delta = fallback_selector.decide(&object, &external, deadline)?;
+                            drop(external);
+                            let entry = PackPlanEntry { object, delta };
+                            if let Some(delta) = entry.delta.as_ref() {
+                                writer.limits.object_size(delta.program.len())?;
+                                if delta.base_index().is_none() && !self.profile.thin {
+                                    return Err(PackWriteError::ThinBasesNotPermitted);
+                                }
+                            }
+                            checkpoint(deadline)?;
+                            let (receipt, is_delta) = emit_planned_entry(
+                                &mut emitter,
+                                &entry,
+                                &mut offsets,
+                                encoder,
+                                deadline,
+                            )?;
+                            if is_delta {
+                                delta_count = delta_count.checked_add(1).ok_or(
+                                    PackError::IntegerOverflow {
+                                        context: "pack delta count",
+                                    },
+                                )?;
+                            }
+                            compression.push(receipt);
+                            fallback_selector.push(entry)?;
+                            if fallback_selector.window.resident_bytes
+                                > self.limits.max_cached_bytes
+                            {
+                                return Err(PackWriteError::WindowCacheLimit {
+                                    resident: fallback_selector.window.resident_bytes,
+                                    limit: self.limits.max_cached_bytes,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    // Single object or exceeded_cache: emit already-loaded + remaining keys linearly,
+                    // anchored at `offsets.len()` so OFS_DELTA base indices address this cluster.
+                    let mut fallback_selector = DeltaSelector::new_at_offset(
+                        self.profile,
+                        &self.limits,
+                        None,
+                        offsets.len(),
+                    )?;
+                    fallback_selector.cache.clone_from(&self.cache);
+                    for object in cluster_objects {
+                        let external = self.load_target_thin_bases(
+                            source,
+                            &offers,
+                            object.id,
+                            &mut counted_bases,
+                            &mut total_base_bytes,
+                            deadline,
+                        )?;
+                        let delta = fallback_selector.decide(&object, &external, deadline)?;
+                        drop(external);
+                        let entry = PackPlanEntry { object, delta };
+                        if let Some(delta) = entry.delta.as_ref() {
+                            writer.limits.object_size(delta.program.len())?;
+                            if delta.base_index().is_none() && !self.profile.thin {
+                                return Err(PackWriteError::ThinBasesNotPermitted);
+                            }
+                        }
+                        checkpoint(deadline)?;
+                        let (receipt, is_delta) = emit_planned_entry(
+                            &mut emitter,
+                            &entry,
+                            &mut offsets,
+                            encoder,
+                            deadline,
+                        )?;
+                        if is_delta {
+                            delta_count =
+                                delta_count
+                                    .checked_add(1)
+                                    .ok_or(PackError::IntegerOverflow {
+                                        context: "pack delta count",
+                                    })?;
+                        }
+                        compression.push(receipt);
+                        fallback_selector.push(entry)?;
+                        if fallback_selector.window.resident_bytes > self.limits.max_cached_bytes {
+                            return Err(PackWriteError::WindowCacheLimit {
+                                resident: fallback_selector.window.resident_bytes,
+                                limit: self.limits.max_cached_bytes,
+                            });
+                        }
+                    }
+                    for &key in &run[consumed_in_run..] {
+                        checkpoint(deadline)?;
+                        let stream = if self.profile.stream_blob_threshold.is_some()
+                            && key.object_type == ObjectType::Blob
+                        {
+                            let opened = source.open_blob(&key.id);
+                            checkpoint(deadline)?;
+                            opened?
+                        } else {
+                            None
+                        };
+                        let object = if let Some(blob) = stream {
+                            blob.validate_key(key)?;
+                            let next_total = selected_object_total(
+                                blob.length(),
+                                total_object_bytes,
+                                &self.limits,
+                                &writer.limits,
+                            )?;
+                            if self.profile.streams_blob(ObjectType::Blob, blob.length()) {
+                                total_object_bytes = next_total;
+                                compression.push(blob_stream::emit_blob(
+                                    &mut emitter,
+                                    blob,
+                                    &mut offsets,
+                                    encoder,
+                                    self.profile,
+                                    deadline,
+                                )?);
+                                fallback_selector.advance_streamed_blob()?;
+                                continue;
+                            }
+                            blob.into_buffered(deadline)?
+                        } else {
+                            let loaded = source.load(&key.id);
+                            checkpoint(deadline)?;
+                            loaded?
+                        };
+                        if object.id != key.id {
+                            return Err(PackWriteError::SourceIdentityMismatch {
+                                requested: key.id,
+                                returned: object.id,
+                            });
+                        }
+                        if object.object_type != key.object_type
+                            || object.recency != key.recency
+                            || object.path_hash != key.path_hash
+                        {
+                            return Err(PackWriteError::SourceOrderMismatch(key.id));
+                        }
+                        total_object_bytes = selected_object_total(
+                            object.body.len(),
+                            total_object_bytes,
+                            &self.limits,
+                            &writer.limits,
+                        )?;
+                        if self
+                            .profile
+                            .streams_blob(object.object_type, object.body.len())
+                        {
+                            compression.push(blob_stream::emit_blob(
+                                &mut emitter,
+                                CanonicalBlobStream::from_buffered(object),
+                                &mut offsets,
+                                encoder,
+                                self.profile,
+                                deadline,
+                            )?);
+                            fallback_selector.advance_streamed_blob()?;
+                            continue;
+                        }
+                        verify_native_object_structure(
+                            self.format,
+                            object.object_type,
+                            &object.body,
+                            &object.id,
+                            AcceptanceProfile::GitCompatibleImport,
+                            &object_parse_limits(self.format, &self.limits),
+                        )?;
+                        let external = self.load_target_thin_bases(
+                            source,
+                            &offers,
+                            key.id,
+                            &mut counted_bases,
+                            &mut total_base_bytes,
+                            deadline,
+                        )?;
+                        let delta = fallback_selector.decide(&object, &external, deadline)?;
+                        drop(external);
+                        let entry = PackPlanEntry { object, delta };
+                        if let Some(delta) = entry.delta.as_ref() {
+                            writer.limits.object_size(delta.program.len())?;
+                            if delta.base_index().is_none() && !self.profile.thin {
+                                return Err(PackWriteError::ThinBasesNotPermitted);
+                            }
+                        }
+                        checkpoint(deadline)?;
+                        let (receipt, is_delta) = emit_planned_entry(
+                            &mut emitter,
+                            &entry,
+                            &mut offsets,
+                            encoder,
+                            deadline,
+                        )?;
+                        if is_delta {
+                            delta_count =
+                                delta_count
+                                    .checked_add(1)
+                                    .ok_or(PackError::IntegerOverflow {
+                                        context: "pack delta count",
+                                    })?;
+                        }
+                        compression.push(receipt);
+                        fallback_selector.push(entry)?;
+                        if fallback_selector.window.resident_bytes > self.limits.max_cached_bytes {
+                            return Err(PackWriteError::WindowCacheLimit {
+                                resident: fallback_selector.window.resident_bytes,
+                                limit: self.limits.max_cached_bytes,
+                            });
+                        }
+                    }
+                }
+                run_start = run_end;
+            }
+            let checksum = emitter.finish_and_emit_trailer(deadline)?;
+            let output_bytes = emitter.bytes_written();
+            staged.promote()?;
+            return Ok(PackWriteReceipt {
+                profile: self.profile,
+                checksum,
+                object_count: count,
+                delta_count,
+                total_object_bytes,
+                output_bytes,
+                compression,
+            });
+        }
+
         for key in order {
             checkpoint(deadline)?;
             let stream = if self.profile.stream_blob_threshold.is_some()
@@ -1343,6 +1872,124 @@ impl PackPlanner {
         deadline: &mut impl Deadline,
     ) -> Result<PackPlan, PackWriteError> {
         objects.sort_unstable_by(compare_pack_objects);
+        if self.delta_base_mode == DeltaBaseMode::Arborescence && self.profile.max_delta_depth > 0 {
+            let effective_cfg = ArborescenceConfig {
+                out_degree: self.arborescence_config.out_degree,
+                max_delta_depth: self
+                    .arborescence_config
+                    .max_delta_depth
+                    .min(self.profile.max_delta_depth)
+                    .min(self.limits.max_delta_depth)
+                    .min(MAX_ARBORESCENCE_DELTA_DEPTH),
+                max_workspace_bytes: self.arborescence_config.max_workspace_bytes,
+            };
+            let mut entries = Vec::with_capacity(objects.len());
+            let mut run_start = 0_usize;
+            while run_start < objects.len() {
+                let run_type = objects[run_start].object_type;
+                let mut run_end = run_start + 1;
+                while run_end < objects.len() && objects[run_end].object_type == run_type {
+                    run_end += 1;
+                }
+                let slice = &objects[run_start..run_end];
+                let base_offset = entries.len();
+                if slice.len() >= 2
+                    && let ArborescenceClusterPlan::Arborescence { items, .. } =
+                        plan_cluster_delta_arborescence(
+                            slice,
+                            effective_cfg,
+                            &self.limits,
+                            deadline,
+                        )?
+                {
+                    let mut has_children = vec![false; items.len()];
+                    for item in &items {
+                        if let Some(d) = &item.delta {
+                            has_children[d.base_emission_index] = true;
+                        }
+                    }
+                    for (emit_pos, item) in items.into_iter().enumerate() {
+                        let object = slice[item.object_index].clone();
+                        let delta = match item.delta {
+                            Some(d) => Some(PlannedDelta {
+                                base: PlannedDeltaBase::Pack(base_offset + d.base_emission_index),
+                                depth: d.depth,
+                                program: d.program,
+                            }),
+                            None if self.profile.thin
+                                && !external.objects.is_empty()
+                                && !has_children[emit_pos] =>
+                            {
+                                let mut best_thin: Option<PlannedDelta> = None;
+                                for &pos in external
+                                    .by_target
+                                    .get(&object.id)
+                                    .map_or(&[][..], Vec::as_slice)
+                                {
+                                    let base = &external.objects[pos];
+                                    if base.object_type != object.object_type {
+                                        continue;
+                                    }
+                                    let bound = best_thin
+                                        .as_ref()
+                                        .map_or(object.body.len(), |c| {
+                                            c.effective_len().min(object.body.len())
+                                        })
+                                        .saturating_sub(base.id.as_bytes().len());
+                                    let idx = build_winnowed_index_for_arborescence(
+                                        &base.body,
+                                        &self.limits,
+                                        deadline,
+                                    )?;
+                                    if let Some(prog) = compute_winnowed_delta_for_arborescence(
+                                        &base.body,
+                                        &object.body,
+                                        idx.as_ref(),
+                                        bound,
+                                        deadline,
+                                    )? && best_thin.as_ref().is_none_or(|c| {
+                                        prog.len() + base.id.as_bytes().len() < c.effective_len()
+                                    }) {
+                                        best_thin = Some(PlannedDelta {
+                                            base: PlannedDeltaBase::Client(base.id),
+                                            depth: 1,
+                                            program: prog,
+                                        });
+                                    }
+                                }
+                                best_thin
+                            }
+                            None => None,
+                        };
+                        entries.push(PackPlanEntry { object, delta });
+                    }
+                } else {
+                    let mut linear = select_deltas_cached(
+                        slice,
+                        external,
+                        self.profile,
+                        &self.limits,
+                        self.cache.clone(),
+                        deadline,
+                    )?;
+                    for entry in &mut linear {
+                        if let Some(delta) = &mut entry.delta
+                            && let PlannedDeltaBase::Pack(idx) = &mut delta.base
+                        {
+                            *idx += base_offset;
+                        }
+                    }
+                    entries.extend(linear);
+                }
+                run_start = run_end;
+            }
+            return Ok(PackPlan {
+                format: self.format,
+                profile: self.profile,
+                entries,
+                total_object_bytes,
+            });
+        }
         let entries = select_deltas_cached(
             &objects,
             external,
@@ -2276,6 +2923,18 @@ impl<'limits> DeltaSelector<'limits> {
         limits: &'limits PackLimits,
         retain: Option<usize>,
     ) -> Result<Self, PackWriteError> {
+        Self::new_at_offset(profile, limits, retain, 0)
+    }
+
+    /// Creates a selector whose first pushed entry occupies absolute pack index
+    /// `base_offset`, so emitted `PlannedDeltaBase::Pack(idx)` values directly
+    /// index `offsets` even after preceding clusters or streamed blobs.
+    fn new_at_offset(
+        profile: PackWriteProfile,
+        limits: &'limits PackLimits,
+        retain: Option<usize>,
+        base_offset: usize,
+    ) -> Result<Self, PackWriteError> {
         let capacity = retain.unwrap_or(profile.delta_window.saturating_add(1));
         let mut entries = VecDeque::new();
         entries
@@ -2293,13 +2952,13 @@ impl<'limits> DeltaSelector<'limits> {
             profile,
             limits,
             window: DeltaWindow {
-                first: 0,
+                first: base_offset,
                 entries,
                 fanout,
                 evict: retain.is_none(),
                 count: profile.delta_window,
                 bytes: profile.delta_window_bytes,
-                start: 0,
+                start: base_offset,
                 candidate_bytes: 0,
                 resident_bytes: 0,
             },
@@ -2891,6 +3550,53 @@ fn make_delta_program_with(
     }
 }
 
+/// Computes a compact bottom-`sketch_size` Robust Winnowing fingerprint sketch
+/// for arborescence candidate-similarity graph construction.
+pub(crate) fn winnowed_sketch_hashes(
+    data: &[u8],
+    sketch_size: usize,
+    deadline: &mut impl Deadline,
+) -> Result<Vec<u32>, PackWriteError> {
+    winnow::winnowed_sketch_hashes(data, sketch_size, deadline)
+}
+
+/// Builds a single bounded `BaseDeltaIndex::Winnowed` for arborescence edge evaluation.
+pub(crate) fn build_winnowed_index_for_arborescence(
+    base: &[u8],
+    limits: &PackLimits,
+    deadline: &mut impl Deadline,
+) -> Result<Option<BaseDeltaIndex>, PackWriteError> {
+    BaseDeltaIndex::build_for_search(base, DeltaSearch::WinnowedBlocks, limits, deadline)
+}
+
+/// Exact heap footprint in bytes of a winnowed delta base index.
+pub(crate) fn winnowed_index_memory_bytes(index: &BaseDeltaIndex) -> usize {
+    match index {
+        BaseDeltaIndex::Winnowed(w) => w.heap_bytes(),
+        BaseDeltaIndex::Uniform(_) => 0,
+    }
+}
+
+/// Computes the shortest Git delta program (`WinnowedBlocks` vs `PrefixSuffix`)
+/// strictly shorter than `bound` for one directed arborescence candidate edge.
+pub(crate) fn compute_winnowed_delta_for_arborescence(
+    base: &[u8],
+    target: &[u8],
+    index: Option<&BaseDeltaIndex>,
+    bound: usize,
+    deadline: &mut impl Deadline,
+) -> Result<Option<Vec<u8>>, PackWriteError> {
+    make_delta_program_with(
+        base,
+        target,
+        DeltaSearch::WinnowedBlocks,
+        index,
+        None,
+        bound,
+        deadline,
+    )
+}
+
 /// Encodes the target as copy-prefix, insert-middle, copy-suffix.
 #[cfg(test)]
 fn make_prefix_suffix_delta_program(base: &[u8], target: &[u8]) -> Result<Vec<u8>, PackWriteError> {
@@ -2974,7 +3680,7 @@ pub fn encode_delta_program(
 
 /// Bounded uniform-stride hashed block index over one candidate delta base.
 #[derive(Clone, Debug)]
-struct UniformDeltaIndex {
+pub(crate) struct UniformDeltaIndex {
     /// Bucket heads, indexed by fingerprint; [`Self::NONE`] when empty.
     heads: Vec<u32>,
     /// Next candidate in the same bucket, parallel to `offsets`.
@@ -3087,7 +3793,7 @@ impl UniformDeltaIndex {
 /// uniform-stride indexing ([`DeltaSearch::IndexedBlocks`]) and shift-invariant
 /// Robust Winnowing ([`DeltaSearch::WinnowedBlocks`]).
 #[derive(Clone, Debug)]
-enum BaseDeltaIndex {
+pub(crate) enum BaseDeltaIndex {
     Uniform(UniformDeltaIndex),
     Winnowed(winnow::WinnowIndex),
 }

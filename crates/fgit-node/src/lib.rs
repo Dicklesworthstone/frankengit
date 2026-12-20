@@ -9531,6 +9531,7 @@ impl NodeFeatureFlags {
     const HTTP_QUEUE_MANAGEMENT: u16 = 1 << 8;
     const HTTP_QUEUE_LANDINGS: u16 = 1 << 9;
     const HTTP_DISCUSSIONS: u16 = 1 << 10;
+    const DELTA_BASE_ARBORESCENCE: u16 = 1 << 11;
 
     const fn has(self, flag: u16) -> bool {
         (self.0 & flag) != 0
@@ -10563,6 +10564,30 @@ impl NodeConfig {
             .has(NodeFeatureFlags::ADAPTIVE_PACK_COMPRESSION)
     }
 
+    /// Selects delta-base topology mode (`Linear` default/rollback or
+    /// `Arborescence` depth-bounded Chu-Liu/Edmonds optimal base selection,
+    /// `frankengit-szl7`).
+    #[must_use]
+    pub const fn with_delta_base_mode(mut self, mode: fgit_pack::DeltaBaseMode) -> Self {
+        let enabled = matches!(mode, fgit_pack::DeltaBaseMode::Arborescence);
+        self.feature_flags
+            .set(NodeFeatureFlags::DELTA_BASE_ARBORESCENCE, enabled);
+        self
+    }
+
+    /// Returns the active [`fgit_pack::DeltaBaseMode`] configured on this node.
+    #[must_use]
+    pub const fn delta_base_mode(&self) -> fgit_pack::DeltaBaseMode {
+        if self
+            .feature_flags
+            .has(NodeFeatureFlags::DELTA_BASE_ARBORESCENCE)
+        {
+            fgit_pack::DeltaBaseMode::Arborescence
+        } else {
+            fgit_pack::DeltaBaseMode::Linear
+        }
+    }
+
     /// Selects the authority-CAS contention retry policy (`Adaptive` or `Fixed`)
     /// for this node and every child opened from this configuration
     /// (`frankengit-root-doctrine-x2mv.4.37`).
@@ -10580,10 +10605,10 @@ impl NodeConfig {
     }
 
     fn select_pack_compression(&self, profile: PackWriteProfile) -> PackWriteProfile {
-        if !self.adaptive_pack_compression() {
-            return profile;
-        }
-        if profile == PackWriteProfile::COMPRESSED_V5 || profile == PackWriteProfile::COMPRESSED_V6
+        let compressed = if !self.adaptive_pack_compression() {
+            profile
+        } else if profile == PackWriteProfile::COMPRESSED_V5
+            || profile == PackWriteProfile::COMPRESSED_V6
         {
             PackWriteProfile::ADAPTIVE_V1
         } else if profile == PackWriteProfile::COMPRESSED_V5_THIN
@@ -10597,6 +10622,30 @@ impl NodeConfig {
         } else {
             // A caller-selected custom or historical policy keeps its identity.
             profile
+        };
+        if self.delta_base_mode() != fgit_pack::DeltaBaseMode::Arborescence {
+            return compressed;
+        }
+        if compressed == PackWriteProfile::COMPRESSED_V5
+            || compressed == PackWriteProfile::COMPRESSED_V6
+            || compressed == PackWriteProfile::COMPRESSED_WINNOWED_V1
+        {
+            PackWriteProfile::COMPRESSED_ARBORESCENCE_V1
+        } else if compressed == PackWriteProfile::COMPRESSED_V5_THIN
+            || compressed == PackWriteProfile::COMPRESSED_V6_THIN
+            || compressed == PackWriteProfile::COMPRESSED_WINNOWED_V1_THIN
+        {
+            PackWriteProfile::COMPRESSED_ARBORESCENCE_V1_THIN
+        } else if compressed == PackWriteProfile::ADAPTIVE_V1
+            || compressed == PackWriteProfile::ADAPTIVE_WINNOWED_V1
+        {
+            PackWriteProfile::ADAPTIVE_ARBORESCENCE_V1
+        } else if compressed == PackWriteProfile::ADAPTIVE_V1_THIN
+            || compressed == PackWriteProfile::ADAPTIVE_WINNOWED_V1_THIN
+        {
+            PackWriteProfile::ADAPTIVE_ARBORESCENCE_V1_THIN
+        } else {
+            compressed
         }
     }
 
@@ -14196,6 +14245,14 @@ impl OneNode {
                 PackWriteProfile::COMPRESSED_V6
             } else if prepared.write_profile == PackWriteProfile::ADAPTIVE_V1_THIN {
                 PackWriteProfile::ADAPTIVE_V1
+            } else if prepared.write_profile == PackWriteProfile::COMPRESSED_WINNOWED_V1_THIN {
+                PackWriteProfile::COMPRESSED_WINNOWED_V1
+            } else if prepared.write_profile == PackWriteProfile::ADAPTIVE_WINNOWED_V1_THIN {
+                PackWriteProfile::ADAPTIVE_WINNOWED_V1
+            } else if prepared.write_profile == PackWriteProfile::COMPRESSED_ARBORESCENCE_V1_THIN {
+                PackWriteProfile::COMPRESSED_ARBORESCENCE_V1
+            } else if prepared.write_profile == PackWriteProfile::ADAPTIVE_ARBORESCENCE_V1_THIN {
+                PackWriteProfile::ADAPTIVE_ARBORESCENCE_V1
             } else {
                 prepared.write_profile
             };
@@ -14549,6 +14606,7 @@ impl OneNode {
         });
         let cache = &self.service_config.pack_computation_cache;
         let planner = PackPlanner::new(self.object_format, write_profile, limits.clone())
+            .with_delta_base_mode(self.service_config.delta_base_mode())
             .with_computation_cache(Arc::clone(cache));
         let mut encoder = if write_profile.stream_blob_threshold.is_some() {
             MemoizedPackEncoder::for_pack_limits(write_profile, limits, Arc::clone(cache))

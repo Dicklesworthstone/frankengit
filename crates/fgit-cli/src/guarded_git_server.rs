@@ -184,7 +184,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
+pub const SESSION_AND_ENVELOPE_FLAGS: [&str; 16] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
@@ -195,6 +195,7 @@ pub const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
     "--pack-max-expanded-mib",
     "--pack-max-blob-mib",
     "--pack-compression",
+    "--delta-base-mode",
     "--pack-cache-mib",
     "--received-pack-cache-mib",
     "--require-lfs-payloads",
@@ -441,6 +442,11 @@ pub fn apply_session_and_envelope_flags(
     if let Some(value) = flags.get("--pack-compression") {
         configuration = configuration.with_adaptive_pack_compression(
             fgit_cli::parse_pack_compression(value).map_err(|error| error.to_string())?,
+        );
+    }
+    if let Some(value) = flags.get("--delta-base-mode") {
+        configuration = configuration.with_delta_base_mode(
+            fgit_cli::parse_delta_base_mode(value).map_err(|error| error.to_string())?,
         );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {

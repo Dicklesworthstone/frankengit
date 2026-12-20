@@ -12,6 +12,7 @@ mod bundle_uri;
 mod celf_bitmap;
 mod commit_graph;
 mod delta;
+pub mod delta_arborescence;
 mod fst_table;
 pub mod full_bundle;
 mod idx;
@@ -58,6 +59,16 @@ pub use delta::{
     ScalarResolver, SpillHandle, StreamDeltaError, apply_delta,
     apply_delta_streamed_to_charged_base_with_budget, apply_delta_to_charged_base_with_budget,
     apply_delta_with_budget, delta_declared_sizes,
+};
+/// The bounded compression primitives shared by pack and transport envelopes.
+/// Adapters use the same admitted decoder rather than a second DEFLATE engine.
+pub use delta_arborescence::{
+    ARBORESCENCE_SKETCH_SIZE, ArborescenceClusterPlan, ArborescenceClusterStats,
+    ArborescenceConfig, ArborescenceEmissionDelta, ArborescenceEmissionItem,
+    ArborescenceFallbackReason, ArborescenceRefusal, ArborescenceSolution,
+    DEFAULT_ARBORESCENCE_OUT_DEGREE, DeltaBaseMode, DepthBoundedArborescence, DirectedGraphEdge,
+    MAX_ARBORESCENCE_DELTA_DEPTH, MAX_ARBORESCENCE_WORKSPACE_BYTES, chu_liu_edmonds_arborescence,
+    enforce_max_delta_depth, plan_cluster_delta_arborescence, validate_arborescence_plan,
 };
 /// The bounded compression primitives shared by pack and transport envelopes.
 /// Adapters use the same admitted decoder rather than a second DEFLATE engine.

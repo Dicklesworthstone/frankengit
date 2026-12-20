@@ -51,7 +51,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
@@ -641,6 +641,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--upload-keepalive-secs"
                     | "--pack-max-blob-mib"
                     | "--pack-compression"
+                    | "--delta-base-mode"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
@@ -1041,6 +1042,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     if let Some(value) = flags.get("--pack-compression") {
         config = config.with_adaptive_pack_compression(
             fgit_cli::parse_pack_compression(value).map_err(|error| error.to_string())?,
+        );
+    }
+    if let Some(value) = flags.get("--delta-base-mode") {
+        config = config.with_delta_base_mode(
+            fgit_cli::parse_delta_base_mode(value).map_err(|error| error.to_string())?,
         );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {
