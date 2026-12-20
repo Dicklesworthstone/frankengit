@@ -308,7 +308,53 @@ fn complete_registered_profiles_round_trip_every_canonical_claim_and_require_tie
                 format!("git:{revision}")
             );
         }
-        fs::remove_file(input.join("tier_a_receipt.json")).unwrap();
+        // Standalone Tier A writes the summary outside the retained runner.
+        // Replay it explicitly without changing the other producers' paths.
+        let tier = root.join("tier_a_receipt.json");
+        fs::rename(input.join("tier_a_receipt.json"), &tier).unwrap();
+        let replay = |operation: &str, inputs: &[&Path], directory: &str| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_fg"));
+            cmd.args([
+                "compat-ledger",
+                operation,
+                "--profile",
+                profile.tag(),
+                "--revision",
+                &revision,
+                "--registry",
+            ])
+            .arg(&registry);
+            for path in inputs {
+                cmd.arg("--receipts").arg(path);
+            }
+            cmd.arg("--out").arg(root.join(directory)).output().unwrap()
+        };
+        let split = replay("generate", &[&input, &tier], "split");
+        assert_eq!(split.status.code(), Some(0), "{split:?}");
+        let reordered = replay("verify", &[&tier, &input], "split");
+        assert_eq!(reordered.status.code(), Some(0), "{reordered:?}");
+        assert_eq!(split.stdout, reordered.stdout);
+        let pairs = [
+            (&tier, "duplicate Tier A receipt"),
+            (&input, "duplicate producer receipt"),
+        ];
+        for (extra, reason) in pairs {
+            let rejected = replay("generate", &[&input, &tier, extra], "rejected");
+            assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason));
+            assert!(!root.join("rejected").exists());
+        }
+        // Replacing the expected revision within the summary is not a way
+        // to relabel the retained first attempts.
+        let original = fs::read_to_string(&tier).unwrap();
+        fs::write(&tier, original.replace(&revision, &"b".repeat(width))).unwrap();
+        let stale = replay("generate", &[&input, &tier], "stale");
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        assert_eq!(
+            claims("stale").object().unwrap()["claims"],
+            Value::Array(vec![])
+        );
+        fs::remove_file(&tier).unwrap();
         assert_eq!(
             run("generate", "withdrawn", 1),
             run("verify", "withdrawn", 1)

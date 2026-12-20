@@ -13,7 +13,7 @@ use std::time::Instant;
 const TIERS: &str = include_str!("../../../../registries/compatibility_tiers.tsv");
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 const MAX_JSON_INPUT: usize = 1024 * 1024;
-const MAX_RUNS: usize = 256;
+pub(super) const MAX_RUNS: usize = 256;
 
 fn is_digest(value: &str) -> bool {
     value.len() == 64
@@ -572,6 +572,7 @@ fn runner(
     bytes: &[u8],
     name: &str,
     budget: &mut usize,
+    remaining_runs: usize,
     deadline: Instant,
     check: &Check<'_>,
 ) -> Result<Vec<Run>, String> {
@@ -610,7 +611,8 @@ fn runner(
             return Err("mixed runner identities".into());
         }
         if kind == "suite_script" {
-            if runs.len() >= MAX_RUNS || !scripts.insert(text(&row, "script_id")?.to_owned()) {
+            if runs.len() >= remaining_runs || !scripts.insert(text(&row, "script_id")?.to_owned())
+            {
                 return Err("too many or duplicate runner scripts".into());
             }
             let run = runner_child(root, first, &row, budget, deadline, check)?;
@@ -681,30 +683,44 @@ fn runner(
 }
 
 pub(super) fn load(
-    path: &Path,
+    paths: &[&Path],
     target: &TargetMatrix,
     deadline: Instant,
     check: &Check<'_>,
 ) -> Result<Vec<ProducerVerdict>, String> {
-    load_bounded(path, target, deadline, check, MAX_INPUT)
+    load_bounded(paths, target, deadline, check, MAX_INPUT)
 }
 
 pub(super) fn load_bounded(
-    path: &Path,
+    paths: &[&Path],
     target: &TargetMatrix,
     deadline: Instant,
     check: &Check<'_>,
     byte_limit: usize,
 ) -> Result<Vec<ProducerVerdict>, String> {
+    if paths.len() > MAX_RUNS {
+        return Err("receipt file limit".into());
+    }
+    // Only a file named explicitly may expand to a runner and its children.
+    // A flat log directory cannot redirect reads into another directory.
     let mut files = Vec::new();
-    if fs::symlink_metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_dir()
-    {
-        for entry in fs::read_dir(path)
+    for &path in paths {
+        check()?;
+        if !fs::symlink_metadata(path)
             .map_err(|e| e.to_string())?
-            .take(MAX_RUNS + 1)
+            .is_dir()
         {
+            if files.len() >= MAX_RUNS {
+                return Err("receipt file limit".into());
+            }
+            files.push((path.to_owned(), true));
+            continue;
+        }
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            check()?;
+            if files.len() >= MAX_RUNS {
+                return Err("receipt file limit".into());
+            }
             let file = entry.map_err(|e| e.to_string())?.path();
             if !matches!(
                 file.extension().and_then(|s| s.to_str()),
@@ -715,33 +731,28 @@ pub(super) fn load_bounded(
                     file.display()
                 ));
             }
-            files.push(file);
+            files.push((file, false));
         }
-        if files.len() > MAX_RUNS {
-            return Err("receipt file limit".into());
-        }
-        files.sort();
-    } else {
-        files.push(path.to_owned());
     }
+    files.sort();
     let mut budget = byte_limit.min(MAX_INPUT);
     let mut runs = Vec::new();
     let mut summary = None;
-    for file in files {
+    for (file, explicit) in files {
         check()?;
         let name = file
             .to_str()
             .filter(|s| s.len() <= 1024 && s.bytes().all(|b| (32..=126).contains(&b)))
             .ok_or("invalid artifact path")?;
         let is_summary = name.ends_with(".json");
-        let limit = if is_summary && file != path {
+        let limit = if is_summary && (!explicit || file.ends_with("tier_a_receipt.json")) {
             budget.min(MAX_JSON_INPUT)
         } else {
             budget
         };
         let bytes = read(&file, limit, deadline)?;
         budget -= bytes.len();
-        if file == path
+        if explicit
             && bytes
                 .split(|b| *b == b'\n')
                 .next()
@@ -750,29 +761,41 @@ pub(super) fn load_bounded(
                     row.get("schema").and_then(Value::text) == Some("frankengit.e2e.suite.v1")
                 })
         {
-            let runs = runner(&bytes, name, &mut budget, deadline, check)?;
+            runs.extend(runner(
+                &bytes,
+                name,
+                &mut budget,
+                MAX_RUNS - runs.len(),
+                deadline,
+                check,
+            )?);
             check()?;
-            let tier_path = path.with_file_name("tier_a_receipt.json");
-            let tier_summary = match fs::symlink_metadata(&tier_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            let tier_path = file.with_file_name("tier_a_receipt.json");
+            match fs::symlink_metadata(&tier_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("{}: {error}", tier_path.display())),
                 Ok(_) => {
+                    if summary.is_some() {
+                        return Err("duplicate Tier A receipt".into());
+                    }
                     let tier_name = tier_path
                         .to_str()
                         .filter(|s| s.len() <= 1024 && s.bytes().all(|b| (32..=126).contains(&b)))
                         .ok_or("invalid Tier A receipt path")?;
                     let tier_bytes = read(&tier_path, budget.min(MAX_JSON_INPUT), deadline)?;
-                    Some(tier(&tier_bytes, tier_name)?)
+                    budget -= tier_bytes.len();
+                    summary = Some(tier(&tier_bytes, tier_name)?);
                 }
-            };
-            return bind(target, runs, tier_summary);
-        }
-        if is_summary {
+            }
+        } else if is_summary {
             if summary.is_some() {
                 return Err("duplicate Tier A receipt".into());
             }
             summary = Some(tier(&bytes, name)?);
         } else {
+            if runs.len() >= MAX_RUNS {
+                return Err("receipt run limit".into());
+            }
             runs.push(parse_run(&bytes, name, check).map_err(|e| format!("{name}: {e}"))?);
         }
     }

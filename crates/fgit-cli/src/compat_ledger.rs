@@ -21,6 +21,7 @@ const USAGE:&str="fg compat-ledger generate|verify --profile single-node|v1-full
 Generate writes a fresh directory. Verify recomputes and compares every output byte.
 Supply the independent candidate revision. Record FGE_RELEASE_PROFILE on the producer run.
 Use a complete run_all.sh receipt.ndjson with its original scripts directory, or individual .ndjson logs with tier_a_receipt.json for a Tier A run.
+Repeat --receipts for disjoint producers or a separate Tier A summary. Each producer and the summary may appear only once.
 Exit 0 for admissible claims, 1 for blocked rows, 2 for invalid input or a mismatched projection.";
 const MATRIX: &str = include_str!("../../../docs/GIT_COMPATIBILITY_MATRIX.md");
 const REGISTRY: &str = include_str!("../../../registries/compatibility_ledger.tsv");
@@ -45,14 +46,29 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let Some((action, flags)) = args.split_first() else {
         return Err(USAGE.into());
     };
-    if !matches!(action.as_str(), "generate" | "verify") || flags.len() != 10 {
+    if !matches!(action.as_str(), "generate" | "verify") || !flags.len().is_multiple_of(2) {
         return Err(USAGE.into());
     }
     let mut options = BTreeMap::new();
+    let mut receipts = Vec::new();
     for pair in flags.chunks_exact(2) {
-        if pair[1].is_empty() || options.insert(pair[0].as_str(), pair[1].as_str()).is_some() {
+        let key = pair[0].as_str();
+        if pair[1].is_empty() {
             return Err(USAGE.into());
         }
+        if key == "--receipts" {
+            if receipts.len() >= receipts::MAX_RUNS {
+                return Err("receipt file limit".into());
+            }
+            receipts.push(Path::new(&pair[1]));
+        } else if !matches!(key, "--profile" | "--revision" | "--registry" | "--out")
+            || options.insert(key, pair[1].as_str()).is_some()
+        {
+            return Err(USAGE.into());
+        }
+    }
+    if receipts.is_empty() {
+        return Err("missing --receipts".into());
     }
     let get = |key: &str| {
         options
@@ -71,7 +87,6 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         return Err("expected a full lowercase candidate revision".into());
     }
     let out = Path::new(get("--out")?);
-    let receipts = Path::new(get("--receipts")?);
     let registry = Path::new(get("--registry")?);
     let deadline = Instant::now()
         .checked_add(fgit_cli::command_timeout_duration())
@@ -104,7 +119,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         default_client_version: "unobserved".into(),
         default_oracle_pin: "unobserved".into(),
     };
-    let verdicts = receipts::load(receipts, &target, deadline, &check)?;
+    let verdicts = receipts::load(&receipts, &target, deadline, &check)?;
     check()?;
     let ledger = CompatibilityLedger::generate(&target, &context, &verdicts, None)
         .map_err(|e| e.to_string())?;

@@ -2362,6 +2362,36 @@ evidence missing. A directory or a symlink at the summary path is an input
 error. This distinction helps a reviewer tell an incomplete run from a
 damaged collection of receipts.
 
+### Combining retained compatibility runs
+
+The standalone Tier A command writes its summary in the campaign directory
+and its runner receipt under `run/`. A reviewer can combine these files
+with a separate producer directory by repeating `--receipts`. For example,
+the tag lifecycle suite and the registered Tier A clone comparisons both
+contribute to `GCM-026`. Neither input has to be moved or rewritten.
+
+Set `TIER_A` to the original Tier A output directory and `OTHER_LOGS` to
+the directory of other producers. Collect both with the same candidate,
+executable and `FGE_RELEASE_PROFILE=single-node`. As above, an incomplete
+selection returns exit code 1 even when verification reproduces it exactly.
+
+```bash
+work=$(mktemp -d)
+args=(--profile single-node --revision "$CANDIDATE"
+      --registry registries/compatibility_ledger.tsv
+      --receipts "$TIER_A/run/receipt.ndjson"
+      --receipts "$TIER_A/tier_a_receipt.json"
+      --receipts "$OTHER_LOGS" --out "$work/ledger")
+"$FG_BIN" compat-ledger generate "${args[@]}"
+"$FG_BIN" compat-ledger verify "${args[@]}"
+```
+
+The CLI sorts paths and checks every first attempt before grading the
+combined selection. All inputs share the byte and run limits. A second
+receipt for the same producer, a second summary or conflicting executable
+digests on successful runs for one candidate cause a refusal. If the summary
+is already beside the runner receipt, omit its explicit argument.
+
 ---
 
 ## Agent-native collaboration

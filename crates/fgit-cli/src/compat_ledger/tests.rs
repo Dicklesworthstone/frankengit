@@ -284,7 +284,7 @@ fn runner_receipt_binds_first_attempt_child_and_exact_terminal_sets() {
     let load = |raw: &str| {
         fs::write(&receipt, raw).unwrap();
         receipts::load(
-            &receipt,
+            &[&receipt],
             &target,
             Instant::now() + std::time::Duration::from_secs(15),
             &|| Ok(()),
@@ -303,7 +303,7 @@ fn runner_receipt_binds_first_attempt_child_and_exact_terminal_sets() {
     fs::remove_dir(&tier).unwrap();
     let bounded = |limit| {
         receipts::load_bounded(
-            &receipt,
+            &[&receipt],
             &target,
             Instant::now() + std::time::Duration::from_secs(15),
             &|| Ok(()),
@@ -312,6 +312,47 @@ fn runner_receipt_binds_first_attempt_child_and_exact_terminal_sets() {
     };
     let total = raw.len() + log.len();
     assert!(bounded(total).is_ok());
+    // A second selection must not reset the runner's remaining byte budget
+    // or replace an earlier verdict for the same producer.
+    let other = root.join("queue.ndjson");
+    let queue = log.replace(SUITE, "scripts/e2e/suites/workflow/merge_queue_races.sh");
+    fs::write(&other, &queue).unwrap();
+    let combined = |paths: &[&Path], limit| {
+        receipts::load_bounded(
+            paths,
+            &target,
+            Instant::now() + std::time::Duration::from_secs(15),
+            &|| Ok(()),
+            limit,
+        )
+    };
+    let bound = total + queue.len();
+    let joined = combined(&[&receipt, &other], bound).unwrap();
+    assert_eq!(joined, combined(&[&other, &receipt], bound).unwrap());
+    assert!(
+        joined
+            .iter()
+            .any(|v| v.row_id == "GCM-052" && v.artifact_sha256 == digest(queue.as_bytes()))
+    );
+    assert!(
+        joined
+            .iter()
+            .any(|v| v.row_id == "GCM-003" && v.artifact_sha256 == digest(raw.as_bytes()))
+    );
+    assert!(
+        matches!(combined(&[&receipt, &other], bound - 1), Err(e) if e.contains("bounded regular file"))
+    );
+    assert!(
+        matches!(combined(&[&receipt, &file], total + log.len()), Err(e) if e.contains("duplicate producer"))
+    );
+    let mixed = queue.replace(&digest(b"candidate"), &digest(b"other candidate"));
+    fs::write(&other, mixed).unwrap();
+    assert!(
+        matches!(combined(&[&other, &receipt], bound), Err(e) if e.contains("mixed producer binaries"))
+    );
+    assert!(
+        matches!(combined(&[receipt.as_path(); receipts::MAX_RUNS + 1], usize::MAX), Err(e) if e.contains("receipt file limit"))
+    );
     assert!(matches!(bounded(total - 1), Err(e) if e.contains("bounded regular file")));
     fs::write(&tier, b"{}").unwrap();
     assert!(matches!(bounded(total + 1), Err(e) if e.contains("bounded regular file")));
