@@ -2335,6 +2335,33 @@ form above to diagnose failed producers or to pair a Tier A summary with
 its child log. A successful four-suite run still leaves other required
 rows without evidence and returns `1` from the ledger commands.
 
+### How Tier A fits into a single-node campaign
+
+The [Tier A registry](registries/compatibility_tiers.tsv) names a suite
+and an assertion for each Git operation and object format. A standalone
+Tier A run names exactly those suites. A single-node release run discovers
+absolute script paths and includes other required suites as well. The
+[receipt reader](scripts/e2e/helpers/tier_a_receipt.py) checks that entire
+selection against the [single-node manifest](scripts/e2e/manifests/single-node.tsv)
+before matching each Tier A owner to its repository-relative name. This
+keeps a successful Git comparison tied to the campaign that actually ran.
+For example, a changed log from a different required suite invalidates the
+campaign even if the Git comparison itself still has the same bytes.
+
+For a retained single-node campaign, keep `tier_a_receipt.json` next to
+`receipt.ndjson` and keep the original child directories in place. Pass
+the receipt **file** to `--receipts`. The [native reader](crates/fgit-cli/src/compat_ledger/receipts.rs)
+matches the summary's revision, executable digest, registered tuples,
+run IDs and passed assertion IDs to the retained evidence. Tier A producer
+entries cite the summary digest. Other producers in the same aggregate
+cite the runner digest.
+
+The envelope, child logs and summary share a 64 MiB input budget. The
+summary also has a 1 MiB JSON limit. An absent summary leaves Tier A
+evidence missing. A directory or a symlink at the summary path is an input
+error. This distinction helps a reviewer tell an incomplete run from a
+damaged collection of receipts.
+
 ---
 
 ## Agent-native collaboration

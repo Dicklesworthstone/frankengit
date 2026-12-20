@@ -295,6 +295,36 @@ fn runner_receipt_binds_first_attempt_child_and_exact_terminal_sets() {
     assert_eq!(row.verdict_kind, VerdictKind::Pass);
     assert_eq!(row.artifact_path, receipt.to_str().unwrap());
     assert_eq!(row.artifact_sha256, digest(raw.as_bytes()));
+    // The optional Tier A summary shares the limit with the runner and
+    // all children. An existing invalid entry is never an absent summary.
+    let tier = root.join("tier_a_receipt.json");
+    fs::create_dir(&tier).unwrap();
+    assert!(matches!(load(&raw), Err(e) if e.contains("bounded regular file")));
+    fs::remove_dir(&tier).unwrap();
+    let bounded = |limit| {
+        receipts::load_bounded(
+            &receipt,
+            &target,
+            Instant::now() + std::time::Duration::from_secs(15),
+            &|| Ok(()),
+            limit,
+        )
+    };
+    let total = raw.len() + log.len();
+    assert!(bounded(total).is_ok());
+    assert!(matches!(bounded(total - 1), Err(e) if e.contains("bounded regular file")));
+    fs::write(&tier, b"{}").unwrap();
+    assert!(matches!(bounded(total + 1), Err(e) if e.contains("bounded regular file")));
+    // With exactly two bytes left, the summary reaches the schema parser.
+    assert!(matches!(bounded(total + 2), Err(e) if e.contains("invalid schema")));
+    fs::remove_file(&tier).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("absent"), &tier).unwrap();
+        assert!(matches!(load(&raw), Err(e) if e.contains("bounded regular file")));
+        fs::remove_file(&tier).unwrap();
+    }
+    assert!(bounded(total).is_ok());
     let scoped = raw
         .replace(r#""suite_profile":"""#, r#""suite_profile":"single-node""#)
         .replace(

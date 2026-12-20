@@ -12,6 +12,7 @@ use std::time::Instant;
 
 const TIERS: &str = include_str!("../../../../registries/compatibility_tiers.tsv");
 const MAX_INPUT: usize = 64 * 1024 * 1024;
+const MAX_JSON_INPUT: usize = 1024 * 1024;
 const MAX_RUNS: usize = 256;
 
 fn is_digest(value: &str) -> bool {
@@ -47,7 +48,7 @@ fn parse(bytes: &[u8]) -> Result<Object, String> {
     match json::parse_with(
         bytes,
         json::Limits {
-            input: 1024 * 1024,
+            input: MAX_JSON_INPUT,
             nodes: 65536,
             items: 16384,
             string: 65536,
@@ -570,6 +571,7 @@ fn runner_child(
 fn runner(
     bytes: &[u8],
     name: &str,
+    budget: &mut usize,
     deadline: Instant,
     check: &Check<'_>,
 ) -> Result<Vec<Run>, String> {
@@ -581,9 +583,6 @@ fn runner(
         .split(|b| *b == b'\n')
         .enumerate()
         .peekable();
-    let mut budget = MAX_INPUT
-        .checked_sub(bytes.len())
-        .ok_or("runner byte limit")?;
     let mut runs = Vec::new();
     let mut scripts = BTreeSet::new();
     let mut assertions = BTreeSet::new();
@@ -614,7 +613,7 @@ fn runner(
             if runs.len() >= MAX_RUNS || !scripts.insert(text(&row, "script_id")?.to_owned()) {
                 return Err("too many or duplicate runner scripts".into());
             }
-            let run = runner_child(root, first, &row, &mut budget, deadline, check)?;
+            let run = runner_child(root, first, &row, budget, deadline, check)?;
             if !assertions.is_disjoint(&run.passed) {
                 return Err("duplicate cross-script assertion".into());
             }
@@ -687,6 +686,16 @@ pub(super) fn load(
     deadline: Instant,
     check: &Check<'_>,
 ) -> Result<Vec<ProducerVerdict>, String> {
+    load_bounded(path, target, deadline, check, MAX_INPUT)
+}
+
+pub(super) fn load_bounded(
+    path: &Path,
+    target: &TargetMatrix,
+    deadline: Instant,
+    check: &Check<'_>,
+    byte_limit: usize,
+) -> Result<Vec<ProducerVerdict>, String> {
     let mut files = Vec::new();
     if fs::symlink_metadata(path)
         .map_err(|e| e.to_string())?
@@ -715,7 +724,7 @@ pub(super) fn load(
     } else {
         files.push(path.to_owned());
     }
-    let mut budget = MAX_INPUT;
+    let mut budget = byte_limit.min(MAX_INPUT);
     let mut runs = Vec::new();
     let mut summary = None;
     for file in files {
@@ -724,7 +733,13 @@ pub(super) fn load(
             .to_str()
             .filter(|s| s.len() <= 1024 && s.bytes().all(|b| (32..=126).contains(&b)))
             .ok_or("invalid artifact path")?;
-        let bytes = read(&file, budget, deadline)?;
+        let is_summary = name.ends_with(".json");
+        let limit = if is_summary && file != path {
+            budget.min(MAX_JSON_INPUT)
+        } else {
+            budget
+        };
+        let bytes = read(&file, limit, deadline)?;
         budget -= bytes.len();
         if file == path
             && bytes
@@ -735,25 +750,24 @@ pub(super) fn load(
                     row.get("schema").and_then(Value::text) == Some("frankengit.e2e.suite.v1")
                 })
         {
-            let runs = runner(&bytes, name, deadline, check)?;
-            let sibling_tier = path
-                .parent()
-                .map(|dir| dir.join("tier_a_receipt.json"))
-                .filter(|candidate| fs::symlink_metadata(candidate).is_ok_and(|m| m.is_file()));
-            let tier_summary = match sibling_tier {
-                Some(tier_path) => {
+            let runs = runner(&bytes, name, &mut budget, deadline, check)?;
+            check()?;
+            let tier_path = path.with_file_name("tier_a_receipt.json");
+            let tier_summary = match fs::symlink_metadata(&tier_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("{}: {error}", tier_path.display())),
+                Ok(_) => {
                     let tier_name = tier_path
                         .to_str()
                         .filter(|s| s.len() <= 1024 && s.bytes().all(|b| (32..=126).contains(&b)))
                         .ok_or("invalid Tier A receipt path")?;
-                    let tier_bytes = read(&tier_path, budget, deadline)?;
+                    let tier_bytes = read(&tier_path, budget.min(MAX_JSON_INPUT), deadline)?;
                     Some(tier(&tier_bytes, tier_name)?)
                 }
-                None => None,
             };
             return bind(target, runs, tier_summary);
         }
-        if name.ends_with(".json") {
+        if is_summary {
             if summary.is_some() {
                 return Err("duplicate Tier A receipt".into());
             }
