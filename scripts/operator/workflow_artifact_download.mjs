@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { outcomeEndpoint } from './transaction_outcome.mjs';
 import { absolute, contains, directory, names, readPrivate, parseJson, syncDirectory } from './workflow_watch_io.mjs';
-import { configuration, loadConfiguration, settledDispatch, validateDispatchEnvelope } from './workflow_watch.mjs';
+import { configuration, loadConfiguration, settledDispatch, validateDispatchEnvelope, watchIdentity } from './workflow_watch.mjs';
 import { retainedInputFits } from './workflow_artifact_report.mjs';
 import { markerMatches } from './workflow_attempt_report.mjs';
 import { nativeController } from './workflow_supervisor.mjs';
@@ -363,7 +363,8 @@ function commandFlags(args, required, optional) {
 // The report binds native array order, including duplicate payloads and
 // identical empty streams. Never use a content hash alone as a job selector.
 function watchFlags(args) {
-  return args.includes('--supervisor-config') ? ['--supervisor-config', '--lane', '--watch-id'] : ['--watch-config', '--watch-id'];
+  const source = args.includes('--supervisor-config') ? ['--supervisor-config', '--lane'] : ['--watch-config'];
+  return [...source, args.includes('--commit') ? '--commit' : '--watch-id'];
 }
 function watchRoots(watch) {
   // A configured executable may be offline. Never fill its vacant path with
@@ -371,7 +372,7 @@ function watchRoots(watch) {
   return [watch.fg, watch.state_directory, watch.run_parent, watch.storage_root, ...(watch.artifacts ? [watch.artifacts.root] : [])];
 }
 async function watchedItems(flags, checkpoint, destination) {
-  const watchId = hex(flags['--watch-id'], 64);
+  let watchId = flags['--watch-id'] && hex(flags['--watch-id'], 64);
   checkpoint();
   let config, roots;
   if (flags['--supervisor-config']) {
@@ -383,6 +384,10 @@ async function watchedItems(flags, checkpoint, destination) {
   } else {
     config = await loadConfiguration(flags['--watch-config']);
     roots = watchRoots(config);
+  }
+  if (flags['--commit']) {
+    try { watchId = watchIdentity(config, flags['--commit']).id; }
+    catch { refuse('artifact_commit_invalid'); }
   }
   if (destination && roots.some(root => contains(root, destination))) refuse('artifact_output_invalid');
   checkpoint();

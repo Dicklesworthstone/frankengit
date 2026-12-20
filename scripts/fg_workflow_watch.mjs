@@ -25,7 +25,9 @@ node scripts/fg_workflow_watch.mjs artifact-bind --watch-config PRIVATE_JSON --w
 Adds a retained input to a copy of a fresh consumer watch configuration. Set the
 allowance only on the first input. No job runs and no payload is read. Review before dispatch.
 For a bound supervisor, replace --watch-config PRIVATE_JSON in any of these four
-commands with --supervisor-config PRIVATE_JSON --lane NAME. Keep --watch-id.
+commands with --supervisor-config PRIVATE_JSON --lane NAME.
+Select the run using either --watch-id WATCH_ID or --commit FULL_OID. The latter
+also accepts a matching sha1: or sha256: prefix. No branch or abbreviation lookup.
 
 node scripts/fg_workflow_watch.mjs artifact-download --input PRIVATE_JSON
   --receipt PRIVATE_JOB_ARTIFACTS_JSON --token-file PRIVATE_TOKEN --output NEW_PRIVATE_FILE

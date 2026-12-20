@@ -87,6 +87,16 @@ If a supervisor owns the lane, the saved check plans also expose their
 `runs[].id` through `node scripts/fg_workflow_checks.mjs status
 --supervisor-config "$SUPERVISOR" --lane "$LANE" --trusted-local`.
 
+If you have the commit instead, use `--commit "$COMMIT"` in place of
+`--watch-id "$WATCH_ID"` for listing, downloading, verifying or binding a
+file. Supply the full lowercase SHA-1 or SHA-256 object ID with an optional
+matching `sha1:` or `sha256:` prefix. The operator derives the same watch
+ID as dispatch using the normalized commit and the complete configuration
+digest. It checks the saved binding, intent and result before reading the
+report. This works without a check plan or access to the current branch.
+Abbreviations, symbolic refs and all-zero object IDs are refused. An
+unobserved or unfinished commit has no selectable report.
+
 ```sh
 node scripts/fg_workflow_watch.mjs artifact-list \
   --supervisor-config "$SUPERVISOR" --lane "$LANE" --watch-id "$WATCH_ID" --limit 8

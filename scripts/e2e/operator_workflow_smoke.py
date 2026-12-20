@@ -633,6 +633,10 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
         # terminal check replies are absent. No listener or token is needed.
         saved_lane = ["--supervisor-config", str(selection), "--lane", "selected", "--watch-id", watched["id"]]
         listing = c.node_command(watch_cli, ["artifact-list", *saved_lane])
+        by_commit = ["--supervisor-config", str(selection), "--lane", "selected", "--commit", f"{fmt}:{tip}"]
+        require(c.node_command(watch_cli, ["artifact-list", *by_commit]) == listing
+                and listing["commit"] == tip and listing["watch_id"] == watched["id"],
+                "commit and original watch identifier selected different retained evidence")
         found, = [row for row in listing["items"] if row.get("path_hex") == b"result.bin".hex()]
         recovered_file = c.node_command(watch_cli, ["artifact-verify", *saved_lane, "--select", found["selector"],
             "--output", str(home / "watched-artifact-0")])
@@ -925,9 +929,15 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     template = consumer_configuration("retained-consumer")
     template_path, ready = home / "template.json", home / "consumer.json"
     template_path.write_text(json.dumps(template))
-    bind = ["artifact-bind", *saved_lane, "--select", found["selector"], "--consumer-config", str(template_path),
+    bind = ["artifact-bind", *by_commit, "--select", found["selector"], "--consumer-config", str(template_path),
             "--artifact-root", config["artifacts"]["root"], "--workflow-path-hex", consumer_path.hex(),
             "--consumer-job", "package", "--destination-hex", b"prior/program".hex(), "--total-delivery-mib", "1", "--output"]
+    # The current branch tip is now the consumer's commit. It has no
+    # observation in the producing lane and cannot stand in for the producer.
+    absent = c.node_command(watch_cli, ["artifact-list", *by_commit[:-1], consumer_tip], 2, error_reply=True)
+    require(absent["code"] == "artifact_watch_unsettled" and absent["read_only"],
+            "an unobserved commit selected a different saved run")
+    c.facts[f"{fmt}_artifact_commit_selection"] = True
     lost_path = home / "lost-consumer-reply.json"
     lost = c.node_command(watch_cli, [*bind, str(lost_path)], 3, block_stdout=True, error_reply=True)
     require(lost["type"] == "workflow_artifact_bind_error" and lost["output_may_exist"] and lost_path.is_file()

@@ -585,6 +585,13 @@ the matching `records` entry in watcher status as `WATCH_ID`. The example
 uses a private directory for the download and an independently configured
 [repository URL and artifact-read credential](docs/HTTP_WORKFLOW_ARTIFACTS.md).
 
+If you already have the commit from a pull request, you can replace
+`--watch-id "$WATCH_ID"` with `--commit "$COMMIT"` on any of the watched
+artifact commands below. Use the full lowercase commit ID. The lookup
+uses the saved watch configuration and the commit, so it still selects
+the original report after the branch moves. An unobserved commit returns
+`artifact_watch_unsettled`.
+
 ```sh
 node scripts/fg_workflow_watch.mjs status --config "$WATCH" --trusted-local
 node scripts/fg_workflow_watch.mjs artifact-list --watch-config "$WATCH" --watch-id "$WATCH_ID"

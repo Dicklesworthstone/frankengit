@@ -274,6 +274,33 @@ test('only settled artifacts can be listed, with bounded pinned pages and no pay
   await save(batch, 'report.json', report);
   await assert.rejects(artifactListCommand(args), /artifact_watch_custody_invalid/);
 });
+
+test('a full commit selects the same settled watch offline and never substitutes the current tip', LINUX_WORKFLOW, async t => {
+  const { config, args, bind, output, root } = await bindingFixture(t);
+  const listing = await artifactListCommand(args);
+  const byCommit = value => [...args.slice(0, 2), '--commit', value];
+  for (const path of [config.storage_root, config.artifacts.root, config.fg]) await rename(path, path + '-offline');
+  const typed = byCommit('sha256:' + listing.commit);
+  assert.deepEqual(await artifactListCommand(typed), listing);
+  assert.deepEqual(await artifactListCommand(byCommit(listing.commit)), listing);
+  assert.deepEqual((await artifactListCommand([...typed, '--after', listing.items[0].selector])).items, listing.items.slice(1));
+  for (const bad of ['HEAD', listing.commit.slice(0, 12), 'a'.repeat(40), '0'.repeat(64),
+    'sha1:' + listing.commit, 'sha256:' + listing.commit.toUpperCase()]) {
+    await assert.rejects(artifactListCommand(byCommit(bad)), /commit_invalid/);
+  }
+  await assert.rejects(artifactListCommand([...args, '--commit', listing.commit]), /arguments_invalid/);
+  await assert.rejects(artifactListCommand([...typed, '--commit', listing.commit]), /arguments_invalid/);
+  await assert.rejects(artifactListCommand(byCommit('b'.repeat(64))), /watch_unsettled/);
+  const selected = [...typed, '--select', listing.items[0].selector];
+  await writeFile(join(root, 'file'), 'file', { mode: 0o600 });
+  const verification = await artifactVerifyCommand([...selected, '--output', join(root, 'file')]);
+  assert.equal(verification.watch_id, listing.watch_id);
+  await assert.rejects(artifactDownloadCommand([...selected, '--endpoint', 'http://127.0.0.1:9/repo',
+    '--token-file', join(root, 'missing'), '--output', config.fg]), /output_invalid/);
+  const binding = await artifactBindCommand([...typed, ...bind.slice(4)]);
+  assert.equal(binding.watch_id, listing.watch_id);
+  assert.equal(binding.configuration_sha256, sha256(await readFile(output)));
+});
 test('a pinned log verifies offline and refuses mismatched custody before transport or publication', LINUX_WORKFLOW, async t => {
   const { args, root, config, receipt, logs, save, marker, childDirectory } = await retainedArtifacts(t);
   await reconcile(config);
@@ -346,6 +373,8 @@ test('supervised retrieval needs the saved lane and protects sibling custody eve
   await assert.rejects(artifactListCommand(bound), /custody_invalid/);
   await save(state, 'binding.json', (await nativeController()).configuration(supervisor));
   assert.deepEqual(await artifactListCommand(bound), standalone);
+  const byCommit = [...bound.slice(0, 4), '--commit', standalone.commit];
+  assert.deepEqual(await artifactListCommand(byCommit), standalone);
   await assert.rejects(artifactListCommand([...bound, ...args.slice(0, 2)]), /arguments_invalid/);
   await assert.rejects(artifactListCommand(bound.map(v => v === 'a' ? 'absent' : v)), /custody_invalid/);
   const selected = [...bound, '--select', standalone.items[2].selector];
@@ -358,6 +387,7 @@ test('supervised retrieval needs the saved lane and protects sibling custody eve
   lanes[1].publisher.principal_id = '7'.repeat(32);
   await save(root, 'supervisor.json', supervisor);
   await assert.rejects(artifactListCommand(bound), /custody_invalid/);
+  await assert.rejects(artifactListCommand(byCommit), /custody_invalid/);
 });
 test('complete dispatch gate joins log receipts, immutable contracts and containment requirements', LINUX_WORKFLOW, () => {
   const config = configuration(watchConfig('/fixture')), intent = intentFor(config);

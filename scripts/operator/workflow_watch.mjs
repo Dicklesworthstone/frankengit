@@ -103,17 +103,23 @@ async function preflight(config, mode = 'execute') {
     if (config.artifacts) await directory(config.artifacts.root);
   }
 }
+// Shared by dispatch and offline selection. A derived key only locates a
+// record. The bound inventory and original report still have to agree.
+export function watchIdentity(config, value) {
+  const commit = oid(value, config.object_format), configuration_sha256 = digest(encode(config));
+  const id = digest(Buffer.from(`frankengit/workflow-watch-observed-commit/v1\0${configuration_sha256}\0${commit}`));
+  return { id, configuration_sha256, commit };
+}
 function intentFor(config, selected) {
-  const configHash = digest(encode(config));
-  const key = digest(Buffer.from(`frankengit/workflow-watch-observed-commit/v1\0${configHash}\0${selected.commit}`));
-  return { schema: 'frankengit-workflow-watch-intent-v1', id: key, configuration_sha256: configHash,
-    run_id: key.slice(0, 32), snapshot_token: selected.snapshot_token, source_head: selected.source_head,
-    commit: selected.commit, trigger_provenance: 'observed_branch_tip_not_push_event' };
+  const { id, configuration_sha256, commit } = watchIdentity(config, selected.commit);
+  return { schema: 'frankengit-workflow-watch-intent-v1', id, configuration_sha256,
+    run_id: id.slice(0, 32), snapshot_token: selected.snapshot_token, source_head: selected.source_head,
+    commit, trigger_provenance: 'observed_branch_tip_not_push_event' };
 }
 function validateIntent(config, value) {
   keys(value, ['schema', 'id', 'configuration_sha256', 'run_id', 'snapshot_token', 'source_head', 'commit', 'trigger_provenance']);
-  head(value.snapshot_token); bounded(value.source_head, 256, 'source head'); oid(value.commit, config.object_format);
-  const expected = intentFor(config, { ...value, commit: oid(value.commit, config.object_format) });
+  head(value.snapshot_token); bounded(value.source_head, 256, 'source head');
+  const expected = intentFor(config, value);
   if (!encode(expected).equals(encode(value))) fail('Retained watcher intent changed scope or identity.');
   return value;
 }
