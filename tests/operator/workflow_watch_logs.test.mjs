@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configuration, once, reconcile, status, serve, dispatchReport } from '../../scripts/operator/workflow_watch.mjs';
 import { markerMatches } from '../../scripts/operator/workflow_attempt_report.mjs';
-import { watchConfig, intentFor, encode, hex, sha256, nativeReport } from './fixtures/workflow_log_native.mjs';
+import { watchConfig, intentFor, encode, hex, sha256, nativeReport, attemptMarker } from './fixtures/workflow_log_native.mjs';
+import { artifactListCommand, artifactVerifyCommand, artifactDownloadCommand } from '../../scripts/operator/workflow_artifact_download.mjs';
+import { nativeController } from '../../scripts/operator/workflow_supervisor.mjs';
 const LINUX_WORKFLOW = { skip: process.platform !== 'linux' && 'requires explicit trusted-local Linux workflow profile' };
 
 async function fixture(t, format = 'sha1', event = 'push', options = {}) {
@@ -90,6 +92,157 @@ test('continuous polling preserves one log-producing dispatch across idle polls'
   const result = await serve(f.config, { maxPolls: 2, pollMs: 100, onObservation: row => observed.push(row) });
   assert.equal(result.runs, 1); assert.equal(result.idle_polls, 1); assert.equal(result.execution_retried, false);
   assert.equal(observed[0].outcome, 'observed_succeeded'); assert.equal((await f.lines('dispatches.ndjson')).length, 1);
+});
+
+// Native-schema fixture with a complete close record but no watcher reply.
+// Real producer, authenticated transport and both formats run in operator/workflow.
+async function retainedArtifacts(t, { skippedFirst = false } = {}) {
+  const { config, intent, root } = await fixture(t, 'sha256', 'push', { files: true });
+  const { batch, childDirectory, report } = nativeReport(config, intent);
+  const run = report.runs[0];
+  run.source_rcr = report.plan.source_rcr = 'frankengit/rcr/v1/v1.0/alg:2/' + '5'.repeat(64);
+  if (skippedFirst) {
+    run.execution.jobs.unshift({ id: 'ignored', outcome: 'skipped', steps: [], failure: null });
+    run.execution.succeeded = false; // The inner bit requires every job to succeed.
+  }
+  const marker = attemptMarker(run);
+  const { type, state, execution_plan, ...producer } = marker;
+  const identity = { schema_version: 1, producer, job_id_hex: hex('build'), attempt_sha256: sha256(encode(marker)),
+    workflow_graph_sha256: '6'.repeat(64), workflow_source_sha256: '8'.repeat(64),
+    build_input_capsule_id: sha256('capsule'), check_receipt_id: sha256('check'),
+    job_success_asserted: false, cache_reuse_authorized: false };
+  const logs = { type: 'trusted_workflow_log_receipt', manifest_id_sha256: sha256('log-manifest'),
+    manifest: { ...identity, type: 'trusted_workflow_log_provenance', observed_job_outcome: 'succeeded', logs: run.artifact_logs[0].logs } };
+  const save = (dir, name, value) => writeFile(join(dir, name), encode(value), { mode: 0o600 });
+  await mkdir(batch, { mode: 0o700 }); await mkdir(childDirectory, { mode: 0o700 });
+  await save(root, 'watch.json', config);
+  await save(config.state_directory, 'binding.json', config);
+  await save(config.state_directory, 'intent-' + intent.id + '.json', intent);
+  await save(config.state_directory, 'started-' + intent.id + '.json', {
+    schema: 'frankengit-workflow-watch-start-v1', intent_sha256: sha256(encode(intent)) });
+  await save(batch, 'report.json', report);
+  await save(batch, 'finalization.json', { type: 'workflow_dispatch_finalization', schema_version: 1,
+    node_closed: true, report_sha256: sha256(encode(report)) });
+  await save(childDirectory, 'attempt.json', marker);
+  const receipt = value => save(childDirectory, skippedFirst ? 'job-001-logs.json' : 'job-000-logs.json', value);
+  await receipt(logs);
+  const args = ['--watch-config', join(root, 'watch.json'), '--watch-id', intent.id];
+  return { args, config, root, batch, report, save, receipt, logs, marker, childDirectory };
+}
+test('only settled artifacts can be listed, with bounded pinned pages and no payload or custody path', LINUX_WORKFLOW, async t => {
+  const { args, config, report, root, batch, save } = await retainedArtifacts(t);
+  await assert.rejects(artifactListCommand(args), /artifact_watch_unsettled/);
+  await reconcile(config);
+  const page = await artifactListCommand(args);
+  assert.equal(page.report_sha256, sha256(encode(report)));
+  assert.equal(page.next_after, null);
+  assert.deepEqual(page.items.map(row => row.path_hex ?? row.stream), [hex('dist/result'), 'stdout', 'stderr']);
+  assert.equal(page.items[1].step_index, 2);
+  assert.equal(page.items[1].final_job_outcome, 'succeeded');
+  assert.equal(page.items[2].payload_bytes, 0);
+  assert.ok(!JSON.stringify(page).includes(root) && !JSON.stringify(page).includes(hex(root)) &&
+    !JSON.stringify(page).includes('00ff800a'));
+  const first = await artifactListCommand([...args, '--limit', '1']);
+  const rest = await artifactListCommand([...args, '--after', first.next_after]);
+  assert.deepEqual([...first.items, ...rest.items], page.items);
+  assert.deepEqual(await artifactListCommand(args), page);
+  await assert.rejects(artifactListCommand(args, { signal: AbortSignal.abort() }), /artifact_list_cancelled/);
+  for (const flags of [['--limit', '33'], ['--limit', '01'], ['--after', '0'.repeat(64) + '.0'],
+    ['--after', page.report_sha256 + '.9999'], ['--token-file', '/unused'], ['--watch-id', args[3]]]) {
+    await assert.rejects(artifactListCommand([...args, ...flags]), /artifact_/);
+  }
+  await assert.rejects(artifactListCommand([...args.slice(0, -1), 'a'.repeat(64)]), /artifact_watch_unsettled/);
+  await save(root, 'watch.json', { ...config, repository_incarnation: '9'.repeat(32) });
+  await assert.rejects(artifactListCommand(args), /artifact_watch_custody_invalid/);
+  await save(root, 'watch.json', config);
+  report.runs[0].execution.jobs[0].steps[0].elapsed_millis++;
+  await save(batch, 'report.json', report);
+  await assert.rejects(artifactListCommand(args), /artifact_watch_custody_invalid/);
+});
+test('a pinned log verifies offline and refuses mismatched custody before transport or publication', LINUX_WORKFLOW, async t => {
+  const { args, root, config, receipt, logs, save, marker, childDirectory } = await retainedArtifacts(t);
+  await reconcile(config);
+  for (const path of [config.fg, config.storage_root, config.artifacts.root]) await rename(path, path + '-offline');
+  const { items } = await artifactListCommand(args);
+  const output = join(root, 'out'), select = [...args, '--select', items[1].selector];
+  const verify = [...select, '--output', output];
+  const download = [...select, '--endpoint', 'http://127.0.0.1:9/repo', '--token-file', join(root, 'missing')];
+  await writeFile(output, Buffer.from('00ff800a', 'hex'), { mode: 0o600 });
+  const result = await artifactVerifyCommand(verify);
+  assert.equal(result.artifact_id, sha256('log:stdout'));
+  assert.equal(result.final_job_outcome, 'succeeded');
+  assert.equal(result.watch_id, args[3]); assert.equal(result.selector, items[1].selector);
+  assert.equal(result.log_observation.step_index, 2);
+  assert.equal(result.job_success_asserted, false);
+  await assert.rejects(artifactVerifyCommand(verify, { signal: AbortSignal.abort() }), /verification_cancelled/);
+  await assert.rejects(artifactVerifyCommand([...verify, '--input', output]), /arguments_invalid/);
+  await assert.rejects(artifactVerifyCommand([...args, '--select', '0'.repeat(64) + '.1', '--output', output]), /selector_invalid/);
+  await assert.rejects(artifactDownloadCommand([...download, '--output', join(root, 'new')],
+    { signal: AbortSignal.abort() }), /download_cancelled/);
+  await assert.rejects(artifactDownloadCommand([...download, '--output', config.fg]), /output_invalid/);
+  await assert.rejects(artifactVerifyCommand([...verify, '--endpoint', 'https:\/\/example.org/repo']), /arguments_invalid/);
+  await assert.rejects(artifactDownloadCommand([...download, '--output', join(config.state_directory, 'extra')]), /output_invalid/);
+  await writeFile(output, Buffer.from('00ff800b', 'hex'));
+  await assert.rejects(artifactVerifyCommand(verify), /payload_mismatch/);
+  const refused = () => assert.rejects(artifactDownloadCommand([...download, '--output', join(root, 'new')]), /artifact_watch_custody_invalid/);
+  for (const change of [r => { r.manifest_id_sha256 = sha256('other'); },
+    r => { r.manifest.producer.run_id = 'b'.repeat(32); }, r => { r.manifest.attempt_sha256 = sha256('other'); },
+    r => { r.manifest.workflow_graph_sha256 = sha256('other'); }, r => { r.manifest.logs[1].payload_bytes++; },
+    r => { r.manifest.observed_job_outcome = 'failed'; }, r => { r.manifest.job_id_hex = hex('other'); }]) {
+    const bad = structuredClone(logs); change(bad);
+    await receipt(bad); await refused();
+  }
+  await receipt(logs);
+  await writeFile(join(childDirectory, 'attempt.json'), JSON.stringify(marker), { mode: 0o600 });
+  await refused(); // Same JSON, different marker bytes.
+  await save(childDirectory, 'attempt.json', { ...marker, state: 'changed' });
+  await refused();
+  assert.ok(!(await readdir(root)).includes('new'));
+});
+test('skipped jobs keep their ordinal and missing selected receipts never fall back to an adjacent file', LINUX_WORKFLOW, async t => {
+  const { args, root, config, childDirectory, logs, save } = await retainedArtifacts(t, { skippedFirst: true });
+  await reconcile(config);
+  const { items } = await artifactListCommand(args);
+  assert.equal(items.length, 3);
+  assert.ok(items.every(item => item.job_id_hex === hex('build')));
+  const output = join(root, 'empty');
+  await writeFile(output, '', { mode: 0o600 });
+  const verify = [...args, '--select', items[2].selector, '--output', output];
+  assert.equal((await artifactVerifyCommand(verify)).log_observation.stream, 'stderr');
+  await save(childDirectory, 'job-000-logs.json', logs);
+  await rename(join(childDirectory, 'job-001-logs.json'), join(root, 'held-receipt'));
+  await assert.rejects(artifactVerifyCommand(verify), /artifact_watch_custody_invalid/);
+});
+test('supervised retrieval needs the saved lane and protects sibling custody even with no standalone config', LINUX_WORKFLOW, async t => {
+  const { root, config, args, save } = await retainedArtifacts(t);
+  await reconcile(config);
+  const standalone = await artifactListCommand(args);
+  await rename(args[1], args[1] + '-offline');
+  const state = join(root, 'supervisor'), path = join(root, 'supervisor.json');
+  await mkdir(state, { mode: 0o700 });
+  const lanes = ['a', 'b'].map(name => ({ name, publisher: {
+    schema: 'frankengit-workflow-check-publisher-v1', state_directory: join(root, name + '-pub'),
+    principal_id: '5'.repeat(32), watch: name === 'a' ? config : { ...config, ref_hex: hex('refs/heads/other'),
+      state_directory: join(root, 'other'), run_parent: join(root, 'other-runs') },
+  } }));
+  const supervisor = { schema: 'frankengit-workflow-supervisor-v1', state_directory: state, lanes };
+  await save(root, 'supervisor.json', supervisor);
+  const bound = ['--supervisor-config', path, '--lane', 'a', ...args.slice(2)];
+  await assert.rejects(artifactListCommand(bound), /custody_invalid/);
+  await save(state, 'binding.json', (await nativeController()).configuration(supervisor));
+  assert.deepEqual(await artifactListCommand(bound), standalone);
+  await assert.rejects(artifactListCommand([...bound, ...args.slice(0, 2)]), /arguments_invalid/);
+  await assert.rejects(artifactListCommand(bound.map(v => v === 'a' ? 'absent' : v)), /custody_invalid/);
+  const selected = [...bound, '--select', standalone.items[2].selector];
+  await writeFile(join(root, 'empty'), '', { mode: 0o600 });
+  assert.equal((await artifactVerifyCommand([...selected, '--output', join(root, 'empty')])).payload_bytes, 0);
+  for (const dir of [state, join(root, 'a-pub'), join(root, 'other'), join(root, 'other-runs'), join(root, 'b-pub')]) {
+    await assert.rejects(artifactDownloadCommand([...selected, '--endpoint', 'http://127.0.0.1:9/repo',
+      '--token-file', join(root, 'missing'), '--output', join(dir, 'unexpected')]), /output_invalid/);
+  }
+  lanes[1].publisher.principal_id = '7'.repeat(32);
+  await save(root, 'supervisor.json', supervisor);
+  await assert.rejects(artifactListCommand(bound), /custody_invalid/);
 });
 test('complete dispatch gate joins log receipts, immutable contracts and containment requirements', LINUX_WORKFLOW, () => {
   const config = configuration(watchConfig('/fixture')), intent = intentFor(config);

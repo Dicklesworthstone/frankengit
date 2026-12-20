@@ -577,6 +577,45 @@ log of a failed command. Check `log_observation.output_complete` and the
 observed job outcome separately. Neither operation grants cache reuse or
 publishes a check. See the [selector and download examples](docs/TRUSTED_WORKFLOW_ARTIFACTS.md#inspect-or-export-after-cleanup).
 
+### Find an artifact by the run that produced it
+
+If you have the original Linux watcher configuration and run directory,
+you can go straight from a failed run to its output. Use the `id` from
+the matching `records` entry in watcher status as `WATCH_ID`. The example
+uses a private directory for the download and an independently configured
+[repository URL and artifact-read credential](docs/HTTP_WORKFLOW_ARTIFACTS.md).
+
+```sh
+node scripts/fg_workflow_watch.mjs status --config "$WATCH" --trusted-local
+node scripts/fg_workflow_watch.mjs artifact-list --watch-config "$WATCH" --watch-id "$WATCH_ID"
+
+# Set SELECTOR to the chosen items[].selector from the list.
+node scripts/fg_workflow_watch.mjs artifact-download \
+  --watch-config "$WATCH" --watch-id "$WATCH_ID" --select "$SELECTOR" \
+  --endpoint "$REPOSITORY_URL" --token-file "$ARTIFACT_TOKEN_FILE" \
+  --output "$PRIVATE_DIR/retained.bin"
+
+node scripts/fg_workflow_watch.mjs artifact-verify \
+  --watch-config "$WATCH" --watch-id "$WATCH_ID" --select "$SELECTOR" \
+  --output "$PRIVATE_DIR/retained.bin"
+```
+
+The list identifies each file by its raw path in hex and each stream by
+step index and channel. If two steps wrote empty streams, they have the
+same payload digest. Their selectors still differ because each pins a
+position in the same saved dispatch report. The operator rechecks that
+report against the watcher's recorded completion before using the position.
+It then matches the job receipt and the original attempt marker. This also
+works after a failed step, with no need to rerun the workflow.
+
+Use `--after` with a non-null `next_after` for the next page. For a
+[bound supervisor lane](docs/OPERATOR_WORKFLOW_LOG_CUSTODY.md#select-a-saved-run),
+replace `--watch-config "$WATCH"` on the artifact commands with
+`--supervisor-config "$SUPERVISOR" --lane "$LANE"`. The list reports
+what was captured. Only a successful download establishes that the
+server still supplied those bytes, and the last command can verify your
+local copy even when the server is offline.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

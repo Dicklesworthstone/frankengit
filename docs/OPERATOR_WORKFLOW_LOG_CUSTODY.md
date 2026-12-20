@@ -78,6 +78,65 @@ Incomplete or altered log evidence leaves the original attempt unresolved and
 blocks automatic redispatch. Failed/stopped outcomes remain non-green, and a
 second reconciliation leaves the settled result and original marker unchanged.
 
+## Select a saved run
+
+Use `node scripts/fg_workflow_watch.mjs status --config "$WATCH" --trusted-local`
+to find a record's full `id`. Keep the commit alongside it for review. A
+child workflow's shorter `run_id` identifies a different level of the dispatch.
+If a supervisor owns the lane, the saved check plans also expose their
+`runs[].id` through `node scripts/fg_workflow_checks.mjs status
+--supervisor-config "$SUPERVISOR" --lane "$LANE" --trusted-local`.
+
+```sh
+node scripts/fg_workflow_watch.mjs artifact-list \
+  --supervisor-config "$SUPERVISOR" --lane "$LANE" --watch-id "$WATCH_ID" --limit 8
+
+node scripts/fg_workflow_watch.mjs artifact-download \
+  --supervisor-config "$SUPERVISOR" --lane "$LANE" --watch-id "$WATCH_ID" \
+  --select "$SELECTOR" --endpoint "$REPOSITORY_URL" \
+  --token-file "$ARTIFACT_TOKEN_FILE" --output "$PRIVATE_DIR/step.stderr"
+
+node scripts/fg_workflow_watch.mjs artifact-verify \
+  --supervisor-config "$SUPERVISOR" --lane "$LANE" --watch-id "$WATCH_ID" \
+  --select "$SELECTOR" --output "$PRIVATE_DIR/step.stderr"
+```
+
+For a standalone watcher substitute `--watch-config "$WATCH"` for the
+supervisor and lane arguments. Use one configuration source throughout.
+Supervisor selection requires its complete original binding, including other
+lanes. It works with the individual watcher configuration file offline.
+Keep the private watcher state directory and native run parent intact.
+Use a new filename in a separate, owner-only `0700` output directory.
+
+Choose `SELECTOR` from the matching list item's `selector`. Streams include
+the observed step and job outcomes at capture, the later `final_job_outcome`,
+and the completeness flag. The list omits log contents and local directories.
+Pages contain up to 32 items. Supply the returned `next_after` as `--after`
+until it is null. Within each child the operator visits output receipts first
+and log receipts second, preserving each array's order. The selector binds
+this position to the watcher's SHA-256 of the encoded report. It grants no
+access. Listing reads the saved report locally and leaves the store untouched.
+Even a listed file may have expired or become unavailable.
+
+The operator checks the bound configuration, original intent and settled
+result. For a download or offline comparison it also resolves the job's
+ordinal in the complete execution plan, checks the exact `attempt.json` bytes
+against the receipt's digest, and joins the producer, workflow, manifest ID
+and entire file or log array to the report. A changed sibling stream in the
+same receipt invalidates the selection. The operator never obtains an endpoint
+or token from the report. The existing [download checks](TRUSTED_WORKFLOW_ARTIFACTS.md#inspect-or-export-after-cleanup)
+still apply, including the separate `artifact-read` grant. Offline verification
+checks local bytes only. These comparisons assume trusted private custody and
+do not independently authenticate a manifest or its producer.
+
+An unknown or unfinished run returns `artifact_watch_unsettled`. Inspect
+watcher status and use the original reconciliation procedure if needed.
+For `artifact_watch_custody_invalid`, preserve the original files and check
+the configuration and recorded attempt. Repeating these read commands
+cannot settle an execution, submit a check or restore a missing receipt.
+If only the original job receipt remains, use the separate explicit
+`--input` and `--receipt` form with an independently supplied scope.
+
 ## Focused regression command
 
 ```sh

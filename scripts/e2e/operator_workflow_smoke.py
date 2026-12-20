@@ -626,6 +626,17 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     config_path.rename(detached_watch)
     grants("pulls-read")
     try:
+        # The supervisor remains bound even when standalone configuration and
+        # terminal check replies are absent. No listener or token is needed.
+        saved_lane = ["--supervisor-config", str(selection), "--lane", "selected", "--watch-id", watched["id"]]
+        listing = c.node_command(watch_cli, ["artifact-list", *saved_lane])
+        found, = [row for row in listing["items"] if row.get("path_hex") == b"result.bin".hex()]
+        recovered_file = c.node_command(watch_cli, ["artifact-verify", *saved_lane, "--select", found["selector"],
+            "--output", str(home / "watched-artifact-0")])
+        require(recovered_file["artifact_id"] == found["artifact_id"] and recovered_file["payload_sha256_verified"]
+                and recovered_file["job_success_asserted"] is False and not config_path.exists()
+                and not list(pub_state.glob("terminal-*.json")), "bound artifact read changed detached publication state")
+        c.facts[f"{fmt}_supervised_artifact_verification"] = True
         with issue_server(c, repository, credentials, "workflow-" + fmt) as server:
             remote = ["--endpoint", server.url, "--token-file", str(token)]
             recovery = ["recover", "--supervisor-config", str(selection), "--lane", "selected", "--trusted-local", *remote]

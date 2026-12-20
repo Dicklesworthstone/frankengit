@@ -6,9 +6,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants as F } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { lstat, open, link, unlink } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { outcomeEndpoint } from './transaction_outcome.mjs';
-import { absolute, directory, readPrivate, parseJson, syncDirectory } from './workflow_watch_io.mjs';
+import { absolute, contains, directory, readPrivate, parseJson, syncDirectory } from './workflow_watch_io.mjs';
+import { loadConfiguration, settledDispatch } from './workflow_watch.mjs';
+import { markerMatches } from './workflow_attempt_report.mjs';
+import { nativeController } from './workflow_supervisor.mjs';
 
 const MAX = 64 * 1024 * 1024, JSON_MAX = 16 * 1024;
 const MANIFEST_MAX = 1024 * 1024;
@@ -59,9 +63,12 @@ function producerDigests(manifest) {
 }
 // The independently supplied scope is never learned from the downloaded reply.
 export function selectArtifact(input, receipt) {
+  return selectReceipt(input, receipt, false);
+}
+function selectReceipt(input, receipt, offline) {
   const logs = input && (Object.hasOwn(input, 'step_index') || Object.hasOwn(input, 'stream'));
-  fields(input, ['endpoint', 'scope', 'job_id_hex', ...(logs ? ['step_index', 'stream'] : ['path_hex'])]);
-  const endpoint = outcomeEndpoint(input.endpoint), scope = input.scope;
+  fields(input, [...(offline ? [] : ['endpoint']), 'scope', 'job_id_hex', ...(logs ? ['step_index', 'stream'] : ['path_hex'])]);
+  const endpoint = offline ? null : outcomeEndpoint(input.endpoint), scope = input.scope;
   fields(scope, ['tenant_id', 'repository_id', 'repository_incarnation_id', 'trust_domain']);
   for (const key of ['tenant_id', 'repository_id', 'repository_incarnation_id']) hex(scope[key], 32);
   if (scope.trust_domain !== TRUST) refuse('artifact_scope_invalid');
@@ -279,6 +286,9 @@ function deadlineCheckpoint(signal, timeout, operation) {
 }
 export async function downloadArtifact(input, receipt, token, destination, options = {}) {
   const selected = selectArtifact(input, receipt);
+  return downloadSelected(selected, token, destination, options);
+}
+async function downloadSelected(selected, token, destination, options, commandCheckpoint) {
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) refuse('artifact_token_invalid');
   if (!options || Object.keys(options).some(k => !['signal', 'timeoutMs', 'ca'].includes(k)) ||
       (options.signal !== undefined && !(options.signal instanceof AbortSignal)) ||
@@ -286,7 +296,7 @@ export async function downloadArtifact(input, receipt, token, destination, optio
     refuse('artifact_transport_options_invalid');
   }
   const transport = { ...options, ...(options.ca ? { ca: Buffer.from(options.ca) } : {}) };
-  const checkpoint = deadlineCheckpoint(transport.signal, options.timeoutMs ?? 30000, 'download');
+  const checkpoint = commandCheckpoint ?? deadlineCheckpoint(transport.signal, options.timeoutMs ?? 30000, 'download');
   absolute(destination); await directory(dirname(destination)); await absent(destination); checkpoint();
   const url = `${selected.endpoint}/api/v1/artifacts/${selected.output.artifact_id_sha256}`;
   const raw = await getMetadata(url, token, transport, checkpoint);
@@ -335,9 +345,8 @@ async function verifyExistingOutput(destination, expected, checkpoint) {
   checkpoint();
 }
 async function privateBytes(path, max) { absolute(path); await directory(dirname(path)); return readPrivate(path, max); }
-async function artifactCommandSelection(args, downloading) {
-  const required = ['--input', '--receipt', '--output', ...(downloading ? ['--token-file'] : [])];
-  const allowed = [...required, '--timeout-ms', ...(downloading ? ['--ca-file'] : [])];
+function commandFlags(args, required, optional) {
+  const allowed = [...required, '--timeout-ms', ...optional];
   const flags = {};
   for (let i = 0; i < args.length; i += 2) {
     if (!allowed.includes(args[i]) ||
@@ -347,28 +356,154 @@ async function artifactCommandSelection(args, downloading) {
   }
   if (required.some(k => !flags[k]) ||
       (flags['--timeout-ms'] && !/^[1-9][0-9]{0,5}$/.test(flags['--timeout-ms']))) refuse('artifact_arguments_invalid');
-  const input = parseJson(await privateBytes(flags['--input'], 16384));
+  return flags;
+}
+
+// The report binds native array order, including duplicate payloads and
+// identical empty streams. Never use a content hash alone as a job selector.
+function watchFlags(args) {
+  return args.includes('--supervisor-config') ? ['--supervisor-config', '--lane', '--watch-id'] : ['--watch-config', '--watch-id'];
+}
+function watchRoots(watch) {
+  // A configured executable may be offline. Never fill its vacant path with
+  // downloaded data, even though the destination would be non-executable.
+  return [watch.fg, watch.state_directory, watch.run_parent, watch.storage_root, ...(watch.artifacts ? [watch.artifacts.root] : [])];
+}
+async function watchedItems(flags, checkpoint, destination) {
+  const watchId = hex(flags['--watch-id'], 64);
+  checkpoint();
+  let config, roots;
+  if (flags['--supervisor-config']) {
+    const supervisor = await nativeController();
+    const lane = await supervisor.loadBoundLane(flags['--supervisor-config'], flags['--lane']);
+    config = lane.publisher.watch;
+    roots = [lane.config.state_directory, ...lane.config.lanes.flatMap(({ publisher }) =>
+      [publisher.state_directory, ...watchRoots(publisher.watch)])];
+  } else {
+    config = await loadConfiguration(flags['--watch-config']);
+    roots = watchRoots(config);
+  }
+  if (destination && roots.some(root => contains(root, destination))) refuse('artifact_output_invalid');
+  checkpoint();
+  const dispatch = await settledDispatch(config, watchId, checkpoint);
+  if (!dispatch) refuse('artifact_watch_unsettled');
+  const { result, report, batch, commit } = dispatch;
+  const items = [];
+  for (const run of report.runs) {
+    const jobs = new Map(run.execution.jobs.map((job, index) => [Buffer.from(job.id).toString('hex'), index]));
+    if (jobs.size !== run.execution.jobs.length) refuse('artifact_watch_custody_invalid');
+    for (const group of [...(run.artifacts ?? []), ...(run.artifact_logs ?? [])]) {
+      const job = jobs.get(group.job_id_hex);
+      if (job === undefined) refuse('artifact_watch_custody_invalid');
+      for (const row of group.outputs ?? group.logs) items.push({ run, group, job, row });
+    }
+  }
+  return { config, batch, items, commit, watch_id: watchId, report_sha256: result.report_sha256 };
+}
+function position(watched, selector) {
+  const match = /^([0-9a-f]{64})\.(0|[1-9][0-9]{0,3})$/.exec(selector);
+  if (!match || match[1] !== watched.report_sha256 || Number(match[2]) >= watched.items.length) {
+    refuse('artifact_selector_invalid');
+  }
+  return Number(match[2]);
+}
+function locator(row) {
+  return row.stream ? { step_index: row.step_index, stream: row.stream } : { path_hex: row.path_hex };
+}
+async function custody(operation) {
+  try { return await operation(); }
+  catch (error) {
+    if (error instanceof ArtifactDownloadError) throw error;
+    refuse('artifact_watch_custody_invalid');
+  }
+}
+export async function artifactListCommand(args, { signal } = {}) {
+  const flags = commandFlags(args, watchFlags(args), ['--after', '--limit']);
+  const limit = flags['--limit'] ?? '32';
+  if (!/^(?:[1-9]|[12][0-9]|3[0-2])$/.test(limit)) refuse('artifact_arguments_invalid');
+  const checkpoint = deadlineCheckpoint(signal, Number(flags['--timeout-ms'] ?? 30000), 'list');
+  const watched = await custody(() => watchedItems(flags, checkpoint));
+  const start = flags['--after'] ? position(watched, flags['--after']) + 1 : 0;
+  const items = watched.items.slice(start, start + Number(limit)).map(({ run, group, job, row }, index) => ({
+    selector: watched.report_sha256 + '.' + (start + index), workflow_path_hex: run.workflow_path_hex,
+    run_id: run.run_id, job_id_hex: group.job_id_hex, final_job_outcome: run.execution.jobs[job].outcome,
+    manifest_id_sha256: group.manifest_id_sha256,
+    ...locator(row), artifact_id: row.artifact_id_sha256, payload_sha256: row.payload_sha256, payload_bytes: row.payload_bytes,
+    ...(row.stream ? { observed_job_outcome: group.observed_job_outcome, observed_step_outcome: row.observed_step_outcome,
+      exit_code: row.exit_code, output_complete: row.output_complete } : {}),
+  }));
+  checkpoint();
+  return { type: 'workflow_artifact_list', schema_version: 1, watch_id: watched.watch_id, commit: watched.commit,
+    report_sha256: watched.report_sha256, items, next_after: start + items.length < watched.items.length ? items.at(-1).selector : null,
+    read_only: true, payload_sha256_verified: false, job_success_asserted: false, provenance_authenticated: false,
+    execution_performed: false, canonical_repository_published: false };
+}
+
+async function watchedSelection(flags, checkpoint, downloading) {
+  const watched = await watchedItems(flags, checkpoint, downloading ? flags['--output'] : undefined);
+  const { config, batch, items } = watched;
+  const selector = flags['--select'], { run, group, job, row } = items[position(watched, selector)];
+  // The native worker names receipts by the job's position in the full
+  // execution plan, including skipped jobs. No report-supplied local path.
+  const dir = join(batch, 'workflow-' + run.run_id);
+  await directory(dir);
+  checkpoint();
+  const marker = await readPrivate(join(dir, 'attempt.json'), 512 * 1024);
+  const attempt = parseJson(marker, 512 * 1024);
+  markerMatches(attempt, run);
+  const { type, state, execution_plan, ...producer } = attempt;
+  const filename = 'job-' + String(job).padStart(3, '0') + (row.stream ? '-logs.json' : '-artifacts.json');
+  checkpoint();
+  const receipt = parseJson(await readPrivate(join(dir, filename), RECEIPT_MAX), RECEIPT_MAX);
+  const m = receipt.manifest;
+  if (receipt.manifest_id_sha256 !== group.manifest_id_sha256 || m?.job_id_hex !== group.job_id_hex ||
+      m.attempt_sha256 !== createHash('sha256').update(marker).digest('hex') || !isDeepStrictEqual(m.producer, producer) ||
+      'alg:2:' + hex(m.workflow_graph_sha256, 64) !== run.execution.workflow_graph ||
+      'alg:2:' + hex(m.workflow_source_sha256, 64) !== run.execution.workflow_source ||
+      !isDeepStrictEqual(m.outputs, group.outputs) || !isDeepStrictEqual(m.logs, group.logs) ||
+      m.observed_job_outcome !== group.observed_job_outcome) refuse('artifact_watch_custody_invalid');
+  const scope = { tenant_id: config.tenant_id, repository_id: config.repository_id,
+    repository_incarnation_id: config.repository_incarnation, trust_domain: TRUST };
+  const input = { scope, job_id_hex: group.job_id_hex, ...locator(row), ...(downloading ? { endpoint: flags['--endpoint'] } : {}) };
+  const selected = selectReceipt(input, receipt, !downloading);
+  checkpoint();
+  return { selected, binding: { watch_id: watched.watch_id, selector, manifest_id_sha256: group.manifest_id_sha256,
+    final_job_outcome: run.execution.jobs[job].outcome } };
+}
+async function artifactCommandSelection(args, downloading, signal) {
+  const watched = args.includes('--watch-config') || args.includes('--supervisor-config');
+  const source = watched ? [...watchFlags(args), '--select', ...(downloading ? ['--endpoint'] : [])] : ['--input', '--receipt'];
+  const flags = commandFlags(args, [...source, '--output', ...(downloading ? ['--token-file'] : [])], downloading ? ['--ca-file'] : []);
+  const checkpoint = deadlineCheckpoint(signal, Number(flags['--timeout-ms'] ?? 30000), downloading ? 'download' : 'verification');
+  if (watched) {
+    try { absolute(flags['--output']); } catch { refuse('artifact_output_invalid'); }
+    if (downloading) {
+      try { outcomeEndpoint(flags['--endpoint']); } catch { refuse('artifact_endpoint_invalid'); }
+    }
+    return { flags, checkpoint, ...await custody(() => watchedSelection(flags, checkpoint, downloading)) };
+  }
+  const input = parseJson(await privateBytes(flags['--input'], JSON_MAX), JSON_MAX);
   const receipt = parseJson(await privateBytes(flags['--receipt'], RECEIPT_MAX), RECEIPT_MAX);
-  const timeoutMs = flags['--timeout-ms'] ? Number(flags['--timeout-ms']) : 30000;
-  return { flags, input, receipt, timeoutMs };
+  return { flags, checkpoint, selected: selectArtifact(input, receipt) };
 }
 export async function artifactDownloadCommand(args, { signal } = {}) {
-  const { flags, input, receipt, timeoutMs } = await artifactCommandSelection(args, true);
+  const { flags, selected, checkpoint, binding } = await artifactCommandSelection(args, true, signal);
+  checkpoint();
   const bytes = await privateBytes(flags['--token-file'], 65);
   let token;
   try {
     if (bytes.length !== 64 && !(bytes.length === 65 && bytes[64] === 10)) refuse('artifact_token_invalid');
     token = bytes.subarray(0, 64).toString('utf8');
   } finally { bytes.fill(0); }
-  return downloadArtifact(input, receipt, token, flags['--output'], { signal, timeoutMs,
-    ...(flags['--ca-file'] ? { ca: await privateBytes(flags['--ca-file'], 128 * 1024) } : {}) });
+  const result = await downloadSelected(selected, token, flags['--output'], { signal,
+    ...(flags['--ca-file'] ? { ca: await privateBytes(flags['--ca-file'], 128 * 1024) } : {}) }, checkpoint);
+  return { ...result, ...binding };
 }
 export async function artifactVerifyCommand(args, { signal } = {}) {
-  const { flags, input, receipt, timeoutMs } = await artifactCommandSelection(args, false);
-  const selected = selectArtifact(input, receipt), destination = flags['--output'];
-  const checkpoint = deadlineCheckpoint(signal, timeoutMs, 'verification');
+  const { flags, selected, checkpoint, binding } = await artifactCommandSelection(args, false, signal);
+  const destination = flags['--output'];
   await verifyExistingOutput(destination, selected.output, checkpoint);
-  return { type: 'workflow_artifact_verification', schema_version: 1, read_only: true,
+  return { type: 'workflow_artifact_verification', schema_version: 1, read_only: true, ...binding,
     artifact_id: selected.output.artifact_id_sha256, manifest_id_sha256: selected.manifest_id_sha256,
     payload_sha256: selected.output.payload_sha256, payload_bytes: selected.output.payload_bytes, output: destination,
     payload_sha256_verified: true, receipt_scope_matches_expected: true, artifact_identity_independently_verified: false,

@@ -53,6 +53,12 @@ print(str(result).lower())
 PY
 }
 for format in sha1 sha256; do
+  fge_assert_eq "OPERATOR-WORKFLOW-$format-supervised_artifact_verification" true "$(fact "${format}_supervised_artifact_verification")" \
+    'frankengit-root-doctrine-x2mv.4.12 AC5 detached watcher configuration and missing terminal check replies'
+  fge_assert_eq "OPERATOR-WORKFLOW-$format-watched_artifact_round_trip" true "$(fact "${format}_watched_artifact_round_trip")" \
+    'frankengit-root-doctrine-x2mv.4.12 AC5 watched artifact and log listing, authorized download and offline verification'
+  fge_assert_eq "OPERATOR-WORKFLOW-$format-targeted_original_request_recovery" true "$(fact "${format}_targeted_original_request_recovery")" \
+    'frankengit-root-doctrine-x2mv.4.12 AC2 recover the original job request without a replay'
   for property in watch_exact_ref_and_incarnation watch_execution_and_input_selection watch_dedup_and_reconcile artifact_native_capture_and_delivery artifact_download_grant_and_ceiling_twins artifact_binary_empty_failed_logs artifact_output_loss_retains_bytes artifact_restart_custody_and_no_reexecution canonical_success_failure_and_skip publisher_dedup_and_original_keys watch_output_failure_no_execution publication_output_failure_retains_terminal outcome_grant_twins_and_service_drain recovery_no_execution_or_publication native_reply_loss_requires_finalization finalized_reply_loss_publication historical_check_publication retained_artifact_supervised_consumption; do
     fge_assert_eq "OPERATOR-WORKFLOW-$format-$property" true "$(fact "${format}_$property")" "native workflow operator $property"
   done

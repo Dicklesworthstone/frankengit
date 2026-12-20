@@ -404,6 +404,26 @@ export async function status(config, checkpoint) {
   const records = await inventory(config, false, checkpoint);
   return statusFrom(config, records, checkpoint);
 }
+// Read-only consumers need the original validated observation. Do not settle
+// missing results here, and never derive a filesystem path from a caller's ID.
+export async function settledDispatch(config, watchId, checkpoint) {
+  config = configuration(config);
+  await preflight(config, 'reconcile');
+  const records = await inventory(config, false, checkpoint);
+  const record = records.find(row => row.intent.id === watchId);
+  if (!record?.result) return null;
+  const batch = paths(config, record.intent).batch;
+  await directory(batch);
+  checkpoint();
+  const limit = 40 * 1024 * 1024;
+  const bytes = await readPrivate(join(batch, 'report.json'), limit);
+  checkpoint();
+  const report = parseJson(bytes, limit);
+  const selected = dispatchReport(config, record.intent, report);
+  if (!encode(record.result).equals(encode(selected))) fail('Saved dispatch differs from watcher completion.');
+  checkpoint();
+  return { batch, report, result: selected, commit: record.intent.commit };
+}
 async function statusFrom(config, records, checkpoint) {
   checkpoint?.();
   const owner = await lstat(join(config.state_directory, 'owner.lock')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });

@@ -2,10 +2,24 @@
 // Repository code is executed only after the operator selects the trusted-host profile.
 import { pathToFileURL } from 'node:url';
 import { loadConfiguration, once, reconcile, serve, status } from './operator/workflow_watch.mjs';
-import { artifactDownloadCommand, artifactVerifyCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
+import { artifactDownloadCommand, artifactListCommand, artifactVerifyCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
 
 const USAGE = `usage: node scripts/fg_workflow_watch.mjs <once|serve|status|reconcile> --config <absolute-private-file> --trusted-local
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
+
+node scripts/fg_workflow_watch.mjs artifact-list --watch-config PRIVATE_JSON --watch-id WATCH_ID
+  [--limit 1..32] [--after SELECTOR] [--timeout-ms 1..300000]
+Lists retained observations for one settled watch record from status. Copy a selector
+from items, or use next_after to continue in the same report. No payloads are read from the store.
+node scripts/fg_workflow_watch.mjs artifact-download --watch-config PRIVATE_JSON --watch-id WATCH_ID
+  --select SELECTOR --endpoint REPOSITORY_URL --token-file PRIVATE_TOKEN --output NEW_PRIVATE_FILE
+  [--timeout-ms 1..300000] [--ca-file PRIVATE_PEM]
+node scripts/fg_workflow_watch.mjs artifact-verify --watch-config PRIVATE_JSON --watch-id WATCH_ID
+  --select SELECTOR --output EXISTING_PRIVATE_FILE [--timeout-ms 1..300000]
+Both commands check the original job receipt and attempt against the settled report.
+Supply the endpoint independently. Verification runs offline.
+For a bound supervisor, replace --watch-config PRIVATE_JSON in any of these three
+commands with --supervisor-config PRIVATE_JSON --lane NAME. Keep --watch-id.
 
 node scripts/fg_workflow_watch.mjs artifact-download --input PRIVATE_JSON
   --receipt PRIVATE_JOB_ARTIFACTS_JSON --token-file PRIVATE_TOKEN --output NEW_PRIVATE_FILE
@@ -53,21 +67,24 @@ function write(stream, value) {
     });
   });
 }
+const artifactCommands = {
+  'artifact-download': ['download', artifactDownloadCommand],
+  'artifact-verify': ['verification', artifactVerifyCommand],
+  'artifact-list': ['list', artifactListCommand],
+};
 export async function main(args, { stdout = process.stdout, stderr = process.stderr } = {}) {
   if (args.length === 1 && args[0] === '--help') { await write(stdout, { usage: USAGE }); return 0; }
-  if (['artifact-download', 'artifact-verify'].includes(args[0])) {
-    const verify = args[0] === 'artifact-verify';
-    const command = verify ? artifactVerifyCommand : artifactDownloadCommand;
+  if (Object.hasOwn(artifactCommands, args[0])) {
+    const [kind, command] = artifactCommands[args[0]];
     const stop = new AbortController(), abort = () => stop.abort();
     process.on('SIGTERM', abort); process.on('SIGINT', abort);
     try {
       const value = await command(args.slice(1), { signal: stop.signal });
       await write(stdout, value); return 0;
     } catch (error) {
-      const kind = verify ? 'verification' : 'download';
       const code = error instanceof ArtifactDownloadError ? error.code : `artifact_${kind}_local_or_output_failure`;
       try { await write(stderr, { type: `workflow_artifact_${kind}_error`, schema_version: 1, code,
-        ...(verify ? { read_only: true } : { output_may_exist: true }),
+        ...(kind === 'download' ? { output_may_exist: true } : { read_only: true }),
         execution_performed: false, canonical_repository_published: false }); } catch { /* Preserve any published file. */ }
       return /cancelled|timeout|local_or_output/.test(code) ? 3 : 2;
     } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }

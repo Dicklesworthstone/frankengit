@@ -87,6 +87,32 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
     c.facts[fmt + "_artifact_native_capture_and_delivery"] = True
     cli = ROOT / "scripts/fg_workflow_watch.mjs"
     descriptor = home / "artifact-input.json"
+    watch = str(home / "watch.json")
+    record, = c.node_command(cli, ["status", "--config", watch, "--trusted-local"])["records"]
+    bound = ["--watch-config", watch, "--watch-id", record["id"]]
+    first = c.node_command(cli, ["artifact-list", *bound, "--limit", "2"])
+    rest = c.node_command(cli, ["artifact-list", *bound, "--after", first["next_after"]])
+    items = first["items"] + rest["items"]
+    require(len(first["items"]) == 2 and rest["next_after"] is None and len(items) == len(selections)
+            and first["report_sha256"] == rest["report_sha256"] and first["commit"] == record["commit"]
+            and len({item["selector"] for item in items}) == len(items)
+            and first["payload_sha256_verified"] is False and str(home) not in json.dumps(items),
+            "watched artifact listing lost its report, repeated rows or disclosed private paths")
+    selected = []
+    for _, receipt, selector, _ in selections:
+        row = selected_row(receipt, selector)
+        item, = [item for item in items if item["job_id_hex"] == receipt["manifest"]["job_id_hex"]
+                 and all(item.get(k) == v for k, v in selector.items())]
+        require(item["manifest_id_sha256"] == receipt["manifest_id_sha256"]
+                and item["artifact_id"] == row["artifact_id_sha256"]
+                and item["payload_sha256"] == row["payload_sha256"] and item["payload_bytes"] == row["payload_bytes"],
+                "watcher listing differs from the native job receipt")
+        selected.append(item["selector"])
+
+    def watched_download(server, index, destination, expected=0):
+        return c.node_command(cli, ["artifact-download", *bound, "--select", selected[index],
+            "--endpoint", server.url, "--token-file", str(token), "--output", str(destination)],
+            expected, error_reply=expected != 0)
 
     def download(server, index, destination, expected=0, receipt_override=None, *, block_stdout=False):
         path, receipt, selector, _ = selections[index]
@@ -114,6 +140,8 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
         destination = home / name
         result = download(server, 0, destination, 2)
         require(result["code"] == "artifact_http_refused" and not destination.exists(), "denied JS download published output")
+        result = watched_download(server, 0, destination, 2)
+        require(result["code"] == "artifact_http_refused" and not destination.exists(), "watcher bypassed artifact-read")
 
     grants("artifact-read")
     with HttpServer(c, repository, credentials, "operator-artifacts-disabled-" + fmt) as server:
@@ -127,6 +155,16 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
         for index, (_, receipt, selector, expected) in enumerate(selections):
             destination = home / f"downloaded-artifact-{index}"
             result = download(server, index, destination)
+            watched_bytes = home / f"watched-artifact-{index}"
+            watched = watched_download(server, index, watched_bytes)
+            require(watched_bytes.read_bytes() == expected and watched_bytes.stat().st_mode & 0o777 == 0o600
+                    and watched["selector"] == selected[index] and watched["watch_id"] == record["id"]
+                    and watched["manifest_id_sha256"] == receipt["manifest_id_sha256"]
+                    and watched["artifact_id"] == result["artifact_id"] and watched["payload_sha256_verified"] is True
+                    and watched["final_job_outcome"] == ("succeeded" if receipt["manifest"]["job_id_hex"] == b"a_success".hex() else "failed")
+                    and watched.get("log_observation") == result.get("log_observation")
+                    and watched["job_success_asserted"] is watched["canonical_repository_published"] is False,
+                    "watched selection changed payload, scope, or the recorded step observation")
             require(destination.read_bytes() == expected == (home / f"native-artifact-{index}").read_bytes()
                     and destination.stat().st_mode & 0o777 == 0o600
                     and result["payload_sha256_verified"] is result["scope_matches_expected"] is True
@@ -175,6 +213,14 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
         refused(server, "revoked-artifact")
         grants("artifact-read")
         c.facts[fmt + "_artifact_download_grant_and_ceiling_twins"] = True
+    for index, (_, receipt, selector, expected) in enumerate(selections):
+        path = home / f"watched-artifact-{index}"
+        checked = c.node_command(cli, ["artifact-verify", *bound, "--select", selected[index], "--output", str(path)])
+        require(checked["read_only"] is checked["payload_sha256_verified"] is True
+                and checked["artifact_id"] == selected_row(receipt, selector)["artifact_id_sha256"]
+                and checked["selector"] == selected[index] and path.read_bytes() == expected,
+                "offline watcher verification lost the original selection or bytes")
+    c.facts[fmt + "_watched_artifact_round_trip"] = True
     # Output loss follows actual create-only file publication. Cover an output
     # file, binary stderr and empty failed stderr beside their normal downloads.
     retained_outputs = 0
@@ -238,6 +284,10 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
     runs, retained = Path(config["run_parent"]), home / "retained-artifact-runs"
     runs.rename(retained)
     try:
+        unavailable = c.node_command(cli, ["artifact-verify", *bound, "--select", selected[0],
+            "--output", str(home / "watched-artifact-0")], 2, error_reply=True)
+        require(unavailable["code"] == "artifact_watch_custody_invalid" and unavailable["read_only"] is True
+                and not runs.exists(), "missing dispatch acquired a fallback receipt or recreated custody")
         restarted = HttpServer(c, repository, credentials, "operator-artifacts-restart-" + fmt)
         restarted.command.extend(["--artifact-root", str(artifact_root), "--expected-incarnation", incarnation])
         with restarted:
