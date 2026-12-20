@@ -441,6 +441,48 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
         }
     }
 
+    // An execution from a prior incarnation can have the same repository,
+    // principal, run and target. It must not complete a current lease cycle.
+    let old_dir = tmp.path.join("journal-previous-incarnation");
+    fs::create_dir_all(&old_dir).unwrap();
+    let mut previous = env.clone();
+    let mut old_id = [0_u8; 16];
+    old_id.copy_from_slice(previous.incarnation_id.as_bytes());
+    old_id[0] ^= 1;
+    previous.incarnation_id = RepositoryIncarnationId::from_bytes(old_id);
+    fs::write(
+        old_dir.join(EXECUTION_ENVELOPE_FILENAME),
+        encode_execution_envelope(&previous).unwrap(),
+    )
+    .unwrap();
+    let stale_req = base_req.clone().with_agent_journal_dirs(vec![old_dir]);
+    let stale = node
+        .runtime()
+        .block_on(node.read_graph_view_in(&req, &stale_req))
+        .expect("ignore unrelated journal");
+    let GraphViewAnalysis::AgentCoordination {
+        intent_runs,
+        effect_records,
+        coordination_joins,
+        ..
+    } = stale.analysis
+    else {
+        panic!("expected coordination analysis")
+    };
+    assert_eq!((intent_runs, effect_records), (0, 0));
+    assert!(
+        coordination_joins
+            .matches
+            .iter()
+            .all(|m| m.pattern != "coordination_cycle_6way")
+    );
+    assert!(
+        coordination_joins
+            .matches
+            .iter()
+            .any(|m| m.pattern == "deadlock_triangle_3way")
+    );
+
     // Both patterns contribute. Each fits alone at total - 1, but the
     // combined report may only be returned at the inclusive total.
     let total = lf_joins.matches.len();

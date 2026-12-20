@@ -1883,6 +1883,7 @@ impl OneNode {
                 };
                 if envelope.tenant_id != self.tenant_id
                     || envelope.repository_id != self.repository_id
+                    || envelope.incarnation_id != self.repository_incarnation_id()
                 {
                     continue;
                 }
