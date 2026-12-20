@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
-//! Real command boundaries for the registered matrix. This fixture deliberately
-//! has no producer receipts. It cannot establish a release claim.
+//! Real command boundaries for the registered matrix. Empty and synthetic
+//! producer inputs exercise the decision logic only. Neither qualifies a release.
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use fgit_schema::json::{self, Value};
+use fgit_codec::{DecodeLimits, decode_body};
+use fgit_crypto::{lowercase_hex, sha256_digest};
+use fgit_evidence::EvidenceRecord;
+use fgit_evidence::compat_ledger::{ReleaseProfile, TargetMatrix};
+use fgit_schema::json::{self, Value, number, object, text};
 
 #[test]
 fn missing_receipts_are_blocked_and_verify_never_repairs_changed_output() {
@@ -74,4 +79,244 @@ fn missing_receipts_are_blocked_and_verify_never_repairs_changed_output() {
         fs::remove_file(invalid).unwrap();
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+// Each registered producer gets a distinct retained run. Tier A needs
+// the actual tuple inventory and the corresponding individual assertion IDs.
+fn write_controls(input: &Path, suites: BTreeSet<&str>, revision: &str, profile: &str) {
+    const TIERS: &str = include_str!("../../../registries/compatibility_tiers.tsv");
+    let toolchain = include_str!("../../../rust-toolchain.toml")
+        .lines()
+        .find_map(|s| s.strip_prefix("channel = \"")?.strip_suffix('"'))
+        .unwrap();
+    let binary = lowercase_hex(&sha256_digest(b"compat-ledger test fixture"));
+    let mut tuples = Vec::new();
+    let mut assertions = BTreeMap::<_, Vec<Value>>::new();
+    for line in TIERS.lines().filter(|line| line.starts_with("TA-")) {
+        let f: Vec<_> = line.split('\t').collect();
+        assertions.entry(f[9]).or_default().push(text(f[0]));
+        tuples.push(object([
+            ("id", text(f[0])),
+            ("gcm_surfaces", text(f[2])),
+            ("service", text(f[3])),
+            ("transport", text(f[4])),
+            ("protocol", text(f[5])),
+            ("object_format", text(f[6])),
+            ("operation", text(f[7])),
+            ("oracle_pin", text(f[8])),
+            ("owning_suite", text(f[9])),
+            ("status", text("pass")),
+            ("run_id", text(format!("control-{}", f[9]))),
+        ]));
+    }
+    let summary = object([
+        ("schema", text("frankengit.tier-a-receipt.v1")),
+        (
+            "registry_sha256",
+            text(lowercase_hex(&sha256_digest(TIERS.as_bytes()))),
+        ),
+        ("fg_sha256", text(&binary)),
+        (
+            "oracle_install_receipt_sha256",
+            text(lowercase_hex(&sha256_digest(b"control"))),
+        ),
+        ("revision", text(revision)),
+        ("verdict", text("pass")),
+        ("dirty", Value::Bool(false)),
+        ("counts", object([("pass", number(tuples.len() as u64))])),
+        ("rows", Value::Array(tuples)),
+    ]);
+    fs::write(
+        input.join("tier_a_receipt.json"),
+        summary.encode(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    for (i, suite) in suites.into_iter().enumerate() {
+        let ids = assertions
+            .remove(suite)
+            .unwrap_or_else(|| vec![text(format!("control-{i}"))]);
+        let count = ids.len() as u64;
+        let mut log = String::new();
+        let mut emit = |seq, kind, id, terminal| {
+            let event = object([
+                ("schema", text("frankengit.e2e.v1")),
+                ("schema_version", number(1)),
+                ("run_id", text(format!("control-{suite}"))),
+                ("script", text(suite)),
+                ("seq", number(seq)),
+                ("attempt", number(1)),
+                ("kind", text(kind)),
+                (
+                    "env",
+                    object([
+                        ("revision", text(revision)),
+                        ("toolchain", text(toolchain)),
+                        ("release_profile", text(profile)),
+                    ]),
+                ),
+                (
+                    "fields",
+                    object([("kind", text("e2e-binary")), ("fg_sha256", text(&binary))]),
+                ),
+                (
+                    "result",
+                    object([("status", text("pass")), ("exit_code", number(0))]),
+                ),
+                ("acceptance_id", id),
+                ("terminal", terminal),
+            ]);
+            log.push_str(&event.encode(65536).unwrap());
+            log.push('\n');
+        };
+        emit(1, "run_begin", Value::Null, Value::Null);
+        for (index, id) in ids.iter().enumerate() {
+            emit(index as u64 + 2, "assert", id.clone(), Value::Null);
+        }
+        let empty = || Value::Array(Vec::new());
+        let terminal = object([
+            ("status", text("pass")),
+            ("first_attempt_status", text("pass")),
+            ("exit_code", number(0)),
+            ("assertions_discovered", number(count)),
+            ("assertion_ids", Value::Array(ids.clone())),
+            ("passed_ids", Value::Array(ids)),
+            ("passed", number(count)),
+            ("zero_assertions", Value::Bool(false)),
+            ("failed", number(0)),
+            ("skipped", number(0)),
+            ("unsupported", number(0)),
+            ("errors", number(0)),
+            ("timeouts", number(0)),
+            ("failed_ids", empty()),
+            ("skipped_ids", empty()),
+            ("unsupported_ids", empty()),
+            ("error_ids", empty()),
+            ("cleanup_state", text("ok")),
+            ("cleanup_failures", empty()),
+            ("duplicate_ids", empty()),
+            ("containment", text("ok")),
+            ("orphans", empty()),
+            ("obligations_outstanding", number(0)),
+            ("record_count", number(count + 2)),
+        ]);
+        emit(count + 2, "terminal", Value::Null, terminal);
+        fs::write(input.join(format!("{i}.ndjson")), log).unwrap();
+    }
+    assert!(assertions.is_empty());
+}
+
+#[test]
+fn complete_registered_profiles_round_trip_every_canonical_claim_and_require_tier_a() {
+    let registry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries/compatibility_ledger.tsv");
+    let target = TargetMatrix::parse_tsv_and_verify_matrix(
+        &fs::read_to_string(&registry).unwrap(),
+        include_str!("../../../docs/GIT_COMPATIBILITY_MATRIX.md"),
+    )
+    .unwrap();
+    for (width, profile) in [
+        (40, ReleaseProfile::SingleNode),
+        (64, ReleaseProfile::V1Full),
+    ] {
+        let root =
+            std::env::temp_dir().join(format!("fg-compat-complete-{}-{width}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let input = root.join("controls");
+        fs::create_dir(&input).unwrap();
+        let revision = "a".repeat(width);
+        let claimed: Vec<_> = target.rows().filter(|r| r.is_claimed_by(profile)).collect();
+        let suites = claimed
+            .iter()
+            .flat_map(|r| r.producer_suites.iter().map(String::as_str))
+            .collect();
+        write_controls(&input, suites, &revision, profile.tag());
+        let run = |operation: &str, directory: &str, code| {
+            let result = Command::new(env!("CARGO_BIN_EXE_fg"))
+                .args([
+                    "compat-ledger",
+                    operation,
+                    "--profile",
+                    profile.tag(),
+                    "--revision",
+                    &revision,
+                    "--registry",
+                ])
+                .arg(&registry)
+                .arg("--receipts")
+                .arg(&input)
+                .arg("--out")
+                .arg(root.join(directory))
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(code), "{result:?}");
+            if code == 2 {
+                assert!(String::from_utf8_lossy(&result.stderr).contains("projection_mismatch"));
+            }
+            result.stdout
+        };
+        assert_eq!(run("generate", "out", 0), run("verify", "out", 0));
+        let claims = |dir: &str| {
+            let bytes = fs::read(root.join(dir).join("claims.json")).unwrap();
+            json::parse_with(
+                &bytes,
+                json::Limits {
+                    nodes: 32768,
+                    input: 1024 * 1024,
+                    ..json::REQUEST_LIMITS
+                },
+            )
+            .unwrap()
+        };
+        let doc = claims("out");
+        assert_eq!(doc.object().unwrap()["blocked"], Value::Bool(false));
+        let Value::Array(records) = &doc.object().unwrap()["claims"] else {
+            panic!("expected claim frames")
+        };
+        assert_eq!(records.len(), claimed.len());
+        assert!(!records.is_empty());
+        for (record, row) in records.iter().zip(claimed) {
+            let fields = record.object().unwrap();
+            let encoded = fields["frame_hex"].text().unwrap();
+            let bytes: Vec<_> = (0..encoded.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).unwrap())
+                .collect();
+            let body = decode_body(&bytes, DecodeLimits::DEFAULT).unwrap();
+            let rebuilt = EvidenceRecord::new(body).unwrap();
+            assert_eq!(lowercase_hex(rebuilt.frame()), encoded);
+            let id = rebuilt.id().as_internal_object_id();
+            assert_eq!(
+                fields["id"],
+                text(format!(
+                    "alg:{}:{}",
+                    id.algorithm().code_point(),
+                    lowercase_hex(id.digest().as_bytes())
+                ))
+            );
+            assert_eq!(fields["claim_id"], text(format!("COMPAT-{}", row.id)));
+            assert_eq!(
+                rebuilt.body().claim_scope().as_str(),
+                format!("{}:{}", profile.tag(), row.id)
+            );
+            assert_eq!(
+                rebuilt.body().claim_id().as_str(),
+                format!("COMPAT-{}", row.id)
+            );
+            assert_eq!(
+                rebuilt.body().context().implementation().as_str(),
+                format!("git:{revision}")
+            );
+        }
+        fs::remove_file(input.join("tier_a_receipt.json")).unwrap();
+        assert_eq!(
+            run("generate", "withdrawn", 1),
+            run("verify", "withdrawn", 1)
+        );
+        assert_eq!(
+            claims("withdrawn").object().unwrap()["claims"],
+            Value::Array(vec![])
+        );
+        assert!(run("verify", "out", 2).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

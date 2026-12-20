@@ -417,19 +417,22 @@ fn interrupted_publication_leaves_no_partial_bundle() {
         markdown: "c".into(),
         blocked: true,
     };
-    let count = std::cell::Cell::new(0);
-    assert!(
-        publish(&dest, &output, &|| {
+    // Cancel before staging, before each file, then after the staged
+    // directory has been synced but before the publishing rename.
+    for cancel_at in 1..=output.files().len() + 2 {
+        let count = std::cell::Cell::new(0);
+        let error = publish(&dest, &output, &|| {
             count.set(count.get() + 1);
-            if count.get() == 2 {
+            if count.get() == cancel_at {
                 Err("cancelled".into())
             } else {
                 Ok(())
             }
         })
-        .is_err()
-    );
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        .unwrap_err();
+        assert_eq!(error, "cancelled");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
     publish(&dest, &output, &|| Ok(())).unwrap();
     assert!(publish(&dest, &output, &|| Ok(())).is_err());
     for (file, bytes) in output.files() {
