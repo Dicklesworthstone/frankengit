@@ -131,6 +131,7 @@
 
 pub mod authority;
 pub mod beta_bernoulli;
+pub mod composition_guard;
 pub mod conformal;
 pub mod controller;
 pub mod decision_core;
@@ -152,8 +153,15 @@ pub use beta_bernoulli::{
     ArmComparison, ArmVerdict, BetaAssumptionFailure, BetaPrior, BetaRefusal, IncrementalPosterior,
     Outcomes, Posterior,
 };
+pub use composition_guard::{
+    CANONICAL_SIX_TIER_SEPARATION_PROVEN, CompositionGuardRefusal, ControllerTier,
+    MIN_TIMESCALE_SEPARATION_FACTOR, PairwiseSeparation, TierScheduleEntry, TimescaleCertificate,
+    TimescaleSeparationGuard, canonical_six_tier_schedule,
+};
 pub use conformal::{
-    ConformalAssumptionFailure, ConformalConfig, ConformalRefusal, SplitConformal,
+    ConformalAssumptionFailure, ConformalConfig, ConformalRefusal, DEFAULT_MAX_ECE_PPM,
+    MondrianConformalConfig, MondrianConformalFailure, MondrianConformalGuard, MondrianStepReceipt,
+    SplitConformal,
 };
 pub use controller::{ControllerConfig, ControllerRefusal, ControllerStep, RetryBackoffController};
 pub use decision_core::{

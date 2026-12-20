@@ -120,6 +120,23 @@ impl OneNode {
                 })
             }
         };
+        let joint_permit = if matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Live
+        ) {
+            let cost = crate::joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
+            Some(
+                self.acquire_joint_budget_permit_in(
+                    request,
+                    fgit_resource::ServiceClass::Foreground,
+                    cost,
+                )
+                .await
+                .map_err(NodeReceiveTransportRefusal::JointBudget)?,
+            )
+        } else {
+            None
+        };
         let result = Box::pin(receive_session::admit_with_checkpoint(
             &self.authority,
             request.authority(),
@@ -130,7 +147,17 @@ impl OneNode {
             &checkpoint,
         ))
         .await
-        .map_err(|error| NodeSmartHttpRefusal::ReceiveInterrupted(Box::new(error)))?;
+        .map_err(|error| NodeSmartHttpRefusal::ReceiveInterrupted(Box::new(error)));
+        if let Some(permit) = joint_permit {
+            match &result {
+                Ok(_) => permit.complete_full(),
+                Err(_) if !request.is_live() => {
+                    permit.cancel(fgit_resource::ResourceVector::ZERO);
+                }
+                Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
+            }
+        }
+        let result = result?;
         if result.commands.iter().any(|command| {
             matches!(
                 command.terminal.outcome,

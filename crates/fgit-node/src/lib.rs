@@ -195,6 +195,11 @@ mod capsule_history;
 mod closure_selection;
 mod evidence_staging;
 mod joint_budget;
+pub use fgit_admission::witness_cas::{
+    CasReplanWitnessReceipt, CasWitnessCoordinator, CasWitnessTelemetrySnapshot,
+    cas_witness_telemetry_snapshot, reset_cas_witness_telemetry,
+};
+pub use joint_budget::{BudgetControllerMode, LyapunovBudgetSnapshot};
 mod object_publication;
 pub use fgit_resource::{
     ClassBudgetPolicy, ClassDiagnostics, Grade, JointBudgetProfile, JointBudgetRefusal,
@@ -9698,6 +9703,12 @@ pub struct NodeConfig {
     /// Shared joint foreground/repair/checkpoint/outbox resource-budget profile
     /// (`frankengit-6cyf`, Plan A4/O2/O5).
     joint_budget_profile: JointBudgetProfile,
+    /// Selectable joint-budget controller policy (`lyapunov` default vs
+    /// `static` rollback comparator, `frankengit-3a9ci`).
+    budget_controller_mode: joint_budget::BudgetControllerMode,
+    /// Shared Lyapunov + Mondrian conformal governance state inherited by all
+    /// service children opened from this config (`frankengit-3a9ci`).
+    lyapunov_governance: Arc<joint_budget::SharedLyapunovGovernance>,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -9801,6 +9812,10 @@ impl NodeConfig {
             support_entitlement_file: None,
             http_metrics: HttpMetricsConfig::default(),
             joint_budget_profile: JointBudgetProfile::default_node_profile(),
+            budget_controller_mode: joint_budget::BudgetControllerMode::Lyapunov,
+            lyapunov_governance: Arc::new(joint_budget::SharedLyapunovGovernance::new(
+                joint_budget::BudgetControllerMode::Lyapunov,
+            )),
         }
     }
 
@@ -9869,6 +9884,21 @@ impl NodeConfig {
     #[must_use]
     pub const fn joint_budget_profile(&self) -> JointBudgetProfile {
         self.joint_budget_profile
+    }
+
+    /// Selects the joint-budget controller mode (`lyapunov` default or `static`
+    /// explicit rollback comparator, `frankengit-3a9ci`).
+    #[must_use]
+    pub fn with_budget_controller_mode(mut self, mode: joint_budget::BudgetControllerMode) -> Self {
+        self.budget_controller_mode = mode;
+        self.lyapunov_governance = Arc::new(joint_budget::SharedLyapunovGovernance::new(mode));
+        self
+    }
+
+    /// Returns the configured joint-budget controller mode.
+    #[must_use]
+    pub const fn budget_controller_mode(&self) -> joint_budget::BudgetControllerMode {
+        self.budget_controller_mode
     }
 
     /// Selects the native Git object identity domain.
@@ -11638,7 +11668,10 @@ impl OneNode {
             config.object_format.unwrap_or(GitHashAlgorithm::Sha1),
             u32::try_from(config.worker_threads.max(1)).unwrap_or(4),
         ));
-        let joint_budget = joint_budget::NodeJointBudget::new(&config.joint_budget_profile);
+        let joint_budget = joint_budget::NodeJointBudget::with_shared_governance(
+            &config.joint_budget_profile,
+            Arc::clone(&config.lyapunov_governance),
+        );
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),

@@ -74,6 +74,7 @@ pub mod microbatch;
 mod owned_ref_state_tests;
 pub mod policy_bridge;
 mod projection_failure;
+pub mod witness_cas;
 pub mod workflow_fusion;
 
 /// Largest ref command list admitted as one sealed transaction.
@@ -3964,6 +3965,13 @@ where
         return Ok(terminal);
     }
 
+    let mut witness_coord = witness_cas::CasWitnessCoordinator::for_semantic_request(
+        &lowered.semantic,
+        fgit_witness::retry::PriorityClass::Foreground,
+        context.repository_id.as_bytes(),
+    );
+    let mut prev_basis_obs: Option<fgit_witness::ladder::Observations> = None;
+
     for replan in 0..limits.max_cas_replans {
         // The pre-loop probe already covered the first attempt. Every later
         // replan must resolve a terminal decision that won the preceding CAS.
@@ -3979,6 +3987,29 @@ where
             return Ok(terminal);
         }
         let (basis, receipt, authenticated) = read_basis(store, &context.head_key)?;
+        let current_obs = fgit_witness::ladder::Observations::from_pairs([(
+            fgit_witness::footprint::Scope::Generation,
+            basis
+                .id()
+                .as_internal_object_id()
+                .digest()
+                .as_bytes()
+                .to_vec(),
+        )]);
+        if replan != 0 {
+            let before = prev_basis_obs.as_ref().unwrap_or(&current_obs);
+            let concurrent_fp = fgit_witness::footprint::Footprint::from_scopes([
+                fgit_witness::footprint::Scope::Generation,
+            ]);
+            let _ = witness_coord.on_cas_loss(
+                u32::try_from(replan).unwrap_or(u32::MAX),
+                lowered,
+                before,
+                &current_obs,
+                &concurrent_fp,
+            );
+        }
+        prev_basis_obs = Some(current_obs);
         let cumulative_outcomes =
             collect_cumulative_outcomes_from_authenticated_capsule_checkpoint(
                 store,
@@ -4858,9 +4889,38 @@ where
     let attempt = seal_attempt(context, lowered);
     let admission = fgit_authority::seal_request_async(store, cx, &attempt).await?;
     let tx_id = admission.tx_id();
-    for _ in 0..limits.max_cas_replans {
+    let mut witness_coord = witness_cas::CasWitnessCoordinator::for_semantic_request(
+        &lowered.semantic,
+        fgit_witness::retry::PriorityClass::Foreground,
+        context.repository_id.as_bytes(),
+    );
+    let mut prev_basis_obs: Option<fgit_witness::ladder::Observations> = None;
+    for replan in 0..limits.max_cas_replans {
         let (basis, receipt, authenticated) =
             read_basis_async(store, cx, &context.head_key).await?;
+        let current_obs = fgit_witness::ladder::Observations::from_pairs([(
+            fgit_witness::footprint::Scope::Generation,
+            basis
+                .id()
+                .as_internal_object_id()
+                .digest()
+                .as_bytes()
+                .to_vec(),
+        )]);
+        if replan != 0 {
+            let before = prev_basis_obs.as_ref().unwrap_or(&current_obs);
+            let concurrent_fp = fgit_witness::footprint::Footprint::from_scopes([
+                fgit_witness::footprint::Scope::Generation,
+            ]);
+            let _ = witness_coord.on_cas_loss(
+                u32::try_from(replan).unwrap_or(u32::MAX),
+                lowered,
+                before,
+                &current_obs,
+                &concurrent_fp,
+            );
+        }
+        prev_basis_obs = Some(current_obs);
         let cumulative_outcomes = match projection
             .collect_cumulative_outcomes_async(store, cx, &context.head_key, &authenticated)
             .await

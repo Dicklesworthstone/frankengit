@@ -21,9 +21,11 @@ fgit-pack.workspace = true
 fgit-reference.workspace = true
 fgit-resource.workspace = true
 fgit-runner.workspace = true
+fgit-statistics.workspace = true
 fgit-txn.workspace = true
 fgit-types.workspace = true
 fgit-wire.workspace = true
+fgit-witness.workspace = true
 
 [dev-dependencies]
 fgit-lab.workspace = true

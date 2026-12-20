@@ -13,6 +13,7 @@
 //! reclamation so crashed processes never strand conserved slots.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,15 @@ use fgit_resource::{
     JointBudgetProfile, JointBudgetRefusal, JointBudgetSnapshot, LeakDisposition,
     RegionCloseOutcome, RegionId, ResourceError, ResourceVector, SERVICE_CLASS_COUNT, ServiceClass,
 };
+use fgit_statistics::composition_guard::{
+    TimescaleCertificate, TimescaleSeparationGuard, canonical_six_tier_schedule,
+};
+use fgit_statistics::conformal::{
+    DEFAULT_MAX_ECE_PPM, MondrianConformalConfig, MondrianConformalGuard,
+};
+use fgit_statistics::e_process::EProcessConfig;
+use fgit_statistics::lyapunov::{LyapunovConfig, LyapunovGovernor, ProgressVerdict};
+use fgit_statistics::regime::CusumConfig;
 
 use crate::{NodeRequestContext, OneNode, PackContextCheckpoint, checkpoint_pack_context};
 
@@ -1556,6 +1566,382 @@ impl JointBudgetLedgerRecovery {
     }
 }
 
+/// Selectable joint-budget controller policy with explicit rollback to static
+/// foreground/background service floors (`frankengit-3a9ci`, `AGENTS.md` §7-8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BudgetControllerMode {
+    /// Default adaptive governor: `fgit_statistics::lyapunov::LyapunovGovernor`
+    /// coupled to integer Mondrian conformal recalibration and `>= 10x`
+    /// timescale-separation guard.
+    #[default]
+    Lyapunov,
+    /// Explicit A/B rollback comparator: static conserved service floors only.
+    Static,
+}
+
+impl BudgetControllerMode {
+    /// Canonical lowercase label for CLI, telemetry, and receipts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lyapunov => "lyapunov",
+            Self::Static => "static",
+        }
+    }
+
+    /// Parses canonical CLI flag values (`lyapunov` or `static`).
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "lyapunov" => Ok(Self::Lyapunov),
+            "static" => Ok(Self::Static),
+            _ => Err("budget controller mode must be lyapunov or static"),
+        }
+    }
+}
+
+/// Deterministic point-in-time telemetry snapshot of the live `LyapunovGovernor`,
+/// Mondrian conformal recalibrator, and `>= 10x` timescale-separation guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyapunovBudgetSnapshot {
+    /// Configured controller mode (`lyapunov` or `static`).
+    pub configured_mode: BudgetControllerMode,
+    /// Currently active mode (`"lyapunov"` or `"static_fallback"`).
+    pub active_mode: String,
+    /// Total governance steps observed.
+    pub observations: u64,
+    /// Most recent integer Lyapunov queue potential `V >= 0`.
+    pub potential_v: i64,
+    /// Peak observed integer Lyapunov queue potential `V`.
+    pub peak_potential_v: i64,
+    /// Most recent signed potential drift `V_t - V_{t-1}`.
+    pub last_drift: i64,
+    /// Most recent `LyapunovGovernor` verdict tag.
+    pub last_verdict: String,
+    /// Total Lyapunov drift/progress violations observed.
+    pub lyapunov_violations: u64,
+    /// Whether deterministic static fallback is currently active.
+    pub fallback_active: bool,
+    /// Deterministic fallback reason (`"none"`, `"rollback_static"`,
+    /// `"lyapunov_drift_violation"`, `"ece_calibration_drift"`,
+    /// `"e_process_alarm"`, `"changepoint_regime_shift"`).
+    pub fallback_reason: String,
+    /// Most recent Mondrian under-coverage calibration error in ppm.
+    pub ece_ppm: u32,
+    /// Configured ECE fallback ceiling in ppm (`50_000`).
+    pub max_ece_ppm: u32,
+    /// Current Mondrian post-changepoint regime epoch for foreground traffic.
+    pub regime_epoch: u64,
+    /// Whether the canonical 6-tier `>= 10x` timescale-separation guard certified.
+    pub timescale_guard_ok: bool,
+    /// Minimum observed adjacent tier timescale ratio in milli-x (`>= 10_000`).
+    pub min_timescale_ratio_milli: u64,
+    /// SHA-256 commitment of the certified timescale-separation schedule.
+    pub timescale_certificate_sha256: String,
+    /// Total background permits throttled/deferred to protect foreground SLO floor.
+    pub background_throttled_count: u64,
+    /// Total foreground admission checks protected under Lyapunov governance.
+    pub foreground_protected_count: u64,
+}
+
+impl LyapunovBudgetSnapshot {
+    /// Emits a deterministic single-line NDJSON telemetry record for `fg serve-http`.
+    #[must_use]
+    pub fn to_ndjson_json(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"schema\":\"frankengit.e2e.v1\",\"kind\":\"joint_budget_lyapunov\",\"configured_mode\":\"{}\",\"active_mode\":\"{}\",\"observations\":{},\"potential_v\":{},\"peak_potential_v\":{},\"last_drift\":{},\"last_verdict\":\"{}\",\"lyapunov_violations\":{},\"fallback_active\":{},\"fallback_reason\":\"{}\",\"ece_ppm\":{},\"max_ece_ppm\":{},\"regime_epoch\":{},\"timescale_guard_ok\":{},\"min_timescale_ratio_milli\":{},\"timescale_certificate_sha256\":\"{}\",\"background_throttled_count\":{},\"foreground_protected_count\":{}}}",
+            self.configured_mode.as_str(),
+            self.active_mode,
+            self.observations,
+            self.potential_v,
+            self.peak_potential_v,
+            self.last_drift,
+            self.last_verdict,
+            self.lyapunov_violations,
+            self.fallback_active,
+            self.fallback_reason,
+            self.ece_ppm,
+            self.max_ece_ppm,
+            self.regime_epoch,
+            self.timescale_guard_ok,
+            self.min_timescale_ratio_milli,
+            self.timescale_certificate_sha256,
+            self.background_throttled_count,
+            self.foreground_protected_count,
+        );
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GovernanceStepDecision {
+    throttle_background: bool,
+}
+
+#[derive(Debug)]
+struct LyapunovBudgetGovernance {
+    mode: BudgetControllerMode,
+    governor: LyapunovGovernor,
+    mondrian: MondrianConformalGuard,
+    timescale_cert: TimescaleCertificate,
+    observations: u64,
+    potential_v: i64,
+    peak_potential_v: i64,
+    last_drift: i64,
+    last_verdict: &'static str,
+    lyapunov_violations: u64,
+    fallback_active: bool,
+    fallback_reason: &'static str,
+    ece_ppm: u32,
+    regime_epoch: u64,
+    background_throttled_count: u64,
+    foreground_protected_count: u64,
+}
+
+impl LyapunovBudgetGovernance {
+    fn new(mode: BudgetControllerMode) -> Self {
+        let governor = LyapunovGovernor::new(LyapunovConfig {
+            drift_bound: 24,
+            required_decrease: 1,
+            congestion_threshold: 8,
+        })
+        .expect("static lyapunov governance config is valid");
+        let mondrian = MondrianConformalGuard::new(MondrianConformalConfig {
+            alpha_parts_per_million: 100_000,
+            window_size: 32,
+            min_post_shift_samples: 12,
+            max_ece_ppm: DEFAULT_MAX_ECE_PPM,
+            conservative_floor_bound: 100_000,
+            cusum: CusumConfig {
+                target: 5_000,
+                slack: 2_500,
+                threshold: 50_000,
+                max_deviation: 10_000_000,
+                max_observations: 100_000,
+            },
+            e_process: EProcessConfig {
+                null_rate_parts_per_million: 100_000,
+                bet_parts_per_million: 500_000,
+                alarm_alpha_parts_per_million: 10_000,
+            },
+        })
+        .expect("static mondrian conformal config is valid");
+        let timescale_cert = TimescaleSeparationGuard::default()
+            .validate(&canonical_six_tier_schedule())
+            .expect("canonical 6-tier schedule satisfies >= 10x separation");
+        let (fallback_active, fallback_reason) = match mode {
+            BudgetControllerMode::Lyapunov => (false, "none"),
+            BudgetControllerMode::Static => (true, "rollback_static"),
+        };
+        Self {
+            mode,
+            governor,
+            mondrian,
+            timescale_cert,
+            observations: 0,
+            potential_v: 0,
+            peak_potential_v: 0,
+            last_drift: 0,
+            last_verdict: "initialized",
+            lyapunov_violations: 0,
+            fallback_active,
+            fallback_reason,
+            ece_ppm: 0,
+            regime_epoch: 1,
+            background_throttled_count: 0,
+            foreground_protected_count: 0,
+        }
+    }
+
+    fn compute_potential_v(
+        fg_waiters: usize,
+        fg_inflight: usize,
+        bg_inflight: usize,
+        bg_waiters: usize,
+    ) -> i64 {
+        let fg_w = i64::try_from(fg_waiters).unwrap_or(i64::MAX / 32);
+        let fg_i = i64::try_from(fg_inflight).unwrap_or(i64::MAX / 32);
+        let bg_i = i64::try_from(bg_inflight).unwrap_or(i64::MAX / 32);
+        let bg_w = i64::try_from(bg_waiters).unwrap_or(i64::MAX / 32);
+        fg_w.saturating_mul(16)
+            .saturating_add(fg_i.saturating_mul(4))
+            .saturating_add(bg_i.saturating_mul(2))
+            .saturating_add(bg_w)
+            .max(0)
+    }
+
+    fn observe_step(
+        &mut self,
+        class: ServiceClass,
+        fg_waiters: usize,
+        fg_inflight: usize,
+        bg_inflight: usize,
+        bg_waiters: usize,
+        residual_us: i64,
+    ) -> GovernanceStepDecision {
+        let v = Self::compute_potential_v(fg_waiters, fg_inflight, bg_inflight, bg_waiters);
+        self.observations = self.observations.saturating_add(1);
+        self.potential_v = v;
+        if v > self.peak_potential_v {
+            self.peak_potential_v = v;
+        }
+        if class == ServiceClass::Foreground {
+            self.foreground_protected_count = self.foreground_protected_count.saturating_add(1);
+        }
+
+        let stratum = u16::try_from(class.index()).unwrap_or(0);
+        let mondrian_rec = self.mondrian.observe(stratum, residual_us);
+        let mut ece_drifted = false;
+        let mut ep_alarmed = false;
+        let mut shift_alarmed = false;
+        if let Ok(rec) = mondrian_rec {
+            self.ece_ppm = rec.ece_ppm;
+            self.regime_epoch = rec.regime_epoch;
+            ece_drifted = rec.ece_ppm > self.mondrian.config().max_ece_ppm;
+            ep_alarmed = rec.e_process_alarmed;
+            shift_alarmed = rec.changepoint_triggered;
+        }
+
+        if self.mode == BudgetControllerMode::Static {
+            self.fallback_active = true;
+            self.fallback_reason = "rollback_static";
+            self.last_verdict = "static_rollback";
+            return GovernanceStepDecision {
+                throttle_background: false,
+            };
+        }
+
+        let mut lyapunov_violated = false;
+        match self.governor.observe(v) {
+            Ok(verdict) => {
+                self.last_drift = verdict.drift().unwrap_or(0);
+                self.last_verdict = match verdict {
+                    ProgressVerdict::Initialized => "initialized",
+                    ProgressVerdict::WithinBoundedRegion { .. } => "within_bounded_region",
+                    ProgressVerdict::Progressing { .. } => "progressing",
+                    ProgressVerdict::DriftBoundExceeded { .. } => "drift_bound_exceeded",
+                    ProgressVerdict::InsufficientDecrease { .. } => "insufficient_decrease",
+                };
+                if verdict.is_violation() {
+                    lyapunov_violated = true;
+                    self.lyapunov_violations = self.lyapunov_violations.saturating_add(1);
+                }
+            }
+            Err(_) => {
+                lyapunov_violated = true;
+                self.lyapunov_violations = self.lyapunov_violations.saturating_add(1);
+                self.last_verdict = "potential_refusal";
+            }
+        }
+
+        if lyapunov_violated {
+            self.fallback_active = true;
+            self.fallback_reason = "lyapunov_drift_violation";
+        } else if ece_drifted {
+            self.fallback_active = true;
+            self.fallback_reason = "ece_calibration_drift";
+        } else if ep_alarmed {
+            self.fallback_active = true;
+            self.fallback_reason = "e_process_alarm";
+        } else if shift_alarmed {
+            self.fallback_active = true;
+            self.fallback_reason = "changepoint_regime_shift";
+        } else if v <= self.governor.config().congestion_threshold {
+            self.fallback_active = false;
+            self.fallback_reason = "none";
+        }
+
+        let foreground_under_pressure =
+            fg_waiters > 0 || (fg_inflight > 0 && v > self.governor.config().congestion_threshold);
+        let throttle_background =
+            class != ServiceClass::Foreground && foreground_under_pressure && self.fallback_active;
+        if throttle_background {
+            self.background_throttled_count = self.background_throttled_count.saturating_add(1);
+            self.foreground_protected_count = self.foreground_protected_count.saturating_add(1);
+        }
+        GovernanceStepDecision {
+            throttle_background,
+        }
+    }
+
+    fn snapshot(&self) -> LyapunovBudgetSnapshot {
+        LyapunovBudgetSnapshot {
+            configured_mode: self.mode,
+            active_mode: if self.fallback_active {
+                "static_fallback".to_owned()
+            } else {
+                "lyapunov".to_owned()
+            },
+            observations: self.observations,
+            potential_v: self.potential_v,
+            peak_potential_v: self.peak_potential_v,
+            last_drift: self.last_drift,
+            last_verdict: self.last_verdict.to_owned(),
+            lyapunov_violations: self.lyapunov_violations,
+            fallback_active: self.fallback_active,
+            fallback_reason: self.fallback_reason.to_owned(),
+            ece_ppm: self.ece_ppm,
+            max_ece_ppm: self.mondrian.config().max_ece_ppm,
+            regime_epoch: self.regime_epoch,
+            timescale_guard_ok: self.timescale_cert.min_observed_ratio_milli >= 10_000,
+            min_timescale_ratio_milli: self.timescale_cert.min_observed_ratio_milli,
+            timescale_certificate_sha256: self.timescale_cert.certificate_sha256.clone(),
+            background_throttled_count: self.background_throttled_count,
+            foreground_protected_count: self.foreground_protected_count,
+        }
+    }
+}
+
+/// Shared, thread-safe Lyapunov + Mondrian conformal + timescale governance
+/// owner cloned via `Arc` across a node and all of its service children
+/// (identical to `SharedAdaptiveRetryController` and `object_decode_cache`).
+#[derive(Debug)]
+pub struct SharedLyapunovGovernance {
+    inner: Mutex<LyapunovBudgetGovernance>,
+}
+
+impl SharedLyapunovGovernance {
+    /// Creates a new shared governance instance in `mode`.
+    #[must_use]
+    pub fn new(mode: BudgetControllerMode) -> Self {
+        Self {
+            inner: Mutex::new(LyapunovBudgetGovernance::new(mode)),
+        }
+    }
+
+    /// Returns a point-in-time snapshot of governance state.
+    #[must_use]
+    pub fn snapshot(&self) -> LyapunovBudgetSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+
+    fn observe_step(
+        &self,
+        class: ServiceClass,
+        fg_waiters: usize,
+        fg_inflight: usize,
+        bg_inflight: usize,
+        bg_waiters: usize,
+        residual_us: i64,
+    ) -> GovernanceStepDecision {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observe_step(
+                class,
+                fg_waiters,
+                fg_inflight,
+                bg_inflight,
+                bg_waiters,
+                residual_us,
+            )
+    }
+}
+
 /// Shared node-scoped joint budget owner backed by the per-repository
 /// cross-process ledger `<storage_root>/maintenance/joint-budget.v1`.
 #[derive(Debug)]
@@ -1563,10 +1949,14 @@ pub struct NodeJointBudget {
     profile: JointBudgetProfile,
     local_quiescence: JointBudgetController,
     local_active_permits: Arc<Mutex<u64>>,
+    lyapunov: Arc<SharedLyapunovGovernance>,
 }
 
 impl NodeJointBudget {
-    pub(crate) fn new(profile: &JointBudgetProfile) -> Self {
+    pub(crate) fn with_shared_governance(
+        profile: &JointBudgetProfile,
+        lyapunov: Arc<SharedLyapunovGovernance>,
+    ) -> Self {
         Self {
             profile: *profile,
             local_quiescence: JointBudgetController::new(
@@ -1575,7 +1965,67 @@ impl NodeJointBudget {
                 *profile,
             ),
             local_active_permits: Arc::new(Mutex::new(0)),
+            lyapunov,
         }
+    }
+
+    fn observe_shared_state(
+        &self,
+        class: ServiceClass,
+        state: &SharedLedgerState,
+        residual_us: i64,
+    ) -> GovernanceStepDecision {
+        let fg_waiters = state
+            .waiters
+            .iter()
+            .filter(|w| w.class == ServiceClass::Foreground && w.granted_lease_id.is_none())
+            .count();
+        let bg_waiters = state
+            .waiters
+            .iter()
+            .filter(|w| w.class != ServiceClass::Foreground && w.granted_lease_id.is_none())
+            .count();
+        let fg_inflight = state
+            .active_leases
+            .iter()
+            .filter(|l| l.class == ServiceClass::Foreground)
+            .count();
+        let bg_inflight = state
+            .active_leases
+            .iter()
+            .filter(|l| l.class != ServiceClass::Foreground)
+            .count();
+        self.observe_counts(
+            class,
+            fg_waiters,
+            fg_inflight,
+            bg_inflight,
+            bg_waiters,
+            residual_us,
+        )
+    }
+
+    fn observe_counts(
+        &self,
+        class: ServiceClass,
+        fg_waiters: usize,
+        fg_inflight: usize,
+        bg_inflight: usize,
+        bg_waiters: usize,
+        residual_us: i64,
+    ) -> GovernanceStepDecision {
+        self.lyapunov.observe_step(
+            class,
+            fg_waiters,
+            fg_inflight,
+            bg_inflight,
+            bg_waiters,
+            residual_us,
+        )
+    }
+
+    pub(crate) fn lyapunov_snapshot(&self) -> LyapunovBudgetSnapshot {
+        self.lyapunov.snapshot()
     }
 
     fn record_local_acquire(&self) {
@@ -2100,6 +2550,40 @@ impl OneNode {
         }
     }
 
+    /// Returns a point-in-time snapshot of this node's live `LyapunovGovernor`,
+    /// Mondrian conformal recalibrator, and `>= 10x` timescale-separation guard
+    /// (`frankengit-3a9ci`).
+    #[must_use]
+    pub fn lyapunov_budget_snapshot(&self) -> LyapunovBudgetSnapshot {
+        self.joint_budget.lyapunov_snapshot()
+    }
+
+    /// Feeds one direct governance observation (for calibration-drift and
+    /// overload verification tests) and returns the updated snapshot.
+    #[must_use]
+    pub fn observe_lyapunov_governance_step(
+        &self,
+        class: ServiceClass,
+        fg_waiters: usize,
+        fg_inflight: usize,
+        bg_inflight: usize,
+        bg_waiters: usize,
+        residual_us: i64,
+    ) -> (bool, LyapunovBudgetSnapshot) {
+        let decision = self.joint_budget.observe_counts(
+            class,
+            fg_waiters,
+            fg_inflight,
+            bg_inflight,
+            bg_waiters,
+            residual_us,
+        );
+        (
+            decision.throttle_background,
+            self.lyapunov_budget_snapshot(),
+        )
+    }
+
     /// Attempts immediate non-blocking cross-process joint-budget admission for
     /// `class`. Useful for overload tests and callers that require immediate
     /// refusal rather than bounded cooperative waiting.
@@ -2113,6 +2597,21 @@ impl OneNode {
         let pid_ns_inode = current_pid_ns_inode();
         let lease = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
+            let gov = self.joint_budget.observe_shared_state(class, state, 5_000);
+            if gov.throttle_background {
+                state.counters[class.index()].total_refused = state.counters[class.index()]
+                    .total_refused
+                    .saturating_add(1);
+                return Ok((
+                    Err(JointBudgetRefusal::CapacityExhausted {
+                        class,
+                        grade: Grade::FailureDomainSlots,
+                        available: 0,
+                        requested: requested.get(Grade::FailureDomainSlots).max(1),
+                    }),
+                    true,
+                ));
+            }
             Ok((
                 state.try_admit_immediate(
                     class,
@@ -2168,6 +2667,24 @@ impl OneNode {
         let (initial, max_wait_ticks) = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
             let max_wait = state.profile.policy(class).max_wait_ticks;
+            let gov = self.joint_budget.observe_shared_state(class, state, 5_000);
+            if gov.throttle_background {
+                state.counters[class.index()].total_refused = state.counters[class.index()]
+                    .total_refused
+                    .saturating_add(1);
+                return Ok((
+                    (
+                        Err(JointBudgetRefusal::CapacityExhausted {
+                            class,
+                            grade: Grade::FailureDomainSlots,
+                            available: 0,
+                            requested: requested.get(Grade::FailureDomainSlots).max(1),
+                        }),
+                        max_wait,
+                    ),
+                    true,
+                ));
+            }
             let res = state.try_admit_or_enqueue(
                 class,
                 requested,

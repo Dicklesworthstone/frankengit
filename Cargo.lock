@@ -640,9 +640,11 @@ dependencies = [
  "fgit-reference",
  "fgit-resource",
  "fgit-runner",
+ "fgit-statistics",
  "fgit-txn",
  "fgit-types",
  "fgit-wire",
+ "fgit-witness",
 ]
 
 [[package]]
@@ -790,6 +792,7 @@ dependencies = [
  "fgit-types",
  "fgit-verified-read",
  "fgit-wire",
+ "fgit-witness",
  "rustix",
 ]
 

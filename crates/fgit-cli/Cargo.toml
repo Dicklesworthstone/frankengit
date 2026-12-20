@@ -45,6 +45,7 @@ fgit-types.workspace = true
 fgit-treefs.workspace = true
 fgit-verified-read.workspace = true
 fgit-wire.workspace = true
+fgit-witness.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fgit-runner.workspace = true

@@ -660,8 +660,50 @@ where
 
     for start in (0..plan.lowered.len()).step_by(chunk_size) {
         let end = (start + chunk_size).min(plan.lowered.len());
-        for _ in 0..limits.max_cas_replans {
+        let chunk_scopes: Vec<fgit_witness::footprint::Scope> = plan.lowered[start..end]
+            .iter()
+            .flat_map(|item| item.semantic.ref_commands().iter())
+            .map(|cmd| fgit_witness::footprint::Scope::ExactRef(cmd.name.as_bytes().to_vec()))
+            .collect();
+        let chunk_fp = if chunk_scopes.is_empty() {
+            fgit_witness::footprint::Footprint::from_scopes([
+                fgit_witness::footprint::Scope::Generation,
+            ])
+        } else {
+            fgit_witness::footprint::Footprint::from_scopes(chunk_scopes)
+        };
+        let mut witness_coord = super::witness_cas::CasWitnessCoordinator::new(
+            chunk_fp,
+            fgit_witness::retry::PriorityClass::Foreground,
+            context.repository_id.as_bytes(),
+        );
+        let mut prev_basis_obs: Option<fgit_witness::ladder::Observations> = None;
+        for replan in 0..limits.max_cas_replans {
             let (basis, receipt, authenticated) = read_basis(store, &context.head_key)?;
+            let current_obs = fgit_witness::ladder::Observations::from_pairs([(
+                fgit_witness::footprint::Scope::Generation,
+                basis
+                    .id()
+                    .as_internal_object_id()
+                    .digest()
+                    .as_bytes()
+                    .to_vec(),
+            )]);
+            if replan != 0 {
+                let before = prev_basis_obs.as_ref().unwrap_or(&current_obs);
+                let concurrent_fp = fgit_witness::footprint::Footprint::from_scopes([
+                    fgit_witness::footprint::Scope::Generation,
+                ]);
+                let chunk = &plan.lowered[start..end];
+                let _ = witness_coord.on_cas_loss(
+                    u32::try_from(replan).unwrap_or(u32::MAX),
+                    &chunk,
+                    before,
+                    &current_obs,
+                    &concurrent_fp,
+                );
+            }
+            prev_basis_obs = Some(current_obs);
             let cumulative = match cumulative_cache
                 .take()
                 .filter(|outcomes| outcomes.observed() == receipt.token())
@@ -862,9 +904,51 @@ where
 
     for start in (0..plan.lowered.len()).step_by(chunk_size) {
         let end = (start + chunk_size).min(plan.lowered.len());
-        for _ in 0..limits.max_cas_replans {
+        let chunk_scopes: Vec<fgit_witness::footprint::Scope> = plan.lowered[start..end]
+            .iter()
+            .flat_map(|item| item.semantic.ref_commands().iter())
+            .map(|cmd| fgit_witness::footprint::Scope::ExactRef(cmd.name.as_bytes().to_vec()))
+            .collect();
+        let chunk_fp = if chunk_scopes.is_empty() {
+            fgit_witness::footprint::Footprint::from_scopes([
+                fgit_witness::footprint::Scope::Generation,
+            ])
+        } else {
+            fgit_witness::footprint::Footprint::from_scopes(chunk_scopes)
+        };
+        let mut witness_coord = super::witness_cas::CasWitnessCoordinator::new(
+            chunk_fp,
+            fgit_witness::retry::PriorityClass::Foreground,
+            context.repository_id.as_bytes(),
+        );
+        let mut prev_basis_obs: Option<fgit_witness::ladder::Observations> = None;
+        for replan in 0..limits.max_cas_replans {
             let (basis, receipt, authenticated) =
                 read_basis_async(store, cx, &context.head_key).await?;
+            let current_obs = fgit_witness::ladder::Observations::from_pairs([(
+                fgit_witness::footprint::Scope::Generation,
+                basis
+                    .id()
+                    .as_internal_object_id()
+                    .digest()
+                    .as_bytes()
+                    .to_vec(),
+            )]);
+            if replan != 0 {
+                let before = prev_basis_obs.as_ref().unwrap_or(&current_obs);
+                let concurrent_fp = fgit_witness::footprint::Footprint::from_scopes([
+                    fgit_witness::footprint::Scope::Generation,
+                ]);
+                let chunk = &plan.lowered[start..end];
+                let _ = witness_coord.on_cas_loss(
+                    u32::try_from(replan).unwrap_or(u32::MAX),
+                    &chunk,
+                    before,
+                    &current_obs,
+                    &concurrent_fp,
+                );
+            }
+            prev_basis_obs = Some(current_obs);
             let cumulative = match cumulative_cache
                 .take()
                 .filter(|outcomes| outcomes.observed() == receipt.token())

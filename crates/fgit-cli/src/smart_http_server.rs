@@ -52,7 +52,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
@@ -645,6 +645,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--delta-base-mode"
                     | "--eviction-policy"
                     | "--object-decode-cache-kib"
+                    | "--budget-controller"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
@@ -1057,6 +1058,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     }
     if let Some(value) = flags.get("--object-decode-cache-kib") {
         config = config.with_object_decode_cache_bytes(parse_object_decode_cache_kib(value)?);
+    }
+    if let Some(value) = flags.get("--budget-controller") {
+        config = config.with_budget_controller_mode(
+            fgit_node::BudgetControllerMode::parse(value).map_err(str::to_owned)?,
+        );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {
         config = config.with_pack_cache_bytes(
@@ -1648,6 +1654,9 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         .map_err(|e| e.to_string());
     let retry_snapshot = node.authority_retry_snapshot();
     let cache_stats = node.object_decode_cache_stats();
+    let lyapunov_snapshot = node.lyapunov_budget_snapshot();
+    let cas_witness_snapshot = fgit_node::cas_witness_telemetry_snapshot();
+    let _starvation_floor = fgit_witness::retry::STARVATION_ATTEMPTS;
     let cleanup = node.shutdown().map_err(|e| e.to_string());
     {
         let mut diag = io::stderr().lock();
@@ -1656,6 +1665,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         }
         let _ = writeln!(diag, "{}", retry_snapshot.summary_json_line());
         let _ = writeln!(diag, "{}", cache_stats.to_ndjson_json("object_decode"));
+        let _ = writeln!(diag, "{}", lyapunov_snapshot.to_ndjson_json());
+        let _ = writeln!(diag, "{}", cas_witness_snapshot.to_json());
         let _ = diag.flush();
     }
     let receipt = match (serving, auto_checkpoint_drain, cleanup) {
