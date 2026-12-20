@@ -34,7 +34,7 @@ use fgit_lab::{
 use fgit_node::outcome_checkpoint::OutcomeCheckpointLimits;
 use fgit_node::{
     GitDaemonSessionTimeout, LoopbackReceiveSession, NodeCapabilityAdmissionExpectation,
-    NodeConfig, NodeRequestContext, OneNode,
+    NodeConfig, NodeRequestContext, OneNode, TerminationSignals,
 };
 use fgit_proof_bridge::{
     project_ldfi_counterexample, project_ldfi_steps, render_ldfi_lean_vectors,
@@ -128,10 +128,11 @@ impl Drop for ScratchDir {
     }
 }
 
-struct OneNodeLdfiSubject {
+struct OneNodeLdfiSubject<'a> {
     format: GitHashAlgorithm,
     mutant: PlantedMutant,
     stop_file: Option<PathBuf>,
+    signals: Option<&'a TerminationSignals>,
     hook_lose_resp: FaultHook,
     hook_crash_after: FaultHook,
     hook_crash_before: FaultHook,
@@ -141,12 +142,18 @@ struct OneNodeLdfiSubject {
     hook_delay_reply: FaultHook,
 }
 
-impl OneNodeLdfiSubject {
-    fn new(format: GitHashAlgorithm, mutant: PlantedMutant, stop_file: Option<PathBuf>) -> Self {
+impl<'a> OneNodeLdfiSubject<'a> {
+    fn new(
+        format: GitHashAlgorithm,
+        mutant: PlantedMutant,
+        stop_file: Option<PathBuf>,
+        signals: Option<&'a TerminationSignals>,
+    ) -> Self {
         Self {
             format,
             mutant,
             stop_file,
+            signals,
             hook_lose_resp: FaultHook::new(1, FaultKind::LoseResponse, "tx0:publish_reply"),
             hook_crash_after: FaultHook::new(2, FaultKind::CrashAfterCommit, "node:cold_reopen"),
             hook_crash_before: FaultHook::new(0, FaultKind::CrashBeforeCommit, "tx0:pre_cas"),
@@ -814,7 +821,7 @@ impl OneNodeLdfiSubject {
     }
 }
 
-impl LdfiSubject for OneNodeLdfiSubject {
+impl LdfiSubject for OneNodeLdfiSubject<'_> {
     fn run_baseline(&mut self, seed: u64) -> Result<BaselineObservation, String> {
         let outcome = self.run_live_node_scenario(seed, &[])?;
         let steps = match outcome {
@@ -976,6 +983,7 @@ impl LdfiSubject for OneNodeLdfiSubject {
 
     fn is_cancelled(&self) -> bool {
         self.stop_file.as_ref().is_some_and(|p| p.exists())
+            || self.signals.is_some_and(TerminationSignals::requested)
     }
 }
 
@@ -1168,12 +1176,21 @@ fn run(args: &[String]) -> Result<u8, String> {
         }
     }
 
+    let signals = TerminationSignals::install().ok();
     let mut lean_traces = Vec::new();
     let mut rust_fixtures = String::new();
     let mut total_violations = 0_usize;
+    let mut any_cancelled = false;
 
     for format in formats {
-        let mut subject = OneNodeLdfiSubject::new(format, mutant, stop_file.clone());
+        if stop_file.as_ref().is_some_and(|p| p.exists())
+            || signals.as_ref().is_some_and(TerminationSignals::requested)
+        {
+            any_cancelled = true;
+            break;
+        }
+        let mut subject =
+            OneNodeLdfiSubject::new(format, mutant, stop_file.clone(), signals.as_ref());
         let cfg = LdfiConfig {
             seed,
             max_injections,
@@ -1183,8 +1200,16 @@ fn run(args: &[String]) -> Result<u8, String> {
             stop_on_first_violation: mutant != PlantedMutant::None,
             target_invariants: InvariantId::ALL.to_vec(),
         };
-        let report = run_ldfi_campaign(&mut subject, &cfg)?;
+        let mut report = run_ldfi_campaign(&mut subject, &cfg)?;
+        if signals.as_ref().is_some_and(TerminationSignals::requested)
+            || stop_file.as_ref().is_some_and(|p| p.exists())
+        {
+            report.cancelled = true;
+        }
         total_violations += report.violations.len();
+        if report.cancelled {
+            any_cancelled = true;
+        }
         if report.violations.is_empty() {
             lean_traces.push(project_ldfi_steps(
                 &report.baseline_trace_name,
@@ -1205,6 +1230,13 @@ fn run(args: &[String]) -> Result<u8, String> {
             export_lean.as_deref(),
             export_rust.as_deref(),
         );
+        if any_cancelled {
+            break;
+        }
+    }
+
+    if any_cancelled {
+        return Ok(143);
     }
 
     if let Some(lean_path) = &export_lean {
@@ -1245,7 +1277,7 @@ mod tests {
     #[test]
     fn live_onenode_clean_ldfi_holds_all_invariants_across_sha1_and_sha256() {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-            let mut subj = OneNodeLdfiSubject::new(format, PlantedMutant::None, None);
+            let mut subj = OneNodeLdfiSubject::new(format, PlantedMutant::None, None, None);
             let cfg = LdfiConfig {
                 seed: 77,
                 max_injections: 6,
@@ -1275,8 +1307,12 @@ mod tests {
 
     #[test]
     fn live_onenode_ldfi_discovers_and_shrinks_2_fault_planted_duplicate_decision() {
-        let mut subj =
-            OneNodeLdfiSubject::new(GitHashAlgorithm::Sha256, PlantedMutant::DuplicateDecision, None);
+        let mut subj = OneNodeLdfiSubject::new(
+            GitHashAlgorithm::Sha256,
+            PlantedMutant::DuplicateDecision,
+            None,
+            None,
+        );
         let cfg = LdfiConfig {
             seed: 42,
             max_injections: 12,
