@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use fgit_node::graph_views::{
     DEFAULT_GRAPH_VIEW_MAX_EDGES, DEFAULT_GRAPH_VIEW_MAX_NODES, GraphLimits, GraphViewKind,
     GraphViewRefusal, GraphViewRequest, HARD_GRAPH_VIEW_MAX_EDGES, HARD_GRAPH_VIEW_MAX_NODES,
-    JoinEngineMode, parse_graph_head_id,
+    JoinBudgets, JoinEngineMode, parse_graph_head_id,
 };
 use fgit_node::policy_bridge::CertifiedRewriteMode;
 use fgit_node::{IdentityAuthorityConfig, NodeConfig, OneNode};
@@ -31,6 +31,7 @@ const USAGE: &str = "usage:
       [--changed-path <relative-path>]...
       [--agent-task-dir <dir>]... [--agent-journal-dir <dir>]...
       [--join-engine leapfrog|pairwise_reference]
+      [--max-join-seeks <n>] [--max-join-tuples <n>]
       [--certified-rewrites on|off]
       [--max-nodes <1..4096>] [--max-edges <1..65536>]
       [--object-format sha1|sha256]
@@ -40,6 +41,8 @@ const USAGE: &str = "usage:
 Reads one registered typed graph intelligence view pinned to the current
 authenticated RepositoryAuthorityHead and emits canonical JSON with fgit-graph
 decision witnesses (zero floats; authority_grant_forbidden=true).
+Join options apply only to graph-007. Limits can only narrow the default
+budget shared by coordination cycles and triangles.
 Exit 0: ok; 3: stale head or refused; 2: error or usage.";
 
 #[derive(Debug)]
@@ -55,6 +58,7 @@ struct ParsedArgs {
     agent_task_dirs: Vec<PathBuf>,
     agent_journal_dirs: Vec<PathBuf>,
     join_engine: JoinEngineMode,
+    join_budgets: JoinBudgets,
     certified_rewrites: CertifiedRewriteMode,
     limits: GraphLimits,
     identity: Option<IdentityAuthorityConfig>,
@@ -89,7 +93,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut changed_paths: Vec<String> = Vec::new();
     let mut agent_task_dirs: Vec<PathBuf> = Vec::new();
     let mut agent_journal_dirs: Vec<PathBuf> = Vec::new();
-    let mut join_engine: Option<JoinEngineMode> = None;
+    let mut joins = super::JoinOptions::default();
     let mut certified_rewrites: Option<CertifiedRewriteMode> = None;
     let mut max_nodes: Option<u32> = None;
     let mut max_edges: Option<u32> = None;
@@ -102,6 +106,10 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     while idx < args.len() {
         let flag = args[idx].as_str();
         idx += 1;
+        if joins.parse_option(flag, args.get(idx))? {
+            idx += 1;
+            continue;
+        }
         match flag {
             "--trusted-local" => {
                 if trusted {
@@ -161,16 +169,6 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     );
                 }
                 agent_journal_dirs.push(PathBuf::from(value));
-            }
-            "--join-engine" => {
-                let value = args.get(idx).ok_or("missing value for --join-engine")?;
-                idx += 1;
-                let parsed = JoinEngineMode::parse(value).ok_or_else(|| {
-                    format!(
-                        "invalid --join-engine `{value}`; expected leapfrog or pairwise_reference"
-                    )
-                })?;
-                set_once(&mut join_engine, parsed, flag)?;
             }
             "--certified-rewrites" => {
                 let value = args
@@ -246,6 +244,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         return Err("missing required --trusted-local".to_owned());
     }
     let view = view.ok_or("missing required --view")?;
+    if joins.specified() && view != GraphViewKind::AgentCoordination {
+        return Err("join options require --view graph-007".to_owned());
+    }
     let identity = match (id_root, id_tenant, id_repo) {
         (Some(root), Some(t), Some(r)) => Some(IdentityAuthorityConfig::new(
             root,
@@ -281,7 +282,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         changed_paths,
         agent_task_dirs,
         agent_journal_dirs,
-        join_engine: join_engine.unwrap_or(JoinEngineMode::Leapfrog),
+        join_engine: joins.engine.unwrap_or_default(),
+        join_budgets: joins.budgets(),
         certified_rewrites: certified_rewrites.unwrap_or(CertifiedRewriteMode::Enabled),
         limits: GraphLimits {
             nodes: max_nodes.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_NODES),
@@ -318,6 +320,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         .with_agent_task_dirs(parsed.agent_task_dirs)
         .with_agent_journal_dirs(parsed.agent_journal_dirs)
         .with_join_engine(parsed.join_engine)
+        .with_join_budgets(parsed.join_budgets)
         .with_certified_rewrites(parsed.certified_rewrites);
     if let Some(expected) = parsed.expected_head {
         query = query.with_expected_head(expected);
@@ -360,6 +363,74 @@ mod tests {
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn graph_join_limits_only_narrow_coordination_queries() {
+        let parse = |view: &str, flags: &[&str]| {
+            let mut args = vec_args(&[
+                "/nonexistent",
+                "11111111111111111111111111111111",
+                "22222222222222222222222222222222",
+                "--trusted-local",
+                "--view",
+                view,
+            ]);
+            args.extend(vec_args(flags));
+            parse_args(&args)
+        };
+        let defaults = JoinBudgets::default();
+        let seeks = defaults.max_seeks.to_string();
+        let tuples = defaults.max_output_tuples.to_string();
+        for flags in [
+            &[][..],
+            &["--max-join-seeks", &seeks, "--max-join-tuples", &tuples][..],
+        ] {
+            assert_eq!(parse("graph-007", flags).unwrap().join_budgets, defaults);
+        }
+        let narrow = parse(
+            "agent-coordination",
+            &[
+                "--max-join-tuples",
+                "1",
+                "--join-engine",
+                "pairwise_reference",
+                "--max-join-seeks",
+                "2",
+            ],
+        )
+        .unwrap();
+        assert_eq!(narrow.join_engine, JoinEngineMode::PairwiseReference);
+        assert_eq!(
+            narrow.join_budgets,
+            JoinBudgets {
+                max_seeks: 2,
+                max_output_tuples: 1,
+                ..defaults
+            }
+        );
+        for (flag, over) in [
+            ("--max-join-seeks", (defaults.max_seeks + 1).to_string()),
+            (
+                "--max-join-tuples",
+                (defaults.max_output_tuples + 1).to_string(),
+            ),
+        ] {
+            for value in ["0", "-1", "1.5", "18446744073709551616", &over] {
+                assert!(
+                    parse("graph-007", &[flag, value])
+                        .unwrap_err()
+                        .contains(flag)
+                );
+            }
+            assert!(parse("graph-007", &[flag]).is_err());
+            assert!(parse("graph-007", &[flag, "1", flag, "1"]).is_err());
+            assert!(
+                parse("graph-004", &[flag, "1"])
+                    .unwrap_err()
+                    .contains("graph-007")
+            );
+        }
     }
 
     #[test]

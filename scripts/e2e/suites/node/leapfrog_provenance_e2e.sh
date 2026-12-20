@@ -32,7 +32,7 @@ fge_run_timeout 600 graph-joins python3 -IB "$E2E_ROOT/helpers/leapfrog_provenan
 status=$FGE_LAST_EXIT
 fge_phase assert
 fge_assert_exit A10-004 0 "$status" \
-    'Both formats agree on directed triangles, deletion, private diamonds, revocation, fan-out work and post-signal replay'
+    'Both formats agree on triangles, deletion, private diamonds, revocation, fan-out work, strict join limits and post-signal replay'
 if [ -f "$FGE_ARTIFACT_DIR/replies.ndjson.gz" ]; then
     fge_artifact replies.ndjson.gz first_stdout_per_case_and_engine
 fi

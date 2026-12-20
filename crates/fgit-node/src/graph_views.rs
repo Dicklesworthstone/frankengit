@@ -3725,10 +3725,13 @@ pub fn evaluate_graph_007_coordination_joins(
     )
     .map_err(map_leapfrog_refusal)?;
 
-    // Deduct seeks consumed by Query 1 from remaining budget for Query 2.
-    let remaining_seeks = budgets.max_seeks.saturating_sub(res_cycle6.telemetry.seeks);
+    // The two patterns share one report. Zero remaining slots still permits
+    // an empty triangle result, but the first new tuple must refuse.
     let budgets_tri = JoinBudgets {
-        max_seeks: remaining_seeks,
+        max_seeks: budgets.max_seeks.saturating_sub(res_cycle6.telemetry.seeks),
+        max_output_tuples: budgets
+            .max_output_tuples
+            .saturating_sub(res_cycle6.tuples.len()),
         ..budgets
     };
 

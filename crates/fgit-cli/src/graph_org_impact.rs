@@ -41,6 +41,7 @@ const USAGE: &str = "usage:
       [--max-depth <n>] [--max-paths <n>] [--max-visited-edges <n>] [--max-output-bytes <n>]
       [--max-edges-per-step <n>] [--checkpoint-out <path>] [--repeat <1..200>]
       [--join-engine leapfrog|pairwise_reference]
+      [--max-join-seeks <n>] [--max-join-tuples <n>]
       [--allow-unindexed]
 
 Node specs for --seed:
@@ -53,6 +54,8 @@ Read-only advisory cross-repository impact query bound to live fg canonical stat
 (RepositoryAuthorityHead, GRAPH-001 retained generation, FG-060 release provenance,
 committed dependency manifests, and canonical repository access + org membership).
 Never grants access or mutates repository state.
+Join options require --seed. Limits can only narrow the default budget
+shared by triangles and diamonds on each execution.
 Exit 0: completed or paused; 3: snapshot invalidated; 2: error or typed refusal.";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
@@ -85,13 +88,17 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let mut max_output_bytes: Option<u64> = None;
     let mut max_edges_per_step: Option<u64> = None;
     let mut repeat: Option<usize> = None;
-    let mut join_engine: Option<JoinEngineMode> = None;
+    let mut joins = super::JoinOptions::default();
     let mut allow_unindexed = false;
 
     let mut idx = 3;
     while idx < args.len() {
         let flag = args[idx].as_str();
         idx += 1;
+        if joins.parse_option(flag, args.get(idx))? {
+            idx += 1;
+            continue;
+        }
         match flag {
             "--trusted-local" => {
                 if trusted_local {
@@ -213,16 +220,6 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 }
                 set_once(&mut repeat, parsed, flag)?;
             }
-            "--join-engine" => {
-                let value = args.get(idx).ok_or("missing value for --join-engine")?;
-                idx += 1;
-                let parsed = JoinEngineMode::parse(value).ok_or_else(|| {
-                    format!(
-                        "invalid --join-engine '{value}'; expected leapfrog or pairwise_reference"
-                    )
-                })?;
-                set_once(&mut join_engine, parsed, flag)?;
-            }
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
@@ -255,6 +252,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     };
 
     if let Some(cp_in_path) = checkpoint_in {
+        if joins.specified() {
+            return Err("cannot specify join options alongside --checkpoint-in".to_owned());
+        }
         if seed.is_some() {
             return Err("cannot specify --seed alongside --checkpoint-in".to_owned());
         }
@@ -305,7 +305,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Err("--repeat > 1 cannot be combined with --checkpoint-out".to_owned());
     }
 
-    let selected_join_engine = join_engine.unwrap_or(JoinEngineMode::Leapfrog);
+    let selected_join_engine = joins.engine.unwrap_or(JoinEngineMode::Leapfrog);
+    let join_budgets: JoinBudgets = joins.budgets();
     let mut latency_samples = Vec::with_capacity(runs);
     let mut last_outcome = None;
     let mut last_cycle_report = None;
@@ -314,7 +315,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             &config,
             &query,
             selected_join_engine,
-            JoinBudgets::default(),
+            join_budgets,
         ) {
             Ok(pair) => pair,
             Err(err) => return emit_refusal(&err),
@@ -1290,6 +1291,24 @@ mod tests {
         ]);
         let err = run(&cp_repeat).expect_err("--repeat alongside --checkpoint-in must refuse");
         assert!(err.contains("--repeat"), "unexpected error: {err}");
+
+        // Resume only advances the pinned traversal, so these switches
+        // must fail before the command tries to open the checkpoint.
+        for (flag, value) in [
+            ("--max-join-seeks", "1"),
+            ("--max-join-tuples", "1"),
+            ("--join-engine", "pairwise_reference"),
+        ] {
+            let mut args = base.clone();
+            args.extend([
+                "--checkpoint-in".to_owned(),
+                "missing.bin".to_owned(),
+                flag.to_owned(),
+                value.to_owned(),
+            ]);
+            let err = run(&args).expect_err("unused join option on resume");
+            assert!(err.contains("--checkpoint-in"), "unexpected error: {err}");
+        }
 
         // --checkpoint-in combined with --max-depth refuses.
         let mut cp_depth = base;

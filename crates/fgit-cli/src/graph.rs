@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fgit_node::graph_ancestry::{GraphAncestryQueryOptions, GraphAncestryRefusal};
+use fgit_node::graph_views::{JoinBudgets, JoinEngineMode};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{GitHashAlgorithm, GitOid, HeadGeneration, RepositoryId, TenantId};
 
@@ -42,6 +43,64 @@ Maintains and verifies the derived GRAPH-001 commit ancestry index bound to the
 current authenticated RepositoryAuthorityHead. Refuses refs/replace/* and Git
 graft files. Deleting the derived index file changes timing only.
 Exit 0: ok; 3: disagreement detected or verification failed; 2: error or refusal.";
+
+/// Shared by GRAPH-007 and fresh org-impact queries. Only the seek and
+/// tuple ceilings can be narrowed. The CLI never opts into a partial scan.
+#[derive(Default)]
+struct JoinOptions {
+    engine: Option<JoinEngineMode>,
+    seeks: Option<u64>,
+    tuples: Option<usize>,
+}
+
+impl JoinOptions {
+    fn specified(&self) -> bool {
+        self.engine.is_some() || self.seeks.is_some() || self.tuples.is_some()
+    }
+
+    fn parse_option(&mut self, flag: &str, value: Option<&String>) -> Result<bool, String> {
+        let required = || value.ok_or_else(|| format!("missing value for {flag}"));
+        let defaults = JoinBudgets::default();
+        match flag {
+            "--join-engine" => {
+                let value = required()?;
+                let engine = JoinEngineMode::parse(value).ok_or_else(|| {
+                    format!("invalid {flag} '{value}', expected leapfrog or pairwise_reference")
+                })?;
+                set_once(&mut self.engine, engine, flag)?;
+            }
+            "--max-join-seeks" => {
+                let limit = defaults.max_seeks;
+                let seeks = required()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=limit).contains(n))
+                    .ok_or_else(|| format!("{flag} must be within 1..={limit}"))?;
+                set_once(&mut self.seeks, seeks, flag)?;
+            }
+            "--max-join-tuples" => {
+                let limit = defaults.max_output_tuples;
+                let tuples = required()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=limit).contains(n))
+                    .ok_or_else(|| format!("{flag} must be within 1..={limit}"))?;
+                set_once(&mut self.tuples, tuples, flag)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn budgets(&self) -> JoinBudgets {
+        let defaults = JoinBudgets::default();
+        JoinBudgets {
+            max_seeks: self.seeks.unwrap_or(defaults.max_seeks),
+            max_output_tuples: self.tuples.unwrap_or(defaults.max_output_tuples),
+            ..defaults
+        }
+    }
+}
 
 fn open_service_node(
     storage: PathBuf,

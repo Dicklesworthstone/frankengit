@@ -705,9 +705,10 @@ pub fn execute_conjunctive_join(
             );
             match res {
                 Ok(ok) => Ok(ok),
-                Err(LeapfrogRefusal::GraphQueryBudgetExceeded { .. })
-                    if budgets.allow_bounded_fallback =>
-                {
+                Err(LeapfrogRefusal::GraphQueryBudgetExceeded {
+                    metric: "seeks" | "wall_ms",
+                    ..
+                }) if budgets.allow_bounded_fallback && budgets.fallback_tuple_cap > 0 => {
                     run_bounded_fallback_scan(
                         query,
                         &authorized_relations,
@@ -1147,14 +1148,14 @@ fn run_bounded_fallback_scan(
     is_cancelled: &dyn Fn() -> bool,
     started: Instant,
 ) -> Result<JoinQueryResult, LeapfrogRefusal> {
-    let cap = budgets.fallback_tuple_cap.max(1);
+    let cap = budgets.fallback_tuple_cap;
     let capped_relations: Vec<(Vec<usize>, Vec<AnnotatedRow>)> = authorized_relations
         .iter()
         .map(|(vars, rows)| (vars.clone(), rows.iter().take(cap).cloned().collect()))
         .collect();
     let fallback_budgets = JoinBudgets {
         max_seeks: (cap as u64).saturating_mul(cap as u64).max(1_024),
-        max_output_tuples: cap,
+        max_output_tuples: cap.min(budgets.max_output_tuples),
         max_wall_ms: budgets.max_wall_ms.max(1_000),
         allow_bounded_fallback: false,
         fallback_tuple_cap: cap,
@@ -1260,6 +1261,59 @@ mod tests {
         .unwrap();
         assert!(res.tuples.is_empty());
         assert_eq!(res.telemetry.seeks, 0);
+    }
+
+    #[test]
+    fn bounded_fallback_never_relaxes_the_output_limit_or_retries_tuple_exhaustion() {
+        let query = ConjunctiveQuery {
+            num_variables: 1,
+            output_variables: vec![0],
+            relations: vec![QueryRelation {
+                name: "R".into(),
+                var_columns: vec![0],
+                rows: vec![row(&[1], 10, 1), row(&[2], 20, 1)],
+            }],
+        };
+        let run = |max_seeks, max_output_tuples, fallback_tuple_cap| {
+            execute_conjunctive_join(
+                &query,
+                JoinEngineMode::Leapfrog,
+                JoinBudgets {
+                    max_seeks,
+                    max_output_tuples,
+                    allow_bounded_fallback: true,
+                    fallback_tuple_cap,
+                    ..JoinBudgets::default()
+                },
+                &AllowAllPredicate,
+                &AllowAllPredicate,
+                &|| false,
+            )
+        };
+        let exact = run(100, 2, 2).expect("both tuples fit");
+        assert!(!exact.telemetry.fallback_activated);
+        let retry = run(0, 2, 2).expect("seek exhaustion permits the bounded scan");
+        assert!(retry.telemetry.fallback_activated);
+        assert_eq!(retry.tuples, exact.tuples);
+        assert!(matches!(
+            run(0, 2, 0),
+            Err(LeapfrogRefusal::GraphQueryBudgetExceeded {
+                metric: "seeks",
+                ..
+            })
+        ));
+        // Truncating R to one row would hide the second output. A zero
+        // allowance can also occur after an earlier pattern fills the report.
+        for (seeks, limit, cap) in [(100, 1, 1), (0, 1, 2), (0, 0, 2)] {
+            assert!(matches!(
+                run(seeks, limit, cap),
+                Err(LeapfrogRefusal::GraphQueryBudgetExceeded {
+                    metric: "output_tuples",
+                    observed,
+                    limit: actual,
+                }) if actual == limit as u64 && observed == actual + 1
+            ));
+        }
     }
 
     #[test]

@@ -119,6 +119,35 @@ class Campaign:
         })
         return replies
 
+    def check_join_limits(self, args, replies, tuples):
+        """Use the measured work for each engine on this exact snapshot."""
+        checks = {}
+        for engine, raw in replies.items():
+            command = [*args, "--join-engine", engine]
+            seeks = telemetry(decode(raw))["seeks"]
+            require(seeks > 1 and tuples > 1, "need a nontrivial budget boundary")
+            refusals = {}
+            for flag, metric, limit in (("--max-join-seeks", "seeks", seeks - 1),
+                                        ("--max-join-tuples", "output_tuples", tuples - 1)):
+                if args[1] == "view":
+                    bad = self.run([*command, flag, limit], code=3)
+                    detail = bad.stderr.decode().strip()
+                    require(not bad.stdout and "resource_budget_exceeded" in detail
+                            and f"resource limit exceeded for {metric}:" in detail, detail)
+                else:
+                    bad = self.run([*command, flag, limit], code=2)
+                    refusal = decode(bad.stdout)
+                    require(set(refusal) == {"type", "schema_version", "status", "detail"}
+                            and refusal["type"] == "graph_org_impact"
+                            and refusal["status"] == "refused", f"partial reply: {refusal}")
+                    detail = refusal["detail"]
+                    require(f"graph join budget exceeded ({metric}:" in detail, detail)
+                refusals[metric] = detail
+            retry = self.run([*command, "--max-join-seeks", seeks, "--max-join-tuples", tuples])
+            expect_same(retry.stdout, raw, f"{engine} exact join limits after refusal")
+            checks[engine] = {"seeks": seeks, "tuples": tuples, "refusals": refusals}
+        self.results[-1]["join_limits"] = checks
+
     def leases(self):
         # Use the existing native task fixture for persisted claims. The
         # controls bind one store in both cases so omission classes agree.
@@ -198,6 +227,8 @@ class Campaign:
                     and report["match_count"] == len(expected)
                     and report["why_witness_count"] == 3 * len(expected),
                     f"{case} triangle oracle: {report} expected {expected}")
+            if case == "complete":
+                self.check_join_limits(view, raw, len(expected))
             return doc
 
         empty = check("empty")
@@ -349,6 +380,7 @@ class Organization(Campaign):
         self.publish("account repo grant-collaborator", "grant",
                      "--repo-id", rid(private), "--account", 2, "--permission", "read")
         visible = check("granted", all_repos, [2, 3, 4], 6)
+        self.check_join_limits([*all_repos, *seed], visible, 3)
         checkpoint = self.work / "granted.checkpoint"
         paused = decode(self.run([*all_repos, *seed, "--max-edges-per-step", 1,
                                   "--checkpoint-out", checkpoint]).stdout)
@@ -427,6 +459,7 @@ class Organization(Campaign):
                 and report["diamonds_4way_count"] == size and report["diamonds_4way"] == expected
                 and report["why_witness_count"] == 4 * size, "fanout oracle")
         result = self.results[-1]
+        self.check_join_limits(query, raw, size)
         result["pairwise_first_join_rows_by_construction"] = size * width**2 + 2
         result["counters"] = doc["counters"]
         lf, ref = (result["engines"][e] for e in ENGINES)
@@ -436,7 +469,7 @@ class Organization(Campaign):
         expect_same(self.run([*query, "--join-engine", ENGINES[0]]).stdout, raw[ENGINES[0]],
                     "post-SIGTERM replay")
 
-        # The CLI fixes the shared budget at one million seeks. With 36
+        # The default shared budget is one million seeks. With 36
         # consumers, building and probing the first pairwise intermediate
         # alone costs at least 2 * 400 * 36**2 seeks. No new paths reach
         # the sink. The optimized plan must still return all 400 matches.

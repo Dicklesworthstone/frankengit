@@ -1981,6 +1981,35 @@ repeat with `--join-engine pairwise_reference` and pass the first reply's
 `snapshot_token` as `--expected-head`. A moved head invalidates
 the comparison. Either result is advisory.
 
+#### How much work can a graph join do?
+
+On `graph view --view graph-007` and `graph org-impact --seed`, you can
+lower two independent [engine defaults](crates/fgit-graph/src/leapfrog.rs).
+For example, append `--max-join-seeks 20000 --max-join-tuples 100` to the
+command above. Both limits are inclusive and apply to either join engine.
+
+| Option | Accepted range | What consumes the budget |
+| --- | --- | --- |
+| `--max-join-seeks` | 1 through 1,000,000 | Charged iterator work in Leapfrog or probes and matches in the pairwise engine |
+| `--max-join-tuples` | 1 through 65,536 | Distinct output tuples after filtering, summed across patterns |
+
+Each execution has one allowance. If coordination cycles use 80 of 100
+slots, the triangle query can add 20. A 21st triangle refuses the entire
+report. In org-impact, triangles run first and diamonds use the remaining
+slots. A refusal in the second pattern reports its remaining allowance,
+which can be zero. These flags do not cap graph construction, traversal
+paths or intermediate memory. Checkpoint resume continues the pinned
+traversal without rerunning the joins, so it rejects join options.
+
+On exhaustion, `graph view` exits 3 with `resource_budget_exceeded` on
+stderr and no report on stdout. `graph org-impact` exits 2 with a JSON
+refusal. Neither command silently switches engines or returns a partial
+answer. To reproduce a boundary on an unchanged snapshot, use the
+successful engine's `seeks` value as the seek ceiling and the number of
+matches as the tuple ceiling. For org-impact, add `cycles_3way_count`
+and `diamonds_4way_count` to get that number. Omit a limit if the count
+is zero.
+
 To exercise both commands on disposable stores, run
 `FG_BIN=/absolute/path/to/fg bash scripts/e2e/suites/node/leapfrog_provenance_e2e.sh`.
 The [fixture](scripts/e2e/helpers/leapfrog_provenance_e2e.py) unlinks

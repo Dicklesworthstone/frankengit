@@ -427,6 +427,43 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
     assert!(ndjson.contains("\"obligations_outstanding\":0"));
     assert!(lf_report.to_json().contains("\"coordination_joins\""));
 
+    // Both patterns contribute. Each fits alone at total - 1, but the
+    // combined report may only be returned at the inclusive total.
+    let total = lf_joins.matches.len();
+    for mode in [JoinEngineMode::Leapfrog, JoinEngineMode::PairwiseReference] {
+        let limited = |max_output_tuples| {
+            base_req
+                .clone()
+                .with_join_engine(mode)
+                .with_join_budgets(JoinBudgets {
+                    max_output_tuples,
+                    ..JoinBudgets::default()
+                })
+        };
+        let err = node
+            .runtime()
+            .block_on(node.read_graph_view_in(&req, &limited(total - 1)))
+            .expect_err("coordination cycles and triangles must share the tuple budget");
+        assert!(matches!(
+            err,
+            GraphViewRefusal::ResourceLimit {
+                resource: "output_tuples",
+                ..
+            }
+        ));
+        let retry = node
+            .runtime()
+            .block_on(node.read_graph_view_in(&req, &limited(total)))
+            .expect("exact coordination limit");
+        let GraphViewAnalysis::AgentCoordination {
+            coordination_joins, ..
+        } = retry.analysis
+        else {
+            panic!("expected coordination analysis")
+        };
+        assert_eq!(coordination_joins.matches, lf_joins.matches);
+    }
+
     // 5. Pre-traversal principal isolation: non-owner BOB MUST observe ZERO
     //    coordination_cycle_6way matches AND identical seek count whether ADMIN's
     //    private task/journal dirs are attached or omitted!
@@ -720,6 +757,34 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
     assert_eq!(lf_secret.diamonds_4way, pw_secret.diamonds_4way);
     assert_eq!(lf_secret.cycles_3way.len(), 1);
     assert_eq!(lf_secret.diamonds_4way.len(), 1);
+    for mode in [JoinEngineMode::Leapfrog, JoinEngineMode::PairwiseReference] {
+        let run = |max_output_tuples| {
+            analyze_org_impact_cycles_on_snapshot(
+                &snap_with_secret,
+                &auth,
+                mode,
+                JoinBudgets {
+                    max_output_tuples,
+                    ..JoinBudgets::default()
+                },
+                &AllowAllPredicate,
+                &|| false,
+            )
+        };
+        assert!(matches!(
+            run(1),
+            Err(NodeOrgImpactRefusal::JoinRefused(
+                LeapfrogRefusal::GraphQueryBudgetExceeded {
+                    metric: "output_tuples",
+                    observed: 1,
+                    limit: 0,
+                }
+            ))
+        ));
+        let retry = run(2).expect("one authorized triangle plus one diamond");
+        assert_eq!(retry.cycles_3way, lf_clean.cycles_3way);
+        assert_eq!(retry.diamonds_4way, lf_clean.diamonds_4way);
+    }
     assert_eq!(lf_secret.cycles_3way[0].provenance.effective_min_auth_epoch(), 7);
     assert_eq!(
         lf_secret.diamonds_4way[0]

@@ -2432,9 +2432,11 @@ pub fn analyze_org_impact_cycles_on_snapshot(
 
     // 2. Canonical 4-way diamond fan-out / fan-in hubs:
     //    E(root, left) ⋈ E(root, right) ⋈ E(left, sink) ⋈ E(right, sink) with left < right.
-    let remaining_seeks = budgets.max_seeks.saturating_sub(tri_res.telemetry.seeks);
     let diamond_budgets = JoinBudgets {
-        max_seeks: remaining_seeks,
+        max_seeks: budgets.max_seeks.saturating_sub(tri_res.telemetry.seeks),
+        max_output_tuples: budgets
+            .max_output_tuples
+            .saturating_sub(tri_res.tuples.len()),
         ..budgets
     };
     let diamond_query = ConjunctiveQuery {
