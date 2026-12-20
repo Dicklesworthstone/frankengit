@@ -20,6 +20,7 @@ fgit-git-object.workspace = true
 fgit-pack.workspace = true
 fgit-reference.workspace = true
 fgit-resource.workspace = true
+fgit-runner.workspace = true
 fgit-txn.workspace = true
 fgit-types.workspace = true
 fgit-wire.workspace = true

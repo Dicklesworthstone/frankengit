@@ -3,6 +3,8 @@
 
 pub mod artifacts;
 mod dispatch;
+#[cfg(target_os = "linux")]
+mod fusion;
 mod merge;
 mod merge_dispatch;
 mod publish;
@@ -57,6 +59,7 @@ For all selected candidate workflows: fg workflow dispatch-merge-candidate --hel
 For event-matched directory dispatch: fg workflow dispatch --help.
 For canonical ref-change polling: fg workflow watch --help.
 For offline saved results/evidence (without replay): fg workflow recover --help.
+For certified FG-095 DAG fusion & certificate checks: fg workflow fuse-dag --help, fg workflow verify-fusion --help.
 To record a saved job observation on its canonical branch: fg workflow publish --help.
 To record an exact unpublished PR candidate observation: fg workflow publish-candidate --help.
 To publish all completed jobs in an exact saved snapshot: fg workflow publish-run --help.
@@ -136,6 +139,31 @@ struct Options {
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
+    if args.first().is_some_and(|action| action == "fuse-dag") {
+        #[cfg(target_os = "linux")]
+        {
+            return fusion::run_fuse(args);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(
+                "certified workflow DAG fusion CLI requires Linux; no fallback is selected".into(),
+            );
+        }
+    }
+    if args.first().is_some_and(|action| action == "verify-fusion") {
+        #[cfg(target_os = "linux")]
+        {
+            return fusion::run_verify(args);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(
+                "certified workflow DAG fusion verification requires Linux; no fallback is selected"
+                    .into(),
+            );
+        }
+    }
     if args
         .first()
         .is_some_and(|action| action == "run-rebase-candidate")
@@ -250,6 +278,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 | "--artifact-retained-input"
                 | "--artifact-retained-input-hex"
                 | "--max-artifact-input-total-mib"
+                | "--dag-fusion"
         ) && !crate::workflow_limits::is_option(flag)
             && !(candidate_mode && matches!(flag, "--bundle" | "--candidate-commit"))
         {
@@ -301,6 +330,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if !flags.contains_key("--trusted-local") {
         return Err("--trusted-local is mandatory: scripts have host-user privileges".into());
+    }
+    if let Some(raw_mode) = flags.get("--dag-fusion").copied() {
+        let _ = fgit_admission::workflow_fusion::DagFusionMode::parse(raw_mode)
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     let limits = crate::workflow_limits::parse(&flags)?;

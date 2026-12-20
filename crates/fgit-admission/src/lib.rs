@@ -74,6 +74,7 @@ pub mod microbatch;
 mod owned_ref_state_tests;
 pub mod policy_bridge;
 mod projection_failure;
+pub mod workflow_fusion;
 
 /// Largest ref command list admitted as one sealed transaction.
 ///

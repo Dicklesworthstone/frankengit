@@ -639,6 +639,7 @@ dependencies = [
  "fgit-policy",
  "fgit-reference",
  "fgit-resource",
+ "fgit-runner",
  "fgit-txn",
  "fgit-types",
  "fgit-wire",

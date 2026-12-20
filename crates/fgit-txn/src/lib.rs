@@ -35,6 +35,7 @@
 //! admission policy, authorization, namespace or object-closure checks.
 
 pub mod combiner;
+pub mod derivation_receipt;
 pub mod lanes;
 mod sparse;
 
@@ -55,6 +56,10 @@ use fgit_types::native::GitOid;
 use fgit_types::refs::RefName;
 use fgit_types::vocabulary::RefusalCode;
 
+pub use derivation_receipt::{
+    DERIVATION_RECEIPT_DOMAIN, DERIVATION_RECEIPT_VERSION, DerivationRefusal,
+    IntentDerivationEntry, NormalFormDerivationReceipt, forge_event_family_tag, intent_family_tag,
+};
 pub use fgit_reference::effect::{
     FoldOutcome as TransactionFoldOutcome, FoldReport as TransactionFoldReport,
 };
