@@ -185,7 +185,7 @@ def classify_storage_path(rel_path: str) -> str:
         return "objects"
     if top == "authority":
         return "authority_db"
-    if top in ("derived-index-store", "derived-index-generations"):
+    if top in ("derived-index-store", "derived-index-generations", "projections"):
         return "derived_index"
     if top == "received-pack-cache":
         return "received_pack_cache"
@@ -229,6 +229,7 @@ def _scan_storage_root(root: Path, *, audit: bool) -> tuple[Dict[str, ComponentB
             "authority",
             "derived-index-store",
             "derived-index-generations",
+            "projections",
             "received-pack-cache",
             "staging",
             "quarantine",

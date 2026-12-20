@@ -44,6 +44,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             "derived-index-store/.build.lock": "derived_index",
             "derived-index-store/bodies/04/abc.fgitidx": "derived_index",
             "derived-index-generations/graph-001.fggraph1": "derived_index",
+            "projections/forge_read_model.fsqlite": "derived_index",
+            "projections/inbox/inbox.fsqlite": "derived_index",
             "received-pack-cache/pack.bin": "received_pack_cache",
             "staging/tmp-1": "staging",
             "staging-owner-v1.lock": "staging",
