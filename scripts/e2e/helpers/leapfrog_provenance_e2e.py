@@ -97,6 +97,46 @@ def diamond_edge_ids(doc):
     return ids
 
 
+def without_witnesses(raw):
+    report = telemetry(decode(raw))
+    for group in ("matches", "cycles_3way", "diamonds_4way"):
+        for match in report.get(group, []):
+            field = json.dumps(match["why_witness"], separators=(",", ":")).encode()
+            raw = raw.replace(b',"why_witness":' + field, b"", 1)
+    return raw
+
+
+def check_fanout_proofs(raw, default, expected, manifests):
+    """Reconstruct even the edges outside the selected seed's traversal."""
+    doc = decode(raw)
+    expect_same(without_witnesses(raw), default, "fanout default vs detailed join")
+    # This fixture has only commit nodes. All producers sort before the
+    # single-head consumers, including those beyond the sink in the wide run.
+    bound = doc["bound_repositories"]
+    generations = {r["repository_id"]: bytes.fromhex(r["graph_generation_id"]) for r in bound}
+    nodes = {(r["repository_id"], r["head_oid"]) for r in bound}
+    nodes.update((rid(1), row["root"].rsplit(":", 1)[1]) for row in expected)
+    require(len(generations) == len(bound) and len(nodes) == doc["counters"]["total_authorized_nodes"],
+            "unexpected fanout node set")
+    dense = {key: i for i, key in enumerate(sorted(nodes))}
+
+    def dependency(src, dst):
+        _, producer, _, commit = src.split(":")
+        _, consumer, _, head = dst.split(":")
+        digest = sha256(b"fgit-org-impact-depends-commit-v1\0")
+        for value in (consumer, head, manifests[consumer], producer, commit):
+            part = bytes.fromhex(value)
+            digest.update(len(part).to_bytes(8, "big") + part)
+        return edge_id(b"fgit-org-impact-edge-v1\0", dense[producer, commit], dense[consumer, head],
+                       digest.digest(), generations[producer], generations[consumer])
+
+    for row, match in zip(expected, telemetry(doc)["diamonds_4way"], strict=True):
+        ids = [dependency(row[a], row[b]) for a, b in (
+            ("root", "left"), ("root", "right"), ("left", "sink"), ("right", "sink"))]
+        require(match == {**row, "why_witness": witness(*ids)},
+                f"wrong fanout proof for {row['root']}")
+
+
 def stats(raw, samples):
     report = telemetry(decode(raw))
     times = sorted(s["wall_ns"] for s in samples if s["engine"] == report["join_engine"])
@@ -124,6 +164,10 @@ class Campaign:
             require(not child.stderr, f"unexpected stderr for {args}: {child.stderr[:500]!r}")
         return child
 
+    def record_reply(self, case, engine, raw):
+        self.archive.write(json.dumps({"case": case, "format": self.fmt, "engine": engine,
+                                       "stdout": raw.decode()}).encode() + b"\n")
+
     def compare(self, case, args, repeats=1):
         replies, samples = {}, []
         # ABBA replays a fixed snapshot and switches back to the default engine.
@@ -135,8 +179,7 @@ class Campaign:
                 expect_same(raw, replies[engine], case + " replay " + engine)
             else:
                 replies[engine] = raw
-                self.archive.write(json.dumps({"case": case, "format": self.fmt, "engine": engine,
-                                               "stdout": raw.decode()}).encode() + b"\n")
+                self.record_reply(case, engine, raw)
             samples.append({"engine": engine, "wall_ns": elapsed})
         a, b = (replies[e] for e in ENGINES)
         common = answer(a, ENGINES[0])
@@ -180,13 +223,8 @@ class Campaign:
     def check_default_output(self, args, replies):
         for engine, raw in replies.items():
             default = self.run([*args, "--join-engine", engine]).stdout
-            report = telemetry(decode(raw))
-            for group in ("matches", "cycles_3way", "diamonds_4way"):
-                for match in report.get(group, []):
-                    field = json.dumps(match["why_witness"], separators=(",", ":")).encode()
-                    raw = raw.replace(b',"why_witness":' + field, b"", 1)
             require(b'"why_witness":' not in default, "default exposed witness details")
-            expect_same(default, raw, f"{engine} default vs detailed join")
+            expect_same(default, without_witnesses(raw), f"{engine} default vs detailed join")
 
     def leases(self):
         # Use the existing native task fixture for persisted claims. The
@@ -370,7 +408,7 @@ class Organization(Campaign):
         self.run(["import", *repo, OWNER, f"import-{label}", source])
         self.run(["graph", "ancestry", "build", *repo, "--trusted-local",
                   "--object-format", self.fmt])
-        return f"{rid(n)}={repo[0]}:{self.fmt}", commits
+        return f"{rid(n)}={repo[0]}:{self.fmt}", commits, blob
 
     def query(self, repos):
         return ["graph", "org-impact", *self.ident, "--trusted-local", "--org", 1,
@@ -384,7 +422,7 @@ class Organization(Campaign):
         specs, heads = {}, {}
 
         def provision(n, parents, label):
-            spec, commits = self.import_repo(n, [(p, heads[p]) for p in parents], label)
+            spec, commits, _ = self.import_repo(n, [(p, heads[p]) for p in parents], label)
             specs[n], heads[n] = spec, commits[-1]
 
         def key(n):
@@ -486,14 +524,16 @@ class Organization(Campaign):
         sink = width + 2
         wide = 36
         self.identity(range(1, wide + 3), None)
-        source, commits = self.import_repo(1, [], "producer", size)
-        specs, parents = [source], []
+        source, commits, _ = self.import_repo(1, [], "producer", size)
+        specs, parents, manifests = [source], [], {}
         for i in range(2, sink):
-            spec, heads = self.import_repo(i, [(1, oid) for oid in commits], f"consumer-{i}")
+            spec, heads, blob = self.import_repo(i, [(1, oid) for oid in commits], f"consumer-{i}")
             specs.append(spec)
             if i in (2, 3):
                 parents.append((i, heads[0]))
-        last, heads = self.import_repo(sink, parents, "sink")
+                manifests[rid(i)] = blob
+        last, heads, sink_blob = self.import_repo(sink, parents, "sink")
+        manifests[rid(sink)] = sink_blob
         query = [*self.query([*specs, last]), "--seed", f"commit:{rid(1)}:{self.fmt}:{commits[-1]}"]
         raw = self.compare("fanout", query, repeats=5)
         doc = decode(raw[ENGINES[0]])
@@ -510,6 +550,15 @@ class Organization(Campaign):
                 and report["diamonds_4way_count"] == size and report["diamonds_4way"] == expected
                 and report["why_witness_count"] == 4 * size, "fanout oracle")
         result = self.results[-1]
+
+        def check_proofs(case, args, defaults):
+            # Untimed, on the same snapshot as the default-output samples.
+            for engine, default in defaults.items():
+                detailed = self.run([*args, "--join-engine", engine, "--join-witnesses"]).stdout
+                self.record_reply(case, engine, detailed)
+                check_fanout_proofs(detailed, default, expected, manifests)
+
+        check_proofs("fanout-proofs", query, raw)
         self.check_join_limits(query, raw, size)
         result["pairwise_first_join_rows_by_construction"] = size * width**2 + 2
         result["counters"] = doc["counters"]
@@ -525,7 +574,7 @@ class Organization(Campaign):
         # alone costs at least 2 * 400 * 36**2 seeks. No new paths reach
         # the sink. The optimized plan must still return all 400 matches.
         for i in range(sink + 1, wide + 3):
-            spec, _ = self.import_repo(i, [(1, oid) for oid in commits], f"consumer-{i}")
+            spec, _, _ = self.import_repo(i, [(1, oid) for oid in commits], f"consumer-{i}")
             specs.append(spec)
         wide_query = [*self.query([*specs, last]), "--seed", doc["seed"]]
         refusal = decode(self.run([*wide_query, "--join-engine", ENGINES[1]], code=2).stdout)
@@ -533,7 +582,8 @@ class Organization(Campaign):
                 and "graph join budget exceeded (seeks:" in refusal["detail"]
                 and "paths" not in refusal and "cycle_analysis" not in refusal,
                 f"expected a seek budget refusal: {refusal}")
-        success = decode(self.run([*wide_query, "--join-engine", ENGINES[0]]).stdout)
+        wide_raw = self.run([*wide_query, "--join-engine", ENGINES[0]]).stdout
+        success = decode(wide_raw)
         accepted = telemetry(success)
         for diamond in expected:
             diamond["min_auth_epoch"] = success["witness"]["policy_epoch"]
@@ -542,6 +592,7 @@ class Organization(Campaign):
                 and accepted["join_engine"] == ENGINES[0] and not accepted["fallback_activated"]
                 and accepted["diamonds_4way"] == expected and accepted["cycles_3way"] == []
                 and accepted["why_witness_count"] == size * 4, "wide fanout oracle")
+        check_proofs("wide-fanout-proofs", wide_query, {ENGINES[0]: wide_raw})
         result["budget_control"] = {"pairwise_reference": refusal, "leapfrog_seeks": accepted["seeks"],
                                     "edges": success["counters"]["total_authorized_edges"]}
 

@@ -9,7 +9,7 @@ fge_init node-leapfrog-provenance
 fge_kind e2e-binary
 fge_context bead frankengit-ma1jb
 fge_context helper_runtime python3
-fge_context non_claim 'Compares ordered answers excluding join_engine and seeks. Checks edge IDs for issue triangles and small dependency diamonds. Raw hashes, p95 wall times and process exit are observations. No internal obligation drain or release qualification claimed.'
+fge_context non_claim 'Compares ordered answers excluding join_engine and seeks. Checks edge IDs for issue triangles, small diamonds and both fan-out sizes. Raw hashes, p95 wall times and process exit are observations. No internal obligation drain or release qualification claimed.'
 
 fge_phase setup
 fge_assert_cmd A10-001 'FG_BIN points to a prebuilt executable' test -x "${FG_BIN:-}"
