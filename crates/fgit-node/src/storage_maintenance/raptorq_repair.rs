@@ -55,6 +55,7 @@ use crate::{NodeRequestContext, OneNode};
 mod cursor;
 mod custody;
 mod keyring;
+pub mod lrc_por;
 #[cfg(all(test, unix))]
 mod publication_tests;
 pub mod striped;
@@ -65,6 +66,10 @@ use targets::SelectedTarget;
 
 pub use cursor::{MAX_NODE_REPAIR_CURSOR_BYTES, NodeRepairCursor, NodeRepairCursorRefusal};
 pub use keyring::RaptorKeyRing;
+pub use lrc_por::{
+    LrcPoRAuditOptions, LrcPoRAuditReport, LrcProtectOptions, LrcProtectReport, LrcRepairOptions,
+    LrcRepairReport,
+};
 pub use striped::{
     StripedProtectOptions, StripedProtectReport, StripedRepairOptions, StripedRepairReport,
     striped_profile_active_path,

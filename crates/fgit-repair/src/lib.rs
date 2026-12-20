@@ -38,6 +38,17 @@ pub mod repository_deletion;
 /// Authenticated root-mark-grace-revalidate GC over immutable object fabric.
 pub mod gc;
 
+/// Zero-download challenge-response Proofs of Retrievability (`§11.10`) over
+/// `fgit_crypto::merkle` 2-level `4 KiB`/`64 B` shard trees (`frankengit-1vgmt`).
+pub mod por;
+
+pub use por::{
+    DEFAULT_POR_CHALLENGES, MAX_POR_CHALLENGES, MAX_POR_PROOF_WIRE_BYTES, POR_PROOF_MAGIC,
+    PoRAuditReceipt, PoRChallenge, PoRChallengeSlot, PoRNonceGuard, PoRProof, PoRRefusal,
+    PoRShardOutcome, PoRSubblockOpening, audit_lrc_chunk_por_and_auto_heal, respond_por_challenge,
+    verify_por_proof,
+};
+
 /// Durable classes scrubbed and repaired by [`ScrubWorker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DurableClass {
@@ -49,6 +60,10 @@ pub enum DurableClass {
     /// 4 MiB Merkle-chunked `RaptorQ` profile (`< 1.5x` total storage, arbitrary
     /// large objects bounded by [`fgit_raptorq::MAX_CHUNK_COUNT`] × 4 MiB).
     RepositorySegmentStripedV2,
+    /// `DUR-002-LRC-V3`, the Hierarchical Local Reconstruction Code `(k, l, g)`
+    /// profile (50% single-shard repair bandwidth cut + zero-download PoR Merkle
+    /// commitments per shard, `frankengit-1vgmt`).
+    RepositorySegmentLrcV3,
 }
 
 impl DurableClass {
@@ -59,6 +74,7 @@ impl DurableClass {
             Self::MicrosegmentV1 => fgit_raptorq::DURABLE_CLASS,
             Self::RepositorySegmentV1 => fgit_raptorq::REPOSITORY_SEGMENT_CLASS,
             Self::RepositorySegmentStripedV2 => fgit_raptorq::STRIPED_DURABLE_CLASS,
+            Self::RepositorySegmentLrcV3 => fgit_raptorq::LRC_DURABLE_CLASS,
         }
     }
 
@@ -68,7 +84,7 @@ impl DurableClass {
         match self {
             Self::MicrosegmentV1 => MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u64,
             Self::RepositorySegmentV1 => fgit_raptorq::MAX_SEGMENT_SOURCE_BYTES as u64,
-            Self::RepositorySegmentStripedV2 => {
+            Self::RepositorySegmentStripedV2 | Self::RepositorySegmentLrcV3 => {
                 (fgit_raptorq::CHUNK_BLOCK_BYTES as u64) * (fgit_raptorq::MAX_CHUNK_COUNT as u64)
             }
         }

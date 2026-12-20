@@ -137,6 +137,24 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .is_some_and(|argument| argument == "doctor")
         && arguments[1..]
             .iter()
+            .any(|argument| argument == "--audit-durability")
+    {
+        return match fgit_cli::lrc_por_cli::run_doctor_audit_durability(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"doctor_audit_durability_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "doctor")
+        && arguments[1..]
+            .iter()
             .any(|argument| argument == "--check-projections")
     {
         let (cleaned_args, explain) = fgit_cli::witness_cli::strip_explain_flags(arguments);
@@ -579,6 +597,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .first()
         .is_some_and(|argument| argument == "repair")
     {
+        if fgit_cli::lrc_por_cli::should_handle_repair(&arguments[1..]) {
+            return match fgit_cli::lrc_por_cli::run_repair_lrc_or_por(&arguments[1..]) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!(
+                        "{{\"type\":\"repair_error\",\"schema_version\":1,\"error\":{}}}",
+                        publication_support::quote(&error)
+                    );
+                    ExitCode::from(2)
+                }
+            };
+        }
         return match maintenance::run_repair(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

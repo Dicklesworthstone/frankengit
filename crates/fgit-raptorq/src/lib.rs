@@ -8,8 +8,20 @@
 //! placement authority can make them visible.
 
 pub mod checkpoint;
+pub mod lrc;
 pub mod striped;
 
+pub use lrc::{
+    LRC_DURABLE_CLASS, LRC_POR_MICROSLICE_BYTES, LRC_POR_SLICES_PER_SUBBLOCK,
+    LRC_POR_SUBBLOCK_BYTES, LRC_PROFILE_ID, LrcChunkDescriptor, LrcChunkedManifest, LrcGeometry,
+    LrcGlobalRepairSymbol, LrcLocalShardRepairOutcome, LrcManifestInputs, LrcReconstructionStats,
+    LrcShardBundle, LrcShardPayload, LrcShardRole, MAX_LRC_MANIFEST_BYTES, MAX_LRC_SHARD_BYTES,
+    compute_por_outer_merkle_root, compute_shard_por_merkle_root, compute_shard_por_subblock_roots,
+    compute_subblock_inner_root, compute_subblock_micro_leaves, encode_chunk_lrc,
+    encode_object_lrc, hash_por_inner_node, hash_por_micro_leaf, hash_por_outer_leaf,
+    hash_por_outer_node, por_inner_schema, por_outer_schema, reconstruct_chunk_lrc,
+    reconstruct_object_lrc, reconstruct_single_shard_local, verify_distinct_failure_domains,
+};
 pub use striped::{
     CHUNK_BLOCK_BYTES, ChunkBlockDescriptor, ChunkedRaptorQManifest, DomainShardBundle,
     MAX_CHUNK_COUNT, MAX_DECODE_SCRATCH_BYTES, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID,

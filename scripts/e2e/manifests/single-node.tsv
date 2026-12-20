@@ -132,6 +132,7 @@ suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	scripts/
 suites-release-install_single_node	frankengit-epic-zy8q.57	single-node	scripts/e2e/suites/release/install_single_node.sh	linux	optional	mechanism	pass
 suites-release-single_node_profile	frankengit-epic-zy8q.56	single-node	scripts/e2e/suites/release/single_node_profile.sh	linux	optional	mechanism	pass
 suites-repair-compaction_e2e	frankengit-root-doctrine-x2mv.4.87	g3	scripts/e2e/suites/repair/compaction_e2e.sh	linux	required	mechanism	pass
+suites-repair-lrc_por_e2e	frankengit-1vgmt	single-node	scripts/e2e/suites/repair/lrc_por_e2e.sh	linux	optional	fault	pass
 suites-repair-raptorq_hardening_e2e	frankengit-fg077-raptorq-permeation-2zav.1	g3	scripts/e2e/suites/repair/raptorq_hardening_e2e.sh	linux	required	fault	pass
 suites-repair-raptorq_striped_large_blob_e2e	frankengit-738g	single-node	scripts/e2e/suites/repair/raptorq_striped_large_blob_e2e.sh	linux	optional	fault	pass
 suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	scripts/e2e/suites/repair/scrub_scheduler.sh	linux	required	mechanism	pass
