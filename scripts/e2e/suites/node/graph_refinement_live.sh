@@ -4,7 +4,7 @@
 # (`frankengit-6f16`, Plan §27 / §47 D10 / DoD 11).
 #
 # Drives ONLY the real prebuilt `fg` binary and pinned sandboxed `git` oracle —
-# zero cargo-test wrappers, zero mocks, zero network calls.
+# zero cargo-test wrappers, zero mocks, isolated loopback only.
 #
 # Usage:
 #   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/node/graph_refinement_live.sh
@@ -34,15 +34,26 @@ fi
 
 fge_assert_cmd REFINE-001 'FG_BIN names a prebuilt executable fg binary' \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_assert_cmd REFINE-002 'python3 and pinned git oracle are available' bash -c \
-  'command -v python3 >/dev/null && test -x "$1"' _ "$GIT_ORACLE_BIN"
+refinement_tools_available() {
+  command -v python3 && test -x "$GIT_ORACLE_BIN"
+}
+refinement_integer_sources() {
+  python3 -IB - "$@" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+for path in sys.argv[1:]:
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#![forbid(unsafe_code)]"
+    for line in lines:
+        if not line.lstrip().startswith("//"):
+            assert not re.search(r"\bf(?:32|64)\b", line), (path, line)
+PY
+}
+fge_assert_cmd REFINE-002 'python3 and pinned git oracle are available' refinement_tools_available
 fge_assert_cmd REFINE-003 'celf_context.rs and local_semantic.rs forbid unsafe and use zero floats in code' \
-  bash -c '
-    grep -q "^#!\[forbid(unsafe_code)\]" "$1" &&
-    grep -q "^#!\[forbid(unsafe_code)\]" "$2" &&
-    ! grep -v "^[[:space:]]*//" "$1" | grep -qE "\b(f32|f64)\b" &&
-    ! grep -v "^[[:space:]]*//" "$2" | grep -qE "\b(f32|f64)\b"
-  ' _ \
+  refinement_integer_sources \
     "$REPO_ROOT/crates/fgit-graph/src/refinement/celf_context.rs" \
     "$REPO_ROOT/crates/fgit-graph/src/refinement/local_semantic.rs"
 
@@ -63,6 +74,7 @@ import http.client
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -133,6 +145,12 @@ def build_git_corpus(src_dir: Path, obj_fmt: str) -> None:
         "crates/ui/banner.rs": "// authority banner\npub fn render_banner() { let _ = \"authority\"; }\n",
         "crates/storage/pack.rs": "// authority pack writer\npub fn pack_write() -> u64 { 11 }\n",
     }
+    # Keep the five authority hits for the small-pool control. The separate
+    # catalog query reaches the CELF threshold at the node's 32-file limit.
+    for i in range(32):
+        files_c1[f"crates/inventory/item_{i:02}.rs"] = (
+            f"// catalog inventory group {i % 4}\npub fn item_{i:02}() -> u64 {{ {i} }}\n"
+        )
     for rel, body in files_c1.items():
         p = src_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -167,33 +185,37 @@ def build_git_corpus(src_dir: Path, obj_fmt: str) -> None:
 
 def wait_for_http_ready(proc: subprocess.Popen[str]) -> tuple[int, str]:
     deadline = time.monotonic() + 20.0
-    lines: list[str] = []
     assert proc.stdout is not None
-    while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            if proc.poll() is not None:
-                stderr = proc.stderr.read() if proc.stderr else ""
-                raise RuntimeError(f"fg serve-http exited early ({proc.returncode}): {lines} {stderr}")
-            time.sleep(0.05)
-            continue
-        s = line.strip()
-        lines.append(s)
-        if s.startswith("{") and s.endswith("}"):
+    pending = bytearray()
+    # A blocking readline can outlive the deadline even after a partial write.
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([proc.stdout], [], [], remaining)[0]:
+            break
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"fg serve-http closed stdout before readiness (exit={proc.poll()})")
+        pending.extend(chunk)
+        if len(pending) > 64 * 1024:
+            raise RuntimeError("oversized fg serve-http readiness line")
+        while b"\n" in pending:
+            line, _, pending = pending.partition(b"\n")
             try:
-                rec = json.loads(s)
-                if rec.get("type") == "smart_http_listening" and isinstance(rec.get("url"), str):
-                    parsed = urlparse(rec["url"])
-                    assert parsed.port is not None
-                    return int(parsed.port), parsed.path.rstrip("/")
+                rec = json.loads(line)
             except json.JSONDecodeError:
-                pass
-    raise RuntimeError(f"fg serve-http timed out waiting for smart_http_listening: {lines}")
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "smart_http_listening":
+                parsed = urlparse(rec["url"])
+                assert parsed.port is not None
+                return parsed.port, parsed.path.rstrip("/")
+    raise RuntimeError("fg serve-http timed out waiting for smart_http_listening")
 
 
 def http_post(port: int, path: str, form_body: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-    req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    req_headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)",
+    }
     if headers:
         req_headers.update(headers)
     try:
@@ -205,12 +227,22 @@ def http_post(port: int, path: str, form_body: str, headers: dict[str, str] | No
         conn.close()
 
 
+def require_source_error(response: tuple[int, str], status: int, code: str) -> None:
+    actual, body = response
+    assert actual == status, (actual, status)
+    error = json.loads(body)
+    assert error["type"] == "source_error" and error["code"] == code, error
+    assert "refinement" not in error and "files" not in error, error
+
+
 term_hex = b"authority".hex()
+catalog_hex = b"catalog".hex()
 seed_path = "crates/auth/consensus_head.rs"
 seed_hex = seed_path.encode("utf-8").hex()
 
 formats_summary: dict[str, dict] = {}
 receipts: list[dict] = []
+servers: list[subprocess.Popen[str]] = []
 
 for idx, (obj_fmt, repo_hex) in enumerate(
     (("sha1", "62626262626262626262626262626262"), ("sha256", "63636363636363636363636363636363"))
@@ -275,6 +307,44 @@ for idx, (obj_fmt, repo_hex) in enumerate(
     assert hybrid_context["semantic_refinement"] is True, hybrid_context
     assert hybrid_context["refinement"]["celf_packet"]["token_budget"] == 4096, hybrid_context
     assert hybrid_context["refinement"]["celf_packet"]["submodularity_violations"] == 0, hybrid_context
+    small = hybrid_context["refinement"]["celf_packet"]
+    assert small["mode"] == "deterministic_topk_fallback", small
+    assert small["fallback_reason"] == "below_candidate_threshold", small
+
+    def catalog_packet(limit: int) -> dict:
+        result = run_cmd([
+            str(fg_bin), "search", "--context", str(store), TENANT, repo_hex,
+            "--trusted-local", "--object-format", obj_fmt,
+            "--refine-mode", "hybrid", "--refine-budget-ms", "50", "--celf-token-budget", "128",
+            "ref=refs/heads/main", f"term_hex={catalog_hex}", f"context_max_files={limit}",
+            "context_selection=context-weighted-rrf-q16-v1",
+        ], allow_fail=limit == 31)
+        assert result.returncode == (3 if limit == 31 else 0), (result.returncode, result.stderr)
+        doc = parse_json_output(result.stdout, f"cli catalog {obj_fmt} limit={limit}")
+        assert doc["complete"] is (limit == 32)
+        assert (doc["candidate_files"], doc["returned_files"], doc["omitted_files"]) == (32, limit, 32 - limit)
+        assert doc["semantic_refinement"] is True, doc["refinement"]["fallback_reason"]
+        return doc["refinement"]["celf_packet"]
+
+    below = catalog_packet(31)
+    assert below["candidate_count"] == 31 and below["fallback_reason"] == "below_candidate_threshold", below
+    packet = catalog_packet(32)
+    assert packet["candidate_count"] == 32 and packet["mode"] == "knapsack_celf_density", packet
+    assert packet["fallback_reason"] is None and packet["token_budget"] == 128, packet
+    trace = packet["trace"]
+    paths = packet["selected_paths_hex"]
+    assert 1 < len(paths) < 32 and len(set(paths)) == len(paths), packet
+    assert [step["path_hex"] for step in trace] == paths, packet
+    assert 0 < sum(step["token_cost"] for step in trace) == packet["total_tokens"] <= 128, packet
+    assert packet["submodularity_checks"] > 0 and packet["submodularity_violations"] == 0, packet
+    score = 0
+    for i, step in enumerate(trace, 1):
+        gain, cost = step["marginal_gain_ppm"], step["token_cost"]
+        score += gain
+        assert step["step"] == i and step["cumulative_value_ppm"] == score, step
+        assert cost > 0 and step["gain_per_token_ppm"] == gain * 1_000_000 // cost, step
+    assert 0 < score == packet["achieved_ppm"] <= packet["upper_bound_ppm"], packet
+    assert packet["guarantee_ratio_ppm"] == score * 1_000_000 // packet["upper_bound_ppm"], packet
 
     prog_out = run_cmd([
         str(fg_bin), "search", "--progressive", str(store), TENANT, repo_hex,
@@ -311,7 +381,7 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         ],
         allow_fail=True,
     )
-    assert bad_flag.returncode != 0, "negative --refine-budget-ms must fail closed"
+    assert bad_flag.returncode == 2 and "refine budget must be an integer" in bad_flag.stderr, bad_flag.stderr
 
     # 2. CLI `fg related` (hybrid + fallback).
     related_hybrid = parse_json_output(
@@ -360,6 +430,7 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         stderr=subprocess.PIPE,
         text=True,
     )
+    servers.append(http_proc)
     try:
         port, route = wait_for_http_ready(http_proc)
         auth_a = {"Authorization": f"Bearer {HTTP_TOKEN_A}"}
@@ -381,6 +452,15 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         assert http_ctx["refinement"]["terminal_phase"] == "Refined", http_ctx
         assert http_ctx["refinement"]["celf_packet"]["submodularity_violations"] == 0, http_ctx
 
+        catalog_form = urlencode([
+            ("object_format", obj_fmt), ("ref", "refs/heads/main"), ("term_hex", catalog_hex),
+            ("context_selection", "context-weighted-rrf-q16-v1"), ("context_max_files", "32"),
+            ("refine_mode", "hybrid"), ("refine_budget_ms", "50"), ("celf_token_budget", "128"),
+        ])
+        status, body = http_post(port, f"{route}/api/v1/source/context-initial", catalog_form, auth_a)
+        assert status == 200, (status, body)
+        assert json.loads(body)["refinement"]["celf_packet"] == packet, "HTTP catalog packet differs from CLI"
+
         rel_form = urlencode([
             ("object_format", obj_fmt),
             ("ref", "refs/heads/main"),
@@ -394,10 +474,9 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         assert http_rel["semantic_refinement"] is True, http_rel
 
         # Unauthenticated & unauthorized Principal B must fail closed (401).
-        st_unauth, _ = http_post(port, f"{route}/api/v1/source/context-initial", ctx_form)
-        assert st_unauth == 401, f"expected 401 unauthenticated, got {st_unauth}"
-        st_other, _ = http_post(port, f"{route}/api/v1/source/context-initial", ctx_form, auth_b)
-        assert st_other == 401, f"expected 401 for Principal B without grant, got {st_other}"
+        context_route = f"{route}/api/v1/source/context-initial"
+        require_source_error(http_post(port, context_route, ctx_form), 401, "unauthorized")
+        require_source_error(http_post(port, context_route, ctx_form, auth_b), 401, "unauthorized")
 
         # Invalid negative budget must fail closed (400).
         bad_form = urlencode([
@@ -406,15 +485,20 @@ for idx, (obj_fmt, repo_hex) in enumerate(
             ("term_hex", term_hex),
             ("refine_budget_ms", "-5"),
         ])
-        st_bad, _ = http_post(port, f"{route}/api/v1/source/context-initial", bad_form, auth_a)
-        assert st_bad == 400, f"expected 400 for negative budget, got {st_bad}"
+        require_source_error(http_post(port, context_route, bad_form, auth_a), 400, "invalid_refine_budget_ms")
     finally:
         stop_file.write_text("stop\n", encoding="utf-8")
         try:
-            http_proc.wait(timeout=10)
+            _, server_err = http_proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             http_proc.terminate()
-            http_proc.wait(timeout=5)
+            try:
+                http_proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                http_proc.kill()
+                http_proc.communicate()
+            raise
+        assert http_proc.returncode == 0, (http_proc.returncode, server_err)
 
     # 4. Live MCP stdio (`fg mcp`: frankengit_source_initial, frankengit_source_context, frankengit_source_related).
     mcp_payload = "\n".join([
@@ -482,6 +566,23 @@ for idx, (obj_fmt, repo_hex) in enumerate(
                 },
             },
         }),
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "frankengit_source_context",
+                "arguments": {
+                    "reference": "refs/heads/main",
+                    "terms_hex": [catalog_hex],
+                    "context_selection": "context-weighted-rrf-q16-v1",
+                    "context_max_files": 32,
+                    "refine_mode": "hybrid",
+                    "refine_budget_ms": 50,
+                    "celf_token_budget": 128,
+                },
+            },
+        }),
     ]) + "\n"
 
     mcp_res = run_cmd(
@@ -510,6 +611,8 @@ for idx, (obj_fmt, repo_hex) in enumerate(
 
     mcp_bad = mcp_msgs[5]
     assert mcp_bad.get("error") or mcp_bad.get("result", {}).get("isError"), mcp_bad
+    mcp_catalog = json.loads(mcp_msgs[6]["result"]["content"][0]["text"])
+    assert mcp_catalog["refinement"]["celf_packet"] == packet, "MCP catalog packet differs from CLI"
 
     formats_summary[obj_fmt] = {
         "cli_hybrid_initial_ok": True,
@@ -526,6 +629,9 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         "generation_vector_digest": hybrid_context["refinement"]["generation_vector_digest"],
         "celf_certificate_digest": hybrid_context["refinement"]["celf_packet"]["certificate_digest"],
         "rank_changes_count": len(hybrid_context["refinement"]["rank_changes"]),
+        "catalog_mode": packet["mode"],
+        "catalog_tokens": packet["total_tokens"],
+        "catalog_items": len(paths),
     }
     receipts.append({
         "schema": "frankengit.graph_refinement_live_receipt.v1",
@@ -536,6 +642,10 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         "cli_celf_digest": hybrid_context["refinement"]["celf_packet"]["certificate_digest"],
         "http_celf_digest": http_ctx["refinement"]["celf_packet"]["certificate_digest"],
         "mcp_celf_digest": mcp_ctx["refinement"]["celf_packet"]["certificate_digest"],
+        "catalog_celf_digest": packet["certificate_digest"],
+        "catalog_total_tokens": packet["total_tokens"],
+        "catalog_upper_bound_ppm": packet["upper_bound_ppm"],
+        "catalog_achieved_ppm": score,
     })
     assert (
         hybrid_context["refinement"]["generation_vector_digest"]
@@ -554,7 +664,7 @@ summary = {
     "status": "pass",
     "fg_sha256": hashlib.sha256(fg_bin.read_bytes()).hexdigest(),
     "formats": formats_summary,
-    "orphans": [],
+    "orphans": [server.pid for server in servers if server.poll() is None],
 }
 ndjson_path.write_text(
     "".join(json.dumps(r, sort_keys=True) + "\n" for r in receipts),
@@ -584,6 +694,8 @@ assert s["status"] == "pass", s
 assert s["orphans"] == [], s
 for fmt in ("sha1", "sha256"):
     row = s["formats"][fmt]
+    assert row["catalog_mode"] == "knapsack_celf_density", row
+    assert 0 < row["catalog_tokens"] <= 128 and 1 < row["catalog_items"] < 32, row
     assert row["cli_hybrid_initial_ok"] is True, row
     assert row["cli_hybrid_context_ok"] is True, row
     assert row["cli_progressive_ok"] is True, row
