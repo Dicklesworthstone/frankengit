@@ -644,6 +644,13 @@ fn review_only_events_do_not_skew_incremental_reconciliation_or_survive_a_legacy
         .block_on(node.sync_forge_read_model_in(&node.request_context()))
         .unwrap();
     assert_eq!(initial.watermark.events_applied, 0);
+    let queued_basis = node
+        .runtime()
+        .block_on(node.materialize_admission())
+        .unwrap()
+        .basis()
+        .clone();
+    assert_eq!(queued_basis.id(), initial.watermark.authority_head);
     let server = Server::start(node, &path, 2, true, false);
     open(&server.client, &candidate);
     accepted(&send(
@@ -674,6 +681,20 @@ fn review_only_events_do_not_skew_incremental_reconciliation_or_survive_a_legacy
         "only the open PR belongs to this model"
     );
 
+    // The first reader chose its head before waiting for the file. A
+    // second reader already installed the successor while it was queued.
+    assert!(matches!(
+        node.runtime()
+            .block_on(node.sync_forge_read_model_at_in(&node.request_context(), &queued_basis)),
+        Err(fgit_projection::forge_read_model::ForgeReadModelError::WatermarkMismatch)
+    ));
+    let retained = sync();
+    assert_eq!(retained.mode, ForgeReadModelSyncMode::UpToDate);
+    assert_eq!(
+        retained.reconciliation_sha256,
+        incremental.reconciliation_sha256
+    );
+
     // Plant a disposable generation-1 image with the old inflated count and
     // no rows. Keeping the same head must not let it satisfy a current read.
     let mut legacy = incremental.watermark;
@@ -700,6 +721,25 @@ fn review_only_events_do_not_skew_incremental_reconciliation_or_survive_a_legacy
     let warm = sync();
     assert_eq!(warm.mode, ForgeReadModelSyncMode::UpToDate);
     assert_eq!(warm.reconciliation_sha256, rebuilt.reconciliation_sha256);
+
+    // A corrupt generation in a derived file cannot block a real current
+    // sync. Recheck authority before deciding that the request is stale.
+    let mut inflated = warm.watermark;
+    inflated.authority_generation = inflated.authority_generation.next().unwrap();
+    node.runtime().block_on(async {
+        let store = ForgeReadModelStore::open(&cx, &node.forge_read_model_path())
+            .await
+            .unwrap();
+        store
+            .rebuild_from_state(&cx, &inflated, &ForgeReadModelState::new())
+            .await
+            .unwrap();
+        store.close(&cx).await.unwrap();
+    });
+    let corrected = sync();
+    assert_eq!(corrected.mode, ForgeReadModelSyncMode::FullRebuild);
+    assert_eq!(corrected.watermark, warm.watermark);
+    assert_eq!(corrected.reconciliation_sha256, warm.reconciliation_sha256);
 }
 
 #[test]

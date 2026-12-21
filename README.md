@@ -731,6 +731,12 @@ shared storage root because they do not take these locks. A busy file leaves
 the existing image alone. An issue or PR list can still replay its selected
 canonical history. Explicit synchronization reports the failure for retry.
 
+A reader can also wait behind a writer that installs a newer generation.
+If the stored generation is ahead of the requested one, the node checks
+authority again. A now-historical list uses its pinned history and leaves
+the newer file alone. If the request still names the current head, a bad
+generation counter in the disposable database cannot block a rebuild.
+
 If the main file is missing, the writer clears orphaned data sidecars before
 opening a fresh database. If the SQLite header is torn, recovery keeps the
 original file identity, truncates it and reconstructs the rows from canonical

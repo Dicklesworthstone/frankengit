@@ -142,6 +142,8 @@ impl OneNode {
 
     /// Synchronizes `<storage_root>/projections/forge_read_model.fsqlite` to
     /// one exact caller-authenticated [`PublicationBasis`].
+    /// Returns [`ForgeReadModelError::WatermarkMismatch`] if a newer snapshot
+    /// is already installed and the selected basis is no longer current.
     pub async fn sync_forge_read_model_at_in(
         &self,
         request: &NodeRequestContext,
@@ -363,6 +365,21 @@ impl OneNode {
                 batches_applied: 0,
                 events_applied_in_sync: 0,
             });
+        }
+
+        // A head selected before waiting for the lease can become historical
+        // while another request advances this file. Recheck authority only
+        // on apparent regression. A damaged high marker cannot veto repair.
+        if existing_wm.is_some_and(|wm| {
+            wm.repository_id == self.repository_id && wm.authority_generation > body.generation
+        }) {
+            let current = self
+                .projection_basis_in(request)
+                .await
+                .map_err(|error| ForgeReadModelError::CorruptStore(error.to_string()))?;
+            if current.id() != selected.id() {
+                return Err(ForgeReadModelError::WatermarkMismatch);
+            }
         }
 
         // Fast Path 1: Monotonic incremental delta catch-up (`O(delta)`).
