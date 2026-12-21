@@ -1331,3 +1331,27 @@ HTTP clone. The size gate failed on both valid JSONL inputs. Keep the
 linear default and rerun both byte streams with a revision-bound executable
 before reconsidering it. The experiment does not isolate the effect of
 ordering from the effect of compression.
+
+### NEG-062 — More cache hits alone did not establish lower tail latency
+
+The [mixed clone and source read benchmark](../scripts/e2e/suites/benchmark/s3_fifo_cache_e2e.sh)
+used a 256 KiB decoded-object budget on a disposable listener for each policy.
+In run `20261221T075043Z-2-3b51edf7`, both S3-FIFO trials on the SHA-1 fixture
+recorded 257,910 hits per million lookups, versus 234,675 for LRU. Yet the
+first S3-FIFO trial had a source API p99 of 51,582 µs, the repeat measured
+66,237 µs, and LRU measured 36,497 µs. The SHA-256 repeat also missed the
+LRU API p99, at 56,533 µs versus 41,101 µs.
+
+Each trial contains 64 timed API reads and ten hot clones. The nearest-rank
+clone p95 and p99 both select the slowest clone. The driver checks the
+observed cache policy, recalculates the percentiles from the raw samples and
+keeps latency failures even when all clone and API checksums match.
+The final resident-byte count is a shutdown snapshot. It cannot establish
+peak residency during the scan.
+
+The three harness files matched `2557795f7abd419bed5779cee8365e55a89f7235`.
+The prebuilt executable was the same one used for NEG-061. The SHA-256 of
+`s3_fifo_report.json` was `b2512560018c0c41dd9fce761689b33d9c6397975c195c92dad4a9eb0f60a0da`.
+These samples leave the latency target open. Revisit with longer interleaved
+trials on a known build and host load before drawing a general conclusion
+about either policy.
