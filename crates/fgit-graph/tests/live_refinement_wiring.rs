@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 use fgit_crypto::{IdentityDomain, internal_object_id, sha256_digest};
 use fgit_graph::refinement::{
     AllowAllAuthorizer, CandidateAuthorizer, CelfContextCandidate, CelfContextConfig,
-    CelfFallbackReason, CelfSelectionMode, InitialCandidate, KNAPSACK_CELF_THEORY_FLOOR_PPM,
-    PureRustSemanticReranker, REFINEMENT_ARITHMETIC_PROFILE, RefinementBudget, RefinementIdentity,
-    RefinementOptions, RefinementPipeline, RefinementProfileId, RefinementRequest,
-    RefinementTerminal, SearchGenerationVector, SemanticModelPolicy, SemanticRerankerSpec,
-    TenantAuthorizationScope, UNIFORM_CELF_THEORY_FLOOR_PPM, build_local_candidate_graph_input,
-    build_local_sparse_reranker, build_local_statistical_evidence, concave_log_ppm,
-    evaluate_coverage_objective, extract_celf_unit_relevances, extract_local_ngram_features,
-    select_celf_context_packet,
+    CelfFallbackReason, CelfSelectionMode, CelfSelectionRefusal, InitialCandidate,
+    KNAPSACK_CELF_THEORY_FLOOR_PPM, PureRustSemanticReranker, REFINEMENT_ARITHMETIC_PROFILE,
+    RefinementBudget, RefinementIdentity, RefinementOptions, RefinementPipeline,
+    RefinementProfileId, RefinementRequest, RefinementTerminal, SearchGenerationVector,
+    SemanticModelPolicy, SemanticRerankerSpec, TenantAuthorizationScope,
+    UNIFORM_CELF_THEORY_FLOOR_PPM, build_local_candidate_graph_input, build_local_sparse_reranker,
+    build_local_statistical_evidence, concave_log_ppm, evaluate_coverage_objective,
+    extract_celf_unit_relevances, extract_local_ngram_features, select_celf_context_packet,
 };
 use fgit_graph::{GraphGenerationId, GraphNodeId};
 use fgit_statistics::fallback::{PolicyGate, PolicySelection};
@@ -86,6 +86,154 @@ fn concave_log_ppm_is_strictly_monotone_and_exact_diminishing_returns() {
         prev = now;
         prev_delta = unit_delta;
     }
+}
+
+fn distinct_unit(id: u8, cost: u64, relevance: u64) -> CelfContextCandidate {
+    CelfContextCandidate {
+        candidate_id: vec![id],
+        token_cost: cost,
+        base_rank_score_q16: 1,
+        unit_relevances: BTreeMap::from([(u32::from(id), relevance)]),
+    }
+}
+
+#[test]
+fn celf_never_spends_past_the_largest_budget_and_refuses_ambiguous_ids() {
+    let first = distinct_unit(1, u64::MAX, 1);
+    let second = distinct_unit(2, 1, 1);
+    for budget_ms in [0, 50] {
+        let cfg = CelfContextConfig {
+            token_budget: u64::MAX,
+            min_celf_candidates: 1,
+            budget_ms,
+            ..CelfContextConfig::default()
+        };
+        let packet = select_celf_context_packet(&[first.clone(), second.clone()], &cfg).unwrap();
+        assert_eq!(packet.selected_ids.len(), 1);
+        assert_eq!(
+            packet.total_tokens,
+            if budget_ms == 0 { u64::MAX } else { 1 }
+        );
+        let repeated = select_celf_context_packet(&[first.clone(), first.clone()], &cfg).unwrap();
+        assert_eq!(repeated.candidate_count, 1);
+        for conflicting in [distinct_unit(1, 1, 1), distinct_unit(1, u64::MAX, 2)] {
+            let mut pair = [first.clone(), conflicting];
+            let refusal = select_celf_context_packet(&pair, &cfg).unwrap_err();
+            assert!(matches!(
+                refusal,
+                CelfSelectionRefusal::InvalidCandidate { .. }
+            ));
+            pair.reverse();
+            assert_eq!(select_celf_context_packet(&pair, &cfg), Err(refusal));
+        }
+    }
+}
+
+#[test]
+fn rounded_density_ties_cannot_understate_the_optimum() {
+    // All displayed densities round down to zero. The two cheaper items
+    // together cover four units of relevance, versus three for item 1.
+    let scale = 4_000_000_000_u64;
+    let mut candidates = [
+        distinct_unit(1, 2 * scale, 3),
+        distinct_unit(2, scale, 2),
+        distinct_unit(3, scale, 2),
+    ];
+    for budget_ms in [0, 50] {
+        for max_items in 1..=3 {
+            for token_budget in [scale, 2 * scale - 1, 2 * scale, 3 * scale, 4 * scale] {
+                let cfg = CelfContextConfig {
+                    token_budget,
+                    max_items,
+                    min_celf_candidates: 1,
+                    budget_ms,
+                    ..CelfContextConfig::default()
+                };
+                let mut optimum = 0;
+                for mask in 0..8_u8 {
+                    let mut cost = 0;
+                    let mut value = 0;
+                    for (index, candidate) in candidates.iter().enumerate() {
+                        if mask & (1 << index) != 0 {
+                            cost += candidate.token_cost;
+                            value += evaluate_coverage_objective(
+                                &candidate.unit_relevances,
+                                &cfg.unit_weights,
+                            );
+                        }
+                    }
+                    if cost <= token_budget && mask.count_ones() as usize <= max_items {
+                        optimum = optimum.max(value);
+                    }
+                }
+                let packet = select_celf_context_packet(&candidates, &cfg).unwrap();
+                assert!(packet.achieved_ppm <= optimum && optimum <= packet.upper_bound_ppm);
+                if budget_ms > 0 && max_items >= 2 && token_budget == 2 * scale {
+                    assert_eq!(packet.selected_ids, [vec![2], vec![3]]);
+                    assert_eq!(packet.achieved_ppm, optimum);
+                }
+                candidates.reverse();
+                assert_eq!(
+                    select_celf_context_packet(&candidates, &cfg).unwrap(),
+                    packet
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn celf_fractional_bound_and_receipt_survive_wide_intermediate_products() {
+    let cost = 1_u64 << 63;
+    let weight = 1_u64 << 62;
+    let relevance = 1_u64 << 60;
+    let items = [
+        distinct_unit(1, cost, relevance),
+        distinct_unit(2, cost, relevance),
+    ];
+    let cfg = CelfContextConfig {
+        token_budget: u64::MAX,
+        min_celf_candidates: 1,
+        unit_weights: BTreeMap::from([(1, weight), (2, weight)]),
+        ..CelfContextConfig::default()
+    };
+    let packet = select_celf_context_packet(&items, &cfg).unwrap();
+    let gain = concave_log_ppm(relevance) * u128::from(weight);
+    assert_eq!(packet.total_tokens, cost);
+    assert_eq!(packet.achieved_ppm, gain);
+    // The fractional relaxation can take all but 1/cost of the second item.
+    assert_eq!(packet.upper_bound_ppm, 2 * gain - gain / u128::from(cost));
+    assert_eq!(packet.guarantee_ratio_ppm, 500_000);
+    assert_eq!(
+        packet.trace[0].gain_per_token_ppm,
+        concave_log_ppm(relevance) * 500_000
+    );
+}
+
+#[test]
+fn celf_refuses_unrepresentable_objectives_and_trace_densities() {
+    let cfg = CelfContextConfig {
+        token_budget: 1,
+        min_celf_candidates: 1,
+        unit_weights: BTreeMap::from([(1, u64::MAX)]),
+        ..CelfContextConfig::default()
+    };
+    for relevance in [u64::MAX, 1_u64 << 60] {
+        let item = distinct_unit(1, 1, relevance);
+        assert!(matches!(
+            select_celf_context_packet(&[item], &cfg),
+            Err(CelfSelectionRefusal::InvalidCandidate { .. })
+        ));
+    }
+    let mut overlap = distinct_unit(2, 1, 1);
+    overlap.unit_relevances = BTreeMap::from([(1, 1)]);
+    assert!(matches!(
+        select_celf_context_packet(
+            &[distinct_unit(1, 1, u64::MAX), overlap],
+            &CelfContextConfig::default(),
+        ),
+        Err(CelfSelectionRefusal::InvalidCandidate { .. })
+    ));
 }
 
 #[test]

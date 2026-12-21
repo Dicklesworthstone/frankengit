@@ -10,9 +10,10 @@
 //! `|S| <= max_items`, via Leskovec's Lazy Accelerated Cost-Effective Greedy
 //! (best of density-greedy and best feasible singleton):
 //!
-//! - Guaranteed `>= (1 - 1/sqrt(e)) ~= 393_469 ppm` under variable token-cost
-//!   knapsack constraints;
-//! - Guaranteed `>= (1 - 1/e) ~= 632_120 ppm` under uniform-cost cardinality;
+//! - The variable-cost knapsack floor applies when the item cap cannot bind.
+//!   With both constraints active the receipt reports its instance-specific
+//!   lower bound from the fractional and cardinality relaxations.
+//! - Uniform-cost selection has the cardinality floor of `632_120 ppm`.
 //! - **Zero floating point (`f32`/`f64`):** `concave_log_ppm` is a piecewise-
 //!   linear integer spline with strictly decreasing positive integer slopes,
 //!   giving an exact, rounding-error-free concave function over all `u64` and
@@ -211,7 +212,7 @@ pub struct SubmodularityCheckEntry {
 pub enum CelfSelectionRefusal {
     /// `token_budget` or `max_items` was zero or exceeded hard safety bounds.
     InvalidBudget { detail: &'static str },
-    /// Candidate list exceeded `HARD_MAX_CELF_CANDIDATES` or contained a zero token cost.
+    /// Invalid identity, conflicting candidate data, or an unrepresentable cost or score.
     InvalidCandidate { detail: &'static str },
     /// Canonical digest encoding failed.
     Codec(CodecRefusal),
@@ -294,13 +295,58 @@ fn add_candidate_coverage(coverage: &mut BTreeMap<u32, u64>, cand: &CelfContextC
     }
 }
 
-fn density_ppm(gain: u128, token_cost: u64) -> u128 {
-    gain.saturating_mul(CELF_PPM) / u128::from(token_cost.max(1))
+/// Monotonicity lets us check the score domain once before ranking. The
+/// objective on the entire pool bounds every selected subset and marginal.
+fn validate_score_range(
+    candidates: &[CelfContextCandidate],
+    weights: &BTreeMap<u32, u64>,
+) -> Result<(), CelfSelectionRefusal> {
+    let mut coverage = BTreeMap::new();
+    for candidate in candidates {
+        for (&unit, &relevance) in &candidate.unit_relevances {
+            let total = coverage.entry(unit).or_insert(0_u64);
+            *total =
+                total
+                    .checked_add(relevance)
+                    .ok_or(CelfSelectionRefusal::InvalidCandidate {
+                        detail: "candidate pool exceeds the unit coverage range",
+                    })?;
+        }
+    }
+    coverage
+        .into_iter()
+        .try_fold(0_u128, |sum, (unit, total)| {
+            let w = u128::from(weights.get(&unit).copied().unwrap_or(1).max(1));
+            sum.checked_add(w.checked_mul(concave_log_ppm(total))?)
+        })
+        .ok_or(CelfSelectionRefusal::InvalidCandidate {
+            detail: "candidate pool exceeds the objective range",
+        })?;
+    Ok(())
+}
+
+/// Compare exact ratios. After division the cross products of remainders
+/// and positive u64 costs always fit in u128, even for very large scores.
+fn compare_density(a: u128, a_cost: u64, b: u128, b_cost: u64) -> Ordering {
+    let (x, y) = (u128::from(a_cost), u128::from(b_cost));
+    (a / x)
+        .cmp(&(b / y))
+        .then_with(|| ((a % x) * y).cmp(&((b % y) * x)))
+}
+
+fn density_ppm(gain: u128, token_cost: u64) -> Result<u128, CelfSelectionRefusal> {
+    let cost = u128::from(token_cost);
+    (gain / cost)
+        .checked_mul(CELF_PPM)
+        .and_then(|whole| whole.checked_add((gain % cost) * CELF_PPM / cost))
+        .ok_or(CelfSelectionRefusal::InvalidCandidate {
+            detail: "gain per token exceeds the receipt range",
+        })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CelfHeapEntry {
-    density: u128,
+    token_cost: u64,
     gain: u128,
     idx: usize,
     candidate_id: Vec<u8>,
@@ -309,12 +355,13 @@ struct CelfHeapEntry {
 
 impl Ord for CelfHeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.density
-            .cmp(&other.density)
+        compare_density(self.gain, self.token_cost, other.gain, other.token_cost)
             .then_with(|| self.gain.cmp(&other.gain))
             // Smaller candidate_id wins ties deterministically (BinaryHeap is a max-heap).
             .then_with(|| other.candidate_id.cmp(&self.candidate_id))
             .then_with(|| other.idx.cmp(&self.idx))
+            .then_with(|| self.token_cost.cmp(&other.token_cost))
+            .then_with(|| self.evaluated_round.cmp(&other.evaluated_round))
     }
 }
 
@@ -353,14 +400,11 @@ fn compute_online_upper_bound_ppm(
 
     // Bound 2: fractional knapsack relaxation over full token budget `B`
     // (ceiling division guarantees the integer bound never underestimates).
-    let mut by_density: Vec<(u128, u128, u64)> = remaining_gains
-        .iter()
-        .map(|&(g, c)| (density_ppm(g, c), g, c.max(1)))
-        .collect();
-    by_density.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut by_density = remaining_gains.to_vec();
+    by_density.sort_unstable_by(|&(a, x), &(b, y)| compare_density(b, y, a, x));
     let mut rem_tokens = token_budget;
     let mut knap_add: u128 = 0;
-    for (_, gain, cost) in by_density {
+    for (gain, cost) in by_density {
         if rem_tokens == 0 {
             break;
         }
@@ -368,9 +412,10 @@ fn compute_online_upper_bound_ppm(
             knap_add = knap_add.saturating_add(gain);
             rem_tokens -= cost;
         } else {
-            let frac = gain
-                .saturating_mul(u128::from(rem_tokens))
-                .div_ceil(u128::from(cost));
+            // The fractional contribution is at most gain. Splitting before
+            // multiplication preserves its ceiling even when gain * rem overflows.
+            let (rem, cost) = (u128::from(rem_tokens), u128::from(cost));
+            let frac = (gain / cost) * rem + ((gain % cost) * rem).div_ceil(cost);
             knap_add = knap_add.saturating_add(frac);
             rem_tokens = 0;
         }
@@ -385,7 +430,9 @@ fn compute_online_upper_bound_ppm(
 ///
 /// # Errors
 ///
-/// Returns [`CelfSelectionRefusal`] if budgets or candidates violate bounds.
+/// Returns [`CelfSelectionRefusal`] for invalid budgets, conflicting costs or
+/// relevances for one identity, or a pool whose combined coverage, objective
+/// or selected trace density cannot be represented exactly.
 pub fn select_celf_context_packet(
     raw_candidates: &[CelfContextCandidate],
     config: &CelfContextConfig,
@@ -420,17 +467,22 @@ pub fn select_celf_context_packet(
                 detail: "token_cost must be positive",
             });
         }
-        canonical
-            .entry(cand.candidate_id.clone())
-            .and_modify(|existing| {
-                if cand.base_rank_score_q16 > existing.base_rank_score_q16 {
-                    *existing = cand.clone();
-                }
-            })
-            .or_insert_with(|| cand.clone());
+        let Some(existing) = canonical.get_mut(&cand.candidate_id) else {
+            canonical.insert(cand.candidate_id.clone(), cand.clone());
+            continue;
+        };
+        if existing.token_cost != cand.token_cost
+            || existing.unit_relevances != cand.unit_relevances
+        {
+            return Err(CelfSelectionRefusal::InvalidCandidate {
+                detail: "same candidate_id has conflicting cost or unit relevances",
+            });
+        }
+        existing.base_rank_score_q16 = existing.base_rank_score_q16.max(cand.base_rank_score_q16);
     }
     let candidates: Vec<CelfContextCandidate> = canonical.into_values().collect();
     let candidate_count = candidates.len();
+    validate_score_range(&candidates, &config.unit_weights)?;
 
     // Check deterministic fallback triggers first (`budget_ms == 0` or `|V| < min`).
     let fallback_reason = if config.budget_ms == 0 {
@@ -463,8 +515,8 @@ pub fn select_celf_context_packet(
             if selected_ids.len() >= config.max_items {
                 break;
             }
-            if total_tokens.saturating_add(cand.token_cost) <= config.token_budget {
-                total_tokens = total_tokens.saturating_add(cand.token_cost);
+            if cand.token_cost <= config.token_budget - total_tokens {
+                total_tokens += cand.token_cost;
                 add_candidate_coverage(&mut coverage, cand);
                 selected_ids.push(cand.candidate_id.clone());
             }
@@ -536,7 +588,7 @@ pub fn select_celf_context_packet(
                 best_singleton = Some((idx, g));
             }
             heap.push(CelfHeapEntry {
-                density: density_ppm(g, cand.token_cost),
+                token_cost: cand.token_cost,
                 gain: g,
                 idx,
                 candidate_id: cand.candidate_id.clone(),
@@ -568,19 +620,16 @@ pub fn select_celf_context_packet(
                 continue;
             }
             let cand = &candidates[top.idx];
-            if total_tokens.saturating_add(cand.token_cost) > config.token_budget {
+            if cand.token_cost > config.token_budget - total_tokens {
                 continue;
             }
             if top.evaluated_round == round {
                 break Some(top);
             }
-            let fresh_gain = marginal_gain_ppm(&coverage, cand, &config.unit_weights);
-            let fresh_density = density_ppm(fresh_gain, cand.token_cost);
-            top.gain = fresh_gain;
-            top.density = fresh_density;
+            top.gain = marginal_gain_ppm(&coverage, cand, &config.unit_weights);
             top.evaluated_round = round;
             reevals = reevals.saturating_add(1);
-            // If fresh density is still >= next item in heap, commit immediately without re-heapifying.
+            // Compare exact ratios and resolve ties by gain and identity.
             let beats_next = heap.peek().is_none_or(|next| top >= *next);
             if beats_next {
                 break Some(top);
@@ -592,9 +641,9 @@ pub fn select_celf_context_packet(
             break;
         };
         let cand = &candidates[chosen.idx];
-        total_tokens = total_tokens.saturating_add(cand.token_cost);
+        total_tokens += cand.token_cost;
         add_candidate_coverage(&mut coverage, cand);
-        current_value = current_value.saturating_add(chosen.gain);
+        current_value += chosen.gain;
         selected_mask[chosen.idx] = true;
         selected_indices.push(chosen.idx);
         round += 1;
@@ -604,7 +653,7 @@ pub fn select_celf_context_packet(
             candidate_id: cand.candidate_id.clone(),
             token_cost: cand.token_cost,
             marginal_gain_ppm: chosen.gain,
-            gain_per_token_ppm: chosen.density,
+            gain_per_token_ppm: density_ppm(chosen.gain, cand.token_cost)?,
             cumulative_value_ppm: current_value,
             lazy_reevaluations: reevals,
         });
@@ -719,8 +768,21 @@ fn compute_ratio_ppm(achieved: u128, upper_bound: u128) -> u64 {
     if upper_bound == 0 {
         return 1_000_000;
     }
-    let ratio = achieved.saturating_mul(CELF_PPM) / upper_bound;
-    u64::try_from(ratio.min(CELF_PPM)).unwrap_or(1_000_000)
+    if let Some(product) = achieved.checked_mul(CELF_PPM) {
+        return u64::try_from(product / upper_bound).unwrap_or(1_000_000);
+    }
+    // Find the largest ppm value p for which achieved / p >= upper / 1e6.
+    // This uses at most 20 exact comparisons, with no wide product.
+    let (mut low, mut high) = (0_u64, 1_000_000_u64);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if compare_density(achieved, mid, upper_bound, 1_000_000).is_lt() {
+            high = mid - 1;
+        } else {
+            low = mid;
+        }
+    }
+    low
 }
 
 struct CelfDigestInputs<'a> {
