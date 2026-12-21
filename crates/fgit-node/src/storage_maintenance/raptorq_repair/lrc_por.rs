@@ -7,7 +7,7 @@
 //!   OS filesystem devices (`st_dev`) across all `k + l + g` domains (failing
 //!   closed unless `allow_logical_domain_test_only` is explicitly requested,
 //!   which records `non_claim = Some("logical_domain_test_only")`).
-//! - Single-shard domain heal reads **only `k / l` local-group peer shards**
+//! - Single data or XOR parity loss reads **only `k / l` local-group peer shards**
 //!   (`4` of `8` under `(8, 2, 2)`, cutting repair I/O by 50%) via
 //!   [`fgit_raptorq::reconstruct_single_shard_local`].
 //! - Simultaneous 2-shard same-group failures and 3-shard cross-group failures
@@ -18,16 +18,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_crypto::{DigestHasher, Sha256Hasher, sha256_digest};
 use fgit_object_fabric::fabric::StoreRefusal;
 use fgit_raptorq::{
-    CHUNK_BLOCK_BYTES, LRC_DURABLE_CLASS, LrcChunkedManifest, LrcGeometry, LrcShardRole,
-    RaptorRefusal, encode_chunk_lrc, encode_object_lrc, reconstruct_chunk_lrc,
-    reconstruct_object_lrc, reconstruct_single_shard_local,
+    CHUNK_BLOCK_BYTES, LRC_DURABLE_CLASS, LrcChunkDescriptor, LrcChunkedManifest, LrcGeometry,
+    MAX_LRC_MANIFEST_BYTES, MAX_LRC_SHARD_BYTES, RaptorRefusal, encode_chunk_lrc,
+    encode_object_lrc, reconstruct_chunk_lrc, reconstruct_object_lrc,
+    reconstruct_single_shard_local,
 };
 use fgit_repair::{
     DEFAULT_POR_CHALLENGES, PoRChallenge, PoRNonceGuard, PoRRefusal, respond_por_challenge,
@@ -168,8 +169,7 @@ pub struct LrcRepairReport {
     pub global_raptorq_decodes: usize,
     pub repair_shards_read: usize,
     pub repair_bytes_read: u64,
-    /// Equivalent bytes a global `k`-shard reader would have had to read for the
-    /// same repaired chunks (demonstrating the exact 50% bandwidth cut).
+    /// Wire bytes of the first `k` data shards, once per reconstructed chunk.
     pub global_equivalent_bytes: u64,
     /// Measured bandwidth reduction vs global `k`-shard read, in per-mille (`500` = 50.0%).
     pub bandwidth_reduction_per_mille: u64,
@@ -289,6 +289,7 @@ fn validate_lrc_domain_stores(
     allow_logical_domain_test_only: bool,
     create_dirs: bool,
 ) -> Result<ValidatedLrcDomains, StorageMaintenanceRefusal> {
+    LrcGeometry::new(geometry.k, geometry.l, geometry.g)?;
     let expected = usize::from(geometry.total_shards());
     if domain_stores.len() != expected {
         return Err(StorageMaintenanceRefusal::InvalidQuery(
@@ -385,7 +386,6 @@ fn write_lrc_file_atomic_cancellable(
     ensure_live(request, caller_live)?;
     let seq = LRC_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pending = dir.join(format!(".lrc.{}.{seq}.pending", std::process::id()));
-    let mut guard = PendingLrcFileGuard::armed(pending.clone());
 
     let mut open = OpenOptions::new();
     open.write(true).create_new(true);
@@ -400,6 +400,8 @@ fn write_lrc_file_atomic_cancellable(
             operation: "create_lrc_pending",
             detail: error.to_string(),
         })?;
+    // Only a successful exclusive create gives us a file to clean up.
+    let mut guard = PendingLrcFileGuard::armed(pending.clone());
     for chunk in bytes.chunks(256 * 1024) {
         ensure_live(request, caller_live)?;
         file.write_all(chunk)
@@ -465,6 +467,22 @@ fn manifest_replica_indices(geometry: LrcGeometry) -> Vec<usize> {
     picks.into_iter().collect()
 }
 
+fn read_lrc_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // A file can grow between the size check and the read.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 fn load_verified_lrc_manifest(
     domain_roots: &[PathBuf],
     oid: GitOid,
@@ -472,10 +490,20 @@ fn load_verified_lrc_manifest(
     let mut saw_corrupt = false;
     for root in domain_roots {
         let mp = lrc_manifest_path(root, oid);
-        match fs::read(&mp) {
+        match read_lrc_file(&mp, MAX_LRC_MANIFEST_BYTES) {
             Ok(bytes) => match LrcChunkedManifest::decode_verified(&bytes) {
-                Ok(manifest) => return Ok(manifest),
-                Err(_) => saw_corrupt = true,
+                Ok(manifest)
+                    if manifest.chunks.iter().all(|chunk| {
+                        chunk.systematic_shard_payload_bytes as usize <= MAX_LRC_SHARD_BYTES
+                            && chunk
+                                .shard_byte_lens
+                                .iter()
+                                .all(|&len| (1..=MAX_LRC_SHARD_BYTES).contains(&(len as usize)))
+                    }) =>
+                {
+                    return Ok(manifest);
+                }
+                _ => saw_corrupt = true,
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => saw_corrupt = true,
@@ -489,6 +517,187 @@ fn load_verified_lrc_manifest(
         Err(StorageMaintenanceRefusal::Fabric(Box::new(
             StoreRefusal::ObjectAbsent,
         )))
+    }
+}
+
+/// One repair attempt owns the read set through local and global decoding.
+/// A peer rejected during XOR belongs in the write set even if its file
+/// length matched the manifest. Never reopen it as a fresh global input.
+struct LrcChunkRepair<'a> {
+    chunk: &'a LrcChunkDescriptor,
+    missing: Vec<u16>,
+    survivors: Vec<(u16, Vec<u8>)>,
+    staged: Vec<(u16, Vec<u8>)>,
+    reads: usize,
+    bytes: u64,
+}
+
+impl<'a> LrcChunkRepair<'a> {
+    fn new(chunk: &'a LrcChunkDescriptor, missing: Vec<u16>) -> Self {
+        Self {
+            chunk,
+            missing,
+            survivors: Vec::new(),
+            staged: Vec::new(),
+            reads: 0,
+            bytes: 0,
+        }
+    }
+
+    fn global_bytes(&self, k: u16) -> u64 {
+        self.chunk.shard_byte_lens[..usize::from(k)]
+            .iter()
+            .map(|&n| u64::from(n))
+            .sum()
+    }
+
+    fn gather(
+        &mut self,
+        roots: &[PathBuf],
+        oid: GitOid,
+        domain: u16,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        if self.missing.contains(&domain) || self.survivors.iter().any(|(d, _)| *d == domain) {
+            return Ok(());
+        }
+        let index = usize::from(domain);
+        let path = lrc_shard_path(&roots[index], oid, self.chunk.chunk_index, domain);
+        let expected = self.chunk.shard_byte_lens[index] as usize;
+        match read_lrc_file(&path, expected) {
+            Ok(bytes) => {
+                self.reads += 1;
+                self.bytes += bytes.len() as u64;
+                if bytes.len() == expected
+                    && sha256_digest(&bytes) == self.chunk.shard_digests[index]
+                {
+                    self.survivors.push((domain, bytes));
+                    return Ok(());
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) => {}
+            Err(err) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "read_lrc_shard",
+                    detail: err.to_string(),
+                });
+            }
+        }
+        self.missing.push(domain);
+        Ok(())
+    }
+
+    fn try_local(
+        &mut self,
+        roots: &[PathBuf],
+        manifest: &LrcChunkedManifest,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, StorageMaintenanceRefusal> {
+        for i in 0..self.missing.len() {
+            let domain = self.missing[i];
+            let Some(peers) = manifest.geometry.local_group_peers(domain) else {
+                return Ok(false);
+            };
+            if peers.iter().any(|d| self.missing.contains(d)) {
+                return Ok(false);
+            }
+            for &peer in &peers {
+                self.gather(roots, manifest.native_oid, peer, live)?;
+                if self.missing.contains(&peer) {
+                    return Ok(false);
+                }
+            }
+            let inputs: Vec<_> = self
+                .survivors
+                .iter()
+                .filter(|(d, _)| peers.contains(d))
+                .map(|(d, wire)| (*d, wire.as_slice()))
+                .collect();
+            let output = lrc_codec(live, |live| {
+                reconstruct_single_shard_local(
+                    manifest,
+                    self.chunk.chunk_index,
+                    domain,
+                    &inputs,
+                    live,
+                )
+            })?;
+            self.staged.push((domain, output.repaired_wire_bytes));
+        }
+        Ok(true)
+    }
+
+    fn gather_all(
+        &mut self,
+        roots: &[PathBuf],
+        oid: GitOid,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        self.staged.clear();
+        for domain in 0..roots.len() {
+            self.gather(roots, oid, domain as u16, live)?;
+        }
+        // Keep decoder input and publication order independent of which
+        // local group we tried first.
+        self.survivors.sort_unstable_by_key(|(domain, _)| *domain);
+        self.missing.sort_unstable();
+        Ok(())
+    }
+
+    fn stage_reencoded(
+        &mut self,
+        manifest: &LrcChunkedManifest,
+        payload: &[u8],
+        security: &asupersync::security::SecurityContext,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        let (descriptor, bundles) = lrc_codec(live, |live| {
+            encode_chunk_lrc(
+                manifest.native_oid,
+                self.chunk.chunk_index,
+                self.chunk.byte_offset,
+                payload,
+                manifest.geometry,
+                manifest.key_metadata,
+                security,
+                live,
+            )
+        })?;
+        // This binds every output length, digest and audit root, including
+        // parity that was never needed to reconstruct the source payload.
+        if descriptor != *self.chunk {
+            return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
+        }
+        for &domain in &self.missing {
+            self.staged
+                .push((domain, bundles[usize::from(domain)].encode()));
+        }
+        Ok(())
+    }
+}
+
+// The codec uses DecodeFailed for cancellation. Preserve the first negative
+// poll even if the caller's next poll would return true.
+fn lrc_codec<T>(
+    live: &mut dyn FnMut() -> bool,
+    run: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<T, RaptorRefusal>,
+) -> Result<T, StorageMaintenanceRefusal> {
+    let mut cancelled = false;
+    let result = run(&mut || {
+        cancelled |= !live();
+        !cancelled
+    });
+    if cancelled {
+        Err(StorageMaintenanceRefusal::Cancelled)
+    } else {
+        result.map_err(StorageMaintenanceRefusal::Raptor)
     }
 }
 
@@ -798,227 +1007,141 @@ impl OneNode {
                 objects_missing_or_corrupt = objects_missing_or_corrupt.saturating_add(1);
             }
 
-            // Detect missing/corrupt domain shards by checking file existence + exact size
-            // (and digest ONLY when primary is damaged or healing is needed; wait: for a
-            // real repair scrub we verify missing/corrupt shard files without reading
-            // unrelated peer shards when a single domain directory was wiped!).
-            let mut missing_per_chunk: Vec<Vec<u16>> = Vec::with_capacity(manifest.chunks.len());
-            let mut any_domain_missing = false;
+            // The cheap scan detects erasures and size changes. A peer may
+            // still fail its digest check when we actually read its bytes.
+            let mut repairs = Vec::with_capacity(manifest.chunks.len());
             for chunk in &manifest.chunks {
+                ensure_live(request, caller_live)?;
                 let mut missing = Vec::new();
-                let mut present = 0_usize;
-                for (d_idx, root) in validated.roots.iter().enumerate() {
-                    let sp = lrc_shard_path(root, *oid, chunk.chunk_index, d_idx as u16);
-                    let meta_ok = fs::metadata(&sp).ok().is_some_and(|m| {
-                        m.is_file() && m.len() == u64::from(chunk.shard_byte_lens[d_idx])
-                    });
-                    if meta_ok {
-                        present = present.saturating_add(1);
-                    } else {
-                        missing.push(d_idx as u16);
+                for (index, root) in validated.roots.iter().enumerate() {
+                    let path = lrc_shard_path(root, *oid, chunk.chunk_index, index as u16);
+                    match fs::symlink_metadata(path) {
+                        Ok(meta)
+                            if meta.is_file()
+                                && meta.len() == u64::from(chunk.shard_byte_lens[index]) =>
+                        {
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(StorageMaintenanceRefusal::Io {
+                                operation: "stat_lrc_shard",
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
+                    missing.push(index as u16);
+                }
+                repairs.push(LrcChunkRepair::new(chunk, missing));
+            }
+            // A retry can find every shard present after interruption
+            // between the last shard rename and a manifest replica rename.
+            let mut absent_replicas = Vec::new();
+            if options.heal_missing_domains {
+                for &index in &manifest_replicas {
+                    let path = lrc_manifest_path(&validated.roots[index], *oid);
+                    match fs::symlink_metadata(&path) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            absent_replicas.push(index)
+                        }
+                        Err(err) => {
+                            return Err(StorageMaintenanceRefusal::Io {
+                                operation: "stat_lrc_manifest",
+                                detail: err.to_string(),
+                            });
+                        }
                     }
                 }
-                surviving_domains_min = surviving_domains_min.min(present);
-                if !missing.is_empty() {
-                    any_domain_missing = true;
+            }
+            if primary_healthy
+                && absent_replicas.is_empty()
+                && repairs.iter().all(|r| r.missing.is_empty())
+            {
+                continue;
+            }
+            if manifest.total_payload_bytes > self.max_object_bytes {
+                return Err(RaptorRefusal::SourceTooLarge {
+                    offered: manifest.total_payload_bytes,
+                    maximum: self.max_object_bytes,
                 }
-                missing_per_chunk.push(missing);
+                .into());
             }
 
-            if primary_healthy && !any_domain_missing {
+            let mut live = || caller_live() && request.is_live();
+            let mut local_only = primary_healthy;
+            if local_only {
+                for repair in &mut repairs {
+                    if !repair.try_local(&validated.roots, &manifest, &mut live)? {
+                        local_only = false;
+                        break;
+                    }
+                }
+            }
+
+            let mut primary_replacement = None;
+            if !local_only {
+                let mut inputs = Vec::with_capacity(repairs.len());
+                for repair in &mut repairs {
+                    repair.gather_all(&validated.roots, *oid, &mut live)?;
+                    inputs.push(std::mem::take(&mut repair.survivors));
+                }
+                let (body, stats) = lrc_codec(&mut live, |live| {
+                    reconstruct_object_lrc(&manifest, &inputs, &verify_security, live)
+                })?;
+                drop(inputs);
+                local_xor_repairs = local_xor_repairs.saturating_add(stats.local_xor_repairs);
+                global_raptorq_decodes =
+                    global_raptorq_decodes.saturating_add(stats.global_raptorq_decodes);
+                if options.heal_missing_domains {
+                    for repair in &mut repairs {
+                        if !repair.missing.is_empty() {
+                            let start = repair.chunk.byte_offset as usize;
+                            let end = start + repair.chunk.byte_len as usize;
+                            repair.stage_reencoded(
+                                &manifest,
+                                &body[start..end],
+                                &verify_security,
+                                &mut live,
+                            )?;
+                        }
+                    }
+                }
+                if !primary_healthy {
+                    let kind = native_object_type(manifest.object_kind)?;
+                    let rebuilt = self
+                        .verified_git_object(kind, body)
+                        .map_err(|_| RaptorRefusal::CandidateCommitmentMismatch)?;
+                    if rebuilt.identity() != *oid {
+                        return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
+                    }
+                    primary_replacement = Some(rebuilt);
+                }
+            }
+
+            for repair in &repairs {
+                surviving_domains_min =
+                    surviving_domains_min.min(validated.roots.len() - repair.missing.len());
+                repair_shards_read = repair_shards_read.saturating_add(repair.reads);
+                repair_bytes_read = repair_bytes_read.saturating_add(repair.bytes);
+                if local_only {
+                    local_xor_repairs = local_xor_repairs.saturating_add(repair.staged.len());
+                }
+                if !local_only || !repair.missing.is_empty() {
+                    global_equivalent_bytes = global_equivalent_bytes
+                        .saturating_add(repair.global_bytes(options.geometry.k));
+                }
+            }
+            if !options.apply {
+                dry_run_repairable_objects = dry_run_repairable_objects.saturating_add(1);
+                continue;
+            }
+            if primary_replacement.is_none() && !options.heal_missing_domains {
                 continue;
             }
 
-            // Fast O(k/l) single-shard local XOR domain-heal path when primary is healthy
-            // and every chunk has ONLY single-per-group local-repairable missing shards!
-            let all_locally_healable = primary_healthy
-                && any_domain_missing
-                && missing_per_chunk.iter().all(|missing| {
-                    missing.iter().all(|&d| {
-                        matches!(
-                            options.geometry.shard_role(d),
-                            Some(
-                                LrcShardRole::SystematicData { .. }
-                                    | LrcShardRole::LocalXorParity { .. }
-                            )
-                        ) && options
-                            .geometry
-                            .local_group_peers(d)
-                            .is_some_and(|peers| peers.iter().all(|p| !missing.contains(p)))
-                    })
-                });
-
-            if all_locally_healable {
-                let mut staged_heals: Vec<(u32, u16, Vec<u8>)> = Vec::new();
-                let mut object_local_ok = true;
-                for (chunk_idx, missing) in missing_per_chunk.iter().enumerate() {
-                    let chunk = &manifest.chunks[chunk_idx];
-                    let global_k_bytes: u64 = chunk.shard_byte_lens
-                        [..usize::from(options.geometry.k)]
-                        .iter()
-                        .map(|&l| u64::from(l))
-                        .sum();
-                    for &failed_d in missing {
-                        ensure_live(request, caller_live)?;
-                        let peers = options
-                            .geometry
-                            .local_group_peers(failed_d)
-                            .expect("checked locally healable");
-                        let mut peer_bufs: Vec<(u16, Vec<u8>)> = Vec::with_capacity(peers.len());
-                        for &peer_d in &peers {
-                            let sp = lrc_shard_path(
-                                &validated.roots[usize::from(peer_d)],
-                                *oid,
-                                chunk_idx as u32,
-                                peer_d,
-                            );
-                            match fs::read(&sp) {
-                                Ok(bytes) => peer_bufs.push((peer_d, bytes)),
-                                Err(_) => {
-                                    object_local_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !object_local_ok {
-                            break;
-                        }
-                        let peer_refs: Vec<(u16, &[u8])> =
-                            peer_bufs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
-                        let mut live_cb = || caller_live() && request.is_live();
-                        match reconstruct_single_shard_local(
-                            &manifest,
-                            chunk_idx as u32,
-                            failed_d,
-                            &peer_refs,
-                            &mut live_cb,
-                        ) {
-                            Ok(local_out) => {
-                                local_xor_repairs = local_xor_repairs.saturating_add(1);
-                                repair_shards_read = repair_shards_read
-                                    .saturating_add(usize::from(local_out.peer_shards_read));
-                                repair_bytes_read =
-                                    repair_bytes_read.saturating_add(local_out.peer_bytes_read);
-                                global_equivalent_bytes =
-                                    global_equivalent_bytes.saturating_add(global_k_bytes);
-                                staged_heals.push((
-                                    chunk_idx as u32,
-                                    failed_d,
-                                    local_out.repaired_wire_bytes,
-                                ));
-                            }
-                            Err(_) => {
-                                object_local_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if object_local_ok {
-                    if !options.apply {
-                        dry_run_repairable_objects = dry_run_repairable_objects.saturating_add(1);
-                        continue;
-                    }
-                    if options.heal_missing_domains {
-                        // Revalidate live authority head under exclusive lease BEFORE writing!
-                        let _lease = self.try_object_gc_lease().map_err(|_| {
-                            StorageMaintenanceRefusal::Raptor(
-                                RaptorRefusal::PlacementPublicationRefused,
-                            )
-                        })?;
-                        self.revalidate_lrc_authority_head_in(
-                            request,
-                            authority_head,
-                            &retained,
-                            *oid,
-                            caller_live,
-                        )
-                        .await?;
-                        // Restore missing manifest replicas if needed.
-                        let manifest_wire = manifest.encode();
-                        for &d_idx in &manifest_replicas {
-                            ensure_lrc_domain_dirs(&validated.roots[d_idx])?;
-                            let mp = lrc_manifest_path(&validated.roots[d_idx], *oid);
-                            if fs::symlink_metadata(&mp).is_err() {
-                                write_lrc_file_atomic_cancellable(
-                                    &validated.roots[d_idx].join(LRC_DIR_NAME).join("manifests"),
-                                    &mp,
-                                    &manifest_wire,
-                                    request,
-                                    caller_live,
-                                )?;
-                            }
-                        }
-                        for (chunk_idx, failed_d, wire) in staged_heals {
-                            let root = &validated.roots[usize::from(failed_d)];
-                            ensure_lrc_domain_dirs(root)?;
-                            let dest = lrc_shard_path(root, *oid, chunk_idx, failed_d);
-                            write_lrc_file_atomic_cancellable(
-                                &root.join(LRC_DIR_NAME).join("shards"),
-                                &dest,
-                                &wire,
-                                request,
-                                caller_live,
-                            )?;
-                            domain_shards_healed = domain_shards_healed.saturating_add(1);
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // Full quarantine reconstruction path (handles primary loss, 2 same-group
-            // shard losses, global shard loss, or fallback from tampered peer).
-            if manifest.total_payload_bytes > self.max_object_bytes {
-                return Err(StorageMaintenanceRefusal::Raptor(
-                    RaptorRefusal::SourceTooLarge {
-                        offered: manifest.total_payload_bytes,
-                        maximum: self.max_object_bytes,
-                    },
-                ));
-            }
-            let mut per_chunk_surviving: Vec<Vec<(u16, Vec<u8>)>> =
-                Vec::with_capacity(manifest.chunks.len());
-            for chunk in &manifest.chunks {
-                let mut surviving = Vec::new();
-                for (d_idx, root) in validated.roots.iter().enumerate() {
-                    let sp = lrc_shard_path(root, *oid, chunk.chunk_index, d_idx as u16);
-                    if let Ok(bytes) = fs::read(&sp)
-                        && sha256_digest(&bytes) == chunk.shard_digests[d_idx]
-                    {
-                        surviving.push((d_idx as u16, bytes));
-                    }
-                }
-                let global_k_bytes: u64 = chunk.shard_byte_lens[..usize::from(options.geometry.k)]
-                    .iter()
-                    .map(|&l| u64::from(l))
-                    .sum();
-                global_equivalent_bytes = global_equivalent_bytes.saturating_add(global_k_bytes);
-                per_chunk_surviving.push(surviving);
-            }
-
-            let mut decode_live = || caller_live() && request.is_live();
-            let (full_body, stats) = reconstruct_object_lrc(
-                &manifest,
-                &per_chunk_surviving,
-                &verify_security,
-                &mut decode_live,
-            )
-            .map_err(|err| {
-                if !request.is_live() || !caller_live() {
-                    StorageMaintenanceRefusal::Cancelled
-                } else {
-                    StorageMaintenanceRefusal::Raptor(err)
-                }
-            })?;
-            local_xor_repairs = local_xor_repairs.saturating_add(stats.local_xor_repairs);
-            global_raptorq_decodes =
-                global_raptorq_decodes.saturating_add(stats.global_raptorq_decodes);
-            repair_shards_read = repair_shards_read.saturating_add(stats.shards_read);
-            repair_bytes_read = repair_bytes_read.saturating_add(stats.bytes_read);
-
-            // Revalidate live authority head + retention membership under exclusive lease!
+            // All requested replacements are already verified in quarantine.
             let _lease = self.try_object_gc_lease().map_err(|_| {
                 StorageMaintenanceRefusal::Raptor(RaptorRefusal::PlacementPublicationRefused)
             })?;
@@ -1030,26 +1153,8 @@ impl OneNode {
                 caller_live,
             )
             .await?;
-
-            if !options.apply {
-                dry_run_repairable_objects = dry_run_repairable_objects.saturating_add(1);
-                continue;
-            }
-
-            if !primary_healthy {
-                let kind = native_object_type(manifest.object_kind)?;
-                let rebuilt = self
-                    .verified_git_object(kind, full_body.clone())
-                    .map_err(|_| {
-                        StorageMaintenanceRefusal::Raptor(
-                            RaptorRefusal::CandidateCommitmentMismatch,
-                        )
-                    })?;
-                if rebuilt.identity() != *oid {
-                    return Err(StorageMaintenanceRefusal::Raptor(
-                        RaptorRefusal::CandidateCommitmentMismatch,
-                    ));
-                }
+            if let Some(rebuilt) = primary_replacement {
+                ensure_live(request, caller_live)?;
                 self.fabric.repair_corrupt_or_missing_object(&rebuilt)?;
                 objects_repaired = objects_repaired.saturating_add(1);
                 if manifest.total_payload_bytes > CHUNK_BLOCK_BYTES as u64 {
@@ -1057,47 +1162,12 @@ impl OneNode {
                         chunked_large_objects_repaired.saturating_add(1);
                 }
             }
-
-            if options.heal_missing_domains && any_domain_missing {
-                let manifest_wire = manifest.encode();
-                for &d_idx in &manifest_replicas {
-                    ensure_lrc_domain_dirs(&validated.roots[d_idx])?;
-                    let mp = lrc_manifest_path(&validated.roots[d_idx], *oid);
-                    if fs::symlink_metadata(&mp).is_err() {
-                        write_lrc_file_atomic_cancellable(
-                            &validated.roots[d_idx].join(LRC_DIR_NAME).join("manifests"),
-                            &mp,
-                            &manifest_wire,
-                            request,
-                            caller_live,
-                        )?;
-                    }
-                }
-                for (chunk_idx, missing) in missing_per_chunk.iter().enumerate() {
-                    if missing.is_empty() {
-                        continue;
-                    }
-                    let chunk_desc = &manifest.chunks[chunk_idx];
-                    let start = chunk_desc.byte_offset as usize;
-                    let end = start + (chunk_desc.byte_len as usize);
-                    let chunk_bytes = &full_body[start..end];
-                    let mut enc_live = || caller_live() && request.is_live();
-                    let (_desc, bundles) = encode_chunk_lrc(
-                        *oid,
-                        chunk_idx as u32,
-                        chunk_desc.byte_offset,
-                        chunk_bytes,
-                        options.geometry,
-                        manifest.key_metadata,
-                        &verify_security,
-                        &mut enc_live,
-                    )?;
-                    for &d_u16 in missing {
-                        let d_idx = usize::from(d_u16);
-                        let wire = bundles[d_idx].encode();
-                        let root = &validated.roots[d_idx];
+            if options.heal_missing_domains {
+                for repair in repairs {
+                    for (domain, wire) in repair.staged {
+                        let root = &validated.roots[usize::from(domain)];
                         ensure_lrc_domain_dirs(root)?;
-                        let dest = lrc_shard_path(root, *oid, chunk_idx as u32, d_u16);
+                        let dest = lrc_shard_path(root, *oid, repair.chunk.chunk_index, domain);
                         write_lrc_file_atomic_cancellable(
                             &root.join(LRC_DIR_NAME).join("shards"),
                             &dest,
@@ -1106,6 +1176,29 @@ impl OneNode {
                             caller_live,
                         )?;
                         domain_shards_healed = domain_shards_healed.saturating_add(1);
+                    }
+                }
+            }
+            if !absent_replicas.is_empty() {
+                let manifest_wire = manifest.encode();
+                for index in absent_replicas {
+                    let root = &validated.roots[index];
+                    let path = lrc_manifest_path(root, *oid);
+                    if !path
+                        .try_exists()
+                        .map_err(|error| StorageMaintenanceRefusal::Io {
+                            operation: "stat_lrc_manifest",
+                            detail: error.to_string(),
+                        })?
+                    {
+                        ensure_lrc_domain_dirs(root)?;
+                        write_lrc_file_atomic_cancellable(
+                            &root.join(LRC_DIR_NAME).join("manifests"),
+                            &path,
+                            &manifest_wire,
+                            request,
+                            caller_live,
+                        )?;
                     }
                 }
             }
@@ -1287,12 +1380,12 @@ impl OneNode {
 
                     let sp =
                         lrc_shard_path(&validated.roots[d_idx], *oid, chunk.chunk_index, d_u16);
-                    match fs::read(&sp) {
+                    match read_lrc_file(&sp, expected_len as usize) {
                         Ok(bytes) => {
                             let mut live_cb = || caller_live() && request.is_live();
                             match respond_por_challenge(&challenge, &bytes, &mut live_cb) {
                                 Ok(proof) => {
-                                    let wire_len = proof.encode().map(|w| w.len()).unwrap_or(0);
+                                    let wire_len = proof.encode().map_err(map_por_err)?.len();
                                     max_proof_wire_bytes = max_proof_wire_bytes.max(wire_len);
                                     total_proof_wire_bytes =
                                         total_proof_wire_bytes.saturating_add(wire_len as u64);
@@ -1343,129 +1436,36 @@ impl OneNode {
                 }
 
                 if options.heal && !failed_in_chunk.is_empty() {
-                    let global_k_bytes: u64 = chunk.shard_byte_lens
-                        [..usize::from(options.geometry.k)]
-                        .iter()
-                        .map(|&l| u64::from(l))
-                        .sum();
-                    let mut staged_heals: Vec<(u16, Vec<u8>)> = Vec::new();
-                    let mut remaining_failed = Vec::new();
-
-                    // Phase A: O(k/l) local XOR repair reading ONLY local group peers!
-                    for &failed_d in &failed_in_chunk {
-                        ensure_live(request, caller_live)?;
-                        let can_local = matches!(
-                            options.geometry.shard_role(failed_d),
-                            Some(
-                                LrcShardRole::SystematicData { .. }
-                                    | LrcShardRole::LocalXorParity { .. }
-                            )
-                        );
-                        if can_local
-                            && let Some(peers) = options.geometry.local_group_peers(failed_d)
-                            && peers.iter().all(|p| !failed_in_chunk.contains(p))
-                        {
-                            let mut peer_bufs: Vec<(u16, Vec<u8>)> =
-                                Vec::with_capacity(peers.len());
-                            let mut ok = true;
-                            for &peer_d in &peers {
-                                let sp = lrc_shard_path(
-                                    &validated.roots[usize::from(peer_d)],
-                                    *oid,
-                                    chunk.chunk_index,
-                                    peer_d,
-                                );
-                                match fs::read(&sp) {
-                                    Ok(b) => peer_bufs.push((peer_d, b)),
-                                    Err(_) => {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if ok {
-                                let peer_refs: Vec<(u16, &[u8])> =
-                                    peer_bufs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
-                                let mut live_cb = || caller_live() && request.is_live();
-                                if let Ok(local_out) = reconstruct_single_shard_local(
-                                    &manifest,
-                                    chunk.chunk_index,
-                                    failed_d,
-                                    &peer_refs,
-                                    &mut live_cb,
-                                ) {
-                                    local_xor_repairs = local_xor_repairs.saturating_add(1);
-                                    repair_shards_read = repair_shards_read
-                                        .saturating_add(usize::from(local_out.peer_shards_read));
-                                    repair_bytes_read =
-                                        repair_bytes_read.saturating_add(local_out.peer_bytes_read);
-                                    global_equivalent_bytes =
-                                        global_equivalent_bytes.saturating_add(global_k_bytes);
-                                    staged_heals.push((failed_d, local_out.repaired_wire_bytes));
-                                    continue;
-                                }
-                            }
-                        }
-                        remaining_failed.push(failed_d);
-                    }
-
-                    // Phase B: Global RFC 6330 RaptorQ fallback for any remaining failed shards.
-                    if !remaining_failed.is_empty() {
-                        let mut surviving_bufs: Vec<(u16, Vec<u8>)> = Vec::new();
-                        for (d_idx, root) in validated.roots.iter().enumerate() {
-                            let d_u16 = d_idx as u16;
-                            if remaining_failed.contains(&d_u16) {
-                                continue;
-                            }
-                            if let Some((_, healed)) =
-                                staged_heals.iter().find(|(d, _)| *d == d_u16)
-                            {
-                                surviving_bufs.push((d_u16, healed.clone()));
-                                continue;
-                            }
-                            let sp = lrc_shard_path(root, *oid, chunk.chunk_index, d_u16);
-                            if let Ok(b) = fs::read(&sp)
-                                && sha256_digest(&b) == chunk.shard_digests[d_idx]
-                            {
-                                surviving_bufs.push((d_u16, b));
-                            }
-                        }
-                        let surviving_refs: Vec<(u16, &[u8])> = surviving_bufs
+                    let mut live = || caller_live() && request.is_live();
+                    let mut repair = LrcChunkRepair::new(chunk, failed_in_chunk);
+                    if repair.try_local(&validated.roots, &manifest, &mut live)? {
+                        local_xor_repairs = local_xor_repairs.saturating_add(repair.staged.len());
+                    } else {
+                        repair.gather_all(&validated.roots, *oid, &mut live)?;
+                        let inputs: Vec<_> = repair
+                            .survivors
                             .iter()
-                            .map(|(d, b)| (*d, b.as_slice()))
+                            .map(|(d, bytes)| (*d, bytes.as_slice()))
                             .collect();
-                        let mut live_cb = || caller_live() && request.is_live();
-                        let (chunk_bytes, stats) = reconstruct_chunk_lrc(
-                            &manifest,
-                            chunk.chunk_index,
-                            &surviving_refs,
-                            &verify_security,
-                            &mut live_cb,
-                        )?;
+                        let (payload, stats) = lrc_codec(&mut live, |live| {
+                            reconstruct_chunk_lrc(
+                                &manifest,
+                                chunk.chunk_index,
+                                &inputs,
+                                &verify_security,
+                                live,
+                            )
+                        })?;
                         local_xor_repairs =
                             local_xor_repairs.saturating_add(stats.local_xor_repairs);
                         global_raptorq_decodes =
                             global_raptorq_decodes.saturating_add(stats.global_raptorq_decodes);
-                        repair_shards_read = repair_shards_read.saturating_add(stats.shards_read);
-                        repair_bytes_read = repair_bytes_read.saturating_add(stats.bytes_read);
-                        global_equivalent_bytes =
-                            global_equivalent_bytes.saturating_add(global_k_bytes);
-
-                        let (_desc, bundles) = encode_chunk_lrc(
-                            *oid,
-                            chunk.chunk_index,
-                            chunk.byte_offset,
-                            &chunk_bytes,
-                            options.geometry,
-                            manifest.key_metadata,
-                            &verify_security,
-                            &mut live_cb,
-                        )?;
-                        for &failed_d in &remaining_failed {
-                            let wire = bundles[usize::from(failed_d)].encode();
-                            staged_heals.push((failed_d, wire));
-                        }
+                        repair.stage_reencoded(&manifest, &payload, &verify_security, &mut live)?;
                     }
+                    repair_shards_read = repair_shards_read.saturating_add(repair.reads);
+                    repair_bytes_read = repair_bytes_read.saturating_add(repair.bytes);
+                    global_equivalent_bytes = global_equivalent_bytes
+                        .saturating_add(repair.global_bytes(options.geometry.k));
 
                     // Revalidate live authority head + retention membership under exclusive
                     // lease BEFORE atomically publishing healed shards!
@@ -1483,7 +1483,7 @@ impl OneNode {
                     )
                     .await?;
 
-                    for (failed_d, wire) in staged_heals {
+                    for (failed_d, wire) in repair.staged {
                         let root = &validated.roots[usize::from(failed_d)];
                         ensure_lrc_domain_dirs(root)?;
                         let dest = lrc_shard_path(root, *oid, chunk.chunk_index, failed_d);

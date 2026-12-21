@@ -3,7 +3,8 @@
 //! striping, 4 MiB Merkle-bound chunked large-blob protection/repair (`10 MiB`),
 //! atomic `DUR-002 -> DUR-002-STRIPED-V2` migration, key revocation, stale-head
 //! refusal, same-device fail-closed enforcement, and Asupersync cancellation
-//! cleanup (`frankengit-738g`).
+//! cleanup (`frankengit-738g`). The same real node and domain fixtures exercise
+//! mixed local and global LRC repair (`frankengit-1vgmt`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, KeyEpoch, git_object_id};
 use fgit_node::storage_maintenance::{
-    RaptorKeyRing, RaptorProtectOptions, RaptorSegmentProfileMode, StorageMaintenanceRefusal,
-    StripedProtectOptions, StripedRepairOptions, striped_profile_active_path,
+    LrcPoRAuditOptions, LrcProtectOptions, LrcRepairOptions, RaptorKeyRing, RaptorProtectOptions,
+    RaptorSegmentProfileMode, StorageMaintenanceRefusal, StripedProtectOptions,
+    StripedRepairOptions, striped_profile_active_path,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_raptorq::{RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry};
@@ -261,13 +263,8 @@ fn seed_repo_with_large_blob(
         &large_payload,
     );
     let small_payload = b"normal small source file for striped raptorq test\n";
-    let small_oid = write_loose_object(
-        &git_dir,
-        format,
-        GitObjectKind::Blob,
-        "blob",
-        small_payload,
-    );
+    let small_oid =
+        write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", small_payload);
     let medium_payload = make_deterministic_bytes(96 * 1024, seed ^ 0x4444);
     let medium_oid = write_loose_object(
         &git_dir,
@@ -295,6 +292,163 @@ fn seed_repo_with_large_blob(
     );
     fs::write(git_dir.join("refs/heads/main"), format!("{commit_oid}\n")).expect("ref main");
     (git_dir, large_oid, large_payload, commit_oid)
+}
+
+#[test]
+fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("lrc-mixed");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let (src, oid, _, _) = seed_repo_with_large_blob(&scratch.0, format, 128 * 1024, 71);
+        seed_node(&node, &src, b"seed-lrc");
+        let domains = domain_dirs(&scratch.0, 12);
+        let request = node.request_context();
+        let rt = node.runtime();
+        let protected = rt
+            .block_on(node.protect_raptorq_lrc_in(
+                &request,
+                LrcProtectOptions {
+                    domain_stores: domains.clone(),
+                    allow_logical_domain_test_only: true,
+                    ..Default::default()
+                },
+            ))
+            .expect("protect");
+        let options = LrcRepairOptions {
+            expected_head: Some(protected.authority_head),
+            domain_stores: domains.clone(),
+            allow_logical_domain_test_only: true,
+            apply: true,
+            ..Default::default()
+        };
+        let paths: Vec<_> = domains
+            .iter()
+            .enumerate()
+            .map(|(i, root)| {
+                root.join("lrc_v3/shards")
+                    .join(format!("{oid}.c0000.d{i:02}.fgls"))
+            })
+            .collect();
+        let original: Vec<_> = paths.iter().map(|p| fs::read(p).expect("shard")).collect();
+        let assert_intact = || {
+            for (path, expected) in paths.iter().zip(&original) {
+                assert!(fs::read(path).expect("restored") == *expected, "{path:?}");
+            }
+        };
+        let run = |opts| {
+            rt.block_on(node.repair_raptorq_lrc_in(&request, opts))
+                .expect("repair")
+        };
+        fs::remove_file(&paths[0]).expect("one missing shard");
+        let mut damaged = original[1].clone();
+        damaged[300] ^= 0x80;
+        fs::write(&paths[1], &damaged).expect("same-length corruption");
+        let preview = run(LrcRepairOptions {
+            apply: false,
+            ..options.clone()
+        });
+        assert_eq!(preview.dry_run_repairable_objects, 1);
+        assert_eq!(preview.domain_shards_healed, 0);
+        assert_eq!(
+            run(LrcRepairOptions {
+                heal_missing_domains: false,
+                ..options.clone()
+            })
+            .domain_shards_healed,
+            0
+        );
+        assert!(!paths[0].exists());
+        assert!(fs::read(&paths[1]).expect("unchanged") == damaged);
+
+        // Cancel as soon as the first replacement is staged. This checks the
+        // actual publication boundary without depending on a poll count.
+        let cancelled = rt.block_on(node.repair_raptorq_lrc_controlled_in(
+            &request,
+            options.clone(),
+            &mut || count_pending_files(&scratch.0) == 0,
+        ));
+        assert!(matches!(
+            cancelled,
+            Err(StorageMaintenanceRefusal::Cancelled)
+        ));
+        assert_eq!(count_pending_files(&scratch.0), 0);
+        assert!(!paths[0].exists());
+        assert!(fs::read(&paths[1]).expect("unchanged") == damaged);
+
+        let repaired = run(options.clone());
+        assert_eq!(repaired.domain_shards_healed, 2);
+        assert_eq!(repaired.surviving_domains_min, 10);
+        assert_eq!(repaired.global_raptorq_decodes, 1);
+        assert_eq!(repaired.local_xor_repairs, 0);
+        assert_eq!(repaired.repair_shards_read, 11);
+        assert_eq!(
+            repaired.repair_bytes_read,
+            original[1..].iter().map(|s| s.len() as u64).sum::<u64>()
+        );
+        assert_intact();
+        let retry = run(options.clone());
+        assert_eq!(retry.domain_shards_healed, 0);
+        assert_eq!(retry.repair_shards_read, 0);
+
+        // Independent losses in two groups cost one complete k-shard read.
+        for i in [0, 4] {
+            fs::remove_file(&paths[i]).expect("independent loss");
+        }
+        let local = run(options.clone());
+        assert_eq!(local.local_xor_repairs, 2);
+        assert_eq!(local.global_raptorq_decodes, 0);
+        assert_eq!(local.repair_shards_read, 8);
+        assert_eq!(local.global_equivalent_bytes, local.repair_bytes_read);
+        assert_eq!(local.bandwidth_reduction_per_mille, 0);
+        assert_intact();
+        fs::remove_file(&paths[8]).expect("lose XOR parity");
+        let single = run(options.clone());
+        assert_eq!(single.repair_shards_read, 4);
+        assert_eq!(single.bandwidth_reduction_per_mille, 500);
+        assert_intact();
+
+        // A crash between the last shard write and manifest publication
+        // must remain observable and repairable without another shard read.
+        let replica = domains[0]
+            .join("lrc_v3/manifests")
+            .join(format!("{oid}.fglc"));
+        let manifest = fs::read(&replica).expect("replica");
+        fs::remove_file(&replica).expect("missing replica");
+        let retry = run(options);
+        assert_eq!(retry.repair_shards_read, 0);
+        assert_eq!(retry.domain_shards_healed, 0);
+        assert!(fs::read(replica).expect("restored replica") == manifest);
+
+        // Audit-driven healing must use the same global reconstruction and
+        // account for the actual repair reads separately from audit traffic.
+        for i in [0, 1] {
+            fs::remove_file(&paths[i]).expect("same-group loss");
+        }
+        let audit = |nonce| {
+            rt.block_on(node.audit_por_lrc_in(
+                &request,
+                LrcPoRAuditOptions {
+                    domain_stores: domains.clone(),
+                    allow_logical_domain_test_only: true,
+                    base_nonce: [nonce; 32],
+                    heal: true,
+                    ..Default::default()
+                },
+            ))
+            .expect("audit")
+        };
+        let healed = audit(7);
+        assert_eq!(healed.shards_failed, 2);
+        assert_eq!(healed.shards_healed, 2);
+        assert_eq!(healed.global_raptorq_decodes, 1);
+        assert_eq!(healed.repair_shards_read, 10);
+        assert_intact();
+        let clean = audit(8);
+        assert_eq!(clean.shards_verified, clean.shards_audited);
+        assert_eq!(clean.shards_failed, 0);
+        assert_eq!(clean.shards_healed, 0);
+        node.shutdown().expect("shutdown");
+    }
 }
 
 #[test]
@@ -405,12 +559,8 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
         let scratch = Scratch::new(&format!("10mib-{alg_idx}"));
         let (node, storage_root) = open_node(&scratch.0, "node", format);
         let ten_mib = 10 * 1024 * 1024;
-        let (git_dir, large_oid, large_payload, commit_oid) = seed_repo_with_large_blob(
-            &scratch.0,
-            format,
-            ten_mib,
-            0x7380_0000 + alg_idx as u64,
-        );
+        let (git_dir, large_oid, large_payload, commit_oid) =
+            seed_repo_with_large_blob(&scratch.0, format, ten_mib, 0x7380_0000 + alg_idx as u64);
         seed_node(&node, &git_dir, b"seed-10mib");
 
         let domains = domain_dirs(&scratch.0, 8);
@@ -453,7 +603,10 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
         // while keeping `commit_oid` intact for a real authority-head race) + wipe
         // 2 full domains (domain-00 and domain-06).
         let removed_loose = remove_all_files_recursively(&storage_root.join("objects"));
-        assert!(removed_loose >= 1, "primary 10 MiB loose object must be deleted");
+        assert!(
+            removed_loose >= 1,
+            "primary 10 MiB loose object must be deleted"
+        );
         assert!(node.read_git_object(large_oid).is_err());
 
         fs::remove_dir_all(&domains[0]).expect("wipe domain 0");
@@ -589,8 +742,14 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
                 },
             ))
             .expect("dry-run repair");
-        assert_eq!(dry_run.objects_missing_or_corrupt, protect.objects_protected);
-        assert_eq!(dry_run.dry_run_repairable_objects, protect.objects_protected);
+        assert_eq!(
+            dry_run.objects_missing_or_corrupt,
+            protect.objects_protected
+        );
+        assert_eq!(
+            dry_run.dry_run_repairable_objects,
+            protect.objects_protected
+        );
         assert_eq!(dry_run.objects_repaired, 0);
         assert!(node.read_git_object(large_oid).is_err());
 
@@ -647,24 +806,27 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
             OWNER,
             IdempotencyKey::new(b"striped-cleanup-race".to_vec()).expect("cleanup key"),
         );
-        let _ = node.runtime().block_on(node.admit_branch_updates_durable_in(
-            &node.request_context(),
-            &cleanup_sess,
-            &[RefCommand {
-                name: race_ref,
-                expected_old: ExpectedOld::Exactly(commit_oid),
-                proposed_new: ProposedNew::Delete,
-                force: false,
-            }],
-            Default::default(),
-        ));
+        let _ = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &cleanup_sess,
+                &[RefCommand {
+                    name: race_ref,
+                    expected_old: ExpectedOld::Exactly(commit_oid),
+                    proposed_new: ProposedNew::Delete,
+                    force: false,
+                }],
+                Default::default(),
+            ));
 
         node.shutdown().expect("shutdown");
     }
 }
 
 #[test]
-fn interrupted_migration_from_unstriped_dur002_preserves_legacy_custody_and_clean_retry_activates_root_last() {
+fn interrupted_migration_from_unstriped_dur002_preserves_legacy_custody_and_clean_retry_activates_root_last()
+ {
     let scratch = Scratch::new("migration");
     let (node, storage_root) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
     let (git_dir, _, _, _) =

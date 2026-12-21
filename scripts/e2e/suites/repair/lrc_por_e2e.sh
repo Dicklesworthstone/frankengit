@@ -151,6 +151,7 @@ def build_mixed_10mib_repo(git_dir: Path, alg: str, seed: int) -> dict[str, str]
     (git_dir / "refs" / "heads" / "main").write_text(f"{commit_oid.hex()}\n", encoding="utf-8")
     return {
         "large_blob_oid": dict(entries)["large_10mib.bin"].hex(),
+        "medium_oid": dict(entries)["medium_128k.bin"].hex(),
         "large_blob_sha256": hashlib.sha256(large_blob).hexdigest(),
         "commit_oid": commit_oid.hex(),
     }
@@ -385,6 +386,40 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
             healed_one["bandwidth_reduction_per_mille"] >= 490,
             f"expected ~50% (500 permille) repair bandwidth cut, got {healed_one['bandwidth_reduction_per_mille']}: {healed_one}",
         )
+
+        # The size scan can only see the first loss. A failed XOR attempt
+        # must carry the second loss into the global repair write set.
+        mixed_paths = [
+            domain / "lrc_v3" / "shards" / f"{meta['medium_oid']}.c0000.d{i:02}.fgls"
+            for i, domain in enumerate(domains)
+        ]
+        originals = [path.read_bytes() for path in mixed_paths]
+        mixed_paths[0].unlink()
+        damaged = bytearray(originals[1])
+        damaged[len(damaged) // 2] ^= 0x80
+        mixed_paths[1].write_bytes(damaged)
+        mixed_args = [
+            "repair", "run", str(storage), TENANT, REPOSITORY, "--trusted-local",
+            "--object-format", alg, "--erasure-profile", "lrc-8-2-2",
+            "--key-file", str(key_file), "--allow-logical-domain-test-only", *domain_flags,
+        ]
+        dry_mixed = json_doc(run_fg(fg_bin, mixed_args, 3, "mixed loss preview"))
+        require(dry_mixed["dry_run_repairable_objects"] == 1, f"wrong preview: {dry_mixed}")
+        require(not mixed_paths[0].exists() and mixed_paths[1].read_bytes() == damaged,
+                "mixed loss preview changed custody")
+        mixed = json_doc(run_fg(fg_bin, [*mixed_args, "--apply"], 0, "mixed loss repair"))
+        require([path.read_bytes() for path in mixed_paths] == originals,
+                f"mixed loss left incorrect shard bytes: {mixed}")
+        require(mixed["domain_shards_healed"] == 2 and mixed["surviving_domains_min"] == 10,
+                f"wrong mixed loss census: {mixed}")
+        require(mixed["global_raptorq_decodes"] == 1 and mixed["local_xor_repairs"] == 0,
+                f"wrong mixed loss decoder: {mixed}")
+        require(mixed["repair_shards_read"] == 11 and
+                mixed["repair_bytes_read"] == sum(map(len, originals[1:])),
+                f"mixed loss must read each available shard once, including the bad peer: {mixed}")
+        retry = json_doc(run_fg(fg_bin, [*mixed_args, "--apply"], 0, "mixed loss retry"))
+        require(retry["domain_shards_healed"] == 0 and retry["repair_bytes_read"] == 0,
+                f"healthy retry performed repairs: {retry}")
 
         # 5) Zero-nonce PoR refusal (fail closed).
         run_fg(
@@ -658,6 +693,8 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
             "total_lrc_stored_bytes": measured_disk_bytes,
             "total_storage_amplification_per_mille": amp_permille,
             "single_shard_bandwidth_reduction_per_mille": healed_one["bandwidth_reduction_per_mille"],
+            "mixed_loss_shards_healed": mixed["domain_shards_healed"],
+            "mixed_loss_shards_read": mixed["repair_shards_read"],
             "por_detect_max_proof_wire_bytes": por_detect["max_proof_wire_bytes"],
             "por_heal_bandwidth_reduction_per_mille": por_heal["bandwidth_reduction_per_mille"],
             "doctor_card_id": card["id"],
@@ -691,12 +728,13 @@ if __name__ == "__main__":
 PYEOF
 
 fge_phase action
-run_driver() {
-  PYTHONPATH="${REPOSITORY_ROOT}/scripts/e2e:${PYTHONPATH:-}" \
-    python3 "${driver}" --fg-bin "${FG_BIN}" --summary "${summary}"
-}
-fge_assert_cmd 'FG-1VGMT-E2E-002' 'DUR-002-LRC-V3 (8,2,2) + PoR <32 KiB + 50% BW cut + global RaptorQ recovery across SHA-1 & SHA-256' \
-  run_driver
+driver_exit=0
+fge_run lrc-repair env PYTHONPATH="${REPOSITORY_ROOT}/scripts/e2e:${PYTHONPATH:-}" \
+  python3 "${driver}" --fg-bin "${FG_BIN}" --summary "${summary}" || driver_exit=$?
+fge_assert_exit 'FG-1VGMT-E2E-002' 0 "$driver_exit" \
+  'DUR-002-LRC-V3 (8,2,2) + PoR <32 KiB + 50% BW cut + mixed loss and global RaptorQ recovery across SHA-1 & SHA-256'
+[[ "$driver_exit" == 0 ]] || exit "$driver_exit"
+fge_artifact "${summary}" lrc-por-summary
 
 fge_phase teardown
-fge_note summary "Verified DUR-002-LRC-V3 (k=8,l=2,g=2) <=1.55x total storage including manifests, 50% single-shard local XOR repair bandwidth cut, <32 KiB zero-download PoR silent-corruption detection and local auto-heal, fg doctor --audit-durability GalaxyBrainCard receipt, 2-same-group + primary wipe global RFC 6330 RaptorQ recovery + pinned Git 2.54.0 fsck --strict, and --erasure-profile striped-raptorq rollback across SHA-1 & SHA-256."
+fge_note summary "The LRC driver writes per-format measurements after both formats finish. Check FG-1VGMT-E2E-002 for the result."
