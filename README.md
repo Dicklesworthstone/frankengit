@@ -2289,6 +2289,7 @@ exercise the read counts and compare the restored files byte for byte.
 | What went wrong | How repair proceeds | Shard files read |
 |---|---|---:|
 | One local parity shard is missing | XOR the four data shards in its group | 4 |
+| One global parity shard is missing | Reconstruct and re-encode the chunk, then check its descriptor | 11 |
 | One data shard in each group is missing | Rebuild each independently from three data shards and local parity | 8 |
 | Two data shards in the same group are missing | Gather the survivors for global recovery | 10 |
 | One data shard is missing and a peer in its group is corrupt | Keep the good reads, discard the damaged input, recover both | 11 |
@@ -2298,6 +2299,12 @@ exercise the read counts and compare the restored files byte for byte.
 chunk. Two separate XOR repairs in the same chunk can therefore save no
 bytes at all. These counters exclude primary object reads, manifests,
 metadata probes and the work of generating audit proofs.
+
+Repair stages the files for an object before the last authority and
+cancellation checks. Audit healing does this per chunk. Each rename is
+atomic within its own directory. A failure on another device can leave
+earlier renames in place. Repair writes same-size damage first so that an
+interruption leaves a missing file or unhealthy primary for a retry to find.
 
 **Choose the command by the symptom.** For an already protected repository,
 use the same object format, key ring and ordered `--domain-store` paths as

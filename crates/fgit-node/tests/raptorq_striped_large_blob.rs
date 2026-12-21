@@ -360,20 +360,22 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         assert!(!paths[0].exists());
         assert!(fs::read(&paths[1]).expect("unchanged") == damaged);
 
-        // Cancel as soon as the first replacement is staged. This checks the
-        // actual publication boundary without depending on a poll count.
-        let cancelled = rt.block_on(node.repair_raptorq_lrc_controlled_in(
-            &request,
-            options.clone(),
-            &mut || count_pending_files(&scratch.0) == 0,
-        ));
-        assert!(matches!(
-            cancelled,
-            Err(StorageMaintenanceRefusal::Cancelled)
-        ));
-        assert_eq!(count_pending_files(&scratch.0), 0);
-        assert!(!paths[0].exists());
-        assert!(fs::read(&paths[1]).expect("unchanged") == damaged);
+        // Cancellation while staging either file must leave both original
+        // paths untouched. Observe the files instead of counting polls.
+        for cancel_at in [1, 2] {
+            let cancelled = rt.block_on(node.repair_raptorq_lrc_controlled_in(
+                &request,
+                options.clone(),
+                &mut || count_pending_files(&scratch.0) < cancel_at,
+            ));
+            assert!(matches!(
+                cancelled,
+                Err(StorageMaintenanceRefusal::Cancelled)
+            ));
+            assert_eq!(count_pending_files(&scratch.0), 0);
+            assert!(!paths[0].exists());
+            assert!(fs::read(&paths[1]).expect("unchanged") == damaged);
+        }
 
         let repaired = run(options.clone());
         assert_eq!(repaired.domain_shards_healed, 2);
@@ -390,6 +392,28 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         assert_eq!(retry.domain_shards_healed, 0);
         assert_eq!(retry.repair_shards_read, 0);
 
+        // A directory in place of the erased file lets staging finish but
+        // prevents its rename. The same-size damage must be repaired before
+        // that rename, so a retry can still find all remaining work by size.
+        fs::remove_file(&paths[0]).expect("lose shard again");
+        fs::create_dir(&paths[0]).expect("obstruct rename");
+        fs::write(&paths[1], &damaged).expect("damage peer again");
+        let obstructed = rt.block_on(node.repair_raptorq_lrc_in(&request, options.clone()));
+        assert!(matches!(
+            obstructed,
+            Err(StorageMaintenanceRefusal::Io {
+                operation: "rename_lrc_file",
+                ..
+            })
+        ));
+        assert_eq!(count_pending_files(&scratch.0), 0);
+        assert!(fs::read(&paths[1]).expect("peer") == original[1]);
+        fs::remove_dir(&paths[0]).expect("unblock rename");
+        let resumed = run(options.clone());
+        assert_eq!(resumed.domain_shards_healed, 1);
+        assert_eq!(resumed.repair_shards_read, 4);
+        assert_intact();
+
         // Independent losses in two groups cost one complete k-shard read.
         for i in [0, 4] {
             fs::remove_file(&paths[i]).expect("independent loss");
@@ -405,6 +429,16 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         let single = run(options.clone());
         assert_eq!(single.repair_shards_read, 4);
         assert_eq!(single.bandwidth_reduction_per_mille, 500);
+        assert_intact();
+
+        // Global parity has no XOR peer group. Account for every survivor
+        // instead of reporting the local parity saving for this case.
+        fs::remove_file(&paths[10]).expect("lose global parity");
+        let parity = run(options.clone());
+        assert_eq!(parity.domain_shards_healed, 1);
+        assert_eq!(parity.local_xor_repairs, 0);
+        assert_eq!(parity.repair_shards_read, 11);
+        assert_eq!(parity.bandwidth_reduction_per_mille, 0);
         assert_intact();
 
         // A crash between the last shard write and manifest publication
@@ -424,18 +458,27 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         for i in [0, 1] {
             fs::remove_file(&paths[i]).expect("same-group loss");
         }
+        let audit_options = |nonce| LrcPoRAuditOptions {
+            domain_stores: domains.clone(),
+            allow_logical_domain_test_only: true,
+            base_nonce: [nonce; 32],
+            heal: true,
+            ..Default::default()
+        };
+        let cancelled = rt.block_on(node.audit_por_lrc_controlled_in(
+            &request,
+            audit_options(6),
+            &mut || count_pending_files(&scratch.0) < 2,
+        ));
+        assert!(matches!(
+            cancelled,
+            Err(StorageMaintenanceRefusal::Cancelled)
+        ));
+        assert_eq!(count_pending_files(&scratch.0), 0);
+        assert!(!paths[0].exists() && !paths[1].exists());
         let audit = |nonce| {
-            rt.block_on(node.audit_por_lrc_in(
-                &request,
-                LrcPoRAuditOptions {
-                    domain_stores: domains.clone(),
-                    allow_logical_domain_test_only: true,
-                    base_nonce: [nonce; 32],
-                    heal: true,
-                    ..Default::default()
-                },
-            ))
-            .expect("audit")
+            rt.block_on(node.audit_por_lrc_in(&request, audit_options(nonce)))
+                .expect("audit")
         };
         let healed = audit(7);
         assert_eq!(healed.shards_failed, 2);

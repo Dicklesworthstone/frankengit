@@ -1,7 +1,6 @@
-//! Hierarchical Local Reconstruction Codes (`DUR-002-LRC-V3`: `(k=8,l=2,g=2)`
-//! and `(k=6,l=2,g=2)`, 50% single-shard repair bandwidth cut) and zero-download
-//! challenge-response Proofs of Retrievability (`PoR §11.10`, `< 32 KiB` proof
-//! wire budget) on `OneNode` (`frankengit-1vgmt`).
+//! Hierarchical Local Reconstruction Codes (`DUR-002-LRC-V3`) and local
+//! challenge-response audits on `OneNode` (`frankengit-1vgmt`). The responder
+//! reads a whole shard to produce a proof of at most 32 KiB.
 //!
 //! - Enforces strictly non-overlapping paths outside `storage_root` AND distinct
 //!   OS filesystem devices (`st_dev`) across all `k + l + g` domains (failing
@@ -10,9 +9,9 @@
 //! - Single data or XOR parity loss reads **only `k / l` local-group peer shards**
 //!   (`4` of `8` under `(8, 2, 2)`, cutting repair I/O by 50%) via
 //!   [`fgit_raptorq::reconstruct_single_shard_local`].
-//! - Simultaneous 2-shard same-group failures and 3-shard cross-group failures
-//!   fall back seamlessly to global RFC 6330 `RaptorQ` quarantine decoding.
-//! - Every primary or domain placement write acquires `try_object_gc_lease()`
+//! - Multiple losses in a group and missing global parity require global
+//!   recovery. Publication requires the original commitments to match.
+//! - Repair acquires `try_object_gc_lease()`
 //!   and revalidates the live `RepositoryAuthorityHead` + retention membership
 //!   before renaming atomic `.pending` files (`AGENTS.md §5.5`).
 
@@ -102,7 +101,7 @@ pub struct LrcProtectReport {
     pub total_manifest_bytes: u64,
     pub total_lrc_stored_bytes: u64,
     /// Total persisted bytes across all `k + l + g` domains (shards + manifests)
-    /// vs raw object bytes, in per-mille (`<= 1550` for `lrc-8-2-2`).
+    /// vs raw object bytes, in per-mille. Small objects have higher overhead.
     pub total_storage_amplification_per_mille: u64,
 }
 
@@ -121,8 +120,7 @@ pub struct LrcRepairOptions {
     /// Must stay `false` in production unless explicitly simulating logical domains.
     pub allow_logical_domain_test_only: bool,
     /// When `apply == true`, also regenerate missing/corrupt shards on re-provisioned
-    /// domains (using O(k/l) local XOR for single failures and global RaptorQ fallback
-    /// for 2+ same-group failures).
+    /// domains. Single data and local parity losses can use local XOR.
     pub heal_missing_domains: bool,
     /// Optional operator-managed private (`0600`) key ring file.
     pub key_file: Option<PathBuf>,
@@ -271,24 +269,36 @@ struct ValidatedLrcDomains {
     non_claim: Option<&'static str>,
 }
 
-struct PendingLrcFileGuard {
-    path: Option<PathBuf>,
+struct PendingLrcFile {
+    path: PathBuf,
+    dest: PathBuf,
+    published: bool,
 }
 
-impl PendingLrcFileGuard {
-    const fn armed(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
+impl PendingLrcFile {
+    fn publish(mut self) -> Result<(), StorageMaintenanceRefusal> {
+        fs::rename(&self.path, &self.dest).map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "rename_lrc_file",
+            detail: error.to_string(),
+        })?;
+        self.published = true;
+        #[cfg(unix)]
+        if let Some(dir) = self.dest.parent() {
+            File::open(dir)
+                .and_then(|parent| parent.sync_all())
+                .map_err(|error| StorageMaintenanceRefusal::Io {
+                    operation: "sync_lrc_directory",
+                    detail: error.to_string(),
+                })?;
+        }
+        Ok(())
     }
 }
 
-impl Drop for PendingLrcFileGuard {
+impl Drop for PendingLrcFile {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -387,14 +397,18 @@ fn ensure_lrc_domain_dirs(root: &Path) -> Result<(), StorageMaintenanceRefusal> 
     Ok(())
 }
 
-fn write_lrc_file_atomic_cancellable(
-    dir: &Path,
-    dest: &Path,
+fn stage_lrc_file(
+    dest: PathBuf,
     bytes: &[u8],
     request: &NodeRequestContext,
     caller_live: &mut impl FnMut() -> bool,
-) -> Result<(), StorageMaintenanceRefusal> {
+) -> Result<PendingLrcFile, StorageMaintenanceRefusal> {
     ensure_live(request, caller_live)?;
+    let dir = dest
+        .parent()
+        .ok_or(StorageMaintenanceRefusal::InvalidQuery(
+            "LRC destination needs a parent directory",
+        ))?;
     let seq = LRC_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pending = dir.join(format!(".lrc.{}.{seq}.pending", std::process::id()));
 
@@ -412,7 +426,11 @@ fn write_lrc_file_atomic_cancellable(
             detail: error.to_string(),
         })?;
     // Only a successful exclusive create gives us a file to clean up.
-    let mut guard = PendingLrcFileGuard::armed(pending.clone());
+    let guard = PendingLrcFile {
+        path: pending,
+        dest,
+        published: false,
+    };
     for chunk in bytes.chunks(256 * 1024) {
         ensure_live(request, caller_live)?;
         file.write_all(chunk)
@@ -430,15 +448,7 @@ fn write_lrc_file_atomic_cancellable(
     drop(file);
 
     ensure_live(request, caller_live)?;
-    fs::rename(&pending, dest).map_err(|error| StorageMaintenanceRefusal::Io {
-        operation: "rename_lrc_file",
-        detail: error.to_string(),
-    })?;
-    guard.disarm();
-    if let Ok(parent_file) = File::open(dir) {
-        let _ = parent_file.sync_all();
-    }
-    Ok(())
+    Ok(guard)
 }
 
 fn lrc_manifest_path(domain_root: &Path, oid: GitOid) -> PathBuf {
@@ -867,22 +877,13 @@ impl OneNode {
                 for (domain_idx, shard) in chunk_shards.iter().enumerate() {
                     ensure_live(request, caller_live)?;
                     let wire = shard.encode();
-                    let shards_dir = validated.roots[domain_idx]
-                        .join(LRC_DIR_NAME)
-                        .join("shards");
                     let dest = lrc_shard_path(
                         &validated.roots[domain_idx],
                         *oid,
                         chunk_idx as u32,
                         domain_idx as u16,
                     );
-                    write_lrc_file_atomic_cancellable(
-                        &shards_dir,
-                        &dest,
-                        &wire,
-                        request,
-                        caller_live,
-                    )?;
+                    stage_lrc_file(dest, &wire, request, caller_live)?.publish()?;
                     total_lrc_shard_bytes = total_lrc_shard_bytes.saturating_add(wire.len() as u64);
                 }
             }
@@ -891,17 +892,8 @@ impl OneNode {
             let manifest_wire = manifest.encode();
             for &domain_idx in &manifest_replicas {
                 ensure_live(request, caller_live)?;
-                let manifests_dir = validated.roots[domain_idx]
-                    .join(LRC_DIR_NAME)
-                    .join("manifests");
                 let dest = lrc_manifest_path(&validated.roots[domain_idx], *oid);
-                write_lrc_file_atomic_cancellable(
-                    &manifests_dir,
-                    &dest,
-                    &manifest_wire,
-                    request,
-                    caller_live,
-                )?;
+                stage_lrc_file(dest, &manifest_wire, request, caller_live)?.publish()?;
                 total_manifest_bytes =
                     total_manifest_bytes.saturating_add(manifest_wire.len() as u64);
             }
@@ -947,10 +939,10 @@ impl OneNode {
         })
     }
 
-    /// Scrubs and repairs primary objects AND missing/corrupt LRC shards under
-    /// `DUR-002-LRC-V3`, reading **only `k / l` local-group peers (50% fewer bytes)**
-    /// for single-shard repairs and falling back to global RFC 6330 RaptorQ
-    /// quarantine decoding for 2 same-group failures.
+    /// Checks primaries and shard metadata. With a healthy primary, a single
+    /// data or local parity erasure needs only `k / l` peers. Missing global
+    /// parity and two losses in one group use full reconstruction. Use
+    /// [`Self::audit_por_lrc_in`] to check shards outside the repair read set.
     pub async fn repair_raptorq_lrc_in(
         &self,
         request: &NodeRequestContext,
@@ -1057,6 +1049,7 @@ impl OneNode {
             // The cheap scan detects erasures and size changes. A peer may
             // still fail its digest check when we actually read its bytes.
             let mut repairs = Vec::with_capacity(manifest.chunks.len());
+            let mut visible_losses = BTreeSet::new();
             for chunk in &manifest.chunks {
                 ensure_live(request, caller_live)?;
                 let mut missing = Vec::new();
@@ -1078,6 +1071,7 @@ impl OneNode {
                             });
                         }
                     }
+                    visible_losses.insert((chunk.chunk_index, index as u16));
                     missing.push(index as u16);
                 }
                 repairs.push(LrcChunkRepair::new(chunk, missing));
@@ -1188,7 +1182,40 @@ impl OneNode {
                 continue;
             }
 
-            // All requested replacements are already verified in quarantine.
+            // Stage the entire object before the last authority and cancellation
+            // checks. An aborted stage drops every unpublished file.
+            let mut pending_shards = Vec::new();
+            if options.heal_missing_domains {
+                for repair in repairs {
+                    let chunk = repair.chunk.chunk_index;
+                    for (domain, wire) in repair.staged {
+                        let root = &validated.roots[usize::from(domain)];
+                        ensure_lrc_domain_dirs(root)?;
+                        let dest = lrc_shard_path(root, *oid, chunk, domain);
+                        let pending = stage_lrc_file(dest, &wire, request, caller_live)?;
+                        pending_shards.push((visible_losses.contains(&(chunk, domain)), pending));
+                    }
+                }
+            }
+            // A failed rename can leave a prefix visible across devices. Fix
+            // same-size damage before removing the trigger for a retry, even
+            // when the trigger is in an earlier chunk or the primary itself.
+            pending_shards.sort_by_key(|(visible, _)| *visible);
+            let mut pending_manifests = Vec::new();
+            if !absent_replicas.is_empty() {
+                let manifest_wire = manifest.encode();
+                for index in absent_replicas {
+                    let root = &validated.roots[index];
+                    ensure_lrc_domain_dirs(root)?;
+                    let path = lrc_manifest_path(root, *oid);
+                    pending_manifests.push(stage_lrc_file(
+                        path,
+                        &manifest_wire,
+                        request,
+                        caller_live,
+                    )?);
+                }
+            }
             let _lease = self.try_object_gc_lease().map_err(|_| {
                 StorageMaintenanceRefusal::Raptor(RaptorRefusal::PlacementPublicationRefused)
             })?;
@@ -1200,8 +1227,13 @@ impl OneNode {
                 caller_live,
             )
             .await?;
+            ensure_live(request, caller_live)?;
+            // Drain the verified batch once publication begins.
+            for (_, pending) in pending_shards {
+                pending.publish()?;
+                domain_shards_healed = domain_shards_healed.saturating_add(1);
+            }
             if let Some(rebuilt) = primary_replacement {
-                ensure_live(request, caller_live)?;
                 self.fabric.repair_corrupt_or_missing_object(&rebuilt)?;
                 objects_repaired = objects_repaired.saturating_add(1);
                 if manifest.total_payload_bytes > CHUNK_BLOCK_BYTES as u64 {
@@ -1209,44 +1241,16 @@ impl OneNode {
                         chunked_large_objects_repaired.saturating_add(1);
                 }
             }
-            if options.heal_missing_domains {
-                for repair in repairs {
-                    for (domain, wire) in repair.staged {
-                        let root = &validated.roots[usize::from(domain)];
-                        ensure_lrc_domain_dirs(root)?;
-                        let dest = lrc_shard_path(root, *oid, repair.chunk.chunk_index, domain);
-                        write_lrc_file_atomic_cancellable(
-                            &root.join(LRC_DIR_NAME).join("shards"),
-                            &dest,
-                            &wire,
-                            request,
-                            caller_live,
-                        )?;
-                        domain_shards_healed = domain_shards_healed.saturating_add(1);
-                    }
-                }
-            }
-            if !absent_replicas.is_empty() {
-                let manifest_wire = manifest.encode();
-                for index in absent_replicas {
-                    let root = &validated.roots[index];
-                    let path = lrc_manifest_path(root, *oid);
-                    if !path
-                        .try_exists()
-                        .map_err(|error| StorageMaintenanceRefusal::Io {
-                            operation: "stat_lrc_manifest",
-                            detail: error.to_string(),
-                        })?
-                    {
-                        ensure_lrc_domain_dirs(root)?;
-                        write_lrc_file_atomic_cancellable(
-                            &root.join(LRC_DIR_NAME).join("manifests"),
-                            &path,
-                            &manifest_wire,
-                            request,
-                            caller_live,
-                        )?;
-                    }
+            for pending in pending_manifests {
+                if !pending
+                    .dest
+                    .try_exists()
+                    .map_err(|error| StorageMaintenanceRefusal::Io {
+                        operation: "stat_lrc_manifest",
+                        detail: error.to_string(),
+                    })?
+                {
+                    pending.publish()?;
                 }
             }
         }
@@ -1481,8 +1485,15 @@ impl OneNode {
                     global_equivalent_bytes = global_equivalent_bytes
                         .saturating_add(repair.global_bytes(options.geometry.k));
 
-                    // Revalidate live authority head + retention membership under exclusive
-                    // lease BEFORE atomically publishing healed shards!
+                    let mut pending_shards = Vec::with_capacity(repair.staged.len());
+                    for (failed_d, wire) in repair.staged {
+                        let root = &validated.roots[usize::from(failed_d)];
+                        ensure_lrc_domain_dirs(root)?;
+                        let dest = lrc_shard_path(root, *oid, chunk.chunk_index, failed_d);
+                        pending_shards
+                            .push((failed_d, stage_lrc_file(dest, &wire, request, caller_live)?));
+                    }
+                    // Audit healing publishes one verified chunk at a time.
                     let _lease = self.try_object_gc_lease().map_err(|_| {
                         StorageMaintenanceRefusal::Raptor(
                             RaptorRefusal::PlacementPublicationRefused,
@@ -1497,17 +1508,9 @@ impl OneNode {
                     )
                     .await?;
 
-                    for (failed_d, wire) in repair.staged {
-                        let root = &validated.roots[usize::from(failed_d)];
-                        ensure_lrc_domain_dirs(root)?;
-                        let dest = lrc_shard_path(root, *oid, chunk.chunk_index, failed_d);
-                        write_lrc_file_atomic_cancellable(
-                            &root.join(LRC_DIR_NAME).join("shards"),
-                            &dest,
-                            &wire,
-                            request,
-                            caller_live,
-                        )?;
+                    ensure_live(request, caller_live)?;
+                    for (failed_d, pending) in pending_shards {
+                        pending.publish()?;
                         shards_healed = shards_healed.saturating_add(1);
                         healed_domains_set.insert(failed_d);
                     }
