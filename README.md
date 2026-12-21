@@ -2272,6 +2272,58 @@ RaptorQ applies only to registered immutable classes where coding wins against s
 
 See [`docs/RAPTORQ_PERMEATION_MAP.md`](docs/RAPTORQ_PERMEATION_MAP.md).
 
+#### When a missing shard hides a second failure
+
+Suppose a disk fails and another disk returns a file of the right size with
+one byte changed. Restoring just the missing file leaves the repository one
+failure closer to data loss. The [one-node repair path](crates/fgit-node/src/storage_maintenance/raptorq_repair/lrc_por.rs)
+keeps track of which shards it actually read and which ones matched the
+manifest. A peer that fails verification joins the list of files to replace.
+
+The opt-in `lrc-8-2-2` profile divides each chunk into eight data shards.
+Each group of four has one XOR parity shard. Two additional RaptorQ shards
+cover the whole chunk. Each row below assumes a healthy primary object and
+a single affected chunk. The [node tests](crates/fgit-node/tests/raptorq_striped_large_blob.rs)
+exercise the read counts and compare the restored files byte for byte.
+
+| What went wrong | How repair proceeds | Shard files read |
+|---|---|---:|
+| One local parity shard is missing | XOR the four data shards in its group | 4 |
+| One data shard in each group is missing | Rebuild each independently from three data shards and local parity | 8 |
+| Two data shards in the same group are missing | Gather the survivors for global recovery | 10 |
+| One data shard is missing and a peer in its group is corrupt | Keep the good reads, discard the damaged input, recover both | 11 |
+
+`repair_bytes_read` includes damaged shard bytes read during recovery.
+`global_equivalent_bytes` counts one full set of data shards per reconstructed
+chunk. Two separate XOR repairs in the same chunk can therefore save no
+bytes at all. These counters exclude primary object reads, manifests,
+metadata probes and the work of generating audit proofs.
+
+**Choose the command by the symptom.** For an already protected repository,
+use the same object format, key ring and ordered `--domain-store` paths as
+the original `fg repair protect` invocation. The order assigns shard numbers.
+
+- `fg repair run` checks the primary and looks for missing or wrong-sized
+  shards. It reads peers as needed. A quiet run can miss same-size corruption
+  in a shard it never opens. Exit 3 on a repairable preview lets you inspect
+  the plan before repeating it with `--apply --expected-head "$snapshot_token"`.
+  Take the token from the preview. A changed head requires a fresh decision.
+- `fg repair audit-por` checks the protected shards even when the primary
+  is healthy. Add `--heal` to repair failures. `fg doctor --audit-durability`
+  also reports the audit as a structured card. The local responder reads
+  each shard to construct its proof. The [32 KiB ceiling](crates/fgit-repair/src/por.rs)
+  applies to one encoded proof. It says nothing about total disk reads.
+- Let the verifier choose a fresh nonce from OS entropy. The explicit
+  `--nonce-hex` option supports reproducible inputs. The replay guard lasts
+  for one invocation, so callers supplying nonces must ensure freshness
+  across invocations.
+
+The [dual-format exercise](scripts/e2e/suites/repair/lrc_por_e2e.sh) uses
+disposable repositories, an explicit logical-domain simulation and a pinned
+Git oracle. It checks the mixed failure, a clean retry, audit healing, primary
+loss and bundle identity. Physical device independence and remote proof
+transport require separate evidence.
+
 ### 9. Identity-bound conformal/e-process policy
 
 Conformal bounds, e-processes/e-martingales, no-regret controllers, off-policy evaluation, changepoint detection, Beta posteriors, and Lyapunov/progress governors may adapt bounded operational policies such as:

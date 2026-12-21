@@ -49,6 +49,7 @@ A decoder returning bytes is only `CandidateReconstructed`. Success requires exa
 | Admitted Git object microsegment | MUST encode in managed durable profile | deterministic sealed microsegment | segment digest, Merkle/index/footer, every record length/type/native OID/strong envelope digest | object manifest + object-closure root |
 | Large repository segment (unstriped 2-domain `DUR-002`) | MUST encode in managed durable profile | exact sealed segment bytes (<= 4.125 MiB) | digest, Merkle root, manifest, authenticated index, every referenced object | segment-manifest/retention roots |
 | Striped multi-domain & chunked large object (`DUR-002-STRIPED-V2`) | MUST encode when `< 1.5x` total storage or `> 4.125 MiB` blob durability is required | canonical payload partitioned into deterministic 4 MiB chunks (`ChunkedRaptorQManifest` `FGCM0001`), each systematically striped `(k, m)` across `k + m` strictly distinct failure domains (`FGRS0001`) | per-symbol secret-keyed MAC, shard SHA-256, chunk SHA-256, domain-separated SHA-256 Merkle root, native Git OID (SHA-1/SHA-256), strong SHA-256 payload digest, and live authority head revalidation | segment-manifest and object-closure roots |
+| Local reconstruction codes (`DUR-002-LRC-V3`) | MAY encode for opt-in local recovery | canonical admitted object payload, chunked with `FGLC0001` manifests and `FGLS0001` shard bundles | original shard digests and proof roots, verified chunk descriptors on re-encoding, native and strong object identities on full recovery, live head and retention membership | segment-manifest and object-closure roots |
 | Transaction seal body | EXEMPT | canonical immutable seal bytes | strong put-if-absent, exact request commitment, authority replay | seal namespace and decision stream |
 | Prepared transaction capsule | POLICY | exact immutable prepared-candidate bytes | digest, base head receipt, witnesses, object/effect roots, expiry | active-seal/preparation roots |
 | Repository Decision Batch record | EXEMPT at individual record layer | canonical batch bytes | digest, predecessor head/batch, sequences, RCR/refusal/effect roots | repository authority head |
@@ -173,6 +174,21 @@ FrankenGit separates two explicit `DUR-002` durability profiles so storage ampli
    - `(k=6, m=2)` across 8 distinct domains achieves `< 1.45x` (`~1.41x` total persisted storage including shard headers, 32-byte keyed MACs, and replicated manifests) while tolerating ANY 2 simultaneous domain losses (including total loss of the primary node object fabric) under bounded `<= 16 MiB` decode scratch.
    - **Device-independence rule and explicit non-claim:** Placement refuses overlapping paths or any two domains sharing an OS filesystem device (`st_dev`) unless the operator explicitly selects test-only logical simulation (`--allow-logical-domain-test-only`), which emits `non_claim = "logical_domain_test_only"`. Physical hardware/disk-failure independence requires distinct physical/cloud failure domains.
    - **Atomic migration (`DUR-002 -> DUR-002-STRIPED-V2`):** Opt-in `--migrate-from-unstriped` writes all shards and manifests, verifies full disk readback of every shard digest across all `k + m` domains, and activates `striped_profile.active` root-last; legacy unstriped `.rq` custody stays completely intact if interrupted before activation.
+
+**Optional local repair profile.** [`DUR-002-LRC-V3`](../crates/fgit-raptorq/src/lrc.rs)
+adds a separate recovery option for admitted object payloads. The CLI selects
+`lrc-8-2-2` or `lrc-6-2-2`. Each uses two disjoint XOR groups and two
+global parity shards. The manifest has three replicas. Placement requires
+distinct devices outside primary storage. Logical-domain tests explicitly
+waive device independence and carry that limitation in their reports.
+
+The [codec](../crates/fgit-raptorq/src/striped.rs) limits a chunk to 4 MiB
+and decoder scratch to 16 MiB. The LRC wire limits are 4 MiB per manifest
+and 8 MiB per shard. Whole-object reconstruction also retains survivor
+buffers and the decoded payload. The scratch limit covers only the codec.
+The [one-node campaign](../scripts/e2e/suites/repair/lrc_por_e2e.sh) targets
+this opt-in path. It confers no remote storage or release qualification.
+The existing managed profile requirements above still apply.
 
 ### 5.3 Padding
 
