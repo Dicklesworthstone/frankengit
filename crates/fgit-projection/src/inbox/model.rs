@@ -2,13 +2,14 @@
 //! Manual implementations keep the admitted sqlmodel-core/driver closure;
 //! schema and statements consume this metadata rather than a parallel schema.
 
+use asupersync::Cx;
 use fgit_crypto::{DigestHasher, Sha256Hasher, lowercase_hex};
 use sqlmodel_core::field::FieldInfo;
 use sqlmodel_core::{Model, Row, SqlType, Value};
 
 use super::{
     InboxError, InboxQuery, InboxReason, InboxRefusal, InboxRow, InboxSnapshot,
-    InboxSnapshotBinding, checked_counter,
+    InboxSnapshotBinding, check_sync_live, checked_counter,
 };
 
 const PROFILE: &str = "frankengit/thread-notification-inbox/v3";
@@ -73,20 +74,26 @@ impl StoredInbox {
         })
     }
 
-    pub fn matches(&self, binding: &InboxSnapshotBinding) -> bool {
+    // Compare rows across heads only for the same disposable inbox. The host
+    // always supplies the complete freshly authorized set for the new head.
+    pub fn same_inbox(&self, binding: &InboxSnapshotBinding) -> bool {
         self.singleton == 1
             && self.profile == PROFILE
             && self.schema_generation == SCHEMA_GENERATION
             && self.tenant == binding.tenant.to_string()
             && self.repository == binding.repository.to_string()
             && self.incarnation == binding.incarnation.to_string()
+            && self.principal == binding.principal.to_string()
+            && self.target_kind == binding.kind.name()
+    }
+
+    pub fn matches(&self, binding: &InboxSnapshotBinding) -> bool {
+        self.same_inbox(binding)
             && self.authority_head == binding.authority_head.to_string()
             && u64::try_from(self.authority_head_generation).ok()
                 == Some(binding.authority_head_generation)
             && self.forge_position_root == binding.forge_position_root.to_string()
             && self.outbox_root == binding.outbox_root.to_string()
-            && self.principal == binding.principal.to_string()
-            && self.target_kind == binding.kind.name()
             && self.content_digest.len() == 64
     }
 }
@@ -236,6 +243,54 @@ pub(super) struct StoredThread {
     reason_mask: i64,
     muted: i64,
     unread: i64,
+}
+
+/// A merge of the two number-ordered sets. Only equal, fully decoded rows
+/// survive in place. None selects a full replacement in the same transaction.
+#[derive(Default)]
+pub(super) struct ThreadChanges<'a> {
+    pub remove: Vec<i64>,
+    pub insert: Vec<&'a StoredThread>,
+}
+
+impl<'a> ThreadChanges<'a> {
+    pub fn between(
+        cx: &Cx,
+        stored: Vec<Row>,
+        offered: &'a [StoredThread],
+    ) -> Result<Option<Self>, InboxError> {
+        let mut changes = Self::default();
+        let mut remaining = offered.iter().peekable();
+        let mut last = 0;
+        for (index, row) in stored.into_iter().enumerate() {
+            if index.is_multiple_of(128) {
+                check_sync_live(cx)?;
+            }
+            let Ok(old) = StoredThread::from_row(&row) else {
+                return Ok(None);
+            };
+            if old.thread_number <= last {
+                return Ok(None);
+            }
+            last = old.thread_number;
+            while let Some(new) = remaining.next_if(|new| new.thread_number < last) {
+                changes.insert.push(new);
+            }
+            match remaining.next_if(|new| new.thread_number == last) {
+                Some(new) if *new == old => continue,
+                Some(new) => changes.insert.push(new),
+                None => {}
+            }
+            changes.remove.push(last);
+        }
+        changes.insert.extend(remaining);
+        // A full rewrite costs one bulk delete plus one insert per row.
+        // Use it for dense changes instead of issuing more statements.
+        if changes.remove.len() + changes.insert.len() > offered.len() {
+            return Ok(None);
+        }
+        Ok(Some(changes))
+    }
 }
 
 impl StoredThread {

@@ -451,6 +451,30 @@ complete generation in one transaction. The marker binds tenant, repository,
 incarnation, selected head and generation, forge and outbox roots, principal,
 thread kind, schema, row count and content digest.
 
+### What changes on disk after one notification
+
+When the inbox belongs to the same tenant, repository, incarnation, principal
+and thread kind, synchronization walks the stored and freshly authorized rows
+in thread-number order. A row present only in storage disappears. A newly
+visible row is inserted. If the number occurs in both sets, all fields must
+match to leave the row untouched. This includes mute state, read position,
+selection reasons and the latest activity by another principal. The comparison
+also covers threads outside the requested page.
+
+For example, marking one thread read in an otherwise unchanged large inbox
+replaces that thread and the complete marker. An unrelated publication can
+advance the head with only a marker replacement. Repeating the same snapshot
+without a visibility change writes nothing. Current visibility can also remove
+a thread at a retained head, so equal head IDs alone never justify reuse.
+
+The merge takes linear work in the two ordered lists. If individual deletes
+and inserts would require as many statements as clearing the thread table
+and repopulating it, the session replaces all rows. It also replaces them
+when the recipient changes, the stored count disagrees or the existing
+generation cannot be compared. The new marker is written last in the same
+transaction. These savings apply to database writes. Every request still
+constructs the complete authorized input.
+
 The session retains the normalized input through the page read. In a separate
 read transaction it checks the marker, total count and ordered matches against
 that input, including the extra match that determines the next cursor. This
@@ -458,7 +482,9 @@ detects a change that hides a thread between synchronization and paging even
 when the stored count stays unchanged. The page check covers the requested
 window. Full row comparison happens at synchronization. The node awaits
 session close on success and failure and can rebuild once from the authorized
-snapshot on recoverable projection failure while the request is live. Display
+snapshot on recoverable projection failure while the request is live. A
+transient database conflict or unacknowledged commit or rollback stops that
+request without wiping the projection. Display
 fields come from that same source. The file is disposable and grants no access.
 
 Automatic repair and `fg inbox rebuild` reset the selected database in place

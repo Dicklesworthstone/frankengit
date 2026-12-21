@@ -375,8 +375,16 @@ impl Drop for ProjectionLease<'_> {
     }
 }
 
-const fn is_recoverable_projection_error(error: &InboxError) -> bool {
+fn is_recoverable_projection_error(error: &InboxError) -> bool {
     match error {
+        // Contention and uncertain finalization do not establish damage. A
+        // retry needs a fresh transaction, never a wipe of this generation.
+        InboxError::Storage(fgit_projection::ProjectionError::Sql(error))
+            if error.is_retryable() =>
+        {
+            false
+        }
+        InboxError::CommitUncertain { .. } | InboxError::RollbackFailed { .. } => false,
         InboxError::Storage(
             fgit_projection::ProjectionError::Cancelled { .. }
             | fgit_projection::ProjectionError::Panicked { .. }
@@ -389,10 +397,7 @@ const fn is_recoverable_projection_error(error: &InboxError) -> bool {
             | InboxRefusal::PageLimit { .. }
             | InboxRefusal::DuplicateThread(_),
         ) => false,
-        InboxError::Storage(_)
-        | InboxError::Refusal(_)
-        | InboxError::CommitUncertain { .. }
-        | InboxError::RollbackFailed { .. } => true,
+        InboxError::Storage(_) | InboxError::Refusal(_) => true,
     }
 }
 
@@ -686,11 +691,6 @@ impl OneNode {
         let (binding, mut threads) = self
             .notification_source_in(request, session, options.kind, options.expected_head)
             .await?;
-        let rows: Vec<InboxRow> = threads
-            .values()
-            .filter(|t| !t.reasons.is_empty() || t.mode == NotificationMode::Muted)
-            .map(NotificationThreadView::row)
-            .collect();
         let cx = request
             .authority()
             .attached_native_cx()
@@ -720,19 +720,29 @@ impl OneNode {
             ensure_live()?;
             lease.wipe()?;
         }
-        let snapshot = InboxSnapshot { binding, rows };
+        // Keep the authorized views for hydration. Only derive a second set
+        // of storage rows if a closed session really needs recovery.
+        let snapshot = || InboxSnapshot {
+            binding,
+            rows: threads
+                .values()
+                .filter(|t| !t.reasons.is_empty() || t.mode == NotificationMode::Muted)
+                .map(NotificationThreadView::row)
+                .collect(),
+        };
         let (sync_outcome, page) =
-            match run_inbox_projection_once(&cx, &lease, snapshot.clone(), query).await? {
+            match run_inbox_projection_once(&cx, &lease, snapshot(), query).await? {
                 Ok(ok) => ok,
                 Err(first_error) if is_recoverable_projection_error(&first_error) => {
                     ensure_live()?;
                     lease.wipe()?;
-                    run_inbox_projection_once(&cx, &lease, snapshot, query)
+                    run_inbox_projection_once(&cx, &lease, snapshot(), query)
                         .await?
                         .map_err(NotificationReadRefusal::projection)?
                 }
                 Err(error) => return Err(NotificationReadRefusal::projection(error)),
             };
+        ensure_live()?;
         let mut result = Vec::with_capacity(page.rows.len());
         for row in page.rows {
             let view = threads
@@ -834,6 +844,28 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn recovery_preserves_uncertain_finalization_and_repairs_corrupt_rows() {
+        use super::{InboxError, InboxRefusal, is_recoverable_projection_error};
+        use fgit_projection::ProjectionError;
+
+        let interrupted = || Box::new(ProjectionError::Interrupted("inbox_finalization"));
+        assert!(!is_recoverable_projection_error(
+            &InboxError::CommitUncertain {
+                failure: interrupted(),
+            }
+        ));
+        assert!(!is_recoverable_projection_error(
+            &InboxError::RollbackFailed {
+                cause: Some(Box::new(InboxRefusal::CorruptRow.into())),
+                failure: interrupted(),
+            }
+        ));
+        assert!(is_recoverable_projection_error(
+            &InboxRefusal::CorruptRow.into()
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

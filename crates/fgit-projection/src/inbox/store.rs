@@ -108,6 +108,14 @@ pub(super) fn all_threads() -> String {
     )
 }
 
+pub(super) fn delete_thread() -> String {
+    format!(
+        "{} WHERE {} = ?1",
+        delete::<StoredThread>(),
+        quoted(StoredThread::PRIMARY_KEY[0])
+    )
+}
+
 /// Column selectors are indexes into the one SQLModel schema, not accepted
 /// names or expressions supplied by a request.
 fn thread_column(index: usize) -> String {

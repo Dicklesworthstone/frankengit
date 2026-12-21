@@ -1,4 +1,4 @@
-//! Request-owned, exact-source issue and discussion notification inboxes.
+//! Request-owned, exact-source issue, discussion and pull request inboxes.
 //!
 //! Canonical thread histories and recipient-owned preferences remain outside
 //! this crate. The host authenticates the recipient, reads one verified source
@@ -31,7 +31,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use model::{StoredInbox, StoredThread};
+use model::{StoredInbox, StoredThread, ThreadChanges};
 
 /// Maximum complete thread rows accepted from one bounded canonical source.
 pub const MAX_INBOX_ROWS: usize = 16_384;
@@ -411,13 +411,7 @@ impl<C: Connection> InboxSession<C> {
                 "inbox_replace_generation"
             ));
         }
-        for row in &offered.threads {
-            let (statement, parameters) = store::insert(row);
-            checked!(flatten(
-                tx.execute(cx, &statement, &parameters).await,
-                "inbox_insert_thread"
-            ));
-        }
+        checked!(insert_threads(&tx, cx, &offered.threads, "inbox_insert_thread").await);
         let (statement, parameters) = store::insert(&offered.marker);
         checked!(flatten(
             tx.execute(cx, &statement, &parameters).await,
@@ -437,13 +431,15 @@ impl<C: Connection> InboxSession<C> {
     /// Synchronize durable projection rows against a verified canonical
     /// snapshot, reusing the persisted watermark without rewriting rows when
     /// the stored marker, binding, content digest, and rows already match, and
-    /// atomically replacing the stored generation when the basis or visible row
-    /// set changed (or when stored rows/schema were tampered with).
+    /// atomically installing a new generation when the basis or visible row
+    /// set changes. Within one inbox we compare every stored row and only
+    /// rewrite differences when that costs fewer statements than replacement.
     pub async fn sync_snapshot(
         &mut self,
         cx: &Cx,
         snapshot: InboxSnapshot,
     ) -> Result<InboxSyncOutcome, InboxError> {
+        check_sync_live(cx)?;
         let offered = prepare_snapshot(snapshot)?;
         let tx = flatten(self.connection.begin(cx).await, "inbox_begin_sync")?;
         macro_rules! checked {
@@ -476,26 +472,28 @@ impl<C: Connection> InboxSession<C> {
                 }
             },
             Ok(None) => None,
-            Err(ProjectionError::Sql(_)) => {
+            Err(ProjectionError::Sql(error)) if !error.is_retryable() => {
                 drop_legacy_tables = true;
                 None
             }
             Err(error) => return Err(rollback(tx, cx, Some(error.into())).await),
         };
+        let mut changes = None;
         if let Some(held) = held
-            && held == offered.marker
             && held.complete == 1
+            && (0..=MAX_INBOX_ROWS as i64).contains(&held.row_count)
+            && held.same_inbox(&offered.binding)
         {
             match flatten(
                 tx.query(cx, &store::all_threads(), &[]).await,
                 "inbox_sync_verify_threads",
             ) {
-                Ok(stored) => {
-                    if let Ok(observed) = stored
-                        .iter()
-                        .map(StoredThread::from_row)
-                        .collect::<sqlmodel_core::Result<Vec<_>>>()
-                        && observed == offered.threads
+                Ok(stored) if i64::try_from(stored.len()).ok() == Some(held.row_count) => {
+                    changes = checked!(ThreadChanges::between(cx, stored, &offered.threads));
+                    if held == offered.marker
+                        && changes
+                            .as_ref()
+                            .is_some_and(|delta| delta.remove.is_empty() && delta.insert.is_empty())
                     {
                         if let Err(failure) = flatten(tx.rollback(cx).await, "inbox_finish_reuse") {
                             return Err(InboxError::RollbackFailed {
@@ -507,12 +505,14 @@ impl<C: Connection> InboxSession<C> {
                         return Ok(InboxSyncOutcome::ReusedWatermark);
                     }
                 }
-                Err(ProjectionError::Sql(_)) => {
+                Ok(_) => {} // Count drift or overflow requires full replacement.
+                Err(ProjectionError::Sql(error)) if !error.is_retryable() => {
                     drop_legacy_tables = true;
                 }
                 Err(error) => return Err(rollback(tx, cx, Some(error.into())).await),
             }
         }
+        checked!(check_sync_live(cx));
         if drop_legacy_tables {
             for statement in [
                 store::drop_table::<StoredThread>(),
@@ -526,28 +526,43 @@ impl<C: Connection> InboxSession<C> {
                 ));
             }
         } else {
-            for statement in [
-                store::delete::<StoredThread>(),
-                store::delete::<StoredInbox>(),
-            ] {
+            checked!(flatten(
+                tx.execute(cx, &store::delete::<StoredInbox>(), &[]).await,
+                "inbox_sync_clear_marker"
+            ));
+            if let Some(delta) = &changes {
+                let statement = store::delete_thread();
+                for &number in &delta.remove {
+                    let removed = checked!(flatten(
+                        tx.execute(cx, &statement, &[sqlmodel_core::Value::BigInt(number)])
+                            .await,
+                        "inbox_sync_remove_thread"
+                    ));
+                    if removed != 1 {
+                        return Err(rollback(tx, cx, Some(InboxRefusal::CorruptRow.into())).await);
+                    }
+                }
+            } else {
                 checked!(flatten(
-                    tx.execute(cx, &statement, &[]).await,
+                    tx.execute(cx, &store::delete::<StoredThread>(), &[]).await,
                     "inbox_sync_replace_generation"
                 ));
             }
         }
-        for row in &offered.threads {
-            let (statement, parameters) = store::insert(row);
-            checked!(flatten(
-                tx.execute(cx, &statement, &parameters).await,
-                "inbox_sync_insert_thread"
-            ));
+        if let Some(delta) = changes {
+            checked!(insert_threads(&tx, cx, delta.insert, "inbox_sync_insert_thread").await);
+        } else {
+            checked!(insert_threads(&tx, cx, &offered.threads, "inbox_sync_insert_thread").await);
         }
+        checked!(check_sync_live(cx));
         let (statement, parameters) = store::insert(&offered.marker);
-        checked!(flatten(
+        let inserted = checked!(flatten(
             tx.execute(cx, &statement, &parameters).await,
             "inbox_sync_install_complete"
         ));
+        if inserted != 1 {
+            return Err(rollback(tx, cx, Some(InboxRefusal::IncompleteSnapshot.into())).await);
+        }
         match flatten(tx.commit(cx).await, "inbox_sync_commit") {
             Ok(()) => {
                 self.installed = Some(offered);
@@ -689,6 +704,32 @@ async fn rollback<T: TransactionOps>(tx: T, cx: &Cx, cause: Option<InboxError>) 
             failure: Box::new(failure),
         },
     }
+}
+
+async fn insert_threads<'a>(
+    tx: &impl TransactionOps,
+    cx: &Cx,
+    rows: impl IntoIterator<Item = &'a StoredThread>,
+    step: &'static str,
+) -> Result<(), InboxError> {
+    for row in rows {
+        let (statement, parameters) = store::insert(row);
+        if flatten(tx.execute(cx, &statement, &parameters).await, step)? != 1 {
+            return Err(InboxRefusal::CorruptRow.into());
+        }
+    }
+    Ok(())
+}
+
+fn check_sync_live(cx: &Cx) -> Result<(), InboxError> {
+    if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+        return Err(ProjectionError::Cancelled {
+            step: "inbox_sync",
+            reason: Box::new(reason),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn prepare_snapshot(mut snapshot: InboxSnapshot) -> Result<PreparedInbox, InboxError> {

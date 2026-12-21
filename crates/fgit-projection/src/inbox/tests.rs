@@ -383,6 +383,13 @@ fn cancelled_request_returns_no_page_and_explicitly_closes_its_worker() {
         session.install_snapshot(&cx, snapshot()).await?;
         cx.set_cancel_requested(true);
         assert!(matches!(
+            session.sync_snapshot(&cx, snapshot()).await,
+            Err(InboxError::Storage(ProjectionError::Cancelled {
+                step: "inbox_sync",
+                ..
+            }))
+        ));
+        assert!(matches!(
             session.read_page(&cx, &binding(), query(100)).await,
             Err(InboxError::Storage(ProjectionError::Cancelled {
                 step: "inbox_begin_read",
@@ -626,6 +633,152 @@ fn file_backed_sync_reuses_matching_watermark_and_invalidates_on_basis_or_visibi
         }
     });
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn file_backed_sparse_sync_only_writes_the_changed_rows_and_complete_marker() {
+    async fn changes(session: &InboxSession, cx: &Cx) -> Result<i64, InboxError> {
+        let count = flatten(
+            session
+                .connection
+                .query_one(cx, "SELECT total_changes() AS row_count", &[])
+                .await,
+            "inbox_test_changes",
+        )?;
+        model::read_count(count.as_ref())
+    }
+
+    let (dir, db) = scratch_db_path("sparse");
+    run_case(|cx| async move {
+        let mut initial = InboxSnapshot {
+            binding: binding(),
+            rows: (1..=64).map(row).collect(),
+        };
+        initial.binding.kind = InboxKind::PullRequest;
+        let mut seed = InboxSession::open_file(&db)?;
+        seed.sync_snapshot(&cx, initial.clone()).await?;
+        seed.close(&cx).await?;
+
+        let mut session = InboxSession::open_file(&db)?;
+        let start = changes(&session, &cx).await?;
+        let mut advanced = initial.clone();
+        advanced.binding.authority_head = head(11);
+        advanced.binding.authority_head_generation += 1;
+        advanced.rows.reverse();
+        assert_eq!(
+            session.sync_snapshot(&cx, advanced.clone()).await?,
+            InboxSyncOutcome::InstalledGeneration
+        );
+        let marker_only = changes(&session, &cx).await?;
+        assert_eq!(marker_only - start, 2, "only replace the marker");
+        assert!(matches!(
+            session.read_page(&cx, &initial.binding, query(3)).await,
+            Err(InboxError::Refusal(InboxRefusal::SourceMismatch))
+        ));
+        assert_eq!(
+            session.sync_snapshot(&cx, advanced.clone()).await?,
+            InboxSyncOutcome::ReusedWatermark
+        );
+        assert_eq!(changes(&session, &cx).await?, marker_only);
+
+        // Exercise a visibility removal, a same-key change, a new high key
+        // and a filtered lookahead across generations.
+        advanced.binding.authority_head = head(12);
+        advanced.binding.authority_head_generation += 1;
+        advanced.rows.retain(|r| r.thread_number != 2);
+        advanced.rows.push(row(65));
+        let read = advanced
+            .rows
+            .iter_mut()
+            .find(|r| r.thread_number == 3)
+            .expect("seed thread");
+        read.preference_version = Some(1);
+        read.read_through = Some(7);
+        assert_eq!(
+            session.sync_snapshot(&cx, advanced.clone()).await?,
+            InboxSyncOutcome::InstalledGeneration
+        );
+        let edited = changes(&session, &cx).await?;
+        assert_eq!(edited - marker_only, 6, "two deletes, two inserts, marker");
+        let mut cold = InboxSession::open_memory()?;
+        cold.install_snapshot(&cx, advanced.clone()).await?;
+        let unread = InboxQuery {
+            unread_only: true,
+            ..query(2)
+        };
+        let page = session.read_page(&cx, &advanced.binding, unread).await?;
+        assert_eq!(thread_numbers(&page), [1, 4]);
+        assert_eq!(page.next_thread, Some(4));
+        for request in [
+            query(100),
+            unread,
+            InboxQuery {
+                after_thread: Some(63),
+                ..unread
+            },
+        ] {
+            assert_eq!(
+                session.read_page(&cx, &advanced.binding, request).await?,
+                cold.read_page(&cx, &advanced.binding, request).await?
+            );
+        }
+        cold.close(&cx).await?;
+
+        // Equal thread numbers and values across recipients must go through
+        // full replacement, even if their visible lists happen to coincide.
+        advanced.binding.principal = PrincipalId::from_bytes([99; 16]);
+        session.sync_snapshot(&cx, advanced.clone()).await?;
+        assert!(changes(&session, &cx).await? - edited >= 65);
+        assert_eq!(
+            session
+                .read_page(&cx, &advanced.binding, query(100))
+                .await?
+                .rows
+                .len(),
+            64
+        );
+        session.close(&cx).await
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_marker_write_rolls_back_sparse_changes_before_retry() {
+    run_case(|cx| async move {
+        let mut session = InboxSession::open_memory()?;
+        // A real constraint rejects the final marker after the thread writes.
+        let schema = store::create::<StoredInbox>();
+        let constrained = format!(
+            "{}, CHECK (authority_head_generation <> 8))",
+            schema.strip_suffix(')').expect("end of table definition")
+        );
+        flatten(
+            session.connection.execute(&cx, &constrained, &[]).await,
+            "inbox_reject_generation_eight",
+        )?;
+        let mut offered = snapshot();
+        session.sync_snapshot(&cx, offered.clone()).await?;
+        let request = InboxQuery {
+            include_muted: true,
+            ..query(100)
+        };
+        let original = session.read_page(&cx, &binding(), request).await?;
+        offered.rows.retain(|r| r.thread_number != 2);
+        offered.rows.push(row(5));
+        offered.binding.authority_head_generation = 8;
+        offered.binding.authority_head = head(8);
+        assert!(matches!(
+            session.sync_snapshot(&cx, offered.clone()).await,
+            Err(InboxError::Storage(ProjectionError::Sql(_)))
+        ));
+        assert_eq!(session.read_page(&cx, &binding(), request).await?, original);
+        offered.binding.authority_head_generation = 9;
+        offered.binding.authority_head = head(9);
+        session.sync_snapshot(&cx, offered.clone()).await?;
+        let changed = session.read_page(&cx, &offered.binding, request).await?;
+        assert_eq!(thread_numbers(&changed), [1, 3, 4, 5]);
+        session.close(&cx).await
+    });
 }
 
 #[test]
