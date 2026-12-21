@@ -443,21 +443,24 @@ def seed_corpus(corpus: Corpus, dst: Path) -> None:
 
 
 def measured_store(store: Path) -> dict:
-    """Reconcile the ladder's path accounting with the per-inode measurement."""
+    """Sum one audited allocation snapshot, with the transport counter limits."""
     try:
-        parts = ladder.measure_storage_root(store)
-    except ladder.LadderError as error:
+        parts = ladder.measure_stable_storage_root(store)
+    except ladder.UnknownStoragePathError as error:
         raise transport.Incomplete("unclassified storage component") from error
-    totals = transport.storage_counts(store)
+    except ladder.LadderError as error:
+        raise transport.Incomplete(f"cannot reconcile closed storage: {error}") from error
     components = {
         name: dict(logical_bytes=part.apparent_bytes, allocated_bytes=part.allocated_bytes,
                    regular_inodes=part.file_count)
         for name, part in parts.items()
     }
-    # The ladder counts paths. A hard link could otherwise inflate a component
-    # or assign the same bytes to two different components.
-    if any(sum(part[key] for part in components.values()) != total for key, total in totals.items()):
-        raise transport.Incomplete("storage components do not reconcile with unique inodes")
+    totals = dict(logical_bytes=0, allocated_bytes=0, regular_inodes=0)
+    for part in components.values():
+        for key, amount in part.items():
+            totals[key] = transport.checked_add(totals[key], amount)
+    if not totals["logical_bytes"]:
+        raise transport.Incomplete("empty storage measurement")
     return dict(totals, components=components)
 
 

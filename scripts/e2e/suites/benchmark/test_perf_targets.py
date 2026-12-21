@@ -680,6 +680,53 @@ class PerfTargetsUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(transport.Incomplete, "reconcile"):
                 pt.measured_store(store)
 
+    def test_store_reports_one_allocation_snapshot_during_writeback(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            data = store / "authority.fsqlite"
+            data.write_bytes(b"pages")
+            original = os.lstat
+            before = original(data)
+            first = True
+
+            def delayed_allocation(path, *args, **kwargs):
+                nonlocal first
+                st = original(path, *args, **kwargs)
+                if path == data and first:
+                    first = False
+                    return os.stat_result(st, dict(st_blocks=before.st_blocks + 8,
+                                                   st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns))
+                return st
+
+            with patch.object(os, "lstat", delayed_allocation):
+                totals = pt.measured_store(store)
+            self.assertEqual(totals["logical_bytes"], 5)
+            self.assertEqual(totals["allocated_bytes"], (before.st_blocks + 8) * 512)
+            self.assertEqual(totals["components"]["authority_db"]["allocated_bytes"],
+                             totals["allocated_bytes"])
+
+    def test_store_rejects_same_size_replacement_during_accounting(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            data = store / "authority.fsqlite"
+            data.write_bytes(b"pages")
+            original = os.lstat
+            first = True
+
+            def replace_after_read(path, *args, **kwargs):
+                nonlocal first
+                st = original(path, *args, **kwargs)
+                if path == data and first:
+                    first = False
+                    replacement = store / "replacement"
+                    replacement.write_bytes(b"other")
+                    replacement.replace(data)
+                return st
+
+            with patch.object(os, "lstat", replace_after_read), self.assertRaisesRegex(
+                    transport.Incomplete, "reconcile"):
+                pt.measured_store(store)
+
     def test_restored_store_charges_resume_files_separately_from_pack_cache(self):
         with tempfile.TemporaryDirectory() as root:
             store = Path(root)

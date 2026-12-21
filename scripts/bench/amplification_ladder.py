@@ -208,6 +208,19 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
     return _scan_storage_root(root, audit=False)[0]
 
 
+def measure_stable_storage_root(root: Path) -> Dict[str, ComponentBytes]:
+    """Count a closed store once per inode and check it stayed quiescent.
+
+    Both scans reject duplicate inodes. Report the first observation, including
+    its allocation, since deferred writeback may change st_blocks independently
+    of the file identities and logical contents checked by the second scan.
+    """
+    components, before = _scan_storage_root(root, audit=True)
+    if _scan_storage_root(root, audit=True)[1] != before:
+        raise LadderError("closed storage changed during measurement")
+    return components
+
+
 def _scan_storage_root(root: Path, *, audit: bool) -> tuple[Dict[str, ComponentBytes], bytes]:
     """Fingerprint a quiescent store while counting its original inodes."""
     if root.is_symlink():
