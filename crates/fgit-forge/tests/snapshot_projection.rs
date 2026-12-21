@@ -494,6 +494,42 @@ fn revoked_access_disclosure_fixture() {
         "historical policy is still displayed as immutable data"
     );
 
+    // The CLI supplies the actor's current visible refs as an allowlist.
+    // An explicitly allowed PR still requires both endpoints at read time.
+    let number = PullRequestNumber::try_new(99).unwrap();
+    let both = BTreeSet::from([confidential_ref.clone(), public_ref.clone()]);
+    for (allowed, revoked, expected) in [
+        (both.clone(), BTreeSet::new(), true),
+        (BTreeSet::from([public_ref.clone()]), BTreeSet::new(), false),
+        (
+            BTreeSet::from([confidential_ref.clone()]),
+            BTreeSet::new(),
+            false,
+        ),
+        (BTreeSet::new(), BTreeSet::new(), false),
+        (both, BTreeSet::from([public_ref.clone()]), false),
+    ] {
+        let visible = allowed
+            .difference(&revoked)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let filtered = SnapshotDisclosurePolicy::Restricted {
+            allowed_refs: Some(allowed),
+            revoked_refs: revoked,
+            allowed_prs: Some(BTreeSet::from([number])),
+            revoked_prs: BTreeSet::new(),
+            repository_access_revoked: false,
+        }
+        .filter_snapshot(snapshot_3.clone())
+        .unwrap();
+        assert_eq!(filtered.refs.into_keys().collect::<BTreeSet<_>>(), visible);
+        assert_eq!(filtered.pull_requests.contains_key(&number), expected);
+        assert_eq!(
+            filtered.historical_policy_epoch,
+            snapshot_3.historical_policy_epoch
+        );
+    }
+
     // If whole repository access is revoked under current policy
     let fully_revoked_policy = SnapshotDisclosurePolicy::revoked_actor();
     let err = fully_revoked_policy

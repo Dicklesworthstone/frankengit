@@ -184,16 +184,19 @@ impl SnapshotDisclosurePolicy {
                         reason: "current repository access is revoked; historical state cannot be disclosed",
                     });
                 }
-                snapshot.refs.retain(|name, _| {
+                // The compatibility PR projection must obey the same current
+                // source and target visibility as native historical PR reads.
+                let visible = |name: &[u8]| {
                     !revoked_refs.contains(name)
                         && allowed_refs
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(name))
-                });
+                };
+                snapshot.refs.retain(|name, _| visible(name));
                 snapshot.pull_requests.retain(|num, pr| {
                     !revoked_prs.contains(num)
-                        && !revoked_refs.contains(&pr.source_ref)
-                        && !revoked_refs.contains(&pr.target_ref)
+                        && visible(&pr.source_ref)
+                        && visible(&pr.target_ref)
                         && allowed_prs
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(num))
