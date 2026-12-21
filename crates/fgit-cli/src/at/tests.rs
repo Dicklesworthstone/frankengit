@@ -648,6 +648,10 @@ fn fg_at_projects_across_checkpoint_and_policy_epoch_transitions() {
         assert_eq!(decision_sequence, Some(covered_seq.get()));
         assert_eq!(prs_count, 1);
         assert!(snapshot_summary.contains(&format!("Head: {expected_head} (gen {generation})")));
+        assert!(snapshot_summary.contains(&format!(
+            "Retention Root: {}",
+            after_cp_head.body().unwrap().retention_root
+        )));
         assert!(snapshot_summary.contains(&format!("Policy Epoch: {}", before_epoch.get())));
         let reviews = |number| {
             node.runtime()

@@ -141,6 +141,7 @@ fn project(
         if result.effective_decision_sequence != selected.latest_decision_sequence
             || result.ref_root != selected.ref_root
             || result.forge_position_root != selected.forge_position_root
+            || result.retention_root != selected.retention_root
             || result.historical_policy_epoch != selected.policy_epoch
             || result.effective_committed_rcr_id != selected.latest_committed_rcr_id
         {

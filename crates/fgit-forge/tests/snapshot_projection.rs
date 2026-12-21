@@ -229,6 +229,13 @@ fn continuous_consistency_snapshot_at_latest_equals_live_projections() {
     // Continuous consistency verification
     verify_continuous_consistency(&snapshot, live_head_id, &live_head, &live_refs, &live_prs)
         .expect("continuous consistency check must succeed");
+    assert_eq!(snapshot.retention_root, live_head.retention_root);
+    let mut changed = snapshot;
+    changed.retention_root = fake_digest(40);
+    assert!(matches!(
+        verify_continuous_consistency(&changed, live_head_id, &live_head, &live_refs, &live_prs),
+        Err(SnapshotRefusal::ConsistencyMismatch { detail }) if detail.contains("retention_root")
+    ));
 }
 
 #[test]
@@ -262,7 +269,7 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
                 resulting_ref_root: fake_digest(i as u8),
                 resulting_forge_position_root: fake_digest((i + 50) as u8),
                 resulting_outcome_index_root: fake_digest(1),
-                resulting_retention_root: fake_digest(1),
+                resulting_retention_root: fake_digest((i + 70) as u8),
                 resulting_outbox_root: fake_digest(1),
                 resulting_policy_epoch: PolicyEpoch::try_new(1).unwrap(),
                 batch_evidence_root: fake_digest(1),
@@ -289,7 +296,7 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
         ref_root: fake_digest(total_decisions as u8),
         forge_position_root: fake_digest((total_decisions + 50) as u8),
         outcome_index_root: fake_digest(1),
-        retention_root: fake_digest(1),
+        retention_root: fake_digest((total_decisions + 70) as u8),
         outbox_root: fake_digest(1),
         configuration_root: fake_digest(1),
         policy_epoch: PolicyEpoch::try_new(1).unwrap(),
@@ -322,7 +329,7 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
             forge_position_root: fake_digest(65),
             object_closure_root: fake_digest(1),
             segment_manifest_root: fake_digest(1),
-            retention_root: fake_digest(1),
+            retention_root: fake_digest(85),
             configuration_root: fake_digest(1),
             policy_epoch: PolicyEpoch::try_new(1).unwrap(),
             format_registry_epoch: RegistryEpoch::try_new(1).unwrap(),
@@ -336,6 +343,66 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
     let capsules = vec![capsule_15];
     let genesis_refs = BTreeMap::new();
     let limits = SnapshotLimits::default();
+
+    let select = |target, candidates: &[CandidateCapsule], rows: &[HistoricalBatch]| {
+        project_snapshot_from_history(
+            target,
+            live_head_id,
+            &live_head,
+            candidates,
+            rows,
+            &genesis_refs,
+            &limits,
+        )
+    };
+    let position = PositionTarget::Capsule(capsule_15_id);
+    let mut activation = capsules[0].clone();
+    activation.capsule_id = fake_capsule_id(81);
+    activation.capsule.head_id = fake_head_id(81);
+    activation.capsule.head_generation = HeadGeneration::try_new(16).unwrap();
+    // A different head at the same decision cannot satisfy an exact ID.
+    for order in [
+        [activation.clone(), capsules[0].clone()],
+        [capsules[0].clone(), activation],
+    ] {
+        let exact = select(position, &order, &batches).unwrap();
+        assert_eq!(exact.used_capsule_id, Some(capsule_15_id));
+        assert_eq!(exact.effective_head_id, fake_head_id(15));
+        assert_eq!(exact.retention_root, fake_digest(85));
+        assert_eq!(exact.replayed_batches_count, 0);
+    }
+    let mut conflict = capsules[0].clone();
+    conflict.capsule.retention_root = fake_digest(255);
+    assert!(matches!(
+        select(position, &[capsules[0].clone(), conflict], &batches),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut foreign = capsules[0].clone();
+    foreign.capsule.repository_id = RepositoryId::from_bytes([88; 16]);
+    assert!(matches!(
+        select(position, &[foreign], &batches),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut genesis = capsules[0].clone();
+    genesis.capsule.latest_decision_sequence = None;
+    genesis.capsule.latest_repository_sequence = None;
+    genesis.capsule.latest_committed_rcr_id = None;
+    genesis.capsule.decision_tail_id = None;
+    genesis.capsule.head_generation = HeadGeneration::try_new(1).unwrap();
+    genesis.capsule.head_id = fake_head_id(0);
+    genesis.capsule.retention_root = fake_digest(70);
+    genesis.refs.clear();
+    let first = select(position, &[genesis], &batches).unwrap();
+    assert_eq!(first.effective_head_id, fake_head_id(0));
+    assert_eq!(first.effective_decision_sequence, None);
+    assert_eq!(first.retention_root, fake_digest(70));
+    assert_eq!(first.used_capsule_id, Some(capsule_15_id));
+
+    let requested = PositionTarget::Decision(DecisionSequence::try_new(18).unwrap());
+    assert!(matches!(
+        select(requested, &capsules, &batches[..17]),
+        Err(SnapshotRefusal::TargetNotFound { target }) if target == requested
+    ));
 
     // Query snapshot at decision 18
     let snapshot_18 = project_snapshot_from_history(
@@ -360,6 +427,11 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
         snapshot_18.replayed_batches_count, 3,
         "must only replay 3 batches (16..=18) from checkpoint"
     );
+    assert_eq!(snapshot_18.retention_root, fake_digest(88));
+    let unassisted = select(requested, &[], &batches).unwrap();
+    assert_eq!(unassisted.retention_root, snapshot_18.retention_root);
+    assert_eq!(unassisted.refs, snapshot_18.refs);
+    assert_eq!(unassisted.effective_head_id, snapshot_18.effective_head_id);
     assert_eq!(
         snapshot_18.refs.len(),
         18,

@@ -101,6 +101,9 @@ pub struct ForgeSnapshot {
     pub effective_committed_rcr_id: Option<RepositoryCommitId>,
     pub ref_root: Digest,
     pub forge_position_root: Digest,
+    /// Retention commitment at this position. Only current authority can
+    /// decide retention or authorize collection.
+    pub retention_root: Digest,
     pub historical_policy_epoch: PolicyEpoch,
     pub refs: BTreeMap<Vec<u8>, GitOid>,
     /// Legacy-digest PR projection only; not a count of native PR streams.
@@ -113,7 +116,7 @@ impl ForgeSnapshot {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "Forge Snapshot at {}\n  Repository: {}\n  Head: {} (gen {})\n  Decision Sequence: {}\n  Policy Epoch: {}\n  Refs: {}\n  Pull Requests: {} (legacy projection only)\n  Replay Batches: {} (capsule: {})",
+            "Forge Snapshot at {}\n  Repository: {}\n  Head: {} (gen {})\n  Decision Sequence: {}\n  Policy Epoch: {}\n  Retention Root: {}\n  Refs: {}\n  Pull Requests: {} (legacy projection only)\n  Replay Batches: {} (capsule: {})",
             self.target_position,
             self.repository_id,
             self.effective_head_id,
@@ -121,6 +124,7 @@ impl ForgeSnapshot {
             self.effective_decision_sequence
                 .map_or("none".to_string(), |s| s.get().to_string()),
             self.historical_policy_epoch.get(),
+            self.retention_root,
             self.refs.len(),
             self.pull_requests.len(),
             self.replayed_batches_count,
@@ -564,6 +568,14 @@ pub fn verify_continuous_consistency(
             ),
         });
     }
+    if snapshot.retention_root != live_head.retention_root {
+        return Err(SnapshotRefusal::ConsistencyMismatch {
+            detail: format!(
+                "retention_root mismatch: snapshot={}, live={}",
+                snapshot.retention_root, live_head.retention_root
+            ),
+        });
+    }
     if snapshot.historical_policy_epoch != live_head.policy_epoch {
         return Err(SnapshotRefusal::ConsistencyMismatch {
             detail: format!(
@@ -611,6 +623,30 @@ pub struct CandidateCapsule {
     pub refs: BTreeMap<Vec<u8>, GitOid>,
     pub pull_requests: BTreeMap<PullRequestNumber, PullRequestSnapshot>,
 }
+
+impl CandidateCapsule {
+    fn snapshot(&self, target_position: PositionTarget) -> ForgeSnapshot {
+        let body = &self.capsule;
+        ForgeSnapshot {
+            target_position,
+            repository_id: body.repository_id,
+            effective_decision_sequence: body.latest_decision_sequence,
+            effective_head_id: body.head_id,
+            effective_head_generation: body.head_generation,
+            effective_committed_rcr_id: body.latest_committed_rcr_id,
+            ref_root: body.ref_root,
+            forge_position_root: body.forge_position_root,
+            retention_root: body.retention_root,
+            historical_policy_epoch: body.policy_epoch,
+            refs: self.refs.clone(),
+            pull_requests: self.pull_requests.clone(),
+            check_receipts: Vec::new(),
+            replayed_batches_count: 0,
+            used_capsule_id: Some(self.capsule_id),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoricalBatch {
     pub batch_id: RepositoryDecisionBatchId,
@@ -621,9 +657,10 @@ pub struct HistoricalBatch {
     pub ref_updates: Vec<(Vec<u8>, Option<GitOid>)>,
 }
 
-/// Materialize an exact complete-batch position, seeking to the nearest supplied
-/// checkpoint and enforcing the existing replay bound. Positions inside a batch
-/// remain unsupported rather than approximated by its final state.
+/// Materialize an exact complete-batch position from caller-authenticated
+/// candidates and batches. An explicit capsule names that exact candidate,
+/// including at genesis. Other selectors may seek to a preceding checkpoint.
+/// Positions inside a batch and missing endpoints are unsupported.
 pub fn project_snapshot_from_history(
     target: PositionTarget,
     live_head_id: RepositoryAuthorityHeadId,
@@ -703,17 +740,42 @@ pub fn project_snapshot_from_history(
             }
             Some(found_seq.ok_or(SnapshotRefusal::TargetNotFound { target })?)
         }
-        PositionTarget::Capsule(capsule_id) => {
-            capsules
-                .iter()
-                .find(|c| c.capsule_id == capsule_id)
-                .ok_or(SnapshotRefusal::TargetNotFound { target })?
-                .capsule
-                .latest_decision_sequence
+        PositionTarget::Capsule(id) => {
+            let mut matches = capsules.iter().filter(|cap| cap.capsule_id == id);
+            let cap = matches
+                .next()
+                .ok_or(SnapshotRefusal::TargetNotFound { target })?;
+            if cap.capsule.repository_id != live_head.repository_id
+                || cap.capsule.latest_decision_sequence > live_seq
+                || matches.any(|other| other != cap)
+            {
+                return Err(SnapshotRefusal::ConsistencyMismatch {
+                    detail: "capsule does not uniquely identify a snapshot in this history".into(),
+                });
+            }
+            return Ok(cap.snapshot(target));
         }
     };
-    let Some(target_limit) = target_seq else {
-        return Ok(ForgeSnapshot {
+    let nearest = capsules
+        .iter()
+        .filter(|cap| {
+            let body = &cap.capsule;
+            body.repository_id == live_head.repository_id
+                && body.latest_decision_sequence.is_some()
+                && body.latest_decision_sequence <= target_seq
+                && (body.latest_decision_sequence != target_seq
+                    || !matches!(target, PositionTarget::Head(id) if body.head_id != id))
+        })
+        .max_by_key(|cap| {
+            (
+                cap.capsule.latest_decision_sequence,
+                cap.capsule.head_generation,
+                cap.capsule_id,
+            )
+        });
+    let mut snapshot = match nearest {
+        Some(cap) => cap.snapshot(target),
+        None => ForgeSnapshot {
             target_position: target,
             repository_id: live_head.repository_id,
             effective_decision_sequence: None,
@@ -722,66 +784,19 @@ pub fn project_snapshot_from_history(
             effective_committed_rcr_id: None,
             ref_root: live_head.ref_root,
             forge_position_root: live_head.forge_position_root,
+            retention_root: live_head.retention_root,
             historical_policy_epoch: live_head.policy_epoch,
             refs: genesis_refs.clone(),
             pull_requests: BTreeMap::new(),
             check_receipts: Vec::new(),
             replayed_batches_count: 0,
             used_capsule_id: None,
-        });
+        },
     };
-    let mut nearest_capsule: Option<&CandidateCapsule> = None;
-    for cap in capsules {
-        if let Some(cap_seq) = cap.capsule.latest_decision_sequence
-            && cap_seq <= target_limit
-        {
-            match nearest_capsule {
-                None => nearest_capsule = Some(cap),
-                Some(current) => {
-                    if cap_seq > current.capsule.latest_decision_sequence.unwrap() {
-                        nearest_capsule = Some(cap);
-                    }
-                }
-            }
-        }
-    }
-    let (
-        start_seq,
-        mut current_head_id,
-        mut current_head_generation,
-        mut current_rcr_id,
-        mut current_ref_root,
-        mut current_forge_root,
-        mut current_policy_epoch,
-        mut accumulated_refs,
-        mut accumulated_prs,
-        used_capsule_id,
-    ) = match nearest_capsule {
-        Some(cap) => (
-            cap.capsule.latest_decision_sequence,
-            cap.capsule.head_id,
-            cap.capsule.head_generation,
-            cap.capsule.latest_committed_rcr_id,
-            cap.capsule.ref_root,
-            cap.capsule.forge_position_root,
-            cap.capsule.policy_epoch,
-            cap.refs.clone(),
-            cap.pull_requests.clone(),
-            Some(cap.capsule_id),
-        ),
-        None => (
-            None,
-            live_head_id,
-            HeadGeneration::try_new(1).unwrap(),
-            None,
-            live_head.ref_root,
-            live_head.forge_position_root,
-            live_head.policy_epoch,
-            genesis_refs.clone(),
-            BTreeMap::new(),
-            None,
-        ),
+    let Some(target_limit) = target_seq else {
+        return Ok(snapshot);
     };
+    let start_seq = snapshot.effective_decision_sequence;
     let mut batches_to_replay = Vec::new();
     for batch in batches {
         let first_seq = batch.batch.first_decision_sequence;
@@ -800,63 +815,51 @@ pub fn project_snapshot_from_history(
             if last_seq > target_limit {
                 return Err(SnapshotRefusal::TargetNotFound { target });
             }
+            if batches_to_replay.len() == limits.max_replay_batches {
+                return Err(SnapshotRefusal::ReplayBoundExceeded {
+                    limit: limits.max_replay_batches,
+                    attempted: batches_to_replay.len() + 1,
+                });
+            }
             batches_to_replay.push(batch);
         }
     }
     batches_to_replay.sort_by_key(|b| b.batch.first_decision_sequence);
-    if batches_to_replay.len() > limits.max_replay_batches {
-        return Err(SnapshotRefusal::ReplayBoundExceeded {
-            limit: limits.max_replay_batches,
-            attempted: batches_to_replay.len(),
-        });
-    }
-    let replayed_batches_count = batches_to_replay.len();
-    let mut effective_decision_sequence = start_seq;
+    snapshot.replayed_batches_count = batches_to_replay.len();
     for batch in &batches_to_replay {
-        current_head_id = batch.resulting_head_id;
-        current_head_generation = batch.resulting_head_generation;
-        current_ref_root = batch.batch.resulting_ref_root;
-        current_forge_root = batch.batch.resulting_forge_position_root;
-        current_policy_epoch = batch.batch.resulting_policy_epoch;
+        snapshot.effective_head_id = batch.resulting_head_id;
+        snapshot.effective_head_generation = batch.resulting_head_generation;
+        snapshot.ref_root = batch.batch.resulting_ref_root;
+        snapshot.forge_position_root = batch.batch.resulting_forge_position_root;
+        snapshot.retention_root = batch.batch.resulting_retention_root;
+        snapshot.historical_policy_epoch = batch.batch.resulting_policy_epoch;
         for (name, tip_opt) in &batch.ref_updates {
             match tip_opt {
                 Some(tip) => {
-                    accumulated_refs.insert(name.clone(), *tip);
+                    snapshot.refs.insert(name.clone(), *tip);
                 }
                 None => {
-                    accumulated_refs.remove(name);
+                    snapshot.refs.remove(name);
                 }
             }
         }
         for event in &batch.forge_events {
-            apply_forge_event_to_prs(&mut accumulated_prs, event);
+            apply_forge_event_to_prs(&mut snapshot.pull_requests, event);
         }
         for decision in &batch.batch.decisions {
             if decision.decision_sequence <= target_limit {
-                effective_decision_sequence = Some(decision.decision_sequence);
+                snapshot.effective_decision_sequence = Some(decision.decision_sequence);
                 if let fgit_types::vocabulary::DecisionOutcome::Committed {
                     repository_commit_id,
                 } = decision.outcome
                 {
-                    current_rcr_id = Some(repository_commit_id);
+                    snapshot.effective_committed_rcr_id = Some(repository_commit_id);
                 }
             }
         }
     }
-    Ok(ForgeSnapshot {
-        target_position: target,
-        repository_id: live_head.repository_id,
-        effective_decision_sequence,
-        effective_head_id: current_head_id,
-        effective_head_generation: current_head_generation,
-        effective_committed_rcr_id: current_rcr_id,
-        ref_root: current_ref_root,
-        forge_position_root: current_forge_root,
-        historical_policy_epoch: current_policy_epoch,
-        refs: accumulated_refs,
-        pull_requests: accumulated_prs,
-        check_receipts: Vec::new(),
-        replayed_batches_count,
-        used_capsule_id,
-    })
+    if snapshot.effective_decision_sequence != Some(target_limit) {
+        return Err(SnapshotRefusal::TargetNotFound { target });
+    }
+    Ok(snapshot)
 }
