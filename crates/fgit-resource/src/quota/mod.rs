@@ -5,5 +5,6 @@
 //! surfaces evaluate before any staging happens.
 pub mod abuse;
 pub mod admission;
+pub mod escrow;
 pub mod fairness;
 pub mod hierarchy;

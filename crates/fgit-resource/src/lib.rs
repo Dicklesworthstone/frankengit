@@ -105,6 +105,7 @@ const _: () = {
     assert!(size_of::<kinds::ContextRefusal>() <= LIMIT);
     assert!(size_of::<kinds::ChargeAboveCeiling>() <= LIMIT);
     assert!(size_of::<joint_budget::JointBudgetRefusal>() <= LIMIT);
+    assert!(size_of::<quota::escrow::EscrowRefusal>() <= LIMIT);
 };
 
 pub mod algebra;

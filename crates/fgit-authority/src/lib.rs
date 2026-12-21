@@ -73,6 +73,7 @@ mod injection;
 pub mod key_recovery;
 mod keys;
 pub mod lincheck;
+pub mod merkle_interval;
 mod outcome;
 mod reference;
 mod repository_configuration;
