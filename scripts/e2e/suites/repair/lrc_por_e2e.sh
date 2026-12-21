@@ -480,6 +480,7 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
         )
         require(por_detect["shards_failed"] == corrupted_count, f"expected {corrupted_count} failed shards: {por_detect}")
         require(por_detect["failed_domains"] == [5], f"expected failed_domains=[5]: {por_detect}")
+        require(por_detect["base_nonce_hex"] == nonce_detect, "explicit audit nonce was replaced")
         require(
             int(por_detect["max_proof_wire_bytes"]) < 32768,
             f"PoR proof wire size {por_detect['max_proof_wire_bytes']} must be < 32768 bytes",
@@ -561,6 +562,18 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
         require(card["card_kind"] == "info_budget", f"unexpected card_kind: {card}")
         require(card["id"].startswith("gb-info-"), f"unexpected card id: {card}")
         require(len(card["card_sha256"]) == 64, f"expected 64-hex card_sha256: {card}")
+        # Exercise OS-supplied nonces on the normal operator path too.
+        audit_args = ["audit-por", *mixed_args[2:], "--challenges", "1"]
+        automatic = [
+            json_doc(run_fg(fg_bin, ["repair", *audit_args], 0, "automatic audit nonce"))
+            for _ in range(2)
+        ]
+        nonces = {bytes.fromhex(row["base_nonce_hex"]) for row in automatic}
+        require(len(nonces) == 2 and all(len(n) == 32 and any(n) for n in nonces),
+                "automatic audit nonces must be distinct nonzero 32-byte values")
+        require(all(row["challenge_count"] == 1 and row["shards_failed"] == 0 and
+                    row["shards_verified"] == doc_audit["shards_audited"] for row in automatic),
+                "one-challenge audit did not cover the healthy repository")
 
         # 7) Wipe primary objects/ AND 2 SAME-GROUP domains (domain-00 & domain-01 in group 0) simultaneously!
         #    Proves seamless global RFC 6330 RaptorQ fallback + primary restoration + pinned Git oracle fsck!

@@ -202,6 +202,17 @@ pub struct LrcPoRAuditOptions {
     pub key_ring: Option<RaptorKeyRing>,
 }
 
+impl LrcPoRAuditOptions {
+    /// Generate a verifier nonce using the same fallible OS source as the repair key ring.
+    pub fn fresh_nonce() -> Result<[u8; 32], StorageMaintenanceRefusal> {
+        let nonce = super::keyring::os_random_32()?;
+        if nonce == [0; 32] {
+            return Err(map_por_err(PoRRefusal::StaleOrReplayedNonce));
+        }
+        Ok(nonce)
+    }
+}
+
 impl Default for LrcPoRAuditOptions {
     fn default() -> Self {
         Self {
@@ -483,6 +494,27 @@ fn read_lrc_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_lrc_shard(
+    path: &Path,
+    expected: usize,
+) -> Result<Option<Vec<u8>>, StorageMaintenanceRefusal> {
+    match read_lrc_file(path, expected) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(StorageMaintenanceRefusal::Io {
+            operation: "read_lrc_shard",
+            detail: err.to_string(),
+        }),
+    }
+}
+
 fn load_verified_lrc_manifest(
     domain_roots: &[PathBuf],
     oid: GitOid,
@@ -567,27 +599,12 @@ impl<'a> LrcChunkRepair<'a> {
         let index = usize::from(domain);
         let path = lrc_shard_path(&roots[index], oid, self.chunk.chunk_index, domain);
         let expected = self.chunk.shard_byte_lens[index] as usize;
-        match read_lrc_file(&path, expected) {
-            Ok(bytes) => {
-                self.reads += 1;
-                self.bytes += bytes.len() as u64;
-                if bytes.len() == expected
-                    && sha256_digest(&bytes) == self.chunk.shard_digests[index]
-                {
-                    self.survivors.push((domain, bytes));
-                    return Ok(());
-                }
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                ) => {}
-            Err(err) => {
-                return Err(StorageMaintenanceRefusal::Io {
-                    operation: "read_lrc_shard",
-                    detail: err.to_string(),
-                });
+        if let Some(bytes) = read_lrc_shard(&path, expected)? {
+            self.reads += 1;
+            self.bytes += bytes.len() as u64;
+            if bytes.len() == expected && sha256_digest(&bytes) == self.chunk.shard_digests[index] {
+                self.survivors.push((domain, bytes));
+                return Ok(());
             }
         }
         self.missing.push(domain);
@@ -701,9 +718,39 @@ fn lrc_codec<T>(
     }
 }
 
+/// Only a missing, wrong-sized or commitment-mismatched shard is healable.
+/// A verifier resource failure must never authorize replacement.
+fn audit_lrc_shard(
+    path: &Path,
+    challenge: &PoRChallenge,
+    guard: &mut PoRNonceGuard,
+    live: &mut dyn FnMut() -> bool,
+) -> Result<(bool, usize), StorageMaintenanceRefusal> {
+    guard.check_fresh(&challenge.nonce).map_err(map_por_err)?;
+    let expected = challenge.shard_byte_len as usize;
+    let Some(bytes) = read_lrc_shard(path, expected)?.filter(|b| b.len() == expected) else {
+        guard.consume(challenge.nonce).map_err(map_por_err)?;
+        return Ok((false, 0));
+    };
+    let proof = respond_por_challenge(challenge, &bytes, live).map_err(map_por_err)?;
+    match verify_por_proof(challenge, &proof, guard, live) {
+        Ok(wire_len) => Ok((true, wire_len)),
+        Err(PoRRefusal::OuterMerkleRootMismatch { .. }) => {
+            Ok((false, proof.encode().map_err(map_por_err)?.len()))
+        }
+        Err(err) => Err(map_por_err(err)),
+    }
+}
+
 fn map_por_err(err: PoRRefusal) -> StorageMaintenanceRefusal {
     match err {
         PoRRefusal::Cancelled => StorageMaintenanceRefusal::Cancelled,
+        PoRRefusal::NonceGuardCapacityExceeded { .. } => StorageMaintenanceRefusal::InvalidQuery(
+            "PoR audit exceeds the per-run nonce tracking limit",
+        ),
+        PoRRefusal::ProofWireBudgetExceeded { .. } => {
+            StorageMaintenanceRefusal::InvalidQuery("PoR proof exceeds its wire budget")
+        }
         PoRRefusal::StaleOrReplayedNonce => StorageMaintenanceRefusal::InvalidQuery(
             "PoR challenge nonce is zero or replayed; fresh non-zero 32-byte nonce required",
         ),
@@ -1242,11 +1289,9 @@ impl OneNode {
         })
     }
 
-    /// Runs a zero-download challenge-response Proof of Retrievability (`PoR §11.10`)
-    /// audit across every `DUR-002-LRC-V3` shard in the repository closure (`< 32 KiB`
-    /// proof wire budget per shard), and when `options.heal == true` automatically
-    /// repairs failed shards using O(k/l) local XOR first (50% bandwidth cut) or
-    /// global RFC 6330 RaptorQ fallback after live authority revalidation.
+    /// Runs the responder and verifier locally for the selected closure. The
+    /// responder reads each whole shard. The 32 KiB bound applies to the
+    /// encoded proof per shard. Healing revalidates authority before writing.
     pub async fn audit_por_lrc_in(
         &self,
         request: &NodeRequestContext,
@@ -1380,68 +1425,37 @@ impl OneNode {
 
                     let sp =
                         lrc_shard_path(&validated.roots[d_idx], *oid, chunk.chunk_index, d_u16);
-                    match read_lrc_file(&sp, expected_len as usize) {
-                        Ok(bytes) => {
-                            let mut live_cb = || caller_live() && request.is_live();
-                            match respond_por_challenge(&challenge, &bytes, &mut live_cb) {
-                                Ok(proof) => {
-                                    let wire_len = proof.encode().map_err(map_por_err)?.len();
-                                    max_proof_wire_bytes = max_proof_wire_bytes.max(wire_len);
-                                    total_proof_wire_bytes =
-                                        total_proof_wire_bytes.saturating_add(wire_len as u64);
-                                    match verify_por_proof(
-                                        &challenge,
-                                        &proof,
-                                        &mut nonce_guard,
-                                        &mut live_cb,
-                                    ) {
-                                        Ok(verified_len) => {
-                                            max_proof_wire_bytes =
-                                                max_proof_wire_bytes.max(verified_len);
-                                            shards_verified = shards_verified.saturating_add(1);
-                                        }
-                                        Err(PoRRefusal::Cancelled) => {
-                                            return Err(StorageMaintenanceRefusal::Cancelled);
-                                        }
-                                        Err(PoRRefusal::StaleOrReplayedNonce) => {
-                                            return Err(map_por_err(
-                                                PoRRefusal::StaleOrReplayedNonce,
-                                            ));
-                                        }
-                                        Err(_) => {
-                                            shards_failed = shards_failed.saturating_add(1);
-                                            failed_domains_set.insert(d_u16);
-                                            failed_in_chunk.push(d_u16);
-                                        }
-                                    }
-                                }
-                                Err(PoRRefusal::Cancelled) => {
-                                    return Err(StorageMaintenanceRefusal::Cancelled);
-                                }
-                                Err(_) => {
-                                    let _ = nonce_guard.consume(shard_nonce);
-                                    shards_failed = shards_failed.saturating_add(1);
-                                    failed_domains_set.insert(d_u16);
-                                    failed_in_chunk.push(d_u16);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            let _ = nonce_guard.consume(shard_nonce);
-                            shards_failed = shards_failed.saturating_add(1);
-                            failed_domains_set.insert(d_u16);
-                            failed_in_chunk.push(d_u16);
-                        }
+                    let (verified, wire_len) =
+                        audit_lrc_shard(&sp, &challenge, &mut nonce_guard, &mut || {
+                            caller_live() && request.is_live()
+                        })?;
+                    max_proof_wire_bytes = max_proof_wire_bytes.max(wire_len);
+                    total_proof_wire_bytes = total_proof_wire_bytes.saturating_add(wire_len as u64);
+                    if verified {
+                        shards_verified += 1;
+                    } else {
+                        shards_failed += 1;
+                        failed_domains_set.insert(d_u16);
+                        failed_in_chunk.push(d_u16);
                     }
                 }
 
                 if options.heal && !failed_in_chunk.is_empty() {
                     let mut live = || caller_live() && request.is_live();
-                    let mut repair = LrcChunkRepair::new(chunk, failed_in_chunk);
+                    let mut repair = LrcChunkRepair::new(chunk, failed_in_chunk.clone());
                     if repair.try_local(&validated.roots, &manifest, &mut live)? {
                         local_xor_repairs = local_xor_repairs.saturating_add(repair.staged.len());
                     } else {
                         repair.gather_all(&validated.roots, *oid, &mut live)?;
+                        // A peer may change between proof and repair. Its
+                        // failed full read supersedes the earlier observation.
+                        for &domain in &repair.missing {
+                            if !failed_in_chunk.contains(&domain) {
+                                shards_verified -= 1;
+                                shards_failed += 1;
+                                failed_domains_set.insert(domain);
+                            }
+                        }
                         let inputs: Vec<_> = repair
                             .survivors
                             .iter()
@@ -1614,5 +1628,38 @@ impl OneNode {
             return false;
         };
         rechecked.identity() == oid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgit_repair::por::MAX_TRACKED_POR_NONCES;
+
+    #[test]
+    fn a_missing_shard_consumes_a_nonce_but_replay_and_capacity_are_refusals() {
+        let mut guard = PoRNonceGuard::new();
+        let absent = Path::new("");
+        let challenge = PoRChallenge::issue([1; 32], 256, [2; 32], 1).expect("challenge");
+        assert_eq!(
+            audit_lrc_shard(absent, &challenge, &mut guard, &mut || true).expect("absence"),
+            (false, 0),
+        );
+        assert!(matches!(
+            audit_lrc_shard(absent, &challenge, &mut guard, &mut || true),
+            Err(StorageMaintenanceRefusal::InvalidQuery(_))
+        ));
+        for index in 1..MAX_TRACKED_POR_NONCES {
+            let mut nonce = [0_u8; 32];
+            nonce[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            guard.consume(nonce).expect("available slot");
+        }
+        let fresh = PoRChallenge::issue([1; 32], 256, [3; 32], 1).expect("challenge");
+        assert!(matches!(
+            audit_lrc_shard(absent, &fresh, &mut guard, &mut || true),
+            Err(StorageMaintenanceRefusal::InvalidQuery(
+                "PoR audit exceeds the per-run nonce tracking limit"
+            ))
+        ));
     }
 }

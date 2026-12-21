@@ -550,7 +550,7 @@ fn parse_hex_32(hex: &str) -> Result<[u8; 32], StorageMaintenanceRefusal> {
 }
 
 #[cfg(unix)]
-fn os_random_32() -> Result<[u8; 32], StorageMaintenanceRefusal> {
+pub(super) fn os_random_32() -> Result<[u8; 32], StorageMaintenanceRefusal> {
     use std::io::Read;
     let mut file =
         fs::File::open("/dev/urandom").map_err(|error| StorageMaintenanceRefusal::Io {
@@ -567,7 +567,7 @@ fn os_random_32() -> Result<[u8; 32], StorageMaintenanceRefusal> {
 }
 
 #[cfg(not(unix))]
-fn os_random_32() -> Result<[u8; 32], StorageMaintenanceRefusal> {
+pub(super) fn os_random_32() -> Result<[u8; 32], StorageMaintenanceRefusal> {
     Err(StorageMaintenanceRefusal::Io {
         operation: "read_os_entropy",
         detail: "OS entropy source requires Unix profile".to_owned(),

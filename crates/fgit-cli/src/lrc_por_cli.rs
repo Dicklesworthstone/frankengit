@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 //! CLI surface for Hierarchical LRC (`DUR-002-LRC-V3`, `--erasure-profile lrc-8-2-2|lrc-6-2-2`,
-//! rollback `--erasure-profile striped-raptorq`), zero-download `fg repair audit-por`, and
+//! rollback `--erasure-profile striped-raptorq`), local `fg repair audit-por`, and
 //! `fg doctor --audit-durability` emitting SHA-256-committed `GalaxyBrainCard` durability
 //! receipts (`frankengit-1vgmt`).
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_evidence::galaxy_brain::{
     ArtifactGraphLinks, CardKind, CardScalar, GalaxyBrainCard, GalaxyBrainCardSpec,
 };
@@ -34,11 +32,10 @@ const AUDIT_POR_USAGE: &str =
   [--nonce-hex <64-hex-chars>] [--challenges <1..64>]
   [--heal | --apply] [--explain] [--json]
 
-Runs zero-download challenge-response Proofs of Retrievability (PoR §11.10) across
-every DUR-002-LRC-V3 shard (< 32 KiB proof wire budget per shard). Dry-run by default:
-reports failed domains without writing. Pass --heal (or --apply) to repair failed
-shards via O(k/l) local XOR (50% bandwidth cut) or global RFC 6330 RaptorQ fallback
-after live RepositoryAuthorityHead revalidation.
+Reads local DUR-002-LRC-V3 shards and checks a proof of up to 32 KiB per shard.
+The verifier uses OS entropy by default. Supply a fresh nonce for each explicit challenge.
+The default audit reports failed domains without writing. Pass --heal (or --apply)
+to restore shards by local XOR or global RaptorQ after authority revalidation.
 Exit 0: all shards verified (or healed when --heal); 3: unhealed corruption detected; 2: error.";
 
 const DOCTOR_DURABILITY_USAGE: &str =
@@ -50,7 +47,7 @@ const DOCTOR_DURABILITY_USAGE: &str =
   [--nonce-hex <64-hex-chars>] [--challenges <1..64>]
   [--heal | --apply] [--explain] [--json]
 
-Executes a live zero-download PoR durability audit over DUR-002-LRC-V3 custody and
+Reads local DUR-002-LRC-V3 shards, checks their proofs and
 emits a SHA-256-committed GalaxyBrainCard receipt (`frankengit-1vgmt`/`frankengit-gj1zu`).
 Exit 0: healthy (or healed when --heal); 3: unhealed corruption detected; 2: error.";
 
@@ -576,12 +573,12 @@ fn run_audit_por(args: &[String], doctor_mode: bool) -> Result<u8, String> {
     let geometry = geometry.unwrap_or_else(LrcGeometry::preset_8_2_2);
     let challenge_count = challenges.unwrap_or(DEFAULT_POR_CHALLENGES);
 
-    let node = open_service_node(storage, tenant, repository, format)?;
-    let request = crate::command_request_context(&node);
     let base_nonce = match explicit_nonce {
         Some(n) => n,
-        None => derive_fresh_operator_nonce(tenant, repository),
+        None => LrcPoRAuditOptions::fresh_nonce().map_err(|e| e.to_string())?,
     };
+    let node = open_service_node(storage, tenant, repository, format)?;
+    let request = crate::command_request_context(&node);
     let options = LrcPoRAuditOptions {
         expected_head,
         domain_stores,
@@ -750,15 +747,15 @@ pub fn build_durability_galaxy_brain_card(
             "Durable class {} profile {} across {} failure domains (all_distinct_devices={})",
             report.durable_class,
             report.coding_profile,
-            u16::from(report.lrc_k) + u16::from(report.lrc_l) + u16::from(report.lrc_g),
+            report.lrc_k + report.lrc_l + report.lrc_g,
             report.all_distinct_devices
         ),
         format!(
-            "Fresh non-zero verifier nonce {} with {} 4-KiB sub-block spot checks per shard (< 32 KiB wire budget)",
+            "Verifier nonce prefix {} with up to {} distinct 4 KiB sub-blocks selected per shard",
             &hex_encode(&report.base_nonce)[..16],
             report.challenge_count
         ),
-        "fgit_crypto::merkle 2-level SHA-256 commitments (zero blake3 outside authority-fsqlite)"
+        "The local responder reads each whole shard to construct a two-level Merkle proof."
             .to_owned(),
     ];
     if let Some(non_claim) = report.non_claim {
@@ -794,43 +791,25 @@ pub fn build_durability_galaxy_brain_card(
     let spec = GalaxyBrainCardSpec {
         card_kind: CardKind::InfoBudget,
         title: format!(
-            "Hierarchical LRC ({},{},{}) + Zero-Download PoR Durability Audit",
+            "Local LRC ({},{},{}) durability audit",
             report.lrc_k, report.lrc_l, report.lrc_g
         ),
-        equation: "P_detect(c, p) = 1 - (1 - p)^c; L_proof <= 32 KiB; BW_local = (k/l)/k = 50%"
+        equation: "local peers per isolated data loss = k / l, proof bytes <= 32768"
             .to_owned(),
         substituted,
         values,
-        intuition: "Spot-checking c=64 unpredictable 4 KiB sub-blocks via 2-level SHA-256 Merkle proofs detects silent bit-rot in <32 KiB without downloading shards, and local XOR parity heals any single failed shard by reading only k/l local peers.".to_owned(),
+        intuition: "Proof size measures verifier traffic. Repair reads count the additional shards used to rebuild data or parity. An isolated data or local parity loss needs one XOR group.".to_owned(),
         assumptions,
         counterfactual: if report.shards_failed == 0 {
-            "Any 1-bit flip in a challenged 4 KiB sub-block or missing shard flips verified < audited and triggers targeted O(k/l) local XOR repair under --heal.".to_owned()
+            "A missing shard or a proof that disagrees with the manifest would trigger repair under --heal.".to_owned()
         } else if report.shards_healed >= report.shards_failed {
-            "Disabling --heal leaves failed shards unhealed (exit 3); losing >=2 shards in the same local group escalates from O(k/l) local XOR to global RFC 6330 RaptorQ decode.".to_owned()
+            "Without --heal the audit would report the failed shards and exit 3.".to_owned()
         } else {
-            "Re-running with --heal triggers O(k/l) local XOR repair (50% fewer read bytes) and restores full k+l+g durability after live authority head revalidation.".to_owned()
+            "With --heal the node attempts local XOR or global reconstruction and checks authority before publication.".to_owned()
         },
         evidence_links: links,
     };
     GalaxyBrainCard::build(spec).map_err(|e| e.to_string())
-}
-
-fn derive_fresh_operator_nonce(tenant: TenantId, repository: RepositoryId) -> [u8; 32] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    let mut h = Sha256Hasher::new();
-    h.update(b"frankengit/cli-por-operator-nonce/v1\0");
-    h.update(tenant.as_bytes());
-    h.update(repository.as_bytes());
-    h.update(&std::process::id().to_be_bytes());
-    h.update(&nanos.to_be_bytes());
-    let mut digest = h.finish();
-    if digest.iter().all(|&b| b == 0) {
-        digest[0] = 1;
-    }
-    digest
 }
 
 fn parse_format(value: &str) -> Result<GitHashAlgorithm, String> {
