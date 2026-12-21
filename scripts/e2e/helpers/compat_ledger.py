@@ -22,9 +22,10 @@ import time
 BATCH_SIZE = 3
 SUITES = (
     "transport/atp_transfer_e2e",
+    "transport/ssh_git_compat",
+    "transport/stock_transport_capabilities",
     "node/stock_http_receive",
     "transport/smart_http_smoke",
-    "transport/stock_transport_capabilities",
     "forge/webhook_delivery",
     "workflow/merge_queue_races",
     "node/first_clone",
@@ -82,6 +83,8 @@ def start_producer(
             "stock_push_verdicts.sh": "950s",
             # The stock suite runs two successive 3600s client campaigns.
             "stock_transport_capabilities.sh": "7300s",
+            # SSH includes a 75s command pause and a separate 60s idle timeout.
+            "ssh_git_compat.sh": "3600s",
             "capability_parity.sh": "950s",
             "webhook_delivery.sh": "1250s",
             # The degradation suite has a 120s unit phase and a 600s live

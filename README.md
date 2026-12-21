@@ -2323,6 +2323,17 @@ receipt already includes one of those suites, omit its standalone log.
 The reader rejects overlapping evidence so that input order can never
 select a more favorable attempt.
 
+SSH upload and receive share the stock campaign and the
+[OpenSSH interoperability suite](scripts/e2e/suites/transport/ssh_git_compat.sh).
+That suite pushes a delta-bearing history, fetches changes, interrupts a
+clone and compares the objects served by SSH and HTTP from the same node.
+Those two receipts can establish SSH receive (`GCM-004`). SSH upload
+(`GCM-002`) stays partial until the capability parity receipt is also
+present. Check the SSH log's `base_bytes` and `versions` fields before
+drawing conclusions about transfer size. The default fixture exercises
+interoperability. The suite documents a separate large-transfer run with
+a release executable.
+
 ### Replaying a suite runner receipt
 
 The native reader also accepts the `receipt.ndjson` produced by

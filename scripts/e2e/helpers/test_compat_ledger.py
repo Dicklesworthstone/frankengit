@@ -200,7 +200,7 @@ class NativeCampaign(unittest.TestCase):
         with open(self.fg, "rb") as binary:
             expected = hashlib.file_digest(binary, "sha256").hexdigest()
         logs = sorted(self.receipts.glob("*.ndjson"))
-        self.assertEqual(len(logs), 20)
+        self.assertEqual(len(logs), 21)
         for log in logs:
             with self.subTest(producer=log.name):
                 for event in log.read_bytes().splitlines():
@@ -276,8 +276,8 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(tags["blocking"], True)
             if label == "regressed":
                 self.assertIn("failing assertions", " ".join(tags["demotions"]))
-            for rid in ("GCM-001", "GCM-003", "GCM-042", "GCM-048", "GCM-049", "GCM-050",
-                        "GCM-052", "GCM-053"):
+            for rid in ("GCM-001", "GCM-002", "GCM-003", "GCM-004", "GCM-042", "GCM-048",
+                        "GCM-049", "GCM-050", "GCM-052", "GCM-053"):
                 removed = label == "withdrawn" and rid == "GCM-052"
                 self.assertEqual(rows[rid]["status"], "missing" if removed else "present")
                 self.assertIs(rows[rid]["blocking"], removed)
@@ -299,7 +299,7 @@ class NativeCampaign(unittest.TestCase):
         self.assertIs(incomplete["GCM-035"]["blocking"], True)
         self.assertEqual(incomplete["GCM-053"]["status"], "missing")
         self.assertIs(incomplete["GCM-053"]["blocking"], True)
-        for rid in ("GCM-001", "GCM-003", "GCM-042", "GCM-049", "GCM-050"):
+        for rid in ("GCM-001", "GCM-002", "GCM-003", "GCM-042", "GCM-049", "GCM-050"):
             self.assertEqual(incomplete[rid]["status"], "partial")
             self.assertIs(incomplete[rid]["blocking"], True)
 
@@ -368,6 +368,20 @@ class NativeCampaign(unittest.TestCase):
         self.assertFalse(rejected.exists())
         self.run_fg("verify", overlap, out, 2, reason="duplicate producer receipt")
         self.run_fg("verify", inputs, out, 1)
+
+        # SSH receive needs both stock suites. SSH upload also needs parity.
+        for rid in ("GCM-002", "GCM-004"):
+            self.assertEqual(rows[rid]["status"], "partial")
+            self.assertIs(rows[rid]["blocking"], True)
+        ssh = self.receipts / "transport_ssh_git_compat.ndjson"
+        receive = [ssh, self.receipts / "transport_stock_transport_capabilities.ndjson"]
+        out = self.work / "ledger-ssh-receive"
+        self.run_fg("generate", receive, out, 1)
+        self.run_fg("verify", receive[::-1], out, 1)
+        rows = self.read_rows(out, self.revision, "single-node")
+        self.assertEqual(rows["GCM-004"]["transition"], "promoted")
+        self.assertEqual(rows["GCM-002"]["status"], "partial")
+        self.assertIs(rows["GCM-002"]["blocking"], True)
 
     def check_producer_pins(self):
         # Change one condition of a real passing producer. Other scripts are absent.
