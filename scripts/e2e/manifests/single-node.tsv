@@ -42,6 +42,7 @@ suites-agent-verifier_independence	frankengit-fg072-verifier-independence-0vuk	g
 suites-authority-authorityd_cluster	frankengit-rs36	single-node	scripts/e2e/suites/authority/authorityd_cluster.sh	linux	optional	fault	pass
 suites-authority-creation_attempt_faults	frankengit-fg059-incarnations-migration-v6f	single-node	scripts/e2e/suites/authority/creation_attempt_faults.sh	linux	optional	mechanism	pass
 suites-authority-faults	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/authority/faults.sh	linux	optional	mechanism	pass
+suites-authority-merkle_escrow_partition_e2e	frankengit-saguw	single-node	scripts/e2e/suites/authority/merkle_escrow_partition_e2e.sh	linux	optional	fault	pass
 suites-authority-seal_outcome_races	frankengit-fg007b-seal-races-ujf	single-node	scripts/e2e/suites/authority/seal_outcome_races.sh	linux	optional	mechanism	pass
 suites-authority-sqlite_crash_equivalence	frankengit-fg005b-sqlite-crash-equiv-gda	g1	scripts/e2e/suites/authority/sqlite_crash_equivalence.sh	linux	required	mechanism	pass
 suites-calm-calm_conformance	frankengit-fg070-calm-conformance-0ttf	g1	scripts/e2e/suites/calm/calm_conformance.sh	any	required	mechanism	pass

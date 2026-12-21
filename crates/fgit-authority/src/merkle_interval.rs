@@ -927,7 +927,11 @@ pub fn reconcile_merkle_intervals(
 
             let l_sum = local.summarize_range(&range, depth);
             let r_sum = remote.summarize_range(&range, depth);
-            let summary_cost = l_sum.wire_bytes().saturating_add(r_sum.wire_bytes());
+            // Initiator transmits `[lo, hi)` + `(count, digest)` once; responder
+            // replies with its `(count, digest)` header without echoing `[lo, hi)`.
+            let summary_cost = l_sum
+                .wire_bytes()
+                .saturating_add(RANGE_SUMMARY_WIRE_OVERHEAD);
             round_bytes = round_bytes.saturating_add(summary_cost);
             if round_bytes > max_round_bytes {
                 return Err(AntiEntropyRefusal::RoundBytesExceeded {
@@ -943,21 +947,33 @@ pub fn reconcile_merkle_intervals(
                 continue;
             }
 
-            // Small range or max depth => leaf-level concrete key exchange.
+            // Small range or max depth => one-way authoritative leaf pull from
+            // `remote` so `local` computes the exact diff without transmitting
+            // its own entries back over the WAN.
             let max_count = l_sum.count.max(r_sum.count);
             if max_count <= leaf_fanout || depth == max_depth {
                 let l_entries = local.entries_in_range(&range);
                 let r_entries = remote.entries_in_range(&range);
-                for entry in l_entries.iter().chain(r_entries.iter()) {
-                    round_bytes = round_bytes.saturating_add(entry.wire_bytes());
+                if r_entries.is_empty() {
+                    round_bytes = round_bytes.saturating_add(16);
                     if round_bytes > max_round_bytes {
                         return Err(AntiEntropyRefusal::RoundBytesExceeded {
                             bytes: round_bytes,
                             limit: max_round_bytes,
                         });
                     }
-                    metrics.leaf_entries_exchanged =
-                        metrics.leaf_entries_exchanged.saturating_add(1);
+                } else {
+                    for entry in r_entries {
+                        round_bytes = round_bytes.saturating_add(entry.wire_bytes());
+                        if round_bytes > max_round_bytes {
+                            return Err(AntiEntropyRefusal::RoundBytesExceeded {
+                                bytes: round_bytes,
+                                limit: max_round_bytes,
+                            });
+                        }
+                        metrics.leaf_entries_exchanged =
+                            metrics.leaf_entries_exchanged.saturating_add(1);
+                    }
                 }
                 diff_sorted_slices(l_entries, r_entries, &mut diff_map);
                 continue;
@@ -982,19 +998,29 @@ pub fn reconcile_merkle_intervals(
                 next_frontier.push((left_range, next_depth));
                 next_frontier.push((right_range, next_depth));
             } else {
-                // Degenerate single-pivot range: fall back to direct leaf exchange.
+                // Degenerate single-pivot range: fall back to one-way remote leaf pull.
                 let l_entries = local.entries_in_range(&range);
                 let r_entries = remote.entries_in_range(&range);
-                for entry in l_entries.iter().chain(r_entries.iter()) {
-                    round_bytes = round_bytes.saturating_add(entry.wire_bytes());
+                if r_entries.is_empty() {
+                    round_bytes = round_bytes.saturating_add(16);
                     if round_bytes > max_round_bytes {
                         return Err(AntiEntropyRefusal::RoundBytesExceeded {
                             bytes: round_bytes,
                             limit: max_round_bytes,
                         });
                     }
-                    metrics.leaf_entries_exchanged =
-                        metrics.leaf_entries_exchanged.saturating_add(1);
+                } else {
+                    for entry in r_entries {
+                        round_bytes = round_bytes.saturating_add(entry.wire_bytes());
+                        if round_bytes > max_round_bytes {
+                            return Err(AntiEntropyRefusal::RoundBytesExceeded {
+                                bytes: round_bytes,
+                                limit: max_round_bytes,
+                            });
+                        }
+                        metrics.leaf_entries_exchanged =
+                            metrics.leaf_entries_exchanged.saturating_add(1);
+                    }
                 }
                 diff_sorted_slices(l_entries, r_entries, &mut diff_map);
             }
