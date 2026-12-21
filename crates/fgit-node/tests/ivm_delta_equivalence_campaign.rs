@@ -1727,10 +1727,87 @@ fn checkpoint_rebinds_the_projection_without_inventing_another_batch() {
         );
         assert_eq!(store.load_watermark(&cx).await.unwrap().unwrap(), current);
 
-        // Exactly 64 bytes, with a codepoint spanning the former [0..2] slice.
-        let malformed = format!("aé{}", "0".repeat(61));
         let history = node.snapshot_history_in(&req).await.unwrap();
         let canonical = build_canonical_forge_zset(&history).unwrap();
+        store.close(&cx).await.unwrap();
+        // Rows are identical. Neither a foreign incarnation nor a generation
+        // copied from a different head may authorize reuse. Include a real
+        // ancestor with the successor's generation to exercise the delta walk.
+        for (incarnation, head, generation) in [
+            (
+                "foreign",
+                &current.authority_head,
+                current.authority_head_generation,
+            ),
+            (
+                current.source_incarnation.as_str(),
+                &current.authority_head,
+                prior.authority_head_generation,
+            ),
+            (
+                current.source_incarnation.as_str(),
+                &prior.authority_head,
+                current.authority_head_generation,
+            ),
+        ] {
+            let mut image = IvmProjectionStore::open_file(&db, "rebind").unwrap();
+            image
+                .full_rebuild_from_canonical(
+                    &cx,
+                    &FullRebuildTarget {
+                        source_incarnation: incarnation,
+                        authority_head: head,
+                        authority_head_generation: generation,
+                        target_position: current.last_position.unwrap(),
+                        mode: IvmExecutionMode::FullRebuild,
+                    },
+                    &canonical,
+                )
+                .await
+                .unwrap();
+            image.close(&cx).await.unwrap();
+            let refusal = node
+                .query_forge_projection_in(&req, ForgeViewDomain::Issues, Some(OWNER), 2)
+                .await
+                .unwrap_err();
+            if head == &current.authority_head {
+                assert!(matches!(
+                    refusal,
+                    fgit_projection::ivm::IvmError::CorruptStore(_)
+                ));
+            } else {
+                assert!(matches!(
+                    refusal,
+                    fgit_projection::ivm::IvmError::Watermark(_)
+                ));
+            }
+            let mismatched = node
+                .verify_forge_projections_reconciliation_in(&req)
+                .await
+                .unwrap()
+                .reconciliation
+                .unwrap();
+            assert_eq!(mismatched.canonical_digest, mismatched.stored_digest);
+            assert!(!mismatched.matched);
+            let recovered = node
+                .sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES)
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered.decision.fallback_reason,
+                Some(IvmFallbackReason::WatermarkCorruptOrSchemaMismatch)
+            );
+            assert_eq!(
+                node.query_forge_projection_in(&req, ForgeViewDomain::Issues, Some(OWNER), 2)
+                    .await
+                    .unwrap(),
+                rows
+            );
+        }
+
+        // Exactly 64 bytes, with a codepoint spanning the former [0..2] slice.
+        let malformed = format!("aé{}", "0".repeat(61));
+        let mut store = IvmProjectionStore::open_file(&db, "malformed").unwrap();
         store
             .full_rebuild_from_canonical(
                 &cx,

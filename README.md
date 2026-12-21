@@ -755,6 +755,9 @@ the predecessor. The batch position and row digest stay fixed.
 `fg doctor --check-projections` checks the source binding as well as row
 equality. Its reference reconstruction starts from the same authenticated
 head that the report names, even if another writer publishes during the scan.
+Domain queries also compare the stored repository incarnation and generation
+with the node's authenticated source before returning any rows. A mismatch
+at the same head requires resynchronization.
 
 ### Automatic native PR checks
 

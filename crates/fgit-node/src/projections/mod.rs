@@ -576,8 +576,10 @@ impl OneNode {
         stop_at_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<IncrementalHistorySlice, AdmissionMaterializationRefusal> {
         let basis = self.projection_basis_in(request).await?;
-        self.projection_history_in(request, &basis, HistoryWindow::Incremental(stop_at_head))
-            .await
+        let (slice, _) = self
+            .projection_history_in(request, &basis, HistoryWindow::Incremental(stop_at_head))
+            .await?;
+        Ok(slice)
     }
 
     async fn projection_basis_in(
@@ -611,20 +613,22 @@ impl OneNode {
         request: &NodeRequestContext,
         basis: &PublicationBasis,
         window: HistoryWindow,
-    ) -> Result<IncrementalHistorySlice, AdmissionMaterializationRefusal> {
+    ) -> Result<(IncrementalHistorySlice, Option<u64>), AdmissionMaterializationRefusal> {
         let mut successor = basis.body().clone();
         let current_head_id = basis.id();
         let current_head_generation = successor.generation.get();
         let mut successor_id = current_head_id;
         let mut walked = 0_usize;
         let mut batches = Vec::new();
-        let mut reached_stop_head = false;
+        let mut stop_generation = None;
         let is_cancelled = || request.authority().checkpoint().is_err();
 
         loop {
             if let HistoryWindow::Incremental(stop_at_head) = &window {
                 if *stop_at_head == Some(successor_id) {
-                    reached_stop_head = true;
+                    // Validate metadata against the actual ancestor even
+                    // when all intervening edges were checkpoints.
+                    stop_generation = Some(successor.generation.get());
                     break;
                 }
                 if batches.len() >= MAX_INCREMENTAL_FORGE_BATCHES {
@@ -711,12 +715,15 @@ impl OneNode {
             successor_id = predecessor_id;
         }
         batches.reverse();
-        Ok(IncrementalHistorySlice {
-            current_head_id,
-            current_head_generation,
-            reached_stop_head,
-            batches,
-        })
+        Ok((
+            IncrementalHistorySlice {
+                current_head_id,
+                current_head_generation,
+                reached_stop_head: stop_generation.is_some(),
+                batches,
+            },
+            stop_generation,
+        ))
     }
 
     /// Synchronizes `<storage_root>/projections/ivm_forge.fsqlite` incrementally
@@ -786,7 +793,7 @@ impl OneNode {
             .projection_basis_in(request)
             .await
             .map_err(|err| IvmError::Source(format!("projection basis: {err}")))?;
-        let slice = self
+        let (slice, stop_generation) = self
             .projection_history_in(request, &basis, HistoryWindow::Incremental(prev_head_id))
             .await
             .map_err(|err| IvmError::Source(format!("projection history: {err}")))?;
@@ -811,8 +818,8 @@ impl OneNode {
             Some(w) => (
                 !corrupt_store_recovered
                     && prev_head_id.is_some()
-                    && (prev_head_id != Some(slice.current_head_id)
-                        || w.authority_head_generation == slice.current_head_generation)
+                    && stop_generation
+                        .is_none_or(|generation| w.authority_head_generation == generation)
                     && stored_digest_matches_wm
                     && w.schema_generation == fgit_projection::ivm::IVM_SCHEMA_GENERATION
                     && w.source_incarnation == incarnation_str,
@@ -1046,7 +1053,7 @@ impl OneNode {
             Some(rep) => rep,
             None => {
                 // Clean full rebuild from canonical authority history.
-                let full = self
+                let (full, _) = self
                     .projection_history_in(request, &basis, HistoryWindow::Complete)
                     .await
                     .map_err(|err| IvmError::Source(format!("full projection history: {err}")))?;
@@ -1132,17 +1139,33 @@ impl OneNode {
         lease.require_existing()?;
         let store = IvmProjectionStore::open_file(lease.path(), expected_head_hex.clone())?;
         let caller_hex = caller.map(|p| hex_lower(p.as_bytes()));
-        let res = store
-            .query_domain_authorized(native_cx, &expected_head_hex, domain, limit, |_k, v| {
-                if v.visibility_principal.is_empty() {
-                    return true;
-                }
-                match &caller_hex {
-                    None => true, // Trusted-local admin boundary.
-                    Some(c) => &v.visibility_principal == c,
-                }
-            })
-            .await;
+        let res = async {
+            // The store checks schema and head. Only the node also knows
+            // which repository incarnation and generation it authenticated.
+            // Hold the same lease across this check, the row scan and close.
+            if let Some(wm) = store.load_watermark(native_cx).await?
+                && wm.authority_head == expected_head_hex
+                && (wm.authority_head_generation != body.generation.get()
+                    || wm.source_incarnation
+                        != hex_lower(self.repository_incarnation_id.as_bytes()))
+            {
+                return Err(IvmError::CorruptStore(
+                    "projection source disagrees with authenticated head".to_owned(),
+                ));
+            }
+            store
+                .query_domain_authorized(native_cx, &expected_head_hex, domain, limit, |_k, v| {
+                    if v.visibility_principal.is_empty() {
+                        return true;
+                    }
+                    match &caller_hex {
+                        None => true, // Trusted-local admin boundary.
+                        Some(c) => &v.visibility_principal == c,
+                    }
+                })
+                .await
+        }
+        .await;
         store.close(native_cx).await?;
         if !request.is_live() {
             return Err(IvmError::Cancelled);
@@ -1201,7 +1224,7 @@ impl OneNode {
             });
         }
 
-        let full = self
+        let (full, _) = self
             .projection_history_in(request, &basis, HistoryWindow::Complete)
             .await
             .map_err(|e| IvmError::Source(format!("canonical history: {e}")))?;
