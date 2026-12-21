@@ -81,6 +81,8 @@ struct AsyncMemory {
     publications: AtomicUsize,
     lose_response: AtomicBool,
     race: Mutex<Option<Race>>,
+    checkpoint_after_commit: Mutex<Option<Digest>>,
+    capsule_read_fault: Mutex<Option<(ImmutableKey, ImmutableRead)>>,
     put_calls: AtomicUsize,
     immutable_batches: Mutex<Vec<(usize, bool, usize)>>,
     interrupt_put_at: AtomicUsize,
@@ -154,6 +156,11 @@ impl AsyncAuthorityStore for AsyncMemory {
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
         self.immutable_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some((target, fault)) = self.capsule_read_fault.lock().unwrap().as_ref()
+            && target == key
+        {
+            return std::future::ready(Ok(fault.clone()));
+        }
         std::future::ready(self.inner.read_immutable(key))
     }
     fn initialize_head(
@@ -211,6 +218,25 @@ impl AsyncAuthorityStore for AsyncMemory {
         if matches!(result, Ok(CasOutcome::Committed(_))) {
             self.immutable_created
                 .fetch_add(outcomes.len(), Ordering::SeqCst);
+            if let Some(object_closure_root) = self.checkpoint_after_commit.lock().unwrap().take() {
+                // Publish a real checkpoint after this chunk's CAS and before
+                // returning its receipt, just as a background writer can.
+                let (_, receipt, _) = read_basis(&self.inner, key).unwrap();
+                let frozen = fgit_chronicle::freeze_capsule(
+                    &self.inner,
+                    &CryptoBodyIdentity,
+                    &receipt,
+                    None,
+                    fgit_chronicle::CapsuleClosure {
+                        object_closure_root,
+                        segment_manifest_root: digest(81),
+                        backup_profile:
+                            fgit_chronicle::BackupProfile::DecisionHistoryWithAdmissionClosureV1,
+                    },
+                )
+                .unwrap();
+                fgit_chronicle::activate_frozen_capsule(&self.inner, &receipt, &frozen).unwrap();
+            }
         }
         if let (Some(race), Ok(CasOutcome::Committed(_))) = (after, &result) {
             race.publish(&self.inner);
@@ -485,6 +511,8 @@ fn setup(initial: &[(&[u8], u8)]) -> (AsyncMemory, SharedCanonical, Projection) 
             publications: AtomicUsize::new(0),
             lose_response: AtomicBool::new(false),
             race: Mutex::new(None),
+            checkpoint_after_commit: Mutex::new(None),
+            capsule_read_fault: Mutex::new(None),
             put_calls: AtomicUsize::new(0),
             immutable_batches: Mutex::new(Vec::new()),
             interrupt_put_at: AtomicUsize::new(0),
@@ -880,6 +908,87 @@ fn a_lost_cas_replans_under_the_original_validation_authority() {
                 other => panic!("foreign basis must retain the validator guard: {other:?}"),
             }
         }
+    }
+}
+
+#[test]
+fn checkpoint_between_chunks_preserves_owned_decisions_but_never_grants_exact_head_reuse() {
+    for exact in [false, true] {
+        let (store, staging, mut projection) = setup(&[]);
+        projection.authority_tracks_refs = true;
+        let mut receive = validated(
+            &store,
+            (0..130)
+                .map(|n| command(&format!("refs/heads/r{n:03}"), 0, 1))
+                .collect(),
+            true,
+        );
+        let basis = read_basis(&store.inner, &context().head_key).unwrap().0;
+        receive.validation_authority = projection.validation_authority(&basis);
+        *store.checkpoint_after_commit.lock().unwrap() =
+            Some(receive.validated.closure.object_closure_root);
+        if exact {
+            receive = receive.requiring_exact_publication_basis();
+        } else {
+            // The first attempt crosses the checkpoint after command 64.
+            // Retry must cross it again, now behind a second owned batch.
+            projection.interrupt_at.store(129, Ordering::SeqCst);
+            let error = run(&store, &projection, &receive).unwrap_err();
+            assert!(matches!(
+                error.admission_error(),
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::CancellationInProgress)
+            ));
+            assert_eq!(error.completed_commands().len(), 128);
+            assert_eq!(current_refs(&store, &staging).len(), 128);
+            let head = read_basis(&store.inner, &context().head_key).unwrap().0;
+            let id = head.body().last_checkpoint_id.unwrap();
+            let key = fgit_authority::body_key_for_id(id.as_internal_object_id()).unwrap();
+            for (fault, expected) in [
+                (ImmutableRead::Absent, RefusalCode::EvidenceMissing),
+                (
+                    ImmutableRead::Present(vec![0]),
+                    RefusalCode::EvidenceInvalid,
+                ),
+            ] {
+                *store.capsule_read_fault.lock().unwrap() = Some((key.clone(), fault));
+                let retry = run(&store, &projection, &receive).unwrap_err();
+                assert_eq!(retry.completed_commands(), error.completed_commands());
+                assert!(matches!(
+                    retry.admission_error(),
+                    AdmissionError::AsyncProjectionUnavailable(code) if *code == expected
+                ));
+                assert_eq!(store.publications.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    read_basis(&store.inner, &context().head_key)
+                        .unwrap()
+                        .0
+                        .id(),
+                    head.id()
+                );
+            }
+            *store.capsule_read_fault.lock().unwrap() = None;
+        }
+        let result = run(&store, &projection, &receive).unwrap();
+        assert_eq!(result.commands.len(), 130);
+        let committed = if exact { 64 } else { 130 };
+        assert!(
+            result.commands[..committed].iter().all(|command| matches!(
+                command.terminal.outcome,
+                DecisionOutcome::Committed { .. }
+            ))
+        );
+        assert!(result.commands[committed..].iter().all(|command| matches!(
+            command.terminal.outcome,
+            DecisionOutcome::Refused {
+                code: RefusalCode::AuthorityReceiptStale,
+                ..
+            }
+        )));
+        let head = read_basis(&store.inner, &context().head_key).unwrap().0;
+        assert!(head.body().last_checkpoint_id.is_some());
+        assert_eq!(current_refs(&store, &staging).len(), committed);
+        assert_eq!(run(&store, &projection, &receive).unwrap(), result);
+        assert_eq!(store.publications.load(Ordering::SeqCst), 3);
     }
 }
 

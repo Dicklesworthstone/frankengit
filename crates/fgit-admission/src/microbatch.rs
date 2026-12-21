@@ -9,15 +9,15 @@
 
 use fgit_authority::{
     AsyncAuthorityStore, AuthenticatedHead, AuthorityStore, AuthorityVersionToken,
-    CumulativeOutcomes, HeadRead, HeadReadReceipt, OutcomeLookup, PutOutcome, TerminalOutcome,
-    indexed_outcomes, indexed_outcomes_async, read_authority_head_body,
-    read_authority_head_body_async, read_decision_batch_body, read_decision_batch_body_async,
-    reconcile_outcome, seal_requests,
+    CumulativeOutcomes, HeadRead, HeadReadReceipt, ImmutableRead, OutcomeLookup, PutOutcome,
+    TerminalOutcome, body_key_for_id, indexed_outcomes, indexed_outcomes_async,
+    read_authority_head_body, read_authority_head_body_async, read_decision_batch_body,
+    read_decision_batch_body_async, reconcile_outcome, seal_requests,
 };
 use fgit_chronicle::{
     LostCandidate, PublicationBasis, PublicationPlan, PublicationVerdict, ResultingRoots,
     VerifiedPublication, collect_cumulative_outcomes_from_authenticated_capsule_checkpoint,
-    publish_with_cumulative, verify_pair,
+    publish_with_cumulative, verify_checkpoint_successor, verify_pair,
 };
 use fgit_codec::{CryptoBodyIdentity, RefusalRecordBody, RepositoryDecisionBatchBody, encode_body};
 use fgit_txn::combiner::BatchBounds;
@@ -493,6 +493,8 @@ async fn advance_validation_async<S: AsyncAuthorityStore + ?Sized>(
         return Ok(());
     }
     let mut cursor = observed.clone();
+    let mut crossed_owned_batch = false;
+    // Charge checkpoints against the same bounded walk as decision batches.
     for _ in 0..plan.lowered.len() {
         let Some(predecessor) = cursor.body().predecessor_head_id else {
             return Ok(());
@@ -501,23 +503,48 @@ async fn advance_validation_async<S: AsyncAuthorityStore + ?Sized>(
             predecessor,
             read_authority_head_body_async(store, cx, predecessor).await?,
         );
-        if !continuation_preserves_authority(&previous, &cursor) {
-            return Ok(());
-        }
-        let tail =
-            cursor
-                .body()
-                .decision_tail_id
-                .ok_or(AdmissionError::MaterializationMismatch(
-                    "receive continuation decision tail",
-                ))?;
-        let batch = read_decision_batch_body_async(store, cx, tail).await?;
-        verify_pair(&CryptoBodyIdentity, &previous, &batch, cursor.body())?;
-        if !owns_batch(&batch, plan, known, closure_root) {
-            return Ok(());
+        if cursor.body().decision_tail_id == previous.body().decision_tail_id {
+            // An unchanged tail is only a hint. Require the original capsule
+            // and the exact checkpoint-only successor. An exact-head grant
+            // cannot cross even this transition.
+            if permitted.authority.is_none() {
+                return Ok(());
+            }
+            let invalid = AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid);
+            let Some(id) = cursor.body().last_checkpoint_id else {
+                return Err(invalid);
+            };
+            let key = body_key_for_id(id.as_internal_object_id())?;
+            let ImmutableRead::Present(bytes) = store.read_immutable(cx, &key).await? else {
+                return Err(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::EvidenceMissing,
+                ));
+            };
+            verify_checkpoint_successor(&previous, cursor.body(), &bytes).map_err(|_| invalid)?;
+        } else {
+            if !continuation_preserves_authority(&previous, &cursor) {
+                return Ok(());
+            }
+            let tail =
+                cursor
+                    .body()
+                    .decision_tail_id
+                    .ok_or(AdmissionError::MaterializationMismatch(
+                        "receive continuation decision tail",
+                    ))?;
+            let batch = read_decision_batch_body_async(store, cx, tail).await?;
+            verify_pair(&CryptoBodyIdentity, &previous, &batch, cursor.body())?;
+            if !owns_batch(&batch, plan, known, closure_root) {
+                return Ok(());
+            }
+            crossed_owned_batch = true;
         }
         if previous.id() == permitted.head {
-            permitted.head = observed.id();
+            // A checkpoint alone still takes the normal snapshot comparison.
+            // Only our own decisions explain changes to the visible ref roots.
+            if crossed_owned_batch {
+                permitted.head = observed.id();
+            }
             return Ok(());
         }
         cursor = previous;
