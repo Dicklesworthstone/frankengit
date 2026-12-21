@@ -552,6 +552,41 @@ pub fn verify_continuous_consistency(
             ),
         });
     }
+    verify_selected_state(snapshot, live_head)?;
+    if snapshot.refs != *live_refs {
+        return Err(SnapshotRefusal::ConsistencyMismatch {
+            detail: format!(
+                "refs table mismatch: snapshot has {} refs, live has {} refs",
+                snapshot.refs.len(),
+                live_refs.len()
+            ),
+        });
+    }
+    if snapshot.pull_requests != *live_prs {
+        return Err(SnapshotRefusal::ConsistencyMismatch {
+            detail: format!(
+                "pull requests mismatch: snapshot has {} prs, live has {} prs",
+                snapshot.pull_requests.len(),
+                live_prs.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_selected_state(
+    snapshot: &ForgeSnapshot,
+    live_head: &RepositoryAuthorityHeadBody,
+) -> Result<(), SnapshotRefusal> {
+    if snapshot.repository_id != live_head.repository_id
+        || snapshot.effective_decision_sequence != live_head.latest_decision_sequence
+        || snapshot.effective_committed_rcr_id != live_head.latest_committed_rcr_id
+    {
+        return Err(SnapshotRefusal::ConsistencyMismatch {
+            detail: "replayed repository, decision or last commit disagrees with selected head"
+                .into(),
+        });
+    }
     if snapshot.ref_root != live_head.ref_root {
         return Err(SnapshotRefusal::ConsistencyMismatch {
             detail: format!(
@@ -582,28 +617,6 @@ pub fn verify_continuous_consistency(
                 "policy_epoch mismatch: snapshot={}, live={}",
                 snapshot.historical_policy_epoch.get(),
                 live_head.policy_epoch.get()
-            ),
-        });
-    }
-    if snapshot.refs != *live_refs {
-        return Err(SnapshotRefusal::ConsistencyMismatch {
-            detail: format!(
-                "refs table mismatch: snapshot has {} refs ({:?}), live has {} refs ({:?})",
-                snapshot.refs.len(),
-                snapshot.refs,
-                live_refs.len(),
-                live_refs
-            ),
-        });
-    }
-    if snapshot.pull_requests != *live_prs {
-        return Err(SnapshotRefusal::ConsistencyMismatch {
-            detail: format!(
-                "pull requests mismatch: snapshot has {} prs ({:?}), live has {} prs ({:?})",
-                snapshot.pull_requests.len(),
-                snapshot.pull_requests,
-                live_prs.len(),
-                live_prs
             ),
         });
     }
@@ -673,15 +686,7 @@ pub fn project_snapshot_from_history(
     let live_seq = live_head.latest_decision_sequence;
     let target_seq: Option<DecisionSequence> = match target {
         PositionTarget::Latest => live_seq,
-        PositionTarget::Decision(seq) => {
-            if live_seq.is_none_or(|head_seq| seq > head_seq) {
-                return Err(SnapshotRefusal::TargetAheadOfAuthority {
-                    target: seq,
-                    head_sequence: live_seq,
-                });
-            }
-            Some(seq)
-        }
+        PositionTarget::Decision(seq) => Some(seq),
         PositionTarget::Head(head_id) => {
             if head_id == live_head_id {
                 live_seq
@@ -756,6 +761,14 @@ pub fn project_snapshot_from_history(
             return Ok(cap.snapshot(target));
         }
     };
+    if let Some(seq) = target_seq
+        && target_seq > live_seq
+    {
+        return Err(SnapshotRefusal::TargetAheadOfAuthority {
+            target: seq,
+            head_sequence: live_seq,
+        });
+    }
     let nearest = capsules
         .iter()
         .filter(|cap| {
@@ -794,6 +807,7 @@ pub fn project_snapshot_from_history(
         },
     };
     let Some(target_limit) = target_seq else {
+        verify_selected_state(&snapshot, live_head)?;
         return Ok(snapshot);
     };
     let start_seq = snapshot.effective_decision_sequence;
@@ -827,6 +841,36 @@ pub fn project_snapshot_from_history(
     batches_to_replay.sort_by_key(|b| b.batch.first_decision_sequence);
     snapshot.replayed_batches_count = batches_to_replay.len();
     for batch in &batches_to_replay {
+        // Every terminal decision occupies a position, including refusals.
+        // Check the join to the preceding batch (or capsule) as well as the
+        // inventory within this batch before applying any of its effects.
+        if batch.batch.repository_id != live_head.repository_id
+            || batch.batch.decisions.first().map(|d| d.decision_sequence)
+                != Some(batch.batch.first_decision_sequence)
+        {
+            return Err(SnapshotRefusal::ConsistencyMismatch {
+                detail: "snapshot batch has the wrong repository or first decision".into(),
+            });
+        }
+        for decision in &batch.batch.decisions {
+            let expected = snapshot
+                .effective_decision_sequence
+                .map_or(Some(DecisionSequence::FIRST), |previous| {
+                    previous.next().ok()
+                });
+            if expected != Some(decision.decision_sequence) {
+                return Err(SnapshotRefusal::ConsistencyMismatch {
+                    detail: "snapshot history contains a decision gap or overlap".into(),
+                });
+            }
+            snapshot.effective_decision_sequence = Some(decision.decision_sequence);
+            if let fgit_types::vocabulary::DecisionOutcome::Committed {
+                repository_commit_id,
+            } = decision.outcome
+            {
+                snapshot.effective_committed_rcr_id = Some(repository_commit_id);
+            }
+        }
         snapshot.effective_head_id = batch.resulting_head_id;
         snapshot.effective_head_generation = batch.resulting_head_generation;
         snapshot.ref_root = batch.batch.resulting_ref_root;
@@ -846,19 +890,33 @@ pub fn project_snapshot_from_history(
         for event in &batch.forge_events {
             apply_forge_event_to_prs(&mut snapshot.pull_requests, event);
         }
-        for decision in &batch.batch.decisions {
-            if decision.decision_sequence <= target_limit {
-                snapshot.effective_decision_sequence = Some(decision.decision_sequence);
-                if let fgit_types::vocabulary::DecisionOutcome::Committed {
-                    repository_commit_id,
-                } = decision.outcome
-                {
-                    snapshot.effective_committed_rcr_id = Some(repository_commit_id);
-                }
-            }
-        }
     }
     if snapshot.effective_decision_sequence != Some(target_limit) {
+        return Err(SnapshotRefusal::TargetNotFound { target });
+    }
+    if target == PositionTarget::Latest
+        || target == PositionTarget::Head(live_head_id)
+        || matches!(target, PositionTarget::Decision(seq) if Some(seq) == live_seq)
+    {
+        verify_selected_state(&snapshot, live_head)?;
+        // A checkpoint activation has no decision batch of its own. Only
+        // bind its identity after verifying the entire replayed state.
+        if snapshot.effective_head_id != live_head_id {
+            if live_head.last_checkpoint_id.is_none()
+                || snapshot.effective_head_generation >= live_head.generation
+            {
+                return Err(SnapshotRefusal::ConsistencyMismatch {
+                    detail: "replayed head does not match the selected publication".into(),
+                });
+            }
+            snapshot.effective_head_id = live_head_id;
+            snapshot.effective_head_generation = live_head.generation;
+        } else if snapshot.effective_head_generation != live_head.generation {
+            return Err(SnapshotRefusal::ConsistencyMismatch {
+                detail: "replayed head generation does not match the selected publication".into(),
+            });
+        }
+    } else if matches!(target, PositionTarget::Head(id) if id != snapshot.effective_head_id) {
         return Err(SnapshotRefusal::TargetNotFound { target });
     }
     Ok(snapshot)

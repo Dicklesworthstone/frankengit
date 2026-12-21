@@ -85,6 +85,16 @@ const fn fake_oid(byte: u8) -> GitOid {
     GitOid::Sha1(fgit_types::GitOidSha1::from_bytes(bytes))
 }
 
+fn committed_decision(number: u8) -> RepositoryDecision {
+    RepositoryDecision {
+        tx_id: fake_tx_id(number),
+        decision_sequence: DecisionSequence::try_new(u64::from(number)).unwrap(),
+        outcome: DecisionOutcome::Committed {
+            repository_commit_id: fake_commit_id(number),
+        },
+    }
+}
+
 #[test]
 fn continuous_consistency_snapshot_at_latest_equals_live_projections() {
     let repo_id = RepositoryId::from_bytes([1_u8; 16]);
@@ -179,14 +189,8 @@ fn continuous_consistency_snapshot_at_latest_equals_live_projections() {
             repository_id: repo_id,
             predecessor_head_id: fake_head_id(1),
             predecessor_head_generation: HeadGeneration::try_new(1).unwrap(),
-            first_decision_sequence: DecisionSequence::try_new(5).unwrap(),
-            decisions: vec![RepositoryDecision {
-                tx_id: fake_tx_id(5),
-                decision_sequence: DecisionSequence::try_new(5).unwrap(),
-                outcome: DecisionOutcome::Committed {
-                    repository_commit_id: fake_commit_id(5),
-                },
-            }],
+            first_decision_sequence: DecisionSequence::try_new(2).unwrap(),
+            decisions: (2..=5).map(committed_decision).collect(),
             committed_rcrs: vec![],
             resulting_ref_root: live_head.ref_root,
             resulting_forge_position_root: live_head.forge_position_root,
@@ -230,6 +234,66 @@ fn continuous_consistency_snapshot_at_latest_equals_live_projections() {
     verify_continuous_consistency(&snapshot, live_head_id, &live_head, &live_refs, &live_prs)
         .expect("continuous consistency check must succeed");
     assert_eq!(snapshot.retention_root, live_head.retention_root);
+    let check = |candidate| {
+        verify_continuous_consistency(candidate, live_head_id, &live_head, &live_refs, &live_prs)
+    };
+    let mut changed = snapshot.clone();
+    changed.effective_decision_sequence = Some(DecisionSequence::FIRST);
+    assert!(matches!(
+        check(&changed),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut changed = snapshot.clone();
+    changed.effective_committed_rcr_id = None;
+    assert!(matches!(
+        check(&changed),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut changed = snapshot.clone();
+    changed.repository_id = RepositoryId::from_bytes([44; 16]);
+    assert!(matches!(
+        check(&changed),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut gap = batches.clone();
+    gap[1].batch.decisions.remove(1);
+    assert!(matches!(
+        project_snapshot_from_history(
+            PositionTarget::Latest,
+            live_head_id,
+            &live_head,
+            &[],
+            &gap,
+            &genesis_refs,
+            &limits
+        ),
+        Err(SnapshotRefusal::ConsistencyMismatch { .. })
+    ));
+    let mut activated = live_head.clone();
+    activated.last_checkpoint_id = Some(fake_capsule_id(5));
+    activated.predecessor_head_id = Some(live_head_id);
+    activated.generation = live_head.generation.next().unwrap();
+    let activated_id = fake_head_id(6);
+    for target in [PositionTarget::Latest, PositionTarget::Head(activated_id)] {
+        let at_activation = project_snapshot_from_history(
+            target,
+            activated_id,
+            &activated,
+            &[],
+            &batches,
+            &genesis_refs,
+            &limits,
+        )
+        .unwrap();
+        verify_continuous_consistency(
+            &at_activation,
+            activated_id,
+            &activated,
+            &live_refs,
+            &live_prs,
+        )
+        .unwrap();
+    }
     let mut changed = snapshot;
     changed.retention_root = fake_digest(40);
     assert!(matches!(
@@ -399,6 +463,33 @@ fn replay_cost_bounded_via_checkpoint_seeking() {
     assert_eq!(first.used_capsule_id, Some(capsule_15_id));
 
     let requested = PositionTarget::Decision(DecisionSequence::try_new(18).unwrap());
+    // A valid endpoint cannot make up for lost or repeated interior events.
+    let mut wrong_repository = batches[15..18].to_vec();
+    wrong_repository[1].batch.repository_id = RepositoryId::from_bytes([88; 16]);
+    let mut empty = batches[15..18].to_vec();
+    empty[1].batch.decisions.clear();
+    for suffix in [
+        vec![batches[15].clone(), batches[17].clone()],
+        vec![
+            batches[15].clone(),
+            batches[15].clone(),
+            batches[16].clone(),
+            batches[17].clone(),
+        ],
+        wrong_repository,
+        empty,
+    ] {
+        assert!(matches!(
+            select(requested, &capsules, &suffix),
+            Err(SnapshotRefusal::ConsistencyMismatch { .. })
+        ));
+    }
+    let mut reverse = batches[15..18].to_vec();
+    reverse.reverse();
+    assert_eq!(
+        select(requested, &capsules, &reverse).unwrap(),
+        select(requested, &capsules, &batches).unwrap()
+    );
     assert!(matches!(
         select(requested, &capsules, &batches[..17]),
         Err(SnapshotRefusal::TargetNotFound { target }) if target == requested
@@ -476,16 +567,10 @@ fn revoked_access_disclosure_fixture() {
         resulting_head_generation: HeadGeneration::try_new(3).unwrap(),
         batch: RepositoryDecisionBatchBody {
             repository_id: repo_id,
-            predecessor_head_id: fake_head_id(2),
-            predecessor_head_generation: HeadGeneration::try_new(2).unwrap(),
-            first_decision_sequence: DecisionSequence::try_new(3).unwrap(),
-            decisions: vec![RepositoryDecision {
-                tx_id: fake_tx_id(3),
-                decision_sequence: DecisionSequence::try_new(3).unwrap(),
-                outcome: DecisionOutcome::Committed {
-                    repository_commit_id: fake_commit_id(3),
-                },
-            }],
+            predecessor_head_id: fake_head_id(0),
+            predecessor_head_generation: HeadGeneration::try_new(1).unwrap(),
+            first_decision_sequence: DecisionSequence::FIRST,
+            decisions: (1..=3).map(committed_decision).collect(),
             committed_rcrs: vec![],
             resulting_ref_root: fake_digest(30),
             resulting_forge_position_root: fake_digest(40),

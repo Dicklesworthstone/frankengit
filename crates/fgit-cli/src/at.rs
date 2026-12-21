@@ -135,27 +135,10 @@ fn project(
     )
     .map_err(CliRefusal::Snapshot)?;
     result.target_position = target;
-    if replay_target == PositionTarget::Latest
-        || matches!(target, PositionTarget::Decision(seq) if Some(seq) == head.latest_decision_sequence)
-    {
-        if result.effective_decision_sequence != selected.latest_decision_sequence
-            || result.ref_root != selected.ref_root
-            || result.forge_position_root != selected.forge_position_root
-            || result.retention_root != selected.retention_root
-            || result.historical_policy_epoch != selected.policy_epoch
-            || result.effective_committed_rcr_id != selected.latest_committed_rcr_id
-        {
-            return Err(inconsistent(
-                "complete history does not reach the authenticated snapshot state",
-            ));
-        }
-        result.effective_head_id = selected_id;
-        result.effective_head_generation = selected.generation;
-        if selected_id == head_id && result.refs != *live_refs {
-            return Err(inconsistent(
-                "replayed refs disagree with current materialization",
-            ));
-        }
+    if result.effective_head_id == head_id && result.refs != *live_refs {
+        return Err(inconsistent(
+            "replayed refs disagree with current materialization",
+        ));
     }
     Ok(result)
 }
