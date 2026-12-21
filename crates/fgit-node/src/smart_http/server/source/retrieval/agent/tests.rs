@@ -15,7 +15,7 @@ fn agent_context_has_a_closed_bounded_non_mutating_grammar() {
     let command = parse(BASE, 1024 * 1024).unwrap();
     assert_eq!(command.expires_after, Duration::from_secs(30));
     assert_eq!(command.max_output_bytes, 1024 * 1024);
-    assert!(!command.context.ranked);
+    assert_eq!(command.context.selection, context::Selection::RawPath);
     let command = parse(
         &format!("{BASE}&expires_after_secs=1&max_output_bytes=4096&context_radius_bytes=0&context_max_files=1"),
         1024 * 1024,
@@ -38,6 +38,7 @@ fn agent_context_has_a_closed_bounded_non_mutating_grammar() {
         "&run_id=caller",
         "&expected_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "&context_selection=source-context-ranked-v1",
+        "&context_selection=context-celf-v1",
         "&context_selection=raw-path-prefix&context_selection=context-weighted-rrf-q16-v1",
         "&force=true",
     ] {
@@ -133,7 +134,7 @@ fn agent_context_index_mode_is_explicit_and_retains_the_closed_grammar() {
             1024 * 1024,
         )
         .unwrap();
-        assert!(ranked.context.ranked);
+        assert_eq!(ranked.context.selection, context::Selection::Weighted);
         assert_eq!(
             ranked.context.initial.index_source,
             if input == BASE {

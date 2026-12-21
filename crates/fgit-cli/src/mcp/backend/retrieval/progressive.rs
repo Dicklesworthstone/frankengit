@@ -8,7 +8,7 @@ use super::{
     refusal, string, text, validate_report,
 };
 use fgit_node::source_retrieval::authorization::{self, SourceReadContext};
-use fgit_node::source_retrieval::context::ranked;
+use fgit_node::source_retrieval::context::{ranked, refinement::CELF_PROFILE};
 use std::io::{self, Write};
 
 const PROFILE: &str = "source-context-progressive-mcp-v1";
@@ -29,7 +29,10 @@ pub(super) fn schema(ordinary: Value) -> Value {
         "context_selection".into(),
         object([
             ("type", text("string")),
-            ("const", text(ranked::PROFILE)),
+            (
+                "enum",
+                Value::Array(vec![text(ranked::PROFILE), text(CELF_PROFILE)]),
+            ),
             ("default", text(ranked::PROFILE)),
         ]),
     );
@@ -57,7 +60,9 @@ fn selectors(args: &Object) -> Result<Vec<(String, String)>, ToolError> {
     if string(args, "operation")? != Some("progressive") {
         return Err(ToolError::invalid("unsupported_context_operation"));
     }
-    if string(args, "context_selection")?.is_some_and(|selection| selection != ranked::PROFILE) {
+    if string(args, "context_selection")?
+        .is_some_and(|selection| !matches!(selection, ranked::PROFILE | CELF_PROFILE))
+    {
         return Err(ToolError::invalid("unsupported_context_selection"));
     }
     let mut ordinary = args.clone();
@@ -113,13 +118,6 @@ pub(super) fn call_with_maximum(
             if fields.get("retrieval") != Some(initial)
                 || fields.get("complete") != Some(&Value::Bool(complete))
                 || fields.get("source_material_untrusted") != Some(&Value::Bool(true))
-                || fields.get("selection").and_then(Value::text) != Some(ranked::PROFILE)
-                || fields
-                    .get("ranking")
-                    .and_then(Value::object)
-                    .and_then(|ranking| ranking.get("profile"))
-                    .and_then(Value::text)
-                    != Some(ranked::PROFILE)
             {
                 return Err(invalid_report());
             }

@@ -2153,6 +2153,35 @@ fallback and before returning the certificate. A cancelled selection
 returns no partial packet. If a progressive client already received
 `Initial`, it can keep those rows even when refinement fails.
 
+#### Reading only the files that fit
+
+The weighted example above lets you compare the suggested packet with
+the excerpts that ordinary fusion returns. To spend source reads only on
+the files in the packet, request `context-celf-v1`. This example keeps
+the initial matches available while the node prepares up to two files.
+
+```bash
+fg search --progressive "$STORE" "$TENANT" "$REPO" --trusted-local \
+  --object-format sha1 --celf-token-budget 128 \
+  ref=refs/heads/main term_hex=617574686f72697479 \
+  context_selection=context-celf-v1 context_max_files=2
+```
+
+The file limit applies **after** ranking. A two-file answer can draw
+from up to 32 authorized candidates. The token cost comes from local
+features of each path. A short filename can still refer to a large
+file, so use `context_max_source_bytes` to bound decoding and
+`context_max_excerpt_bytes` to bound the source bytes kept in excerpts.
+
+In the second record, read `answer.refinement.celf_packet.selected_paths_hex`
+for priority order and join it to `answer.files` by `path_hex` for the
+excerpts. The node reads each selected file once in raw path order.
+If no candidate fits, a successful selection returns an empty file list
+and zero source blob reads. The initial hits explain what was omitted.
+Exit status 3 flags incomplete coverage, including deliberate omissions.
+See [packet selection and read limits](docs/SOURCE_CONTEXT.md#packet-selection-and-read-limits)
+for the same option over HTTP and MCP.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins

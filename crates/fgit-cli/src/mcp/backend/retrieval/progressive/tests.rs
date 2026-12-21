@@ -25,7 +25,11 @@ fn progressive_is_an_explicit_closed_variant_without_changing_other_context_sche
         text("progressive")
     );
     assert_eq!(
-        properties["context_selection"].object().unwrap()["const"],
+        properties["context_selection"].object().unwrap()["enum"],
+        Value::Array(vec![text(ranked::PROFILE), text("context-celf-v1")])
+    );
+    assert_eq!(
+        properties["context_selection"].object().unwrap()["default"],
         text(ranked::PROFILE)
     );
     assert_eq!(
@@ -44,6 +48,44 @@ fn progressive_is_an_explicit_closed_variant_without_changing_other_context_sche
             .contains_key("operation")
     );
     assert!(!agent.schema.object().unwrap().contains_key("oneOf"));
+}
+
+#[test]
+fn packet_report_binds_requested_profile_and_distinct_files_in_raw_order() {
+    let mut args = Object::new();
+    args.insert("context_selection".into(), text(CELF_PROFILE));
+    let matches = |args: &Object, selected: &[&str], files: &[&str]| {
+        let report = object([
+            ("selection", text(CELF_PROFILE)),
+            (
+                "refinement",
+                object([(
+                    "celf_packet",
+                    object([(
+                        "selected_paths_hex",
+                        Value::Array(selected.iter().map(|p| text(*p)).collect()),
+                    )]),
+                )]),
+            ),
+            (
+                "files",
+                Value::Array(
+                    files
+                        .iter()
+                        .map(|p| object([("path_hex", text(*p))]))
+                        .collect(),
+                ),
+            ),
+        ]);
+        super::super::matches_selection(args, report.object().unwrap())
+    };
+    assert!(matches(&args, &["62", "61"], &["61", "62"]));
+    assert!(matches(&args, &[], &[]));
+    assert!(!matches(&args, &["61", "61"], &["61", "61"]));
+    assert!(!matches(&args, &["61"], &["62"]));
+    assert!(!matches(&args, &["61"], &[]));
+    assert!(!matches(&args, &["61", "62"], &["62", "61"]));
+    assert!(!matches(&Object::new(), &[], &[]));
 }
 
 #[test]

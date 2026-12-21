@@ -18,14 +18,16 @@ pub use revalidated::RevalidatedInitialContext;
 
 pub const PROFILE: &str = "source-initial-context-v1";
 pub const REVALIDATED_PROFILE: &str = "source-initial-context-revalidated-v1";
-const MAX_FILES: usize = 32;
+pub(crate) const MAX_FILES: usize = 32;
 const MAX_ANCHORS: usize = 4096;
 const MAX_WINDOWS: usize = 128;
 
 /// Borrow original rows and their labels without converting either sealed
 /// retrieval type or replacing its independent source/generation witnesses.
 #[derive(Clone, Copy)]
-struct ReportRows<'a> {
+pub(crate) struct ReportRows<'a> {
+    source: &'a super::current_index::LexicalSource,
+    generations: &'a super::GenerationVector,
     content: &'a IndexedLexicalReport,
     path: &'a IndexedLexicalReport,
     symbols: &'a SymbolChannel,
@@ -34,6 +36,8 @@ struct ReportRows<'a> {
 impl<'a> From<&'a InitialReport> for ReportRows<'a> {
     fn from(report: &'a InitialReport) -> Self {
         Self {
+            source: report.source(),
+            generations: report.generations(),
             content: report.content(),
             path: report.path(),
             symbols: report.symbols(),
@@ -44,6 +48,8 @@ impl<'a> From<&'a InitialReport> for ReportRows<'a> {
 impl<'a> From<&'a RevalidatedInitialReport> for ReportRows<'a> {
     fn from(report: &'a RevalidatedInitialReport) -> Self {
         Self {
+            source: report.current_source(),
+            generations: report.generations(),
             content: report.content(),
             path: report.path(),
             symbols: report.symbols(),
@@ -479,6 +485,15 @@ pub(crate) struct Plan {
     pub(crate) files: Vec<PlannedFile>,
     candidate_files: usize,
 }
+
+enum FileSelection<'a> {
+    Prefix,
+    Ranked(&'a ranked::ContextRanking),
+    Packet(
+        &'a refinement::LiveRefinementResult,
+        &'a super::authorization::SourceReadContext,
+    ),
+}
 fn check(cancelled: &dyn Fn() -> bool) -> Result<(), RetrievalError> {
     if cancelled() {
         Err(RetrievalError::Source(
@@ -526,14 +541,14 @@ impl Plan {
         limits: ContextLimits,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RetrievalError> {
-        Self::with_ranking(report.into(), limits, None, cancelled)
+        Self::with_selection(report.into(), limits, FileSelection::Prefix, cancelled)
     }
     pub(crate) fn revalidated(
         report: &RevalidatedInitialReport,
         limits: ContextLimits,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RetrievalError> {
-        Self::with_ranking(report.into(), limits, None, cancelled)
+        Self::with_selection(report.into(), limits, FileSelection::Prefix, cancelled)
     }
     pub(crate) fn ranked(
         report: &InitialReport,
@@ -546,7 +561,12 @@ impl Plan {
             limits,
             cancelled,
         )?;
-        let plan = Self::with_ranking(report.into(), limits, Some(&ranking), cancelled)?;
+        let plan = Self::with_selection(
+            report.into(),
+            limits,
+            FileSelection::Ranked(&ranking),
+            cancelled,
+        )?;
         Ok((plan, ranking))
     }
     pub(crate) fn ranked_revalidated(
@@ -560,13 +580,33 @@ impl Plan {
             limits,
             cancelled,
         )?;
-        let plan = Self::with_ranking(report.into(), limits, Some(&ranking), cancelled)?;
+        let plan = Self::with_selection(
+            report.into(),
+            limits,
+            FileSelection::Ranked(&ranking),
+            cancelled,
+        )?;
         Ok((plan, ranking))
     }
-    fn with_ranking(
+    /// Only the gateway's own packet may select from the same labeled report.
+    pub(crate) fn packet(
+        report: ReportRows<'_>,
+        read: &super::authorization::SourceReadContext,
+        limits: ContextLimits,
+        packet: &refinement::LiveRefinementResult,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RetrievalError> {
+        Self::with_selection(
+            report,
+            limits,
+            FileSelection::Packet(packet, read),
+            cancelled,
+        )
+    }
+    fn with_selection(
         report: ReportRows<'_>,
         limits: ContextLimits,
-        ranking: Option<&ranked::ContextRanking>,
+        selection: FileSelection<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RetrievalError> {
         limits.validate()?;
@@ -599,26 +639,70 @@ impl Plan {
             }
         }
         let candidate_files = files.len();
-        let mut files: BTreeMap<_, _> = if let Some(ranking) = ranking {
-            if ranking.candidate_files() != candidate_files
-                || ranking.selected().len() > limits.max_files
-            {
-                return Err(RetrievalError::Invalid("context ranking inventory"));
+        // Removing each winner from the inventory rejects repeated paths.
+        // Keep the original file and attach its witnesses below in every mode.
+        let mut select = |path: &[u8], blob: GitOid| {
+            check(cancelled)?;
+            let file = files
+                .remove(path)
+                .ok_or(RetrievalError::Invalid("context selection path"))?;
+            if file.blob != blob {
+                return Err(RetrievalError::MixedSource);
             }
-            let mut selected = BTreeMap::new();
-            for row in ranking.selected() {
-                check(cancelled)?;
-                let file = files
-                    .remove(row.path())
-                    .ok_or(RetrievalError::Invalid("context ranking path"))?;
-                if file.blob != row.blob() {
+            Ok((file.path.clone(), file))
+        };
+        let mut files: BTreeMap<_, _> = match selection {
+            FileSelection::Prefix => files.into_iter().take(limits.max_files).collect(),
+            FileSelection::Ranked(ranking) => {
+                if ranking.candidate_files() != candidate_files
+                    || ranking.selected().len() > limits.max_files
+                {
+                    return Err(RetrievalError::Invalid("context ranking inventory"));
+                }
+                ranking
+                    .selected()
+                    .iter()
+                    .map(|row| select(row.path(), row.blob()))
+                    .collect::<Result<_, _>>()?
+            }
+            FileSelection::Packet(packet, read) => {
+                let initial = packet
+                    .execution
+                    .stream
+                    .initial()
+                    .ok_or(RetrievalError::Invalid("missing packet candidates"))?;
+                let vector = &initial.identity.generation_vector;
+                if initial.identity.capability_scope
+                    != refinement::build_capability_scope(read, report.source)
+                    || vector.source_rcr_id != report.source.source_rcr
+                    || vector.source_forge_position_root != report.source.forge_position_root
+                    || vector.lexical_generation != report.generations.lexical.generation_id
+                    || vector.symbol_generation
+                        != report.generations.symbols.as_ref().map(|g| g.generation_id)
+                {
                     return Err(RetrievalError::MixedSource);
                 }
-                selected.insert(file.path.clone(), file);
+                let receipt = &packet.celf_receipt;
+                if initial.candidates.len() != candidate_files.min(MAX_FILES)
+                    || receipt.candidate_count != initial.candidates.len()
+                    || receipt.selected_ids.len() > limits.max_files
+                    || receipt.total_tokens > receipt.token_budget
+                {
+                    return Err(RetrievalError::Invalid("context packet inventory"));
+                }
+                receipt
+                    .selected_ids
+                    .iter()
+                    .map(|id| {
+                        let candidate = initial
+                            .candidates
+                            .iter()
+                            .find(|row| &row.candidate_id == id)
+                            .ok_or(RetrievalError::Invalid("context packet candidate"))?;
+                        select(id, candidate.blob_id)
+                    })
+                    .collect::<Result<_, _>>()?
             }
-            selected
-        } else {
-            files.into_iter().take(limits.max_files).collect()
         };
         let mut anchors = 0usize;
         for (channel, report, labels) in [
@@ -867,7 +951,7 @@ impl Assembly {
         report: ReportRows<'_>,
         live: &mut impl FnMut() -> Result<(), RetrievalError>,
     ) -> Result<(), RetrievalError> {
-        // Both ranking modes hydrate the selected paths in raw path order.
+        // Every selection mode hydrates the selected paths in raw path order.
         super::check_symbol_bytes(
             report.symbols,
             |name| {

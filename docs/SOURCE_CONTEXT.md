@@ -153,7 +153,7 @@ and one explicit selection profile:
 | `context_radius_bytes` | 128 | 0-4096 |
 | `context_max_source_bytes` | 67108864 | 1-67108864 |
 | `context_max_excerpt_bytes` | 262144 | 1-1048576 |
-| `context_selection` | `raw-path-prefix` | `raw-path-prefix` or `context-weighted-rrf-q16-v1` |
+| `context_selection` | `raw-path-prefix` | `raw-path-prefix`, `context-weighted-rrf-q16-v1` or `context-celf-v1` |
 
 Zero radius preserves source matches themselves; path-only hits still receive a
 two-byte-or-shorter preamble. All fields and both sets of limits are checked
@@ -279,6 +279,34 @@ and retain source pins, budget failures, scope, revocation and no-match behavior
 These tests are included in the existing commands below; their presence is not
 an assertion that they have run at an arbitrary later revision.
 
+## Packet selection and read limits
+
+Set `context_selection=context-celf-v1` on a context read or a progressive
+read. The same string works in the `frankengit_source_context` MCP arguments.
+This choice enables hybrid refinement by default with `refine_budget_ms=50`
+and `celf_token_budget=8192`. The other selection profiles keep their own
+file choices even when refinement is requested.
+
+1. Weighted fusion ranks the distinct files in the authorized Initial hits.
+   At most 32 enter the refinement pool, even when `candidate_files` is
+   larger. The pool can exceed `context_max_files`.
+2. The selector spends the path feature token budget and stops at the file
+   cap. A small pool, lexical-only mode or zero time budget uses deterministic
+   top-K selection within the same caps. Inspect `refinement.celf_packet.mode`
+   and `fallback_reason` to see which rule ran.
+3. The node joins each selected path and blob to the original labeled rows.
+   Both exact and current-source reads use the pinned native tree. The
+   selector has no read authority. A changed source, failed read or
+   exhausted byte allowance refuses hydration of the whole selection.
+
+Use `refinement.celf_packet.selected_paths_hex` for the final choices.
+The greedy trace can describe a losing alternative if a singleton wins.
+The response has no separate `ranking` field. Its `files` array contains
+exactly those paths in ascending raw byte order. Budgeting counts path
+features independently of decoded source bytes, excerpt sizes and model
+tokenization. If none fit, the node still validates the source and returns
+zero files and zero blob reads. Any omitted hits make `complete` false.
+
 ### Candidate filtering in native refinement
 
 The local `OneNode::refine_source_initial_local_in` API first checks the
@@ -327,7 +355,7 @@ complete, truncated, ranked, raw-path and refusal cases through the binary.
 
 Use `fg search --progressive` for a trusted-local read, or send an authenticated
 form to `POST {repository-route}/api/v1/source/search-progressive`. Both take
-the shared context fields and select `context-weighted-rrf-q16-v1`. Omit
+the shared context fields and default to `context-weighted-rrf-q16-v1`. Omit
 `index_source` for the strict authority-head contract, or set
 `index_source=current-native-v1` to reuse unchanged native source after an
 unrelated metadata update while retaining original index generations.
@@ -358,9 +386,9 @@ HTTP requires the source-read grant. A failure before Initial uses its ordinary
 HTTP status. Once Initial starts a successful `application/x-ndjson` response,
 read the terminal record to determine the outcome. Both phases share one
 deadline and response-body allowance. The CLI exits 0 for complete ranked
-context, 3 for partial coverage and 2 for a refusal. This profile ranks the
-returned lexical, path and symbol rows. Semantic models and history expansion
-remain outside its scope.
+context, 3 for partial coverage and 2 for a refusal. The default profile ranks
+the returned lexical, path and symbol rows. Packet selection can also use
+local semantic refinement. Neither profile expands history.
 
 ### Buffered MCP delivery
 
@@ -382,7 +410,7 @@ authority refuse delivery. Both native records plus wrapper fit one 1 MiB result
 budget, with framing reserved before work and final encoding checked.
 
 Omitting `operation` retains the existing context document and raw-path default.
-Progressive defaults to and only accepts `context-weighted-rrf-q16-v1`. The
+Progressive accepts `context-weighted-rrf-q16-v1` (default) and `context-celf-v1`. The
 separate `frankengit_agent_context` tool is unchanged. See
 [MCP_SOURCE_SEARCH.md](MCP_SOURCE_SEARCH.md#buffered-progressive-context) for an
 example and the result/error contract.

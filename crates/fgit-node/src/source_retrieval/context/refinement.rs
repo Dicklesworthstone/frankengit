@@ -50,6 +50,8 @@ const NODE_REFINEMENT_SCHEMA: SchemaId =
 
 /// Explicit profile slug emitted by [`OneNode::refine_source_initial_local_in`].
 pub const NODE_REFINEMENT_PROFILE: &str = "fg032c-node-progressive-v1";
+/// Opt-in source context selection using the live packet's winners.
+pub const CELF_PROFILE: &str = "context-celf-v1";
 
 /// Maximum wall/work budget in milliseconds admitted for live refinement.
 pub const MAX_REFINE_BUDGET_MS: u64 = 60_000;
@@ -352,6 +354,33 @@ impl OneNode {
         cache: Option<&mut TenantScopedRefinementCache>,
         cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
     ) -> Result<LiveRefinementResult, RetrievalError> {
+        self.execute_live_source_refinement_with_cap_in(
+            read,
+            report,
+            query_terms,
+            context_limits,
+            context_limits.max_files,
+            options,
+            authorizer,
+            cache,
+            cancelled_at,
+        )
+    }
+
+    // A packet can consider more authorized rows than it may hydrate. Keep
+    // the original public API's single cap for callers seeking only a receipt.
+    pub(crate) fn execute_live_source_refinement_with_cap_in(
+        &self,
+        read: &SourceReadContext,
+        report: &InitialReport,
+        query_terms: &[Vec<u8>],
+        context_limits: ContextLimits,
+        packet_max_files: usize,
+        options: LiveRefinementOptions,
+        authorizer: &dyn CandidateAuthorizer,
+        cache: Option<&mut TenantScopedRefinementCache>,
+        cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
+    ) -> Result<LiveRefinementResult, RetrievalError> {
         read.check_node(self)?;
         let mut live = |point| {
             if !read.is_live() || cancelled_at(point) {
@@ -473,7 +502,10 @@ impl OneNode {
 
         finalize_live_refinement(
             options,
-            context_limits,
+            ContextLimits {
+                max_files: packet_max_files,
+                ..context_limits
+            },
             execution,
             &features_by_path,
             &neighbors_by_path,
@@ -490,6 +522,33 @@ impl OneNode {
         report: &RevalidatedInitialReport,
         query_terms: &[Vec<u8>],
         context_limits: ContextLimits,
+        options: LiveRefinementOptions,
+        authorizer: &dyn CandidateAuthorizer,
+        cache: Option<&mut TenantScopedRefinementCache>,
+        cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
+    ) -> Result<LiveRefinementResult, RetrievalError> {
+        self.execute_live_revalidated_refinement_with_cap_in(
+            read,
+            report,
+            query_terms,
+            context_limits,
+            context_limits.max_files,
+            options,
+            authorizer,
+            cache,
+            cancelled_at,
+        )
+    }
+
+    // A packet can consider more authorized rows than it may hydrate. Keep
+    // the original public API's single cap for callers seeking only a receipt.
+    pub(crate) fn execute_live_revalidated_refinement_with_cap_in(
+        &self,
+        read: &SourceReadContext,
+        report: &RevalidatedInitialReport,
+        query_terms: &[Vec<u8>],
+        context_limits: ContextLimits,
+        packet_max_files: usize,
         options: LiveRefinementOptions,
         authorizer: &dyn CandidateAuthorizer,
         cache: Option<&mut TenantScopedRefinementCache>,
@@ -658,7 +717,10 @@ impl OneNode {
 
         finalize_live_refinement(
             options,
-            context_limits,
+            ContextLimits {
+                max_files: packet_max_files,
+                ..context_limits
+            },
             execution,
             &features_by_path,
             &neighbors_by_path,
@@ -847,7 +909,7 @@ impl OneNode {
     }
 }
 
-fn build_capability_scope(
+pub(super) fn build_capability_scope(
     read: &SourceReadContext,
     source: &LexicalSource,
 ) -> TenantAuthorizationScope {

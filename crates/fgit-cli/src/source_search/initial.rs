@@ -20,6 +20,8 @@ Fields use the HTTP search-initial/context-initial grammar exactly, for example
   ref=refs/heads/main term_hex=5468696e67 path_prefix_hex=737263
   symbol_name_hex=5468696e67 symbol_match=prefix symbol_policy=required
   max_results_per_channel=20 context_selection=context-weighted-rrf-q16-v1
+Use context_selection=context-celf-v1 to read excerpts only for packet winners.
+The token budget counts path features. Source and excerpt byte limits still apply.
 Use index_source=current-native-v1 to reuse original index generations after
 metadata-only changes, revalidating the current visible native commit and tree.
 It supports raw or ranked context and progressive output, preserving the original
@@ -28,9 +30,9 @@ Without index_source, index source positions must match the exact current head.
 Repeat term_hex, path_prefix_hex and symbol_kind for several values. The node
 supplies object_format. Requires built lexical (and, for symbols, symbol)
 indexes; nothing is built or refreshed and no repository state changes.
---progressive flushes the exact Initial answer and then emits a ranked context or
-a RefinementFailed record as NDJSON. Both records share the original read and budget.
-Exit 0: complete answer; 3: an explicitly truncated channel; 2: refusal.";
+--progressive defaults to weighted ranking and allows context-celf-v1. It flushes
+Initial before Refined or RefinementFailed as NDJSON under one read and budget.
+Exit 0 for complete, 3 for truncated channels or omitted files, 2 for refusal.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {

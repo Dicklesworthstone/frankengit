@@ -69,6 +69,10 @@ fn command_fields(
         return Err(ApiError::too_large());
     }
     let context = context::command_fields(context, format)?;
+    // Agent Context commits only the raw and weighted selection profiles.
+    if context.selection == context::Selection::Packet {
+        return Err(ApiError::bad("unsupported_context_selection"));
+    }
     Ok(AgentCommand {
         context,
         expires_after: Duration::from_secs(expires_after),
@@ -163,7 +167,7 @@ fn run(
                 expires_after,
                 max_output_bytes: command.max_output_bytes,
             };
-            let selection = if context.ranked {
+            let selection = if context.selection == context::Selection::Weighted {
                 AgentContextSelection::WeightedRrf
             } else {
                 AgentContextSelection::RawPathPrefix

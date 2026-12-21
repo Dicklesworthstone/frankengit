@@ -346,6 +346,49 @@ for idx, (obj_fmt, repo_hex) in enumerate(
     assert 0 < score == packet["achieved_ppm"] <= packet["upper_bound_ppm"], packet
     assert packet["guarantee_ratio_ppm"] == score * 1_000_000 // packet["upper_bound_ppm"], packet
 
+    def check_reads(doc: dict, expected: dict | None = None) -> dict:
+        assert doc["selection"] == "context-celf-v1" and "ranking" not in doc
+        receipt = doc["refinement"]["celf_packet"]
+        if expected is not None:
+            assert receipt == expected, (receipt, expected)
+        selected = receipt["selected_paths_hex"]
+        assert receipt["candidate_count"] == doc["candidate_files"] == 32
+        assert len(set(selected)) == len(selected) <= doc["context_max_files"]
+        assert [file["path_hex"] for file in doc["files"]] == sorted(selected)
+        assert doc["returned_files"] == doc["source_blobs_read"] == len(selected)
+        assert doc["source_bytes_read"] == sum(file["source_bytes"] for file in doc["files"])
+        assert doc["omitted_files"] == 32 - len(selected) and not doc["complete"]
+        assert all(file["authorization_labels"] and file["excerpts"] for file in doc["files"])
+        return receipt
+
+    def packet_context(limit=32, tokens=128, budget=50, progressive=False, current=False):
+        result = run_cmd([
+            str(fg_bin), "search", "--progressive" if progressive else "--context",
+            str(store), TENANT, repo_hex, "--trusted-local", "--object-format", obj_fmt,
+            "--refine-mode", "hybrid", "--refine-budget-ms", str(budget), "--celf-token-budget", str(tokens),
+            "ref=refs/heads/main", f"term_hex={catalog_hex}", f"context_max_files={limit}",
+            "context_selection=context-celf-v1", *(["index_source=current-native-v1"] if current else []),
+        ], allow_fail=True)
+        assert result.returncode == 3, (result.returncode, result.stderr)
+        if progressive:
+            first, last = [json.loads(line) for line in result.stdout.splitlines()]
+            assert (first["phase"], last["phase"]) == ("Initial", "Refined")
+            assert first["answer"] == last["answer"]["retrieval"]
+            doc = last["answer"]
+        else:
+            doc = parse_json_output(result.stdout, f"packet context {obj_fmt}")
+        assert (doc.get("index_source") == "current-native-v1") == current
+        return doc
+
+    hydrated = packet_context()
+    check_reads(hydrated, packet)
+    check_reads(packet_context(progressive=True), packet)
+    tight = check_reads(packet_context(limit=2, current=True))
+    assert tight["mode"] == "knapsack_celf_density" and len(tight["selected_paths_hex"]) == 2
+    assert check_reads(packet_context(tokens=1))["selected_paths_hex"] == []
+    lexical = check_reads(packet_context(limit=2, budget=0))
+    assert lexical["mode"] == "deterministic_topk_fallback" and len(lexical["selected_paths_hex"]) == 2
+
     prog_out = run_cmd([
         str(fg_bin), "search", "--progressive", str(store), TENANT, repo_hex,
         "--trusted-local", "--object-format", obj_fmt,
@@ -460,6 +503,12 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         status, body = http_post(port, f"{route}/api/v1/source/context-initial", catalog_form, auth_a)
         assert status == 200, (status, body)
         assert json.loads(body)["refinement"]["celf_packet"] == packet, "HTTP catalog packet differs from CLI"
+        packet_form = catalog_form.replace("context-weighted-rrf-q16-v1", "context-celf-v1")
+        packet_route = f"{route}/api/v1/source/context-initial"
+        status, body = http_post(port, packet_route, packet_form, auth_a)
+        assert status == 200, (status, body)
+        check_reads(json.loads(body), packet)
+        require_source_error(http_post(port, packet_route, packet_form, auth_b), 401, "unauthorized")
 
         rel_form = urlencode([
             ("object_format", obj_fmt),
@@ -583,6 +632,17 @@ for idx, (obj_fmt, repo_hex) in enumerate(
                 },
             },
         }),
+        *(json.dumps({
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {
+                "name": "frankengit_source_context",
+                "arguments": {
+                    "reference": "refs/heads/main", "terms_hex": [catalog_hex],
+                    "context_selection": "context-celf-v1", "context_max_files": 32,
+                    "celf_token_budget": 128, **options,
+                },
+            },
+        }) for request_id, options in [(7, {}), (8, {"operation": "progressive"})]),
     ]) + "\n"
 
     mcp_res = run_cmd(
@@ -613,6 +673,11 @@ for idx, (obj_fmt, repo_hex) in enumerate(
     assert mcp_bad.get("error") or mcp_bad.get("result", {}).get("isError"), mcp_bad
     mcp_catalog = json.loads(mcp_msgs[6]["result"]["content"][0]["text"])
     assert mcp_catalog["refinement"]["celf_packet"] == packet, "MCP catalog packet differs from CLI"
+    check_reads(json.loads(mcp_msgs[7]["result"]["content"][0]["text"]), packet)
+    first, last = json.loads(mcp_msgs[8]["result"]["content"][0]["text"])["phases"]
+    assert (first["phase"], last["phase"]) == ("Initial", "Refined")
+    assert first["answer"] == last["answer"]["retrieval"]
+    check_reads(last["answer"], packet)
 
     formats_summary[obj_fmt] = {
         "cli_hybrid_initial_ok": True,
@@ -632,6 +697,8 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         "catalog_mode": packet["mode"],
         "catalog_tokens": packet["total_tokens"],
         "catalog_items": len(paths),
+        "catalog_packet_blob_reads": hydrated["source_blobs_read"],
+        "catalog_packet_source_bytes": hydrated["source_bytes_read"],
     }
     receipts.append({
         "schema": "frankengit.graph_refinement_live_receipt.v1",

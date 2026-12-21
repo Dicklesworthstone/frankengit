@@ -159,13 +159,13 @@ fn invalid_hydration_evidence_is_not_success_or_client_syntax_failure() {
 fn revalidated_context_supports_ranked_and_raw_selection_without_changing_strict_defaults() {
     let strict_ranked = format!("{BASE}&context_selection={}", ranked::PROFILE);
     let strict = command(strict_ranked.as_bytes(), GitHashAlgorithm::Sha1).unwrap();
-    assert!(strict.ranked);
+    assert_eq!(strict.selection, Selection::Weighted);
     assert_eq!(strict.initial.index_source, IndexSource::Exact);
     for selection in ["", "&context_selection=raw-path-prefix"] {
         let input = format!("{BASE}&index_source=current-native-v1{selection}");
         let selected = command(input.as_bytes(), GitHashAlgorithm::Sha1).unwrap();
         assert_eq!(selected.initial.index_source, IndexSource::Current);
-        assert!(!selected.ranked);
+        assert_eq!(selected.selection, Selection::RawPath);
     }
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let current = format!(
@@ -177,7 +177,7 @@ fn revalidated_context_supports_ranked_and_raw_selection_without_changing_strict
             format,
         )
         .unwrap();
-        assert!(selected.ranked);
+        assert_eq!(selected.selection, Selection::Weighted);
         assert_eq!(selected.initial.index_source, IndexSource::Current);
         assert_eq!(selected.limits, strict.limits);
         assert_eq!(selected.initial.limits, strict.initial.limits);

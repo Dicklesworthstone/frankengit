@@ -21,15 +21,33 @@ use view::ContextView;
 
 use crate::source_retrieval::context::ranked::{self, ContextRanking};
 use crate::source_retrieval::context::refinement::{
-    LiveRefinementOptions, LiveRefinementResult, render_live_refinement_json,
+    CELF_PROFILE, LiveRefinementOptions, LiveRefinementResult, render_live_refinement_json,
 };
 use fgit_graph::refinement::AllowAllAuthorizer;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Selection {
+    RawPath,
+    Weighted,
+    Packet,
+}
 
 pub(super) struct ContextCommand {
     pub(super) initial: Command,
     pub(super) limits: ContextLimits,
-    pub(super) ranked: bool,
+    pub(super) selection: Selection,
     pub(super) refinement: Option<LiveRefinementOptions>,
+}
+impl ContextCommand {
+    fn candidate_limits(&self) -> ContextLimits {
+        // Let a small packet choose among the full bounded fusion window.
+        // Source and excerpt limits still apply to the selected files only.
+        let mut limits = self.limits;
+        if self.selection == Selection::Packet {
+            limits.max_files = crate::source_retrieval::context::MAX_FILES;
+        }
+        limits
+    }
 }
 fn command(bytes: &[u8], format: GitHashAlgorithm) -> Result<ContextCommand, ApiError> {
     command_fields(parse_form(bytes, 201)?, format)
@@ -60,14 +78,18 @@ pub(super) fn command_fields(
             _ => initial.push((name, value)),
         }
     }
-    let refinement = super::parse_live_refinement_fields(&mut fields)?;
-    let ranked = match fields
+    let mut refinement = super::parse_live_refinement_fields(&mut fields)?;
+    let selection = match fields
         .remove("context_selection")
         .as_deref()
         .unwrap_or("raw-path-prefix")
     {
-        "raw-path-prefix" => false,
-        ranked::PROFILE => true,
+        "raw-path-prefix" => Selection::RawPath,
+        ranked::PROFILE => Selection::Weighted,
+        CELF_PROFILE => {
+            refinement.get_or_insert_default();
+            Selection::Packet
+        }
         _ => return Err(ApiError::bad("unsupported_context_selection")),
     };
     let defaults = ContextLimits::default();
@@ -109,7 +131,7 @@ pub(super) fn command_fields(
     Ok(ContextCommand {
         initial,
         limits,
-        ranked,
+        selection,
         refinement,
     })
 }
@@ -196,11 +218,12 @@ fn run_context(
         // report into hydration; neither phase retries a moved source.
         let live_refinement = match command.refinement {
             Some(ref_opts) => Some(
-                node.execute_live_revalidated_refinement_in(
+                node.execute_live_revalidated_refinement_with_cap_in(
                     read,
                     &report,
                     command.initial.query.content().terms(),
-                    command.limits,
+                    command.candidate_limits(),
+                    command.limits.max_files,
                     ref_opts,
                     &AllowAllAuthorizer,
                     None,
@@ -214,7 +237,20 @@ fn run_context(
             node,
             &request,
             async {
-                if command.ranked {
+                if command.selection == Selection::Packet {
+                    let packet = live_refinement
+                        .as_ref()
+                        .ok_or(RetrievalError::Invalid("missing context packet"))?;
+                    node.hydrate_source_initial_revalidated_packet_local_in(
+                        &request,
+                        read,
+                        report,
+                        command.limits,
+                        packet,
+                    )
+                    .await
+                    .map(|context| (context, None))
+                } else if command.selection == Selection::Weighted {
                     let selected = node
                         .hydrate_source_initial_revalidated_ranked_local_in(
                             &request,
@@ -283,11 +319,12 @@ fn run_context(
     // source or an expired read grant refuses hydration of the captured rows.
     let live_refinement = match command.refinement {
         Some(ref_opts) => Some(
-            node.execute_live_source_refinement_in(
+            node.execute_live_source_refinement_with_cap_in(
                 read,
                 &report,
                 command.initial.query.content().terms(),
-                command.limits,
+                command.candidate_limits(),
+                command.limits.max_files,
                 ref_opts,
                 &AllowAllAuthorizer,
                 None,
@@ -301,7 +338,20 @@ fn run_context(
         node,
         &request,
         async {
-            if command.ranked {
+            if command.selection == Selection::Packet {
+                let packet = live_refinement
+                    .as_ref()
+                    .ok_or(RetrievalError::Invalid("missing context packet"))?;
+                node.hydrate_source_initial_packet_local_in(
+                    &request,
+                    read,
+                    report,
+                    command.limits,
+                    packet,
+                )
+                .await
+                .map(|context| (context, None))
+            } else if command.selection == Selection::Weighted {
                 let selected = node
                     .hydrate_source_initial_ranked_local_in(&request, read, report, command.limits)
                     .await?;
@@ -391,7 +441,20 @@ fn render_view(
     if context.files().len() > limits.max_files
         || context.source_bytes_read() > limits.max_source_bytes
         || context.excerpt_bytes() > limits.max_excerpt_bytes
-        || command.ranked != ranking.is_some()
+        || (command.selection == Selection::Weighted) != ranking.is_some()
+        || (command.selection == Selection::Packet
+            && live_refinement.is_none_or(|packet| {
+                let mut paths: Vec<_> = packet
+                    .celf_receipt
+                    .selected_ids
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                paths.sort_unstable();
+                !paths
+                    .into_iter()
+                    .eq(context.files().iter().map(|file| file.path()))
+            }))
     {
         return Err(ApiError::unavailable());
     }
@@ -416,10 +479,10 @@ fn render_view(
             context.candidate_files(),
             context.files().len(),
             context.omitted_files(),
-            quote(if command.ranked {
-                ranked::PROFILE
-            } else {
-                "raw-path-prefix"
+            quote(match command.selection {
+                Selection::RawPath => "raw-path-prefix",
+                Selection::Weighted => ranked::PROFILE,
+                Selection::Packet => CELF_PROFILE,
             }),
             context.source_blobs_read(),
             context.source_bytes_read(),

@@ -89,7 +89,7 @@ pub(in super::super) fn deliver(
         fields.push(("context_selection".into(), ranked::PROFILE.into()));
     }
     let command = command_fields(fields, node.object_format)?;
-    if !command.ranked {
+    if command.selection == super::Selection::RawPath {
         return Err(ApiError::bad("unsupported_context_selection"));
     }
     let initial_maximum = maximum

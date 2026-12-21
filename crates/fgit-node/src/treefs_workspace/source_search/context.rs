@@ -7,6 +7,7 @@ use super::{
 };
 use crate::source_retrieval::authorization::SourceReadContext;
 use crate::source_retrieval::context::ranked::{RankedContext, RevalidatedRankedContext};
+use crate::source_retrieval::context::refinement::LiveRefinementResult;
 use crate::source_retrieval::context::{
     Assembly, ContextLimits, InitialContext, Plan, RevalidatedInitialContext,
 };
@@ -172,6 +173,23 @@ impl OneNode {
         RevalidatedRankedContext::finish(context, ranking)
     }
 
+    pub(crate) async fn hydrate_source_initial_revalidated_packet_local_in(
+        &self,
+        request: &NodeRequestContext,
+        read: &SourceReadContext,
+        initial: RevalidatedInitialReport,
+        limits: ContextLimits,
+        packet: &LiveRefinementResult,
+    ) -> Result<RevalidatedInitialContext, RetrievalError> {
+        read.check_node(self)?;
+        initial.validate_authorization(read, &mut || crate::source_retrieval::live(request))?;
+        let plan = Plan::packet((&initial).into(), read, limits, packet, &|| {
+            !workspace_request_live(request) || !read.is_live()
+        })?;
+        self.hydrate_source_initial_revalidated_plan_local_in(request, read, initial, limits, &plan)
+            .await
+    }
+
     async fn hydrate_source_initial_revalidated_plan_local_in(
         &self,
         request: &NodeRequestContext,
@@ -218,6 +236,23 @@ impl OneNode {
             .hydrate_source_initial_plan_local_in(request, initial, limits, &plan)
             .await?;
         RankedContext::finish(context, ranking)
+    }
+
+    pub(crate) async fn hydrate_source_initial_packet_local_in(
+        &self,
+        request: &NodeRequestContext,
+        read: &SourceReadContext,
+        initial: InitialReport,
+        limits: ContextLimits,
+        packet: &LiveRefinementResult,
+    ) -> Result<InitialContext, RetrievalError> {
+        read.check_node(self)?;
+        initial.validate_authorization(read, &mut || crate::source_retrieval::live(request))?;
+        let plan = Plan::packet((&initial).into(), read, limits, packet, &|| {
+            !workspace_request_live(request) || !read.is_live()
+        })?;
+        self.hydrate_source_initial_plan_local_in(request, initial, limits, &plan)
+            .await
     }
 
     async fn hydrate_source_initial_plan_local_in(

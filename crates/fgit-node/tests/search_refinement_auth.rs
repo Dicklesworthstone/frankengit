@@ -310,6 +310,40 @@ fn live_refinement_wires_initial_context_fallback_and_refusals_across_sha1_and_s
         assert!(hybrid_context.contains("\"rank_changes\":[{"));
         assert!(hybrid_context.contains("\"token_budget\":4096"));
 
+        // The packet must control the native reads, including when nothing fits.
+        for current in [false, true] {
+            let packet = |tokens: &str| {
+                let mut fields = vec![
+                    ("ref".into(), reference.to_string()),
+                    ("term_hex".into(), term_hex.into()),
+                    ("context_selection".into(), "context-celf-v1".into()),
+                    ("context_max_files".into(), "1".into()),
+                    ("celf_token_budget".into(), tokens.into()),
+                ];
+                if current {
+                    fields.push(("index_source".into(), "current-native-v1".into()));
+                }
+                source_retrieval_json(&node, &read, fields, true, 1024 * 1024)
+                    .expect("packet-selected exact context")
+            };
+            let selected = packet("4096");
+            assert!(selected.contains("\"selection\":\"context-celf-v1\""));
+            assert!(selected.contains("\"source_blobs_read\":1,"));
+            assert!(!selected.contains("\"ranking\":"));
+            let (_, paths) = selected.split_once("\"selected_paths_hex\":[\"").unwrap();
+            let (path, _) = paths.split_once("\"]").unwrap();
+            assert!(selected.contains(&format!("\"files\":[{{\"path_hex\":\"{path}\"")));
+            let empty = packet("1");
+            assert!(empty.contains("\"complete\":false,\"candidate_files\":"));
+            assert!(empty.contains("\"selected_paths_hex\":[]"));
+            assert!(empty.contains("\"files\":[]"));
+            assert!(
+                empty.contains(
+                    "\"source_blobs_read\":0,\"source_bytes_read\":0,\"excerpt_bytes\":0,"
+                )
+            );
+        }
+
         // 4. Budget = 0 falls back deterministically to lexical-only with explicit fallback_reason.
         let zero_budget = source_retrieval_json(
             &node,
