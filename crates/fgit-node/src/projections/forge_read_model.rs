@@ -6,7 +6,8 @@
 //! [`fgit_projection::forge_read_model::ForgeReadModelStore`], pinned to one
 //! exact `(repository_id, authority_head, generation, forge_position_root,
 //! outbox_root)` watermark:
-//! - Exact watermark hit -> `O(limit)` indexed SQLite query, 0 authority reads.
+//! - Exact watermark hit -> indexed page query. PR filters can scan multiple
+//!   bounded chunks. Only explicit synchronization exports the complete state.
 //! - Monotonic descendant -> `O(delta)` incremental catch-up over ONLY newly
 //!   committed decision batches since the persisted watermark.
 //! - Cold DB, lag > `MAX_INCREMENTAL_SYNC_STEPS`, schema drift, corruption, or
@@ -170,6 +171,29 @@ pub struct ForgeReadModelSyncReport {
     pub reconciliation_sha256: String,
 }
 
+// Page reads need the selected watermark but never consume a reconciliation
+// digest. Keep the expensive full export outside all three maintenance paths.
+struct SyncProgress {
+    mode: ForgeReadModelSyncMode,
+    watermark: ForgeReadModelWatermark,
+    batches_applied: usize,
+    events_applied_in_sync: usize,
+}
+
+fn matches_basis(
+    wm: ForgeReadModelWatermark,
+    repo: RepositoryId,
+    selected: &PublicationBasis,
+) -> bool {
+    let body = selected.body();
+    wm.repository_id == repo
+        && wm.authority_head == selected.id()
+        && wm.authority_generation == body.generation
+        && wm.forge_position_root == body.forge_position_root
+        && wm.outbox_root == body.outbox_root
+        && wm.schema_generation == FORGE_READ_MODEL_SCHEMA_GENERATION
+}
+
 impl OneNode {
     /// Canonical disk path of `<storage_root>/projections/forge_read_model.fsqlite`.
     #[must_use]
@@ -186,6 +210,9 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
     ) -> Result<ForgeReadModelSyncReport, ForgeReadModelError> {
+        if !request.is_live() {
+            return Err(ForgeReadModelError::Cancelled);
+        }
         let authenticated = self
             .authenticate_authority_head_in(request)
             .await
@@ -216,16 +243,27 @@ impl OneNode {
                 .map_err(|err| ForgeReadModelError::CorruptStore(err.to_string()))?;
         }
         let _guard = lock_file(&db_path, request, &native_cx).await?;
-        let store = open_or_reset_projection_store(&native_cx, &db_path).await?;
-        let sync_result = self
-            .sync_open_store_to_basis(&store, &native_cx, request, selected)
-            .await;
-        let close_result = store.close(&native_cx).await;
-        match (sync_result, close_result) {
-            (Ok(report), Ok(())) => Ok(report),
-            (Err(err), _) => Err(err),
-            (Ok(_), Err(close_err)) => Err(close_err),
+        let mut store = open_or_reset_projection_store(&native_cx, &db_path).await?;
+        let sync_result = async {
+            let progress = self
+                .sync_open_store_to_basis(&store, &native_cx, request, selected)
+                .await?;
+            store.pin_reads_to(progress.watermark);
+            Ok(ForgeReadModelSyncReport {
+                mode: progress.mode,
+                watermark: progress.watermark,
+                batches_applied: progress.batches_applied,
+                events_applied_in_sync: progress.events_applied_in_sync,
+                reconciliation_sha256: store.reconciliation_sha256_hex(&native_cx).await?,
+            })
         }
+        .await;
+        let close_result = store.close(&native_cx).await;
+        if !request.is_live() {
+            return Err(ForgeReadModelError::Cancelled);
+        }
+        close_result?;
+        sync_result
     }
 
     /// Serves one issue page from the watermark-bound SQLite read model when
@@ -240,75 +278,17 @@ impl OneNode {
         after: u64,
         limit: u16,
     ) -> Result<Option<IssuePage>, RefusalCode> {
-        if !request.is_live() {
-            return Err(RefusalCode::CancellationInProgress);
-        }
-        let db_path = self.forge_read_model_path();
-        let exists = db_path.exists();
-        let is_current = selected.id() == current_head;
-        if !exists {
-            if !is_current || !self.should_auto_init_read_model(request, selected).await? {
-                return Ok(None);
-            }
-            if let Some(parent) = db_path.parent()
-                && fs::create_dir_all(parent).is_err()
-            {
-                return Ok(None);
-            }
-        }
-        let native_cx = self.native_projection_cx(request);
-        let _guard = match lock_file(&db_path, request, &native_cx).await {
-            Ok(guard) => guard,
-            Err(ForgeReadModelError::Cancelled) => {
-                return Err(RefusalCode::CancellationInProgress);
-            }
-            Err(_) => return Ok(None),
-        };
-        let store = match open_or_reset_projection_store(&native_cx, &db_path).await {
-            Ok(store) => store,
-            Err(ForgeReadModelError::Cancelled) => {
-                return Err(RefusalCode::CancellationInProgress);
-            }
-            Err(_) => return Ok(None),
-        };
-        let page_result = async {
-            if !is_current {
-                // Never regress the persisted watermark for a historical pin:
-                // serve directly only on an exact watermark hit.
-                let Ok(Some(wm)) = store.load_watermark(&native_cx).await else {
-                    return Ok(None);
-                };
-                if wm.repository_id != self.repository_id || wm.authority_head != selected.id() {
-                    return Ok(None);
-                }
-            } else {
-                match self
-                    .sync_open_store_to_basis(&store, &native_cx, request, selected)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(ForgeReadModelError::Cancelled) => {
-                        return Err(RefusalCode::CancellationInProgress);
-                    }
-                    Err(_) => return Ok(None),
-                }
-            }
-            match store
-                .read_issues_page(&native_cx, selected.id(), after, limit)
-                .await
-            {
-                Ok(page) => Ok(Some(IssuePage {
-                    source_head: page.source_head,
-                    issues: page.issues,
-                    next_after: page.next_after,
-                })),
-                Err(ForgeReadModelError::Cancelled) => Err(RefusalCode::CancellationInProgress),
-                Err(_) => Ok(None),
-            }
-        }
-        .await;
-        let _ = store.close(&native_cx).await;
-        page_result
+        self.try_read_page_in(request, current_head, selected, async |store, cx| {
+            let page = store
+                .read_issues_page(cx, selected.id(), after, limit)
+                .await?;
+            Ok(IssuePage {
+                source_head: page.source_head,
+                issues: page.issues,
+                next_after: page.next_after,
+            })
+        })
+        .await
     }
 
     /// Serves one visibility- and label-filtered PR page from the watermark-bound
@@ -327,6 +307,30 @@ impl OneNode {
     where
         V: Fn(&RefName, &RefName) -> bool + Sync,
     {
+        self.try_read_page_in(request, current_head, selected, async |store, cx| {
+            let page = store
+                .read_pull_requests_page(cx, selected.id(), after, limit, labels, visible)
+                .await?;
+            Ok(PullRequestPage {
+                source_head: page.source_head,
+                pull_requests: page
+                    .pull_requests
+                    .into_iter()
+                    .map(into_pull_request_view)
+                    .collect(),
+                next_after: page.next_after,
+            })
+        })
+        .await
+    }
+
+    async fn try_read_page_in<T>(
+        &self,
+        request: &NodeRequestContext,
+        current_head: RepositoryAuthorityHeadId,
+        selected: &PublicationBasis,
+        read: impl AsyncFnOnce(&ForgeReadModelStore, &asupersync::Cx) -> Result<T, ForgeReadModelError>,
+    ) -> Result<Option<T>, RefusalCode> {
         if !request.is_live() {
             return Err(RefusalCode::CancellationInProgress);
         }
@@ -351,53 +355,45 @@ impl OneNode {
             }
             Err(_) => return Ok(None),
         };
-        let store = match open_or_reset_projection_store(&native_cx, &db_path).await {
+        let mut store = match open_or_reset_projection_store(&native_cx, &db_path).await {
             Ok(store) => store,
             Err(ForgeReadModelError::Cancelled) => {
                 return Err(RefusalCode::CancellationInProgress);
             }
             Err(_) => return Ok(None),
         };
-        let page_result = async {
-            if !is_current {
-                let Ok(Some(wm)) = store.load_watermark(&native_cx).await else {
-                    return Ok(None);
-                };
-                if wm.repository_id != self.repository_id || wm.authority_head != selected.id() {
-                    return Ok(None);
-                }
+        let page = async {
+            let wm = if is_current {
+                self.sync_open_store_to_basis(&store, &native_cx, request, selected)
+                    .await?
+                    .watermark
             } else {
-                match self
-                    .sync_open_store_to_basis(&store, &native_cx, request, selected)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(ForgeReadModelError::Cancelled) => {
-                        return Err(RefusalCode::CancellationInProgress);
-                    }
-                    Err(_) => return Ok(None),
-                }
-            }
-            match store
-                .read_pull_requests_page(&native_cx, selected.id(), after, limit, labels, visible)
-                .await
-            {
-                Ok(page) => Ok(Some(PullRequestPage {
-                    source_head: page.source_head,
-                    pull_requests: page
-                        .pull_requests
-                        .into_iter()
-                        .map(into_pull_request_view)
-                        .collect(),
-                    next_after: page.next_after,
-                })),
-                Err(ForgeReadModelError::Cancelled) => Err(RefusalCode::CancellationInProgress),
-                Err(_) => Ok(None),
-            }
+                // A historical pin must never move the shared watermark backward.
+                store
+                    .load_watermark(&native_cx)
+                    .await?
+                    .filter(|wm| matches_basis(*wm, self.repository_id, selected))
+                    .ok_or(ForgeReadModelError::WatermarkMismatch)?
+            };
+            store.pin_reads_to(wm);
+            read(&store, &native_cx).await
         }
         .await;
-        let _ = store.close(&native_cx).await;
-        page_result
+        let closed = store.close(&native_cx).await;
+        if !request.is_live() {
+            return Err(RefusalCode::CancellationInProgress);
+        }
+        match (page, closed) {
+            (Err(ForgeReadModelError::Cancelled), _) | (_, Err(ForgeReadModelError::Cancelled)) => {
+                Err(RefusalCode::CancellationInProgress)
+            }
+            (Err(ForgeReadModelError::ForgeRefusal(RefusalCode::ResourceBudgetExceeded)), _) => {
+                Err(RefusalCode::ResourceBudgetExceeded)
+            }
+            (Ok(page), Ok(())) => Ok(Some(page)),
+            // Never return an unfinalized page. Replay the same canonical basis.
+            _ => Ok(None),
+        }
     }
 
     async fn should_auto_init_read_model(
@@ -412,14 +408,13 @@ impl OneNode {
             return Ok(true);
         }
         let cancelled = || !request.is_live();
-        if let Ok(roots) =
+        let roots =
             delivery::read_roots_in(&self.authority, request.authority(), selected, &cancelled)
-                .await
-            && roots.outbox.settled_checkpoint().is_some()
-        {
-            return Ok(true);
+                .await;
+        if cancelled() {
+            return Err(RefusalCode::CancellationInProgress);
         }
-        Ok(false)
+        Ok(roots.is_ok_and(|roots| roots.outbox.settled_checkpoint().is_some()))
     }
 
     async fn sync_open_store_to_basis(
@@ -428,7 +423,7 @@ impl OneNode {
         native_cx: &asupersync::Cx,
         request: &NodeRequestContext,
         selected: &PublicationBasis,
-    ) -> Result<ForgeReadModelSyncReport, ForgeReadModelError> {
+    ) -> Result<SyncProgress, ForgeReadModelError> {
         if !request.is_live() {
             return Err(ForgeReadModelError::Cancelled);
         }
@@ -441,20 +436,13 @@ impl OneNode {
 
         // Fast Path 0: Exact watermark match -> 0 authority reads.
         if let Some(wm) = existing_wm
-            && wm.repository_id == self.repository_id
-            && wm.authority_head == selected.id()
-            && wm.authority_generation == body.generation
-            && wm.forge_position_root == body.forge_position_root
-            && wm.outbox_root == body.outbox_root
-            && wm.schema_generation == FORGE_READ_MODEL_SCHEMA_GENERATION
+            && matches_basis(wm, self.repository_id, selected)
         {
-            let sha = store.reconciliation_sha256_hex(native_cx).await?;
-            return Ok(ForgeReadModelSyncReport {
+            return Ok(SyncProgress {
                 mode: ForgeReadModelSyncMode::UpToDate,
                 watermark: wm,
                 batches_applied: 0,
                 events_applied_in_sync: 0,
-                reconciliation_sha256: sha,
             });
         }
 
@@ -464,12 +452,7 @@ impl OneNode {
             && wm.authority_generation < body.generation
             && wm.schema_generation == FORGE_READ_MODEL_SCHEMA_GENERATION
             && let Some((delta_batches, delta_events)) = self
-                .collect_incremental_delta_events(
-                    request,
-                    selected,
-                    wm.authority_head,
-                    wm.authority_generation,
-                )
+                .collect_incremental_delta_events(request, selected, wm)
                 .await?
         {
             let next_wm = ForgeReadModelWatermark {
@@ -479,21 +462,27 @@ impl OneNode {
                 forge_position_root: body.forge_position_root,
                 outbox_root: body.outbox_root,
                 schema_generation: FORGE_READ_MODEL_SCHEMA_GENERATION,
-                events_applied: wm.events_applied.saturating_add(delta_events.len() as u64),
+                events_applied: wm
+                    .events_applied
+                    .checked_add(delta_events.len() as u64)
+                    .ok_or_else(|| {
+                        ForgeReadModelError::CorruptStore("event count overflow".into())
+                    })?,
             };
-            if store
+            match store
                 .apply_incremental_events(native_cx, wm.authority_head, &next_wm, &delta_events)
                 .await
-                .is_ok()
             {
-                let sha = store.reconciliation_sha256_hex(native_cx).await?;
-                return Ok(ForgeReadModelSyncReport {
-                    mode: ForgeReadModelSyncMode::Incremental,
-                    watermark: next_wm,
-                    batches_applied: delta_batches,
-                    events_applied_in_sync: delta_events.len(),
-                    reconciliation_sha256: sha,
-                });
+                Ok(()) => {
+                    return Ok(SyncProgress {
+                        mode: ForgeReadModelSyncMode::Incremental,
+                        watermark: next_wm,
+                        batches_applied: delta_batches,
+                        events_applied_in_sync: delta_events.len(),
+                    });
+                }
+                Err(ForgeReadModelError::Cancelled) => return Err(ForgeReadModelError::Cancelled),
+                Err(_) => {}
             }
         }
 
@@ -513,13 +502,11 @@ impl OneNode {
         store
             .rebuild_from_state(native_cx, &next_wm, &rebuilt_state)
             .await?;
-        let sha = store.reconciliation_sha256_hex(native_cx).await?;
-        Ok(ForgeReadModelSyncReport {
+        Ok(SyncProgress {
             mode: ForgeReadModelSyncMode::FullRebuild,
             watermark: next_wm,
             batches_applied: 0,
             events_applied_in_sync: usize::try_from(total_events).unwrap_or(usize::MAX),
-            reconciliation_sha256: sha,
         })
     }
 
@@ -527,8 +514,7 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         selected: &PublicationBasis,
-        target_head: RepositoryAuthorityHeadId,
-        target_generation: fgit_types::HeadGeneration,
+        target: ForgeReadModelWatermark,
     ) -> Result<Option<(usize, Vec<ForgeEvent>)>, ForgeReadModelError> {
         let cancelled = || !request.is_live();
         let mut successor = selected.body().clone();
@@ -567,8 +553,8 @@ impl OneNode {
                     predecessor
                 }
             };
-            if predecessor.body().generation <= target_generation {
-                if predecessor.id() != target_head {
+            if predecessor.body().generation <= target.authority_generation {
+                if !matches_basis(target, self.repository_id, &predecessor) {
                     return Ok(None);
                 }
                 break;
@@ -590,7 +576,17 @@ impl OneNode {
                 verified_empty = Some(root);
                 continue;
             }
-            events.extend(batch.events);
+            // The count is part of the canonical projection image. Count
+            // exactly the streams selected by parse_read_model_aggregate on
+            // rebuild, even when a batch also contains reviews or other events.
+            events.extend(batch.events.into_iter().filter(|event| {
+                matches!(
+                    event.aggregate,
+                    AggregateId::Issue(_)
+                        | AggregateId::PullRequest(_)
+                        | AggregateId::PullRequestLabels(_)
+                )
+            }));
         }
         Ok(Some((decision_batches, events)))
     }

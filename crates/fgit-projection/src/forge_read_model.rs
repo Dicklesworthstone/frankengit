@@ -2,8 +2,8 @@
 //! (`frankengit-root-doctrine-x2mv.4.7`).
 //!
 //! Serves `fg issue list`, `fg pr list`, HTTP `/issues`, and HTTP `/api/v1/pulls`
-//! in `O(page_limit)` work independent of total repository event history, while
-//! preserving strict authority/derived separation:
+//! without replaying total repository event history on a watermark hit.
+//! Filtered PR pages may examine more candidates than they return.
 //! - Canonical authority lives exclusively in `RepositoryAuthorityHead` and the
 //!   immutable decision stream.
 //! - This read model is pinned to one exact
@@ -36,7 +36,7 @@ use fgit_forge::event::issue::{
     CrossReferenceEdge, CrossReferenceTarget, IssueSnapshot, IssueState, apply_event as apply_issue,
 };
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestData};
-use fgit_forge::event::pull_request_labels::selected_labels;
+use fgit_forge::event::pull_request_labels::{selected_labels, validate_labels};
 use fgit_forge::{
     AggregateId, AggregateVersion, DiscussionNumber, ForgeEvent, ForgeEventPayload, IssueNumber,
     MilestoneNumber, PullRequestNumber,
@@ -45,14 +45,14 @@ use fgit_types::{
     CANONICAL_CODEC_VERSION, Digest, DigestAlgorithmId, DigestBytes, HeadGeneration, PrincipalId,
     RefName, RefusalCode, RepositoryAuthorityHeadId, RepositoryId,
 };
-use sqlmodel_core::{Connection, Row, TransactionOps, Value};
-use sqlmodel_frankensqlite::FrankenConnection;
+use sqlmodel_core::{Connection, Row, TransactionMode, TransactionOps, TransactionOptions, Value};
+use sqlmodel_frankensqlite::{FrankenConnection, FrankenTransaction};
 
 use crate::session::{ProjectionError, flatten};
 
-/// Schema generation for `forge_read_model.fsqlite`. Incrementing this forces
-/// a deterministic full rebuild rather than reading incompatible columns.
-pub const FORGE_READ_MODEL_SCHEMA_GENERATION: u32 = 1;
+/// Generation 1 could count unrelated events during incremental catch-up.
+/// Rebuild that disposable image once so its digest agrees with a cold fold.
+pub const FORGE_READ_MODEL_SCHEMA_GENERATION: u32 = 2;
 
 /// Recorded closed tie-break policy shared by incremental sync, full rebuild,
 /// pagination, and canonical byte-equality verification.
@@ -61,6 +61,15 @@ pub const FORGE_READ_MODEL_TIE_BREAK_POLICY: &str = "issues:number_asc;pull_requ
 const STATE_CANONICAL_DOMAIN: &[u8] = b"frankengit/projection/forge-read-model/v1\0";
 const SCAN_CHUNK_ROWS: i64 = 256;
 const CANCEL_CHECK_STRIDE: usize = 64;
+const SELECT_WATERMARK: &str = "SELECT repository_id, authority_head, authority_generation, \
+    forge_position_root, outbox_root, schema_generation, events_applied \
+    FROM fgit_forge_rm_watermark WHERE singleton = 1";
+
+// Native list bounds, including candidates rejected by PR visibility/labels.
+const MAX_PAGE: u16 = 100;
+const MAX_SCAN_ROWS: usize = 65_536;
+const MAX_SCAN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Typed errors emitted by [`ForgeReadModelStore`].
 #[derive(Debug)]
@@ -102,7 +111,10 @@ impl std::error::Error for ForgeReadModelError {}
 
 impl From<ProjectionError> for ForgeReadModelError {
     fn from(value: ProjectionError) -> Self {
-        Self::Storage(value)
+        match value {
+            ProjectionError::Cancelled { .. } => Self::Cancelled,
+            other => Self::Storage(other),
+        }
     }
 }
 
@@ -121,6 +133,7 @@ pub struct ForgeReadModelWatermark {
     pub forge_position_root: Digest,
     pub outbox_root: Digest,
     pub schema_generation: u32,
+    /// Number of issue, PR and PR-label events folded through this head.
     pub events_applied: u64,
 }
 
@@ -360,6 +373,7 @@ impl ForgeReadModelState {
 /// Persistent SQLite-backed watermarked forge read model on `sqlmodel-frankensqlite`.
 pub struct ForgeReadModelStore {
     conn: FrankenConnection,
+    read_pin: Option<ForgeReadModelWatermark>,
 }
 
 impl ForgeReadModelStore {
@@ -371,9 +385,7 @@ impl ForgeReadModelStore {
         })?;
         let conn = FrankenConnection::open_file(path_str)
             .map_err(|err| ForgeReadModelError::Storage(ProjectionError::Sql(err)))?;
-        let store = Self { conn };
-        store.configure_and_install(cx).await?;
-        Ok(store)
+        Self::initialize(cx, conn).await
     }
 
     /// Opens an in-memory database (intended for tests and differential checks).
@@ -381,8 +393,18 @@ impl ForgeReadModelStore {
         check_live(cx)?;
         let conn = FrankenConnection::open_memory()
             .map_err(|err| ForgeReadModelError::Storage(ProjectionError::Sql(err)))?;
-        let store = Self { conn };
-        store.configure_and_install(cx).await?;
+        Self::initialize(cx, conn).await
+    }
+
+    async fn initialize(cx: &Cx, conn: FrankenConnection) -> Result<Self, ForgeReadModelError> {
+        let store = Self {
+            conn,
+            read_pin: None,
+        };
+        if let Err(error) = store.configure_and_install(cx).await {
+            store.close(cx).await?;
+            return Err(error);
+        }
         Ok(store)
     }
 
@@ -412,28 +434,48 @@ impl ForgeReadModelStore {
     ) -> Result<Option<ForgeReadModelWatermark>, ForgeReadModelError> {
         check_live(cx)?;
         let row = flatten(
-            self.conn
-                .query_one(
-                    cx,
-                    "SELECT repository_id, authority_head, authority_generation, \
-                     forge_position_root, outbox_root, schema_generation, events_applied \
-                     FROM fgit_forge_rm_watermark WHERE singleton = 1",
-                    &[],
-                )
-                .await,
+            self.conn.query_one(cx, SELECT_WATERMARK, &[]).await,
             "forge_rm_load_watermark",
         )?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let wm = decode_watermark_row(&row)?;
-        if wm.schema_generation != FORGE_READ_MODEL_SCHEMA_GENERATION {
-            return Err(ForgeReadModelError::SchemaGenerationMismatch {
-                stored: wm.schema_generation,
-                expected: FORGE_READ_MODEL_SCHEMA_GENERATION,
-            });
+        row.as_ref().map(decode_watermark_row).transpose()
+    }
+
+    /// Require this exact watermark inside subsequent page and export transactions.
+    /// A rebuild or delta does not move the pin. Callers must explicitly reselect it.
+    pub fn pin_reads_to(&mut self, expected: ForgeReadModelWatermark) {
+        self.read_pin = Some(expected);
+    }
+
+    // The node's file gate is process-local. Hold one database snapshot from
+    // marker validation through the last filtered chunk, even for empty pages.
+    async fn read_snapshot<T>(
+        &self,
+        cx: &Cx,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        read: impl AsyncFnOnce(
+            &FrankenTransaction<'_>,
+            ForgeReadModelWatermark,
+        ) -> Result<T, ForgeReadModelError>,
+    ) -> Result<T, ForgeReadModelError> {
+        check_live(cx)?;
+        let options = TransactionOptions::new().with_mode(TransactionMode::Deferred);
+        let tx = flatten(
+            self.conn.begin_with_options(cx, options).await,
+            "forge_rm_read_begin",
+        )?;
+        let result = async {
+            let wm = transaction_watermark(&tx, cx).await?;
+            if expected_head.is_some_and(|head| wm.authority_head != head)
+                || self.read_pin.is_some_and(|pin| wm != pin)
+            {
+                return Err(ForgeReadModelError::WatermarkMismatch);
+            }
+            read(&tx, wm).await
         }
-        Ok(Some(wm))
+        .await;
+        flatten(tx.rollback(cx).await, "forge_rm_read_end")?;
+        check_live(cx)?;
+        result
     }
 
     /// Atomically replaces all derived issue/PR rows and the pinned watermark.
@@ -444,6 +486,11 @@ impl ForgeReadModelStore {
         state: &ForgeReadModelState,
     ) -> Result<(), ForgeReadModelError> {
         check_live(cx)?;
+        if !state.pending_pr_labels.is_empty() {
+            return Err(ForgeReadModelError::ForgeRefusal(
+                RefusalCode::EvidenceMissing,
+            ));
+        }
         let tx = flatten(self.conn.begin(cx).await, "forge_rm_rebuild_begin")?;
         let write_result: Result<(), ForgeReadModelError> = async {
             flatten(
@@ -461,9 +508,14 @@ impl ForgeReadModelStore {
                     .await,
                 "forge_rm_clear_watermark",
             )?;
-            for (idx, issue) in state.issues.values().enumerate() {
+            for (idx, (key, issue)) in state.issues.iter().enumerate() {
                 if idx.is_multiple_of(CANCEL_CHECK_STRIDE) {
                     check_live(cx)?;
+                }
+                if *key != issue.number {
+                    return Err(ForgeReadModelError::CorruptStore(
+                        "issue key mismatch".into(),
+                    ));
                 }
                 let encoded = encode_issue_snapshot(issue)?;
                 let number = i64::try_from(issue.number.get())
@@ -484,9 +536,12 @@ impl ForgeReadModelStore {
                     "forge_rm_insert_issue",
                 )?;
             }
-            for (idx, pr) in state.pull_requests.values().enumerate() {
+            for (idx, (key, pr)) in state.pull_requests.iter().enumerate() {
                 if idx.is_multiple_of(CANCEL_CHECK_STRIDE) {
                     check_live(cx)?;
+                }
+                if *key != pr.number {
+                    return Err(ForgeReadModelError::CorruptStore("PR key mismatch".into()));
                 }
                 let encoded = encode_pr_row(pr)?;
                 let number = i64::try_from(pr.number.get())
@@ -518,7 +573,7 @@ impl ForgeReadModelStore {
                 Ok(())
             }
             Err(err) => {
-                let _ = tx.rollback(cx).await;
+                flatten(tx.rollback(cx).await, "forge_rm_rebuild_rollback")?;
                 Err(err)
             }
         }
@@ -537,27 +592,7 @@ impl ForgeReadModelStore {
         check_live(cx)?;
         let tx = flatten(self.conn.begin(cx).await, "forge_rm_inc_begin")?;
         let apply_result: Result<(), ForgeReadModelError> = async {
-            let row = flatten(
-                tx.query_one(
-                    cx,
-                    "SELECT repository_id, authority_head, authority_generation, \
-                     forge_position_root, outbox_root, schema_generation, events_applied \
-                     FROM fgit_forge_rm_watermark WHERE singleton = 1",
-                    &[],
-                )
-                .await,
-                "forge_rm_inc_load_wm",
-            )?;
-            let Some(row) = row else {
-                return Err(ForgeReadModelError::WatermarkMismatch);
-            };
-            let current = decode_watermark_row(&row)?;
-            if current.schema_generation != FORGE_READ_MODEL_SCHEMA_GENERATION {
-                return Err(ForgeReadModelError::SchemaGenerationMismatch {
-                    stored: current.schema_generation,
-                    expected: FORGE_READ_MODEL_SCHEMA_GENERATION,
-                });
-            }
+            let current = transaction_watermark(&tx, cx).await?;
             if current.repository_id != next_watermark.repository_id
                 || current.authority_head != expected_predecessor_head
                 || current.authority_generation >= next_watermark.authority_generation
@@ -582,14 +617,13 @@ impl ForgeReadModelStore {
                             if let Some(existing_row) = flatten(
                                 tx.query_one(
                                     cx,
-                                    "SELECT payload FROM fgit_forge_rm_issues WHERE number = ?1",
+                                    "SELECT number, payload FROM fgit_forge_rm_issues WHERE number = ?1",
                                     &[Value::BigInt(n)],
                                 )
                                 .await,
                                 "forge_rm_inc_read_issue",
                             )? {
-                                let bytes = blob_col(&existing_row, "payload")?;
-                                working.issues.insert(num, decode_issue_snapshot(&bytes)?);
+                                working.issues.insert(num, stored_issue(&existing_row)?);
                             }
                         }
                     }
@@ -602,14 +636,13 @@ impl ForgeReadModelStore {
                         if let Some(existing_row) = flatten(
                             tx.query_one(
                                 cx,
-                                "SELECT payload FROM fgit_forge_rm_pull_requests WHERE number = ?1",
+                                "SELECT number, payload FROM fgit_forge_rm_pull_requests WHERE number = ?1",
                                 &[Value::BigInt(n)],
                             )
                             .await,
                             "forge_rm_inc_read_pr",
                         )? {
-                            let bytes = blob_col(&existing_row, "payload")?;
-                            working.pull_requests.insert(num, decode_pr_row(&bytes)?);
+                            working.pull_requests.insert(num, stored_pr(&existing_row)?);
                         }
                     }
                     _ => {}
@@ -619,6 +652,9 @@ impl ForgeReadModelStore {
                     .map_err(ForgeReadModelError::ForgeRefusal)?;
             }
 
+            if !working.pending_pr_labels.is_empty() {
+                return Err(ForgeReadModelError::ForgeRefusal(RefusalCode::EvidenceMissing));
+            }
             for num in touched_issues {
                 if let Some(issue) = working.issues.get(&num) {
                     let encoded = encode_issue_snapshot(issue)?;
@@ -685,7 +721,7 @@ impl ForgeReadModelStore {
                 Ok(())
             }
             Err(err) => {
-                let _ = tx.rollback(cx).await;
+                flatten(tx.rollback(cx).await, "forge_rm_inc_rollback")?;
                 Err(err)
             }
         }
@@ -699,43 +735,43 @@ impl ForgeReadModelStore {
         after: u64,
         limit: u16,
     ) -> Result<ProjectedIssuePage, ForgeReadModelError> {
-        check_live(cx)?;
-        let Some(wm) = self.load_watermark(cx).await? else {
-            return Err(ForgeReadModelError::WatermarkMismatch);
-        };
-        if wm.authority_head != expected_head {
-            return Err(ForgeReadModelError::WatermarkMismatch);
-        }
-        let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
-        let fetch = i64::from(limit) + 1;
-        let rows = flatten(
-            self.conn
-                .query(
+        let mut budget = PageBudget::new(limit)?;
+        self.read_snapshot(cx, Some(expected_head), async |tx, _| {
+            let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
+            let fetch = i64::from(limit) + 1;
+            let rows = flatten(
+                tx.query(
                     cx,
-                    "SELECT payload FROM fgit_forge_rm_issues \
+                    "SELECT number, payload FROM fgit_forge_rm_issues \
                      WHERE number > ?1 ORDER BY number ASC LIMIT ?2",
                     &[Value::BigInt(after_i64), Value::BigInt(fetch)],
                 )
                 .await,
-            "forge_rm_read_issues",
-        )?;
-        let more = rows.len() > usize::from(limit);
-        let mut issues = Vec::with_capacity(rows.len().min(usize::from(limit)));
-        for row in rows.into_iter().take(usize::from(limit)) {
-            check_live(cx)?;
-            let bytes = blob_col(&row, "payload")?;
-            issues.push(decode_issue_snapshot(&bytes)?);
-        }
-        let next_after = if more {
-            issues.last().map(|issue| issue.number.get())
-        } else {
-            None
-        };
-        Ok(ProjectedIssuePage {
-            source_head: expected_head,
-            issues,
-            next_after,
+                "forge_rm_read_issues",
+            )?;
+            let more = rows.len() > usize::from(limit);
+            let mut issues = Vec::with_capacity(rows.len().min(usize::from(limit)));
+            for row in rows {
+                check_live(cx)?;
+                let size = budget.scan(&row)?;
+                let issue = stored_issue(&row)?;
+                if issues.len() < usize::from(limit) {
+                    budget.retain(size)?;
+                    issues.push(issue);
+                }
+            }
+            let next_after = if more {
+                issues.last().map(|issue| issue.number.get())
+            } else {
+                None
+            };
+            Ok(ProjectedIssuePage {
+                source_head: expected_head,
+                issues,
+                next_after,
+            })
         })
+        .await
     }
 
     /// Reads one bounded pull-request page pinned to `expected_head`, applying
@@ -752,118 +788,116 @@ impl ForgeReadModelStore {
     where
         V: Fn(&RefName, &RefName) -> bool + Sync,
     {
-        check_live(cx)?;
-        let Some(wm) = self.load_watermark(cx).await? else {
-            return Err(ForgeReadModelError::WatermarkMismatch);
-        };
-        if wm.authority_head != expected_head {
-            return Err(ForgeReadModelError::WatermarkMismatch);
-        }
-        let mut cursor = i64::try_from(after).unwrap_or(i64::MAX);
-        let mut selected = Vec::with_capacity(usize::from(limit));
-        let mut more = false;
-        loop {
-            check_live(cx)?;
-            let rows = flatten(
-                self.conn
-                    .query(
+        let mut budget = PageBudget::new(limit)?;
+        self.read_snapshot(cx, Some(expected_head), async |tx, _| {
+            let mut cursor = i64::try_from(after).unwrap_or(i64::MAX);
+            let mut selected = Vec::with_capacity(usize::from(limit));
+            let mut more = false;
+            // The unfiltered case usually needs only one query and a lookahead.
+            // Expand the chunk size only when the predicate skips candidates.
+            let mut fetch = i64::from(limit) + 1;
+            loop {
+                check_live(cx)?;
+                let rows = flatten(
+                    tx.query(
                         cx,
                         "SELECT number, payload FROM fgit_forge_rm_pull_requests \
                          WHERE number > ?1 ORDER BY number ASC LIMIT ?2",
-                        &[Value::BigInt(cursor), Value::BigInt(SCAN_CHUNK_ROWS)],
+                        &[Value::BigInt(cursor), Value::BigInt(fetch)],
                     )
                     .await,
-                "forge_rm_read_prs",
-            )?;
-            if rows.is_empty() {
-                break;
-            }
-            let chunk_len = rows.len();
-            for row in rows {
-                check_live(cx)?;
-                let num = int_col(&row, "number")?;
-                cursor = num;
-                let bytes = blob_col(&row, "payload")?;
-                let pr = decode_pr_row(&bytes)?;
-                let Some((source_ref, target_ref)) = pr.visibility_refs() else {
-                    continue;
-                };
-                if !visible(source_ref, target_ref) {
-                    continue;
-                }
-                if !required_labels
-                    .iter()
-                    .all(|label| pr.labels.binary_search(label).is_ok())
-                {
-                    continue;
-                }
-                if selected.len() == usize::from(limit) {
-                    more = true;
+                    "forge_rm_read_prs",
+                )?;
+                if rows.is_empty() {
                     break;
                 }
-                selected.push(pr);
+                let chunk_len = rows.len();
+                for row in rows {
+                    check_live(cx)?;
+                    let size = budget.scan(&row)?;
+                    let pr = stored_pr(&row)?;
+                    cursor = int_col(&row, "number")?;
+                    let Some((source_ref, target_ref)) = pr.visibility_refs() else {
+                        continue;
+                    };
+                    if !visible(source_ref, target_ref) {
+                        continue;
+                    }
+                    if !required_labels
+                        .iter()
+                        .all(|label| pr.labels.binary_search(label).is_ok())
+                    {
+                        continue;
+                    }
+                    if selected.len() == usize::from(limit) {
+                        more = true;
+                        break;
+                    }
+                    budget.retain(size)?;
+                    selected.push(pr);
+                }
+                if more || (chunk_len as i64) < fetch {
+                    break;
+                }
+                fetch = SCAN_CHUNK_ROWS;
             }
-            if more || (chunk_len as i64) < SCAN_CHUNK_ROWS {
-                break;
-            }
-        }
-        let next_after = if more {
-            selected.last().map(|pr| pr.number.get())
-        } else {
-            None
-        };
-        Ok(ProjectedPullRequestPage {
-            source_head: expected_head,
-            pull_requests: selected,
-            next_after,
+            let next_after = if more {
+                selected.last().map(|pr| pr.number.get())
+            } else {
+                None
+            };
+            Ok(ProjectedPullRequestPage {
+                source_head: expected_head,
+                pull_requests: selected,
+                next_after,
+            })
         })
+        .await
     }
 
     /// Exports the complete canonical byte image of the persisted SQLite read
     /// model in closed tie-break order for byte-identical reconciliation proofs.
     pub async fn canonical_state_bytes(&self, cx: &Cx) -> Result<Vec<u8>, ForgeReadModelError> {
-        check_live(cx)?;
-        let Some(wm) = self.load_watermark(cx).await? else {
-            return Err(ForgeReadModelError::WatermarkMismatch);
-        };
-        let mut state = ForgeReadModelState::new();
-        let issue_rows = flatten(
-            self.conn
-                .query(
+        self.read_snapshot(cx, None, async |tx, wm| {
+            let mut state = ForgeReadModelState::new();
+            let issue_rows = flatten(
+                tx.query(
                     cx,
-                    "SELECT payload FROM fgit_forge_rm_issues ORDER BY number ASC",
+                    "SELECT number, payload FROM fgit_forge_rm_issues ORDER BY number ASC",
                     &[],
                 )
                 .await,
-            "forge_rm_export_issues",
-        )?;
-        for row in issue_rows {
-            check_live(cx)?;
-            let issue = decode_issue_snapshot(&blob_col(&row, "payload")?)?;
-            state.issues.insert(issue.number, issue);
-        }
-        let pr_rows = flatten(
-            self.conn
-                .query(
+                "forge_rm_export_issues",
+            )?;
+            for row in issue_rows {
+                check_live(cx)?;
+                let issue = stored_issue(&row)?;
+                state.issues.insert(issue.number, issue);
+            }
+            let pr_rows = flatten(
+                tx.query(
                     cx,
-                    "SELECT payload FROM fgit_forge_rm_pull_requests ORDER BY number ASC",
+                    "SELECT number, payload FROM fgit_forge_rm_pull_requests ORDER BY number ASC",
                     &[],
                 )
                 .await,
-            "forge_rm_export_prs",
-        )?;
-        for row in pr_rows {
-            check_live(cx)?;
-            let pr = decode_pr_row(&blob_col(&row, "payload")?)?;
-            state.pull_requests.insert(pr.number, pr);
-        }
-        state.canonical_bytes(&wm).map_err(Into::into)
+                "forge_rm_export_prs",
+            )?;
+            for row in pr_rows {
+                check_live(cx)?;
+                let pr = stored_pr(&row)?;
+                state.pull_requests.insert(pr.number, pr);
+            }
+            state.canonical_bytes(&wm).map_err(Into::into)
+        })
+        .await
     }
 
     /// Lowercase hex SHA-256 commitment over [`Self::canonical_state_bytes`].
     pub async fn reconciliation_sha256_hex(&self, cx: &Cx) -> Result<String, ForgeReadModelError> {
         let bytes = self.canonical_state_bytes(cx).await?;
         let digest = sha256_digest(&bytes);
+        check_live(cx)?;
         let mut hex = String::with_capacity(64);
         for byte in digest {
             let _ = write!(hex, "{byte:02x}");
@@ -882,6 +916,64 @@ impl ForgeReadModelStore {
 
 fn check_live(cx: &Cx) -> Result<(), ForgeReadModelError> {
     cx.checkpoint().map_err(|_| ForgeReadModelError::Cancelled)
+}
+
+struct PageBudget {
+    rows_left: usize,
+    scan_left: usize,
+    page_left: usize,
+}
+
+impl PageBudget {
+    const EXHAUSTED: ForgeReadModelError =
+        ForgeReadModelError::ForgeRefusal(RefusalCode::ResourceBudgetExceeded);
+
+    fn new(limit: u16) -> Result<Self, ForgeReadModelError> {
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(Self::EXHAUSTED);
+        }
+        Ok(Self {
+            rows_left: MAX_SCAN_ROWS,
+            scan_left: MAX_SCAN_BYTES,
+            page_left: MAX_PAGE_BYTES,
+        })
+    }
+
+    fn scan(&mut self, row: &Row) -> Result<usize, ForgeReadModelError> {
+        let size = payload(row)?.len();
+        self.rows_left = self.rows_left.checked_sub(1).ok_or(Self::EXHAUSTED)?;
+        self.scan_left = self.scan_left.checked_sub(size).ok_or(Self::EXHAUSTED)?;
+        Ok(size)
+    }
+
+    fn retain(&mut self, size: usize) -> Result<(), ForgeReadModelError> {
+        self.page_left = self.page_left.checked_sub(size).ok_or(Self::EXHAUSTED)?;
+        Ok(())
+    }
+}
+
+fn payload(row: &Row) -> Result<&[u8], ForgeReadModelError> {
+    row.get_by_name("payload")
+        .and_then(Value::as_bytes)
+        .ok_or_else(|| ForgeReadModelError::CorruptStore("missing row payload".into()))
+}
+
+fn stored_issue(row: &Row) -> Result<IssueSnapshot, ForgeReadModelError> {
+    let issue = decode_issue_snapshot(payload(row)?)?;
+    if i64::try_from(issue.number.get()).ok() != Some(int_col(row, "number")?) {
+        return Err(ForgeReadModelError::CorruptStore(
+            "issue key mismatch".into(),
+        ));
+    }
+    Ok(issue)
+}
+
+fn stored_pr(row: &Row) -> Result<ProjectedPullRequestRow, ForgeReadModelError> {
+    let pr = decode_pr_row(payload(row)?)?;
+    if i64::try_from(pr.number.get()).ok() != Some(int_col(row, "number")?) {
+        return Err(ForgeReadModelError::CorruptStore("PR key mismatch".into()));
+    }
+    Ok(pr)
 }
 
 const fn install_statements() -> [&'static str; 3] {
@@ -905,6 +997,18 @@ const fn install_statements() -> [&'static str; 3] {
          version INTEGER NOT NULL,\
          payload BLOB NOT NULL)",
     ]
+}
+
+async fn transaction_watermark<T: TransactionOps>(
+    tx: &T,
+    cx: &Cx,
+) -> Result<ForgeReadModelWatermark, ForgeReadModelError> {
+    let row = flatten(
+        tx.query_one(cx, SELECT_WATERMARK, &[]).await,
+        "forge_rm_tx_watermark",
+    )?
+    .ok_or(ForgeReadModelError::WatermarkMismatch)?;
+    decode_watermark_row(&row)
 }
 
 async fn upsert_watermark<T: TransactionOps>(
@@ -933,11 +1037,19 @@ async fn upsert_watermark<T: TransactionOps>(
             &[
                 Value::Bytes(wm.repository_id.as_bytes().to_vec()),
                 Value::Bytes(head_bytes),
-                Value::BigInt(i64::try_from(wm.authority_generation.get()).unwrap_or(i64::MAX)),
+                Value::BigInt(
+                    i64::try_from(wm.authority_generation.get()).map_err(|_| {
+                        ForgeReadModelError::CorruptStore("generation > i64".into())
+                    })?,
+                ),
                 Value::Bytes(forge_root_bytes),
                 Value::Bytes(outbox_root_bytes),
                 Value::BigInt(i64::from(wm.schema_generation)),
-                Value::BigInt(i64::try_from(wm.events_applied).unwrap_or(i64::MAX)),
+                Value::BigInt(
+                    i64::try_from(wm.events_applied).map_err(|_| {
+                        ForgeReadModelError::CorruptStore("event count > i64".into())
+                    })?,
+                ),
             ],
         )
         .await,
@@ -963,6 +1075,12 @@ fn decode_watermark_row(row: &Row) -> Result<ForgeReadModelWatermark, ForgeReadM
     let schema_raw = int_col(row, "schema_generation")?;
     let schema_generation = u32::try_from(schema_raw)
         .map_err(|_| ForgeReadModelError::CorruptStore("bad schema_generation".into()))?;
+    if schema_generation != FORGE_READ_MODEL_SCHEMA_GENERATION {
+        return Err(ForgeReadModelError::SchemaGenerationMismatch {
+            stored: schema_generation,
+            expected: FORGE_READ_MODEL_SCHEMA_GENERATION,
+        });
+    }
     let events_raw = int_col(row, "events_applied")?;
     let events_applied = u64::try_from(events_raw)
         .map_err(|_| ForgeReadModelError::CorruptStore("negative events_applied".into()))?;
@@ -1197,6 +1315,7 @@ fn decode_issue_snapshot(raw: &[u8]) -> Result<IssueSnapshot, ForgeReadModelErro
     let opened_by = PrincipalId::from_bytes(dec.read_opaque_id("opened_by")?);
     let last_actor = PrincipalId::from_bytes(dec.read_opaque_id("last_actor")?);
     let comments = dec.read_scalar::<u64>("comments")?;
+    dec.finish()?;
     Ok(IssueSnapshot {
         number,
         version,
@@ -1276,6 +1395,34 @@ fn decode_pr_row(raw: &[u8]) -> Result<ProjectedPullRequestRow, ForgeReadModelEr
             input.read_opaque_id("labels_actor")?,
         ))
     })?;
+    dec.finish()?;
+    validate_labels(&labels)?;
+    let aggregate = AggregateId::PullRequest(number);
+    if event.aggregate != aggregate
+        || latest_metadata_event
+            .as_ref()
+            .is_some_and(|meta| meta.aggregate != aggregate)
+        || labels_actor.is_some() != labels_version.is_some()
+        || (labels_version.is_none() && !labels.is_empty())
+    {
+        return Err(ForgeReadModelError::CorruptStore(
+            "inconsistent PR identity or labels".into(),
+        ));
+    }
+    match (&event.payload, &latest_metadata_event) {
+        (ForgeEventPayload::PullRequestChangedNative(_), Some(meta)) if meta == &event => {}
+        (ForgeEventPayload::MergeCommittedNative(_), None)
+            if event.version == AggregateVersion::FIRST && labels_version.is_none() => {}
+        (ForgeEventPayload::MergeCommittedNative(merge), Some(meta))
+            if meta.version.is_immediate_predecessor_of(event.version)
+                && matches!(&meta.payload, ForgeEventPayload::PullRequestChangedNative(change) if change.data.matches_merge(merge)) =>
+            {}
+        _ => {
+            return Err(ForgeReadModelError::CorruptStore(
+                "inconsistent PR metadata".into(),
+            ));
+        }
+    }
     let (data, last_metadata_actor) = match &latest_metadata_event {
         Some(ForgeEvent {
             payload: ForgeEventPayload::PullRequestChangedNative(change),
@@ -1335,6 +1482,280 @@ mod tests {
     fn oid(seed: u8) -> GitOid {
         let hex = format!("{seed:02x}").repeat(20);
         GitOid::from_hex(GitHashAlgorithm::Sha1, &hex).unwrap()
+    }
+
+    fn page_fixture() -> (ForgeReadModelWatermark, ForgeReadModelState) {
+        let actor = PrincipalId::from_bytes([1; 16]);
+        let mut state = ForgeReadModelState::new();
+        for n in 1..=3 {
+            state
+                .apply_event(&ForgeEvent {
+                    aggregate: AggregateId::Issue(IssueNumber::try_new(n).unwrap()),
+                    version: AggregateVersion::FIRST,
+                    payload: ForgeEventPayload::IssueChangedNative(NativeIssueEvent {
+                        actor,
+                        action: IssueAction::Open {
+                            title: format!("Issue {n}"),
+                            body: String::new(),
+                            labels: vec![],
+                        },
+                    }),
+                })
+                .unwrap();
+            state
+                .apply_event(&ForgeEvent {
+                    aggregate: AggregateId::PullRequest(PullRequestNumber::try_new(n).unwrap()),
+                    version: AggregateVersion::FIRST,
+                    payload: ForgeEventPayload::PullRequestChangedNative(NativePullRequestEvent {
+                        actor,
+                        action: PullRequestAction::Open,
+                        data: PullRequestData {
+                            source_ref: RefName::try_new(format!("refs/heads/pr-{n}").as_bytes())
+                                .unwrap(),
+                            target_ref: RefName::try_new(b"refs/heads/main").unwrap(),
+                            source_tip: oid(1),
+                            target_tip: oid(2),
+                            title: format!("PR {n}"),
+                            body: String::new(),
+                        },
+                    }),
+                })
+                .unwrap();
+        }
+        let wm = ForgeReadModelWatermark {
+            repository_id: RepositoryId::from_bytes([0xab; 16]),
+            authority_head: head_id(1),
+            authority_generation: HeadGeneration::FIRST,
+            forge_position_root: digest(1),
+            outbox_root: digest(2),
+            schema_generation: FORGE_READ_MODEL_SCHEMA_GENERATION,
+            events_applied: 6,
+        };
+        (wm, state)
+    }
+
+    #[test]
+    fn stored_frames_refuse_trailing_bytes_broken_label_order_and_mixed_pr_identity() {
+        let (_, state) = page_fixture();
+        let mut issue = encode_issue_snapshot(&state.issues[&IssueNumber::FIRST]).unwrap();
+        issue.push(0);
+        assert!(matches!(
+            decode_issue_snapshot(&issue),
+            Err(ForgeReadModelError::Codec(_))
+        ));
+        let first = &state.pull_requests[&PullRequestNumber::FIRST];
+        let mut bytes = encode_pr_row(first).unwrap();
+        assert_eq!(&decode_pr_row(&bytes).unwrap(), first);
+        bytes.push(0);
+        assert!(matches!(
+            decode_pr_row(&bytes),
+            Err(ForgeReadModelError::Codec(_))
+        ));
+        let mut other = first.clone();
+        other.number = PullRequestNumber::try_new(2).unwrap();
+        assert!(matches!(
+            decode_pr_row(&encode_pr_row(&other).unwrap()),
+            Err(ForgeReadModelError::CorruptStore(_))
+        ));
+        let mut labels = first.clone();
+        labels.labels_version = Some(AggregateVersion::FIRST);
+        labels.labels_actor = first.opened_by;
+        labels.labels = vec!["b".into(), "a".into()];
+        assert!(matches!(
+            decode_pr_row(&encode_pr_row(&labels).unwrap()),
+            Err(ForgeReadModelError::Codec(_))
+        ));
+        labels.labels.sort();
+        assert_eq!(
+            decode_pr_row(&encode_pr_row(&labels).unwrap()).unwrap(),
+            labels
+        );
+    }
+
+    #[test]
+    fn page_budget_charges_filtered_candidates_separately_from_retained_bytes() {
+        let row = Row::new(vec!["payload".into()], vec![Value::Bytes(vec![1, 2])]);
+        let mut budget = PageBudget {
+            rows_left: 2,
+            scan_left: 4,
+            page_left: 2,
+        };
+        budget.scan(&row).unwrap();
+        let size = budget.scan(&row).unwrap();
+        budget.retain(size).unwrap();
+        assert!(budget.retain(1).is_err());
+        budget.rows_left = 1;
+        assert!(budget.scan(&row).is_err());
+        budget.scan_left = size;
+        budget.rows_left = 0;
+        assert!(budget.scan(&row).is_err());
+    }
+
+    #[test]
+    fn pages_check_lookahead_and_keys_but_only_reconciliation_reads_both_tables() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = test_cx();
+            let (wm, state) = page_fixture();
+            let store = ForgeReadModelStore::open_in_memory(&cx).await.unwrap();
+            store.rebuild_from_state(&cx, &wm, &state).await.unwrap();
+            let head = wm.authority_head;
+            let first_issue = encode_issue_snapshot(&state.issues[&IssueNumber::FIRST]).unwrap();
+            flatten(
+                store
+                    .conn
+                    .execute(
+                        &cx,
+                        "UPDATE fgit_forge_rm_issues SET payload = ?1 WHERE number = 3",
+                        &[Value::Bytes(first_issue)],
+                    )
+                    .await,
+                "plant_issue_key_mismatch",
+            )
+            .unwrap();
+            let first = store.read_issues_page(&cx, head, 0, 1).await.unwrap();
+            assert_eq!(first.next_after, Some(1));
+            assert_eq!(first.issues, [state.issues[&IssueNumber::FIRST].clone()]);
+            // Key 3 is the lookahead for this page and the first row of the next.
+            for after in [1, 2] {
+                assert!(matches!(
+                    store.read_issues_page(&cx, head, after, 1).await,
+                    Err(ForgeReadModelError::CorruptStore(_))
+                ));
+            }
+            assert!(matches!(
+                store.reconciliation_sha256_hex(&cx).await,
+                Err(ForgeReadModelError::CorruptStore(_))
+            ));
+            let next = ForgeReadModelWatermark {
+                authority_head: head_id(2),
+                authority_generation: HeadGeneration::try_new(2).unwrap(),
+                events_applied: wm.events_applied + 1,
+                ..wm
+            };
+            let comment = ForgeEvent {
+                aggregate: AggregateId::Issue(IssueNumber::try_new(3).unwrap()),
+                version: AggregateVersion::try_new(2).unwrap(),
+                payload: ForgeEventPayload::IssueChangedNative(NativeIssueEvent {
+                    actor: PrincipalId::from_bytes([1; 16]),
+                    action: IssueAction::Comment {
+                        body: "follow up".into(),
+                    },
+                }),
+            };
+            assert!(matches!(
+                store
+                    .apply_incremental_events(&cx, head, &next, std::slice::from_ref(&comment))
+                    .await,
+                Err(ForgeReadModelError::CorruptStore(_))
+            ));
+            assert_eq!(store.load_watermark(&cx).await.unwrap(), Some(wm));
+            let page = store
+                .read_pull_requests_page(&cx, head, 0, 1, &[], &|src, _| {
+                    src.as_bytes() != b"refs/heads/pr-1"
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.pull_requests[0].number.get(), 2);
+            assert_eq!(page.next_after, Some(2));
+
+            store.rebuild_from_state(&cx, &wm, &state).await.unwrap();
+            let pr = &state.pull_requests[&PullRequestNumber::FIRST];
+            flatten(
+                store
+                    .conn
+                    .execute(
+                        &cx,
+                        "UPDATE fgit_forge_rm_pull_requests SET payload = ?1 WHERE number = 2",
+                        &[Value::Bytes(encode_pr_row(pr).unwrap())],
+                    )
+                    .await,
+                "plant_pr_key_mismatch",
+            )
+            .unwrap();
+            assert!(matches!(
+                store
+                    .read_pull_requests_page(&cx, head, 1, 1, &[], &|_, _| false)
+                    .await,
+                Err(ForgeReadModelError::CorruptStore(_))
+            ));
+            assert!(matches!(
+                store.canonical_state_bytes(&cx).await,
+                Err(ForgeReadModelError::CorruptStore(_))
+            ));
+            store.rebuild_from_state(&cx, &wm, &state).await.unwrap();
+            assert_eq!(
+                store.canonical_state_bytes(&cx).await.unwrap(),
+                state.canonical_bytes(&wm).unwrap()
+            );
+            store
+                .apply_incremental_events(&cx, head, &next, &[comment])
+                .await
+                .unwrap();
+            let repaired = store
+                .read_issues_page(&cx, next.authority_head, 2, 1)
+                .await
+                .unwrap();
+            assert_eq!(repaired.issues[0].comments, 1);
+            store.close(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn page_refusals_finalize_snapshot_and_allow_retry() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = test_cx();
+            let (wm, state) = page_fixture();
+            let mut store = ForgeReadModelStore::open_in_memory(&cx).await.unwrap();
+            store.rebuild_from_state(&cx, &wm, &state).await.unwrap();
+            let head = wm.authority_head;
+            assert!(matches!(
+                store.read_issues_page(&cx, head_id(2), 0, 1).await,
+                Err(ForgeReadModelError::WatermarkMismatch)
+            ));
+            store.pin_reads_to(ForgeReadModelWatermark {
+                outbox_root: digest(3),
+                ..wm
+            });
+            assert!(matches!(
+                store.read_issues_page(&cx, head, 0, 1).await,
+                Err(ForgeReadModelError::WatermarkMismatch)
+            ));
+            assert!(matches!(
+                store.reconciliation_sha256_hex(&cx).await,
+                Err(ForgeReadModelError::WatermarkMismatch)
+            ));
+            store.pin_reads_to(wm);
+            for limit in [0, 101] {
+                assert!(matches!(
+                    store
+                        .read_pull_requests_page(&cx, head, 0, limit, &[], &|_, _| true)
+                        .await,
+                    Err(ForgeReadModelError::ForgeRefusal(
+                        RefusalCode::ResourceBudgetExceeded
+                    ))
+                ));
+            }
+            let cancelled = test_cx();
+            assert!(matches!(
+                store
+                    .read_pull_requests_page(&cancelled, head, 2, 1, &[], &|_, _| {
+                        cancelled.set_cancel_requested(true);
+                        true
+                    })
+                    .await,
+                Err(ForgeReadModelError::Cancelled)
+            ));
+            let last = store.read_issues_page(&cx, head, 2, 1).await.unwrap();
+            assert_eq!(last.issues[0].number.get(), 3);
+            assert_eq!(last.next_after, None);
+            store.close(&cx).await.unwrap();
+        });
     }
 
     /// Deterministic PRNG (xorshift64*) for randomized differential testing.

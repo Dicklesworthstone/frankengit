@@ -668,6 +668,51 @@ its continuation rather than claiming there are no matches. See
 [pull-request search](docs/PULL_REQUEST_SEARCH.md) for commands, permissions and
 pagination.
 
+### How issue and pull request lists keep their place
+
+Suppose a reviewer asks for two pull requests after number 40. Current branch
+visibility hides 41. Of the remaining pull requests, 42, 44 and 47 carry both
+requested labels. The page returns 42 and 44. Seeing 47 tells the reader to
+offer a continuation after **44**. Using 47 as the cursor would skip a result.
+Counting 41 toward the limit would let a hidden branch change the page size.
+
+The [node](crates/fgit-node/src/projections/forge_read_model.rs) selects the
+repository head first. A continuation carries that head along with the last
+returned number. The node checks the local projection's repository, head,
+generation, forge position, outbox root and schema generation. A historical
+request can use an exact match. Otherwise the node reads the selected history
+without rewinding the shared projection. Current visibility still governs the
+result. If the history is no longer available, the caller must start a new
+listing to see newer state.
+
+The [read model](crates/fgit-projection/src/forge_read_model.rs) keeps the
+watermark check and every chunk of one page in a single database transaction.
+Issues use an ascending range query with one extra row. Pull requests start
+with the same window and scan further chunks as needed. The reader checks
+each decoded number against its database key, applies visibility to both refs
+and looks up each requested label in the sorted label set. Skipped candidates
+consume the scan budget. Exhausting that budget refuses the read so callers
+cannot mistake a partial scan for the end of a list.
+
+**What gets rebuilt?** The file `projections/forge_read_model.fsqlite` holds
+disposable snapshots. A small gap can be filled by walking back from the
+selected head to the recorded predecessor and applying the missing events in
+forward order. A cold rebuild folds the same issue, pull request and PR label
+streams from canonical history. Generation 2 rebuilds older local images once
+because incremental maintenance previously counted unrelated events such as
+review votes. A vote can advance the repository head without changing the
+number of events folded into these three streams.
+
+An ordinary list reads only the rows it needs after synchronization.
+Explicit synchronization also encodes **both complete tables** in number
+order and hashes the watermark and rows together. The
+[outbox settlement path](crates/fgit-node/src/treefs_workspace/outbox_delivery.rs)
+uses that digest in its receipt. A page on its own says nothing about the
+integrity of rows outside its scan. The
+[persisted-node tests](crates/fgit-node/tests/forge_50k_history_and_migration.rs)
+compare incremental and rebuilt images, exercise continuation boundaries and
+check the digest against the exported bytes.
+
 ### Automatic native PR checks
 
 On Linux, `fg serve-http --workflow-pull-requests` discovers visible open

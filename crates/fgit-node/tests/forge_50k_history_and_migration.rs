@@ -50,7 +50,9 @@ use fgit_forge::{
 };
 use fgit_node::projections::forge_read_model::ForgeReadModelSyncMode;
 use fgit_node::{GitDaemonServerLimits, GitDaemonServerReceipt, LoopbackReceiveSession, OneNode};
-use fgit_projection::forge_read_model::{FORGE_READ_MODEL_TIE_BREAK_POLICY, ForgeReadModelStore};
+use fgit_projection::forge_read_model::{
+    FORGE_READ_MODEL_TIE_BREAK_POLICY, ForgeReadModelState, ForgeReadModelStore,
+};
 use fgit_resource::ObligationState;
 use fgit_runtime::{BudgetClass, RuntimeProfile};
 use fgit_types::{
@@ -584,6 +586,77 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
+fn review_only_events_do_not_skew_incremental_reconciliation_or_survive_a_legacy_marker() {
+    let root = Scratch::new();
+    let format = GitHashAlgorithm::Sha256;
+    let config = root.config(format);
+    let (node, candidate) = prepared(&root, format);
+    let path = root.0.join("credentials");
+    let _ = configure(&node, &path);
+    let initial = node
+        .runtime()
+        .block_on(node.sync_forge_read_model_in(&node.request_context()))
+        .unwrap();
+    assert_eq!(initial.watermark.events_applied, 0);
+    let server = Server::start(node, &path, 2, true, false);
+    open(&server.client, &candidate);
+    accepted(&send(
+        &server.client,
+        "reviews/approve",
+        'b',
+        "review-outside-read-model",
+        &review_form(&candidate, 0),
+        Some(&candidate.bundle),
+        false,
+    ));
+    assert_eq!(server.finish().accepted_sessions(), 2);
+
+    let node = reopen(&config);
+    let sync = || {
+        node.runtime()
+            .block_on(node.sync_forge_read_model_in(&node.request_context()))
+            .unwrap()
+    };
+    let incremental = sync();
+    assert_eq!(incremental.mode, ForgeReadModelSyncMode::Incremental);
+    assert_ne!(
+        incremental.watermark.authority_head,
+        initial.watermark.authority_head
+    );
+    assert_eq!(
+        incremental.watermark.events_applied, 1,
+        "only the open PR belongs to this model"
+    );
+
+    // Plant a disposable generation-1 image with the old inflated count and
+    // no rows. Keeping the same head must not let it satisfy a current read.
+    let mut legacy = incremental.watermark;
+    legacy.schema_generation = 1;
+    legacy.events_applied = 2;
+    let cx = node.runtime().request_cx(BudgetClass::BackgroundController);
+    node.runtime().block_on(async {
+        let store = ForgeReadModelStore::open(&cx, &node.forge_read_model_path())
+            .await
+            .unwrap();
+        store
+            .rebuild_from_state(&cx, &legacy, &ForgeReadModelState::new())
+            .await
+            .unwrap();
+        store.close(&cx).await.unwrap();
+    });
+    let rebuilt = sync();
+    assert_eq!(rebuilt.mode, ForgeReadModelSyncMode::FullRebuild);
+    assert_eq!(rebuilt.watermark, incremental.watermark);
+    assert_eq!(
+        rebuilt.reconciliation_sha256,
+        incremental.reconciliation_sha256
+    );
+    let warm = sync();
+    assert_eq!(warm.mode, ForgeReadModelSyncMode::UpToDate);
+    assert_eq!(warm.reconciliation_sha256, rebuilt.reconciliation_sha256);
+}
+
+#[test]
 fn real_persisted_50k_events_serves_reads_http_protected_merge_rebuild_parity_and_invariant22() {
     let root = Scratch::new();
     let format = GitHashAlgorithm::Sha1;
@@ -799,6 +872,35 @@ fn real_persisted_50k_events_serves_reads_http_protected_merge_rebuild_parity_an
     assert_eq!(pr_page.pull_requests[0].opened_by, Some(OWNER));
     assert_eq!(pr_page.next_after, Some(25));
 
+    // Read through the page boundary at the original authority head. These
+    // reads must not duplicate the cursor row or skip the lookahead row.
+    assert_eq!(pr_page.source_head, issue_page.source_head);
+    let next_issues = node
+        .runtime()
+        .block_on(node.read_issues_in(
+            &request,
+            issue_page.next_after.unwrap(),
+            1,
+            Some(issue_page.source_head),
+        ))
+        .unwrap();
+    assert_eq!(next_issues.source_head, issue_page.source_head);
+    assert_eq!(next_issues.issues[0].number.get(), 26);
+    assert_eq!(next_issues.next_after, Some(26));
+    let next_prs = node
+        .runtime()
+        .block_on(node.read_pull_requests_in(
+            &request,
+            &RefVisibility::new(),
+            pr_page.next_after.unwrap(),
+            1,
+            Some(pr_page.source_head),
+        ))
+        .unwrap();
+    assert_eq!(next_prs.source_head, pr_page.source_head);
+    assert_eq!(next_prs.pull_requests[0].number.get(), 26);
+    assert_eq!(next_prs.next_after, Some(26));
+
     // Verify visibility filtering still blocks hidden refs before disclosure.
     let mut hide_pr1 = RefVisibility::new();
     hide_pr1
@@ -907,6 +1009,9 @@ fn real_persisted_50k_events_serves_reads_http_protected_merge_rebuild_parity_an
         store.close(&native_cx).await.unwrap();
         bytes
     });
+
+    let expected_digest = fgit_crypto::lowercase_hex(&fgit_crypto::sha256_digest(&inc_bytes));
+    assert_eq!(inc_sync.reconciliation_sha256, expected_digest);
 
     // Remove the persisted read model and trigger a clean cold FullRebuild.
     fs::remove_file(&db_path).unwrap();
