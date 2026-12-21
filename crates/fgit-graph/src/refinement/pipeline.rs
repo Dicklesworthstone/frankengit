@@ -539,11 +539,22 @@ impl RefinementPipeline {
                 );
             }
         };
-        if let Some(cache_ref) = cache.as_deref_mut()
-            && let Some(cached_frame) = cache_ref.get(&cache_key)
-        {
-            stream.emit_refined(cached_frame)?;
-            return Ok(RefinementExecution { stream });
+        if let Some(cache_ref) = cache.as_deref_mut() {
+            let at = CancellationPoint::BeforeFinalize;
+            match cache_ref.get_checked(&cache_key, || {
+                if cancelled_at(at) {
+                    Err(RefinementFailureReason::Cancelled { at })
+                } else {
+                    Ok(())
+                }
+            }) {
+                Ok(Some(cached_frame)) => {
+                    stream.emit_refined(cached_frame)?;
+                    return Ok(RefinementExecution { stream });
+                }
+                Ok(None) => {}
+                Err(reason) => return fail(&mut stream, reason, None, work_units),
+            }
         }
 
         // Checkpoint 3: BeforeGraphChannel

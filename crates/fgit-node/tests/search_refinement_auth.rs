@@ -11,6 +11,7 @@ use fgit_graph::GraphNodeId;
 use fgit_graph::refinement::{
     AllowAllAuthorizer, CancellationPoint, CandidateAuthorizer, CelfFallbackReason,
     CelfSelectionMode, RefinementTerminal, SemanticFallbackReason, TenantAuthorizationScope,
+    TenantScopedRefinementCache,
 };
 use fgit_node::source_retrieval::authorization::SourceReadContext;
 use fgit_node::source_retrieval::context::ContextLimits;
@@ -18,7 +19,7 @@ use fgit_node::source_retrieval::context::refinement::{
     LiveRefinementOptions, RefineMode, render_live_refinement_json,
 };
 use fgit_node::source_retrieval::{Checkpoints, InitialLimits, InitialQuery, RetrievalError};
-use fgit_node::{NodeConfig, OneNode, source_retrieval_json};
+use fgit_node::{NodeConfig, NodeWorkspaceRefusal, OneNode, source_retrieval_json};
 use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -448,6 +449,55 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
         matches!(cancelled, Err(RetrievalError::Source(_))),
         "expected clean cancellation error, got {cancelled:?}"
     );
+
+    // Once Initial exists, cancellation must still stop context selection.
+    let mut cache = TenantScopedRefinementCache::new(8, 64 * 1024);
+    let refine = |cache: &mut TenantScopedRefinementCache, stop: Option<CancellationPoint>| {
+        node_priv.execute_live_source_refinement_in(
+            &read_priv,
+            &report_priv,
+            &[b"authority".to_vec()],
+            ContextLimits::default(),
+            LiveRefinementOptions {
+                mode: RefineMode::Hybrid,
+                refine_budget_ms: 50,
+                celf_token_budget: Some(4096),
+                min_celf_candidates: 2,
+            },
+            &DenyPrivatePrefix,
+            Some(cache),
+            &mut |point| stop == Some(point),
+        )
+    };
+    for point in [
+        CancellationPoint::DuringMerge,
+        CancellationPoint::BeforeFinalize,
+    ] {
+        assert!(matches!(
+            refine(&mut cache, Some(point)),
+            Err(RetrievalError::Source(
+                NodeWorkspaceRefusal::Cancelled { .. }
+            ))
+        ));
+        assert_eq!(cache.stats().entries, 0);
+    }
+    let fresh = refine(&mut cache, None).expect("retry after cold cancellation");
+    let before = cache.stats();
+    assert_eq!(before.entries, 1);
+    assert!(matches!(
+        refine(&mut cache, Some(CancellationPoint::BeforeFinalize)),
+        Err(RetrievalError::Source(
+            NodeWorkspaceRefusal::Cancelled { .. }
+        ))
+    ));
+    assert_eq!(cache.stats(), before);
+    let retry = refine(&mut cache, None).expect("retry after warm cancellation");
+    assert!(matches!(
+        retry.execution.stream.terminal(),
+        Some(RefinementTerminal::Refined(frame))
+            if frame.receipt.served_from_cache && frame.candidates == frame_priv.candidates
+    ));
+    assert_eq!(retry.celf_receipt, fresh.celf_receipt);
 
     // Budget=0 direct call selects deterministic fallback with SemanticFallbackReason::DisabledByPolicy.
     let fb = node_clean

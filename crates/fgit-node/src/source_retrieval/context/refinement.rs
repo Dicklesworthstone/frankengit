@@ -930,6 +930,19 @@ fn finalize_live_refinement(
     features_by_path: &BTreeMap<Vec<u8>, SemanticFeatureVector>,
     neighbors_by_path: &BTreeMap<Vec<u8>, Vec<u32>>,
 ) -> Result<LiveRefinementResult, RetrievalError> {
+    // The graph stream has already preserved Initial and drained. Propagate
+    // cancellation to the caller that owns Initial before doing any packet work.
+    if let Some(RefinementTerminal::RefinementFailed(failed)) = execution.stream.terminal()
+        && matches!(
+            failed.reason,
+            fgit_graph::refinement::RefinementFailureReason::Cancelled { .. }
+        )
+    {
+        return Err(RetrievalError::Source(
+            crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+        ));
+    }
+
     let gen_digest = execution
         .stream
         .initial()

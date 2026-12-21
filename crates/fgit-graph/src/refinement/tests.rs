@@ -468,26 +468,43 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
         );
         assert!(!refined.receipt.served_from_cache);
 
-        // Second execution hits the tenant-scoped cache deterministically.
-        let cached_exec = RefinementPipeline::execute(
-            RefinementRequest {
-                identity: id,
-                initial_candidates: &base_candidates,
-                graph_input: Some(&graph),
-                semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
-                    reranker: &reranker,
-                    query_features: query_vec,
-                    policy_gate: PolicyGate::all_clear(),
-                    regime_config: None,
-                    statistical_evidence: healthy_evidence(PolicySelection::Candidate),
-                }),
-                authorizer: &AllowAllAuthorizer,
-                options: RefinementOptions::default(),
-            },
-            Some(&mut cache),
-            &mut |_| false,
-        )
-        .expect("cached run");
+        // A warm response must cross the same delivery checkpoint as a cold one.
+        let cached_request = || RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &base_candidates,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: query_vec.clone(),
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
+                statistical_evidence: healthy_evidence(PolicySelection::Candidate),
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        };
+        let before = cache.stats();
+        let stopped =
+            RefinementPipeline::execute(cached_request(), Some(&mut cache), &mut |point| {
+                point == CancellationPoint::BeforeFinalize
+            })
+            .expect("cancellation terminates the warm stream");
+        assert_eq!(stopped.stream.initial(), exec_forward.stream.initial());
+        assert!(matches!(
+            stopped.stream.terminal(),
+            Some(RefinementTerminal::RefinementFailed(f))
+                if f.initial_preserved && f.drained
+                    && f.initial_frame_digest == refined.initial_frame_digest
+                    && f.statistical_evidence.is_none()
+                    && f.reason == RefinementFailureReason::Cancelled {
+                        at: CancellationPoint::BeforeFinalize,
+                    }
+        ));
+        assert_eq!(cache.stats(), before);
+
+        let cached_exec =
+            RefinementPipeline::execute(cached_request(), Some(&mut cache), &mut |_| false)
+                .expect("cached run");
         let Some(RefinementTerminal::Refined(cached_frame)) = cached_exec.stream.terminal() else {
             panic!("expected cached Refined");
         };

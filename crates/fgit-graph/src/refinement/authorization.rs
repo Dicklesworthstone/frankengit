@@ -256,13 +256,25 @@ impl TenantScopedRefinementCache {
     /// cross-generation keys always miss. Cache hits refresh partition recency
     /// for deterministic whole-partition LRU eviction.
     pub fn get(&mut self, key: &RefinementCacheKey) -> Option<RefinedFrame> {
+        let Ok(frame) = self.get_checked(key, || Ok::<(), std::convert::Infallible>(()));
+        frame
+    }
+
+    /// Check delivery only on a hit, before cloning the frame, counting the hit
+    /// or refreshing the partition's recency. Misses still take the cold path.
+    pub(super) fn get_checked<E>(
+        &mut self,
+        key: &RefinementCacheKey,
+        before_hit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<RefinedFrame>, E> {
         let pid = Self::partition_id(key);
         let hit = {
             let Some(partition) = self.partitions.get_mut(&pid) else {
                 self.misses_without_partition = self.misses_without_partition.saturating_add(1);
-                return None;
+                return Ok(None);
             };
             if let Some((frame, _)) = partition.entries.get(key) {
+                before_hit()?;
                 partition.hits = partition.hits.saturating_add(1);
                 let mut cloned = frame.clone();
                 cloned.receipt.served_from_cache = true;
@@ -275,7 +287,7 @@ impl TenantScopedRefinementCache {
         if hit.is_some() {
             self.touch_partition(pid);
         }
-        hit
+        Ok(hit)
     }
 
     /// Inserts a completed [`RefinedFrame`] strictly into its own
