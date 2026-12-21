@@ -13,7 +13,8 @@ Supported operations (--operations):
   - tags: stock `git push --tags` of --tag-count (default 500) mixed tags
   - atomic-bound: permitted twin at --atomic-limit (4,096) + refused over-bound (4,097)
   - non-atomic-over-bound: refused over-bound at --non-atomic-limit + 1 (16,385)
-    paired with a near-identical permitted non-atomic twin (--non-atomic-twin-count)
+    paired with the permitted limit (16,384). A smaller --non-atomic-twin-count
+    selects a diagnostic run that cannot establish the adjacent boundary.
 
 Use `--counts 64,256,1024,4096 --aa-repeats 2` for the command-boundary cost
 campaign (frankengit-p9b5). Timings are observations of the supplied binary
@@ -54,7 +55,6 @@ from stock_transport_capabilities import (
 DEFAULT_ATOMIC_LIMIT = 4096
 DEFAULT_NON_ATOMIC_LIMIT = 16384
 DEFAULT_TAG_COUNT = 500
-DEFAULT_NON_ATOMIC_TWIN_COUNT = 64
 DEFAULT_TIMEOUT = 600
 SUPPORTED_OPERATIONS = (
     "import",
@@ -314,6 +314,14 @@ def corpus(git: Git, root: Path, fmt: str, count: int) -> tuple[Path, dict[str, 
     actual = git.out("-C", source, "for-each-ref", "--format=%(refname) %(objectname)")
     assert dict(line.split() for line in actual.splitlines()) == refs
     return source, refs
+
+
+def check_boundary_refs(permitted: dict[str, str], refused: dict[str, str],
+                        count: int, limit: int) -> None:
+    """Every shared command must have the same name and object in both pushes."""
+    if (len(permitted) != count or len(refused) != limit + 1
+            or any(refused.get(ref) != oid for ref, oid in permitted.items())):
+        raise ValueError("push boundary corpora differ in command count or shared ref targets")
 
 
 def corpus_tags(git: Git, root: Path, fmt: str, tag_count: int) -> tuple[Path, dict[str, str]]:
@@ -856,7 +864,7 @@ def validate_options(
     return None
 
 
-def main() -> int:
+def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fg", required=True)
     parser.add_argument("--summary", required=True, type=Path)
@@ -868,23 +876,28 @@ def main() -> int:
     parser.add_argument("--atomic-limit", type=int, default=DEFAULT_ATOMIC_LIMIT)
     parser.add_argument("--non-atomic-limit", type=int, default=DEFAULT_NON_ATOMIC_LIMIT)
     parser.add_argument(
-        "--non-atomic-twin-count", type=int, default=DEFAULT_NON_ATOMIC_TWIN_COUNT
+        "--non-atomic-twin-count", type=int,
+        help="permitted commands (defaults to --non-atomic-limit, smaller counts are diagnostic)",
     )
     parser.add_argument("--aa-repeats", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("--git-bin")
     parser.add_argument("--git-exec-path")
-    options = parser.parse_args()
-
-    counts = [int(value) for value in options.counts.split(",") if value]
-    formats = [value for value in options.formats.split(",") if value]
-    transports = [value for value in options.transports.split(",") if value]
-    operations = [value for value in options.operations.split(",") if value]
+    options = parser.parse_args(argv)
+    if options.non_atomic_twin_count is None:
+        options.non_atomic_twin_count = options.non_atomic_limit
+    try:
+        options.counts = [int(value) for value in options.counts.split(",") if value]
+    except ValueError:
+        parser.error("counts must be comma-separated integers")
+    options.formats = [value for value in options.formats.split(",") if value]
+    options.transports = [value for value in options.transports.split(",") if value]
+    options.operations = [value for value in options.operations.split(",") if value]
     err = validate_options(
-        counts,
-        formats,
-        transports,
-        operations,
+        options.counts,
+        options.formats,
+        options.transports,
+        options.operations,
         options.tag_count,
         options.atomic_limit,
         options.non_atomic_limit,
@@ -894,7 +907,13 @@ def main() -> int:
     )
     if err is not None:
         parser.error(err)
+    return options
 
+
+def main() -> int:
+    options = parse_options()
+    counts, formats = options.counts, options.formats
+    transports, operations = options.transports, options.operations
     fg_path = Path(options.fg).resolve()
     options.summary.parent.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="fg-many-ref-admission-"))
@@ -1009,7 +1028,8 @@ def main() -> int:
             # 3. Atomic boundary: permitted twin (atomic_limit) + refused over-bound (atomic_limit + 1)
             if "atomic-bound" in operations:
                 perm_src, perm_expected = corpus(git, root, fmt, options.atomic_limit)
-                over_src, _ = corpus(git, root, fmt, options.atomic_limit + 1)
+                over_src, over_expected = corpus(git, root, fmt, options.atomic_limit + 1)
+                check_boundary_refs(perm_expected, over_expected, options.atomic_limit, options.atomic_limit)
                 oracle_bound = oracle_ls_remote(
                     git,
                     root,
@@ -1077,7 +1097,14 @@ def main() -> int:
             # 4. Non-atomic over-bound (non_atomic_limit + 1) paired with permitted twin
             if "non-atomic-over-bound" in operations:
                 twin_src, twin_expected = corpus(git, root, fmt, options.non_atomic_twin_count)
-                over_src, _ = corpus(git, root, fmt, options.non_atomic_limit + 1)
+                over_src, over_expected = corpus(git, root, fmt, options.non_atomic_limit + 1)
+                check_boundary_refs(twin_expected, over_expected, options.non_atomic_twin_count,
+                                    options.non_atomic_limit)
+                summary["non_atomic_pair"] = {
+                    "permitted_commands": options.non_atomic_twin_count,
+                    "refused_commands": options.non_atomic_limit + 1,
+                    "adjacent": options.non_atomic_twin_count == options.non_atomic_limit,
+                }
                 oracle_twin = oracle_ls_remote(
                     git,
                     root,

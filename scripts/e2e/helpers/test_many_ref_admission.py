@@ -146,6 +146,23 @@ class RefusalAndProcParsingTests(unittest.TestCase):
         self.assertEqual(summary[0]["fg_cpu_seconds"], [0.05, 0.04])
         self.assertEqual(summary[0]["fg_max_rss_kib"], [40000, 40100])
 
+    def test_non_atomic_default_tracks_the_selected_limit(self) -> None:
+        required = ["--fg", "fg", "--summary", "report.json"]
+        for args, expected in (([], 16384), (["--non-atomic-limit", "100"], 100),
+                               (["--non-atomic-twin-count", "64"], 64)):
+            with self.subTest(args=args):
+                options = mra.parse_options(required + args)
+                self.assertEqual(options.non_atomic_twin_count, expected)
+
+    def test_boundary_pair_rejects_changed_refs_and_missing_extra_command(self) -> None:
+        common = {"refs/heads/main": "a" * 40}
+        over = {**common, "refs/tags/v1": "b" * 40}
+        mra.check_boundary_refs(common, over, 1, 1)
+        for wrong in (common, {**over, "refs/heads/main": "b" * 40},
+                      {**over, "refs/tags/v2": "c" * 40}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "boundary"):
+                mra.check_boundary_refs(common, wrong, 1, 1)
+
     def test_validate_options_bounds_and_permitted_twins(self) -> None:
         self.assertIsNone(
             mra.validate_options(

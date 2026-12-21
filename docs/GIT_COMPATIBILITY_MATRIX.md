@@ -273,10 +273,15 @@ suite [`scripts/e2e/suites/transport/many_ref_admission.sh`](../scripts/e2e/suit
 It creates a mixed branch, lightweight-tag and annotated-tag corpus in both
 hash formats, verifies the complete ref map against both the source
 `for-each-ref` and a pinned upstream `git daemon` `ls-remote` (including
-peeled tags and `HEAD`), tests `git push --tags` (500 tags) plus atomic
-(`4,096`/`4,097`) and non-atomic (`64`/`16,385`) boundary twins, measures
-wall time, CPU time and peak RSS (`VmHWM`), and repeats each operation. For
-example:
+peeled tags and `HEAD`), tests `git push --tags` (500 tags), measures wall
+time, CPU time and peak RSS (`VmHWM`), and repeats each permitted operation.
+The default atomic pair uses 4,096 and 4,097 commands. The non-atomic pair
+uses 16,384 and 16,385. Both pushes share the same names and object IDs
+up to the permitted count. The refused push adds one ref. A smaller
+`FGIT_MANY_REF_NON_ATOMIC_TWIN` runs a diagnostic with
+`non_atomic_pair.adjacent=false` in the summary. Only the full pair checks
+the last permitted command. The earlier 64-ref result below covers the
+smaller diagnostic.
 
 ```sh
 FG_BIN=/absolute/path/to/fg FGIT_ORACLE_ROOT=/absolute/path/to/git-oracle \

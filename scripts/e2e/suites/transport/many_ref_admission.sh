@@ -11,7 +11,7 @@
 #   - Stock `git push --tags` of 500 mixed tags
 #   - Exact oracle `git daemon` `ls-remote` parity (refs, peeled tags, HEAD)
 #   - Atomic over-bound refusal (4,097) paired with permitted twin (4,096)
-#   - Non-atomic over-bound refusal (16,385) paired with permitted twin
+#   - Non-atomic over-bound refusal (16,385) paired with permitted twin (16,384)
 #   - Wall time, CPU seconds, peak RSS (VmHWM KiB), and A/A repeat control
 #
 # Environment overrides (defaults cover the full p9b5 acceptance matrix):
@@ -23,7 +23,7 @@
 #   FGIT_MANY_REF_OPERATIONS=import,atomic,mirror,tags,atomic-bound,non-atomic-over-bound
 #   FGIT_MANY_REF_AA_REPEATS=1
 #   FGIT_MANY_REF_TAG_COUNT=500
-#   FGIT_MANY_REF_NON_ATOMIC_TWIN=64
+#   FGIT_MANY_REF_NON_ATOMIC_TWIN optionally selects a smaller diagnostic run
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
@@ -46,8 +46,8 @@ fge_context non_claim 'Drives one prebuilt fg binary per transport over loopback
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd P9B5-001 "FG_BIN names an executable prebuilt fg binary" \
-  bash -c 'test -n "$1" -a -x "$1"' _ "$FG_BIN"
-[ -x "$FG_BIN" ] || exit 1
+  test -f "$FG_BIN" -a -x "$FG_BIN"
+[[ -f "$FG_BIN" && -x "$FG_BIN" ]] || exit 1
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 fge_assert_eq P9B5-002 "$FGE_ORACLE_SHA256" "$(fge_digest_file "$GIT_ORACLE_BIN")" \
   "pinned Git 2.54.0 oracle binary digest matches verified manifest"
@@ -59,7 +59,7 @@ TRANSPORTS="${FGIT_MANY_REF_TRANSPORTS:-git,http,ssh}"
 OPERATIONS="${FGIT_MANY_REF_OPERATIONS:-import,atomic,mirror,tags,atomic-bound,non-atomic-over-bound}"
 AA_REPEATS="${FGIT_MANY_REF_AA_REPEATS:-1}"
 TAG_COUNT="${FGIT_MANY_REF_TAG_COUNT:-500}"
-NON_ATOMIC_TWIN="${FGIT_MANY_REF_NON_ATOMIC_TWIN:-64}"
+NON_ATOMIC_TWIN="${FGIT_MANY_REF_NON_ATOMIC_TWIN:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -79,6 +79,10 @@ fge_context formats "$FORMATS"
 fge_context transports "$TRANSPORTS"
 fge_context operations "$OPERATIONS"
 fge_context aa_repeats "$AA_REPEATS"
+pair_args=()
+if [[ -n "$NON_ATOMIC_TWIN" ]]; then
+  pair_args+=(--non-atomic-twin-count "$NON_ATOMIC_TWIN")
+fi
 
 WORK="$(fge_tempdir many-ref-admission)"
 SUMMARY="$WORK/summary.json"
@@ -99,7 +103,7 @@ fge_run_timeout 3600 many-ref-campaign env PYTHONDONTWRITEBYTECODE=1 python3 \
   --operations "$OPERATIONS" \
   --aa-repeats "$AA_REPEATS" \
   --tag-count "$TAG_COUNT" \
-  --non-atomic-twin-count "$NON_ATOMIC_TWIN" \
+  "${pair_args[@]}" \
   --git-bin "$PINNED/bin" \
   --git-exec-path "$PINNED/libexec/git-core" || true
 fge_assert_exit P9B5-004 0 "$FGE_LAST_EXIT" \
@@ -115,7 +119,7 @@ if not cases:
 for row in cases:
     cid = str(row["id"])
     ok = "true" if row.get("ok") else "false"
-    detail = str(row.get("detail") or f"op={row.get('operation')} refs={row.get('commands')} wall={row.get('elapsed_s', row.get('elapsed_seconds', ''))}")
+    detail = str(row.get("detail") or f"op={row.get('operation')} refs={row.get('commands')} wall={row.get('seconds', '')}")
     detail = detail.replace("\t", " ").replace("\n", " / ")[:240]
     print(f"{cid}\t{ok}\t{detail}")
 PY
