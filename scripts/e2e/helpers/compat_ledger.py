@@ -24,6 +24,7 @@ SUITES = (
     "transport/atp_transfer_e2e",
     "node/stock_http_receive",
     "transport/smart_http_smoke",
+    "transport/stock_transport_capabilities",
     "forge/webhook_delivery",
     "workflow/merge_queue_races",
     "node/first_clone",
@@ -35,6 +36,7 @@ SUITES = (
     "node/source_tree_archive",
     "transport/stock_push_verdicts",
     "forge/release_attachment_records",
+    "transport/capability_parity",
 )
 # The two multi-producer rows in the README share one run_all.sh receipt.
 RUNNER_SUITES = (
@@ -78,6 +80,9 @@ def start_producer(
             "stock_http_receive.sh": "950s",
             "stock_http_push_faults.sh": "2800s",
             "stock_push_verdicts.sh": "950s",
+            # The stock suite runs two successive 3600s client campaigns.
+            "stock_transport_capabilities.sh": "7300s",
+            "capability_parity.sh": "950s",
             "webhook_delivery.sh": "1250s",
             # The degradation suite has a 120s unit phase and a 600s live
             # phase. The ATP suite owns a 420s dual-format campaign.
@@ -142,7 +147,9 @@ def collect(repo: pathlib.Path, fg: pathlib.Path, work: pathlib.Path,
     work.mkdir(parents=True, exist_ok=False)
     original_digest = sha256_file(fg)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FGE_")}
-    env.update(FG_BIN=str(fg), FGE_RELEASE_PROFILE="single-node", FGE_QUIET="1")
+    # A developer's focused transport diagnostic cannot supply release coverage.
+    env.update(FG_BIN=str(fg), FGE_RELEASE_PROFILE="single-node", FGE_QUIET="1",
+               FGIT_STOCK_TRANSPORT_FOCUS="all")
     if oracle_root is not None:
         env["FGIT_ORACLE_ROOT"] = str(oracle_root)
     for selection in ("partial", "regressed", "withdrawn"):

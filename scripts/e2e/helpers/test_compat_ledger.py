@@ -192,6 +192,7 @@ class NativeCampaign(unittest.TestCase):
         self.check_binary_labels()
         self.check_real_rows()
         self.check_runner_receipt()
+        self.check_combined_receipts()
         self.check_producer_pins()
         self.check_matrix_and_output()
 
@@ -199,11 +200,15 @@ class NativeCampaign(unittest.TestCase):
         with open(self.fg, "rb") as binary:
             expected = hashlib.file_digest(binary, "sha256").hexdigest()
         logs = sorted(self.receipts.glob("*.ndjson"))
-        self.assertEqual(len(logs), 18)
+        self.assertEqual(len(logs), 20)
         for log in logs:
             with self.subTest(producer=log.name):
                 for event in log.read_bytes().splitlines():
-                    fields = json.loads(event)["fields"]
+                    record = json.loads(event)
+                    fields = record["fields"]
+                    if (log.name == "transport_stock_transport_capabilities.ndjson"
+                            and record["kind"] == "terminal"):
+                        self.assertEqual(fields["focus"], "all")
                     self.assertEqual(fields["fg_sha256"], expected)
                     for alias in ("fg_digest", "binary_sha256"):
                         if alias in fields:
@@ -212,9 +217,10 @@ class NativeCampaign(unittest.TestCase):
 
     def run_fg(self, operation, receipts, out, expected, *, profile="single-node",
                revision=None, registry=REGISTRY, reason=""):
+        inputs = receipts if isinstance(receipts, list) else [receipts]
         command = [self.fg, "compat-ledger", operation, "--profile", profile,
                    "--revision", revision or self.revision, "--registry", str(registry),
-                   "--receipts", str(receipts), "--out", str(out)]
+                   *(arg for path in inputs for arg in ("--receipts", str(path))), "--out", str(out)]
         result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
         print(json.dumps({"argv": command, "exit": result.returncode, "error": result.stderr.strip()}))
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -242,6 +248,7 @@ class NativeCampaign(unittest.TestCase):
         for row in tsv:
             self.assertEqual(rows[row["id"]]["status"], row["status"])
             rows[row["id"]]["transition"] = row["claim_transition"]
+            rows[row["id"]]["artifacts"] = row["artifacts"].split(";")
         return rows
 
     def check_real_rows(self):
@@ -269,7 +276,8 @@ class NativeCampaign(unittest.TestCase):
             self.assertIs(tags["blocking"], True)
             if label == "regressed":
                 self.assertIn("failing assertions", " ".join(tags["demotions"]))
-            for rid in ("GCM-003", "GCM-042", "GCM-048", "GCM-049", "GCM-050", "GCM-052", "GCM-053"):
+            for rid in ("GCM-001", "GCM-003", "GCM-042", "GCM-048", "GCM-049", "GCM-050",
+                        "GCM-052", "GCM-053"):
                 removed = label == "withdrawn" and rid == "GCM-052"
                 self.assertEqual(rows[rid]["status"], "missing" if removed else "present")
                 self.assertIs(rows[rid]["blocking"], removed)
@@ -281,7 +289,7 @@ class NativeCampaign(unittest.TestCase):
         subset = self.work / "incomplete"
         subset.mkdir()
         for name in ("node_stock_http_receive", "forge_issues_notifications", "smokes_source_review",
-                     "policy_degradation_matrix"):
+                     "policy_degradation_matrix", "transport_capability_parity"):
             shutil.copyfile(self.receipts / f"{name}.ndjson", subset / f"{name}.ndjson")
         out = self.work / "ledger-incomplete"
         for operation in ("generate", "verify"):
@@ -291,7 +299,7 @@ class NativeCampaign(unittest.TestCase):
         self.assertIs(incomplete["GCM-035"]["blocking"], True)
         self.assertEqual(incomplete["GCM-053"]["status"], "missing")
         self.assertIs(incomplete["GCM-053"]["blocking"], True)
-        for rid in ("GCM-003", "GCM-042", "GCM-049", "GCM-050"):
+        for rid in ("GCM-001", "GCM-003", "GCM-042", "GCM-049", "GCM-050"):
             self.assertEqual(incomplete[rid]["status"], "partial")
             self.assertIs(incomplete[rid]["blocking"], True)
 
@@ -308,11 +316,9 @@ class NativeCampaign(unittest.TestCase):
         promoted = {rid for rid, row in rows.items() if row["transition"] == "promoted"}
         self.assertEqual(promoted, {"GCM-049", "GCM-050"})
         pin = f"{receipt}@sha256:{hashlib.sha256(original).hexdigest()}"
-        with (out / "ledger.tsv").open(encoding="utf-8") as stream:
-            next(stream)
-            for row in csv.DictReader(stream, delimiter="\t"):
-                if row["id"] in promoted:
-                    self.assertEqual(set(row["artifacts"].split(";")), {pin})
+        # One pin per producer. Both producers in each pair used the same envelope.
+        for rid in promoted:
+            self.assertEqual(rows[rid]["artifacts"], [pin, pin])
 
         # Keep the live receipt and its child logs intact. Only the sibling
         # control's self-reference and the single tested field differ.
@@ -336,6 +342,32 @@ class NativeCampaign(unittest.TestCase):
                 self.run_fg(operation, sample, rejected, 2, reason=reason)
                 self.assertFalse(rejected.exists())
         self.assertEqual(receipt.read_bytes(), original)
+
+    def check_combined_receipts(self):
+        # Join one runner envelope and three independent transport logs.
+        # Each promoted row must name exactly its own original bytes.
+        runner = (self.work / "runner" / "receipt.ndjson").resolve(strict=True)
+        transport = [self.receipts / f"transport_{name}.ndjson" for name in
+                     ("smart_http_smoke", "capability_parity", "stock_transport_capabilities")]
+        inputs = [runner, *transport]
+        out = self.work / "ledger-combined"
+        self.run_fg("generate", inputs, out, 1)
+        self.run_fg("verify", inputs[::-1], out, 1)
+        rows = self.read_rows(out, self.revision, "single-node")
+        promoted = {rid for rid, row in rows.items() if row["transition"] == "promoted"}
+        self.assertEqual(promoted, {"GCM-001", "GCM-049", "GCM-050"})
+        for rid in promoted:
+            paths = transport if rid == "GCM-001" else [runner, runner]
+            pins = [f"{p}@sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in paths]
+            self.assertCountEqual(rows[rid]["artifacts"], pins)
+
+        self.run_fg("verify", inputs[:-1], out, 2, reason="projection_mismatch")
+        overlap = [*inputs, self.receipts / "forge_issues_notifications.ndjson"]
+        rejected = self.work / "overlap-out"
+        self.run_fg("generate", overlap, rejected, 2, reason="duplicate producer receipt")
+        self.assertFalse(rejected.exists())
+        self.run_fg("verify", overlap, out, 2, reason="duplicate producer receipt")
+        self.run_fg("verify", inputs, out, 1)
 
     def check_producer_pins(self):
         # Change one condition of a real passing producer. Other scripts are absent.

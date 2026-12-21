@@ -2294,6 +2294,35 @@ the partial, failed and withdrawn cases with an existing executable. It also
 checks that a stale revision, a wrong release profile and an optimistic edit to
 a generated file cannot turn a blocked release into an approved one.
 
+### What a transport receipt proves
+
+Suppose a client can list refs over HTTP but fails as soon as it requests
+objects. A successful advertisement alone would miss that failure. The
+Smart HTTP upload row (`GCM-001`) brings together three observations.
+
+| Producer | What to inspect |
+| --- | --- |
+| [Smart HTTP smoke](scripts/e2e/suites/transport/smart_http_smoke.sh) | Stock Git can clone, fetch and push over HTTP in both object formats. |
+| [Capability parity](scripts/e2e/suites/transport/capability_parity.sh) | The transports agree on their advertised capabilities. |
+| [Stock transport campaign](scripts/e2e/suites/transport/stock_transport_capabilities.sh) | Clients can act on those advertisements and complete a clone. |
+
+The stock suite can also isolate a single operation. For example,
+`FGIT_STOCK_TRANSPORT_FOCUS=absent-deletes` exercises deletion of a missing
+ref and can finish successfully before the clone checks run. The compatibility
+collector selects `all` explicitly, even when the calling shell has a diagnostic
+focus set. For a successful stock receipt the native reader checks the terminal
+focus, both client campaigns, the pinned client identity and the individual
+clone assertions for SHA-1 and SHA-256 over Git, HTTP and SSH. Editing the
+focus label on a diagnostic log leaves those assertions missing.
+
+To investigate a partial row, look up `GCM-001` in `ledger.tsv`. The
+`demotion_reasons` column identifies missing producers. The `artifacts`
+column binds the retained paths to their byte digests. You can supply the
+three logs in any order with repeated `--receipts` arguments. If a runner
+receipt already includes one of those suites, omit its standalone log.
+The reader rejects overlapping evidence so that input order can never
+select a more favorable attempt.
+
 ### Replaying a suite runner receipt
 
 The native reader also accepts the `receipt.ndjson` produced by
