@@ -399,6 +399,67 @@ covers retry semantics, size profiles and alternate object stores. This
 workflow reads an existing Git directory. A hosted migration archive also
 needs separate handling for its container, issues, reviews and attachments.
 
+### Compare two ways to pack the same history
+
+Imagine three branches that each prepend a record to the same large ledger.
+The file versions share almost all their bytes. A Git delta can copy that
+shared region from a base object and insert the new record. The catch is
+finding a good base when unrelated files separate the versions in pack order.
+
+`fg export`, `serve`, `serve-http` and `serve-ssh` accept
+`--delta-base-mode linear` (the default) or `--delta-base-mode arborescence`.
+To compare them, set `trial` to the directory printed by the import example
+above. Use a populated node with no concurrent writes. Each invocation selects
+its own snapshot, so a ref update between runs can change the input.
+
+```bash
+(
+  set -eu
+  : "${trial:?Set trial to the completed import directory}"
+  tenant=11111111111111111111111111111111
+  repo=22222222222222222222222222222222
+  out=$(mktemp -d)
+  echo "Packs in $out"
+  for mode in linear arborescence; do
+    env fg export "$trial/node" "$tenant" "$repo" "$out/$mode.pack" \
+      --pack-compression adaptive --delta-base-mode "$mode"
+  done
+  wc -c "$out/linear.pack" "$out/arborescence.pack"
+)
+```
+
+Both commands use adaptive compression. The **linear** planner looks back
+through a bounded window of earlier objects. The **arborescence** planner
+groups objects of the same type and samples fingerprints from sliding byte
+windows. An insertion shifts byte positions, but matching regions can still
+produce the same fingerprints. The planner uses shared fingerprints and
+nearby object sizes to shortlist possible bases, then constructs real Git
+delta programs for those pairs.
+
+Two similar versions might each choose the other as a base. Neither could
+then be decoded first. The [Chu–Liu/Edmonds solver](crates/fgit-pack/src/delta_arborescence.rs)
+represents storing an object in full as an edge from a synthetic root.
+It contracts cycles, chooses how to enter each one, and expands them to
+recover a minimum-cost tree. The writer emits bases before their dependents.
+It can promote a delta to a full object to respect the depth and fanout limits.
+
+The solver counts uncompressed object bodies and delta instructions. Pack
+headers, offsets, compression and promotions all affect the final byte count.
+Use the measured file sizes and export times to decide whether the extra
+search helps your history. Explicit `linear` restores the default policy.
+An oversized cluster also falls back to a linear search. The planner's
+[workspace limit](crates/fgit-pack/src/delta_arborescence.rs) covers selection
+scratch. Buffered object bodies and compression buffers contribute separately
+to process memory. A streamed large blob is written in full and starts a
+fresh search window for subsequent objects.
+
+The [transport benchmark](scripts/e2e/suites/transport/delta_arborescence_bench.sh)
+repeats each mode, compares the default export with explicit linear mode,
+and checks that pinned Git can reconstruct every source branch from either
+pack. Its HTTP clone also checks the branch tips and one ledger's exact bytes.
+Identical object IDs can travel in different packs. Byte-for-byte equality
+is expected across repeated exports with the same inputs and settings.
+
 ### Why a commit can spell the same tree two ways
 
 Suppose two commits differ by one letter in a `tree` header. One writes

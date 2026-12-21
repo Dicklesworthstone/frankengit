@@ -1300,3 +1300,34 @@ assertion when testing changes to delta selection after rewind.
     - All `7` remaining hardcoded `nightly-2026-08-31` script pins were parameterized from `rust-toolchain.toml` (`verify_selected_cargo_fixture_sources.py`, `compat_ledger.py` fail-closed, `doctor_evidence.py`, `policy_degradation_matrix.py`, `check_toolchain_bootstrap_links.sh`, `dsr_policy_hygiene.sh`, `dependency_and_workflow_policy.sh`), and `scripts/e2e/suites/adr/adr0010_reconciliation.sh` (extended to audit `scripts/` and return typed exit `3` when a candidate nightly is absent) passed `22/22` assertions across SHA-1 & SHA-256.
     - RCH fleet inventory (`rch workers capabilities --json`, `2026-12-19`): `14/15` workers (`vmi1156319`, `vmi1149989`, `hz4`, `hz3`, `ovh-b`, `vmi1152480`, `vmi1153651`, `vmi1264463`, `vmi1293453`, `vmi1227854`, `vmi1167313`, `hz2`, `ovh-a` Linux x86_64 + `wsurf` Windows) already have `nightly-2026-12-12` with `clippy` + `rustfmt`; only `hz1` lacks `nightly-2026-12-12` (capped at `nightly-2026-08-31`, `3.6 GB` free).
 - **Revisit condition:** Owner ruling / ADR-0010 Amendment 2 either (a) splitting dual-toolchain-compatible fallout (`E0502`, `redundant_clone`, `unnecessary_box_pin`, `large_futures`, `chunks_exact_to_as_chunks`, non-1.102-exclusive `const fn`) into a pre-bump commit while landing strictly Rust-1.102-stabilized `const fn` promotions (`BTreeMap`/`BTreeSet`/`VecDeque` `len`/`is_empty`) as an atomic rollback pair with the `rust-toolchain.toml` + `tooling-rust-bootstrap-links.md` + `CLM-007` bump, OR (b) authorizing temporary workspace-level `missing_const_for_fn = "allow"` across the pin-bump boundary; plus installing `nightly-2026-12-12` on `hz1` (or retiring `hz1`).
+
+### NEG-061 — The historical ledger pack reduction depends on the input bytes
+
+The original `frankengit-szl7` fixture encoded sequence numbers such as
+`00042`. JSON numbers forbid those leading zeros. Replacing them with spaces
+preserves the width of every record and the branch structure, but changes Git
+object IDs and the bytes available for compression. The large reduction in
+the original run did not carry over to valid JSONL.
+
+| Fixed-width sequence | Git format | Linear pack bytes | Arborescence pack bytes |
+| --- | --- | ---: | ---: |
+| Leading zeros (historical) | SHA-1 | 1,222,121 | 540,919 |
+| Leading spaces (JSONL) | SHA-1 | 544,925 | 541,372 |
+| Leading zeros (historical) | SHA-256 | 714,117 | 542,193 |
+| Leading spaces (JSONL) | SHA-256 | 545,633 | 542,116 |
+
+The [paired export and HTTP test](../scripts/e2e/suites/transport/delta_arborescence_bench.sh)
+at `f60ef019a3bd138918bee53b9fbbe715337c8921` produced these rows in run
+`20261221T073409Z-2-48261f6e`. The SHA-256 of `delta-arborescence-summary.ndjson`
+was `05ab2e50c4c64865232642c1dbd80e8a4724504cb1594a00178d1f6319e46f86`.
+The prebuilt `fg` had SHA-256
+`5993dcbede4c3f51cf5546653ba3424de8bbb5102ab028857f2e57734dd34a32`.
+Its exact source revision was unverified. These numbers describe only
+that executable and those inputs.
+
+Both repeated exports agreed within each mode, and the default matched
+linear. Pinned Git 2.54.0 verified the source tips for both packs and the
+HTTP clone. The size gate failed on both valid JSONL inputs. Keep the
+linear default and rerun both byte streams with a revision-bound executable
+before reconsidering it. The experiment does not isolate the effect of
+ordering from the effect of compression.
