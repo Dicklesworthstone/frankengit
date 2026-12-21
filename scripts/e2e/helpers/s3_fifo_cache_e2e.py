@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only live mixed-workload E2E driver for frankengit-qi3s
 (S3-FIFO vs LRU scan-pollution immunity, golden response isomorphism,
-strict byte ceiling, oversized bypass, auth refusal, ref-advance freshness,
+resident bytes at shutdown, oversized bypass, unknown credential refusal,
 and graceful drain in SHA-1 & SHA-256).
 
 Uses ONLY the pinned Git oracle (`GIT_ORACLE_BIN`), real prebuilt `fg`, and
@@ -17,7 +17,9 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import resource
+import select
 import signal
 import subprocess
 import sys
@@ -50,7 +52,8 @@ def percentile_us(samples_us: list[int], pct: int) -> int:
     if not samples_us:
         return 0
     s = sorted(samples_us)
-    idx = min(len(s) - 1, (len(s) - 1) * pct // 100)
+    # Nearest rank. With ten observations both tail percentiles are the maximum.
+    idx = max(0, (len(s) * pct + 99) // 100 - 1)
     return s[idx]
 
 
@@ -74,9 +77,11 @@ def build_tree(git_dir: pathlib.Path, fmt: str, entries: list[tuple[str, bytes, 
     return write_loose_object(git_dir, fmt, "tree", b"".join(parts))
 
 
-def build_commit(git_dir: pathlib.Path, fmt: str, tree_oid: bytes, msg: str) -> bytes:
+def build_commit(git_dir: pathlib.Path, fmt: str, tree_oid: bytes, msg: str, parent: bytes | None = None) -> bytes:
+    parent_line = f"parent {parent.hex()}\n" if parent is not None else ""
     body = (
         f"tree {tree_oid.hex()}\n"
+        f"{parent_line}"
         "author QI3S <qi3s@frankengit.invalid> 1760000000 +0000\n"
         "committer QI3S <qi3s@frankengit.invalid> 1760000000 +0000\n\n"
         f"{msg}\n"
@@ -129,6 +134,16 @@ def build_fixture_repo(git_dir: pathlib.Path, fmt: str) -> dict:
     main_commit_oid = build_commit(git_dir, fmt, main_tree_oid, f"qi3s cold scan 1 ({fmt})")
     (git_dir / "refs" / "heads" / "main").write_text(main_commit_oid.hex() + "\n", encoding="utf-8")
 
+    # Keep all timed branches unchanged. A separate descendant changes the
+    # bytes at an already warm path and introduces a previously absent file.
+    changed_payload = f"updated hot blob ({fmt})\n".encode("ascii")
+    changed_oid = write_loose_object(git_dir, fmt, "blob", changed_payload)
+    successor_entries = [("100644", hot_entries[0][1], changed_oid), *hot_entries[1:],
+                         ("100644", b"oversized.bin", oversized_oid)]
+    successor = build_commit(git_dir, fmt, build_tree(git_dir, fmt, successor_entries),
+                             "update warmed path", parent=hot_commit_oid)
+    (git_dir / "refs" / "heads" / "hot-next").write_text(successor.hex() + "\n", encoding="ascii")
+
     # Distinct second and third cold-scan branches so three interleaved cold clones
     # each sweep 900 unique one-hit cold objects (331 KiB > 256 KiB cache budget per scan).
     for branch_idx, (branch_name, prefix_tag, fill_byte) in enumerate(
@@ -158,22 +173,21 @@ def build_fixture_repo(git_dir: pathlib.Path, fmt: str) -> dict:
         "hot_paths": hot_paths,
         "oversized_sha256": hashlib.sha256(oversized_payload).hexdigest(),
         "hot_tip": hot_commit_oid.hex(),
-        "main_tip": main_commit_oid.hex(),
+        "next_tip": successor.hex(),
+        "changed_payload": changed_payload,
     }
 
 
-def write_credentials_v3(path: pathlib.Path, incarnation: str) -> None:
+def write_credentials_v3(path: pathlib.Path, incarnation: str, *, active: bool = True) -> None:
     token_hash = hashlib.sha256(TOKEN_RAW.encode("utf-8")).hexdigest()
-    content = (
-        f"frankengit-http-credentials-v3 {TENANT} {REPO} {incarnation}\n"
-        f"{token_hash} {PRINCIPAL} read all token\n"
-    )
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("ascii"))
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    content = f"frankengit-http-credentials-v3 {TENANT} {REPO} {incarnation}\n"
+    if active:
+        content += f"{token_hash} {PRINCIPAL} read all token\n"
+    staged = path.with_suffix(".next")
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        stream.write(content)
+    staged.replace(path)
 
 
 def post_source_blobs(
@@ -201,6 +215,7 @@ def post_source_blobs(
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Authorization": auth_header,
                 "Connection": "close",
+                "User-Agent": "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)",
             },
         )
         resp = conn.getresponse()
@@ -227,13 +242,12 @@ def tree_digest(root: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def run_pinned_git_clone(
+def clone_command(
     git_bin: str,
     url: str,
     dest: pathlib.Path,
     branch: str,
-    verify_fsck: bool = True,
-) -> tuple[str, int]:
+) -> tuple[list[str], dict[str, str]]:
     parsed = urllib.parse.urlparse(url)
     clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
     env = {
@@ -254,18 +268,23 @@ def run_pinned_git_clone(
     for k in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"):
         if os.environ.get(k):
             env[k] = os.environ[k]
+    return [
+        git_bin, "-c", "transfer.unpackLimit=1", "clone", "--quiet",
+        "--single-branch", "--branch", branch, clean_url, str(dest),
+    ], env
+
+
+def run_pinned_git_clone(
+    git_bin: str,
+    url: str,
+    dest: pathlib.Path,
+    branch: str,
+    verify_fsck: bool = True,
+) -> tuple[str, int]:
+    command, env = clone_command(git_bin, url, dest, branch)
     t0 = time.monotonic_ns()
     proc = subprocess.run(
-        [
-            git_bin,
-            "clone",
-            "--quiet",
-            "--single-branch",
-            "--branch",
-            branch,
-            clean_url,
-            str(dest),
-        ],
+        command,
         capture_output=True,
         text=True,
         env=env,
@@ -287,6 +306,40 @@ def run_pinned_git_clone(
         if fsck.returncode != 0:
             raise RuntimeError(f"pinned git fsck ({branch}) failed ({fsck.returncode}): {fsck.stderr}")
     return tree_digest(dest), dt_us
+
+
+def drain_receipt(proc: subprocess.Popen) -> dict | None:
+    """Read the terminal listener receipt only after the server exits."""
+    proc.wait(timeout=30)
+    receipts = [json.loads(line) for line in proc.stdout if line.strip()]
+    return receipts[0] if len(receipts) == 1 else None
+
+
+def clean_drain(trial: dict) -> bool:
+    receipt = trial.get("drain")
+    if trial.get("exit_code") != 0 or not isinstance(receipt, dict):
+        return False
+    counts = [receipt.get(k) for k in ("accepted", "completed_transports", "refused_transports")]
+    return (
+        receipt.get("type") == "smart_http_drained"
+        and all(type(n) is int and n >= 0 for n in counts)
+        and counts[0] > 0 and counts[0] == counts[1] + counts[2]
+    )
+
+
+def clean_signal(trial: dict) -> bool:
+    return (
+        clean_drain(trial) and trial.get("signal_observed") is True
+        and trial.get("clone_in_progress") is True
+        and trial.get("clone_exit") in (0, 128)
+    )
+
+
+def clone_pack_digest(dest: pathlib.Path) -> str:
+    packs = list((dest / ".git" / "objects" / "pack").glob("*.pack"))
+    if len(packs) != 1:
+        raise RuntimeError(f"{dest.name} expected one clone pack, found {len(packs)}")
+    return hashlib.sha256(packs[0].read_bytes()).hexdigest()
 
 
 def run_policy_trial(
@@ -339,7 +392,8 @@ def run_policy_trial(
         text=True,
     )
     try:
-        assert proc.stdout is not None
+        if not select.select([proc.stdout], [], [], 30)[0]:
+            raise RuntimeError("serve-http did not announce readiness within 30s")
         ready_line = proc.stdout.readline()
         if not ready_line:
             raise RuntimeError(f"fg serve-http exited before ready: {stderr_log.read_text(errors='replace')}")
@@ -356,7 +410,7 @@ def run_policy_trial(
         hot_api_latencies_us: list[int] = []
         hot_tree_digest = ""
 
-        # 1. Warm the 24 hot blobs in object_decode_cache (3 hot clones -> freq>=2 -> Main)
+        # 1. Warm the hot blobs in object_decode_cache with three clones.
         #    and capture golden API JSON digests via POST /api/v1/source/blobs.
         for w in range(3):
             td, _ = run_pinned_git_clone(
@@ -369,29 +423,80 @@ def run_policy_trial(
             body, _, _ = post_source_blobs(host, port, route, fmt, "refs/heads/hot", [p], auth_header)
             golden_api_digests[p] = hashlib.sha256(body).hexdigest()
 
-        # Verify revoked/unknown credential is refused (HTTP 401) even while cache is warm!
+        # An unknown credential and the previously valid principal after
+        # revocation must both receive a refusal while the same data is hot.
         _, _, auth_status = post_source_blobs(
             host, port, route, fmt, "refs/heads/hot", [hot_paths[0]], revoked_header, expect_status=401
         )
-        assert auth_status == 401
+        write_credentials_v3(creds_path, fixture["incarnation"], active=False)
+        try:
+            _, _, revoked_status = post_source_blobs(
+                host, port, route, fmt, "refs/heads/hot", [hot_paths[0]], auth_header, expect_status=401
+            )
+        finally:
+            write_credentials_v3(creds_path, fixture["incarnation"])
+        restored, _, _ = post_source_blobs(host, port, route, fmt, "refs/heads/hot", [hot_paths[0]], auth_header)
+        if hashlib.sha256(restored).hexdigest() != golden_api_digests[hot_paths[0]]:
+            raise RuntimeError("restored access returned a different hot response")
 
         if sigterm_drain:
-            # Launch cold full-repo clone and send SIGTERM mid-burst to verify graceful drain.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_cold = pool.submit(
-                    run_pinned_git_clone, git_bin, url, work_trial / "sigterm_cold", "main", False
-                )
-                time.sleep(0.05)
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=30)
+            # This is the last listener for the disposable fixture. Move the
+            # warmed branch with an exact predecessor, outside the timed runs.
+            old_tip = json.loads(restored)["commit"]
+            if old_tip != fixture["hot_tip"]:
+                raise RuntimeError(f"unexpected hot tip before update: {old_tip}")
+            moved = subprocess.run(
+                [fg_bin, "branch", "update", str(node_dir), TENANT, REPO, "--trusted-local",
+                 "--principal", PRINCIPAL, "--idempotency-key", f"qi3s-move-{fmt}",
+                 "--object-format", fmt, "--ref", "refs/heads/hot",
+                 "--expected-tip", old_tip, "--target", fixture["next_tip"]],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if moved.returncode:
+                raise RuntimeError(f"fixture branch update failed: {moved.stderr[-1000:]}")
+            changed, _, _ = post_source_blobs(
+                host, port, route, fmt, "refs/heads/hot", [hot_paths[0], "oversized.bin"], auth_header
+            )
+            new_doc = json.loads(changed)
+            added = base64.b64decode(new_doc["blobs"][1]["content_base64"], validate=True)
+            updated = base64.b64decode(new_doc["blobs"][0]["content_base64"], validate=True)
+            if (new_doc["commit"] != fixture["next_tip"] or updated != fixture["changed_payload"]
+                    or hashlib.sha256(added).hexdigest() != fixture["oversized_sha256"]):
+                raise RuntimeError("warm branch read missed the new commit or its new file")
+
+            dest = work_trial / "sigterm_cold"
+            command, env = clone_command(git_bin, url, dest, "main")
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
                 try:
-                    f_cold.result(timeout=15)
-                except Exception:
-                    # Mid-burst cancellation may abort the in-flight clone; clean server exit is what matters.
-                    pass
+                    deadline = time.monotonic() + 10
+                    while not (dest / ".git").is_dir() and client.poll() is None:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("cold clone did not start within 10s")
+                        time.sleep(0.002)
+                    body, _, _ = post_source_blobs(
+                        host, port, route, fmt, "refs/heads/hot", [hot_paths[0]], auth_header
+                    )
+                    if json.loads(body)["commit"] != fixture["next_tip"]:
+                        raise RuntimeError("warm response returned the old tip during the clone")
+                    in_progress = client.poll() is None
+                    proc.send_signal(signal.SIGTERM)
+                    receipt = drain_receipt(proc)
+                    _, client_error = client.communicate(timeout=15)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+                        client.communicate()
             return {
                 "policy": policy_flag,
                 "exit_code": proc.returncode,
+                "drain": receipt,
+                "signal_observed": "termination signal received" in stderr_log.read_text(errors="replace"),
+                "clone_in_progress": in_progress,
+                "clone_exit": client.returncode,
+                "clone_stderr_sha256": hashlib.sha256(client_error).hexdigest(),
+                "previous_tip": old_tip,
+                "observed_tip": new_doc["commit"],
+                "expected_tip": fixture["next_tip"],
             }
 
         # 2. Multi-round interleaved cold full-repo scans (each 900 unique cold
@@ -451,7 +556,7 @@ def run_policy_trial(
 
         # 5. Graceful drain via stop-file.
         stop_file.write_text("stop\n", encoding="utf-8")
-        proc.wait(timeout=30)
+        receipt = drain_receipt(proc)
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -460,6 +565,7 @@ def run_policy_trial(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        proc.stdout.close()
         stderr_fh.close()
 
     stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace")
@@ -478,13 +584,14 @@ def run_policy_trial(
     bytes_resident = int(cache_telemetry["bytes_resident"])
 
     return {
-        "policy": policy_flag,
+        "policy": cache_telemetry["policy"],
         "exit_code": proc.returncode,
+        "drain": receipt,
         "hits": hits,
         "misses": misses,
-        "ghost_hits": int(cache_telemetry.get("ghost_hits", 0)),
-        "promotions": int(cache_telemetry.get("promotions", 0)),
-        "oversize_bypasses": int(cache_telemetry.get("oversize_bypasses", 0)),
+        "ghost_hits": cache_telemetry["ghost_hits"],
+        "promotions": cache_telemetry["promotions"],
+        "oversize_bypasses": cache_telemetry["oversize_bypasses"],
         "hit_ppm": hit_ppm,
         "bytes_resident": bytes_resident,
         "max_cache_bytes": CACHE_BYTES,
@@ -493,6 +600,8 @@ def run_policy_trial(
         "p99_us": percentile_us(hot_fetch_latencies_us, 99),
         "api_p50_us": percentile_us(hot_api_latencies_us, 50),
         "api_p95_us": percentile_us(hot_api_latencies_us, 95),
+        "api_p99_us": percentile_us(hot_api_latencies_us, 99),
+        "api_raw_samples_us": hot_api_latencies_us,
         "sample_count": len(hot_fetch_latencies_us),
         "raw_samples_us": hot_fetch_latencies_us,
         "golden_api_sha256": hashlib.sha256(
@@ -502,57 +611,113 @@ def run_policy_trial(
         "hot_tree_sha256": hot_tree_digest,
         "clone_tree_sha256": clone_digests[0],
         "clone_tree_2_sha256": clone_digests[1],
-        "clone_tree_consistent": bool(clone_digests[0]) and bool(clone_digests[1]) and clone_digests[0] != clone_digests[1],
-        "revoked_auth_refused": True,
+        "clone_tree_3_sha256": clone_digests[2],
+        "clone_tree_consistent": len(set(clone_digests)) == 3,
+        "clone_pack_sha256": [clone_pack_digest(work_trial / f"clone_{i}") for i in (1, 2, 3)],
+        "revoked_auth_refused": auth_status == revoked_status == 401,
     }
 
 
+def valid_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def validate_benchmark_report(report: dict) -> list[str]:
-    """Validates S3-FIFO vs LRU report fail-closed; kills planted LRU-as-S3Fifo regressions."""
-    errors: list[str] = []
-    formats = report.get("formats", {})
+    """Check each run against its counters, raw samples and independent LRU control."""
+    errors = []
+    formats = report.get("formats")
+    if not isinstance(formats, dict) or not valid_digest(report.get("fg_sha256")):
+        return ["missing formats or executable digest"]
+    checksums = {
+        "golden_api_sha256": "API golden response",
+        "oversized_api_sha256": "oversized blob API",
+        "hot_tree_sha256": "hot branch Git tree",
+        "clone_tree_sha256": "first cold tree",
+        "clone_tree_2_sha256": "second cold tree",
+        "clone_tree_3_sha256": "third cold tree",
+    }
     for fmt in ("sha1", "sha256"):
-        if fmt not in formats:
+        group = formats.get(fmt)
+        if not isinstance(group, dict):
             errors.append(f"missing format coverage: {fmt}")
             continue
-        f = formats[fmt]
-        lru = f.get("lru_baseline", {})
-        s3 = f.get("s3_fifo_adaptive", {})
-        s3_aa = f.get("s3_fifo_adaptive_aa", {})
-        if not lru or not s3 or not s3_aa:
+        trials = ("lru_baseline", "s3_fifo_adaptive", "s3_fifo_adaptive_aa")
+        if not all(isinstance(group.get(k), dict) and group[k] for k in trials):
             errors.append(f"{fmt}: missing required trial(s)")
             continue
-        if s3.get("golden_api_sha256") != lru.get("golden_api_sha256"):
-            errors.append(f"{fmt}: API golden response checksum mismatch between S3-FIFO and LRU")
-        if s3.get("oversized_api_sha256") != lru.get("oversized_api_sha256"):
-            errors.append(f"{fmt}: oversized blob API checksum mismatch")
-        if s3.get("clone_tree_sha256") != lru.get("clone_tree_sha256"):
-            errors.append(f"{fmt}: cloned Git tree checksum mismatch between S3-FIFO and LRU")
-        if s3.get("hot_tree_sha256") != lru.get("hot_tree_sha256"):
-            errors.append(f"{fmt}: hot branch Git tree checksum mismatch between S3-FIFO and LRU")
-        if not s3.get("clone_tree_consistent") or not lru.get("clone_tree_consistent"):
-            errors.append(f"{fmt}: inconsistent clone tree digests")
-        for label, trial in (("lru", lru), ("s3", s3), ("s3_aa", s3_aa)):
-            if trial.get("bytes_resident", 0) > trial.get("max_cache_bytes", CACHE_BYTES):
-                errors.append(f"{fmt}/{label}: bytes_resident exceeded max_cache_bytes")
-            if trial.get("exit_code") != 0:
-                errors.append(f"{fmt}/{label}: server did not exit 0 cleanly")
-        # Non-vacuous scan-pollution immunity check!
-        if int(s3.get("hit_ppm", 0)) <= int(lru.get("hit_ppm", 0)):
-            errors.append(
-                f"{fmt}: planted-regression/scan-immunity failure: "
-                f"s3_fifo hit_ppm={s3.get('hit_ppm')} <= lru hit_ppm={lru.get('hit_ppm')}"
-            )
-        if not f.get("sigterm_drain_clean"):
+        lru = group["lru_baseline"]
+        for label in trials:
+            trial = group[label]
+            at = f"{fmt}/{label}"
+            expected = "lru-baseline" if label == "lru_baseline" else "s3-fifo-adaptive"
+            if trial.get("policy") != expected:
+                errors.append(f"{at}: wrong observed policy")
+            for key, name in checksums.items():
+                if not valid_digest(trial.get(key)) or trial[key] != lru.get(key):
+                    errors.append(f"{at}: {name} checksum mismatch")
+            packs = trial.get("clone_pack_sha256")
+            if (not isinstance(packs, list) or len(packs) != 3 or not all(map(valid_digest, packs))
+                    or packs != lru.get("clone_pack_sha256") or len(set(packs)) != 3):
+                errors.append(f"{at}: missing or inconsistent clone pack checksums")
+            if trial.get("clone_tree_consistent") is not True:
+                errors.append(f"{at}: inconsistent clone trees")
+            if not clean_drain(trial) or trial.get("revoked_auth_refused") is not True:
+                errors.append(f"{at}: missing drain or credential refusal")
+            resident = trial.get("bytes_resident")
+            if (type(resident) is not int or not 0 <= resident <= CACHE_BYTES
+                    or trial.get("max_cache_bytes") != CACHE_BYTES):
+                errors.append(f"{at}: bytes_resident exceeded the budget or missing byte accounting")
+            counts = [trial.get(k) for k in ("hits", "misses", "ghost_hits", "oversize_bypasses")]
+            if (not all(type(n) is int and n >= 0 for n in counts)
+                    or counts[0] + counts[1] == 0 or counts[3] == 0):
+                errors.append(f"{at}: missing cache activity or oversized bypass")
+            else:
+                ppm = counts[0] * 1_000_000 // (counts[0] + counts[1])
+                if trial.get("hit_ppm") != ppm:
+                    errors.append(f"{at}: hit rate disagrees with counters")
+                if label != "lru_baseline" and type(lru.get("hit_ppm")) is int and ppm <= lru["hit_ppm"]:
+                    errors.append(f"{at}: scan-immunity failure: {ppm} <= {lru['hit_ppm']}")
+            for prefix, size in (("", 10), ("api_", HOT_COUNT + 16)):
+                samples = trial.get(prefix + "raw_samples_us")
+                if (not isinstance(samples, list) or len(samples) != size
+                        or not all(type(us) is int and us > 0 for us in samples)
+                        or (not prefix and trial.get("sample_count") != size)):
+                    errors.append(f"{at}: invalid {prefix}sample coverage")
+                    continue
+                for pct in (50, 95, 99):
+                    key = f"{prefix}p{pct}_us"
+                    measured = percentile_us(samples, pct)
+                    if trial.get(key) != measured:
+                        errors.append(f"{at}: {key} disagrees with raw observations")
+                    if (pct >= 95 and label != "lru_baseline" and type(lru.get(key)) is int
+                            and measured >= lru[key]):
+                        errors.append(f"{at}: {key} {measured} did not improve on LRU {lru[key]}")
+        signal_trial = group.get("sigterm")
+        if (not isinstance(signal_trial, dict) or not clean_signal(signal_trial)
+                or group.get("sigterm_drain_clean") is not True):
             errors.append(f"{fmt}: SIGTERM graceful drain check failed")
+        else:
+            old, new = signal_trial.get("previous_tip"), signal_trial.get("observed_tip")
+            length = 40 if fmt == "sha1" else 64
+            if (old == new or signal_trial.get("expected_tip") != new
+                    or not all(isinstance(oid, str) and len(oid) == length
+                               and re.fullmatch("[0-9a-f]+", oid) for oid in (old, new))):
+                errors.append(f"{fmt}: branch movement missing or stale")
     return errors
 
 
 def main(argv: Sequence[str]) -> int:
+    if not __debug__:
+        raise RuntimeError("cache verification requires enabled Python assertions")
     if len(argv) < 4:
         sys.stderr.write("usage: s3_fifo_cache_e2e.py <fg-bin> <git-oracle-bin> <work-dir> [report-out]\n")
         return 2
     fg_bin = argv[1]
+    digest = hashlib.sha256()
+    with open(fg_bin, "rb") as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(chunk)
+    fg_digest = digest.hexdigest()
     git_bin = argv[2]
     work = pathlib.Path(argv[3])
     report_out = pathlib.Path(argv[4]) if len(argv) >= 5 else None
@@ -565,7 +730,7 @@ def main(argv: Sequence[str]) -> int:
         node_dir = fdir / "node"
         fixture = build_fixture_repo(src_dir, fmt)
 
-        assert subprocess.run([fg_bin, "init", str(node_dir), TENANT, REPO, fmt], check=False).returncode == 0
+        subprocess.run([fg_bin, "init", str(node_dir), TENANT, REPO, fmt], check=True, timeout=120)
         imp = subprocess.run(
             [fg_bin, "import", str(node_dir), TENANT, REPO, PRINCIPAL, f"seed-qi3s-{fmt}", str(src_dir), "--json"],
             capture_output=True,
@@ -575,6 +740,7 @@ def main(argv: Sequence[str]) -> int:
         if imp.returncode != 0:
             raise RuntimeError(f"fg import failed ({fmt}): {imp.stderr}")
         inc = str(json.loads(imp.stdout)["repository_incarnation_id"])
+        fixture["incarnation"] = inc
         creds = fdir / "creds.v3"
         write_credentials_v3(creds, inc)
 
@@ -588,13 +754,14 @@ def main(argv: Sequence[str]) -> int:
             "lru_baseline": lru_res,
             "s3_fifo_adaptive": s3_res,
             "s3_fifo_adaptive_aa": s3_aa,
-            "sigterm_drain_clean": sig_res["exit_code"] in (0, 143, -15),
+            "sigterm": sig_res,
+            "sigterm_drain_clean": clean_signal(sig_res),
         }
 
     peak_rss_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     report = {
         "schema": "frankengit.s3_fifo_cache_e2e.v1",
-        "fg_sha256": hashlib.sha256(pathlib.Path(fg_bin).read_bytes()).hexdigest(),
+        "fg_sha256": fg_digest,
         "peak_child_rss_kb": peak_rss_kb,
         "formats": formats_report,
     }
@@ -605,6 +772,8 @@ def main(argv: Sequence[str]) -> int:
     rendered = json.dumps(report, indent=2, sort_keys=True)
     if report_out is not None:
         report_out.write_text(rendered + "\n", encoding="utf-8")
+    for violation in violations:
+        print(violation, file=sys.stderr)
     sys.stdout.write(rendered + "\n")
     return 0 if not violations else 1
 

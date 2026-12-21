@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 # shellcheck source=scripts/e2e/oracle/suite.sh
 . "$REPOSITORY_ROOT/scripts/e2e/oracle/suite.sh"
-# shellcheck source=../../lib.sh
+# shellcheck source=scripts/e2e/lib.sh
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init benchmark-s3-fifo-cache-e2e
@@ -28,10 +28,7 @@ main() {
   fge_phase setup
   fge_step setup 'locating prebuilt fg binary, pinned git oracle, and private scratch root'
   local fg_bin="${FG_BIN:-${CARGO_TARGET_DIR}/debug/fg}"
-  if [[ ! -x "$fg_bin" ]]; then
-    fge_capture 'build-fg' cargo build --offline -p fgit-cli --bin fg
-    fg_bin="${CARGO_TARGET_DIR}/debug/fg"
-  fi
+  [[ -f "$fg_bin" && -x "$fg_bin" ]] || fge_die "FG_BIN must name a prebuilt executable fg"
   fge_assert_eq 'QI3S-SETUP-001' "1" "$([[ -x "$fg_bin" ]] && echo 1 || echo 0)" \
     'prebuilt fg binary is executable'
   fge_context fg_sha256 "$(fge_digest_file "$fg_bin")"
@@ -43,21 +40,29 @@ main() {
   local work
   work="$(fge_tempdir fg-qi3s)"
   chmod 700 "$work"
-  local report="$work/s3_fifo_report.json"
+  local report
+  report="$(fge_artifact_path evidence/s3_fifo_report.json)"
+  mkdir -p "$(dirname "$report")"
 
   fge_phase action
   fge_step selftest 'running planted-regression comparator unit tests'
-  local unit_rc=0
-  python3 -B -m unittest "$REPOSITORY_ROOT/scripts/e2e/helpers/test_s3_fifo_cache_e2e.py" >/dev/null 2>&1 || unit_rc=$?
-  fge_assert_eq 'QI3S-DRIVER-SELFTEST' "0" "$unit_rc" \
+  fge_capture selftest python3 -IB "$REPOSITORY_ROOT/scripts/e2e/helpers/test_s3_fifo_cache_e2e.py" || true
+  if [[ "$FGE_LAST_EXIT" -ne 0 ]]; then
+    cat "$FGE_LAST_STDERR_FILE" >&2
+  fi
+  fge_assert_eq 'QI3S-DRIVER-SELFTEST' "0" "$FGE_LAST_EXIT" \
     's3_fifo_cache_e2e planted-regression unit tests pass'
 
   fge_step execute 'running live fg serve-http mixed clone+browse A/B + A/A benchmark (SHA-1 & SHA-256)'
-  local drv_rc=0
-  python3 -B "$REPOSITORY_ROOT/scripts/e2e/helpers/s3_fifo_cache_e2e.py" \
-    "$fg_bin" "$git_bin" "$work" "$report" >/dev/null || drv_rc=$?
+  fge_capture benchmark python3 -IB "$REPOSITORY_ROOT/scripts/e2e/helpers/s3_fifo_cache_e2e.py" \
+    "$fg_bin" "$git_bin" "$work" "$report" || true
+  local drv_rc="$FGE_LAST_EXIT"
+  if [[ "$drv_rc" -ne 0 ]]; then
+    cat "$FGE_LAST_STDERR_FILE" >&2
+  fi
   fge_assert_eq 'QI3S-BENCH-EXIT' "0" "$drv_rc" \
     'live mixed-workload S3-FIFO vs LRU benchmark exited 0'
+  [[ -s "$report" ]] || fge_die "cache driver did not produce a report"
 
   fge_phase assert
   for fmt in sha1 sha256; do
@@ -93,13 +98,15 @@ PY
     fge_assert_eq "QI3S-${fmt^^}-SCAN-IMMUNITY" "1" "$beats_lru" \
       "S3-FIFO achieves strictly higher hit_ppm (${s3_ppm}) than LRU (${lru_ppm}) under scan pollution (${fmt})"
     fge_assert_eq "QI3S-${fmt^^}-BYTE-CAP" "1" "$cap_ok" \
-      "resident bytes stay <= max_cache_bytes across LRU and S3-FIFO (${fmt})"
+      "reported resident bytes at shutdown are within both cache budgets (${fmt})"
     fge_assert_eq "QI3S-${fmt^^}-SIGTERM-DRAIN" "1" "$sig_ok" \
       "mid-burst SIGTERM drains cleanly (${fmt})"
   done
 
   fge_phase teardown
-  fge_note summary 'verified live S3-FIFO vs LRU scan-pollution immunity, golden response & clone isomorphism, strict 256 KiB byte ceiling, 320 KiB oversized bypass, and graceful stop-file/SIGTERM drain across SHA-1 and SHA-256'
+  if [[ "$drv_rc" -eq 0 ]]; then
+    fge_note summary 'Compared all three cache trials and checked listener drain receipts for both formats. Resident bytes are sampled at shutdown.'
+  fi
 }
 
 main "$@"
