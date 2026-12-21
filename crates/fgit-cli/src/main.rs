@@ -11,6 +11,7 @@ mod bundle;
 mod checkpoint;
 mod commit_replay;
 mod compat_ledger;
+mod dedup;
 mod discussions;
 mod estimate_command;
 mod events;
@@ -326,6 +327,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             eprintln!("LFS custody portability requires the Unix artifact storage profile");
             return ExitCode::from(2);
         }
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "dedup")
+    {
+        return match dedup::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"dedup_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
     }
     if arguments
         .first()

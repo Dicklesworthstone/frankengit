@@ -72,7 +72,7 @@ fn open_for_advice(path: &Path) -> Option<File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
-pub(super) fn read(path: &Path, maximum: u64) -> Result<Vec<u8>, StoreRefusal> {
+pub(crate) fn read(path: &Path, maximum: u64) -> Result<Vec<u8>, StoreRefusal> {
     let (mut file, length) = open_regular(path)?;
     read_stream(&mut file, length, maximum)
 }
@@ -80,7 +80,7 @@ pub(super) fn read(path: &Path, maximum: u64) -> Result<Vec<u8>, StoreRefusal> {
 /// Bound the payload before reserving a buffer for a stored FGOB body. Read
 /// only the fixed prefix first; its envelope length is bounded independently.
 /// The exact-key owner still verifies the envelope, payload and native identity.
-pub(super) fn read_object(
+pub(crate) fn read_object(
     path: &Path,
     maximum_stored: u64,
     maximum_envelope: usize,
@@ -116,7 +116,7 @@ pub(super) fn read_object(
 /// Read only a stored FGOB file's envelope bytes, never its payload, and
 /// return them with the payload length the file holds. The caller decodes the
 /// envelope and checks it against the file; nothing here verifies a body.
-pub(super) fn read_envelope(
+pub(crate) fn read_envelope(
     path: &Path,
     maximum_stored: u64,
     maximum_envelope: usize,
@@ -127,7 +127,7 @@ pub(super) fn read_envelope(
 
 /// Retain the exact descriptor whose file length and envelope were checked,
 /// positioned at the first payload byte. No payload bytes are read here.
-pub(super) fn open_envelope(
+pub(crate) fn open_envelope(
     path: &Path,
     maximum_stored: u64,
     maximum_envelope: usize,

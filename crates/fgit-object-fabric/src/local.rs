@@ -10,7 +10,7 @@ mod batch;
 pub use batch::{StagedBatch, SyncedBatch};
 
 #[path = "local_bounded_read.rs"]
-mod bounded_read;
+pub(crate) mod bounded_read;
 
 #[path = "local_bounded_compare.rs"]
 mod bounded_compare;
@@ -173,6 +173,7 @@ pub struct LocalFilesystemConfig {
     max_stored_object_bytes: u64,
     envelope_limits: SegmentLimits,
     crash_point: Option<LocalCrashPoint>,
+    dedup_pool: Option<Arc<crate::dedup_pool::AttachedDedupPool>>,
 }
 
 impl LocalFilesystemConfig {
@@ -194,7 +195,19 @@ impl LocalFilesystemConfig {
             max_stored_object_bytes,
             envelope_limits,
             crash_point: None,
+            dedup_pool: None,
         }
+    }
+
+    /// Opts this local fabric into one verified cross-repository deduplication
+    /// pool backing (Plan §12.5). Defaults to `None` (`DedupPoolPolicy::Disabled`).
+    #[must_use]
+    pub fn with_dedup_pool(
+        mut self,
+        pool: Option<Arc<crate::dedup_pool::AttachedDedupPool>>,
+    ) -> Self {
+        self.dedup_pool = pool;
+        self
     }
 
     /// Installs one deterministic interruption point for a fault drill.
@@ -324,6 +337,7 @@ pub struct LocalFilesystemFabric {
     max_stored_object_bytes: u64,
     envelope_limits: SegmentLimits,
     crash_point: Option<LocalCrashPoint>,
+    dedup_pool: Option<Arc<crate::dedup_pool::AttachedDedupPool>>,
     staging_leases: Arc<staging::StageLeases>,
     compacted_cache: Arc<std::sync::RwLock<compacted::CompactedIndexCache>>,
     segments_cache: Arc<std::sync::RwLock<segments::BatchSegmentsCache>>,
@@ -352,6 +366,7 @@ impl LocalFilesystemFabric {
             max_stored_object_bytes: config.max_stored_object_bytes,
             envelope_limits: config.envelope_limits,
             crash_point: config.crash_point,
+            dedup_pool: config.dedup_pool,
             staging_leases: Arc::default(),
             compacted_cache: Arc::new(Self::new_compacted_cache()),
             segments_cache: Arc::new(Self::new_batch_segments_cache()),
@@ -408,6 +423,7 @@ impl LocalFilesystemFabric {
             max_stored_object_bytes: config.max_stored_object_bytes,
             envelope_limits: config.envelope_limits,
             crash_point: config.crash_point,
+            dedup_pool: config.dedup_pool,
             staging_leases: Arc::default(),
             compacted_cache: Arc::new(Self::new_compacted_cache()),
             segments_cache: Arc::new(Self::new_batch_segments_cache()),
@@ -509,6 +525,49 @@ impl LocalFilesystemFabric {
     #[must_use]
     pub fn object_file_path(&self, identity: GitOid) -> PathBuf {
         self.object_path(identity)
+    }
+
+    /// Returns the attached opt-in cross-repository dedup pool backing, if any.
+    #[must_use]
+    pub fn attached_dedup_pool(&self) -> Option<&Arc<crate::dedup_pool::AttachedDedupPool>> {
+        self.dedup_pool.as_ref()
+    }
+
+    /// Removes one repository-local loose object file ONLY after the caller has
+    /// verified a durable copy in an attached cross-repository dedup pool,
+    /// returning reclaimed physical bytes.
+    pub fn delete_migrated_loose_object(&self, identity: GitOid) -> Result<u64, StoreRefusal> {
+        let Some(pool) = &self.dedup_pool else {
+            return Err(StoreRefusal::DeletionRetained);
+        };
+        // Require a verified copy to exist in the attached pool before removing
+        // the repository-local loose duplicate.
+        let _ = pool.load_object_within(
+            identity,
+            None,
+            &self.namespace,
+            self.max_stored_object_bytes,
+            &self.envelope_limits,
+        )?;
+        let path = self.object_path(identity);
+        let parent = path.parent().ok_or(StoreRefusal::MalformedStoredObject)?;
+        if !self.managed_directory_exists(parent, StorageOperation::RemoveBody)? {
+            return Ok(0);
+        }
+        let len = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => meta.len(),
+            Ok(_) => return Err(StoreRefusal::MalformedStoredObject),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(storage_error(StorageOperation::RemoveBody, err)),
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                sync_directory(parent)?;
+                Ok(len)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(storage_error(StorageOperation::RemoveBody, err)),
+        }
     }
 
     /// Lists untrusted physical object filenames currently present on disk for
@@ -1033,11 +1092,27 @@ impl LocalFilesystemFabric {
         }
         match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
             Ok(object) => Ok(object),
-            Err(StoreRefusal::ObjectAbsent) => self.load_batch_segment_object_within(
+            Err(StoreRefusal::ObjectAbsent) => match self.load_batch_segment_object_within(
                 identity,
                 maximum_payload,
                 fail_closed_on_corrupt_batch_miss,
-            ),
+            ) {
+                Ok(object) => Ok(object),
+                Err(StoreRefusal::ObjectAbsent) => {
+                    if let Some(pool) = &self.dedup_pool {
+                        pool.load_object_within(
+                            identity,
+                            maximum_payload,
+                            &self.namespace,
+                            self.max_stored_object_bytes,
+                            &self.envelope_limits,
+                        )
+                    } else {
+                        Err(StoreRefusal::ObjectAbsent)
+                    }
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         }
     }
@@ -1140,7 +1215,12 @@ impl LocalFilesystemFabric {
         {
             return Some(stamp);
         }
-        BackingFileStamp::from_path(self.object_path(identity))
+        if let Some(stamp) = BackingFileStamp::from_path(self.object_path(identity)) {
+            return Some(stamp);
+        }
+        self.dedup_pool
+            .as_ref()
+            .and_then(|pool| pool.backing_file_stamp(identity))
     }
 
     /// Read one stored object's kind and exact payload length from its
@@ -1226,9 +1306,24 @@ impl LocalFilesystemFabric {
         }
         match self.read_loose_header_bounded(identity, maximum_payload_bytes) {
             Ok(header) => Ok(header),
-            Err(StoreRefusal::ObjectAbsent) => {
-                self.read_batch_segment_header_bounded(identity, maximum_payload_bytes)
-            }
+            Err(StoreRefusal::ObjectAbsent) => match self
+                .read_batch_segment_header_bounded(identity, maximum_payload_bytes)
+            {
+                Ok(header) => Ok(header),
+                Err(StoreRefusal::ObjectAbsent) => {
+                    if let Some(pool) = &self.dedup_pool {
+                        pool.read_header_bounded(
+                            identity,
+                            maximum_payload_bytes,
+                            self.max_stored_object_bytes,
+                            &self.envelope_limits,
+                        )
+                    } else {
+                        Err(StoreRefusal::ObjectAbsent)
+                    }
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         }
     }
@@ -2006,7 +2101,7 @@ impl PhysicalObjectPageStream {
     }
 }
 
-fn sync_directory(directory: &Path) -> Result<(), StoreRefusal> {
+pub(crate) fn sync_directory(directory: &Path) -> Result<(), StoreRefusal> {
     File::open(directory)
         .and_then(|file| file.sync_all())
         .map_err(|error| storage_error(StorageOperation::SyncDirectory, error))
@@ -2087,7 +2182,7 @@ fn purge_managed_dir_contents_depth(
     Ok((files_removed, bytes_reclaimed))
 }
 
-fn hex(source: &[u8]) -> String {
+pub(crate) fn hex(source: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(source.len().saturating_mul(2));
     for byte in source {

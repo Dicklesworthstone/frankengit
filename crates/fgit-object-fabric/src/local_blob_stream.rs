@@ -346,14 +346,29 @@ impl LocalFilesystemFabric {
                 expected_kind,
             ) {
                 Ok((file, envelope, stored)) => (file, envelope, stored, false),
-                Err(StoreRefusal::ObjectAbsent) => {
-                    let (file, envelope, stored) = self.open_batch_segment_payload_slice(
-                        identity,
-                        maximum_payload_bytes,
-                        expected_kind,
-                    )?;
-                    (file, envelope, stored, true)
-                }
+                Err(StoreRefusal::ObjectAbsent) => match self.open_batch_segment_payload_slice(
+                    identity,
+                    maximum_payload_bytes,
+                    expected_kind,
+                ) {
+                    Ok((file, envelope, stored)) => (file, envelope, stored, true),
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        if let Some(pool) = &self.dedup_pool {
+                            let (file, envelope, stored) = pool.open_native_stream_parts(
+                                identity,
+                                maximum_payload_bytes,
+                                expected_kind,
+                                &self.namespace,
+                                self.max_stored_object_bytes,
+                                &self.envelope_limits,
+                            )?;
+                            (file, envelope, stored, false)
+                        } else {
+                            return Err(StoreRefusal::ObjectAbsent);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                },
                 Err(error) => return Err(error),
             },
         };

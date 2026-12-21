@@ -12,6 +12,7 @@
 //! `RepositoryAuthorityHead` immediately before touching fabric placements.
 
 pub mod compaction;
+pub mod dedup_pool;
 pub mod derived_index_store;
 pub mod gc;
 mod local_io;
@@ -35,6 +36,10 @@ pub use compaction::{
     COMPACTION_TIER1_MAX_PAYLOAD_BYTES, COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint,
     CompactionPublicationStatus, NodeCompactionOptions, NodeCompactionReport,
     compaction_toolchain_identity,
+};
+pub use dedup_pool::{
+    NodeDedupAttachReport, NodeDedupGcMemberSpec, NodeDedupSyncReport, inspect_dedup_pool_status,
+    run_dedup_pool_gc, verify_dedup_pool,
 };
 pub use derived_index_store::{
     ActiveIndexPins, DerivedIndexStore, IndexGenerationPin, is_derived_index_payload_key,
@@ -60,6 +65,7 @@ pub enum StorageMaintenanceRefusal {
         current: RepositoryAuthorityHeadId,
     },
     Fabric(Box<StoreRefusal>),
+    DedupPool(fgit_object_fabric::DedupPoolRefusal),
     Segment(FabricError),
     Gc(GcRefusal),
     StagingGc(fgit_object_fabric::local::StagingSweepRefusal),
@@ -88,6 +94,7 @@ impl std::fmt::Display for StorageMaintenanceRefusal {
                 "stale authority basis: expected {expected}, current {current}"
             ),
             Self::Fabric(err) => write!(f, "object fabric refusal: {err}"),
+            Self::DedupPool(err) => write!(f, "dedup pool refusal: {err}"),
             Self::Segment(err) => write!(f, "microsegment error: {err:?}"),
             Self::Gc(err) => write!(f, "GC refusal: {err}"),
             Self::StagingGc(err) => write!(f, "staging reclamation refusal: {err:?}"),
@@ -113,6 +120,12 @@ impl std::error::Error for StorageMaintenanceRefusal {}
 impl From<StoreRefusal> for StorageMaintenanceRefusal {
     fn from(value: StoreRefusal) -> Self {
         Self::Fabric(Box::new(value))
+    }
+}
+
+impl From<fgit_object_fabric::DedupPoolRefusal> for StorageMaintenanceRefusal {
+    fn from(value: fgit_object_fabric::DedupPoolRefusal) -> Self {
+        Self::DedupPool(value)
     }
 }
 

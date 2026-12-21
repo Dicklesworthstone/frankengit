@@ -212,6 +212,52 @@ impl LocalFilesystemFabric {
         self.root.join("segments").join(hex(&self.namespace))
     }
 
+    /// Removes one repository-local batch `.seg` file ONLY after every object
+    /// listed inside it is verified durable in an attached cross-repository
+    /// dedup pool, evicting stale cache entries and returning reclaimed bytes.
+    pub fn delete_migrated_batch_segment(
+        &self,
+        segment_path: &Path,
+        contained_oids: &[GitOid],
+    ) -> Result<u64, StoreRefusal> {
+        let Some(pool) = &self.dedup_pool else {
+            return Err(StoreRefusal::DeletionRetained);
+        };
+        let seg_dir = self.batch_segments_dir();
+        if segment_path.parent() != Some(seg_dir.as_path())
+            || !self.managed_directory_exists(&seg_dir, StorageOperation::RemoveBody)?
+        {
+            return Err(StoreRefusal::MalformedStoredObject);
+        }
+        for &oid in contained_oids {
+            let _ = pool.load_object_within(
+                oid,
+                None,
+                &self.namespace,
+                self.max_stored_object_bytes,
+                &self.envelope_limits,
+            )?;
+        }
+        let len = match fs::symlink_metadata(segment_path) {
+            Ok(meta) if meta.file_type().is_file() => meta.len(),
+            Ok(_) => return Err(StoreRefusal::MalformedStoredObject),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(storage_error(StorageOperation::RemoveBody, err)),
+        };
+        match fs::remove_file(segment_path) {
+            Ok(()) => {
+                self.evict_batch_segment_path(segment_path);
+                sync_directory(&seg_dir)?;
+                Ok(len)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.evict_batch_segment_path(segment_path);
+                Ok(0)
+            }
+            Err(err) => Err(storage_error(StorageOperation::RemoveBody, err)),
+        }
+    }
+
     /// Stages up to `4,096` identity-sorted objects (`<= 12 MiB` raw payloads,
     /// each `<= 4 MiB`) into ONE deterministic `Microsegment` file in `staging/`,
     /// calls `sync_all()` ONCE, and closes the descriptor without linking any

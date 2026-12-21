@@ -6241,6 +6241,8 @@ pub enum NodeRefusal {
     },
     /// The local immutable object fabric refused the requested operation.
     Fabric(Box<StoreRefusal>),
+    /// Opt-in cross-repository dedup pool verification or attachment refused.
+    DedupPool(Box<fgit_object_fabric::DedupPoolRefusal>),
     /// Object bytes exceeded this node's configured storage bound.
     ObjectTooLarge { offered: u64, maximum: u64 },
     /// A platform-sized object length could not be represented canonically.
@@ -6312,6 +6314,7 @@ impl Display for NodeRefusal {
                 "non-initializing node open failed ({opening}) and explicit cleanup failed ({cleanup})"
             ),
             Self::Fabric(error) => Display::fmt(error, formatter),
+            Self::DedupPool(error) => Display::fmt(error, formatter),
             Self::ObjectTooLarge { offered, maximum } => {
                 write!(
                     formatter,
@@ -6356,6 +6359,7 @@ impl Error for NodeRefusal {
             Self::AuthorityInitializationCleanup { initialization, .. } => Some(initialization),
             Self::ExistingOpenCleanup { opening, .. } => Some(opening),
             Self::Fabric(error) => Some(error.as_ref()),
+            Self::DedupPool(error) => Some(error.as_ref()),
             Self::Resource(error) => Some(error.as_ref()),
             Self::WorkspaceShutdownBlocked(blocked) => Some(blocked.cause()),
             Self::AuthorityShutdownBlocked(blocked) => Some(blocked.cause()),
@@ -11366,7 +11370,7 @@ impl OneNode {
                     };
                 }
             };
-            if let Err(rebind) = node.rebind_object_fabric(stored) {
+            if let Err(rebind) = node.rebind_object_fabric(stored, node.object_format) {
                 return match node.shutdown() {
                     Ok(()) => Err(rebind),
                     Err(cleanup) => Err(NodeRefusal::AuthorityInitializationCleanup {
@@ -11647,7 +11651,9 @@ impl OneNode {
         });
         match opened {
             Ok((object_format, repository_incarnation_id)) => {
-                if let Err(rebind) = node.rebind_object_fabric(repository_incarnation_id) {
+                if let Err(rebind) =
+                    node.rebind_object_fabric(repository_incarnation_id, object_format)
+                {
                     return Err(close_after_existing_open_failure(node, rebind));
                 }
                 node.object_format = object_format;
@@ -15811,19 +15817,47 @@ impl OneNode {
     fn rebind_object_fabric(
         &mut self,
         repository_incarnation_id: RepositoryIncarnationId,
+        object_format: GitHashAlgorithm,
     ) -> Result<(), NodeRefusal> {
         let namespace = object_namespace(self.repository_id, repository_incarnation_id);
-        if self.namespace == namespace {
+        let attached_pool = load_verified_dedup_pool(
+            &self.storage_root,
+            self.tenant_id,
+            self.repository_id,
+            repository_incarnation_id,
+            object_format,
+        )?;
+        if self.namespace == namespace && attached_pool.is_none() && self.fabric.attached_dedup_pool().is_none() {
             return Ok(());
         }
-        let fabric = open_local_fabric(
+        let fabric = open_local_fabric_with_pool(
             self.storage_root.clone(),
             namespace.clone(),
             self.service_config.fabric_stored_object_limit(),
             self.segment_limits.clone(),
+            attached_pool,
         )?;
         self.fabric.rebind_unopened(fabric, &namespace);
         self.namespace = namespace;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_dedup_pool_binding(&mut self) -> Result<(), NodeRefusal> {
+        let attached_pool = load_verified_dedup_pool(
+            &self.storage_root,
+            self.tenant_id,
+            self.repository_id,
+            self.repository_incarnation_id,
+            self.object_format,
+        )?;
+        let fabric = open_local_fabric_with_pool(
+            self.storage_root.clone(),
+            self.namespace.clone(),
+            self.service_config.fabric_stored_object_limit(),
+            self.segment_limits.clone(),
+            attached_pool,
+        )?;
+        self.fabric.rebind_unopened(fabric, &self.namespace.clone());
         Ok(())
     }
 
@@ -16162,19 +16196,57 @@ fn open_local_fabric(
     max_object_bytes: u64,
     segment_limits: SegmentLimits,
 ) -> Result<LocalFilesystemFabric, NodeRefusal> {
+    open_local_fabric_with_pool(storage_root, namespace, max_object_bytes, segment_limits, None)
+}
+
+fn open_local_fabric_with_pool(
+    storage_root: PathBuf,
+    namespace: Vec<u8>,
+    max_object_bytes: u64,
+    segment_limits: SegmentLimits,
+    dedup_pool: Option<Arc<fgit_object_fabric::AttachedDedupPool>>,
+) -> Result<LocalFilesystemFabric, NodeRefusal> {
     let failure_domain =
         fgit_resource::OpaqueHandle::new(b"node-local-filesystem").map_err(NodeRefusal::from)?;
     let encryption_dependency =
         fgit_resource::OpaqueHandle::new(b"node-local-key").map_err(NodeRefusal::from)?;
-    LocalFilesystemFabric::open(LocalFilesystemConfig::new(
-        storage_root,
-        namespace,
-        failure_domain,
-        encryption_dependency,
-        max_object_bytes,
-        segment_limits,
-    ))
+    LocalFilesystemFabric::open(
+        LocalFilesystemConfig::new(
+            storage_root,
+            namespace,
+            failure_domain,
+            encryption_dependency,
+            max_object_bytes,
+            segment_limits,
+        )
+        .with_dedup_pool(dedup_pool),
+    )
     .map_err(NodeRefusal::from)
+}
+
+fn load_verified_dedup_pool(
+    storage_root: &Path,
+    tenant_id: TenantId,
+    repository_id: RepositoryId,
+    repository_incarnation_id: RepositoryIncarnationId,
+    object_format: GitHashAlgorithm,
+) -> Result<Option<Arc<fgit_object_fabric::AttachedDedupPool>>, NodeRefusal> {
+    let Some(binding) = fgit_object_fabric::DedupPoolBinding::load_if_present(storage_root)
+        .map_err(|err| NodeRefusal::DedupPool(Box::new(err)))?
+    else {
+        return Ok(None);
+    };
+    binding
+        .verify_against_repository(
+            tenant_id,
+            repository_id,
+            repository_incarnation_id,
+            object_format,
+        )
+        .map_err(|err| NodeRefusal::DedupPool(Box::new(err)))?;
+    let attached = fgit_object_fabric::AttachedDedupPool::open_from_binding(&binding)
+        .map_err(|err| NodeRefusal::DedupPool(Box::new(err)))?;
+    Ok(Some(Arc::new(attached)))
 }
 
 fn object_namespace(

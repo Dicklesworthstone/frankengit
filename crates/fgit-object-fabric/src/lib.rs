@@ -22,6 +22,7 @@ use fgit_types::{
 };
 
 pub mod artifact;
+pub mod dedup_pool;
 pub mod fabric;
 pub mod local;
 pub mod package;
@@ -32,6 +33,13 @@ pub mod retention;
 pub use artifact::{
     ArtifactEntry, ArtifactIdentity, ArtifactManifest, ArtifactPayloadKind, ArtifactRefusal,
     MediaType, RetentionProfile,
+};
+pub use dedup_pool::{
+    AttachedDedupPool, AuthenticatedMemberRetentionRoot, CrossRepoDedupPool,
+    DedupPoolAccountingSnapshot, DedupPoolBinding, DedupPoolGcReport, DedupPoolPolicy,
+    DedupPoolRefusal, DedupPoolVerifyReport, EncryptionDomainId, PoolId, PoolMemberKey,
+    PoolMemberRecord, QuarantinedAdmissionReceipt, REPOSITORY_BINDING_FILENAME,
+    derive_pool_namespace,
 };
 pub use package::{
     ExpectedNamespaceBasis, NamespacePublicationEvent, PackageNamespace, PackageRefusal,
