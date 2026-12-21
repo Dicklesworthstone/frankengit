@@ -3,9 +3,11 @@
 //! Management records queue intent; guarded landing moves an existing candidate
 //! through ordinary protected merge admission and one atomic queue/PR decision.
 
+mod autonomous;
 mod candidate;
 mod preparation;
 mod refresh;
+pub use autonomous::{AutonomousLandingNodeError, AutonomousLandingRequest};
 pub use preparation::{PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle};
 
 use super::issues::snapshots;

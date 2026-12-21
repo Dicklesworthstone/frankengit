@@ -31,6 +31,7 @@ suites-agent-agent_adversarial	frankengit-fg030c-agent-adversarial-diw	g4	script
 suites-agent-agent_delegation	frankengit-fg074-agent-delegation-128n	single-node	scripts/e2e/suites/agent/agent_delegation.sh	linux	optional	mechanism	pass
 suites-agent-agent_principals	frankengit-root-doctrine-x2mv.4.34	single-node	scripts/e2e/suites/agent/agent_principals.sh	linux	optional	mechanism	pass
 suites-agent-agent_proof_bridge_campaign	frankengit-verify-agent-proof-bridge-campaign-k8eq	single-node	scripts/e2e/suites/agent/agent_proof_bridge_campaign.sh	linux	optional	security	pass
+suites-agent-autonomous_merge	frankengit-ckw6	single-node	scripts/e2e/suites/agent/autonomous_merge.sh	linux	optional	security	pass
 suites-agent-effect_broker_ledger	frankengit-fg073-effect-broker-ledger-7kh3	g4	scripts/e2e/suites/agent/effect_broker_ledger.sh	any	required	security	pass
 suites-agent-execution_orchestrator	frankengit-audit-agent-execution-p7sa	single-node	scripts/e2e/suites/agent/execution_orchestrator.sh	linux	optional	mechanism	pass
 suites-agent-independent_verifier_ecc	frankengit-harden-agent-ecc-verifier-graph007-ig0k	single-node	scripts/e2e/suites/agent/independent_verifier_ecc.sh	linux	optional	security	pass

@@ -85,6 +85,7 @@ pub use coherence::{
     check_repository_sheaf_coherence_at_storage,
 };
 pub mod degradation_runtime;
+pub mod escrow_sync;
 pub use degradation_runtime::{
     AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
     DegradationMatrix, DegradationPolicy, DegradationPolicyEvaluator, DeploymentProfile,
@@ -267,8 +268,9 @@ pub use treefs_workspace::{
     PreparedPullRequestRebaseBundle, PreparedRebaseBundle, RebasePreparationRefusal,
 };
 pub use treefs_workspace::{
-    PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle,
-    QueuePrefixEntry, QueueRead, QueueReadRefusal,
+    AutonomousLandingNodeError, AutonomousLandingRequest, PreparedQueueHeadBundle,
+    PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle, QueuePrefixEntry, QueueRead,
+    QueueReadRefusal,
 };
 pub use treefs_workspace::{
     PullRequestCheckEvidence, PullRequestChecksPage, PullRequestChecksReadRefusal,
@@ -16301,9 +16303,7 @@ mod tests {
     mod agent_revocation_genesis;
     pub mod authority_read_fault;
     mod canonical_genesis;
-    mod adaptive_combiner;
-pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
-mod capsule_history;
+    mod capsule_history;
     mod closure_selection;
     mod evidence_staging;
     mod fabric_read_budget;

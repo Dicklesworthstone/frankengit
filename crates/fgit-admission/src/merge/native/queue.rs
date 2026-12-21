@@ -32,6 +32,11 @@ pub(super) use landing::validate_landing_at;
 pub use landing::{
     QueueLandingCommand, ValidatedQueueLanding, admit_landing_async, landing_proposal,
 };
+mod autonomous;
+pub use autonomous::{
+    AutonomousLandingEvidence, AutonomousLiveBasis, AutonomousQueueLandingCommand,
+    AutonomousQueueLandingError, AutonomousQueueLandingOutcome, admit_autonomous_landing_async,
+};
 mod candidate;
 pub use candidate::{
     QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
