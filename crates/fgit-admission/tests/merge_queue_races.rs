@@ -633,25 +633,40 @@ impl NativeMergeProjection<RaceModel> for QueueRaceProjection {
         _: &'a AuthenticatedHead,
         intent: &'a NativeMergeIntent,
     ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a {
-        let merge = intent.merge().expect("valid native merge intent");
-        let res = if merge.merge_commit == merge.source_tip
-            && merge.base_tip == merge.target_tip_before
-        {
-            validate_fast_forward_objects(
-                self.objects.as_ref(),
-                merge,
-                MergeObjectLimits::default(),
-                &mut || true,
-            )
-        } else {
-            validate_merge_objects(
-                self.objects.as_ref(),
-                merge,
-                MergeObjectLimits::default(),
-                &mut || true,
-            )
-        };
-        std::future::ready(res)
+        std::future::ready(validate_merge_objects(
+            self.objects.as_ref(),
+            intent.merge().expect("valid native merge intent"),
+            MergeObjectLimits::default(),
+            &mut || true,
+        ))
+    }
+
+    fn validate_fast_forward_async<'a>(
+        &'a self,
+        _: &'a RaceModel,
+        (): &'a (),
+        _: &'a PublicationBasis,
+        _: &'a AuthenticatedHead,
+        intent: &'a NativeMergeIntent,
+    ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a {
+        // The object bag also holds staged candidates. A fast-forward may
+        // reach only the objects selected before those candidates were built.
+        let result = validate_fast_forward_objects(
+            self.objects.as_ref(),
+            intent.merge().expect("valid fast-forward intent"),
+            MergeObjectLimits::default(),
+            &mut || true,
+        )
+        .and_then(|closure| {
+            if closure.objects.is_subset(&self.selected_objects) {
+                Ok(closure)
+            } else {
+                Err(ProjectionFailure::Refuse(
+                    RefusalCode::ObjectClosureIncomplete,
+                ))
+            }
+        });
+        std::future::ready(result)
     }
 }
 
@@ -1064,7 +1079,11 @@ fn target_branch_movement_invalidates_queued_candidates_zero_stale_lands() {
                 &proj7,
             ))
             .expect("pr7 fast-forward land succeeds");
-            assert!(is_committed(&out7));
+            assert!(
+                is_committed(&out7),
+                "fresh PR 7 must move main before the competing CAS, got {:?}",
+                out7.outcome
+            );
         });
 
         // PR #9 attempts to land candidate built on T0 while PR #7 races ahead and moves main -> T1.
@@ -1305,17 +1324,43 @@ fn policy_snapshot_movement_invalidates_queued_candidates_zero_stale_lands() {
         let proj_fresh = fix.projection(&ctx_fresh);
         let mut fresh_cmd = stale_epoch_cmd;
         fresh_cmd.expected_policy_epoch = PolicyEpoch::try_new(2).expect("epoch 2");
-        assert!(is_committed(
-            &poll_ready(admit_landing_async(
-                fix.store.as_ref(),
-                &(),
-                &ctx_fresh,
-                &fresh_cmd,
-                AdmissionLimits::default(),
-                &proj_fresh,
-            ))
-            .expect("fresh policy epoch landing succeeds")
-        ));
+        // The object is still readable in the bag. Removing it from the
+        // admitted set must prevent even an otherwise current landing.
+        let ctx_missing = fix.context("land-pr7-unselected");
+        let mut missing = fix.projection(&ctx_missing);
+        assert!(missing.selected_objects.remove(&fix.pr7_ff_tip));
+        let denied = poll_ready(admit_landing_async(
+            fix.store.as_ref(),
+            &(),
+            &ctx_missing,
+            &fresh_cmd,
+            AdmissionLimits::default(),
+            &missing,
+        ))
+        .expect("unselected fast-forward reaches terminal refusal");
+        assert_eq!(
+            refusal_code(&denied),
+            Some(RefusalCode::ObjectClosureIncomplete)
+        );
+        assert_eq!(
+            fix.current_refs().refs().get(&ref_name(b"refs/heads/main")),
+            Some(&fix.target_t0)
+        );
+
+        let fresh = poll_ready(admit_landing_async(
+            fix.store.as_ref(),
+            &(),
+            &ctx_fresh,
+            &fresh_cmd,
+            AdmissionLimits::default(),
+            &proj_fresh,
+        ))
+        .expect("fresh policy epoch landing succeeds");
+        assert!(
+            is_committed(&fresh),
+            "landing under the current policy must commit, got {:?}",
+            fresh.outcome
+        );
         assert_eq!(
             fix.current_refs().refs().get(&ref_name(b"refs/heads/main")),
             Some(&fix.pr7_ff_tip)
