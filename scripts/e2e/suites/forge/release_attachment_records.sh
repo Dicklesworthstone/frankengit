@@ -48,10 +48,10 @@ fge_assert_cmd RELATT-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 fge_assert_cmd RELATT-002 "node is available as HTTP client/verification driver" \
   command -v node
-fge_assert_cmd RELATT-003 "git is available to seed standard Git tags in a fixture repository" \
-  command -v git
-fge_assert_eq RELATT-ORACLE "$GIT_ORACLE_BIN" "$(command -v git)" \
-  "the fixture uses the pinned Git executable"
+fge_assert_cmd RELATT-003 "the fixture can execute the Git oracle" \
+  test -x "$GIT_ORACLE_BIN"
+fge_assert_eq RELATT-ORACLE "$FGE_ORACLE_SHA256" "$(fge_digest_file "$GIT_ORACLE_BIN")" \
+  "the Git executable passed to Node matches the pinned oracle receipt"
 fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context binary_sha256 "$(sha256sum "$FG_BIN" | cut -d' ' -f1)"
 
