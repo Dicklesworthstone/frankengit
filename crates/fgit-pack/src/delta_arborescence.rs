@@ -3,17 +3,19 @@
 //! (`frankengit-szl7`, zero-overlap complement to `6tv6` Winnowing & `yjtl`
 //! Roaring Reachability).
 //!
-//! Stock linear sliding-window delta selection only inspects the preceding
-//! `delta_window` entries in fixed linear order, frequently missing 15-40%
-//! shorter cross-branch or out-of-window bases on multi-branch and agent-fork
-//! histories. This module builds a bounded sparse directed candidate similarity
+//! Linear sliding-window delta selection inspects only the preceding
+//! `delta_window` entries. This module builds a sparse directed candidate similarity
 //! graph over deterministic Robust Winnowing sketches, solves the exact minimum
-//! spanning arborescence rooted at `ROOT` via recursive Chu-Liu/Edmonds
+//! spanning arborescence rooted at `ROOT` via iterative Chu-Liu/Edmonds
 //! contraction/expansion with total canonical `(weight, tie_key, src, id)`
 //! tie-breaks (zero `HashMap` iteration nondeterminism), enforces a hard chain
 //! depth ceiling `max_delta_depth <= 50` via minimum-cost pivot promotion, and
 //! emits entries in topological base-before-target order so every `OFS_DELTA`
 //! base precedes its target in the Git pack v2 stream.
+//!
+//! Weights are raw full-body and delta-program lengths. They exclude the
+//! pack headers, relative offsets and subsequent DEFLATE encoding. The
+//! minimum applies to the candidate graph before depth and fanout repair.
 //!
 //! # Resource Bounds & Rollback
 //!
@@ -26,7 +28,6 @@
 //!   `--delta-base-mode arborescence`.
 
 use core::fmt;
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::writer::{
@@ -56,7 +57,7 @@ const MAX_POSTING_BUCKET_LEN: usize = 64;
 
 /// Maximum nodes admitted into one single Chu-Liu/Edmonds cluster before
 /// falling back cleanly to `linear` mode.
-const MAX_ARBORESCENCE_CLUSTER_NODES: usize = 4_096;
+pub(crate) const MAX_ARBORESCENCE_CLUSTER_NODES: usize = 4_096;
 
 /// Candidate delta programs at or below this byte length are cached directly
 /// during Pass 1; larger candidate programs record only their exact `weight: u64`
@@ -284,7 +285,7 @@ pub struct ArborescenceSolution {
 }
 
 /// Solves the exact minimum spanning arborescence rooted at `root` on a
-/// directed weighted graph `(0..num_nodes, edges)` via deterministic recursive
+/// directed weighted graph `(0..num_nodes, edges)` via deterministic iterative
 /// Chu-Liu (1965) / Edmonds (1967) contraction and expansion.
 ///
 /// Guarantees:
@@ -300,60 +301,67 @@ pub fn chu_liu_edmonds_arborescence(
     if num_nodes == 0 || root >= num_nodes {
         return Err(ArborescenceRefusal::InvalidRootNode { root, num_nodes });
     }
-    if num_nodes == 1 {
-        return Ok(ArborescenceSolution {
-            total_weight: 0,
-            incoming: vec![None],
-        });
-    }
-
-    let mut seen_ids = std::collections::BTreeSet::new();
-    let mut filtered = Vec::with_capacity(edges.len());
-    for (idx, &edge) in edges.iter().enumerate() {
-        if idx % 256 == 0 && !deadline.checkpoint() {
-            return Err(ArborescenceRefusal::Cancelled);
-        }
-        if edge.src >= num_nodes {
-            return Err(ArborescenceRefusal::VertexOutOfRange {
-                vertex: edge.src,
-                num_nodes,
-            });
-        }
-        if edge.dst >= num_nodes {
-            return Err(ArborescenceRefusal::VertexOutOfRange {
-                vertex: edge.dst,
-                num_nodes,
-            });
+    // Keep only one mutable edge array. Original edges are immutable and
+    // provide the tie keys, IDs and endpoints used during expansion.
+    let mut active = Vec::with_capacity(edges.len());
+    let mut ids = Vec::with_capacity(edges.len());
+    for (orig_idx, edge) in edges.iter().enumerate() {
+        poll_solver(orig_idx, deadline)?;
+        for vertex in [edge.src, edge.dst] {
+            if vertex >= num_nodes {
+                return Err(ArborescenceRefusal::VertexOutOfRange { vertex, num_nodes });
+            }
         }
         if edge.src == edge.dst {
             return Err(ArborescenceRefusal::SelfLoopNotAllowed { vertex: edge.src });
         }
-        if !seen_ids.insert(edge.id) {
-            return Err(ArborescenceRefusal::DuplicateEdgeId { id: edge.id });
-        }
+        ids.push(edge.id);
         if edge.dst != root {
-            filtered.push(InternalEdge {
-                orig_idx: idx,
+            active.push(InternalEdge {
+                orig_idx,
                 src: edge.src,
                 dst: edge.dst,
                 weight: edge.weight,
-                tie_key: edge.tie_key,
-                edge_id: edge.id,
             });
         }
     }
-
-    let chosen_indices = solve_edmonds_recursive(num_nodes, root, &filtered, deadline)?;
-    let mut incoming: Vec<Option<DirectedGraphEdge>> = vec![None; num_nodes];
-    let mut total_weight = 0_u64;
-    for orig_idx in chosen_indices {
-        let e = edges[orig_idx];
-        incoming[e.dst] = Some(e);
-        total_weight = total_weight.saturating_add(e.weight);
+    ids.sort_unstable();
+    if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(ArborescenceRefusal::DuplicateEdgeId { id: pair[0] });
     }
-    for (v, slot) in incoming.iter().enumerate() {
-        if v != root && slot.is_none() {
-            return Err(ArborescenceRefusal::UnreachableNode { node: v });
+    // A declared vertex count can be much larger than the graph supplied.
+    // Find the first missing destination without allocating by that count.
+    if active.len() < num_nodes - 1 {
+        ids.clear();
+        ids.extend(active.iter().map(|edge| edge.dst));
+        ids.sort_unstable();
+        let mut node = 0;
+        for (i, dst) in ids.into_iter().enumerate() {
+            poll_solver(i, deadline)?;
+            if node == root {
+                node += 1;
+            }
+            if dst > node {
+                break;
+            }
+            if dst == node {
+                node += 1;
+            }
+        }
+        if node == root {
+            node += 1;
+        }
+        return Err(ArborescenceRefusal::UnreachableNode { node });
+    }
+    drop(ids);
+    let chosen = solve_edmonds(num_nodes, root, edges, active, deadline)?;
+    let mut incoming = vec![None; num_nodes];
+    let mut total_weight = 0_u64;
+    for v in 0..num_nodes {
+        if v != root {
+            let e = edges[chosen[v]];
+            incoming[v] = Some(e);
+            total_weight = total_weight.saturating_add(e.weight);
         }
     }
     Ok(ArborescenceSolution {
@@ -364,172 +372,143 @@ pub fn chu_liu_edmonds_arborescence(
 
 #[derive(Clone, Copy, Debug)]
 struct InternalEdge {
-    /// Index into the parent level's edge slice (at top level, index into `edges`).
     orig_idx: usize,
     src: usize,
     dst: usize,
     weight: u64,
-    tie_key: [u8; 32],
-    edge_id: usize,
 }
 
 impl InternalEdge {
-    fn sort_key(self) -> (u64, [u8; 32], usize, usize) {
-        (self.weight, self.tie_key, self.src, self.edge_id)
+    fn sort_key(self, original: &[DirectedGraphEdge]) -> (u64, [u8; 32], usize, usize) {
+        let edge = &original[self.orig_idx];
+        (self.weight, edge.tie_key, self.src, edge.id)
     }
 }
 
-fn solve_edmonds_recursive(
-    num_nodes: usize,
-    root: usize,
-    edges: &[InternalEdge],
-    deadline: &mut impl Deadline,
-) -> Result<Vec<usize>, ArborescenceRefusal> {
-    if !deadline.checkpoint() {
+fn poll_solver(index: usize, deadline: &mut impl Deadline) -> Result<(), ArborescenceRefusal> {
+    if index % 256 == 0 && !deadline.checkpoint() {
         return Err(ArborescenceRefusal::Cancelled);
     }
+    Ok(())
+}
 
-    // 1. Pick the minimum incoming edge for every node `v != root`.
-    let mut best_in: Vec<Option<usize>> = vec![None; num_nodes];
-    for (edge_pos, &edge) in edges.iter().enumerate() {
-        if edge.dst == root {
-            continue;
-        }
-        let replace = match best_in[edge.dst] {
-            None => true,
-            Some(prev_pos) => edge.sort_key() < edges[prev_pos].sort_key(),
-        };
-        if replace {
-            best_in[edge.dst] = Some(edge_pos);
-        }
-    }
+/// Compact vertex numbers at each contraction preserve the original tie
+/// order. Separately, each cycle gets a permanent ID above its members so
+/// expansion needs only one parent and one chosen edge per component.
+/// Every contraction removes at least one vertex, hence fewer than 2V IDs
+/// and O(V + E) auxiliary space even for a tower of nested two-cycles.
+fn solve_edmonds(
+    mut n: usize,
+    mut root: usize,
+    original: &[DirectedGraphEdge],
+    mut edges: Vec<InternalEdge>,
+    deadline: &mut impl Deadline,
+) -> Result<Vec<usize>, ArborescenceRefusal> {
+    let original_n = n;
+    let mut components: Vec<usize> = (0..n).collect();
+    let mut parent = vec![usize::MAX; 2 * n];
+    let mut chosen = vec![usize::MAX; 2 * n];
+    let mut allocated = n;
+    let mut best = vec![usize::MAX; n];
+    let mut seen = vec![usize::MAX; n];
+    let mut next = vec![usize::MAX; n];
 
-    for v in 0..num_nodes {
-        if v != root && best_in[v].is_none() {
-            return Err(ArborescenceRefusal::UnreachableNode { node: v });
+    loop {
+        poll_solver(0, deadline)?;
+        best[..n].fill(usize::MAX);
+        for (i, edge) in edges.iter().enumerate() {
+            poll_solver(i, deadline)?;
+            let prev = best[edge.dst];
+            if prev == usize::MAX || edge.sort_key(original) < edges[prev].sort_key(original) {
+                best[edge.dst] = i;
+            }
         }
-    }
+        for v in 0..n {
+            if v != root && best[v] == usize::MAX {
+                return Err(ArborescenceRefusal::UnreachableNode { node: v });
+            }
+        }
 
-    // 2. Detect directed cycles in the chosen parent pointers.
-    let mut cycle_id: Vec<Option<usize>> = vec![None; num_nodes];
-    let mut visit_stamp: Vec<usize> = vec![0; num_nodes];
-    let mut current_stamp = 0_usize;
-    let mut num_cycles = 0_usize;
-
-    for start in 0..num_nodes {
-        if start == root || visit_stamp[start] != 0 {
-            continue;
+        seen[..n].fill(usize::MAX);
+        next[..n].fill(usize::MAX);
+        let mut cycles = 0;
+        for start in 0..n {
+            poll_solver(start, deadline)?;
+            if start == root || seen[start] != usize::MAX {
+                continue;
+            }
+            let mut v = start;
+            while v != root && seen[v] == usize::MAX {
+                seen[v] = start;
+                v = edges[best[v]].src;
+            }
+            if v != root && seen[v] == start {
+                let mut member = v;
+                loop {
+                    next[member] = cycles;
+                    let id = components[member];
+                    parent[id] = allocated + cycles;
+                    chosen[id] = edges[best[member]].orig_idx;
+                    member = edges[best[member]].src;
+                    if member == v {
+                        break;
+                    }
+                }
+                cycles += 1;
+            }
         }
-        current_stamp += 1;
-        let mut cursor = start;
-        while cursor != root && visit_stamp[cursor] == 0 {
-            visit_stamp[cursor] = current_stamp;
-            let e_pos = best_in[cursor].expect("checked reachable");
-            cursor = edges[e_pos].src;
-        }
-        if cursor != root && visit_stamp[cursor] == current_stamp {
-            // Found a directed cycle containing `cursor`!
-            let cid = num_cycles;
-            num_cycles += 1;
-            let mut member = cursor;
-            loop {
-                cycle_id[member] = Some(cid);
-                let e_pos = best_in[member].expect("checked reachable");
-                member = edges[e_pos].src;
-                if member == cursor {
-                    break;
+        if cycles == 0 {
+            for v in 0..n {
+                if v != root {
+                    chosen[components[v]] = edges[best[v]].orig_idx;
                 }
             }
+            break;
         }
-    }
 
-    // 3. Base case: acyclic -> exact minimum spanning arborescence!
-    if num_cycles == 0 {
-        let mut out = Vec::with_capacity(num_nodes.saturating_sub(1));
-        for v in 0..num_nodes {
-            if v != root {
-                let e_pos = best_in[v].expect("checked reachable");
-                out.push(edges[e_pos].orig_idx);
+        let mut contracted = Vec::with_capacity(n - cycles);
+        contracted.extend(allocated..allocated + cycles);
+        allocated += cycles;
+        for v in 0..n {
+            if next[v] == usize::MAX {
+                next[v] = contracted.len();
+                contracted.push(components[v]);
             }
         }
-        return Ok(out);
-    }
 
-    // 4. Contract each cycle into one supernode and re-weight incoming cycle edges.
-    let mut contracted_id = vec![0_usize; num_nodes];
-    let mut next_node = num_cycles;
-    for v in 0..num_nodes {
-        contracted_id[v] = match cycle_id[v] {
-            Some(cid) => cid,
-            None => {
-                let assigned = next_node;
-                next_node += 1;
-                assigned
+        // Finish all reductions before moving edges. The minimum incoming
+        // edge supplying a subtraction can itself disappear inside a cycle.
+        for i in 0..edges.len() {
+            poll_solver(i, deadline)?;
+            let dst = edges[i].dst;
+            if next[dst] < cycles && next[edges[i].src] != next[dst] {
+                // best[dst] is internal to the cycle and retains its weight.
+                let minimum = edges[best[dst]].weight;
+                edges[i].weight -= minimum;
             }
-        };
-    }
-    let contracted_nodes = next_node;
-    let contracted_root = contracted_id[root];
-
-    let mut contracted_edges: Vec<InternalEdge> = Vec::with_capacity(edges.len());
-    for (edge_pos, &edge) in edges.iter().enumerate() {
-        let u_new = contracted_id[edge.src];
-        let v_new = contracted_id[edge.dst];
-        if u_new == v_new || v_new == contracted_root {
-            continue;
         }
-        let reduced_weight = if cycle_id[edge.dst].is_some() {
-            let min_pos = best_in[edge.dst].expect("cycle member has best_in");
-            edge.weight
-                .checked_sub(edges[min_pos].weight)
-                .expect("best_in[dst] is minimum incoming edge")
-        } else {
-            edge.weight
-        };
-        contracted_edges.push(InternalEdge {
-            orig_idx: edge_pos,
-            src: u_new,
-            dst: v_new,
-            weight: reduced_weight,
-            tie_key: edge.tie_key,
-            edge_id: edge.edge_id,
+        edges.retain_mut(|edge| {
+            edge.src = next[edge.src];
+            edge.dst = next[edge.dst];
+            edge.src != edge.dst
         });
+        root = next[root];
+        n = contracted.len();
+        components = contracted;
     }
 
-    // 5. Recursively solve the contracted graph.
-    let chosen_contracted = solve_edmonds_recursive(
-        contracted_nodes,
-        contracted_root,
-        &contracted_edges,
-        deadline,
-    )?;
-
-    // 6. Expand cycles: each supernode `cid` receives exactly one entering edge
-    //    targeting a specific cycle vertex `v_enter`; replace `best_in[v_enter]`
-    //    with that entering edge and retain all other cycle edges.
-    let mut replaced_vertex_in_cycle: Vec<Option<usize>> = vec![None; num_cycles];
-    let mut expanded_positions = Vec::with_capacity(num_nodes.saturating_sub(1));
-
-    for edge_pos in chosen_contracted {
-        let e = edges[edge_pos];
-        if let Some(cid) = cycle_id[e.dst] {
-            replaced_vertex_in_cycle[cid] = Some(e.dst);
+    // An entering edge replaces exactly the incoming edge of the member
+    // containing its original destination. Outer cycles expand first.
+    for cycle in (original_n..allocated).rev() {
+        poll_solver(cycle, deadline)?;
+        let entering = chosen[cycle];
+        let mut member = original[entering].dst;
+        while parent[member] != cycle {
+            member = parent[member];
         }
-        expanded_positions.push(edge_pos);
+        chosen[member] = entering;
     }
-
-    for v in 0..num_nodes {
-        if let Some(cid) = cycle_id[v]
-            && replaced_vertex_in_cycle[cid] != Some(v)
-        {
-            expanded_positions.push(best_in[v].expect("cycle member has best_in"));
-        }
-    }
-
-    Ok(expanded_positions
-        .into_iter()
-        .map(|pos| edges[pos].orig_idx)
-        .collect())
+    Ok(chosen)
 }
 
 /// Result of post-contraction bounded depth-splitting (`enforce_max_delta_depth`).
@@ -694,6 +673,15 @@ pub fn validate_arborescence_plan(
         });
     }
     for (v, &parent_opt) in parents.iter().enumerate() {
+        if parent_opt.is_none()
+            && let Some(delta_len) = delta_lens[v]
+        {
+            return Err(ArborescenceRefusal::CorruptedCandidateLength {
+                node: v,
+                delta_len,
+                target_len: target_lens[v],
+            });
+        }
         if let Some(p) = parent_opt {
             if p >= parents.len() {
                 return Err(ArborescenceRefusal::VertexOutOfRange {
@@ -808,7 +796,7 @@ pub struct ArborescenceClusterStats {
     pub object_count: usize,
     /// Candidate directed edges evaluated.
     pub candidate_edges_evaluated: usize,
-    /// Workspace memory used in bytes (`<= max_workspace_bytes`).
+    /// Conservative workspace reservation in bytes (`<= max_workspace_bytes`).
     pub workspace_bytes: usize,
     /// Maximum delta chain depth emitted (`<= 50`).
     pub max_depth_observed: usize,
@@ -886,214 +874,197 @@ pub fn plan_cluster_delta_arborescence(
         .max_delta_depth
         .min(limits.max_delta_depth)
         .min(MAX_ARBORESCENCE_DELTA_DEPTH);
-    let max_fanout = limits.max_delta_fanout.max(1);
+    let max_fanout = limits.max_delta_fanout;
     let budget = config.max_workspace_bytes;
-    let mut workspace_bytes = n.saturating_mul(256); // base node tables & sketches
-    if workspace_bytes > budget {
-        return Ok(ArborescenceClusterPlan::FallbackLinear {
+    let degree = config.out_degree.min(n - 1);
+    let fallback = |workspace_bytes| {
+        Ok(ArborescenceClusterPlan::FallbackLinear {
             reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
             workspace_bytes,
-        });
+        })
+    };
+
+    // Reserve BEFORE allocating. Node and degree limits bound every product.
+    // The sketch phase has a flat posting per fingerprint, one dense overlap
+    // counter and rank per object, and a single winnowing ring. Later phases
+    // reuse that budget. Object bodies are borrowed from the writer.
+    let sketch_bytes = n
+        * (size_of::<[u8; 32]>()
+            + size_of::<u64>()
+            + size_of::<Vec<u32>>()
+            + ARBORESCENCE_SKETCH_SIZE * (size_of::<u32>() + size_of::<(u32, usize)>())
+            + size_of::<u16>()
+            + 3 * size_of::<usize>()
+            + degree * size_of::<(usize, usize)>())
+        + crate::writer::WINNOWING_WINDOW_BYTES * (size_of::<usize>() + size_of::<u32>());
+    if sketch_bytes > budget {
+        return fallback(sketch_bytes);
     }
-
-    // Step 1: Build compact bottom-S Robust Winnowing sketches & inverted postings.
-    let mut sketches: Vec<Vec<u32>> = Vec::with_capacity(n);
-    let mut postings: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut tie_keys: Vec<[u8; 32]> = Vec::with_capacity(n);
-    let mut root_weights: Vec<u64> = Vec::with_capacity(n);
-
+    let mut sketches = Vec::with_capacity(n);
+    let mut postings = Vec::with_capacity(n * ARBORESCENCE_SKETCH_SIZE);
+    let mut tie_keys = Vec::with_capacity(n);
+    let mut root_weights = Vec::with_capacity(n);
     for (idx, obj) in objects.iter().enumerate() {
         checkpoint(deadline)?;
         tie_keys.push(oid_tie_key(obj.id()));
         root_weights.push(obj.body().len() as u64);
         let sketch = winnowed_sketch_hashes(obj.body(), ARBORESCENCE_SKETCH_SIZE, deadline)?;
-        workspace_bytes = workspace_bytes.saturating_add(sketch.len().saturating_mul(4));
-        if workspace_bytes > budget {
-            return Ok(ArborescenceClusterPlan::FallbackLinear {
-                reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                workspace_bytes,
-            });
-        }
-        for &fp in &sketch {
-            let bucket = postings.entry(fp).or_default();
-            if bucket.len() < MAX_POSTING_BUCKET_LEN {
-                bucket.push(idx);
-                workspace_bytes = workspace_bytes.saturating_add(std::mem::size_of::<usize>());
-            }
-        }
-        if workspace_bytes > budget {
-            return Ok(ArborescenceClusterPlan::FallbackLinear {
-                reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                workspace_bytes,
-            });
-        }
+        postings.extend(sketch.iter().map(|&fp| (fp, idx)));
         sketches.push(sketch);
     }
+    postings.sort_unstable();
 
-    // Sort indices by `(body_len, tie_key, idx)` so even tiny objects with few/zero
-    // 16-byte anchors get deterministic nearest-size neighbors.
+    // Tiny objects with few anchors get immediate size neighbors as before.
     let mut size_order: Vec<usize> = (0..n).collect();
-    size_order.sort_unstable_by(|&a, &b| {
-        (objects[a].body().len(), tie_keys[a], a).cmp(&(objects[b].body().len(), tie_keys[b], b))
-    });
-    let mut size_rank = vec![0_usize; n];
+    size_order.sort_unstable_by_key(|&i| (objects[i].body().len(), tie_keys[i], i));
+    let mut size_rank = vec![0; n];
     for (rank, &idx) in size_order.iter().enumerate() {
         size_rank[idx] = rank;
     }
 
-    // Step 2: Select up to `K = config.out_degree` candidate bases per target `v`.
-    let mut candidate_bases_by_target: Vec<Vec<usize>> = Vec::with_capacity(n);
-    let mut needed_base_indexes: Vec<bool> = vec![false; n];
+    // Store just the ranked candidate pairs, then group by base. Posting
+    // truncation retains the first 64 object indices for each fingerprint.
+    let mut pairs = Vec::with_capacity(n * degree);
+    let mut hits = vec![0_u16; n];
+    let mut ranked = Vec::with_capacity(n);
     for v in 0..n {
         checkpoint(deadline)?;
-        let mut overlap: BTreeMap<usize, u16> = BTreeMap::new();
         for &fp in &sketches[v] {
-            if let Some(bucket) = postings.get(&fp) {
-                for &u in bucket {
-                    if u != v {
-                        *overlap.entry(u).or_insert(0) += 1;
+            let start = postings.partition_point(|&(key, _)| key < fp);
+            for &(key, u) in postings[start..].iter().take(MAX_POSTING_BUCKET_LEN) {
+                if key != fp {
+                    break;
+                }
+                if u != v {
+                    if hits[u] == 0 {
+                        ranked.push(u);
                     }
+                    hits[u] += 1;
                 }
             }
         }
-        // Always offer up to 2 immediate size neighbors so tiny/short objects also
-        // discover cross-branch bases cleanly.
         let r = size_rank[v];
-        if r > 0 {
-            overlap.entry(size_order[r - 1]).or_insert(0);
+        for rank in [r.checked_sub(1), Some(r + 1)].into_iter().flatten() {
+            if let Some(&u) = size_order.get(rank)
+                && hits[u] == 0
+            {
+                ranked.push(u);
+            }
         }
-        if r + 1 < n {
-            overlap.entry(size_order[r + 1]).or_insert(0);
-        }
-
         let v_len = objects[v].body().len();
-        let mut ranked: Vec<(usize, u16, usize)> = overlap
-            .into_iter()
-            .map(|(u, hits)| (u, hits, objects[u].body().len().abs_diff(v_len)))
-            .collect();
-        ranked.sort_unstable_by(|&(ua, ha, da), &(ub, hb, db)| {
-            hb.cmp(&ha)
-                .then_with(|| da.cmp(&db))
-                .then_with(|| tie_keys[ua].cmp(&tie_keys[ub]))
-                .then_with(|| ua.cmp(&ub))
+        ranked.sort_unstable_by_key(|&u| {
+            (
+                std::cmp::Reverse(hits[u]),
+                objects[u].body().len().abs_diff(v_len),
+                tie_keys[u],
+                u,
+            )
         });
-        ranked.truncate(config.out_degree);
-        let bases: Vec<usize> = ranked.into_iter().map(|(u, _, _)| u).collect();
-        for &u in &bases {
-            needed_base_indexes[u] = true;
+        pairs.extend(ranked.iter().take(degree).map(|&u| (u, v)));
+        for u in ranked.drain(..) {
+            hits[u] = 0;
         }
-        candidate_bases_by_target.push(bases);
+    }
+    drop((postings, sketches, hits, ranked, size_order, size_rank));
+    pairs.sort_unstable();
+
+    // The solver uses one mutable edge array and at most nine machine
+    // words per vertex (two component maps, three visit/choice tables and
+    // two arrays of at most 2V permanent IDs). The later depth, fanout and
+    // emission passes share this reservation. Allow 64 words per vertex
+    // for their simultaneous arrays, including Vec headers and growth.
+    let edge_cap = n + pairs.len();
+    let node_bytes = (n + 1)
+        * (64 * size_of::<usize>()
+            + size_of::<[u8; 32]>()
+            + size_of::<Option<DirectedGraphEdge>>()
+            + size_of::<ArborescenceEmissionItem>());
+    let fixed_bytes = node_bytes
+        + pairs.capacity() * size_of::<(usize, usize)>()
+        + edge_cap
+            * (size_of::<DirectedGraphEdge>()
+                + size_of::<Option<Vec<u8>>>()
+                + size_of::<InternalEdge>()
+                + size_of::<usize>());
+    if fixed_bytes > budget {
+        return fallback(fixed_bytes);
     }
 
-    // Drop postings & sketches before building winnowed base indexes to minimize peak RSS!
-    drop(postings);
-    drop(sketches);
-
-    // Step 3: Build bounded winnowed delta indexes for candidate bases within budget
-    // and evaluate exact directed delta edges `(u -> v)`.
+    // Hold only one base index. Include its construction scratch, target
+    // scan and retained programs together, even on the final edge of a base.
+    let mut scan_bytes = 0;
+    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+        checkpoint(deadline)?;
+        let largest = group
+            .iter()
+            .map(|&(_, v)| objects[v].body().len())
+            .max()
+            .unwrap_or(0);
+        scan_bytes = scan_bytes.max(crate::writer::index_and_scan_bound(
+            objects[group[0].0].body().len(),
+            largest,
+            limits,
+        ));
+    }
+    let working_bytes = fixed_bytes.saturating_add(scan_bytes);
+    if working_bytes > budget {
+        return fallback(working_bytes);
+    }
+    let program_budget = budget - working_bytes;
     let root = n;
-    let mut edges: Vec<DirectedGraphEdge> = Vec::with_capacity(n * (config.out_degree + 1));
-    let mut delta_lengths: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut delta_programs: BTreeMap<(usize, usize), Vec<u8>> = BTreeMap::new();
-    let mut next_edge_id = 0_usize;
-
+    let mut edges = Vec::with_capacity(edge_cap);
+    let mut programs = Vec::with_capacity(edge_cap);
     for v in 0..n {
         edges.push(DirectedGraphEdge {
-            id: next_edge_id,
+            id: v,
             src: root,
             dst: v,
             weight: root_weights[v],
             tie_key: tie_keys[v],
         });
-        next_edge_id += 1;
+        programs.push(None);
     }
-
-    // Group candidate target evaluations BY BASE `u` so we build and drop each
-    // base's `WinnowIndex` one at a time -> peak index RAM is ONLY O(single base)!
-    let mut targets_by_base: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (v, bases) in candidate_bases_by_target.iter().enumerate() {
-        for &u in bases {
-            targets_by_base[u].push(v);
-        }
-    }
-
-    let mut candidate_edges_evaluated = 0_usize;
-    let mut base_workspace = n.saturating_mul(160); // node arrays + root edges
-    let mut cached_program_bytes = 0_usize;
-    let mut peak_workspace = workspace_bytes.max(base_workspace);
-    let cache_budget = budget / 2;
-
-    for (u, targets) in targets_by_base.iter().enumerate() {
-        if targets.is_empty() {
-            continue;
-        }
+    let mut cached_bytes = 0;
+    let candidate_edges_evaluated = pairs.len();
+    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
         checkpoint(deadline)?;
+        let u = group[0].0;
         let base_body = objects[u].body();
-        let winnow_idx = build_winnowed_index_for_arborescence(base_body, limits, deadline)?;
-        let idx_bytes = winnow_idx
-            .as_ref()
-            .map_or(0, crate::writer::winnowed_index_memory_bytes);
-        if base_workspace.saturating_add(idx_bytes) > budget {
-            return Ok(ArborescenceClusterPlan::FallbackLinear {
-                reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                workspace_bytes: base_workspace.saturating_add(idx_bytes),
-            });
-        }
-        peak_workspace = peak_workspace.max(base_workspace.saturating_add(idx_bytes));
-
-        for &v in targets {
+        let index = build_winnowed_index_for_arborescence(base_body, limits, deadline)?;
+        for &(_, v) in group {
             checkpoint(deadline)?;
-            candidate_edges_evaluated += 1;
-            let target_body = objects[v].body();
-            if target_body.is_empty() {
+            let target = objects[v].body();
+            if target.is_empty() {
                 continue;
             }
-            let bound = target_body.len();
-            let program = compute_winnowed_delta_for_arborescence(
+            let Some(program) = compute_winnowed_delta_for_arborescence(
                 base_body,
-                target_body,
-                winnow_idx.as_ref(),
-                bound,
+                target,
+                index.as_ref(),
+                target.len(),
                 deadline,
-            )?;
-            if let Some(prog) = program
-                && !prog.is_empty()
-                && prog.len() < target_body.len()
-            {
-                let edge_meta_mem = std::mem::size_of::<DirectedGraphEdge>()
-                    .saturating_mul(2)
-                    .saturating_add(32);
-                base_workspace = base_workspace.saturating_add(edge_meta_mem);
-                peak_workspace = peak_workspace.max(base_workspace.saturating_add(idx_bytes));
-                if base_workspace > budget {
-                    return Ok(ArborescenceClusterPlan::FallbackLinear {
-                        reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                        workspace_bytes: base_workspace,
-                    });
-                }
-                edges.push(DirectedGraphEdge {
-                    id: next_edge_id,
-                    src: u,
-                    dst: v,
-                    weight: prog.len() as u64,
-                    tie_key: tie_keys[u],
-                });
-                next_edge_id += 1;
-                delta_lengths.insert((u, v), prog.len());
-                // Cache compact candidate deltas directly; drop bulky non-tree candidates
-                // and rematerialize them on Pass 2 only if Chu-Liu/Edmonds selects them!
-                if prog.len() <= MAX_CACHED_CANDIDATE_DELTA_BYTES
-                    && cached_program_bytes.saturating_add(prog.len()) <= cache_budget
-                    && base_workspace.saturating_add(prog.len()) <= budget
-                {
-                    cached_program_bytes = cached_program_bytes.saturating_add(prog.len());
-                    base_workspace = base_workspace.saturating_add(prog.len());
-                    peak_workspace = peak_workspace.max(base_workspace.saturating_add(idx_bytes));
-                    delta_programs.insert((u, v), prog);
-                }
-            }
+            )?
+            else {
+                continue;
+            };
+            edges.push(DirectedGraphEdge {
+                id: edges.len(),
+                src: u,
+                dst: v,
+                weight: program.len() as u64,
+                tie_key: tie_keys[u],
+            });
+            // The scan may have reserved the entire target for a tiny delta.
+            // Retain exactly its encoded bytes, never that spare capacity.
+            let cache = program.len() <= MAX_CACHED_CANDIDATE_DELTA_BYTES
+                && cached_bytes + program.len() <= program_budget;
+            programs.push(cache.then(|| {
+                cached_bytes += program.len();
+                program.into_boxed_slice().into_vec()
+            }));
         }
     }
+    drop(pairs);
 
     // Step 4: Exact Chu-Liu/Edmonds minimum spanning arborescence!
     let solution =
@@ -1134,50 +1105,35 @@ pub fn plan_cluster_delta_arborescence(
             children[p].push(v);
         }
     }
-    let mut fanout_promoted = false;
-    for (p, kids) in children.iter_mut().enumerate() {
+    for kids in &mut children {
         if kids.len() > max_fanout {
-            kids.sort_unstable_by(|&a, &b| {
-                let da = delta_lengths
-                    .get(&(p, a))
-                    .map_or(root_weights[a], |&len| len as u64);
-                let db = delta_lengths
-                    .get(&(p, b))
-                    .map_or(root_weights[b], |&len| len as u64);
-                let pen_a = root_weights[a].saturating_sub(da);
-                let pen_b = root_weights[b].saturating_sub(db);
-                // Keep highest-savings children; promote lowest-penalty ones first.
-                pen_b
-                    .cmp(&pen_a)
-                    .then_with(|| tie_keys[a].cmp(&tie_keys[b]))
-                    .then_with(|| a.cmp(&b))
+            kids.sort_unstable_by_key(|&v| {
+                let delta = solution.incoming[v].expect("selected edge").weight;
+                (
+                    std::cmp::Reverse(root_weights[v].saturating_sub(delta)),
+                    tie_keys[v],
+                    v,
+                )
             });
-            for &excess_child in &kids[max_fanout..] {
-                bounded.parents[excess_child] = None;
+            for &v in &kids[max_fanout..] {
+                bounded.parents[v] = None;
                 bounded.nodes_promoted += 1;
-                fanout_promoted = true;
             }
             kids.truncate(max_fanout);
         }
     }
-    if fanout_promoted {
-        bounded.depths = compute_depths_checked(&bounded.parents).map_err(|_| {
-            PackWriteError::Pack(crate::PackError::DeltaDepthLimit {
-                depth: max_depth,
-                limit: MAX_ARBORESCENCE_DELTA_DEPTH,
-            })
-        })?;
-        bounded.max_depth_observed = bounded.depths.iter().copied().max().unwrap_or(0);
-    }
 
-    // Step 7: Fail-closed validation of the final forest before materializing any
-    // uncached winning delta programs!
-    let target_lens: Vec<usize> = objects.iter().map(|o| o.body().len()).collect();
+    // Depth and fanout repair can only promote a child to a root. Every
+    // surviving edge therefore still names its original candidate.
+    let target_lens: Vec<_> = objects.iter().map(|o| o.body().len()).collect();
     let delta_lens: Vec<Option<usize>> = bounded
         .parents
         .iter()
         .enumerate()
-        .map(|(v, p_opt)| p_opt.and_then(|p| delta_lengths.get(&(p, v)).copied()))
+        .map(|(v, parent)| {
+            let edge = solution.incoming[v]?;
+            (Some(edge.src) == *parent).then_some(edge.weight as usize)
+        })
         .collect();
     let verified_depths =
         validate_arborescence_plan(&bounded.parents, &delta_lens, &target_lens, max_depth)
@@ -1194,79 +1150,57 @@ pub fn plan_cluster_delta_arborescence(
                 }),
             })?;
 
-    // Drop non-selected cached programs and rematerialize only selected large
-    // winning edges (grouped by parent `p`) within the strict workspace cap.
-    delta_programs.retain(|&(p, v), _| bounded.parents[v] == Some(p));
-    let mut winning_workspace: usize = n
-        .saturating_mul(160)
-        .saturating_add(delta_programs.values().map(Vec::len).sum::<usize>());
-    let mut uncached_by_parent: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (v, &p_opt) in bounded.parents.iter().enumerate() {
-        if let Some(p) = p_opt
-            && !delta_programs.contains_key(&(p, v))
-        {
-            uncached_by_parent.entry(p).or_default().push(v);
+    let winning_bytes = delta_lens
+        .iter()
+        .flatten()
+        .fold(0_usize, |n, len| n.saturating_add(*len));
+    let peak_workspace =
+        sketch_bytes.max(working_bytes.saturating_add(winning_bytes.max(cached_bytes)));
+    if peak_workspace > budget {
+        return fallback(peak_workspace);
+    }
+    let mut selected = vec![None; n];
+    for (v, parent) in bounded.parents.iter().enumerate() {
+        if parent.is_some() {
+            let edge = solution.incoming[v].expect("validated incoming edge");
+            selected[v] = programs[edge.id].take();
         }
     }
-    for (p, missing_targets) in uncached_by_parent {
-        checkpoint(deadline)?;
-        let base_body = objects[p].body();
-        let winnow_idx = build_winnowed_index_for_arborescence(base_body, limits, deadline)?;
-        let idx_bytes = winnow_idx
-            .as_ref()
-            .map_or(0, crate::writer::winnowed_index_memory_bytes);
-        if winning_workspace.saturating_add(idx_bytes) > budget {
-            return Ok(ArborescenceClusterPlan::FallbackLinear {
-                reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                workspace_bytes: winning_workspace.saturating_add(idx_bytes),
-            });
-        }
-        peak_workspace = peak_workspace.max(winning_workspace.saturating_add(idx_bytes));
-        for v in missing_targets {
-            checkpoint(deadline)?;
-            let target_body = objects[v].body();
-            let Some(prog) = compute_winnowed_delta_for_arborescence(
-                base_body,
-                target_body,
-                winnow_idx.as_ref(),
-                target_body.len(),
-                deadline,
-            )?
-            else {
-                return Err(PackWriteError::Pack(crate::PackError::DeltaDepthLimit {
-                    depth: max_depth,
-                    limit: MAX_ARBORESCENCE_DELTA_DEPTH,
-                }));
-            };
-            let expected_len = delta_lengths.get(&(p, v)).copied().unwrap_or(0);
-            if prog.len() != expected_len || prog.is_empty() || prog.len() >= target_body.len() {
-                return Err(PackWriteError::Pack(crate::PackError::DeltaDepthLimit {
-                    depth: max_depth,
-                    limit: MAX_ARBORESCENCE_DELTA_DEPTH,
-                }));
-            }
-            winning_workspace = winning_workspace.saturating_add(prog.len());
-            peak_workspace = peak_workspace.max(winning_workspace.saturating_add(idx_bytes));
-            if winning_workspace > budget {
-                return Ok(ArborescenceClusterPlan::FallbackLinear {
-                    reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
-                    workspace_bytes: winning_workspace,
-                });
-            }
-            delta_programs.insert((p, v), prog);
-        }
-    }
-    drop(delta_lengths);
+    drop((programs, solution));
 
-    // Step 8: Deterministic topological pre-order emission (base ALWAYS before delta!).
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut roots: Vec<usize> = Vec::new();
-    for (v, &p_opt) in bounded.parents.iter().enumerate() {
-        match p_opt {
-            None => roots.push(v),
-            Some(p) => adj[p].push(v),
+    // Group uncached winners by parent. After dropping losing programs
+    // only the final forest and a single scan are resident.
+    for (p, kids) in children.iter().enumerate() {
+        if kids.iter().all(|&v| selected[v].is_some()) {
+            continue;
+        }
+        checkpoint(deadline)?;
+        let base = objects[p].body();
+        let index = build_winnowed_index_for_arborescence(base, limits, deadline)?;
+        for &v in kids {
+            if selected[v].is_some() {
+                continue;
+            }
+            checkpoint(deadline)?;
+            let target = objects[v].body();
+            let program = compute_winnowed_delta_for_arborescence(
+                base,
+                target,
+                index.as_ref(),
+                target.len(),
+                deadline,
+            )?;
+            if program.as_ref().map(Vec::len) != delta_lens[v] {
+                return Err(PackWriteError::Pack(
+                    crate::PackError::InvalidDeltaInstruction,
+                ));
+            }
+            selected[v] = program.map(|p| p.into_boxed_slice().into_vec());
         }
     }
+
+    let mut adj = children;
+    let mut roots: Vec<usize> = (0..n).filter(|&v| bounded.parents[v].is_none()).collect();
     // Sort roots and sibling lists deterministically by canonical object order
     // (recency desc, path_hash asc, oid asc).
     let cmp_obj = |&a: &usize, &b: &usize| {
@@ -1303,9 +1237,7 @@ pub fn plan_cluster_delta_arborescence(
             Some(p) => {
                 let base_emission_index =
                     emission_pos[p].expect("topological parent emitted first");
-                let program = delta_programs
-                    .remove(&(p, v))
-                    .expect("validated delta program present");
+                let program = selected[v].take().expect("validated delta program present");
                 total_forest_bytes = total_forest_bytes.saturating_add(program.len() as u64);
                 delta_entries += 1;
                 Some(ArborescenceEmissionDelta {
@@ -1330,7 +1262,7 @@ pub fn plan_cluster_delta_arborescence(
             object_count: n,
             candidate_edges_evaluated,
             workspace_bytes: peak_workspace,
-            max_depth_observed: bounded.max_depth_observed,
+            max_depth_observed: verified_depths.iter().copied().max().unwrap_or(0),
             nodes_promoted: bounded.nodes_promoted,
             delta_entries,
             total_forest_bytes,

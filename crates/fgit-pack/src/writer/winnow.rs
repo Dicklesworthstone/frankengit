@@ -113,6 +113,38 @@ pub(super) fn winnowing_window_for_base(base_len: usize, entry_cap: usize) -> us
     needed.max(floor)
 }
 
+/// Peak requested heap bytes for building one index, then scanning one
+/// target. Use the maximum possible anchor count, not the expected density
+/// of fingerprints. The caller accounts for retained delta programs.
+pub(crate) fn index_and_scan_bound(
+    base_len: usize,
+    target_len: usize,
+    limits: &PackLimits,
+) -> usize {
+    if base_len < DELTA_INDEX_BLOCK_BYTES || u32::try_from(base_len).is_err() {
+        return target_len;
+    }
+    let cap = limits
+        .max_index_entries
+        .clamp(1, MAX_WINNOWED_INDEX_ENTRIES);
+    let window = winnowing_window_for_base(base_len, cap);
+    let ring = window.saturating_mul(size_of::<usize>() + size_of::<u32>());
+    let anchors = (base_len - DELTA_INDEX_BLOCK_BYTES + 1).min(cap);
+    let slots = table_slots(anchors);
+    // The builder clamps anchor growth. A scan reserves at most target_len + 16
+    // and never appends a literal run that reaches the losing length.
+    let anchor_bytes = anchors * size_of::<(u32, u32)>();
+    let scan_bytes = target_len.saturating_add(16).saturating_mul(2);
+    ring.saturating_add(slots * 2 * size_of::<u32>())
+        .saturating_add(anchor_bytes.max(scan_bytes))
+}
+
+fn table_slots(anchors: usize) -> usize {
+    (anchors * 2)
+        .next_power_of_two()
+        .clamp(16, MAX_WINNOWED_TABLE_SLOTS)
+}
+
 /// Bounded ring-buffer monotonic deque implementing Robust Winnowing
 /// (Schleimer-Wilkerson-Aiken 2003, §3.1).
 struct WinnowStream {
@@ -163,6 +195,12 @@ impl WinnowStream {
 
     #[inline]
     fn push(&mut self, position: usize, hash: u32) -> Option<(usize, u32)> {
+        // A strictly increasing window fills the deque. Expire its head
+        // before the new tail can overwrite the oldest position.
+        while self.len > 0 && self.ring_pos[self.head].saturating_add(self.window) <= position {
+            self.head = (self.head + 1) % self.window;
+            self.len -= 1;
+        }
         while self.len > 0 {
             let back = self.slot(self.len - 1);
             if self.ring_hash[back] >= hash {
@@ -175,11 +213,6 @@ impl WinnowStream {
         self.ring_pos[tail] = position;
         self.ring_hash[tail] = hash;
         self.len += 1;
-
-        while self.len > 0 && self.ring_pos[self.head].saturating_add(self.window) <= position {
-            self.head = (self.head + 1) % self.window;
-            self.len -= 1;
-        }
 
         self.seen = self.seen.saturating_add(1);
         if self.seen < self.window {
@@ -255,16 +288,17 @@ impl WinnowIndex {
         let window = winnowing_window_for_base(base.len(), entry_cap);
         let mut stream = WinnowStream::new(window)?;
 
+        let max_anchors = entry_cap.min(last_pos + 1);
         let estimated = base
             .len()
             .saturating_mul(2)
             .div_ceil(window.saturating_add(1))
-            .min(entry_cap);
+            .min(max_anchors);
         let mut anchors: Vec<(u32, u32)> = Vec::new();
         anchors
-            .try_reserve(estimated.min(entry_cap))
+            .try_reserve_exact(estimated)
             .map_err(|_| PackError::AllocationFailed {
-                requested: estimated.min(entry_cap),
+                requested: estimated,
             })?;
 
         let mut hash = buzhash_block(&base[..DELTA_INDEX_BLOCK_BYTES]);
@@ -276,8 +310,14 @@ impl WinnowIndex {
                 hash = buzhash_roll(hash, base[pos - 1], base[pos + DELTA_INDEX_BLOCK_BYTES - 1]);
             }
             if let Some((anchor_pos, anchor_hash)) = stream.push(pos, hash) {
-                if anchors.len() >= entry_cap {
+                if anchors.len() >= max_anchors {
                     break;
+                }
+                if anchors.len() == anchors.capacity() {
+                    let grow = anchors.len().min(max_anchors - anchors.len());
+                    anchors
+                        .try_reserve_exact(grow)
+                        .map_err(|_| PackError::AllocationFailed { requested: grow })?;
                 }
                 let offset = u32::try_from(anchor_pos).map_err(|_| PackError::IntegerOverflow {
                     context: "winnowed delta base anchor offset",
@@ -298,11 +338,7 @@ impl WinnowIndex {
             return Ok(None);
         }
 
-        let table_len = anchors
-            .len()
-            .saturating_mul(2)
-            .next_power_of_two()
-            .clamp(16, MAX_WINNOWED_TABLE_SLOTS);
+        let table_len = table_slots(anchors.len());
         let mask = u32::try_from(table_len - 1).map_err(|_| PackError::IntegerOverflow {
             context: "winnowed delta table mask",
         })?;
@@ -567,6 +603,10 @@ pub(super) fn scan_winnowed_delta_program(
                 max_backtrack,
             )
         {
+            if insert_run_cost(target_start - literal_start) >= limit.saturating_sub(program.len())
+            {
+                return Ok(None);
+            }
             emit_insert_run(&target[literal_start..target_start], &mut program)?;
             emit_copy_run(base_start, match_len, &mut program)?;
             if program.len() >= limit {
@@ -585,6 +625,9 @@ pub(super) fn scan_winnowed_delta_program(
         position += 1;
     }
 
+    if insert_run_cost(target.len() - literal_start) >= limit.saturating_sub(program.len()) {
+        return Ok(None);
+    }
     emit_insert_run(&target[literal_start..], &mut program)?;
     Ok((program.len() < limit).then_some(program))
 }
@@ -647,6 +690,16 @@ pub(super) fn winnowed_sketch_hashes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn increasing_hashes_expire_before_the_ring_wraps() {
+        let mut stream = WinnowStream::new(4).unwrap();
+        for i in 0..32_u32 {
+            let expected = i.checked_sub(3).map(|v| (v as usize, v));
+            assert_eq!(stream.push(i as usize, i), expected);
+            assert!(stream.len <= stream.window);
+        }
+    }
 
     #[test]
     fn buzhash_rolling_update_matches_fresh_block_hash_at_every_offset() {

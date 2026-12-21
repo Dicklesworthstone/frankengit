@@ -1077,10 +1077,15 @@ impl PackPlanner {
                 let run = &order[run_start..run_end];
                 let mut cluster_objects: Vec<CanonicalPackObject> = Vec::new();
                 let mut cluster_bytes = 0_usize;
-                let mut exceeded_cache = false;
+                let mut exceeded_cache =
+                    run.len() > crate::delta_arborescence::MAX_ARBORESCENCE_CLUSTER_NODES;
+                let mut barrier = None;
                 let mut consumed_in_run = 0_usize;
 
                 for &key in run {
+                    if exceeded_cache {
+                        break;
+                    }
                     checkpoint(deadline)?;
                     let stream = if self.profile.stream_blob_threshold.is_some()
                         && key.object_type == ObjectType::Blob
@@ -1101,16 +1106,9 @@ impl PackPlanner {
                         )?;
                         if self.profile.streams_blob(ObjectType::Blob, blob.length()) {
                             total_object_bytes = next_total;
-                            compression.push(blob_stream::emit_blob(
-                                &mut emitter,
-                                blob,
-                                &mut offsets,
-                                encoder,
-                                self.profile,
-                                deadline,
-                            )?);
+                            barrier = Some(blob);
                             consumed_in_run += 1;
-                            continue;
+                            break;
                         }
                         blob.into_buffered(deadline)?
                     } else {
@@ -1140,16 +1138,9 @@ impl PackPlanner {
                         .profile
                         .streams_blob(object.object_type, object.body.len())
                     {
-                        compression.push(blob_stream::emit_blob(
-                            &mut emitter,
-                            CanonicalBlobStream::from_buffered(object),
-                            &mut offsets,
-                            encoder,
-                            self.profile,
-                            deadline,
-                        )?);
+                        barrier = Some(CanonicalBlobStream::from_buffered(object));
                         consumed_in_run += 1;
-                        continue;
+                        break;
                     }
                     verify_native_object_structure(
                         self.format,
@@ -1168,7 +1159,7 @@ impl PackPlanner {
                     }
                 }
 
-                if !exceeded_cache && cluster_objects.len() >= 2 {
+                if !exceeded_cache && barrier.is_none() && cluster_objects.len() >= 2 {
                     let effective_cfg = ArborescenceConfig {
                         out_degree: self.arborescence_config.out_degree,
                         max_delta_depth: self
@@ -1281,67 +1272,15 @@ impl PackPlanner {
                             }
                             compression.push(receipt);
                         }
-                        // Arborescence cluster emitted directly into `offsets`.
-                    } else {
-                        // MemoryBudgetExceeded fallback: re-use loaded cluster_objects linearly below,
-                        // anchored at `offsets.len()` so OFS_DELTA base indices address this cluster.
-                        let mut fallback_selector = DeltaSelector::new_at_offset(
-                            self.profile,
-                            &self.limits,
-                            None,
-                            offsets.len(),
-                        )?;
-                        fallback_selector.cache.clone_from(&self.cache);
-                        for object in cluster_objects {
-                            let external = self.load_target_thin_bases(
-                                source,
-                                &offers,
-                                object.id,
-                                &mut counted_bases,
-                                &mut total_base_bytes,
-                                deadline,
-                            )?;
-                            let delta = fallback_selector.decide(&object, &external, deadline)?;
-                            drop(external);
-                            let entry = PackPlanEntry { object, delta };
-                            if let Some(delta) = entry.delta.as_ref() {
-                                writer.limits.object_size(delta.program.len())?;
-                                if delta.base_index().is_none() && !self.profile.thin {
-                                    return Err(PackWriteError::ThinBasesNotPermitted);
-                                }
-                            }
-                            checkpoint(deadline)?;
-                            let (receipt, is_delta) = emit_planned_entry(
-                                &mut emitter,
-                                &entry,
-                                &mut offsets,
-                                encoder,
-                                deadline,
-                            )?;
-                            if is_delta {
-                                delta_count = delta_count.checked_add(1).ok_or(
-                                    PackError::IntegerOverflow {
-                                        context: "pack delta count",
-                                    },
-                                )?;
-                            }
-                            compression.push(receipt);
-                            fallback_selector.push(entry)?;
-                            if fallback_selector.window.resident_bytes
-                                > self.limits.max_cached_bytes
-                            {
-                                return Err(PackWriteError::WindowCacheLimit {
-                                    resident: fallback_selector.window.resident_bytes,
-                                    limit: self.limits.max_cached_bytes,
-                                });
-                            }
-                        }
+                        run_start = run_end;
+                        continue;
                     }
-                } else {
-                    // Single object or exceeded_cache: emit already-loaded + remaining keys linearly,
-                    // anchored at `offsets.len()` so OFS_DELTA base indices address this cluster.
+                }
+                // A singleton, memory fallback or streamed blob uses one
+                // linear window for this run. Flush the buffered prefix first.
+                {
                     let mut fallback_selector = DeltaSelector::new_at_offset(
-                        self.profile,
+                        self.arborescence_fallback_profile(),
                         &self.limits,
                         None,
                         offsets.len(),
@@ -1389,6 +1328,17 @@ impl PackPlanner {
                                 limit: self.limits.max_cached_bytes,
                             });
                         }
+                    }
+                    if let Some(blob) = barrier {
+                        compression.push(blob_stream::emit_blob(
+                            &mut emitter,
+                            blob,
+                            &mut offsets,
+                            encoder,
+                            self.profile,
+                            deadline,
+                        )?);
+                        fallback_selector.advance_streamed_blob()?;
                     }
                     for &key in &run[consumed_in_run..] {
                         checkpoint(deadline)?;
@@ -1864,6 +1814,17 @@ impl PackPlanner {
         Ok(())
     }
 
+    fn arborescence_fallback_profile(&self) -> PackWriteProfile {
+        PackWriteProfile {
+            max_delta_depth: self
+                .profile
+                .max_delta_depth
+                .min(self.arborescence_config.max_delta_depth)
+                .min(MAX_ARBORESCENCE_DELTA_DEPTH),
+            ..self.profile
+        }
+    }
+
     fn finish_plan(
         &self,
         mut objects: Vec<CanonicalPackObject>,
@@ -1893,7 +1854,18 @@ impl PackPlanner {
                 }
                 let slice = &objects[run_start..run_end];
                 let base_offset = entries.len();
+                // Match streaming eligibility. A streamed blob is a full
+                // object and a window barrier, never an in-cluster base.
+                let mut cluster_bytes = 0_usize;
                 if slice.len() >= 2
+                    && slice.len() <= crate::delta_arborescence::MAX_ARBORESCENCE_CLUSTER_NODES
+                    && slice.iter().all(|object| {
+                        cluster_bytes = cluster_bytes.saturating_add(object.body.len());
+                        cluster_bytes <= self.limits.max_cached_bytes
+                            && !self
+                                .profile
+                                .streams_blob(object.object_type, object.body.len())
+                    })
                     && let ArborescenceClusterPlan::Arborescence { items, .. } =
                         plan_cluster_delta_arborescence(
                             slice,
@@ -1967,7 +1939,7 @@ impl PackPlanner {
                     let mut linear = select_deltas_cached(
                         slice,
                         external,
-                        self.profile,
+                        self.arborescence_fallback_profile(),
                         &self.limits,
                         self.cache.clone(),
                         deadline,
@@ -3569,13 +3541,7 @@ pub(crate) fn build_winnowed_index_for_arborescence(
     BaseDeltaIndex::build_for_search(base, DeltaSearch::WinnowedBlocks, limits, deadline)
 }
 
-/// Exact heap footprint in bytes of a winnowed delta base index.
-pub(crate) fn winnowed_index_memory_bytes(index: &BaseDeltaIndex) -> usize {
-    match index {
-        BaseDeltaIndex::Winnowed(w) => w.heap_bytes(),
-        BaseDeltaIndex::Uniform(_) => 0,
-    }
-}
+pub(crate) use winnow::index_and_scan_bound;
 
 /// Computes the shortest Git delta program (`WinnowedBlocks` vs `PrefixSuffix`)
 /// strictly shorter than `bound` for one directed arborescence candidate edge.

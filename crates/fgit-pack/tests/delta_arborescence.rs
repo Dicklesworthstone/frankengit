@@ -201,8 +201,7 @@ fn chu_liu_edmonds_matches_brute_force_on_cyclic_graphs_and_scales_to_40_nodes()
         );
     }
 
-    // 2. Random 10..=40 node weighted directed graphs: verify zero cycles, determinism,
-    //    and strict optimality against greedy minimum-incoming-non-cyclic baseline!
+    // Dense graphs check order invariance. Sparse graphs below admit exhaustive comparison.
     for n in [10_usize, 18, 27, 40] {
         let root = n - 1;
         let mut edges = Vec::new();
@@ -243,6 +242,93 @@ fn chu_liu_edmonds_matches_brute_force_on_cyclic_graphs_and_scales_to_40_nodes()
             "Chu-Liu/Edmonds must be 100% invariant to input edge ordering (n={n})"
         );
     }
+}
+
+#[test]
+fn sparse_graphs_through_forty_nodes_match_exhaustive_optimum() {
+    let mut rng = SplitMix64(0x78c9_ae83_3aac_2d10);
+    for n in 10_usize..=40 {
+        let root = n / 2;
+        let mut edges = Vec::new();
+        // A spanning chain plus ten shortcuts keeps enumeration below 2^10
+        // parent choices while allowing cycles spanning the entire chain.
+        for i in 1..n {
+            edges.push(DirectedGraphEdge {
+                id: edges.len(),
+                src: (root + i - 1) % n,
+                dst: (root + i) % n,
+                weight: 5 + rng.next_u64() % 8,
+                tie_key: tie_key_for(i as u64),
+            });
+        }
+        for _ in 0..10 {
+            let dst = (root + 1 + rng.next_u64() as usize % (n - 1)) % n;
+            let src = (dst + 1 + rng.next_u64() as usize % (n - 1)) % n;
+            edges.push(DirectedGraphEdge {
+                id: edges.len(),
+                src,
+                dst,
+                weight: rng.next_u64() % 8,
+                tie_key: tie_key_for(src as u64),
+            });
+        }
+        let solution = chu_liu_edmonds_arborescence(n, root, &edges, &mut || true).unwrap();
+        verify_spanning_arborescence_valid(n, root, &solution.incoming);
+        assert_eq!(
+            Some(solution.total_weight),
+            brute_force_min_arborescence(n, root, &edges)
+        );
+    }
+}
+
+#[test]
+fn nested_cycles_expand_the_original_edges_and_cancel_during_contraction() {
+    // Each contraction adds one more vertex to the cycle containing vertex 0.
+    let root = 512;
+    let mut edges = vec![DirectedGraphEdge {
+        id: 0,
+        src: root,
+        dst: 0,
+        weight: root as u64,
+        tie_key: [0; 32],
+    }];
+    for i in 1..root {
+        edges.push(DirectedGraphEdge {
+            id: 2 * i - 1,
+            src: i - 1,
+            dst: i,
+            weight: 0,
+            tie_key: [0; 32],
+        });
+        edges.push(DirectedGraphEdge {
+            id: 2 * i,
+            src: i,
+            dst: 0,
+            weight: i as u64,
+            tie_key: [0; 32],
+        });
+    }
+    let mut polls = 0;
+    let cancelled = chu_liu_edmonds_arborescence(root + 1, root, &edges, &mut || {
+        polls += 1;
+        polls < 100
+    });
+    assert_eq!(cancelled, Err(ArborescenceRefusal::Cancelled));
+    let solution = chu_liu_edmonds_arborescence(root + 1, root, &edges, &mut || true).unwrap();
+    assert_eq!(solution.total_weight, root as u64);
+    assert_eq!(solution.incoming[0], Some(edges[0]));
+    for i in 1..root {
+        assert_eq!(solution.incoming[i], Some(edges[2 * i - 1]));
+    }
+    assert_eq!(solution.incoming[root], None);
+    assert!(matches!(
+        chu_liu_edmonds_arborescence(1, 0, &edges[..1], &mut || true),
+        Err(ArborescenceRefusal::VertexOutOfRange { .. })
+    ));
+    assert_eq!(
+        chu_liu_edmonds_arborescence(usize::MAX, 0, &edges[1..2], &mut || true),
+        Err(ArborescenceRefusal::UnreachableNode { node: 2 })
+    );
 }
 
 #[test]
@@ -366,6 +452,10 @@ fn depth_splitting_caps_adversarial_200_node_chain_at_50_with_minimal_promotions
         validate_arborescence_plan(&[None, Some(0)], &[None, Some(0)], &[100, 100], 50),
         Err(ArborescenceRefusal::CorruptedCandidateLength { node: 1, .. })
     ));
+    assert!(matches!(
+        validate_arborescence_plan(&[None], &[Some(1)], &[100], 50),
+        Err(ArborescenceRefusal::CorruptedCandidateLength { node: 0, .. })
+    ));
 }
 
 #[derive(Default)]
@@ -430,6 +520,135 @@ fn order_key_for(obj: &CanonicalPackObject) -> PackOrderKey {
         object_type: obj.object_type(),
         recency: obj.recency(),
         path_hash: obj.path_hash(),
+    }
+}
+
+#[test]
+fn cluster_workspace_and_fanout_limits_survive_both_writer_paths() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let objects: Vec<_> = (0..6_u8)
+            .map(|i| {
+                let mut body = vec![b'a'; 8192];
+                body[100 + usize::from(i)] = i;
+                if i == 1 {
+                    body.push(b'b');
+                }
+                make_blob(format, body, u64::from(6 - i), 0)
+            })
+            .collect();
+        let source = MemorySource {
+            objects: objects.iter().map(|o| (o.id(), o.clone())).collect(),
+        };
+        let keys: Vec<_> = objects.iter().map(order_key_for).collect();
+        let ids: Vec<_> = objects.iter().map(CanonicalPackObject::id).collect();
+        // A tiny index limit widens the winnowing ring. The sketches alone
+        // fit, but the planner must roll back before allocating that ring.
+        let wide_ring = plan_cluster_delta_arborescence(
+            &objects,
+            ArborescenceConfig {
+                max_workspace_bytes: 32 * 1024,
+                ..Default::default()
+            },
+            &PackLimits {
+                max_index_entries: 1,
+                ..Default::default()
+            },
+            &mut || true,
+        )
+        .unwrap();
+        assert!(
+            matches!(wide_ring, ArborescenceClusterPlan::FallbackLinear {
+            reason: ArborescenceFallbackReason::MemoryBudgetExceeded,
+            workspace_bytes,
+        } if workspace_bytes > 32 * 1024)
+        );
+        for (fanout, budget, barrier) in [
+            (0, 1 << 20, false),
+            (1, 1 << 20, false),
+            (1, 1024, false),
+            (1, 1 << 20, true),
+        ] {
+            let mut profile = PackWriteProfile::ADAPTIVE_ARBORESCENCE_V1;
+            if barrier {
+                profile.stream_blob_threshold = Some(8192);
+            }
+            let limits = PackLimits {
+                max_delta_fanout: fanout,
+                ..PackLimits::default()
+            };
+            let config = ArborescenceConfig {
+                max_delta_depth: 1,
+                max_workspace_bytes: budget,
+                ..ArborescenceConfig::default()
+            };
+            let result =
+                plan_cluster_delta_arborescence(&objects, config, &limits, &mut || true).unwrap();
+            match result {
+                ArborescenceClusterPlan::Arborescence { stats, items } => {
+                    assert!(budget > 1024 && stats.workspace_bytes <= budget);
+                    assert_eq!(stats.delta_entries == 0, fanout == 0);
+                    for delta in items.iter().filter_map(|item| item.delta.as_ref()) {
+                        // Short emitted deltas must not pin an entire target-sized scan buffer.
+                        assert_eq!(delta.program.capacity(), delta.program.len());
+                    }
+                }
+                ArborescenceClusterPlan::FallbackLinear {
+                    reason,
+                    workspace_bytes,
+                } => {
+                    assert_eq!(budget, 1024);
+                    assert_eq!(reason, ArborescenceFallbackReason::MemoryBudgetExceeded);
+                    assert!(workspace_bytes > budget);
+                }
+            }
+            let planner = PackPlanner::new(format, profile, limits.clone())
+                .with_delta_base_mode(DeltaBaseMode::Arborescence)
+                .with_arborescence_config(config);
+            let writer = PackWriter::new(limits.clone());
+            let plan = planner.plan_selected(&source, &ids, &mut || true).unwrap();
+            if barrier {
+                assert_eq!(
+                    plan.entries()
+                        .iter()
+                        .map(|e| e.object().id())
+                        .collect::<Vec<_>>(),
+                    ids
+                );
+                assert!(plan.entries()[..3].iter().all(|e| e.delta().is_none()));
+                assert_eq!(plan.entries()[3].delta().unwrap().base_index(), Some(2));
+            }
+            let mut counts = vec![0; objects.len()];
+            for delta in plan.entries().iter().filter_map(|e| e.delta()) {
+                assert_eq!(delta.depth(), 1);
+                counts[delta.base_index().unwrap()] += 1;
+            }
+            assert!(counts.iter().all(|&n| n <= fanout));
+            let mut planned = MemorySink::default();
+            writer
+                .write_into(
+                    &plan,
+                    &mut || true,
+                    &mut DeterministicPackEncoder::for_profile(profile),
+                    &mut planned,
+                )
+                .unwrap();
+            let mut streamed = MemorySink::default();
+            let receipt = planner
+                .stream_selected_thin(
+                    &source,
+                    &keys,
+                    &[],
+                    &writer,
+                    &mut DeterministicPackEncoder::for_profile(profile),
+                    &mut streamed,
+                    &mut || true,
+                )
+                .unwrap();
+            assert_eq!(receipt.delta_count == 0, fanout == 0);
+            let bytes = streamed.promoted.unwrap();
+            assert_eq!(planned.promoted.unwrap(), bytes);
+            verify_all_pack_objects_match_source(format, &bytes, &source, &limits);
+        }
     }
 }
 
