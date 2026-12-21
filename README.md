@@ -713,6 +713,43 @@ integrity of rows outside its scan. The
 compare incremental and rebuilt images, exercise continuation boundaries and
 check the digest against the exported bytes.
 
+### What survives a projection rebuild
+
+An issue list can be correct even when recovery has damaged another file.
+For example, an operator might keep `forge_read_model.fsqlite.operator-copy`
+beside the live database. The [node's file lease](crates/fgit-node/src/projections/file.rs)
+checks a fixed list of database files before clearing any of them. The copy
+survives. So do FrankenSQLite's two persistent namespace locks. Replacing a
+lock file while another process holds the original could give two processes
+different locks for the same database.
+
+The node serializes requests by resolved path, then takes a process lock
+through connection close. Inbox files keep their `.inbox-lock` names. The
+issue and PR read model and the incremental forge projection each have a
+separate `.projection-lock`. Drain older node processes before upgrading a
+shared storage root because they do not take these locks. A busy file leaves
+the existing image alone. An issue or PR list can still replay its selected
+canonical history. Explicit synchronization reports the failure for retry.
+
+If the main file is missing, the writer clears orphaned data sidecars before
+opening a fresh database. If the SQLite header is torn, recovery keeps the
+original file identity, truncates it and reconstructs the rows from canonical
+history. A storage error alone does not establish header damage. The
+[migration campaign](scripts/e2e/suites/projection/forge_50k_history.sh)
+checks that both repairs preserve the returned bytes, the pinned pagination
+token, the operator's copy and the identity of both namespace locks.
+
+**Why a matching row digest can still mean stale data.** A repository
+checkpoint advances the authority head without adding a decision batch.
+The [incremental forge projection](crates/fgit-node/src/projections/mod.rs)
+can therefore have exactly the right rows and still be bound to the old
+head. After verifying the intervening checkpoint edges, synchronization
+updates the head and generation only if the stored watermark still matches
+the predecessor. The batch position and row digest stay fixed.
+`fg doctor --check-projections` checks the source binding as well as row
+equality. Its reference reconstruction starts from the same authenticated
+head that the report names, even if another writer publishes during the scan.
+
 ### Automatic native PR checks
 
 On Linux, `fg serve-http --workflow-pull-requests` discovers visible open

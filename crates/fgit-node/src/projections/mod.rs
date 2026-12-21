@@ -25,17 +25,18 @@
 //! verify canonical `RepositoryAuthorityHead`, and authorization filtering
 //! ALWAYS executes before returning projected rows.
 
+pub(crate) mod file;
 pub mod forge_read_model;
+
+use file::{FileError, Location, ProjectionLease};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use asupersync::sync::{LockError, Mutex as AsyncMutex, OwnedMutexGuard};
 use fgit_authority::{AsyncAuthorityStore, HeadRead};
+use fgit_chronicle::PublicationBasis;
 use fgit_crypto::sha256_digest;
 use fgit_evidence::galaxy_brain::GalaxyBrainCard;
 use fgit_forge::event::issue::IssueAction;
@@ -77,79 +78,40 @@ pub const IVM_FORGE_PROJECTION_FILENAME: &str = "ivm_forge.fsqlite";
 /// failing closed to clean canonical rebuild.
 pub const MAX_INCREMENTAL_FORGE_BATCHES: usize = 2048;
 
-struct IvmProjectionGatePath(Arc<Path>);
-
-type IvmFileGate = AsyncMutex<IvmProjectionGatePath>;
-static IVM_PROJECTION_GATES: Mutex<BTreeMap<Arc<Path>, Weak<IvmFileGate>>> =
-    Mutex::new(BTreeMap::new());
-
-impl Drop for IvmProjectionGatePath {
-    fn drop(&mut self) {
-        let mut gates = IVM_PROJECTION_GATES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if gates
-            .get(&self.0)
-            .is_some_and(|gate| gate.strong_count() == 0)
-        {
-            gates.remove(&self.0);
+impl From<FileError> for IvmError {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::Cancelled => Self::Cancelled,
+            FileError::Busy => Self::Source("projection file is busy".to_owned()),
+            FileError::Invalid => Self::Source("invalid projection file or sidecar".to_owned()),
         }
     }
 }
 
-fn ivm_file_gate(path: &Path) -> Arc<IvmFileGate> {
-    let mut gates = IVM_PROJECTION_GATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
-        return gate;
-    }
-    let key = Arc::<Path>::from(path);
-    let gate = Arc::new(AsyncMutex::new(IvmProjectionGatePath(Arc::clone(&key))));
-    gates.insert(key, Arc::downgrade(&gate));
-    gate
+enum HistoryWindow {
+    Incremental(Option<RepositoryAuthorityHeadId>),
+    Complete,
 }
 
-async fn lock_ivm_file(
-    path: &Path,
-    request: &NodeRequestContext,
-    native_cx: &asupersync::Cx,
-) -> Result<OwnedMutexGuard<IvmProjectionGatePath>, IvmError> {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
-
-    let lock = OwnedMutexGuard::lock(ivm_file_gate(path), native_cx);
-    let mut lock = std::pin::pin!(lock);
-    let mut cancel = std::pin::pin!(request.authority().wait_for_local_cancel_request());
-    let result = poll_fn(|task| {
-        if cancel.as_mut().poll(task).is_ready() {
-            return Poll::Ready(Err(LockError::Cancelled));
-        }
-        lock.as_mut().poll(task)
-    })
-    .await;
-    result.map_err(|_| IvmError::Cancelled)
-}
-
-fn remove_corrupt_projection_files(path: &Path) {
-    if let (Some(parent), Some(base)) = (path.parent(), path.file_name().and_then(|s| s.to_str()))
-        && let Ok(entries) = fs::read_dir(parent)
+fn stored_head(text: &str) -> Option<RepositoryAuthorityHeadId> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.starts_with(base)
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        return None;
     }
-    if let Some(raw) = path.to_str() {
-        for suffix in ["", "-journal", "-wal", "-wal-fec", "-shm", ".fsqlite-shm"] {
-            let _ = fs::remove_file(format!("{raw}{suffix}"));
-        }
-    } else {
-        let _ = fs::remove_file(path);
+    let mut bytes = [0_u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
+    let id = fgit_types::InternalObjectId::new(
+        fgit_crypto::internal_algorithm_id(fgit_crypto::IdentityDomain::RepositoryAuthorityHead),
+        RepositoryAuthorityHeadId::DOMAIN_TAG,
+        fgit_types::CANONICAL_CODEC_VERSION,
+        fgit_types::DigestBytes::try_new(&bytes).ok()?,
+    );
+    RepositoryAuthorityHeadId::from_internal_object_id(id).ok()
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -613,6 +575,15 @@ impl OneNode {
         request: &NodeRequestContext,
         stop_at_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<IncrementalHistorySlice, AdmissionMaterializationRefusal> {
+        let basis = self.projection_basis_in(request).await?;
+        self.projection_history_in(request, &basis, HistoryWindow::Incremental(stop_at_head))
+            .await
+    }
+
+    async fn projection_basis_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<PublicationBasis, AdmissionMaterializationRefusal> {
         let HeadRead::Present(receipt) =
             AsyncAuthorityStore::read_head(&self.authority, request.authority(), &self.head_key)
                 .await
@@ -627,10 +598,22 @@ impl OneNode {
         )
         .await
         .map_err(AdmissionMaterializationRefusal::Authority)?;
-        let mut successor = authenticated
+        let body = authenticated
             .body()
             .map_err(AdmissionMaterializationRefusal::HeadBody)?;
-        let current_head_id = authority_head_id(&successor)?;
+        Ok(PublicationBasis::new(authority_head_id(&body)?, body))
+    }
+
+    // Both delta selection and fallback walk the same immutable head.
+    // Complete walks retain the authority replay bound in predecessor_in.
+    async fn projection_history_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        window: HistoryWindow,
+    ) -> Result<IncrementalHistorySlice, AdmissionMaterializationRefusal> {
+        let mut successor = basis.body().clone();
+        let current_head_id = basis.id();
         let current_head_generation = successor.generation.get();
         let mut successor_id = current_head_id;
         let mut walked = 0_usize;
@@ -639,13 +622,14 @@ impl OneNode {
         let is_cancelled = || request.authority().checkpoint().is_err();
 
         loop {
-            if stop_at_head == Some(successor_id) {
-                reached_stop_head = true;
-                break;
-            }
-            if batches.len() >= MAX_INCREMENTAL_FORGE_BATCHES {
-                // Bounded stop: caller treats `!reached_stop_head` as budget/rebuild trigger.
-                break;
+            if let HistoryWindow::Incremental(stop_at_head) = &window {
+                if *stop_at_head == Some(successor_id) {
+                    reached_stop_head = true;
+                    break;
+                }
+                if batches.len() >= MAX_INCREMENTAL_FORGE_BATCHES {
+                    break;
+                }
             }
             let (basis, batch) = match capsule_history::predecessor_in(
                 &self.authority,
@@ -752,91 +736,60 @@ impl OneNode {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(|e| IvmError::Source(format!("cell read refused: {e}")))?;
 
-        let proj_path = self.ivm_forge_projection_path();
-        if let Some(parent) = proj_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| IvmError::Source(format!("create projections dir: {e}")))?;
-        }
-        let native_cx_owned = request
+        let cx = request
             .authority()
             .attached_native_cx()
             .ok_or_else(|| IvmError::Source("missing attached asupersync native Cx".to_owned()))?;
-        let native_cx = &native_cx_owned;
-        let _file_guard = lock_ivm_file(&proj_path, request, native_cx).await?;
+        let lease = ProjectionLease::acquire(
+            &self.ivm_forge_projection_path(),
+            Location::Forge,
+            request,
+            &cx,
+        )
+        .await?;
+        let damaged = lease.prepare_write(request, &cx, false)?;
+        let mut store = IvmProjectionStore::open_file(lease.path(), "fresh")?;
+        let result = self
+            .sync_open_projection_in(request, max_delta_tuples, &cx, &mut store, damaged, started)
+            .await;
+        // Close on every path, including schema, history, delta and card failures.
+        store.close(&cx).await?;
+        if !request.is_live() {
+            return Err(IvmError::Cancelled);
+        }
+        result
+    }
 
+    async fn sync_open_projection_in(
+        &self,
+        request: &NodeRequestContext,
+        max_delta_tuples: usize,
+        native_cx: &asupersync::Cx,
+        store: &mut IvmProjectionStore,
+        mut corrupt_store_recovered: bool,
+        started: Instant,
+    ) -> Result<ForgeProjectionSyncOutcome, IvmError> {
+        store.install_schema(native_cx).await?;
         let incarnation_str = hex_lower(self.repository_incarnation_id.as_bytes());
-        let mut corrupt_store_recovered = false;
-        let mut store = match IvmProjectionStore::open_file(&proj_path, "fresh") {
-            Ok(s) => match s.install_schema(native_cx).await {
-                Ok(()) => s,
-                Err(_) if proj_path.exists() => {
-                    let _ = s.close(native_cx).await;
-                    remove_corrupt_projection_files(&proj_path);
-                    corrupt_store_recovered = true;
-                    let fresh = IvmProjectionStore::open_file(&proj_path, "fresh")?;
-                    if let Err(err) = fresh.install_schema(native_cx).await {
-                        let _ = fresh.close(native_cx).await;
-                        return Err(err);
-                    }
-                    fresh
-                }
-                Err(err) => {
-                    let _ = s.close(native_cx).await;
-                    return Err(err);
-                }
-            },
-            Err(_) if proj_path.exists() => {
-                remove_corrupt_projection_files(&proj_path);
-                corrupt_store_recovered = true;
-                let fresh = IvmProjectionStore::open_file(&proj_path, "fresh")?;
-                if let Err(err) = fresh.install_schema(native_cx).await {
-                    let _ = fresh.close(native_cx).await;
-                    return Err(err);
-                }
-                fresh
-            }
-            Err(err) => return Err(err),
-        };
-
         let existing_wm = match store.load_watermark(native_cx).await {
             Ok(wm) => wm,
-            Err(_) => {
+            Err(IvmError::CorruptStore(_)) => {
                 corrupt_store_recovered = true;
                 None
             }
+            Err(error) => return Err(error),
         };
-        let prev_head_id = existing_wm.as_ref().and_then(|wm| {
-            let mut bytes = [0u8; 32];
-            if wm.authority_head.len() == 64 {
-                for i in 0..32 {
-                    bytes[i] = u8::from_str_radix(&wm.authority_head[i * 2..i * 2 + 2], 16).ok()?;
-                }
-                let algo = fgit_crypto::internal_algorithm_id(
-                    fgit_crypto::IdentityDomain::RepositoryAuthorityHead,
-                );
-                let tag = fgit_crypto::internal_domain_tag(
-                    fgit_crypto::IdentityDomain::RepositoryAuthorityHead,
-                );
-                let digest = fgit_types::DigestBytes::try_new(&bytes).ok()?;
-                let id = fgit_types::InternalObjectId::new(
-                    algo,
-                    tag,
-                    fgit_types::CANONICAL_CODEC_VERSION,
-                    digest,
-                );
-                RepositoryAuthorityHeadId::from_internal_object_id(id).ok()
-            } else {
-                None
-            }
-        });
-
-        let slice = match self.snapshot_history_since_in(request, prev_head_id).await {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = store.close(native_cx).await;
-                return Err(IvmError::Source(format!("snapshot_history_since: {err}")));
-            }
-        };
+        let prev_head_id = existing_wm
+            .as_ref()
+            .and_then(|wm| stored_head(&wm.authority_head));
+        let basis = self
+            .projection_basis_in(request)
+            .await
+            .map_err(|err| IvmError::Source(format!("projection basis: {err}")))?;
+        let slice = self
+            .projection_history_in(request, &basis, HistoryWindow::Incremental(prev_head_id))
+            .await
+            .map_err(|err| IvmError::Source(format!("projection history: {err}")))?;
 
         let current_head_hex = head_hex(slice.current_head_id);
         let git_sha = synthetic_git_sha_for_head(self.object_format, &current_head_hex);
@@ -844,18 +797,22 @@ impl OneNode {
             .as_ref()
             .and_then(|w| w.last_position)
             .map_or(0, ProjectionPosition::get);
-        let total_existing_rows = store.total_row_count(native_cx).await.unwrap_or(0);
+        let total_existing_rows = store.total_row_count(native_cx).await?;
         let stored_digest_matches_wm = match &existing_wm {
             None => true,
-            Some(w) => store
-                .stored_reconciliation_digest(native_cx)
-                .await
-                .is_ok_and(|live_digest| live_digest == w.reconciliation_digest),
+            Some(w) => match store.stored_reconciliation_digest(native_cx).await {
+                Ok(digest) => digest == w.reconciliation_digest,
+                Err(IvmError::CorruptStore(_)) => false,
+                Err(error) => return Err(error),
+            },
         };
         let (watermark_intact, is_strict_ancestor) = match &existing_wm {
             None => (!corrupt_store_recovered && total_existing_rows == 0, true),
             Some(w) => (
                 !corrupt_store_recovered
+                    && prev_head_id.is_some()
+                    && (prev_head_id != Some(slice.current_head_id)
+                        || w.authority_head_generation == slice.current_head_generation)
                     && stored_digest_matches_wm
                     && w.schema_generation == fgit_projection::ivm::IVM_SCHEMA_GENERATION
                     && w.source_incarnation == incarnation_str,
@@ -908,7 +865,6 @@ impl OneNode {
                 galaxy_brain_card_sha256: decision.card.card_sha256.clone(),
                 galaxy_brain_card_json: decision.card.to_canonical_json(),
             };
-            store.close(native_cx).await?;
             return Ok(ForgeProjectionSyncOutcome {
                 report: ForgeDeltaApplyReport {
                     applied: false,
@@ -1025,14 +981,43 @@ impl OneNode {
                         incremental_failed_other = true;
                         break;
                     }
-                    Err(fatal) => {
-                        let _ = store.close(native_cx).await;
-                        return Err(fatal);
-                    }
+                    Err(fatal) => return Err(fatal),
                 }
             }
 
             if !incremental_failed_underflow && !incremental_failed_other {
+                // A checkpoint at the tip contributes no decision batch.
+                // Bind the image to the selected head only after its last
+                // actual decision is installed, including on a retry.
+                let last_head = slice
+                    .batches
+                    .last()
+                    .map(|b| b.resulting_head_id)
+                    .or(prev_head_id);
+                if last_head != Some(slice.current_head_id) {
+                    let prior = store.load_watermark(native_cx).await?.ok_or_else(|| {
+                        IvmError::CorruptStore("missing checkpoint predecessor".into())
+                    })?;
+                    if stored_head(&prior.authority_head) != last_head
+                        || prior.source_incarnation != incarnation_str
+                        || prior.last_position.map_or(0, ProjectionPosition::get) != next_seq
+                        || prior.reconciliation_digest != last_report.reconciliation_digest
+                    {
+                        return Err(IvmError::CorruptStore(
+                            "wrong checkpoint predecessor".into(),
+                        ));
+                    }
+                    store
+                        .advance_checkpoint(
+                            native_cx,
+                            &prior,
+                            &current_head_hex,
+                            slice.current_head_generation,
+                        )
+                        .await?;
+                    last_report.applied = true;
+                    last_report.idempotent_replay = false;
+                }
                 last_report.watermark_before = watermark_before;
                 last_report.tuples_applied = total_tuples;
                 apply_result = Some(last_report);
@@ -1061,15 +1046,12 @@ impl OneNode {
             Some(rep) => rep,
             None => {
                 // Clean full rebuild from canonical authority history.
-                let full_history = match self.snapshot_history_in(request).await {
-                    Ok(h) => h,
-                    Err(err) => {
-                        let _ = store.close(native_cx).await;
-                        return Err(IvmError::Source(format!("full snapshot_history: {err}")));
-                    }
-                };
-                let canonical = build_canonical_forge_zset(&full_history)?;
-                let target_pos = ProjectionPosition::new(full_history.len() as u64);
+                let full = self
+                    .projection_history_in(request, &basis, HistoryWindow::Complete)
+                    .await
+                    .map_err(|err| IvmError::Source(format!("full projection history: {err}")))?;
+                let canonical = build_canonical_forge_zset(&full.batches)?;
+                let target_pos = ProjectionPosition::new(full.batches.len() as u64);
                 let rebuild_target = FullRebuildTarget {
                     source_incarnation: &incarnation_str,
                     authority_head: &current_head_hex,
@@ -1077,20 +1059,12 @@ impl OneNode {
                     target_position: target_pos,
                     mode: final_decision.mode,
                 };
-                match store
+                store
                     .full_rebuild_from_canonical(native_cx, &rebuild_target, &canonical)
-                    .await
-                {
-                    Ok(rep) => rep,
-                    Err(err) => {
-                        let _ = store.close(native_cx).await;
-                        return Err(err);
-                    }
-                }
+                    .await?
             }
         };
 
-        store.close(native_cx).await?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let telemetry = IvmTelemetryReceipt {
             ivm_mode: final_decision.mode,
@@ -1153,8 +1127,10 @@ impl OneNode {
             .attached_native_cx()
             .ok_or_else(|| IvmError::Source("missing attached asupersync native Cx".to_owned()))?;
         let native_cx = &native_cx_owned;
-        let _file_guard = lock_ivm_file(&proj_path, request, native_cx).await?;
-        let store = IvmProjectionStore::open_file(&proj_path, expected_head_hex.clone())?;
+        let lease =
+            ProjectionLease::acquire(&proj_path, Location::Forge, request, native_cx).await?;
+        lease.require_existing()?;
+        let store = IvmProjectionStore::open_file(lease.path(), expected_head_hex.clone())?;
         let caller_hex = caller.map(|p| hex_lower(p.as_bytes()));
         let res = store
             .query_domain_authorized(native_cx, &expected_head_hex, domain, limit, |_k, v| {
@@ -1167,7 +1143,10 @@ impl OneNode {
                 }
             })
             .await;
-        let _ = store.close(native_cx).await;
+        store.close(native_cx).await?;
+        if !request.is_live() {
+            return Err(IvmError::Cancelled);
+        }
         res
     }
 
@@ -1191,6 +1170,7 @@ impl OneNode {
             authority_head_id(&body).map_err(|e| IvmError::Source(format!("head id: {e}")))?;
         let current_head_hex = head_hex(current_head);
         let current_gen = body.generation.get();
+        let basis = PublicationBasis::new(current_head, body);
         let git_sha = synthetic_git_sha_for_head(self.object_format, &current_head_hex);
 
         let proj_path = self.ivm_forge_projection_path();
@@ -1221,23 +1201,42 @@ impl OneNode {
             });
         }
 
-        let full_history = self
-            .snapshot_history_in(request)
+        let full = self
+            .projection_history_in(request, &basis, HistoryWindow::Complete)
             .await
             .map_err(|e| IvmError::Source(format!("canonical history: {e}")))?;
-        let canonical = build_canonical_forge_zset(&full_history)?;
+        let canonical = build_canonical_forge_zset(&full.batches)?;
 
         let native_cx_owned = request
             .authority()
             .attached_native_cx()
             .ok_or_else(|| IvmError::Source("missing attached asupersync native Cx".to_owned()))?;
         let native_cx = &native_cx_owned;
-        let _file_guard = lock_ivm_file(&proj_path, request, native_cx).await?;
-        let store = IvmProjectionStore::open_file(&proj_path, current_head_hex.clone())?;
-        let reconciliation = store
-            .reconcile_against_canonical(native_cx, &canonical)
-            .await;
-        let _ = store.close(native_cx).await;
+        let lease =
+            ProjectionLease::acquire(&proj_path, Location::Forge, request, native_cx).await?;
+        lease.require_existing()?;
+        let store = IvmProjectionStore::open_file(lease.path(), current_head_hex.clone())?;
+        let reconciliation = async {
+            let watermark = store.load_watermark(native_cx).await?;
+            let mut report = store
+                .reconcile_against_canonical(native_cx, &canonical)
+                .await?;
+            // Equal rows alone cannot attest to a checkpoint or a ref-only advance.
+            report.matched &= report.authority_head == current_head_hex
+                && report.schema_generation == fgit_projection::ivm::IVM_SCHEMA_GENERATION
+                && report.watermark_position == full.batches.len() as u64
+                && watermark.is_some_and(|wm| {
+                    wm.authority_head_generation == current_gen
+                        && wm.source_incarnation
+                            == hex_lower(self.repository_incarnation_id.as_bytes())
+                });
+            Ok::<_, IvmError>(report)
+        }
+        .await;
+        store.close(native_cx).await?;
+        if !request.is_live() {
+            return Err(IvmError::Cancelled);
+        }
         let reconciliation = reconciliation?;
 
         let decision = decide_ivm_mode(&IvmModeDecisionInput {

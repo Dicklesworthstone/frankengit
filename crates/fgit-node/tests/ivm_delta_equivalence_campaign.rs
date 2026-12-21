@@ -1621,6 +1621,151 @@ fn sigkill_mid_delta_child_worker() {
 }
 
 #[test]
+fn checkpoint_rebinds_the_projection_without_inventing_another_batch() {
+    use fgit_node::outcome_checkpoint::RepositoryCheckpointLimits;
+    use fgit_node::projections::build_canonical_forge_zset;
+    use fgit_projection::ivm::FullRebuildTarget;
+
+    let scratch = Scratch::new("ivm-checkpoint");
+    let node = open_node(&scratch.0.join("node"), GitHashAlgorithm::Sha256);
+    let req = node.request_context();
+    let cmd = IssueCommand {
+        number: IssueNumber::try_new(1).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: IssueAction::Open {
+            title: "Checkpoint survivor".to_owned(),
+            body: "One decision".to_owned(),
+            labels: Vec::new(),
+        },
+    };
+    let cx = node.runtime().request_cx(BudgetClass::BackgroundController);
+    node.runtime().block_on(async {
+        let (_, terminal) = node
+            .admit_issue_durable_in(
+                &req,
+                &session(OWNER, b"checkpoint-issue"),
+                &cmd,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let before = node
+            .sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES)
+            .await
+            .unwrap();
+        let db = node.ivm_forge_projection_path();
+        let store = IvmProjectionStore::open_file(&db, "before").unwrap();
+        let prior = store.load_watermark(&cx).await.unwrap().unwrap();
+        store.close(&cx).await.unwrap();
+        assert!(
+            node.checkpoint_repository_in(&req, RepositoryCheckpointLimits::default())
+                .await
+                .unwrap()
+                .published
+        );
+        let stale = node
+            .verify_forge_projections_reconciliation_in(&req)
+            .await
+            .unwrap();
+        let stale_rows = stale.reconciliation.unwrap();
+        assert_eq!(stale_rows.stored_digest, stale_rows.canonical_digest);
+        assert_ne!(stale_rows.authority_head, stale.canonical_head);
+        assert!(
+            !stale_rows.matched,
+            "equal rows must not certify a stale head"
+        );
+
+        let synced = node
+            .sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES)
+            .await
+            .unwrap();
+        assert!(synced.report.applied);
+        assert_eq!(synced.incremental_batches_scanned, 0);
+        assert_eq!(synced.report.tuples_applied, 0);
+        assert_eq!(synced.report.watermark_after, before.report.watermark_after);
+        assert_eq!(
+            synced.report.reconciliation_digest,
+            before.report.reconciliation_digest
+        );
+        assert!(
+            node.verify_forge_projections_reconciliation_in(&req)
+                .await
+                .unwrap()
+                .reconciliation
+                .unwrap()
+                .matched
+        );
+        let rows = node
+            .query_forge_projection_in(&req, ForgeViewDomain::Issues, Some(OWNER), 2)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.entity_id, "issue:1");
+        let replay = node
+            .sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES)
+            .await
+            .unwrap();
+        assert!(replay.report.idempotent_replay);
+
+        let mut store = IvmProjectionStore::open_file(&db, "after").unwrap();
+        let current = store.load_watermark(&cx).await.unwrap().unwrap();
+        assert_eq!(current.authority_head, stale.canonical_head);
+        assert!(
+            store
+                .advance_checkpoint(
+                    &cx,
+                    &prior,
+                    &current.authority_head,
+                    current.authority_head_generation
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(store.load_watermark(&cx).await.unwrap().unwrap(), current);
+
+        // Exactly 64 bytes, with a codepoint spanning the former [0..2] slice.
+        let malformed = format!("aé{}", "0".repeat(61));
+        let history = node.snapshot_history_in(&req).await.unwrap();
+        let canonical = build_canonical_forge_zset(&history).unwrap();
+        store
+            .full_rebuild_from_canonical(
+                &cx,
+                &FullRebuildTarget {
+                    source_incarnation: &current.source_incarnation,
+                    authority_head: &malformed,
+                    authority_head_generation: current.authority_head_generation,
+                    target_position: current.last_position.unwrap(),
+                    mode: IvmExecutionMode::FullRebuild,
+                },
+                &canonical,
+            )
+            .await
+            .unwrap();
+        store.close(&cx).await.unwrap();
+        let repaired = node
+            .sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES)
+            .await
+            .unwrap();
+        assert_eq!(
+            repaired.decision.fallback_reason,
+            Some(IvmFallbackReason::WatermarkCorruptOrSchemaMismatch)
+        );
+        assert!(
+            node.verify_forge_projections_reconciliation_in(&req)
+                .await
+                .unwrap()
+                .reconciliation
+                .unwrap()
+                .matched
+        );
+    });
+}
+
+#[test]
 fn sigkill_mid_delta_crash_recovery_corrupt_fallback_delta_budget_and_auth_revocation() {
     let scratch = Scratch::new("faults-sigkill-budget-auth");
     let storage_root = scratch.0.join("node");
@@ -1735,11 +1880,29 @@ fn sigkill_mid_delta_crash_recovery_corrupt_fallback_delta_budget_and_auth_revoc
     // ------------------------------------------------------------------
     // 2. Corrupt SQLite projection bytes -> fail-closed full_rebuild_fallback!
     // ------------------------------------------------------------------
+    let neighbor = proj_path.with_extension("fsqlite.operator-copy");
+    fs::write(&neighbor, b"unrelated snapshot").unwrap();
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(proj_path.with_extension("projection-lock"))
+        .unwrap();
+    gate.try_lock().unwrap();
     fs::write(
         &proj_path,
         b"NOT-A-VALID-SQLITE-PROJECTION-HEADER-CORRUPT-BYTES",
     )
     .expect("corrupt projection file");
+    assert!(
+        node.runtime()
+            .block_on(node.sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES))
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(&proj_path).unwrap(),
+        b"NOT-A-VALID-SQLITE-PROJECTION-HEADER-CORRUPT-BYTES"
+    );
+    gate.unlock().unwrap();
     let recovered = node
         .runtime()
         .block_on(node.sync_forge_projections_in(&req, DEFAULT_MAX_DELTA_TUPLES))
@@ -1780,6 +1943,7 @@ fn sigkill_mid_delta_crash_recovery_corrupt_fallback_delta_budget_and_auth_revoc
         .block_on(node.verify_forge_projections_reconciliation_in(&req))
         .expect("reconcile after missing watermark fallback");
     assert!(rec_wm.reconciliation.expect("rec").matched);
+    assert_eq!(fs::read(neighbor).unwrap(), b"unrelated snapshot");
 
     // ------------------------------------------------------------------
     // 4. Pre-allocation delta-budget ceiling (`|Δ| > max_delta_tuples`)!

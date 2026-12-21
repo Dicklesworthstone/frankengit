@@ -1973,6 +1973,88 @@ impl<C: Connection> IvmProjectionStore<C> {
         }
     }
 
+    /// Rebind a derived image after the caller verified a chain of
+    /// state-preserving checkpoints. Checkpoints have no decision sequence
+    /// of their own. Keep every row and the applied batch ledger unchanged.
+    ///
+    /// # Errors
+    /// Rejects a stale predecessor, schema mismatch, non-advance, cancellation
+    /// or storage failure. An unacknowledged commit needs a fresh read.
+    pub async fn advance_checkpoint(
+        &mut self,
+        cx: &Cx,
+        prior: &IvmWatermarkRecord,
+        head: &str,
+        generation: u64,
+    ) -> Result<(), IvmError> {
+        check_cx_live(cx)?;
+        if prior.schema_generation != IVM_SCHEMA_GENERATION {
+            return Err(IvmError::SchemaGenerationMismatch {
+                stored: prior.schema_generation,
+                expected: IVM_SCHEMA_GENERATION,
+            });
+        }
+        if head.is_empty()
+            || head == prior.authority_head
+            || generation <= prior.authority_head_generation
+        {
+            return Err(IvmError::Source(
+                "checkpoint must advance the projection head".to_owned(),
+            ));
+        }
+        let mut next = prior.clone();
+        next.authority_head = head.to_owned();
+        next.authority_head_generation = generation;
+        let next_watermark = next.to_watermark()?;
+        let bindings = [
+            Value::Text(head.to_owned()),
+            Value::BigInt(to_sql_i64("authority_head_generation", generation)?),
+            Value::Text(prior.source_incarnation.clone()),
+            Value::Text(prior.authority_head.clone()),
+            Value::BigInt(to_sql_i64(
+                "authority_head_generation",
+                prior.authority_head_generation,
+            )?),
+            Value::BigInt(to_sql_i64(
+                "last_position",
+                prior.last_position.map_or(0, ProjectionPosition::get),
+            )?),
+            Value::Text(prior.state_text.clone()),
+            Value::BigInt(i64::from(prior.schema_generation)),
+            Value::Text(prior.reconciliation_digest.clone()),
+        ];
+        let tx = flatten(self.connection.begin(cx).await, "ivm_checkpoint_begin")?;
+        let updated = flatten(
+            tx.execute(
+                cx,
+                "UPDATE fgit_ivm_watermark SET authority_head = ?1, authority_head_generation = ?2 \
+                 WHERE singleton = 1 AND source_incarnation = ?3 AND authority_head = ?4 \
+                 AND authority_head_generation = ?5 AND last_position = ?6 AND state_text = ?7 \
+                 AND schema_generation = ?8 AND reconciliation_digest = ?9",
+                &bindings,
+            )
+            .await,
+            "ivm_checkpoint_advance",
+        );
+        let result = match updated {
+            Ok(1) => check_cx_live(cx),
+            Ok(_) => Err(IvmError::Source(
+                "checkpoint predecessor changed".to_owned(),
+            )),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            return Err(rollback_ivm(tx, cx, error).await);
+        }
+        flatten(tx.commit(cx).await, "ivm_checkpoint_commit").map_err(|failure| {
+            IvmError::Storage(ProjectionError::CommitUncertain {
+                failure: Box::new(failure),
+            })
+        })?;
+        self.watermark = next_watermark;
+        Ok(())
+    }
+
     /// Returns all currently active `(ForgeRowValue, weight)` entries for one
     /// `(domain, entity_id, scope_key)` so incremental delta extractors can emit
     /// exact `-1` retractions without replaying prior canonical history.

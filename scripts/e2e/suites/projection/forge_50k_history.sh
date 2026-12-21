@@ -105,6 +105,7 @@ driver_exit=0
 fge_run_timeout 180 forge-50k-driver python3 -I -B - "$FG_BIN" "$OLD_BIN" "$FIXTURE_50K" "$WORK" "$METRICS_JSON" <<'PY' || driver_exit=$?
 import json
 import os
+from pathlib import Path
 import resource
 import shutil
 import socket
@@ -290,6 +291,21 @@ first = issue_page()
 assert first["next_after"] == 1 and first["has_more"] is True
 rm_path = os.path.join(mig_root, "projections", "forge_read_model.fsqlite")
 assert os.path.isfile(rm_path), f"expected persistent read model at {rm_path}"
+# A cold rebuild used to unlink *every* name with the database prefix.
+# Keep the old descriptors open so inode reuse cannot disguise replacement.
+neighbor = Path(rm_path + ".operator-copy")
+with neighbor.open("xb") as saved:
+    saved.write(b"unrelated operator data")
+namespace = [Path(rm_path + suffix) for suffix in ("-fsqlite-ns-gate", "-fsqlite-ns-use")]
+handles = [slot.open("rb") for slot in namespace]
+
+def check_ownership():
+    assert neighbor.is_file() and neighbor.read_bytes() == b"unrelated operator data", \
+        "projection recovery deleted or modified a neighboring file"
+    for slot, handle in zip(namespace, handles):
+        assert os.path.samestat(slot.stat(), os.fstat(handle.fileno())), \
+            f"projection recovery replaced persistent namespace lock {slot.name}"
+
 os.unlink(rm_path)
 v2_rebuilt_out, v2_rebuilt_ms, _ = run_fg(fg_bin, [
     "issue", "list", mig_root, tenant, repo,
@@ -297,6 +313,23 @@ v2_rebuilt_out, v2_rebuilt_ms, _ = run_fg(fg_bin, [
 ])
 assert v2_rebuilt_out == v2_list_out, "cold rebuild issue list JSON must be byte-identical"
 assert os.path.isfile(rm_path), "cold rebuild must recreate forge_read_model.fsqlite"
+check_ownership()
+
+# Exercise the other recovery path with an existing but torn main file.
+with open(rm_path, "wb") as torn:
+    torn.write(b"SQLite format 3\0")
+with open(rm_path, "rb") as original:
+    repaired, _, _ = run_fg(fg_bin, [
+        "issue", "list", mig_root, tenant, repo,
+        "--trusted-local", "--limit", "25", "--object-format", "sha1",
+    ])
+    assert repaired == v2_list_out, "repaired page differs from the original"
+    assert os.path.getsize(rm_path) >= 100, "canonical replay masked a failed repair"
+    assert os.path.samestat(os.stat(rm_path), os.fstat(original.fileno())), \
+        "repair replaced the database file identity"
+check_ownership()
+for handle in handles:
+    handle.close()
 
 second = issue_page(first)
 assert second["next_after"] == 2 and second["has_more"] is True
@@ -318,6 +351,8 @@ metrics = {
         "v2_issue_list_ms": v2_list_ms,
         "v2_cold_wipe_rebuild_ms": v2_rebuilt_ms,
         "cold_rebuild_byte_identical": True,
+        "recovery_preserved_neighbors_and_locks": True,
+        "torn_header_repaired_in_place": True,
     },
     "phase_b_50k_live_binary": None,
 }

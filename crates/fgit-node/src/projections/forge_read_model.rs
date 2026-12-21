@@ -18,11 +18,9 @@
 //! - Caller authorization & ref-visibility filters ALWAYS run BEFORE disclosure.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::path::PathBuf;
 
-use asupersync::sync::{LockError, Mutex as AsyncMutex, OwnedMutexGuard};
+use super::file::{FileError, Location, ProjectionLease};
 use fgit_admission::merge::native::delivery;
 use fgit_admission::merge::native::issues::IssuePage;
 use fgit_admission::merge::native::pull_request::{PullRequestPage, PullRequestView};
@@ -54,99 +52,15 @@ const MAX_FULL_REBUILD_HISTORY_STEPS: usize = 65_536;
 /// the persistent SQLite read model without requiring an explicit sync first.
 const AUTO_INIT_GENERATION_THRESHOLD: u64 = 64;
 
-struct ReadModelGatePath(Arc<Path>);
-type ReadModelFileGate = AsyncMutex<ReadModelGatePath>;
-
-static FORGE_RM_GATES: Mutex<BTreeMap<Arc<Path>, Weak<ReadModelFileGate>>> =
-    Mutex::new(BTreeMap::new());
-
-impl Drop for ReadModelGatePath {
-    fn drop(&mut self) {
-        let mut gates = FORGE_RM_GATES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if gates
-            .get(&self.0)
-            .is_some_and(|gate| gate.strong_count() == 0)
-        {
-            gates.remove(&self.0);
+impl From<FileError> for ForgeReadModelError {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::Cancelled => Self::Cancelled,
+            FileError::Busy => Self::Storage(fgit_projection::ProjectionError::Interrupted(
+                "forge_read_model_file_busy",
+            )),
+            FileError::Invalid => Self::CorruptStore("invalid projection file or sidecar".into()),
         }
-    }
-}
-
-fn gate_for(path: &Path) -> Arc<ReadModelFileGate> {
-    let mut gates = FORGE_RM_GATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
-        return gate;
-    }
-    let key = Arc::<Path>::from(path);
-    let gate = Arc::new(AsyncMutex::new(ReadModelGatePath(Arc::clone(&key))));
-    gates.insert(key, Arc::downgrade(&gate));
-    gate
-}
-
-async fn lock_file(
-    path: &Path,
-    request: &NodeRequestContext,
-    native_cx: &asupersync::Cx,
-) -> Result<OwnedMutexGuard<ReadModelGatePath>, ForgeReadModelError> {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
-
-    let lock = OwnedMutexGuard::lock(gate_for(path), native_cx);
-    let mut lock = std::pin::pin!(lock);
-    let mut cancel = std::pin::pin!(request.authority().wait_for_local_cancel_request());
-    poll_fn(|task| {
-        if cancel.as_mut().poll(task).is_ready() {
-            return Poll::Ready(Err(LockError::Cancelled));
-        }
-        lock.as_mut().poll(task)
-    })
-    .await
-    .map_err(|_| ForgeReadModelError::Cancelled)
-}
-
-/// Removes the disposable derived read-model database and any FrankenSQLite
-/// sidecars (`-wal`, `-wal-fec`, `-shm`, `-journal`) in the same directory so a
-/// fresh DB can be created cleanly after a wipe or torn crash.
-fn remove_projection_bundle(db_path: &Path) {
-    let Some(parent) = db_path.parent() else {
-        return;
-    };
-    let Some(base) = db_path.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    if let Ok(entries) = fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.starts_with(base)
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-/// Opens the disposable read-model DB, clearing orphaned FrankenSQLite sidecars
-/// or a torn/corrupt derived file before retrying once so canonical rebuild
-/// always recovers. Cancellation propagates immediately without touching disk.
-async fn open_or_reset_projection_store(
-    native_cx: &asupersync::Cx,
-    db_path: &Path,
-) -> Result<ForgeReadModelStore, ForgeReadModelError> {
-    if !db_path.exists() {
-        remove_projection_bundle(db_path);
-    }
-    match ForgeReadModelStore::open(native_cx, db_path).await {
-        Ok(store) => Ok(store),
-        Err(ForgeReadModelError::Cancelled) => Err(ForgeReadModelError::Cancelled),
-        Err(ForgeReadModelError::Storage(_) | ForgeReadModelError::CorruptStore(_)) => {
-            remove_projection_bundle(db_path);
-            ForgeReadModelStore::open(native_cx, db_path).await
-        }
-        Err(err) => Err(err),
     }
 }
 
@@ -237,13 +151,15 @@ impl OneNode {
             return Err(ForgeReadModelError::Cancelled);
         }
         let native_cx = self.native_projection_cx(request);
-        let db_path = self.forge_read_model_path();
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| ForgeReadModelError::CorruptStore(err.to_string()))?;
-        }
-        let _guard = lock_file(&db_path, request, &native_cx).await?;
-        let mut store = open_or_reset_projection_store(&native_cx, &db_path).await?;
+        let lease = ProjectionLease::acquire(
+            &self.forge_read_model_path(),
+            Location::Forge,
+            request,
+            &native_cx,
+        )
+        .await?;
+        lease.prepare_write(request, &native_cx, false)?;
+        let mut store = ForgeReadModelStore::open(&native_cx, lease.path()).await?;
         let sync_result = async {
             let progress = self
                 .sync_open_store_to_basis(&store, &native_cx, request, selected)
@@ -335,28 +251,28 @@ impl OneNode {
             return Err(RefusalCode::CancellationInProgress);
         }
         let db_path = self.forge_read_model_path();
-        let exists = db_path.exists();
         let is_current = selected.id() == current_head;
-        if !exists {
-            if !is_current || !self.should_auto_init_read_model(request, selected).await? {
-                return Ok(None);
-            }
-            if let Some(parent) = db_path.parent()
-                && fs::create_dir_all(parent).is_err()
-            {
-                return Ok(None);
-            }
+        if !db_path.exists()
+            && (!is_current || !self.should_auto_init_read_model(request, selected).await?)
+        {
+            return Ok(None);
         }
         let native_cx = self.native_projection_cx(request);
-        let _guard = match lock_file(&db_path, request, &native_cx).await {
-            Ok(guard) => guard,
-            Err(ForgeReadModelError::Cancelled) => {
-                return Err(RefusalCode::CancellationInProgress);
+        let open = async {
+            let lease =
+                ProjectionLease::acquire(&db_path, Location::Forge, request, &native_cx).await?;
+            if is_current {
+                lease.prepare_write(request, &native_cx, false)?;
+            } else {
+                // A historical pin cannot repair or create the current image.
+                lease.require_existing()?;
             }
-            Err(_) => return Ok(None),
-        };
-        let mut store = match open_or_reset_projection_store(&native_cx, &db_path).await {
-            Ok(store) => store,
+            let store = ForgeReadModelStore::open(&native_cx, lease.path()).await?;
+            Ok::<_, ForgeReadModelError>((lease, store))
+        }
+        .await;
+        let (_lease, mut store) = match open {
+            Ok(pair) => pair,
             Err(ForgeReadModelError::Cancelled) => {
                 return Err(RefusalCode::CancellationInProgress);
             }
@@ -430,8 +346,11 @@ impl OneNode {
         let body = selected.body();
         let existing_wm = match store.load_watermark(native_cx).await {
             Ok(wm) => wm,
-            Err(ForgeReadModelError::Cancelled) => return Err(ForgeReadModelError::Cancelled),
-            Err(_) => None,
+            Err(
+                ForgeReadModelError::CorruptStore(_)
+                | ForgeReadModelError::SchemaGenerationMismatch { .. },
+            ) => None,
+            Err(error) => return Err(error),
         };
 
         // Fast Path 0: Exact watermark match -> 0 authority reads.
@@ -481,7 +400,11 @@ impl OneNode {
                         events_applied_in_sync: delta_events.len(),
                     });
                 }
-                Err(ForgeReadModelError::Cancelled) => return Err(ForgeReadModelError::Cancelled),
+                // A storage error can include a failed commit or rollback.
+                // Never launch another write on that connection.
+                Err(error @ (ForgeReadModelError::Cancelled | ForgeReadModelError::Storage(_))) => {
+                    return Err(error);
+                }
                 Err(_) => {}
             }
         }

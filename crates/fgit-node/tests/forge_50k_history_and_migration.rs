@@ -586,6 +586,52 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
+fn forge_rebuild_owns_only_its_data_files_and_retries_after_contention() {
+    let scratch = Scratch::new();
+    let (node, _) = prepared(&scratch, GitHashAlgorithm::Sha256);
+    let sync = || {
+        node.runtime()
+            .block_on(node.sync_forge_read_model_in(&node.request_context()))
+    };
+    let first = sync().unwrap();
+    let db = node.forge_read_model_path();
+    let saved = db.with_extension("fsqlite.operator-copy");
+    fs::write(&saved, b"owned by the operator").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(db.with_extension("projection-lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    fs::write(&db, b"SQLite format 3\0").unwrap();
+    assert!(sync().is_err());
+    assert_eq!(fs::read(&db).unwrap(), b"SQLite format 3\0");
+    lock.unlock().unwrap();
+
+    let cancelled = node.request_context();
+    cancelled.cancel();
+    assert!(matches!(
+        node.runtime()
+            .block_on(node.sync_forge_read_model_in(&cancelled)),
+        Err(fgit_projection::forge_read_model::ForgeReadModelError::Cancelled)
+    ));
+    assert_eq!(fs::read(&db).unwrap(), b"SQLite format 3\0");
+    let original = fs::File::open(&db).unwrap();
+    let repaired = sync().unwrap();
+    assert_eq!(repaired.mode, ForgeReadModelSyncMode::FullRebuild);
+    assert_eq!(repaired.watermark, first.watermark);
+    assert_eq!(repaired.reconciliation_sha256, first.reconciliation_sha256);
+    assert!(original.metadata().unwrap().len() >= 100);
+    drop(original);
+    fs::remove_file(&db).unwrap();
+    let cold = sync().unwrap();
+    assert_eq!(cold.mode, ForgeReadModelSyncMode::FullRebuild);
+    assert_eq!(cold.reconciliation_sha256, first.reconciliation_sha256);
+    assert_eq!(fs::read(saved).unwrap(), b"owned by the operator");
+    assert_eq!(sync().unwrap().mode, ForgeReadModelSyncMode::UpToDate);
+}
+
+#[test]
 fn review_only_events_do_not_skew_incremental_reconciliation_or_survive_a_legacy_marker() {
     let root = Scratch::new();
     let format = GitHashAlgorithm::Sha256;
