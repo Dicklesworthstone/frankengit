@@ -452,7 +452,8 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
 
     // Once Initial exists, cancellation must still stop context selection.
     let mut cache = TenantScopedRefinementCache::new(8, 64 * 1024);
-    let refine = |cache: &mut TenantScopedRefinementCache, stop: Option<CancellationPoint>| {
+    let refine = |cache: &mut TenantScopedRefinementCache,
+                  mut stop: &mut dyn FnMut(CancellationPoint) -> bool| {
         node_priv.execute_live_source_refinement_in(
             &read_priv,
             &report_priv,
@@ -466,7 +467,7 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
             },
             &DenyPrivatePrefix,
             Some(cache),
-            &mut |point| stop == Some(point),
+            &mut stop,
         )
     };
     for point in [
@@ -474,24 +475,42 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
         CancellationPoint::BeforeFinalize,
     ] {
         assert!(matches!(
-            refine(&mut cache, Some(point)),
+            refine(&mut cache, &mut |p| p == point),
             Err(RetrievalError::Source(
                 NodeWorkspaceRefusal::Cancelled { .. }
             ))
         ));
         assert_eq!(cache.stats().entries, 0);
     }
-    let fresh = refine(&mut cache, None).expect("retry after cold cancellation");
+    let fresh = refine(&mut cache, &mut |_| false).expect("retry after cold cancellation");
     let before = cache.stats();
     assert_eq!(before.entries, 1);
     assert!(matches!(
-        refine(&mut cache, Some(CancellationPoint::BeforeFinalize)),
+        refine(&mut cache, &mut |p| p == CancellationPoint::BeforeFinalize),
         Err(RetrievalError::Source(
             NodeWorkspaceRefusal::Cancelled { .. }
         ))
     ));
     assert_eq!(cache.stats(), before);
-    let retry = refine(&mut cache, None).expect("retry after warm cancellation");
+    // Let the graph result through, then interrupt the packet work itself.
+    // A one-shot stop must propagate even when the next poll would succeed.
+    let mut finalizations = 0;
+    let stopped = refine(&mut cache, &mut |point| {
+        if point != CancellationPoint::BeforeFinalize {
+            return false;
+        }
+        finalizations += 1;
+        finalizations == 3
+    });
+    assert!(matches!(
+        stopped,
+        Err(RetrievalError::Source(
+            NodeWorkspaceRefusal::Cancelled { .. }
+        ))
+    ));
+    assert_eq!(finalizations, 3);
+    assert_eq!(cache.stats().hits, before.hits + 1);
+    let retry = refine(&mut cache, &mut |_| false).expect("retry after warm cancellation");
     assert!(matches!(
         retry.execution.stream.terminal(),
         Some(RefinementTerminal::Refined(frame))

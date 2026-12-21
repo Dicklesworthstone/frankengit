@@ -2139,6 +2139,20 @@ fallback. The [live example](scripts/e2e/suites/node/graph_refinement_live.sh)
 compares the generation and packet digests across the CLI, HTTP and MCP
 for the same query in each object format.
 
+**What happens when the request runs out of work or stops?** If the graph
+stage spends its work budget, the refinement reports `budget_exceeded`.
+The packet gets zero remaining time for greedy selection, so its own
+fallback reason is `zero_time_budget`. It takes the authorized lexical
+rankings in score order, skipping files that no longer fit. The original
+`refine_budget_ms` still shows what the caller requested.
+
+Cancellation has a different outcome. A cached graph answer must clear
+the same final cancellation check as a freshly computed answer. The node
+also checks the request while building the packet, including during
+fallback and before returning the certificate. A cancelled selection
+returns no partial packet. If a progressive client already received
+`Initial`, it can keep those rows even when refinement fails.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins

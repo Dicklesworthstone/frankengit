@@ -297,12 +297,14 @@ fn add_candidate_coverage(coverage: &mut BTreeMap<u32, u64>, cand: &CelfContextC
 
 /// Monotonicity lets us check the score domain once before ranking. The
 /// objective on the entire pool bounds every selected subset and marginal.
-fn validate_score_range(
+fn validate_score_range<E: From<CelfSelectionRefusal>>(
     candidates: &[CelfContextCandidate],
     weights: &BTreeMap<u32, u64>,
-) -> Result<(), CelfSelectionRefusal> {
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
     let mut coverage = BTreeMap::new();
     for candidate in candidates {
+        checkpoint()?;
         for (&unit, &relevance) in &candidate.unit_relevances {
             let total = coverage.entry(unit).or_insert(0_u64);
             *total =
@@ -437,35 +439,57 @@ pub fn select_celf_context_packet(
     raw_candidates: &[CelfContextCandidate],
     config: &CelfContextConfig,
 ) -> Result<CelfContextSelectionReceipt, CelfSelectionRefusal> {
+    select_celf_context_packet_with_checkpoint(raw_candidates, config, || Ok(()))
+}
+
+/// Selects the same packet while the caller's request remains live. All work
+/// stays local until the final checkpoint, including the ranked fallback.
+///
+/// # Errors
+///
+/// Propagates the first checkpoint error or selection refusal without returning
+/// a partial trace, recommendation or certificate.
+pub fn select_celf_context_packet_with_checkpoint<E: From<CelfSelectionRefusal>>(
+    raw_candidates: &[CelfContextCandidate],
+    config: &CelfContextConfig,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<CelfContextSelectionReceipt, E> {
+    checkpoint()?;
     if config.token_budget == 0 {
         return Err(CelfSelectionRefusal::InvalidBudget {
             detail: "token_budget must be positive",
-        });
+        }
+        .into());
     }
     if config.max_items == 0 || config.max_items > HARD_MAX_CELF_SELECTED {
         return Err(CelfSelectionRefusal::InvalidBudget {
             detail: "max_items must be within 1..=128",
-        });
+        }
+        .into());
     }
     if raw_candidates.len() > HARD_MAX_CELF_CANDIDATES {
         return Err(CelfSelectionRefusal::InvalidCandidate {
             detail: "candidate count exceeds HARD_MAX_CELF_CANDIDATES",
-        });
+        }
+        .into());
     }
 
     // Canonicalize candidate order and deduplicate by `candidate_id` so input
     // permutation can NEVER alter selection, traces, or certificate digests.
     let mut canonical: BTreeMap<Vec<u8>, CelfContextCandidate> = BTreeMap::new();
     for cand in raw_candidates {
+        checkpoint()?;
         if cand.candidate_id.is_empty() {
             return Err(CelfSelectionRefusal::InvalidCandidate {
                 detail: "candidate_id must be non-empty",
-            });
+            }
+            .into());
         }
         if cand.token_cost == 0 {
             return Err(CelfSelectionRefusal::InvalidCandidate {
                 detail: "token_cost must be positive",
-            });
+            }
+            .into());
         }
         let Some(existing) = canonical.get_mut(&cand.candidate_id) else {
             canonical.insert(cand.candidate_id.clone(), cand.clone());
@@ -476,13 +500,15 @@ pub fn select_celf_context_packet(
         {
             return Err(CelfSelectionRefusal::InvalidCandidate {
                 detail: "same candidate_id has conflicting cost or unit relevances",
-            });
+            }
+            .into());
         }
         existing.base_rank_score_q16 = existing.base_rank_score_q16.max(cand.base_rank_score_q16);
     }
     let candidates: Vec<CelfContextCandidate> = canonical.into_values().collect();
     let candidate_count = candidates.len();
-    validate_score_range(&candidates, &config.unit_weights)?;
+    validate_score_range(&candidates, &config.unit_weights, &mut checkpoint)?;
+    checkpoint()?;
 
     // Check deterministic fallback triggers first (`budget_ms == 0` or `|V| < min`).
     let fallback_reason = if config.budget_ms == 0 {
@@ -502,7 +528,7 @@ pub fn select_celf_context_packet(
     };
 
     if let Some(reason) = fallback_reason {
-        let mut ranked = candidates.clone();
+        let mut ranked: Vec<_> = candidates.iter().collect();
         ranked.sort_by(|a, b| {
             b.base_rank_score_q16
                 .cmp(&a.base_rank_score_q16)
@@ -511,7 +537,8 @@ pub fn select_celf_context_packet(
         let mut selected_ids = Vec::new();
         let mut coverage: BTreeMap<u32, u64> = BTreeMap::new();
         let mut total_tokens: u64 = 0;
-        for cand in &ranked {
+        for cand in ranked {
+            checkpoint()?;
             if selected_ids.len() >= config.max_items {
                 break;
             }
@@ -522,15 +549,15 @@ pub fn select_celf_context_packet(
             }
         }
         let achieved_ppm = evaluate_coverage_objective(&coverage, &config.unit_weights);
-        let initial_gains: Vec<(u128, u64)> = candidates
-            .iter()
-            .map(|c| {
-                (
-                    marginal_gain_ppm(&BTreeMap::new(), c, &config.unit_weights),
-                    c.token_cost,
-                )
-            })
-            .collect();
+        let mut initial_gains = Vec::with_capacity(candidate_count);
+        let empty = BTreeMap::new();
+        for candidate in &candidates {
+            checkpoint()?;
+            initial_gains.push((
+                marginal_gain_ppm(&empty, candidate, &config.unit_weights),
+                candidate.token_cost,
+            ));
+        }
         let upper_bound_ppm = compute_online_upper_bound_ppm(
             0,
             &initial_gains,
@@ -551,6 +578,7 @@ pub fn select_celf_context_packet(
             trace: &[],
             submodularity_violations: 0,
         })?;
+        checkpoint()?;
         return Ok(CelfContextSelectionReceipt {
             mode,
             candidate_count,
@@ -574,6 +602,7 @@ pub fn select_celf_context_packet(
     let mut initial_gains: Vec<(u128, u64)> = Vec::with_capacity(candidate_count);
 
     for (idx, cand) in candidates.iter().enumerate() {
+        checkpoint()?;
         let g = marginal_gain_ppm(&empty_cov, cand, &config.unit_weights);
         initial_gains.push((g, cand.token_cost));
         if cand.token_cost <= config.token_budget {
@@ -613,6 +642,7 @@ pub fn select_celf_context_packet(
     while selected_indices.len() < config.max_items {
         let mut reevals: u32 = 0;
         let committed = loop {
+            checkpoint()?;
             let Some(mut top) = heap.pop() else {
                 break None;
             };
@@ -667,6 +697,7 @@ pub fn select_celf_context_packet(
         if round <= 8 {
             let mut rem: Vec<(u128, u64)> = Vec::new();
             for (idx, other) in candidates.iter().enumerate() {
+                checkpoint()?;
                 if !selected_mask[idx] {
                     rem.push((
                         marginal_gain_ppm(&coverage, other, &config.unit_weights),
@@ -692,6 +723,7 @@ pub fn select_celf_context_packet(
         let (a_size, ref cov_a) = snapshot_coverages[0];
         let (b_size, ref cov_b) = snapshot_coverages[snapshot_coverages.len() - 1];
         for (idx, cand) in candidates.iter().enumerate() {
+            checkpoint()?;
             if selected_mask[idx] {
                 continue;
             }
@@ -747,7 +779,7 @@ pub fn select_celf_context_packet(
         trace: &trace,
         submodularity_violations,
     })?;
-
+    checkpoint()?;
     Ok(CelfContextSelectionReceipt {
         mode,
         candidate_count,

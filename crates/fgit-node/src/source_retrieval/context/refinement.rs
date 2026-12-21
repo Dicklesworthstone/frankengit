@@ -20,17 +20,17 @@ use fgit_crypto::{
 };
 use fgit_forge::history::related::RelatedReport;
 use fgit_graph::GraphNodeId;
+use fgit_graph::refinement::celf_context::select_celf_context_packet_with_checkpoint;
 use fgit_graph::refinement::{
     AllowAllAuthorizer, CancellationPoint, CandidateAuthorizer, CelfContextCandidate,
-    CelfContextConfig, CelfContextSelectionReceipt, CelfSelectionMode, DEFAULT_MIN_CELF_CANDIDATES,
-    GraphRefinementInput, InitialCandidate, PureRustSemanticReranker,
+    CelfContextConfig, CelfContextSelectionReceipt, CelfSelectionMode, CelfSelectionRefusal,
+    DEFAULT_MIN_CELF_CANDIDATES, GraphRefinementInput, InitialCandidate, PureRustSemanticReranker,
     REFINEMENT_ARITHMETIC_PROFILE, RefinementBudget, RefinementChannel, RefinementExecution,
     RefinementIdentity, RefinementOptions, RefinementPipeline, RefinementProfileId,
     RefinementRequest, RefinementTerminal, SearchGenerationVector, SemanticFallbackReason,
     SemanticFeatureVector, SemanticModelPolicy, SemanticRerankerSpec, TenantAuthorizationScope,
     TenantScopedRefinementCache, build_local_candidate_graph_input, build_local_sparse_reranker,
     build_local_statistical_evidence, extract_celf_unit_relevances, extract_local_ngram_features,
-    select_celf_context_packet,
 };
 use fgit_statistics::fallback::{PolicyGate, PolicySelection};
 use fgit_types::{
@@ -477,6 +477,7 @@ impl OneNode {
             execution,
             &features_by_path,
             &neighbors_by_path,
+            || read.is_live() && !cancelled_at(CancellationPoint::BeforeFinalize),
         )
     }
 
@@ -661,6 +662,7 @@ impl OneNode {
             execution,
             &features_by_path,
             &neighbors_by_path,
+            || !live_or_cancelled(CancellationPoint::BeforeFinalize),
         )
     }
 
@@ -832,6 +834,7 @@ impl OneNode {
             execution,
             &features_by_path,
             &neighbors_by_path,
+            || !cancelled_at(CancellationPoint::BeforeFinalize),
         )?;
         Ok(RelatedLiveRefinement {
             mode: live.mode,
@@ -923,40 +926,84 @@ fn budget_for_ms(refine_budget_ms: u64) -> RefinementBudget {
     }
 }
 
+impl From<CelfSelectionRefusal> for RetrievalError {
+    fn from(_: CelfSelectionRefusal) -> Self {
+        Self::Invalid("celf context packet selection")
+    }
+}
+
 fn finalize_live_refinement(
     options: LiveRefinementOptions,
     context_limits: ContextLimits,
     execution: RefinementExecution,
     features_by_path: &BTreeMap<Vec<u8>, SemanticFeatureVector>,
     neighbors_by_path: &BTreeMap<Vec<u8>, Vec<u32>>,
+    mut live: impl FnMut() -> bool,
 ) -> Result<LiveRefinementResult, RetrievalError> {
     // The graph stream has already preserved Initial and drained. Propagate
     // cancellation to the caller that owns Initial before doing any packet work.
-    if let Some(RefinementTerminal::RefinementFailed(failed)) = execution.stream.terminal()
-        && matches!(
-            failed.reason,
-            fgit_graph::refinement::RefinementFailureReason::Cancelled { .. }
-        )
-    {
-        return Err(RetrievalError::Source(
-            crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
-        ));
+    use fgit_graph::refinement::RefinementFailureReason;
+    let terminal = execution
+        .stream
+        .terminal()
+        .ok_or(RetrievalError::Invalid("missing terminal refinement frame"))?;
+    let mut packet_budget_ms = match options.mode {
+        RefineMode::LexicalOnly => 0,
+        RefineMode::Hybrid => options.refine_budget_ms,
+    };
+    if let RefinementTerminal::RefinementFailed(failed) = terminal {
+        match failed.reason {
+            RefinementFailureReason::Cancelled { .. } => {
+                return Err(RetrievalError::Source(
+                    crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+                ));
+            }
+            // Keep the original failure and authorized lexical ranks. A spent
+            // work budget cannot fund another round of greedy selection.
+            RefinementFailureReason::BudgetExceeded { .. } => packet_budget_ms = 0,
+            _ => {}
+        }
     }
 
-    let gen_digest = execution
+    let mut checkpoint = || {
+        if live() {
+            Ok(())
+        } else {
+            Err(RetrievalError::Source(
+                crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+            ))
+        }
+    };
+    checkpoint()?;
+    let initial = execution
         .stream
         .initial()
-        .ok_or(RetrievalError::Invalid("missing initial refinement frame"))?
+        .ok_or(RetrievalError::Invalid("missing initial refinement frame"))?;
+    let gen_digest = initial
         .identity
         .generation_vector
         .digest()
         .map_err(|_| RetrievalError::Invalid("generation vector digest"))?;
 
-    let (semantic_refinement, celf_candidates): (bool, Vec<CelfContextCandidate>) = match execution
-        .stream
-        .terminal()
-    {
-        Some(RefinementTerminal::Refined(frame)) => {
+    let mut candidate = |id: &[u8], score, neighbors: &[u32]| {
+        checkpoint()?;
+        let fallback;
+        let feat = match features_by_path.get(id) {
+            Some(feat) => feat,
+            None => {
+                fallback = extract_local_ngram_features(id);
+                &fallback
+            }
+        };
+        Ok(CelfContextCandidate {
+            candidate_id: id.to_vec(),
+            token_cost: feat.token_count.max(1),
+            base_rank_score_q16: score,
+            unit_relevances: extract_celf_unit_relevances(id, feat, neighbors),
+        })
+    };
+    let (semantic_refinement, celf_candidates) = match terminal {
+        RefinementTerminal::Refined(frame) => {
             let sem_ok = options.mode == RefineMode::Hybrid
                 && options.refine_budget_ms > 0
                 && frame.semantic_fallback.is_none();
@@ -964,49 +1011,20 @@ fn finalize_live_refinement(
                 .candidates
                 .iter()
                 .map(|c| {
-                    let feat = features_by_path
-                        .get(&c.candidate_id)
-                        .cloned()
-                        .unwrap_or_else(|| extract_local_ngram_features(&c.candidate_id));
                     let nbrs = neighbors_by_path
                         .get(&c.candidate_id)
                         .map_or(&[][..], Vec::as_slice);
-                    CelfContextCandidate {
-                        candidate_id: c.candidate_id.clone(),
-                        token_cost: feat.token_count.max(1),
-                        base_rank_score_q16: c.explanation.final_score_q16,
-                        unit_relevances: extract_celf_unit_relevances(&c.candidate_id, &feat, nbrs),
-                    }
+                    candidate(&c.candidate_id, c.explanation.final_score_q16, nbrs)
                 })
-                .collect();
+                .collect::<Result<Vec<_>, RetrievalError>>()?;
             (sem_ok, items)
         }
-        _ => {
-            let items = execution
-                .stream
-                .initial()
-                .map(|init| {
-                    init.candidates
-                        .iter()
-                        .map(|c| {
-                            let feat = features_by_path
-                                .get(&c.candidate_id)
-                                .cloned()
-                                .unwrap_or_else(|| extract_local_ngram_features(&c.candidate_id));
-                            CelfContextCandidate {
-                                candidate_id: c.candidate_id.clone(),
-                                token_cost: feat.token_count.max(1),
-                                base_rank_score_q16: c.initial_score_q16,
-                                unit_relevances: extract_celf_unit_relevances(
-                                    &c.candidate_id,
-                                    &feat,
-                                    &[],
-                                ),
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+        RefinementTerminal::RefinementFailed(_) => {
+            let items = initial
+                .candidates
+                .iter()
+                .map(|c| candidate(&c.candidate_id, c.initial_score_q16, &[]))
+                .collect::<Result<Vec<_>, RetrievalError>>()?;
             (false, items)
         }
     };
@@ -1018,15 +1036,11 @@ fn finalize_live_refinement(
             .clamp(1, MAX_CELF_TOKEN_BUDGET),
         max_items: context_limits.max_files.clamp(1, 128),
         min_celf_candidates: options.min_celf_candidates,
-        budget_ms: if options.mode == RefineMode::LexicalOnly {
-            0
-        } else {
-            options.refine_budget_ms
-        },
+        budget_ms: packet_budget_ms,
         unit_weights: BTreeMap::new(),
     };
-    let celf_receipt = select_celf_context_packet(&celf_candidates, &celf_cfg)
-        .map_err(|_| RetrievalError::Invalid("celf context packet selection"))?;
+    let celf_receipt =
+        select_celf_context_packet_with_checkpoint(&celf_candidates, &celf_cfg, checkpoint)?;
 
     Ok(LiveRefinementResult {
         mode: options.mode,
@@ -1509,6 +1523,53 @@ mod tests {
             let both = &all.stream.initial().unwrap().candidates;
             assert_eq!(both.len(), 2);
             assert_eq!(both[1].initial_score_q16, 65_536 / 62);
+            let mut limited = all.stream.initial().unwrap().identity.clone();
+            limited.budget.max_work_units = 1;
+            let spent = RefinementPipeline::execute(
+                RefinementRequest {
+                    identity: limited,
+                    initial_candidates: both,
+                    graph_input: None,
+                    semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                    authorizer: &AllowAllAuthorizer,
+                    options: RefinementOptions::default(),
+                },
+                None,
+                &mut |_| false,
+            )
+            .unwrap();
+            let fallback = finalize_live_refinement(
+                LiveRefinementOptions {
+                    mode: RefineMode::Hybrid,
+                    refine_budget_ms: 50,
+                    min_celf_candidates: 2,
+                    ..LiveRefinementOptions::default()
+                },
+                ContextLimits::default(),
+                spent,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                || true,
+            )
+            .expect("retain the two ranked lexical hits");
+            assert!(matches!(
+                fallback.execution.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f)) if f.initial_preserved
+                    && matches!(f.reason, RefinementFailureReason::BudgetExceeded { .. })
+            ));
+            assert_eq!(
+                fallback.celf_receipt.mode,
+                CelfSelectionMode::DeterministicTopKFallback {
+                    reason: fgit_graph::refinement::CelfFallbackReason::ZeroTimeBudget,
+                }
+            );
+            assert!(fallback.celf_receipt.trace.is_empty());
+            assert_eq!(
+                fallback.celf_receipt.selected_ids,
+                both.iter()
+                    .map(|c| c.candidate_id.clone())
+                    .collect::<Vec<_>>()
+            );
             let one = run(&OnlyBeta, 1, None).unwrap();
             let initial = one.stream.initial().unwrap();
             assert_eq!(initial.candidates.len(), 1);

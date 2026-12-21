@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use fgit_crypto::{IdentityDomain, internal_object_id, sha256_digest};
+use fgit_graph::refinement::celf_context::select_celf_context_packet_with_checkpoint;
 use fgit_graph::refinement::{
     AllowAllAuthorizer, CandidateAuthorizer, CelfContextCandidate, CelfContextConfig,
     CelfFallbackReason, CelfSelectionMode, CelfSelectionRefusal, InitialCandidate,
@@ -94,6 +95,51 @@ fn distinct_unit(id: u8, cost: u64, relevance: u64) -> CelfContextCandidate {
         token_cost: cost,
         base_rank_score_q16: 1,
         unit_relevances: BTreeMap::from([(u32::from(id), relevance)]),
+    }
+}
+
+#[test]
+fn context_selection_stops_at_each_checkpoint_without_delivering_a_partial_packet() {
+    #[derive(Debug, Eq, PartialEq)]
+    enum Stop {
+        Cancelled,
+        Refused(CelfSelectionRefusal),
+    }
+    impl From<CelfSelectionRefusal> for Stop {
+        fn from(reason: CelfSelectionRefusal) -> Self {
+            Self::Refused(reason)
+        }
+    }
+
+    let inputs: Vec<_> = (1..=8).map(|id| distinct_unit(id, 1, 10)).collect();
+    for budget_ms in [0, 50] {
+        let cfg = CelfContextConfig {
+            max_items: 4,
+            min_celf_candidates: 2,
+            budget_ms,
+            ..CelfContextConfig::default()
+        };
+        let expected = select_celf_context_packet(&inputs, &cfg).expect("uninterrupted packet");
+        let mut polls = 0;
+        let run = |polls: &mut usize, cancel_at: usize| {
+            select_celf_context_packet_with_checkpoint(&inputs, &cfg, || {
+                *polls += 1;
+                if *polls == cancel_at {
+                    return Err(Stop::Cancelled);
+                }
+                Ok(())
+            })
+        };
+        assert_eq!(run(&mut polls, 0).unwrap(), expected);
+        assert!(polls > inputs.len(), "must poll beyond admission");
+        for cancel_at in 1..=polls {
+            let mut calls = 0;
+            assert_eq!(run(&mut calls, cancel_at), Err(Stop::Cancelled));
+            assert_eq!(calls, cancel_at, "first cancellation must stop all work");
+        }
+        let mut retry_polls = 0;
+        assert_eq!(run(&mut retry_polls, 0).unwrap(), expected);
+        assert_eq!(retry_polls, polls);
     }
 }
 
