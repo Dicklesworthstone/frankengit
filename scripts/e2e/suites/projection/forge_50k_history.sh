@@ -14,11 +14,12 @@
 #     4. Continues publishing on schema v2, compacts chunk 2
 #        (migrated_from_v1=false), verifies persisted `forge_read_model.fsqlite`
 #        creation, wipes the disposable derived DB, and asserts byte-identical
-#        `fg issue list` output after cold rebuild.
+#        `fg issue list` output after cold rebuild. Resumes the first page's
+#        exact token across the rebuild and checks every remaining issue.
 #   Phase B (runs when `FGE_50K_FIXTURE_DIR` points to an exported 50,000-event
 #     persisted node produced by `forge_50k_history_and_migration`):
-#     1. Measures cold `fg issue list` and `fg pr list` latency (ms) and peak
-#        child RSS (KiB) directly against the real 51,000-event persisted node.
+#     1. Measures list latency and records the cumulative child high-water
+#        RSS (KiB) through each CLI call on a real 51,000-event persisted node.
 #     2. Launches real `fg serve-http` over loopback TCP and verifies:
 #          - GET /api/v1/issues?limit=25 (HTTP 200, Issue #1 present)
 #          - GET /api/v1/pulls?limit=25  (HTTP 200, PR #1 present)
@@ -44,7 +45,6 @@ fge_init projection-forge-50k-history
 fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.7
-fge_context evidence_class bounded_50k_history_read_model_and_v1_v2_migration
 SOURCE_SHA="$(fge__git_revision "$REPO_ROOT")"
 fge_context git_sha "$SOURCE_SHA"
 fge_context non_claim 'Drives the real prebuilt fg binary (plus optional pre-change OLD_FG_BIN and optional exported 51,000-event persisted node) on local Linux loopback. Does not claim multi-host durability or release-profile completion.'
@@ -54,10 +54,26 @@ fge_register_secret "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 fge_register_secret "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 fge_register_secret "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
+projection_tools_available() {
+  [[ -f "${FG_BIN:-}" && -x "$FG_BIN" ]] && command -v python3
+}
+
+projection_fixture_available() {
+  [[ -d "$1/node" && -f "$1/meta.json" && -f "$1/credentials" && -f "$1/pr1_candidate.bundle" ]]
+}
+
+FIXTURE_50K="${FGE_50K_FIXTURE_DIR:-}"
+if [ -n "$FIXTURE_50K" ]; then
+  fge_context scale_50k_mode "real_51000_event_persisted_node"
+  fge_context evidence_class bounded_50k_history_read_model_and_v1_v2_migration
+else
+  fge_context scale_50k_mode "live_cli_v1_v2_without_preseeded_50k"
+  fge_context evidence_class live_cli_v1_v2_migration_and_projection_rebuild
+fi
+
 fge_phase setup
-fge_assert_cmd X2MV47-001 "Prebuilt FG_BIN and python3 are available" \
-  bash -c 'test -n "$1" -a -x "$1" && command -v python3 >/dev/null' _ "${FG_BIN:-}"
-if [ -z "${FG_BIN:-}" ] || [ ! -x "$FG_BIN" ]; then
+fge_assert_cmd X2MV47-001 "Prebuilt FG_BIN and python3 are available" projection_tools_available
+if ! projection_tools_available >/dev/null; then
   exit 1
 fi
 FG_SHA="$(fge_digest_file "$FG_BIN")"
@@ -72,20 +88,21 @@ else
   fge_context old_binary_sha256 "none_using_fg_bin_v1_node"
 fi
 
-FIXTURE_50K="${FGE_50K_FIXTURE_DIR:-}"
 if [ -n "$FIXTURE_50K" ]; then
   fge_assert_cmd X2MV47-003 "Provided FGE_50K_FIXTURE_DIR contains exported node and meta.json" \
-    bash -c 'test -d "$1/node" -a -f "$1/meta.json" -a -f "$1/credentials" -a -f "$1/pr1_candidate.bundle"' _ "$FIXTURE_50K"
-  fge_context scale_50k_mode "real_51000_event_persisted_node"
-else
-  fge_context scale_50k_mode "live_cli_v1_v2_without_preseeded_50k"
+    projection_fixture_available "$FIXTURE_50K"
+  if ! projection_fixture_available "$FIXTURE_50K"; then
+    exit 1
+  fi
 fi
 
 WORK="$(fge_tempdir forge-50k-history)"
 METRICS_JSON="$WORK/metrics.json"
 
 fge_phase action
-fge_run_timeout 180 forge-50k-driver env PYTHONDONTWRITEBYTECODE=1 python3 - "$FG_BIN" "$OLD_BIN" "$FIXTURE_50K" "$WORK" "$METRICS_JSON" <<'PY'
+# Keep Python assertions enabled even when the caller sets PYTHONOPTIMIZE.
+driver_exit=0
+fge_run_timeout 180 forge-50k-driver python3 -I -B - "$FG_BIN" "$OLD_BIN" "$FIXTURE_50K" "$WORK" "$METRICS_JSON" <<'PY' || driver_exit=$?
 import json
 import os
 import resource
@@ -161,13 +178,26 @@ def raw_http_exchange(host, port, raw_req):
 mig_root = os.path.join(work_dir, "migration_node")
 os.makedirs(mig_root, mode=0o700, exist_ok=True)
 
-# If OLD_FG_BIN was provided, prove it genuinely predates `webhook compact`.
+# A current binary also exits 2 when compact has no arguments. Require the
+# pre-compaction CLI's specific unknown-subcommand refusal, not a usage error.
 old_lacks_compact = None
 if old_bin:
     probe = subprocess.run([old_bin, "webhook", "compact"], capture_output=True, text=True)
-    old_lacks_compact = probe.returncode != 0
+    try:
+        refusal = json.loads(probe.stderr)
+    except ValueError as error:
+        raise RuntimeError("OLD_FG_BIN did not return a structured webhook refusal") from error
+    old_lacks_compact = (
+        probe.returncode == 2
+        and not probe.stdout
+        and refusal == {
+            "type": "webhook_error",
+            "schema_version": 1,
+            "error": "unknown webhook subcommand: compact",
+        }
+    )
     if not old_lacks_compact:
-        raise RuntimeError("expected pre-change OLD_FG_BIN to predate `webhook compact`")
+        raise RuntimeError("OLD_FG_BIN must explicitly refuse compact as an unknown webhook subcommand")
 
 # Create a real persisted v1 node with 2 issues + 1 comment using v1_creator.
 run_fg(v1_creator, ["init", mig_root, tenant, repo, "sha1"])
@@ -243,6 +273,21 @@ v2_list_json = json.loads(v2_list_out)
 assert len(v2_list_json["issues"]) == 3, f"expected 3 issues on v2, got {v2_list_json}"
 assert v2_list_json["issues"][2]["title"] == "Post-migration v2 issue #3"
 
+def issue_page(previous=None):
+    args = ["issue", "list", mig_root, tenant, repo, "--trusted-local",
+            "--limit", "1", "--object-format", "sha1"]
+    if previous is not None:
+        args.extend(["--after", str(previous["next_after"]),
+                     "--expected-head", previous["snapshot_token"]])
+    raw, _, _ = run_fg(fg_bin, args)
+    page = json.loads(raw)
+    assert page["source_head"] == v2_list_json["source_head"]
+    assert page["snapshot_token"] == v2_list_json["snapshot_token"]
+    assert page["node_closed"] is True and page["count"] == 1
+    return page
+
+first = issue_page()
+assert first["next_after"] == 1 and first["has_more"] is True
 rm_path = os.path.join(mig_root, "projections", "forge_read_model.fsqlite")
 assert os.path.isfile(rm_path), f"expected persistent read model at {rm_path}"
 os.unlink(rm_path)
@@ -253,8 +298,16 @@ v2_rebuilt_out, v2_rebuilt_ms, _ = run_fg(fg_bin, [
 assert v2_rebuilt_out == v2_list_out, "cold rebuild issue list JSON must be byte-identical"
 assert os.path.isfile(rm_path), "cold rebuild must recreate forge_read_model.fsqlite"
 
+second = issue_page(first)
+assert second["next_after"] == 2 and second["has_more"] is True
+last = issue_page(second)
+assert last["next_after"] is None and last["has_more"] is False
+resumed = first["issues"] + second["issues"] + last["issues"]
+assert resumed == v2_list_json["issues"], "rebuild changed pinned pagination"
+
 metrics = {
     "phase_a_migration": {
+        "resumed_issue_numbers": [row["number"] for row in resumed],
         "used_pre_change_old_fg_bin": bool(old_bin),
         "old_bin_lacks_webhook_compact": old_lacks_compact,
         "v1_issue_list_ms": v1_list_ms,
@@ -313,6 +366,7 @@ if fixture_50k:
     pr_list_json = json.loads(pr_list_out)
     assert len(pr_list_json["pull_requests"]) == 25
     assert pr_list_json["pull_requests"][0]["number"] == 1
+    assert pr_list_json["snapshot_token"] == cold_iss_json["snapshot_token"]
 
     # 4. Live `fg serve-http` serving /api/v1/issues, /api/v1/pulls, and
     #    protected-branch merge of PR #1 over real loopback TCP.
@@ -343,25 +397,34 @@ if fixture_50k:
         tok_a = "a" * 64
         tok_c = "c" * 64
 
+        agent = "User-Agent: frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)\r\n"
         req_issues = (
             f"GET {route}/api/v1/issues?limit=25 HTTP/1.1\r\n"
+            f"{agent}"
             f"Host: {host}:{port}\r\n"
             f"Authorization: Bearer {tok_d}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         code_i, body_i, http_issues_ms = raw_http_exchange(host, port, req_issues)
         assert code_i == 200, f"GET /api/v1/issues returned {code_i}: {body_i}"
-        assert "Initial issue before 50k events" in body_i
+        http_issues = json.loads(body_i)
+        assert http_issues["snapshot_token"] == cold_iss_json["snapshot_token"]
+        assert http_issues["issues"][0]["number"] == 1
+        assert http_issues["issues"][0]["title"] == "Initial issue before 50k events"
 
         req_pulls = (
             f"GET {route}/api/v1/pulls?limit=25 HTTP/1.1\r\n"
+            f"{agent}"
             f"Host: {host}:{port}\r\n"
             f"Authorization: Bearer {tok_a}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         code_p, body_p, http_pulls_ms = raw_http_exchange(host, port, req_pulls)
         assert code_p == 200, f"GET /api/v1/pulls returned {code_p}: {body_p}"
-        assert '"number":1' in body_p
+        http_prs = json.loads(body_p)
+        assert http_prs["snapshot_token"] == pr_list_json["snapshot_token"]
+        assert http_prs["pull_requests"][0]["number"] == 1
+        assert http_prs["pull_requests"][0]["state"] == "open"
 
         boundary = "review-boundary"
         mp_body = (
@@ -375,6 +438,7 @@ if fixture_50k:
         ).encode("ascii") + pr1_bundle + f"\r\n--{boundary}--\r\n".encode("ascii")
         req_merge = (
             f"POST {route}/api/v1/pulls/1/merge HTTP/1.1\r\n"
+            f"{agent}"
             f"Host: {host}:{port}\r\n"
             f"Authorization: Bearer {tok_c}\r\n"
             f"Content-Type: multipart/form-data; boundary={boundary}\r\n"
@@ -384,19 +448,27 @@ if fixture_50k:
         ).encode("ascii") + mp_body
         code_m, body_m, http_merge_ms = raw_http_exchange(host, port, req_merge)
         assert code_m == 200, f"POST /api/v1/pulls/1/merge returned {code_m}: {body_m}"
-        assert '"outcome":"committed"' in body_m, f"merge did not commit: {body_m}"
+        merge = json.loads(body_m)
+        assert merge["outcome"] == "committed" and merge["subject"]["number"] == 1, merge
 
+        # The fourth request ends the bounded server. Read its high-water
+        # mark while it is still live, after the protected merge.
+        server_mem = proc_rss_kib(srv.pid)
+        assert server_mem["vm_hwm_kib"] > 0, "missing live server memory sample"
         req_post_merge = (
             f"GET {route}/api/v1/pulls?limit=5 HTTP/1.1\r\n"
+            f"{agent}"
             f"Host: {host}:{port}\r\n"
             f"Authorization: Bearer {tok_a}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         code_pm, body_pm, http_post_merge_ms = raw_http_exchange(host, port, req_post_merge)
         assert code_pm == 200, f"post-merge GET /api/v1/pulls returned {code_pm}: {body_pm}"
-        assert '"state":"merged"' in body_pm, f"PR #1 not merged: {body_pm}"
+        after_merge = json.loads(body_pm)
+        assert after_merge["snapshot_token"] != http_prs["snapshot_token"]
+        merged = after_merge["pull_requests"][0]
+        assert merged["number"] == 1 and merged["state"] == "merged", merged
 
-        server_mem = proc_rss_kib(srv.pid)
         srv_rc = srv.wait(timeout=30)
         srv_stderr = srv.stderr.read()
         assert srv_rc == 0, f"fg serve-http exited {srv_rc}: {srv_stderr}"
@@ -411,6 +483,7 @@ if fixture_50k:
 
     metrics["phase_b_50k_live_binary"] = {
         "total_canonical_events": meta["total_events"],
+        "cli_peak_rss_scope": "cumulative_children_through_each_cli_call",
         "cold_fg_issue_list_ms": cold_iss_ms,
         "cold_fg_issue_list_peak_rss_kib": cold_iss_rss,
         "warm_fg_issue_list_ms": warm_iss_ms,
@@ -430,16 +503,26 @@ with open(metrics_path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 print(json.dumps(metrics, sort_keys=True))
 PY
-fge_assert_exit X2MV47-004 0 "$FGE_LAST_EXIT" \
-  "live fg binary v1->v2 migration, cold rebuild parity, and 50k-event CLI/HTTP/protected-merge checks passed"
+fge_assert_exit X2MV47-004 0 "$driver_exit" \
+  "live fg binary v1->v2 migration, cold rebuild parity and pinned issue continuation"
+if [ "$driver_exit" -ne 0 ]; then
+  exit "$driver_exit"
+fi
 
 fge_phase assert
-fge_assert_cmd X2MV47-005 "metrics JSON artifact exists and parses cleanly" \
-  env PYTHONDONTWRITEBYTECODE=1 python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["phase_a_migration"]["compact_chunk1_migrated_from_v1"] is True and d["phase_a_migration"]["cold_rebuild_byte_identical"] is True' "$METRICS_JSON"
+fge_assert_cmd X2MV47-005 "metrics confirm migration, rebuild and one complete pinned traversal" \
+  python3 -I -B -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as metrics:
+    a = json.load(metrics)["phase_a_migration"]
+assert a["compact_chunk1_migrated_from_v1"] is True
+assert a["cold_rebuild_byte_identical"] is True
+assert a["resumed_issue_numbers"] == [1, 2, 3]
+' "$METRICS_JSON"
 
 if [ -n "$FIXTURE_50K" ]; then
   fge_assert_cmd X2MV47-006 "50k-event live binary reads, HTTP routes, and protected merge stayed within stated latency/memory bounds" \
-    env PYTHONDONTWRITEBYTECODE=1 python3 -c '
+    python3 -I -B -c '
 import json, sys
 b = json.load(open(sys.argv[1]))["phase_b_50k_live_binary"]
 assert b["total_canonical_events"] >= 50000, b
@@ -449,7 +532,7 @@ assert b["fg_pr_list_ms"] < 5000, b
 assert b["http_get_issues_ms"] < 5000, b
 assert b["http_get_pulls_ms"] < 5000, b
 assert b["http_protected_merge_pr1_ms"] < 15000, b
-assert b["serve_http_mem"]["vm_hwm_kib"] < 1024 * 1024, b
+assert 0 < b["serve_http_mem"]["vm_hwm_kib"] < 1024 * 1024, b
 ' "$METRICS_JSON"
 fi
 
