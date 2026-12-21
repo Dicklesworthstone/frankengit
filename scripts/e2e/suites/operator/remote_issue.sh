@@ -63,7 +63,7 @@ for format in sha1 sha256; do
     done
   done
 done
-fge_capture entrypoint-receipts python3 - "$SUMMARY" "$FG_BIN" "$E2E_ROOT/../.." <<'PY' || true
+fge_capture entrypoint-receipts python3 -I -B - "$SUMMARY" "$FG_BIN" "$E2E_ROOT/../.." <<'PY' || true
 import hashlib, json, sys
 from pathlib import Path
 summary = json.loads(Path(sys.argv[1]).read_text())

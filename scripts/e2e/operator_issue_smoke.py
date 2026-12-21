@@ -13,9 +13,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -328,8 +330,44 @@ def forge_case(campaign: OperatorCampaign, server: HttpServer, directory: Path, 
     campaign.facts[f"{fmt}_forge_additive_grant_twins"] = True
 
 
-def run_case(campaign: OperatorCampaign, fmt: str) -> None:
-    directory = campaign.work / fmt
+def outside_checkout(directory: Path) -> bool:
+    for parent in (directory, *directory.parents):
+        if parent.name == ".git":
+            return False
+        try:
+            (parent / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
+@contextmanager
+def issue_fixture_root(work: Path):
+    """Keep request slots outside checkouts even when the journal lives in target/."""
+    work = work.resolve(strict=True)
+    if outside_checkout(work):
+        yield work
+        return
+
+    for candidate in (Path(tempfile.gettempdir()), Path("/var/tmp"), Path("/tmp")):
+        try:
+            parent = candidate.resolve(strict=True)
+            if not outside_checkout(parent):
+                continue
+            root = Path(tempfile.mkdtemp(prefix="fg-issue-", dir=parent))
+        except OSError:
+            continue
+        # Only this fresh directory belongs to the campaign. Preserve the
+        # repository, requests and recovery records on every exceptional exit.
+        yield root
+        shutil.rmtree(root)
+        return
+    raise RuntimeError("Set TMPDIR to a writable directory outside Git checkouts")
+
+
+def run_case(campaign: OperatorCampaign, fmt: str, fixture_root: Path) -> None:
+    directory = fixture_root / fmt
     directory.mkdir(mode=0o700)
     root = directory / "repository"
     campaign.run("init", root, TENANT, REPOSITORY, fmt)
@@ -500,20 +538,22 @@ def main() -> None:
         require(runtime.get("type") == "js_runtime_identity" and runtime.get("corpus_started") is False,
                 "runtime probe did not return its explicit identity-only result")
         summary["node_version"] = runtime["node"]
-        for fmt in ("sha1", "sha256"):
-            run_case(campaign, fmt)
-        commands = [json.loads(line) for line in campaign.journal.read_text().splitlines()]
-        summary["entrypoint_runs"] = []
-        for path in summary["entrypoints"]:
-            calls = [row for row in commands if row.get("kind") == "operator"
-                     and Path(row["command"][1]) == ROOT / path]
-            row = {"path": path, "client_sha256": file_sha256(ROOT / path),
-                   "binary_sha256": summary["binary_sha256"],
-                   "success_count": sum(call["exit"] == 0 for call in calls),
-                   "expected_nonzero_count": sum(call["exit"] != 0 for call in calls)}
-            require(row["success_count"] > 0 and row["expected_nonzero_count"] > 0,
-                    "selected issue/inbox entrypoint lacks an actual success or expected-nonzero invocation")
-            summary["entrypoint_runs"].append(row)
+        with issue_fixture_root(campaign.work) as fixtures:
+            summary["fixture_root"] = str(fixtures)
+            for fmt in ("sha1", "sha256"):
+                run_case(campaign, fmt, fixtures)
+            commands = [json.loads(line) for line in campaign.journal.read_text().splitlines()]
+            summary["entrypoint_runs"] = []
+            for path in summary["entrypoints"]:
+                calls = [row for row in commands if row.get("kind") == "operator"
+                         and Path(row["command"][1]) == ROOT / path]
+                row = {"path": path, "client_sha256": file_sha256(ROOT / path),
+                       "binary_sha256": summary["binary_sha256"],
+                       "success_count": sum(call["exit"] == 0 for call in calls),
+                       "expected_nonzero_count": sum(call["exit"] != 0 for call in calls)}
+                require(row["success_count"] > 0 and row["expected_nonzero_count"] > 0,
+                        "selected issue/inbox entrypoint lacks an actual success or expected-nonzero invocation")
+                summary["entrypoint_runs"].append(row)
         summary["complete"] = True
     except BaseException as error:
         summary["failure"] = f"{type(error).__name__}: {error}"

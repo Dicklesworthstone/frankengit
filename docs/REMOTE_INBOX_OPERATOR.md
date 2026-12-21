@@ -292,6 +292,13 @@ cannot disclose discussion inboxes, nor discussion read grants issue inboxes;
 each permitted disclosure twin adds only its missing read scope. The receipt
 binds each selected entrypoint's client and native
 binary digests and actual successful/expected-nonzero invocation counts.
+The default evidence directory lives inside the checkout. The campaign keeps
+the command journal there and creates a separate private directory outside
+Git for its temporary repositories and retry requests. It removes that
+directory after a successful run and records its path in the summary for
+recovery after a failure. Set `TMPDIR` to a writable location outside Git if
+the system temporary directories are also inside checkouts. A private campaign
+directory already outside Git continues to hold its own fixtures.
 `./scripts/verify.sh operator` selects this campaign with its one native build and
 pinned Node runtime. A direct campaign run against a retained binary qualifies
 only that named producer, not the current source, crash

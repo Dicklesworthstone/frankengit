@@ -16,10 +16,48 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from operator_issue_smoke import OperatorCampaign, issue_fixture_root
+
 E2E = Path(__file__).resolve().parents[1]
 ROOT = E2E.parents[1]
-sys.path.insert(0, str(E2E))
-from operator_issue_smoke import OperatorCampaign
+
+
+class IssueFixtureTests(unittest.TestCase):
+    def test_checkout_artifacts_use_private_scratch_and_keep_the_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp).resolve()
+            (checkout / ".git").mkdir()
+            work = checkout / "target" / "campaign"
+            work.mkdir(parents=True)
+            journal = work / "commands.jsonl"
+            journal.write_text("retained")
+            with issue_fixture_root(work) as root:
+                self.assertNotIn(checkout, root.parents)
+                self.assertEqual(root, root.resolve(strict=True))
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+                (root / "fixture").mkdir()
+                with issue_fixture_root(root) as direct:
+                    self.assertEqual(direct, root)
+                self.assertTrue((root / "fixture").is_dir())
+            self.assertFalse(root.exists())
+            self.assertEqual(journal.read_text(), "retained")
+
+    def test_failed_run_retains_private_requests_even_behind_a_git_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp).resolve()
+            (checkout / ".git").write_text("gitdir: elsewhere")
+            work = checkout / "results"
+            work.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with issue_fixture_root(work) as root:
+                    self.assertNotIn(checkout, root.parents)
+                    self.addCleanup(root.rmdir)
+                    request = root / "request"
+                    request.write_text("recoverable")
+                    self.addCleanup(request.unlink)
+                    raise RuntimeError("interrupted")
+            self.assertEqual(request.read_text(), "recoverable")
 
 
 class OperatorCommandTests(unittest.TestCase):
