@@ -9,8 +9,9 @@
 //! - Single data or XOR parity loss reads **only `k / l` local-group peer shards**
 //!   (`4` of `8` under `(8, 2, 2)`, cutting repair I/O by 50%) via
 //!   [`fgit_raptorq::reconstruct_single_shard_local`].
-//! - Multiple losses in a group and missing global parity require global
-//!   recovery. Publication requires the original commitments to match.
+//! - With a verified primary, regenerate global parity directly and confine
+//!   same-group decoding to the damaged chunk. Primary loss still requires
+//!   whole-object recovery. All restored bytes must match their commitments.
 //! - Repair acquires `try_object_gc_lease()`
 //!   and revalidates the live `RepositoryAuthorityHead` + retention membership
 //!   before renaming atomic `.pending` files (`AGENTS.md §5.5`).
@@ -22,12 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_crypto::{DigestHasher, Sha256Hasher, sha256_digest};
-use fgit_object_fabric::fabric::StoreRefusal;
+use fgit_object_fabric::fabric::{StoreRefusal, VerifiedObject};
 use fgit_raptorq::{
     CHUNK_BLOCK_BYTES, LRC_DURABLE_CLASS, LrcChunkDescriptor, LrcChunkedManifest, LrcGeometry,
-    MAX_LRC_MANIFEST_BYTES, MAX_LRC_SHARD_BYTES, RaptorRefusal, encode_chunk_lrc,
-    encode_object_lrc, reconstruct_chunk_lrc, reconstruct_object_lrc,
-    reconstruct_single_shard_local,
+    LrcReconstructionStats, LrcShardRole, MAX_LRC_MANIFEST_BYTES, MAX_LRC_SHARD_BYTES,
+    RaptorRefusal, StreamingObjectVerifier, encode_chunk_lrc, encode_object_lrc,
+    reconstruct_chunk_lrc, reconstruct_object_lrc, reconstruct_single_shard_local,
 };
 use fgit_repair::{
     DEFAULT_POR_CHALLENGES, PoRChallenge, PoRNonceGuard, PoRRefusal, respond_por_challenge,
@@ -143,8 +144,8 @@ impl Default for LrcRepairOptions {
     }
 }
 
-/// Receipt emitted by `OneNode::repair_raptorq_lrc_in` including exact single-shard
-/// local-XOR bandwidth-reduction measurements.
+/// Receipt emitted by `OneNode::repair_raptorq_lrc_in`. Shard I/O excludes
+/// the primary object scan, metadata and manifest reads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LrcRepairReport {
     pub authority_head: RepositoryAuthorityHeadId,
@@ -169,7 +170,7 @@ pub struct LrcRepairReport {
     pub repair_bytes_read: u64,
     /// Wire bytes of the first `k` data shards, once per reconstructed chunk.
     pub global_equivalent_bytes: u64,
-    /// Measured bandwidth reduction vs global `k`-shard read, in per-mille (`500` = 50.0%).
+    /// Reduction in peer bytes vs a global `k`-shard read, in per-mille.
     pub bandwidth_reduction_per_mille: u64,
     pub dry_run_repairable_objects: usize,
     pub surviving_domains_min: usize,
@@ -593,6 +594,26 @@ impl<'a> LrcChunkRepair<'a> {
             .sum()
     }
 
+    fn only_global_parity_missing(&self, geometry: LrcGeometry) -> bool {
+        !self.missing.is_empty()
+            && self.missing.iter().all(|&domain| {
+                matches!(
+                    geometry.shard_role(domain),
+                    Some(LrcShardRole::GlobalRaptorQParity { .. })
+                )
+            })
+    }
+
+    fn payload_in<'b>(&self, body: &'b [u8]) -> Result<&'b [u8], StorageMaintenanceRefusal> {
+        let start = usize::try_from(self.chunk.byte_offset)
+            .map_err(|_| RaptorRefusal::CandidateLengthMismatch)?;
+        let end = start
+            .checked_add(self.chunk.byte_len as usize)
+            .ok_or(RaptorRefusal::CandidateLengthMismatch)?;
+        body.get(start..end)
+            .ok_or_else(|| RaptorRefusal::CandidateLengthMismatch.into())
+    }
+
     fn gather(
         &mut self,
         roots: &[PathBuf],
@@ -676,6 +697,22 @@ impl<'a> LrcChunkRepair<'a> {
         self.survivors.sort_unstable_by_key(|(domain, _)| *domain);
         self.missing.sort_unstable();
         Ok(())
+    }
+
+    fn decode_chunk(
+        &self,
+        manifest: &LrcChunkedManifest,
+        security: &asupersync::security::SecurityContext,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<u8>, LrcReconstructionStats), StorageMaintenanceRefusal> {
+        let inputs: Vec<_> = self
+            .survivors
+            .iter()
+            .map(|(domain, bytes)| (*domain, bytes.as_slice()))
+            .collect();
+        lrc_codec(live, |live| {
+            reconstruct_chunk_lrc(manifest, self.chunk.chunk_index, &inputs, security, live)
+        })
     }
 
     fn stage_reencoded(
@@ -940,8 +977,9 @@ impl OneNode {
     }
 
     /// Checks primaries and shard metadata. With a healthy primary, a single
-    /// data or local parity erasure needs only `k / l` peers. Missing global
-    /// parity and two losses in one group use full reconstruction. Use
+    /// data or local parity erasure needs only `k / l` peers. Global parity
+    /// alone can be rebuilt from the primary. Two losses in one group use
+    /// global reconstruction for the affected chunk. Use
     /// [`Self::audit_por_lrc_in`] to check shards outside the repair read set.
     pub async fn repair_raptorq_lrc_in(
         &self,
@@ -1041,7 +1079,9 @@ impl OneNode {
                 .clone();
             verified_epochs.insert(meta.key_epoch);
 
-            let primary_healthy = self.check_primary_object_healthy_lrc(*oid, &manifest);
+            let primary =
+                self.verified_lrc_primary(&manifest, &mut || caller_live() && request.is_live())?;
+            let primary_healthy = primary.is_some();
             if !primary_healthy {
                 objects_missing_or_corrupt = objects_missing_or_corrupt.saturating_add(1);
             }
@@ -1111,18 +1151,45 @@ impl OneNode {
             }
 
             let mut live = || caller_live() && request.is_live();
-            let mut local_only = primary_healthy;
-            if local_only {
-                for repair in &mut repairs {
-                    if !repair.try_local(&validated.roots, &manifest, &mut live)? {
-                        local_only = false;
-                        break;
-                    }
-                }
-            }
-
             let mut primary_replacement = None;
-            if !local_only {
+            if let Some(primary) = primary {
+                // A healthy primary already proves the complete object. Work
+                // on affected chunks only, retaining just their replacements.
+                for repair in &mut repairs {
+                    if repair.missing.is_empty() {
+                        continue;
+                    }
+                    let source = repair.payload_in(primary.payload())?;
+                    if repair.only_global_parity_missing(manifest.geometry) {
+                        // No XOR group covers these domains. Regenerate the
+                        // exact descriptor even during preview before counting
+                        // the erasure as repairable.
+                        repair.stage_reencoded(&manifest, source, &verify_security, &mut live)?;
+                    } else if repair.try_local(&validated.roots, &manifest, &mut live)? {
+                        local_xor_repairs = local_xor_repairs.saturating_add(repair.staged.len());
+                    } else {
+                        repair.gather_all(&validated.roots, *oid, &mut live)?;
+                        let (payload, stats) =
+                            repair.decode_chunk(&manifest, &verify_security, &mut live)?;
+                        if payload != source {
+                            return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
+                        }
+                        local_xor_repairs =
+                            local_xor_repairs.saturating_add(stats.local_xor_repairs);
+                        global_raptorq_decodes =
+                            global_raptorq_decodes.saturating_add(stats.global_raptorq_decodes);
+                        if options.heal_missing_domains {
+                            repair.stage_reencoded(
+                                &manifest,
+                                &payload,
+                                &verify_security,
+                                &mut live,
+                            )?;
+                        }
+                    }
+                    repair.survivors.clear();
+                }
+            } else {
                 let mut inputs = Vec::with_capacity(repairs.len());
                 for repair in &mut repairs {
                     repair.gather_all(&validated.roots, *oid, &mut live)?;
@@ -1138,27 +1205,24 @@ impl OneNode {
                 if options.heal_missing_domains {
                     for repair in &mut repairs {
                         if !repair.missing.is_empty() {
-                            let start = repair.chunk.byte_offset as usize;
-                            let end = start + repair.chunk.byte_len as usize;
+                            let chunk_bytes = repair.payload_in(&body)?;
                             repair.stage_reencoded(
                                 &manifest,
-                                &body[start..end],
+                                chunk_bytes,
                                 &verify_security,
                                 &mut live,
                             )?;
                         }
                     }
                 }
-                if !primary_healthy {
-                    let kind = native_object_type(manifest.object_kind)?;
-                    let rebuilt = self
-                        .verified_git_object(kind, body)
-                        .map_err(|_| RaptorRefusal::CandidateCommitmentMismatch)?;
-                    if rebuilt.identity() != *oid {
-                        return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
-                    }
-                    primary_replacement = Some(rebuilt);
+                let kind = native_object_type(manifest.object_kind)?;
+                let rebuilt = self
+                    .verified_git_object(kind, body)
+                    .map_err(|_| RaptorRefusal::CandidateCommitmentMismatch)?;
+                if rebuilt.identity() != *oid {
+                    return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
                 }
+                primary_replacement = Some(rebuilt);
             }
 
             for repair in &repairs {
@@ -1166,10 +1230,7 @@ impl OneNode {
                     surviving_domains_min.min(validated.roots.len() - repair.missing.len());
                 repair_shards_read = repair_shards_read.saturating_add(repair.reads);
                 repair_bytes_read = repair_bytes_read.saturating_add(repair.bytes);
-                if local_only {
-                    local_xor_repairs = local_xor_repairs.saturating_add(repair.staged.len());
-                }
-                if !local_only || !repair.missing.is_empty() {
+                if !primary_healthy || !repair.missing.is_empty() {
                     global_equivalent_bytes = global_equivalent_bytes
                         .saturating_add(repair.global_bytes(options.geometry.k));
                 }
@@ -1460,20 +1521,8 @@ impl OneNode {
                                 failed_domains_set.insert(domain);
                             }
                         }
-                        let inputs: Vec<_> = repair
-                            .survivors
-                            .iter()
-                            .map(|(d, bytes)| (*d, bytes.as_slice()))
-                            .collect();
-                        let (payload, stats) = lrc_codec(&mut live, |live| {
-                            reconstruct_chunk_lrc(
-                                &manifest,
-                                chunk.chunk_index,
-                                &inputs,
-                                &verify_security,
-                                live,
-                            )
-                        })?;
+                        let (payload, stats) =
+                            repair.decode_chunk(&manifest, &verify_security, &mut live)?;
                         local_xor_repairs =
                             local_xor_repairs.saturating_add(stats.local_xor_repairs);
                         global_raptorq_decodes =
@@ -1614,23 +1663,57 @@ impl OneNode {
         Ok(())
     }
 
-    fn check_primary_object_healthy_lrc(&self, oid: GitOid, manifest: &LrcChunkedManifest) -> bool {
+    fn verified_lrc_primary(
+        &self,
+        manifest: &LrcChunkedManifest,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<VerifiedObject>, StorageMaintenanceRefusal> {
+        native_object_type(manifest.object_kind)?;
+        let oid = manifest.native_oid;
         let limit = self.max_object_bytes.min(manifest.total_payload_bytes);
         let Ok(whole) = self.fabric.read_whole_bounded(oid, limit) else {
-            return false;
+            return Ok(None);
         };
         if whole.object.envelope().object_kind() != manifest.object_kind
             || whole.object.payload().len() as u64 != manifest.total_payload_bytes
         {
-            return false;
+            return Ok(None);
         }
-        let Ok(kind) = native_object_type(whole.object.envelope().object_kind()) else {
-            return false;
-        };
-        let Ok(rechecked) = self.verified_git_object(kind, whole.object.payload().to_vec()) else {
-            return false;
-        };
-        rechecked.identity() == oid
+        // Recompute the native name and the exact LRC payload commitment in
+        // one pass over the bounded read. Manifest decoding has already
+        // checked contiguous offsets, total length and the chunk Merkle root.
+        let mut verifier = StreamingObjectVerifier::new(
+            manifest.object_format,
+            manifest.object_kind,
+            manifest.total_payload_bytes,
+        );
+        let mut remaining = whole.object.payload();
+        let mut chunks_match = true;
+        for chunk in &manifest.chunks {
+            let (payload, tail) = remaining
+                .split_at_checked(chunk.byte_len as usize)
+                .ok_or(RaptorRefusal::CandidateLengthMismatch)?;
+            let mut digest = Sha256Hasher::new();
+            for part in payload.chunks(64 * 1024) {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                verifier.update(part);
+                digest.update(part);
+            }
+            chunks_match &= digest.finish() == chunk.chunk_sha256;
+            remaining = tail;
+        }
+        let (native, commitment) = verifier.finish()?;
+        if native != oid {
+            return Ok(None);
+        }
+        // An intact Git object disagreeing with its protection manifest
+        // cannot be used to regenerate shards or overwritten as a bad primary.
+        if !chunks_match || commitment != manifest.payload_commitment {
+            return Err(RaptorRefusal::CandidateCommitmentMismatch.into());
+        }
+        Ok(Some(whole.object))
     }
 }
 

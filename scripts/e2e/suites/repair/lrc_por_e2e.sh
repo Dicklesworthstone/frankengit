@@ -387,6 +387,41 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
             f"expected ~50% (500 permille) repair bandwidth cut, got {healed_one['bandwidth_reduction_per_mille']}: {healed_one}",
         )
 
+        repair_args = [
+            "repair", "run", str(storage), TENANT, REPOSITORY, "--trusted-local",
+            "--object-format", alg, "--erasure-profile", "lrc-8-2-2",
+            "--key-file", str(key_file), "--allow-logical-domain-test-only", *domain_flags,
+        ]
+        # A missing global parity file in the final chunk can be regenerated
+        # from the primary checked by repair. No local XOR group covers it.
+        large_paths = [
+            domain / "lrc_v3" / "shards" / f"{meta['large_blob_oid']}.c0002.d{i:02}.fgls"
+            for i, domain in enumerate(domains)
+        ]
+        last_chunk = [path.read_bytes() for path in large_paths]
+        large_paths[10].unlink()
+        parity = json_doc(run_fg(fg_bin, [*repair_args, "--apply"], 0, "global parity repair"))
+        require([path.read_bytes() for path in large_paths] == last_chunk,
+                f"global parity differed from the original: {parity}")
+        require(parity["domain_shards_healed"] == 1 and parity["objects_repaired"] == 0 and
+                parity["local_xor_repairs"] == 0 and parity["global_raptorq_decodes"] == 0 and
+                parity["repair_shards_read"] == parity["repair_bytes_read"] == 0 and
+                parity["global_equivalent_bytes"] == sum(map(len, last_chunk[:8])),
+                f"global parity should reuse the verified primary: {parity}")
+
+        # Two losses in one group still require a real global decode.
+        # Only the damaged chunk contributes to the peer read budget.
+        for i in (0, 1):
+            large_paths[i].unlink()
+        paired = json_doc(run_fg(fg_bin, [*repair_args, "--apply"], 0, "last chunk double loss"))
+        require([path.read_bytes() for path in large_paths] == last_chunk,
+                f"last chunk did not round trip: {paired}")
+        require(paired["domain_shards_healed"] == 2 and paired["global_raptorq_decodes"] == 1 and
+                paired["repair_shards_read"] == 10 and
+                paired["repair_bytes_read"] == sum(map(len, last_chunk[2:])) and
+                paired["global_equivalent_bytes"] == sum(map(len, last_chunk[:8])),
+                f"same-group loss must read only the damaged chunk: {paired}")
+
         # The size scan can only see the first loss. A failed XOR attempt
         # must carry the second loss into the global repair write set.
         mixed_paths = [
@@ -398,16 +433,11 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
         damaged = bytearray(originals[1])
         damaged[len(damaged) // 2] ^= 0x80
         mixed_paths[1].write_bytes(damaged)
-        mixed_args = [
-            "repair", "run", str(storage), TENANT, REPOSITORY, "--trusted-local",
-            "--object-format", alg, "--erasure-profile", "lrc-8-2-2",
-            "--key-file", str(key_file), "--allow-logical-domain-test-only", *domain_flags,
-        ]
-        dry_mixed = json_doc(run_fg(fg_bin, mixed_args, 3, "mixed loss preview"))
+        dry_mixed = json_doc(run_fg(fg_bin, repair_args, 3, "mixed loss preview"))
         require(dry_mixed["dry_run_repairable_objects"] == 1, f"wrong preview: {dry_mixed}")
         require(not mixed_paths[0].exists() and mixed_paths[1].read_bytes() == damaged,
                 "mixed loss preview changed custody")
-        mixed = json_doc(run_fg(fg_bin, [*mixed_args, "--apply"], 0, "mixed loss repair"))
+        mixed = json_doc(run_fg(fg_bin, [*repair_args, "--apply"], 0, "mixed loss repair"))
         require([path.read_bytes() for path in mixed_paths] == originals,
                 f"mixed loss left incorrect shard bytes: {mixed}")
         require(mixed["domain_shards_healed"] == 2 and mixed["surviving_domains_min"] == 10,
@@ -417,7 +447,7 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
         require(mixed["repair_shards_read"] == 11 and
                 mixed["repair_bytes_read"] == sum(map(len, originals[1:])),
                 f"mixed loss must read each available shard once, including the bad peer: {mixed}")
-        retry = json_doc(run_fg(fg_bin, [*mixed_args, "--apply"], 0, "mixed loss retry"))
+        retry = json_doc(run_fg(fg_bin, [*repair_args, "--apply"], 0, "mixed loss retry"))
         require(retry["domain_shards_healed"] == 0 and retry["repair_bytes_read"] == 0,
                 f"healthy retry performed repairs: {retry}")
 
@@ -563,7 +593,7 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
         require(card["id"].startswith("gb-info-"), f"unexpected card id: {card}")
         require(len(card["card_sha256"]) == 64, f"expected 64-hex card_sha256: {card}")
         # Exercise OS-supplied nonces on the normal operator path too.
-        audit_args = ["audit-por", *mixed_args[2:], "--challenges", "1"]
+        audit_args = ["audit-por", *repair_args[2:], "--challenges", "1"]
         automatic = [
             json_doc(run_fg(fg_bin, ["repair", *audit_args], 0, "automatic audit nonce"))
             for _ in range(2)
@@ -708,6 +738,8 @@ def run_format(fg_bin: str, alg: str, seed: int) -> dict:
             "single_shard_bandwidth_reduction_per_mille": healed_one["bandwidth_reduction_per_mille"],
             "mixed_loss_shards_healed": mixed["domain_shards_healed"],
             "mixed_loss_shards_read": mixed["repair_shards_read"],
+            "global_parity_shards_read": parity["repair_shards_read"],
+            "paired_last_chunk_shards_read": paired["repair_shards_read"],
             "por_detect_max_proof_wire_bytes": por_detect["max_proof_wire_bytes"],
             "por_heal_bandwidth_reduction_per_mille": por_heal["bandwidth_reduction_per_mille"],
             "doctor_card_id": card["id"],

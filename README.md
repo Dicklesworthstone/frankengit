@@ -2289,7 +2289,7 @@ exercise the read counts and compare the restored files byte for byte.
 | What went wrong | How repair proceeds | Shard files read |
 |---|---|---:|
 | One local parity shard is missing | XOR the four data shards in its group | 4 |
-| One global parity shard is missing | Reconstruct and re-encode the chunk, then check its descriptor | 11 |
+| One global parity shard is missing | Re-encode the affected chunk from the verified primary and check its descriptor | 0 |
 | One data shard in each group is missing | Rebuild each independently from three data shards and local parity | 8 |
 | Two data shards in the same group are missing | Gather the survivors for global recovery | 10 |
 | One data shard is missing and a peer in its group is corrupt | Keep the good reads, discard the damaged input, recover both | 11 |
@@ -2299,6 +2299,24 @@ exercise the read counts and compare the restored files byte for byte.
 chunk. Two separate XOR repairs in the same chunk can therefore save no
 bytes at all. These counters exclude primary object reads, manifests,
 metadata probes and the work of generating audit proofs.
+
+**Why zero peer reads can still involve substantial work.** During
+`fg repair run`, the node already has to verify the primary. It feeds the
+bounded payload to the same streaming verifier used by the LRC decoder and
+checks the native Git ID, strong payload commitment and chunk digests. If
+only global parity is missing, the node reuses the affected slice of that
+payload. It compares the regenerated descriptor with the manifest, including
+the length, digest and proof root of every shard. A mismatch stops repair
+before publication. A value of `1000` in `bandwidth_reduction_per_mille`
+in this case means the node avoided all peer shard reads. The primary scan
+and the work of encoding parity still took place.
+
+For two losses in the same group, the decoder reconstructs the affected
+chunk from peers and checks its bytes against the primary. Healthy chunks
+need no peer reads. A missing or corrupt primary changes the plan. The node
+reconstructs every chunk and verifies the entire object before replacing it.
+`fg repair audit-por --heal` works from custody shards independently of the
+primary, so its repair counts can differ from `fg repair run`.
 
 Repair stages the files for an object before the last authority and
 cancellation checks. Audit healing does this per chunk. Each rename is

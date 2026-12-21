@@ -18,7 +18,10 @@ use fgit_node::storage_maintenance::{
     StripedRepairOptions, striped_profile_active_path,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_raptorq::{RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry};
+use fgit_raptorq::{
+    CHUNK_BLOCK_BYTES, LrcChunkedManifest, LrcGeometry, LrcManifestInputs, RaptorRefusal,
+    STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry,
+};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
 };
@@ -431,14 +434,20 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         assert_eq!(single.bandwidth_reduction_per_mille, 500);
         assert_intact();
 
-        // Global parity has no XOR peer group. Account for every survivor
-        // instead of reporting the local parity saving for this case.
+        // Global parity has no XOR group. The already checked primary is
+        // sufficient to regenerate its bytes without reading peer shards.
         fs::remove_file(&paths[10]).expect("lose global parity");
         let parity = run(options.clone());
         assert_eq!(parity.domain_shards_healed, 1);
         assert_eq!(parity.local_xor_repairs, 0);
-        assert_eq!(parity.repair_shards_read, 11);
-        assert_eq!(parity.bandwidth_reduction_per_mille, 0);
+        assert_eq!(parity.global_raptorq_decodes, 0);
+        assert_eq!(parity.repair_shards_read, 0);
+        assert_eq!(parity.repair_bytes_read, 0);
+        assert_eq!(
+            parity.global_equivalent_bytes,
+            single.global_equivalent_bytes
+        );
+        assert_eq!(parity.bandwidth_reduction_per_mille, 1000);
         assert_intact();
 
         // A crash between the last shard write and manifest publication
@@ -490,6 +499,135 @@ fn lrc_fallback_restores_a_missing_shard_and_a_corrupt_peer_once() {
         assert_eq!(clean.shards_verified, clean.shards_audited);
         assert_eq!(clean.shards_failed, 0);
         assert_eq!(clean.shards_healed, 0);
+        node.shutdown().expect("shutdown");
+    }
+}
+
+#[test]
+fn lrc_reuses_only_a_verified_primary_and_isolates_chunk_repair_reads() {
+    for (format, geometry) in [
+        (GitHashAlgorithm::Sha1, LrcGeometry::preset_6_2_2()),
+        (GitHashAlgorithm::Sha256, LrcGeometry::preset_8_2_2()),
+    ] {
+        let scratch = Scratch::new("lrc-chunks");
+        let (node, storage) = open_node(&scratch.0, "node", format);
+        let (src, oid, payload, _) =
+            seed_repo_with_large_blob(&scratch.0, format, CHUNK_BLOCK_BYTES + 128 * 1024, 83);
+        seed_node(&node, &src, b"seed-lrc-chunks");
+        let domains = domain_dirs(&scratch.0, usize::from(geometry.total_shards()));
+        let rt = node.runtime();
+        let request = node.request_context();
+        let protected = rt
+            .block_on(node.protect_raptorq_lrc_in(
+                &request,
+                LrcProtectOptions {
+                    geometry,
+                    domain_stores: domains.clone(),
+                    allow_logical_domain_test_only: true,
+                    ..Default::default()
+                },
+            ))
+            .expect("protect both chunks");
+        let repair = |apply| {
+            rt.block_on(node.repair_raptorq_lrc_in(
+                &request,
+                LrcRepairOptions {
+                    expected_head: Some(protected.authority_head),
+                    geometry,
+                    domain_stores: domains.clone(),
+                    apply,
+                    allow_logical_domain_test_only: true,
+                    ..Default::default()
+                },
+            ))
+        };
+        let path = |chunk, domain: usize| {
+            domains[domain]
+                .join("lrc_v3/shards")
+                .join(format!("{oid}.c{chunk:04}.d{domain:02}.fgls"))
+        };
+        let global = usize::from(geometry.k + geometry.l);
+        let parity = path(1, global);
+        let original = fs::read(&parity).expect("global parity");
+        let replica = domains[0]
+            .join("lrc_v3/manifests")
+            .join(format!("{oid}.fglc"));
+        let canonical = fs::read(&replica).expect("manifest");
+        let manifest = LrcChunkedManifest::decode_verified(&canonical).expect("verified manifest");
+        assert_eq!(manifest.chunks.len(), 2);
+        let last = &manifest.chunks[1];
+        let bytes = |lens: &[u32]| lens.iter().map(|&n| u64::from(n)).sum::<u64>();
+        let baseline = bytes(&last.shard_byte_lens[..usize::from(geometry.k)]);
+        fs::remove_file(&parity).expect("lose only global parity");
+
+        // These replicas have valid framing and checksums. A valid Git OID
+        // alone cannot authorize publication against either false commitment.
+        for change_payload in [true, false] {
+            let mut inputs = LrcManifestInputs {
+                object_format: format,
+                native_oid: oid,
+                object_kind: manifest.object_kind,
+                total_payload_bytes: manifest.total_payload_bytes,
+                payload_commitment: manifest.payload_commitment,
+                chunk_size_bytes: manifest.chunk_size_bytes,
+                geometry,
+                key_metadata: manifest.key_metadata,
+                chunks: manifest.chunks.clone(),
+            };
+            if change_payload {
+                inputs.payload_commitment[0] ^= 1;
+            } else {
+                inputs.chunks[1].shard_por_roots[global][0] ^= 1;
+            }
+            let inconsistent = LrcChunkedManifest::build(inputs).expect("consistent framing");
+            fs::write(&replica, inconsistent.encode()).expect("replace first replica");
+            assert!(matches!(
+                repair(true),
+                Err(StorageMaintenanceRefusal::Raptor(
+                    RaptorRefusal::CandidateCommitmentMismatch
+                ))
+            ));
+            assert!(!parity.exists());
+            assert_eq!(count_pending_files(&scratch.0), 0);
+        }
+        fs::write(&replica, &canonical).expect("restore correct manifest");
+        let preview = repair(false).expect("preview");
+        assert_eq!(preview.dry_run_repairable_objects, 1);
+        assert_eq!(preview.repair_bytes_read, 0);
+        assert!(!parity.exists());
+        let restored = repair(true).expect("regenerate global parity");
+        assert_eq!(restored.domain_shards_healed, 1);
+        assert_eq!(restored.global_equivalent_bytes, baseline);
+        assert_eq!(restored.repair_shards_read, 0);
+        assert!(fs::read(&parity).expect("regenerated parity") == original);
+
+        // Decode the short final chunk without reading the intact 4 MiB chunk.
+        let first = fs::read(path(1, 0)).expect("first data shard");
+        let second = fs::read(path(1, 1)).expect("second data shard");
+        for domain in [0, 1] {
+            fs::remove_file(path(1, domain)).expect("erase within one group");
+        }
+        let paired = repair(true).expect("decode only damaged chunk");
+        assert_eq!(paired.global_raptorq_decodes, 1);
+        assert_eq!(paired.repair_shards_read, domains.len() - 2);
+        assert_eq!(paired.repair_bytes_read, bytes(&last.shard_byte_lens[2..]));
+        assert_eq!(paired.global_equivalent_bytes, baseline);
+        assert!(fs::read(path(1, 0)).expect("first restored") == first);
+        assert!(fs::read(path(1, 1)).expect("second restored") == second);
+
+        // Without the primary, every chunk must be reconstructed and verified.
+        fs::remove_file(&parity).expect("lose global parity again");
+        assert!(remove_all_files_recursively(&storage.join("objects")) > 0);
+        assert!(node.read_git_object(oid).is_err());
+        let rebuilt = repair(true).expect("recover the primary and parity");
+        assert_eq!(rebuilt.chunked_large_objects_repaired, 1);
+        assert!(rebuilt.repair_shards_read >= 2 * domains.len() - 1);
+        assert_eq!(
+            node.read_git_object(oid).expect("primary").payload(),
+            payload
+        );
+        assert!(fs::read(&parity).expect("rebuilt parity") == original);
+        assert_eq!(repair(true).expect("clean retry").repair_shards_read, 0);
         node.shutdown().expect("shutdown");
     }
 }
