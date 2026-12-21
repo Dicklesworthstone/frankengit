@@ -211,7 +211,7 @@ impl IntervalEntry {
 
     /// Conservative wire encoding size of this entry during leaf exchange.
     #[must_use]
-    pub fn wire_bytes(&self) -> usize {
+    pub const fn wire_bytes(&self) -> usize {
         8 + self.key.len() + self.value_digest.as_bytes().len()
     }
 }
@@ -315,7 +315,7 @@ pub struct MerkleIntervalTree {
     empty_digest: DigestBytes,
 }
 
-fn algo_tag(algo: GitHashAlgorithm) -> u8 {
+const fn algo_tag(algo: GitHashAlgorithm) -> u8 {
     match algo {
         GitHashAlgorithm::Sha1 => 1,
         GitHashAlgorithm::Sha256 => 2,
@@ -359,7 +359,7 @@ fn combine_treap_digest(
     )
 }
 
-fn priority_from_leaf(leaf: &DigestBytes) -> u64 {
+const fn priority_from_leaf(leaf: &DigestBytes) -> u64 {
     let b = leaf.as_bytes();
     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
@@ -497,12 +497,12 @@ impl MerkleIntervalTree {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -758,7 +758,7 @@ pub enum KeyDifference {
 
 impl KeyDifference {
     #[must_use]
-    pub fn key(&self) -> &[u8] {
+    pub const fn key(&self) -> &[u8] {
         match self {
             Self::MissingOnLocal { key, .. }
             | Self::MissingOnRemote { key, .. }
