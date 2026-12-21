@@ -9,6 +9,7 @@ map for `latest`, the current decision, or the current authority head.
 fg at <storage-root> <tenant> <repository> <position>
 fg at <storage-root> <tenant> <repository> <position> refs
 fg at <storage-root> <tenant> <repository> <position> prs
+fg at <storage-root> <tenant> <repository> <position> issues
 fg at <storage-root> <tenant> <repository> <position> checks <pr-number>
 fg at <storage-root> <tenant> <repository> <position> reviews <pr-number>
 fg at <storage-root> <tenant> <repository> <position> comments <pr-number>
@@ -24,6 +25,14 @@ Positions use `latest`, `decision:N`, `sequence:N`, `commit:<RCR-id>`,
 selector accepts the full identity printed for its domain and codec version
 or the compact `alg:<code>:<digest>` form. A plain hex digest retains the
 legacy algorithm 1 interpretation. Keep the algorithm from the receipt.
+
+Append `--pin` to render the exact `head:<authority-head-id>` selected
+inside this read. It applies to both endpoints of a diff, in input order.
+The resulting label can be passed back as a position. Without the flag,
+the headings retain the requested position type, including `latest`.
+Neither form creates a lease or keeps an ancestor from being pruned.
+The summary's `Retention Root` is a commitment at the selected position.
+Only current authority can decide what to retain.
 
 ## Reading a checkpoint receipt
 
@@ -96,6 +105,23 @@ canonical hidden-ref policy gates both source and target. The existing actor
 option additionally restricts these views to refs present in the current
 materialization. Historical policy is data, not renewed disclosure authority.
 
+### Issue state at a position
+
+The `issues` view reports each issue's number, state, aggregate version,
+quoted title, comment count and lock flag. It omits bodies and timelines.
+Current repository metadata access governs an actor's read, including a
+read of a checkpoint from before a revocation. Issue visibility has no
+implicit relationship to the existence of a branch.
+
+The node selects numeric issue keys from the historical forge frontier
+before folding the page's native events. A lookahead key signals another
+page. The next read starts strictly after the last number returned, using
+the same head. The CLI checks head identity, increasing issue numbers,
+cursor progress and a complete-answer bound of 65,536 rows and 32 MiB of
+row structures and title bytes. The current read model cannot fill in a
+missing historical row. Regular issue cursors keep their existing epoch
+rules across checkpoints.
+
 ## One exact read basis
 
 One original command context covers authentication, complete history, every
@@ -122,11 +148,11 @@ returned when a bound is exhausted.
 
 ## Scope and regression coverage
 
-This slice exposes native PR lifecycle, review decisions, conversation and
-workflow observations through existing position selection. The full plan
-section 31.8 forge snapshot still needs broader issue and queue coverage.
-Retention roots and accelerated replay from a capsule alone remain separate
-surfaces. Replayed current refs must agree with the same-head materialization.
+This slice exposes native PR lifecycle, review decisions, conversation,
+issue listings, retention commitments and workflow observations. The diff
+counts only refs and PRs. Broader issue history, queue coverage and replay
+from a capsule alone remain outside this view. Replayed current refs must
+agree with the same-head materialization.
 
 The native regression sources exercise real SHA-1 and SHA-256 import and PR
 publications, current aliases, historical open/closed state, reopen differences,

@@ -2285,6 +2285,41 @@ be current at the checkpoint and withdrawn today. Merge admission still
 checks present policy and votes. For the discussion behind a decision,
 use `comments 1` at the same position.
 
+#### Was an issue reopened between two closed snapshots?
+
+Imagine the backup shows issue 1 closed and the current listing also shows
+it closed. To check what happened between those observations, take the
+`repository_commit_id` from the intervening issue command's committed
+receipt. Keep the full identifier in `rcr`. This is a forge decision record,
+distinct from the Git commit at the branch tip.
+
+```bash
+fg at "$root" "$tenant" "$repo" "capsule:$capsule_id" issues --pin
+fg at "$root" "$tenant" "$repo" "commit:$rcr" issues --pin
+fg at "$root" "$tenant" "$repo" latest issues --pin
+```
+
+In the [offline scenario](scripts/e2e/suites/bisection/forge_snapshot_offline.sh)
+the three rows for issue 1 read `[closed] v2`, `[open] v3` and `[closed] v4`.
+Those versions count changes to that issue alone. The repository decision
+sequence also advances for other work, so comparing version numbers alone
+cannot tell you which decision reopened the issue. A ref and PR diff can
+be empty throughout an issue edit.
+
+Copy the entire `head:…` position after `issues at` into `position` to
+inspect another view of that same state. The command resolves each endpoint
+once. A later write can move `latest` without changing the saved identifier.
+
+```bash
+fg at "$root" "$tenant" "$repo" "$position" refs
+fg at "$root" "$tenant" "$repo" "$position"
+fg at "$root" "$tenant" "$repo" "$position" diff latest --pin
+```
+
+The summary includes the retention root committed at that head. A saved
+head identifies a read position. It reserves no storage and grants no access.
+Replay still needs the retained history and current permission to read it.
+
 ### The evidence economy
 
 Evidence-Carrying Changes and check receipts will be content-addressed and

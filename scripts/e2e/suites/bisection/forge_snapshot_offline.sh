@@ -285,7 +285,7 @@ try:
         )
         policy2_seq = int(json.loads(prot_out)["decision_sequence"])
 
-        run_fg(
+        reopen_out, _, _, _ = run_fg(
             f"{fmt}-iss-reopen",
             [
                 "issue", "reopen", *live_scope, "1", "--trusted-local",
@@ -293,6 +293,10 @@ try:
                 "--expected-version", "2", "--object-format", fmt,
             ],
         )
+        reopened = json.loads(reopen_out)
+        reopen_seq = int(reopened["decision_sequence"])
+        reopen_rcr = reopened["repository_commit_id"]
+        assert reopen_rcr and policy2_seq < reopen_seq
         run_fg(
             f"{fmt}-iss-close-2",
             [
@@ -406,6 +410,28 @@ try:
         assert f"Decision Sequence: {approved_seq}\n".encode() in live_covered
         assert len({open_head, covered, activated, latest_head}) == 4
 
+        # The issued RCR and decision name the intervening open version.
+        # The issue is closed on both sides of that interval.
+        issue_args = ["issues", "--actor", OWNER, "--pin"]
+        live_reopen, _, _, _ = run_fg(
+            f"{fmt}-live-reopen", ["at", *live_scope, f"decision:{reopen_seq}"]
+        )
+        reopen_head = extract_head_token_from_at_summary(live_reopen)
+        live_reopened, _, _, _ = run_fg(
+            f"{fmt}-live-reopened", ["at", *live_scope, f"decision:{reopen_seq}", *issue_args]
+        )
+        assert b'#1 [open] v3 "Offline check"' in live_reopened
+        assert live_reopened.startswith(b"issues at head:")
+        for name, position in [("rcr", f"commit:{reopen_rcr}"), ("head", f"head:{reopen_head}")]:
+            same, _, _, _ = run_fg(
+                f"{fmt}-live-reopened-{name}", ["at", *live_scope, position, *issue_args]
+            )
+            assert same == live_reopened
+        live_closed, _, _, _ = run_fg(
+            f"{fmt}-live-closed", ["at", *live_scope, "latest", *issue_args]
+        )
+        assert b'#1 [closed] v4 "Offline check"' in live_closed
+
         # The actual receipt names two different heads at one decision.
         # A later policy and PR change must not retarget either selector.
         live_capsule, _, _, _ = run_fg(
@@ -419,6 +445,14 @@ try:
         )
         assert extract_head_token_from_at_summary(live_activation) == activated
         assert f"Decision Sequence: {approved_seq}\n".encode() in live_activation
+        retention = live_covered.split(b"Retention Root: ", 1)[1].splitlines()[0]
+        assert retention.startswith(b"alg:") and len(bytes.fromhex(retention.rsplit(b":", 1)[1].decode())) > 0
+        for summary in [live_capsule, live_activation]:
+            assert summary.split(b"Retention Root: ", 1)[1].splitlines()[0] == retention
+        live_issues, _, _, _ = run_fg(
+            f"{fmt}-live-issues", ["at", *live_scope, capsule_position, *issue_args]
+        )
+        assert b'#1 [closed] v2 "Offline check"' in live_issues
         live_capsule_prs, _, _, _ = run_fg(
             f"{fmt}-live-capsule-prs", ["at", *live_scope, capsule_position, "prs", "--actor", OWNER]
         )
@@ -440,6 +474,13 @@ try:
             f"{fmt}-live-reverse", ["at", *live_scope, "latest", "diff", capsule_position]
         )
         assert b"0 ref changes, 1 pull request changes" in live_reverse
+        live_pinned, _, _, _ = run_fg(
+            f"{fmt}-live-pinned", ["at", *live_scope, "latest", "diff", capsule_position, "--pin"]
+        )
+        live_exact, _, _, _ = run_fg(
+            f"{fmt}-live-exact", ["at", *live_scope, f"head:{latest_head}", "diff", f"head:{covered}"]
+        )
+        assert live_pinned == live_exact and live_pinned != live_reverse
         live_pair, _, _, _ = run_fg(
             f"{fmt}-live-pair", ["at", *live_scope, capsule_position, "diff", f"head:{activated}"]
         )
@@ -538,6 +579,11 @@ try:
             ("at-capsule", [capsule_position], live_capsule, covered),
             ("at-compact", [compact_position], live_capsule, covered),
             ("at-activation", [f"head:{activated}"], live_activation, activated),
+            ("at-issues", [capsule_position, *issue_args], live_issues, covered),
+            ("at-issues-reopened", [f"decision:{reopen_seq}", *issue_args], live_reopened, reopen_head),
+            ("at-issues-rcr", [f"commit:{reopen_rcr}", *issue_args], live_reopened, reopen_head),
+            ("at-issues-latest", ["latest", *issue_args], live_closed, latest_head),
+            ("at-pinned", ["latest", "diff", capsule_position, "--pin"], live_pinned, latest_head),
             ("at-capsule-prs", [capsule_position, "prs", "--actor", OWNER], live_capsule_prs, covered),
             ("at-reviews", [capsule_position, *review_args], live_reviews, covered),
             ("at-withdrawn", ["latest", *review_args], live_withdrawn, latest_head),
@@ -545,8 +591,8 @@ try:
             ("at-pair", [capsule_position, "diff", f"head:{activated}"], live_pair, covered),
         ]
         decisions = {d1_head_token: import_seq, open_head: pr_open_seq, covered: approved_seq,
-                     activated: approved_seq, latest_head: latest_seq}
-        diff_heads = {"at-diff": latest_head, "at-reverse": covered, "at-pair": activated}
+                     activated: approved_seq, latest_head: latest_seq, reopen_head: reopen_seq}
+        diff_heads = {"at-diff": latest_head, "at-reverse": covered, "at-pair": activated, "at-pinned": covered}
         for label, tail_args, live_expected, selected_head in at_checks:
             off_1, _, rc1, dur1 = run_fg(
                 f"{fmt}-offline-{label}-run1", ["at", *off_scope, *tail_args], offline_env=True
@@ -594,6 +640,7 @@ try:
             ("absent-right", ["latest", "diff", missing_position], b"not found in repository history"),
             ("wrong-domain", [f"head:{capsule_id}"], b"invalid snapshot position"),
             ("revoked-capsule", [capsule_position, "prs", "--actor", COLLAB], b"access denied"),
+            ("revoked-issues", [capsule_position, "issues", "--pin", "--actor", COLLAB], b"access denied"),
             ("revoked-reviewer", [capsule_position, "reviews", "1", "--actor", COLLAB], b"access denied"),
             ("deprovisioned-capsule", [capsule_position, "--actor", DEPROV], b"access denied"),
         ]:
