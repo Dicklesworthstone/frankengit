@@ -265,15 +265,50 @@ impl OneNode {
         {
             return Ok(page);
         }
+        self.read_issue_page_at_basis_in(request, after, limit, &selected)
+            .await
+    }
+
+    /// Read native issues at an exact retained ancestor, including across a
+    /// verified checkpoint. Local operators must authorize metadata access
+    /// against current policy before historical selection. This path bypasses
+    /// the moving read model and leaves ordinary cursor epoch checks intact.
+    pub async fn read_issues_at_historical_head_in(
+        &self,
+        request: &NodeRequestContext,
+        after: u64,
+        limit: u16,
+        historical_head: RepositoryAuthorityHeadId,
+    ) -> Result<issues::IssuePage, IssueReadRefusal> {
+        validate_page(after, limit, Some(historical_head))?;
+        admits_read(self.cell_state(), ReadMode::Current).map_err(IssueReadRefusal::Cell)?;
+        let current = self
+            .event_read_basis_in(request, None)
+            .await
+            .map_err(|source| IssueReadRefusal::Selection(Box::new(source)))?;
+        let selected = self
+            .select_historical_basis_from_current_in(request, &current.basis, historical_head)
+            .await?;
+        self.read_issue_page_at_basis_in(request, after, limit, &selected)
+            .await
+    }
+
+    async fn read_issue_page_at_basis_in(
+        &self,
+        request: &NodeRequestContext,
+        after: u64,
+        limit: u16,
+        selected: &fgit_chronicle::PublicationBasis,
+    ) -> Result<issues::IssuePage, IssueReadRefusal> {
         let cache = self.aggregate_history_index_cache();
         let kind = crate::aggregate_history::HistoryKind::Issues;
         let previous = cache
             .lookup(self, kind, selected.id())
-            .or_else(|| cache.extension_candidate(self, kind, &selected));
+            .or_else(|| cache.extension_candidate(self, kind, selected));
         let (page, index) = issues::read_page_indexed_at(
             &self.authority,
             request.authority(),
-            &selected,
+            selected,
             after,
             limit,
             previous.as_deref(),

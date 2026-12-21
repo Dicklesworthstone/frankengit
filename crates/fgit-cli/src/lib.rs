@@ -332,7 +332,7 @@ impl Display for CliRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg verify-forge-position --help; fg queue --help; fg inbox --help; fg agent context --help; fg witness --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>] [--joint-budget] [--repair-joint-budget]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|reviews <pr-number>|comments <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
+                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg verify-forge-position --help; fg queue --help; fg inbox --help; fg agent context --help; fg witness --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>] [--joint-budget] [--repair-joint-budget]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|issues|orgs|teams|evidence|checks <pr-number>|reviews <pr-number>|comments <pr-number>|diff <other-position>] [--pin] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
             ),
             Self::UnsupportedObjectFormat(token) => write!(
                 formatter,
@@ -531,6 +531,24 @@ impl Error for CliRefusal {
     }
 }
 
+/// Compact native issue listing for one historical head. Bodies and timelines
+/// stay out of the retained report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtIssue {
+    /// Stable repository issue number.
+    pub number: fgit_forge::IssueNumber,
+    /// Aggregate version at this position.
+    pub version: fgit_forge::AggregateVersion,
+    /// Title at this version.
+    pub title: String,
+    /// Open or closed.
+    pub state: fgit_forge::event::issue::IssueState,
+    /// Number of comments through this version.
+    pub comments: u64,
+    /// Whether new comments were locked at this version.
+    pub locked: bool,
+}
+
 /// Detailed result of one position-addressed forge snapshot query (`fg at`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtReport {
@@ -562,6 +580,15 @@ pub enum AtReport {
         position: String,
         /// List of (`pr_number`, title, `state_desc`, `target_branch`).
         pull_requests: Vec<(u64, String, String, String)>,
+    },
+    /// Native issues in ascending issue-number order.
+    Issues {
+        /// Formatted target position.
+        position: String,
+        /// Exact authority head shared by all pages.
+        head: fgit_types::RepositoryAuthorityHeadId,
+        /// Complete bounded issue listing.
+        issues: Vec<AtIssue>,
     },
     /// Native workflow observations for one PR at the selected position.
     /// A check is a publisher observation, never merge authorization.
@@ -2542,6 +2569,7 @@ fn parse_and_run_at(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
     let rest = &arguments[5..];
     let mut verb: Option<&str> = None;
     let mut diff_pos: Option<&str> = None;
+    let mut pin = false;
     let mut pr_number = None;
     let mut actor: Option<&str> = None;
     let mut incarnation: Option<RepositoryResolutionInput> = None;
@@ -2549,7 +2577,11 @@ fn parse_and_run_at(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "refs" | "prs" | "orgs" | "teams" | "evidence" => {
+            "--pin" if !pin => {
+                pin = true;
+                i += 1;
+            }
+            "refs" | "prs" | "issues" | "orgs" | "teams" | "evidence" => {
                 if verb.is_some() {
                     return Err(CliRefusal::Usage);
                 }
@@ -2606,6 +2638,7 @@ fn parse_and_run_at(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
         position,
         subcommand: verb,
         diff_position: diff_pos,
+        pin,
         pr_number,
         actor,
         resolution_input: incarnation,
@@ -2620,6 +2653,7 @@ struct AtOptions<'a> {
     position: &'a str,
     subcommand: Option<&'a str>,
     diff_position: Option<&'a str>,
+    pin: bool,
     pr_number: Option<fgit_forge::PullRequestNumber>,
     actor: Option<&'a str>,
     resolution_input: Option<RepositoryResolutionInput>,
@@ -2657,11 +2691,14 @@ fn run_at(opts: AtOptions<'_>) -> Result<CliOutcome, CliRefusal> {
             &node,
             &request,
             &initial,
-            position_target,
-            diff_target,
-            opts.subcommand,
-            opts.pr_number,
-            actor_id,
+            at::AtQuery {
+                target: position_target,
+                diff_target,
+                subcommand: opts.subcommand,
+                pr_number: opts.pr_number,
+                actor: actor_id,
+                pin: opts.pin,
+            },
         ))
     })();
     let cleanup = node.shutdown();

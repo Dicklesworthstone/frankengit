@@ -160,6 +160,56 @@ fn project(
     Ok(result)
 }
 
+async fn native_issues(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    head: RepositoryAuthorityHeadId,
+) -> Result<Vec<crate::AtIssue>, CliRefusal> {
+    let mut rows = Vec::new();
+    let mut after = 0;
+    let mut bytes = 0;
+    loop {
+        live(request)?;
+        let page = node
+            .read_issues_at_historical_head_in(request, after, PAGE_ROWS, head)
+            .await
+            .map_err(|error| inconsistent(format!("historical issues unavailable: {error}")))?;
+        if page.source_head != head || page.issues.len() > usize::from(PAGE_ROWS) {
+            return Err(inconsistent("issue page has the wrong head or size"));
+        }
+        let mut count = rows.len();
+        charge(&mut count, page.issues.len(), MAX_ROWS)?;
+        let full = page.issues.len() == usize::from(PAGE_ROWS);
+        let mut previous = after;
+        for issue in page.issues {
+            live(request)?;
+            if issue.number.get() <= previous {
+                return Err(inconsistent("historical issues are out of order"));
+            }
+            previous = issue.number.get();
+            charge(&mut bytes, size_of::<crate::AtIssue>(), MAX_ROW_BYTES)?;
+            charge(&mut bytes, issue.title.len(), MAX_ROW_BYTES)?;
+            rows.push(crate::AtIssue {
+                number: issue.number,
+                version: issue.version,
+                title: issue.title,
+                state: issue.state,
+                comments: issue.comments,
+                locked: issue.locked,
+            });
+        }
+        let Some(next) = page.next_after else {
+            return Ok(rows);
+        };
+        if !full || next != previous || count == MAX_ROWS {
+            return Err(inconsistent(
+                "invalid or over-budget historical issue cursor",
+            ));
+        }
+        after = next;
+    }
+}
+
 async fn native_prs(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -619,16 +669,29 @@ fn pr_rows(
         .collect()
 }
 
-pub async fn read_in(
+pub(super) struct AtQuery<'a> {
+    pub(super) target: PositionTarget,
+    pub(super) diff_target: Option<PositionTarget>,
+    pub(super) subcommand: Option<&'a str>,
+    pub(super) pr_number: Option<PullRequestNumber>,
+    pub(super) actor: Option<PrincipalId>,
+    pub(super) pin: bool,
+}
+
+pub(super) async fn read_in(
     node: &OneNode,
     request: &NodeRequestContext,
     initial: &AuthenticatedHead,
-    target: PositionTarget,
-    diff_target: Option<PositionTarget>,
-    subcommand: Option<&str>,
-    pr_number: Option<PullRequestNumber>,
-    actor: Option<PrincipalId>,
+    query: AtQuery<'_>,
 ) -> Result<CliOutcome, CliRefusal> {
+    let AtQuery {
+        target,
+        diff_target,
+        subcommand,
+        pr_number,
+        actor,
+        pin,
+    } = query;
     if let Some(principal) = actor {
         node.check_historical_snapshot_read_access_in(request, principal)
             .await
@@ -694,8 +757,8 @@ pub async fn read_in(
     } else {
         SnapshotDisclosurePolicy::PermitAll
     };
-    let select = |position| {
-        policy
+    let select = |position| -> Result<ForgeSnapshot, CliRefusal> {
+        let mut snapshot = policy
             .filter_snapshot(project(
                 position,
                 head_id,
@@ -704,9 +767,16 @@ pub async fn read_in(
                 &genesis_refs,
                 &live_refs,
             )?)
-            .map_err(CliRefusal::Snapshot)
+            .map_err(CliRefusal::Snapshot)?;
+        // Only relabel the resolved result. Re-selecting a sequence could
+        // confuse a capsule's covered head with its activation successor.
+        if pin {
+            snapshot.target_position = PositionTarget::Head(snapshot.effective_head_id);
+        }
+        Ok(snapshot)
     };
     let snapshot = select(target)?;
+    let target = snapshot.target_position;
     let allowed = actor.is_some().then_some(&visible_live_refs);
     let native = if matches!(subcommand, None | Some("prs" | "diff")) {
         native_prs(node, request, snapshot.effective_head_id, allowed).await?
@@ -735,6 +805,11 @@ pub async fn read_in(
                 .iter()
                 .map(|(name, id)| (String::from_utf8_lossy(name).into_owned(), id.to_string()))
                 .collect(),
+        },
+        Some("issues") => AtReport::Issues {
+            position: target.to_string(),
+            head: snapshot.effective_head_id,
+            issues: native_issues(node, request, snapshot.effective_head_id).await?,
         },
         Some("prs") => AtReport::PullRequests {
             position: target.to_string(),
@@ -772,7 +847,7 @@ pub async fn read_in(
             let diff = ForgeSnapshotDiff::diff(&snapshot, &newer);
             AtReport::Diff {
                 older: target.to_string(),
-                newer: other.to_string(),
+                newer: newer.target_position.to_string(),
                 ref_changes_count: diff.ref_changes.len(),
                 pr_changes_count: changed_prs(&snapshot, &native, &newer, &newer_native),
             }

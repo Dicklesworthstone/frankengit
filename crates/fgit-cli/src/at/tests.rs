@@ -7,6 +7,32 @@ use fgit_forge::{AggregateVersion, ExpectedVersion};
 use fgit_types::GitHashAlgorithm;
 use fixture::*;
 
+async fn read_in(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    initial: &AuthenticatedHead,
+    target: PositionTarget,
+    diff_target: Option<PositionTarget>,
+    subcommand: Option<&str>,
+    pr_number: Option<PullRequestNumber>,
+    actor: Option<PrincipalId>,
+) -> Result<CliOutcome, CliRefusal> {
+    super::read_in(
+        node,
+        request,
+        initial,
+        AtQuery {
+            target,
+            diff_target,
+            subcommand,
+            pr_number,
+            actor,
+            pin: false,
+        },
+    )
+    .await
+}
+
 fn close(node: &OneNode) {
     let request = node.request_context();
     let page = node

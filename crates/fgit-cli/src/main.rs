@@ -1685,6 +1685,27 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                         println!("  #{number} [{state}] {title} (into {branch})");
                     }
                 }
+                fgit_cli::AtReport::Issues {
+                    position,
+                    head,
+                    issues,
+                } => {
+                    println!("issues at {position} (head {head}, {} total)", issues.len());
+                    for issue in issues {
+                        let state = match issue.state {
+                            fgit_forge::event::issue::IssueState::Open => "open",
+                            fgit_forge::event::issue::IssueState::Closed => "closed",
+                        };
+                        println!(
+                            "  #{} [{state}] v{} {:?} (comments {}, locked {})",
+                            issue.number.get(),
+                            issue.version.get(),
+                            issue.title,
+                            issue.comments,
+                            issue.locked
+                        );
+                    }
+                }
                 fgit_cli::AtReport::Checks {
                     position,
                     pull_request,

@@ -352,6 +352,73 @@ fn missing_wrong_state_changed_key_and_cancelled_commands_do_not_fabricate_succe
 }
 
 #[test]
+fn historical_issue_pages_cross_checkpoints_without_relaxing_cursors() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = node(&scratch, format);
+        for number in [10, 2] {
+            accepted(apply(&node, &open(number), &format!("open-{number}")));
+        }
+        let request = node.request_context();
+        let before = node
+            .runtime()
+            .block_on(node.read_issues_in(&request, 0, 100, None))
+            .unwrap();
+        let cp = node
+            .runtime()
+            .block_on(node.checkpoint_repository_in(
+                &request,
+                crate::outcome_checkpoint::RepositoryCheckpointLimits::default(),
+            ))
+            .unwrap();
+        assert!(cp.published);
+        assert_eq!(cp.source_head, before.source_head);
+        assert_ne!(cp.published_head, cp.source_head);
+        accepted(apply(&node, &change(2, 1, IssueAction::Close), "close-2"));
+        accepted(apply(&node, &open(3), "open-3"));
+        let current = snapshot(&node);
+        let page = |after, limit, head| {
+            node.runtime()
+                .block_on(node.read_issues_at_historical_head_in(&request, after, limit, head))
+        };
+        let first = page(0, 1, cp.source_head).unwrap();
+        assert_eq!(first.source_head, cp.source_head);
+        assert_eq!(first.issues[0].number.get(), 2);
+        assert_eq!(first.issues[0].state, IssueState::Open);
+        assert_eq!(first.next_after, Some(2));
+        let last = page(2, 1, cp.source_head).unwrap();
+        assert_eq!(last.source_head, cp.source_head);
+        assert_eq!(last.issues[0].number.get(), 10);
+        assert_eq!(last.next_after, None);
+        let activated = page(0, 100, cp.published_head).unwrap();
+        assert_eq!(activated.source_head, cp.published_head);
+        assert_eq!(activated.issues, before.issues);
+        let latest = node
+            .runtime()
+            .block_on(node.read_issues_in(&request, 0, 100, None))
+            .unwrap();
+        assert_eq!(latest.issues.len(), 3);
+        assert_eq!(latest.issues[0].state, IssueState::Closed);
+        assert_eq!(page(0, 100, latest.source_head).unwrap(), latest);
+        assert!(matches!(
+            node.runtime()
+                .block_on(node.read_issues_in(&request, 2, 1, Some(cp.source_head))),
+            Err(IssueReadRefusal::SnapshotMoved)
+        ));
+        for limit in [0, 101] {
+            assert!(matches!(
+                page(0, limit, cp.source_head),
+                Err(IssueReadRefusal::InvalidLimit)
+            ));
+        }
+        request.authority().cancel();
+        assert!(page(0, 1, cp.source_head).is_err());
+        assert_eq!(snapshot(&node).basis(), current.basis());
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn issue_and_timeline_pagination_are_numeric_snapshot_pinned_and_read_only() {
     let scratch = Scratch::new();
     let node = node(&scratch, GitHashAlgorithm::Sha256);

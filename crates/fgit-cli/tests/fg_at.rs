@@ -41,6 +41,48 @@ fn words(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn fg_at_pins_both_labels_and_replays_the_exact_head() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    run(&words(&["init", &root, TENANT, REPOSITORY])).unwrap();
+    let query = |position: &str, args: &[&str]| {
+        let mut argv = words(&["at", &root, TENANT, REPOSITORY, position]);
+        argv.extend(words(args));
+        run(&argv)
+    };
+    let pinned = query("latest", &["refs", "--pin"]).unwrap();
+    let CliOutcome::At(AtReport::Refs { position, .. }) = &pinned else {
+        panic!("expected refs");
+    };
+    assert!(position.starts_with("head:"));
+    assert_eq!(pinned, query(position, &["refs"]).unwrap());
+    assert!(matches!(
+        query("latest", &["refs"]),
+        Ok(CliOutcome::At(AtReport::Refs { position, .. })) if position == "latest"
+    ));
+    for args in [&[][..], &["issues"][..], &["prs"][..]] {
+        let mut flags = vec!["--pin"];
+        flags.extend_from_slice(args);
+        assert_eq!(
+            query("latest", &flags).unwrap(),
+            query(position, args).unwrap()
+        );
+    }
+    assert!(matches!(
+        query("latest", &["issues"]),
+        Ok(CliOutcome::At(AtReport::Issues { issues, head, .. }))
+            if issues.is_empty() && format!("head:{head}") == *position
+    ));
+    assert_eq!(
+        query("latest", &["diff", "latest", "--pin"]).unwrap(),
+        query(position, &["diff", position]).unwrap()
+    );
+    for invalid in [&["--pin", "--pin"], &["issues", "1"], &["issues", "refs"]] {
+        assert!(matches!(query("latest", invalid), Err(CliRefusal::Usage)));
+    }
+}
+
+#[test]
 fn fg_at_summary_on_initialized_node() {
     let scratch = Scratch::new();
     let init_args = words(&["init", &scratch.root(), TENANT, REPOSITORY]);
