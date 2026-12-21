@@ -132,14 +132,14 @@ fn seed_indexed_node(
         format,
         GitObjectKind::Blob,
         "blob",
-        b"pub fn consensus_head_commit() -> u64 { authority_head_check() }\n",
+        b"// authority commit\npub fn consensus_head_commit() -> u64 { authority_head_check() }\n",
     );
     let witness_blob = write_loose_object(
         &git,
         format,
         GitObjectKind::Blob,
         "blob",
-        b"pub fn authority_head_check() -> u64 { 1 }\n",
+        b"// authority witness\npub fn authority_head_check() -> u64 { 1 }\n",
     );
     let unrelated_blob = write_loose_object(
         &git,
@@ -166,7 +166,7 @@ fn seed_indexed_node(
             format,
             GitObjectKind::Blob,
             "blob",
-            b"pub fn private_secret_authority_head_master() -> u64 { 999 }\n",
+            b"// authority private\npub fn private_secret_authority_head_master() -> u64 { 999 }\n",
         );
         let priv_tree = build_tree(
             &git,
@@ -327,6 +327,10 @@ fn live_refinement_wires_initial_context_fallback_and_refusals_across_sha1_and_s
                     .expect("packet-selected exact context")
             };
             let selected = packet("4096");
+            assert!(
+                selected
+                    .contains("\"candidate_files\":3,\"returned_files\":1,\"omitted_files\":2,")
+            );
             assert!(selected.contains("\"selection\":\"context-celf-v1\""));
             assert!(selected.contains("\"source_blobs_read\":1,"));
             assert!(!selected.contains("\"ranking\":"));
@@ -433,11 +437,18 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
         (report, res)
     };
 
-    let (_, res_clean) = run_for_principal_b(&node_clean, &ref_clean);
+    let (report_clean, res_clean) = run_for_principal_b(&node_clean, &ref_clean);
     let (report_priv, res_priv) = run_for_principal_b(&node_priv, &ref_priv);
 
-    // Principal B must see BIT-IDENTICAL refined candidates, boosts, CELF selection,
-    // and submodularity receipt whether or not `private/secret_authority.rs` exists!
+    // Underscores are word characters. Require a real standalone term in
+    // the excluded file and check that its hit sorts before the public hits.
+    let public = &report_clean.content().results.hits;
+    let all = &report_priv.content().results.hits;
+    assert_eq!(public.len(), 3);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].path, b"private/secret_authority.rs");
+    assert_eq!(res_priv.celf_receipt.candidate_count, public.len());
+    // The filtered ranking, scores and packet must be identical.
     assert!(res_clean.semantic_refinement);
     assert!(res_priv.semantic_refinement);
     let (frame_clean, frame_priv) = match (
@@ -448,6 +459,8 @@ fn authorization_non_interference_and_cancellation_drain_on_real_node() {
         other => panic!("expected Refined frames, got {other:?}"),
     };
     assert_eq!(frame_clean.candidates, frame_priv.candidates);
+    assert_eq!(frame_priv.candidates.len(), public.len());
+    assert_eq!(res_clean.celf_receipt, res_priv.celf_receipt);
     assert!(
         frame_priv
             .candidates

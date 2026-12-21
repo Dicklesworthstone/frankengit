@@ -666,36 +666,14 @@ impl Plan {
                     .collect::<Result<_, _>>()?
             }
             FileSelection::Packet(packet, read) => {
-                let initial = packet
-                    .execution
-                    .stream
-                    .initial()
-                    .ok_or(RetrievalError::Invalid("missing packet candidates"))?;
-                let vector = &initial.identity.generation_vector;
-                if initial.identity.capability_scope
-                    != refinement::build_capability_scope(read, report.source)
-                    || vector.source_rcr_id != report.source.source_rcr
-                    || vector.source_forge_position_root != report.source.forge_position_root
-                    || vector.lexical_generation != report.generations.lexical.generation_id
-                    || vector.symbol_generation
-                        != report.generations.symbols.as_ref().map(|g| g.generation_id)
-                {
-                    return Err(RetrievalError::MixedSource);
-                }
-                let receipt = &packet.celf_receipt;
-                if initial.candidates.len() != candidate_files.min(MAX_FILES)
-                    || receipt.candidate_count != initial.candidates.len()
-                    || receipt.selected_ids.len() > limits.max_files
-                    || receipt.total_tokens > receipt.token_budget
-                {
-                    return Err(RetrievalError::Invalid("context packet inventory"));
-                }
-                receipt
+                let candidates =
+                    packet.hydration_candidates(read, report, candidate_files, limits)?;
+                packet
+                    .celf_receipt
                     .selected_ids
                     .iter()
                     .map(|id| {
-                        let candidate = initial
-                            .candidates
+                        let candidate = candidates
                             .iter()
                             .find(|row| &row.candidate_id == id)
                             .ok_or(RetrievalError::Invalid("context packet candidate"))?;

@@ -73,11 +73,11 @@ import hashlib
 import http.client
 import json
 import os
-import re
 import select
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
@@ -88,6 +88,8 @@ summary_path = Path(sys.argv[4]).resolve()
 ndjson_path = Path(sys.argv[5]).resolve()
 
 TENANT = "61616161616161616161616161616161"
+OTHER_TENANT = "64646464646464646464646464646464"
+OTHER_PATH = "private/second_tenant.rs"
 OWNER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OUTSIDER = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 HTTP_TOKEN_A = "c" * 64
@@ -121,7 +123,7 @@ def parse_json_output(text: str, label: str) -> dict:
     raise RuntimeError(f"no JSON object found in {label}: {text!r}")
 
 
-def build_git_corpus(src_dir: Path, obj_fmt: str) -> None:
+def build_git_corpus(src_dir: Path, obj_fmt: str, private: bool) -> None:
     src_dir.mkdir(parents=True, exist_ok=True)
     git_env = {
         **os.environ,
@@ -145,6 +147,8 @@ def build_git_corpus(src_dir: Path, obj_fmt: str) -> None:
         "crates/ui/banner.rs": "// authority banner\npub fn render_banner() { let _ = \"authority\"; }\n",
         "crates/storage/pack.rs": "// authority pack writer\npub fn pack_write() -> u64 { 11 }\n",
     }
+    if private:
+        files_c1[OTHER_PATH] = "// authority for second tenant only\n"
     # Keep the five authority hits for the small-pool control. The separate
     # catalog query reaches the CELF threshold at the node's 32-file limit.
     for i in range(32):
@@ -244,31 +248,25 @@ formats_summary: dict[str, dict] = {}
 receipts: list[dict] = []
 servers: list[subprocess.Popen[str]] = []
 
-for idx, (obj_fmt, repo_hex) in enumerate(
-    (("sha1", "62626262626262626262626262626262"), ("sha256", "63636363636363636363636363636363"))
-):
-    fmt_dir = work / obj_fmt
+def seed(fmt_dir, obj_fmt, tenant, repo_hex, owner):
     git_src = fmt_dir / "git-src"
     store = fmt_dir / "node-store"
-    build_git_corpus(git_src, obj_fmt)
+    build_git_corpus(git_src, obj_fmt, tenant == OTHER_TENANT)
 
-    init_out = run_cmd([str(fg_bin), "init", str(store), TENANT, repo_hex, obj_fmt]).stdout
-    m_inc = re.search(r"incarnation[=:\s]+([0-9a-f]{32})", init_out, re.IGNORECASE)
-    incarnation = m_inc.group(1).lower() if m_inc else None
+    run_cmd([str(fg_bin), "init", str(store), tenant, repo_hex, obj_fmt])
 
     run_cmd([
-        str(fg_bin), "import", str(store), TENANT, repo_hex, OWNER,
+        str(fg_bin), "import", str(store), tenant, repo_hex, owner,
         f"refine-import-{obj_fmt}", str(git_src / ".git"),
     ])
     run_cmd([
-        str(fg_bin), "index", str(store), TENANT, repo_hex, obj_fmt,
+        str(fg_bin), "index", str(store), tenant, repo_hex, obj_fmt,
         "refs/heads/main", "build", "genesis",
     ])
 
-    # 1. CLI `fg search --initial`, `--context`, `--progressive` (legacy vs hybrid vs budget=0 vs invalid).
     legacy_doc = parse_json_output(
         run_cmd([
-            str(fg_bin), "search", "--initial", str(store), TENANT, repo_hex,
+            str(fg_bin), "search", "--initial", str(store), tenant, repo_hex,
             "--trusted-local", "--object-format", obj_fmt,
             "ref=refs/heads/main", f"term_hex={term_hex}",
         ]).stdout,
@@ -276,8 +274,85 @@ for idx, (obj_fmt, repo_hex) in enumerate(
     )
     assert legacy_doc["semantic_refinement"] is False, legacy_doc
     assert "refinement" not in legacy_doc, legacy_doc
-    if incarnation is None:
-        incarnation = legacy_doc["repository_incarnation"]
+    assert (legacy_doc["tenant_id"], legacy_doc["repository_id"]) == (tenant, repo_hex)
+    return store, legacy_doc["repository_incarnation"]
+
+
+@contextmanager
+def source_server(store, tenant, repo_hex, incarnation, owner, token, label):
+    creds_file = store.parent / f"{label}.creds"
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    creds_file.write_text(
+        f"frankengit-http-credentials-v1 {tenant} {repo_hex} {incarnation}\n"
+        f"{digest} {owner} read\n",
+        encoding="utf-8",
+    )
+    creds_file.chmod(0o600)
+    stop_file = store.parent / f"{label}.stop"
+    proc = subprocess.Popen([
+        str(fg_bin), "serve-http", str(store), tenant, repo_hex, "127.0.0.1:0",
+        "--trusted-local", "--credentials-file", str(creds_file),
+        "--allow-source", "--continuous", "--stop-file", str(stop_file),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    servers.append(proc)
+    try:
+        port, route = wait_for_http_ready(proc)
+        yield port, route, {"Authorization": f"Bearer {token}"}
+    finally:
+        try:
+            stop_file.write_text("stop\n", encoding="utf-8")
+            _, server_err = proc.communicate(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            raise
+        assert proc.returncode == 0, (proc.returncode, server_err)
+
+
+def tenant_context(server, obj_fmt, tenant, repo_hex):
+    port, route, grant = server
+    form = urlencode([
+        ("object_format", obj_fmt), ("ref", "refs/heads/main"), ("term_hex", term_hex),
+        ("context_selection", "context-weighted-rrf-q16-v1"), ("refine_mode", "hybrid"),
+    ])
+    status, body = http_post(port, f"{route}/api/v1/source/context-initial", form, grant)
+    assert status == 200, (status, body)
+    doc = json.loads(body)
+    assert doc["complete"] and doc["semantic_refinement"]
+    assert doc["retrieval"]["tenant_id"] == tenant and doc["retrieval"]["repository_id"] == repo_hex
+    assert doc["source_blobs_read"] == doc["candidate_files"] == len(doc["files"])
+    return doc
+
+
+formats = (("sha1", "62" * 16), ("sha256", "63" * 16))
+sources = {}
+for obj_fmt, repo_hex in formats:
+    # Keep A's read grant and snapshot live while B imports and queries an
+    # extra matching file in a distinct tenant with the same repository ID.
+    store, incarnation = seed(work / obj_fmt, obj_fmt, TENANT, repo_hex, OWNER)
+    sources[obj_fmt] = store, incarnation
+    with source_server(store, TENANT, repo_hex, incarnation, OWNER, HTTP_TOKEN_A, "first") as a:
+        before = tenant_context(a, obj_fmt, TENANT, repo_hex)
+        other, other_inc = seed(work / obj_fmt / "other", obj_fmt, OTHER_TENANT, repo_hex, OUTSIDER)
+        with source_server(other, OTHER_TENANT, repo_hex, other_inc, OUTSIDER, HTTP_TOKEN_B, "second") as b:
+            second = tenant_context(b, obj_fmt, OTHER_TENANT, repo_hex)
+            after = tenant_context(a, obj_fmt, TENANT, repo_hex)
+            first_paths = {file["path_hex"] for file in before["files"]}
+            second_paths = {file["path_hex"] for file in second["files"]}
+            assert len(first_paths) == 5 and len(second_paths) == 6
+            assert second_paths - first_paths == {OTHER_PATH.encode().hex()}
+            assert before == after, "the first tenant's context or witnesses changed"
+    print(f"{obj_fmt} two granted tenants: {len(first_paths)} and {len(second_paths)} paths, first response unchanged", flush=True)
+
+
+for obj_fmt, repo_hex in formats:
+    store, incarnation = sources[obj_fmt]
+    # 1. CLI hybrid, packet, progressive, budget and refusal cases.
 
     hybrid_initial = parse_json_output(
         run_cmd([
@@ -453,30 +528,7 @@ for idx, (obj_fmt, repo_hex) in enumerate(
     assert related_fb["refinement"]["fallback_reason"] == "disabled_by_policy", related_fb
 
     # 3. Live Smart HTTP (`fg serve-http`: search-initial, context-initial, related, 401/400 refusals).
-    creds_file = fmt_dir / "http.creds"
-    token_a_sha = hashlib.sha256(HTTP_TOKEN_A.encode("utf-8")).hexdigest()
-    creds_file.write_text(
-        f"frankengit-http-credentials-v1 {TENANT} {repo_hex} {incarnation}\n"
-        f"{token_a_sha} {OWNER} read\n",
-        encoding="utf-8",
-    )
-    creds_file.chmod(0o600)
-    stop_file = fmt_dir / "http.stop"
-    http_proc = subprocess.Popen(
-        [
-            str(fg_bin), "serve-http", str(store), TENANT, repo_hex, "127.0.0.1:0",
-            "--trusted-local",
-            "--credentials-file", str(creds_file),
-            "--allow-source", "--continuous", "--stop-file", str(stop_file),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    servers.append(http_proc)
-    try:
-        port, route = wait_for_http_ready(http_proc)
-        auth_a = {"Authorization": f"Bearer {HTTP_TOKEN_A}"}
+    with source_server(store, TENANT, repo_hex, incarnation, OWNER, HTTP_TOKEN_A, "http") as (port, route, auth_a):
         auth_b = {"Authorization": f"Bearer {HTTP_TOKEN_B}"}
 
         ctx_form = urlencode([
@@ -508,6 +560,12 @@ for idx, (obj_fmt, repo_hex) in enumerate(
         status, body = http_post(port, packet_route, packet_form, auth_a)
         assert status == 200, (status, body)
         check_reads(json.loads(body), packet)
+        status, body = http_post(port, f"{route}/api/v1/source/search-progressive", packet_form, auth_a)
+        assert status == 200, (status, body)
+        first, last = [json.loads(line) for line in body.splitlines()]
+        assert (first["phase"], last["phase"]) == ("Initial", "Refined")
+        assert first["answer"] == last["answer"]["retrieval"]
+        check_reads(last["answer"], packet)
         require_source_error(http_post(port, packet_route, packet_form, auth_b), 401, "unauthorized")
 
         rel_form = urlencode([
@@ -535,19 +593,6 @@ for idx, (obj_fmt, repo_hex) in enumerate(
             ("refine_budget_ms", "-5"),
         ])
         require_source_error(http_post(port, context_route, bad_form, auth_a), 400, "invalid_refine_budget_ms")
-    finally:
-        stop_file.write_text("stop\n", encoding="utf-8")
-        try:
-            _, server_err = http_proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            http_proc.terminate()
-            try:
-                http_proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                http_proc.kill()
-                http_proc.communicate()
-            raise
-        assert http_proc.returncode == 0, (http_proc.returncode, server_err)
 
     # 4. Live MCP stdio (`fg mcp`: frankengit_source_initial, frankengit_source_context, frankengit_source_related).
     mcp_payload = "\n".join([
@@ -763,6 +808,7 @@ for fmt in ("sha1", "sha256"):
     row = s["formats"][fmt]
     assert row["catalog_mode"] == "knapsack_celf_density", row
     assert 0 < row["catalog_tokens"] <= 128 and 1 < row["catalog_items"] < 32, row
+    assert row["catalog_packet_blob_reads"] == row["catalog_items"] and row["catalog_packet_source_bytes"] > 0, row
     assert row["cli_hybrid_initial_ok"] is True, row
     assert row["cli_hybrid_context_ok"] is True, row
     assert row["cli_progressive_ok"] is True, row
@@ -776,4 +822,4 @@ for fmt in ("sha1", "sha256"):
     assert row["mcp_fallback_and_refusal_ok"] is True, row
 ' "$SUMMARY_JSON"
 
-fge_note graph-refinement-live-complete 'Verified live OneNode::refine_source_initial_local_in hybrid graph+semantic refinement and integer Knapsack-CELF context packets across CLI, HTTP, and MCP in SHA-1 and SHA-256.'
+fge_note graph-refinement-live-complete 'See REFINE-004 through REFINE-007 for the driver outcome, parity and cleanup checks.'

@@ -136,6 +136,55 @@ pub struct LiveRefinementResult {
     pub generation_vector_digest: Digest,
 }
 
+impl LiveRefinementResult {
+    /// Rejoin a gateway selection to the read that produced its Initial frame.
+    /// Only the already authorized candidates can supply path and blob pairs.
+    pub(super) fn hydration_candidates(
+        &self,
+        read: &SourceReadContext,
+        report: ReportRows<'_>,
+        candidate_files: usize,
+        limits: ContextLimits,
+    ) -> Result<&[InitialCandidate], RetrievalError> {
+        let initial = self
+            .execution
+            .stream
+            .initial()
+            .ok_or(RetrievalError::Invalid("missing packet candidates"))?;
+        let vector = &initial.identity.generation_vector;
+        if initial.identity.capability_scope != build_capability_scope(read, report.source)
+            || vector.source_rcr_id != report.source.source_rcr
+            || vector.source_forge_position_root != report.source.forge_position_root
+        {
+            return Err(RetrievalError::MixedSource);
+        }
+        if vector.lexical_generation != report.generations.lexical.generation_id
+            || vector.symbol_generation
+                != report.generations.symbols.as_ref().map(|g| g.generation_id)
+            || vector
+                .digest()
+                .map_err(|_| RetrievalError::MixedGeneration)?
+                != self.generation_vector_digest
+        {
+            return Err(RetrievalError::MixedGeneration);
+        }
+        if initial.identity.query_digest
+            != node_digest(&join_query_terms(report.content.query.terms()))
+        {
+            return Err(RetrievalError::Invalid("context packet query"));
+        }
+        let receipt = &self.celf_receipt;
+        if initial.candidates.len() != candidate_files.min(super::MAX_FILES)
+            || receipt.candidate_count != initial.candidates.len()
+            || receipt.selected_ids.len() > limits.max_files
+            || receipt.total_tokens > receipt.token_budget
+        {
+            return Err(RetrievalError::Invalid("context packet inventory"));
+        }
+        Ok(&initial.candidates)
+    }
+}
+
 /// Complete live refinement output for `fg related` / HTTP `/api/v1/source/related`
 /// / MCP `frankengit_source_related`.
 #[derive(Clone, Debug)]
@@ -909,7 +958,7 @@ impl OneNode {
     }
 }
 
-pub(super) fn build_capability_scope(
+fn build_capability_scope(
     read: &SourceReadContext,
     source: &LexicalSource,
 ) -> TenantAuthorizationScope {
@@ -1632,6 +1681,62 @@ mod tests {
                     .map(|c| c.candidate_id.clone())
                     .collect::<Vec<_>>()
             );
+            // The fallback remains a usable selection only for its original
+            // authorized rows. Reject malformed joins before any source read.
+            let plan = |packet: &LiveRefinementResult, grant: &SourceReadContext, cap, cancel| {
+                super::super::Plan::packet(
+                    (&report).into(),
+                    grant,
+                    ContextLimits {
+                        max_files: cap,
+                        ..ContextLimits::default()
+                    },
+                    packet,
+                    &|| cancel,
+                )
+            };
+            let selected = plan(&fallback, &read, 2, false).unwrap();
+            assert_eq!(selected.files.len(), hits.len());
+            for (file, hit) in selected.files.iter().zip(hits) {
+                assert_eq!((&file.path, file.blob), (&hit.path, hit.blob));
+            }
+            assert!(matches!(
+                plan(&fallback, &read, 1, false),
+                Err(RetrievalError::Invalid("context packet inventory"))
+            ));
+            assert!(matches!(
+                plan(&fallback, &read, 2, true),
+                Err(RetrievalError::Source(
+                    crate::NodeWorkspaceRefusal::Cancelled { .. }
+                ))
+            ));
+            assert!(matches!(
+                plan(
+                    &fallback,
+                    &SourceReadContext::trusted_local_cli(&node),
+                    2,
+                    false
+                ),
+                Err(RetrievalError::MixedSource)
+            ));
+            let mut invalid = fallback.clone();
+            invalid.generation_vector_digest = node_digest(b"unrelated generation");
+            assert!(matches!(
+                plan(&invalid, &read, 2, false),
+                Err(RetrievalError::MixedGeneration)
+            ));
+            let mut invalid = fallback.clone();
+            invalid.celf_receipt.selected_ids[1] = hits[0].path.clone();
+            assert!(matches!(
+                plan(&invalid, &read, 2, false),
+                Err(RetrievalError::Invalid("context selection path"))
+            ));
+            invalid.celf_receipt.selected_ids[1] = b"unlisted.rs".to_vec();
+            assert!(matches!(
+                plan(&invalid, &read, 2, false),
+                Err(RetrievalError::Invalid("context packet candidate"))
+            ));
+            assert_eq!(plan(&fallback, &read, 2, false).unwrap().files.len(), 2);
             let one = run(&OnlyBeta, 1, None).unwrap();
             let initial = one.stream.initial().unwrap();
             assert_eq!(initial.candidates.len(), 1);
