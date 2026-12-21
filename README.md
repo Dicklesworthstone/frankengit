@@ -2266,6 +2266,25 @@ from genesis. Current access rules still govern disclosure. The
 compares live and restored answers and checks both successful and refused
 queries.
 
+#### Did the reviewer approve this candidate at the time?
+
+An approval and its withdrawal can leave both branches and the pull request
+title unchanged. A ref diff alone will miss that sequence. To inspect PR 1
+before and after a checkpoint, compare the reviewer decisions directly.
+
+```bash
+fg at "$root" "$tenant" "$repo" "capsule:$capsule_id" reviews 1
+fg at "$root" "$tenant" "$repo" latest reviews 1
+```
+
+The reader follows each reviewer’s recorded event stream to its latest
+decision at the selected head. The heading identifies the PR version and
+policy epoch there. Each row shows the version the reviewer saw and whether
+the vote covered an exact candidate commit or only the source. A vote can
+be current at the checkpoint and withdrawn today. Merge admission still
+checks present policy and votes. For the discussion behind a decision,
+use `comments 1` at the same position.
+
 ### The evidence economy
 
 Evidence-Carrying Changes and check receipts will be content-addressed and

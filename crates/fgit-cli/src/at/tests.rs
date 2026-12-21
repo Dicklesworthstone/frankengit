@@ -649,6 +649,30 @@ fn fg_at_projects_across_checkpoint_and_policy_epoch_transitions() {
         assert_eq!(prs_count, 1);
         assert!(snapshot_summary.contains(&format!("Head: {expected_head} (gen {generation})")));
         assert!(snapshot_summary.contains(&format!("Policy Epoch: {}", before_epoch.get())));
+        let reviews = |number| {
+            node.runtime()
+                .block_on(read_in(
+                    &node,
+                    &request,
+                    &current,
+                    position,
+                    None,
+                    Some("reviews"),
+                    Some(number),
+                    None,
+                ))
+                .unwrap()
+        };
+        assert!(matches!(
+            reviews(PullRequestNumber::FIRST),
+            CliOutcome::At(AtReport::Reviews { page: Some(page), .. })
+                if page.source_head == expected_head && page.policy_epoch == before_epoch
+                    && page.pull_request_version.get() == 2 && page.reviews.is_empty()
+        ));
+        assert!(matches!(
+            reviews(PullRequestNumber::try_new(2).unwrap()),
+            CliOutcome::At(AtReport::Reviews { page: None, .. })
+        ));
         assert!(matches!(
             at(position, None, Some("prs")).unwrap(),
             CliOutcome::At(AtReport::PullRequests { pull_requests, .. })

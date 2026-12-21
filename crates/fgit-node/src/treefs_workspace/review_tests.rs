@@ -316,6 +316,85 @@ fn code_unchanged(before: &MaterializedAdmission, after: &MaterializedAdmission)
 }
 
 #[test]
+fn historical_votes_cross_checkpoint_without_relaxing_cursor_or_visibility() {
+    use crate::outcome_checkpoint::RepositoryCheckpointLimits;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let f = fixture(&scratch, format);
+        let node = &f.node;
+        committed(&vote(node, &f.command, Some(&f.bundle), 4, "four").unwrap());
+        committed(&vote(node, &f.command, Some(&f.bundle), 3, "three").unwrap());
+        let before = page(node, None, 100, None).unwrap();
+        let request = node.request_context();
+        let checkpoint = node
+            .runtime()
+            .block_on(
+                node.checkpoint_repository_in(&request, RepositoryCheckpointLimits::default()),
+            )
+            .unwrap();
+        assert!(checkpoint.published);
+        assert_eq!(checkpoint.source_head, before.source_head);
+        let mut withdrawn = f.command.clone();
+        withdrawn.review.expected_version = ExpectedVersion::Exactly(AggregateVersion::FIRST);
+        withdrawn.review.decision = ReviewDecision::Withdraw;
+        committed(&vote(node, &withdrawn, None, 4, "withdraw-four").unwrap());
+        let now = snapshot(node);
+        assert_eq!(
+            page(node, None, 100, None).unwrap().reviews[1].freshness,
+            ReviewFreshness::Withdrawn
+        );
+
+        let visible = RefVisibility::new();
+        let number = PullRequestNumber::FIRST;
+        assert!(matches!(
+            node.runtime().block_on(node.read_reviews_in(
+                &request,
+                &visible,
+                number,
+                Some(actor(3)),
+                1,
+                Some(before.source_head)
+            )),
+            Err(ReviewReadRefusal::SnapshotMoved)
+        ));
+        let read = |visibility: &RefVisibility, after, limit| {
+            node.runtime()
+                .block_on(node.read_reviews_at_historical_head_in(
+                    &request,
+                    visibility,
+                    number,
+                    after,
+                    limit,
+                    before.source_head,
+                ))
+        };
+        assert_eq!(read(&visible, None, 100).unwrap().unwrap(), before);
+        let first = read(&visible, None, 1).unwrap().unwrap();
+        assert_eq!(first.next_after, Some(actor(3)));
+        let last = read(&visible, first.next_after, 1).unwrap().unwrap();
+        assert_eq!(last.reviews, before.reviews[1..]);
+        assert_eq!(last.reviews[0].freshness, ReviewFreshness::Current);
+        assert!(last.next_after.is_none());
+        assert!(matches!(
+            read(&visible, None, 101),
+            Err(ReviewReadRefusal::InvalidLimit)
+        ));
+        for name in [incoming(), target()] {
+            let mut hidden = RefVisibility::new();
+            hidden
+                .push_rule(name.as_bytes(), &Default::default())
+                .unwrap();
+            assert!(read(&hidden, None, 100).unwrap().is_none());
+        }
+        request.authority().cancel();
+        assert!(read(&visible, None, 100).is_err());
+        assert_eq!(snapshot(node).basis(), now.basis());
+        f.node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn review_object_read_limit_preserves_the_request_for_a_live_retry() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();

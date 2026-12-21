@@ -1719,6 +1719,42 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                         );
                     }
                 }
+                fgit_cli::AtReport::Reviews {
+                    position,
+                    head,
+                    pull_request,
+                    page,
+                } => {
+                    if let Some(page) = page {
+                        println!(
+                            "reviews for #{pull_request} at {position} (head {head}, PR version {}, policy epoch {}, reviewers {})",
+                            page.pull_request_version.get(),
+                            page.policy_epoch.get(),
+                            page.reviews.len()
+                        );
+                        for row in page.reviews {
+                            let event = row.event;
+                            let candidate = event.candidate.map_or_else(
+                                || "source only".to_owned(),
+                                |binding| format!("candidate {}", binding.commit),
+                            );
+                            println!(
+                                "  {} [{:?}, {:?}] review v{}, PR v{}, epoch {}, {candidate}, reason {:?}",
+                                event.reviewer,
+                                event.decision,
+                                row.freshness,
+                                row.version.get(),
+                                event.subject.pull_request_version.get(),
+                                event.subject.policy_epoch.get(),
+                                event.reason
+                            );
+                        }
+                    } else {
+                        println!(
+                            "reviews for #{pull_request} at {position} (head {head}) no visible native pull request"
+                        );
+                    }
+                }
                 fgit_cli::AtReport::Comments {
                     position,
                     pull_request,

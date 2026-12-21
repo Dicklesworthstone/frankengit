@@ -228,6 +228,29 @@ try:
         )
         pr_open_seq = int(json.loads(pr_open_out)["decision_sequence"])
 
+        # Pin a real candidate approval, then withdraw it after publication.
+        bundle = work / f"{fmt}-review.bundle"
+        prep_out, _, _, _ = run_fg(f"{fmt}-prepare", [
+            "merge", "prepare", *live_scope, "refs/heads/main", str(bundle),
+            "--trusted-local", "--source-ref", "refs/heads/topic", "--profile", "path-v1",
+            "--author", "Offline <offline@example.invalid>", "--timestamp", "3",
+            "--message", "Review offline candidate", "--object-format", fmt,
+        ])
+        prep = json.loads(prep_out)
+        assert prep["outcome"] == "prepared"
+        vote = [
+            "pr", "review", *live_scope, "1", "--trusted-local", "--principal", COLLAB,
+            "--expected-version", "1", "--source-ref", "refs/heads/topic",
+            "--target-ref", "refs/heads/main", "--source-tip", topic_tip, "--target-tip", main_tip,
+            "--merge-base", prep["merge_base"], "--candidate", prep["candidate_commit"],
+            "--policy-epoch", "1",
+        ]
+        approved, _, _, _ = run_fg(f"{fmt}-approve", [
+            *vote, "--idempotency-key", f"{fmt}-approve", "--review-version", "0",
+            "--decision", "approve", "--bundle", str(bundle), "--reason", "Reviewed exact candidate",
+        ])
+        approved_seq = int(json.loads(approved)["decision_sequence"])
+
         # Mid-history FullClosure checkpoint!
         cp_out, _, _, _ = run_fg(
             f"{fmt}-checkpoint", ["checkpoint", "repository", *live_scope, "--trusted-local"]
@@ -242,6 +265,12 @@ try:
         algorithm, digest = capsule_id.split("/")[-2:]
         compact_position = f"capsule:{algorithm}:{digest}"
         missing_position = compact_position[:-1] + ("1" if digest.endswith("0") else "0")
+
+        withdrawn, _, _, _ = run_fg(f"{fmt}-withdraw", [
+            *vote, "--idempotency-key", f"{fmt}-withdraw", "--review-version", "1",
+            "--decision", "withdraw", "--reason", "Needs changes",
+        ])
+        assert int(json.loads(withdrawn)["decision_sequence"]) > approved_seq
 
         # 2. Post-checkpoint suffix: policy epoch 1->2, issue reopen/close, PR close,
         #    private repo + collaborator grant & revoke + principal deprovision!
@@ -366,6 +395,16 @@ try:
         )
         assert b"Policy Epoch: 1" in live_at_owner, "historical policy epoch must remain visible as data"
         assert b"open" in live_at_pr_open
+        live_latest, _, _, _ = run_fg(f"{fmt}-live-latest", ["at", *live_scope, "latest"])
+        latest_head = extract_head_token_from_at_summary(live_latest)
+        latest_seq = int(live_latest.split(b"Decision Sequence: ", 1)[1].splitlines()[0])
+        assert latest_seq > pr_close_seq
+        live_open, _, _, _ = run_fg(f"{fmt}-live-open", ["at", *live_scope, f"decision:{pr_open_seq}"])
+        open_head = extract_head_token_from_at_summary(live_open)
+        live_covered, _, _, _ = run_fg(f"{fmt}-live-covered", ["at", *live_scope, f"head:{covered}"])
+        assert extract_head_token_from_at_summary(live_covered) == covered
+        assert f"Decision Sequence: {approved_seq}\n".encode() in live_covered
+        assert len({open_head, covered, activated, latest_head}) == 4
 
         # The actual receipt names two different heads at one decision.
         # A later policy and PR change must not retarget either selector.
@@ -373,18 +412,30 @@ try:
             f"{fmt}-live-capsule", ["at", *live_scope, capsule_position]
         )
         assert extract_head_token_from_at_summary(live_capsule) == covered
-        assert f"Decision Sequence: {pr_open_seq}\n".encode() in live_capsule
+        assert f"Decision Sequence: {approved_seq}\n".encode() in live_capsule
         assert b"Policy Epoch: 1\n" in live_capsule
         live_activation, _, _, _ = run_fg(
             f"{fmt}-live-activation", ["at", *live_scope, f"head:{activated}"]
         )
         assert extract_head_token_from_at_summary(live_activation) == activated
-        assert f"Decision Sequence: {pr_open_seq}\n".encode() in live_activation
+        assert f"Decision Sequence: {approved_seq}\n".encode() in live_activation
         live_capsule_prs, _, _, _ = run_fg(
             f"{fmt}-live-capsule-prs", ["at", *live_scope, capsule_position, "prs", "--actor", OWNER]
         )
         assert live_capsule_prs.splitlines()[1:] == live_at_pr_open.splitlines()[1:]
         assert b"#1 [open] Offline capsule PR" in live_capsule_prs
+        review_args = ["reviews", "1", "--actor", OWNER]
+        live_reviews, _, _, _ = run_fg(
+            f"{fmt}-live-reviews", ["at", *live_scope, capsule_position, *review_args]
+        )
+        assert b"PR version 1, policy epoch 1, reviewers 1)" in live_reviews
+        assert f"{COLLAB} [Approve, Current] review v1".encode() in live_reviews
+        assert f"candidate {prep['candidate_commit']}".encode() in live_reviews
+        live_withdrawn, _, _, _ = run_fg(
+            f"{fmt}-live-withdrawn", ["at", *live_scope, "latest", *review_args]
+        )
+        assert f"{COLLAB} [Withdraw, Withdrawn] review v2".encode() in live_withdrawn
+        assert b"Reviewed exact candidate" not in live_withdrawn
         live_reverse, _, _, _ = run_fg(
             f"{fmt}-live-reverse", ["at", *live_scope, "latest", "diff", capsule_position]
         )
@@ -418,6 +469,7 @@ try:
         for q_label, q_flags, expected_seq in bisect_queries:
             raw, _, _, _ = run_fg(f"{fmt}-live-bis-{q_label}", ["bisect", *live_scope, "--trusted-local", *q_flags])
             rep = verify_bisect_receipt(raw)
+            assert int(rep["end"]) == latest_seq
             assert int(rep["first_match"]) == expected_seq
             live_bisect[q_label] = raw
 
@@ -478,16 +530,23 @@ try:
         at_checks = [
             ("at-d1", [f"decision:{import_seq}"], live_at_d1, d1_head_token),
             ("at-head-refs", [f"head:{d1_head_token}", "refs"], live_at_head_refs, d1_head_token),
-            ("at-pr-open", [f"decision:{pr_open_seq}", "prs"], live_at_pr_open, covered),
-            ("at-diff", [f"decision:{pr_open_seq}", "diff", "latest"], live_at_diff, covered),
+            ("at-latest", ["latest"], live_latest, latest_head),
+            ("at-covered", [f"head:{covered}"], live_covered, covered),
+            ("at-pr-open", [f"decision:{pr_open_seq}", "prs"], live_at_pr_open, open_head),
+            ("at-diff", [f"decision:{pr_open_seq}", "diff", "latest"], live_at_diff, open_head),
             ("at-owner", [f"decision:{import_seq}", "--actor", OWNER], live_at_owner, d1_head_token),
             ("at-capsule", [capsule_position], live_capsule, covered),
             ("at-compact", [compact_position], live_capsule, covered),
             ("at-activation", [f"head:{activated}"], live_activation, activated),
             ("at-capsule-prs", [capsule_position, "prs", "--actor", OWNER], live_capsule_prs, covered),
-            ("at-reverse", ["latest", "diff", capsule_position], live_reverse, covered),
+            ("at-reviews", [capsule_position, *review_args], live_reviews, covered),
+            ("at-withdrawn", ["latest", *review_args], live_withdrawn, latest_head),
+            ("at-reverse", ["latest", "diff", capsule_position], live_reverse, latest_head),
             ("at-pair", [capsule_position, "diff", f"head:{activated}"], live_pair, covered),
         ]
+        decisions = {d1_head_token: import_seq, open_head: pr_open_seq, covered: approved_seq,
+                     activated: approved_seq, latest_head: latest_seq}
+        diff_heads = {"at-diff": latest_head, "at-reverse": covered, "at-pair": activated}
         for label, tail_args, live_expected, selected_head in at_checks:
             off_1, _, rc1, dur1 = run_fg(
                 f"{fmt}-offline-{label}-run1", ["at", *off_scope, *tail_args], offline_env=True
@@ -508,7 +567,8 @@ try:
                     "toolchain": toolchain,
                     "capsule": {"capsule_id": capsule_id, "archive_sha256": archive_sha},
                     "head": selected_head,
-                    "range": f"[1..={pr_close_seq}]",
+                    "other_head": diff_heads.get(label),
+                    "range": f"[1..={max(decisions[selected_head], decisions[diff_heads.get(label, selected_head)])}]",
                     "predicate": "snapshot_projection",
                     "profile": PROFILE,
                     "command": [fg, "at", *off_scope, *tail_args],
@@ -534,6 +594,7 @@ try:
             ("absent-right", ["latest", "diff", missing_position], b"not found in repository history"),
             ("wrong-domain", [f"head:{capsule_id}"], b"invalid snapshot position"),
             ("revoked-capsule", [capsule_position, "prs", "--actor", COLLAB], b"access denied"),
+            ("revoked-reviewer", [capsule_position, "reviews", "1", "--actor", COLLAB], b"access denied"),
             ("deprovisioned-capsule", [capsule_position, "--actor", DEPROV], b"access denied"),
         ]:
             refused_out, refused_err, _, _ = run_fg(

@@ -10,6 +10,8 @@ fg at <storage-root> <tenant> <repository> <position>
 fg at <storage-root> <tenant> <repository> <position> refs
 fg at <storage-root> <tenant> <repository> <position> prs
 fg at <storage-root> <tenant> <repository> <position> checks <pr-number>
+fg at <storage-root> <tenant> <repository> <position> reviews <pr-number>
+fg at <storage-root> <tenant> <repository> <position> comments <pr-number>
 fg at <storage-root> <tenant> <repository> <position> diff <other-position>
 ```
 
@@ -71,9 +73,25 @@ the native check-reader contract. Missing or currently hidden PRs are reported
 as having no visible native PR. An observation is not a green merge decision;
 merge admission still evaluates its own policy and evidence.
 
-Historical PR and check reads reuse the node's authenticated retained-head
-selection. Unsupported policy/configuration/checkpoint or compaction boundaries
-refuse; a missing historical page is never replaced with a current one. Current
+### Review decisions at a position
+
+`reviews N` selects the latest event from each visible reviewer stream at
+the requested head, in reviewer ID order. The selected PR version and
+policy epoch appear in the heading. Each row identifies the vote's own
+version, subject PR version, policy epoch and candidate commit or source-only
+scope. A reviewer can withdraw an approval without changing either branch.
+Comparing the review rows at two positions exposes that change even if
+`diff` reports no ref or PR metadata changes.
+
+Freshness uses both branch tips at the selected head. An old approval can
+therefore display as current *at that position*. Only merge admission can
+evaluate today's requirements. A visible PR with zero votes returns an empty
+list. An absent or hidden PR yields the same non-disclosure response. The
+separate `comments N` view contains conversation and line annotations.
+
+Explicit historical reads can cross authenticated checkpoints and policy
+changes. Ordinary pagination cursors keep their original epoch limits.
+Unavailable history fails the query without substituting live data. Current
 canonical hidden-ref policy gates both source and target. The existing actor
 option additionally restricts these views to refs present in the current
 materialization. Historical policy is data, not renewed disclosure authority.
@@ -95,7 +113,7 @@ use their existing typed authority-frontier readers. A checkpoint-only head
 advance preserves its actual current head identity and generation without
 fabricating a decision batch or erasing PR state.
 
-The existing complete history/replay bounds remain. Each native PR or check
+The existing complete history/replay bounds remain. Each native PR, review, comment or check
 walk accepts at most 65,536 rows and a 32 MiB row-content budget, in pages of at
 most 100. A diff owns two independently bounded native walks. The node's own
 history, event, page-memory, cancellation and deadline limits also apply. These
@@ -104,10 +122,10 @@ returned when a bound is exhausted.
 
 ## Scope and regression coverage
 
-This slice exposes native PR lifecycle/metadata and per-PR workflow observations
-through existing position selection. It does not claim the full plan section
-31.8 forge snapshot: review conversations, every issue/queue projection,
-retention roots and accelerated replay from a capsule alone remain separate
+This slice exposes native PR lifecycle, review decisions, conversation and
+workflow observations through existing position selection. The full plan
+section 31.8 forge snapshot still needs broader issue and queue coverage.
+Retention roots and accelerated replay from a capsule alone remain separate
 surfaces. Replayed current refs must agree with the same-head materialization.
 
 The native regression sources exercise real SHA-1 and SHA-256 import and PR

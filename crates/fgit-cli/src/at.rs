@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fgit_admission::merge::native::pull_request::PullRequestView;
+use fgit_admission::merge::native::pull_request::reviews::ReviewPage;
 use fgit_authority::AuthenticatedHead;
 use fgit_codec::schema::RepositoryAuthorityHeadBody;
 use fgit_forge::PullRequestNumber;
@@ -307,13 +308,15 @@ async fn checks(
     }
 }
 
-async fn comments(
+// Review and conversation pages omit PR ref names. Check the historical
+// PR itself against the actor's current ref set even for an empty page.
+async fn pr_visible(
     node: &OneNode,
     request: &NodeRequestContext,
     head: RepositoryAuthorityHeadId,
     number: PullRequestNumber,
     allowed_refs: Option<&BTreeMap<Vec<u8>, GitOid>>,
-) -> Result<Option<PullRequestCommentsPage>, CliRefusal> {
+) -> Result<bool, CliRefusal> {
     if let Some(refs) = allowed_refs {
         live(request)?;
         let pr_page = node
@@ -334,7 +337,7 @@ async fn comments(
             .into_iter()
             .find(|row| row.number == number)
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let (source, target) = match &row.event.payload {
             ForgeEventPayload::PullRequestChangedNative(change) => {
@@ -346,8 +349,117 @@ async fn comments(
             _ => return Err(inconsistent("native PR reader returned a legacy event")),
         };
         if !refs.contains_key(source.as_bytes()) || !refs.contains_key(target.as_bytes()) {
-            return Ok(None);
+            return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+async fn reviews(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    snapshot: &ForgeSnapshot,
+    number: PullRequestNumber,
+    allowed_refs: Option<&BTreeMap<Vec<u8>, GitOid>>,
+) -> Result<Option<ReviewPage>, CliRefusal> {
+    let head = snapshot.effective_head_id;
+    if !pr_visible(node, request, head, number, allowed_refs).await? {
+        return Ok(None);
+    }
+    let mut answer: Option<ReviewPage> = None;
+    let mut after = None;
+    let mut count = 0;
+    let mut bytes = 0;
+    loop {
+        live(request)?;
+        let page = node
+            .read_reviews_at_historical_head_in(
+                request,
+                &Default::default(),
+                number,
+                after,
+                PAGE_ROWS,
+                head,
+            )
+            .await
+            .map_err(|error| inconsistent(error.to_string()))?;
+        let Some(mut page) = page else {
+            return if answer.is_none() {
+                Ok(None)
+            } else {
+                Err(inconsistent(
+                    "native PR disappeared within a pinned review walk",
+                ))
+            };
+        };
+        if page.source_head != head
+            || page.pull_request != number
+            || page.policy_epoch != snapshot.historical_policy_epoch
+            || page.reviews.len() > usize::from(PAGE_ROWS)
+        {
+            return Err(inconsistent("invalid native review page binding or size"));
+        }
+        charge(&mut count, page.reviews.len(), MAX_ROWS)?;
+        let mut previous = after;
+        for row in &page.reviews {
+            live(request)?;
+            let subject = &row.event.subject;
+            if subject.pull_request != number || previous.is_some_and(|id| row.event.reviewer <= id)
+            {
+                return Err(inconsistent(
+                    "invalid native review subject or reviewer order",
+                ));
+            }
+            previous = Some(row.event.reviewer);
+            // A stale vote can name different refs from the selected PR.
+            if allowed_refs.is_some_and(|refs| {
+                !refs.contains_key(subject.source_ref.as_bytes())
+                    || !refs.contains_key(subject.target_ref.as_bytes())
+            }) {
+                return Ok(None);
+            }
+            charge(
+                &mut bytes,
+                std::mem::size_of_val(row)
+                    + row.event.reason.len()
+                    + subject.source_ref.as_bytes().len()
+                    + subject.target_ref.as_bytes().len(),
+                MAX_ROW_BYTES,
+            )?;
+        }
+        let next = page.next_after;
+        if next.is_some()
+            && (next != previous
+                || page.reviews.len() != usize::from(PAGE_ROWS)
+                || count == MAX_ROWS)
+        {
+            return Err(inconsistent("invalid or over-budget review continuation"));
+        }
+        if let Some(current) = &mut answer {
+            if current.pull_request_version != page.pull_request_version {
+                return Err(inconsistent("native review pages changed PR version"));
+            }
+            current.reviews.append(&mut page.reviews);
+            current.next_after = next;
+        } else {
+            answer = Some(page);
+        }
+        if next.is_none() {
+            return Ok(answer);
+        }
+        after = next;
+    }
+}
+
+async fn comments(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    head: RepositoryAuthorityHeadId,
+    number: PullRequestNumber,
+    allowed_refs: Option<&BTreeMap<Vec<u8>, GitOid>>,
+) -> Result<Option<PullRequestCommentsPage>, CliRefusal> {
+    if !pr_visible(node, request, head, number, allowed_refs).await? {
+        return Ok(None);
     }
     let mut after = 0_u64;
     let mut answer: Option<PullRequestCommentsPage> = None;
@@ -513,7 +625,7 @@ pub async fn read_in(
     target: PositionTarget,
     diff_target: Option<PositionTarget>,
     subcommand: Option<&str>,
-    check_pr: Option<PullRequestNumber>,
+    pr_number: Option<PullRequestNumber>,
     actor: Option<PrincipalId>,
 ) -> Result<CliOutcome, CliRefusal> {
     if let Some(principal) = actor {
@@ -628,15 +740,24 @@ pub async fn read_in(
             pull_requests: pr_rows(&snapshot, &native)?,
         },
         Some("checks") => {
-            let number = check_pr.ok_or(CliRefusal::Usage)?;
+            let number = pr_number.ok_or(CliRefusal::Usage)?;
             AtReport::Checks {
                 position: target.to_string(),
                 pull_request: number.get(),
                 page: checks(node, request, snapshot.effective_head_id, number, allowed).await?,
             }
         }
+        Some("reviews") => {
+            let number = pr_number.ok_or(CliRefusal::Usage)?;
+            AtReport::Reviews {
+                position: target.to_string(),
+                head: snapshot.effective_head_id,
+                pull_request: number.get(),
+                page: reviews(node, request, &snapshot, number, allowed).await?,
+            }
+        }
         Some("comments") => {
-            let number = check_pr.ok_or(CliRefusal::Usage)?;
+            let number = pr_number.ok_or(CliRefusal::Usage)?;
             AtReport::Comments {
                 position: target.to_string(),
                 pull_request: number.get(),

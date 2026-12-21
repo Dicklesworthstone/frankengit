@@ -37,6 +37,11 @@ use fsqlite_types::cx::Cx;
 use std::cell::Cell;
 use std::future::Future;
 
+enum ReviewPosition {
+    Cursor(Option<RepositoryAuthorityHeadId>),
+    Historical(RepositoryAuthorityHeadId),
+}
+
 impl OneNode {
     /// Publish a review only after exact-subject and actual-candidate validation.
     /// The session owns reviewer identity. Withdrawal needs no bundle and can
@@ -172,10 +177,54 @@ impl OneNode {
         limit: u16,
         expected_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<Option<ReviewPage>, ReviewReadRefusal> {
+        self.read_reviews_selected_in(
+            request,
+            visibility,
+            number,
+            after,
+            limit,
+            ReviewPosition::Cursor(expected_head),
+        )
+        .await
+    }
+
+    /// Display the latest decision per reviewer at an explicitly selected
+    /// historical head, including across checkpoint and policy changes.
+    /// The caller must authorize historical reads under current policy. This
+    /// is separate from cursor continuation and never grants merge permission.
+    pub async fn read_reviews_at_historical_head_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        number: PullRequestNumber,
+        after: Option<PrincipalId>,
+        limit: u16,
+        historical_head: RepositoryAuthorityHeadId,
+    ) -> Result<Option<ReviewPage>, ReviewReadRefusal> {
+        self.read_reviews_selected_in(
+            request,
+            visibility,
+            number,
+            after,
+            limit,
+            ReviewPosition::Historical(historical_head),
+        )
+        .await
+    }
+
+    async fn read_reviews_selected_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        number: PullRequestNumber,
+        after: Option<PrincipalId>,
+        limit: u16,
+        position: ReviewPosition,
+    ) -> Result<Option<ReviewPage>, ReviewReadRefusal> {
         if limit == 0 || limit > 100 {
             return Err(ReviewReadRefusal::InvalidLimit);
         }
-        if after.is_some() && expected_head.is_none() {
+        if after.is_some() && matches!(position, ReviewPosition::Cursor(None)) {
             return Err(ReviewReadRefusal::UnpinnedContinuation);
         }
         admits_read(self.cell_state(), ReadMode::Current)
@@ -184,14 +233,22 @@ impl OneNode {
             .event_read_basis_in(request, None)
             .await
             .map_err(|error| ReviewReadRefusal::Read(error.to_string()))?;
-        let selected = snapshots::select(
-            &self.authority,
-            request.authority(),
-            &current.basis,
-            expected_head,
-            &|| !workspace_request_live(request),
-        )
-        .await
+        let selected = match position {
+            ReviewPosition::Cursor(expected_head) => {
+                snapshots::select(
+                    &self.authority,
+                    request.authority(),
+                    &current.basis,
+                    expected_head,
+                    &|| !workspace_request_live(request),
+                )
+                .await
+            }
+            ReviewPosition::Historical(head) => {
+                self.select_historical_basis_from_current_in(request, &current.basis, head)
+                    .await
+            }
+        }
         .map_err(|error| match error {
             snapshots::SnapshotReadRefusal::Unavailable => ReviewReadRefusal::SnapshotMoved,
             snapshots::SnapshotReadRefusal::Admission(error) => ReviewReadRefusal::Admission(error),
