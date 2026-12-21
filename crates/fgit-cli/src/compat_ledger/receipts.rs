@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 const TIERS: &str = include_str!("../../../../registries/compatibility_tiers.tsv");
+const STOCK_TRANSPORT: &str = "scripts/e2e/suites/transport/stock_transport_capabilities.sh";
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 const MAX_JSON_INPUT: usize = 1024 * 1024;
 pub(super) const MAX_RUNS: usize = 256;
@@ -82,6 +83,36 @@ pub(super) fn parse_run(bytes: &[u8], path: &str, check: &Check<'_>) -> Result<R
     parse_events(bytes, path, check, None)
 }
 
+// The stock transport helper also supports focused diagnostics. Those paths
+// return before the full clone check, even though their terminal can pass.
+// Require this check for each client, object format and transport so changing
+// the focus label alone cannot make a diagnostic run release evidence.
+fn require_full_transport(fields: &Object, passed: &BTreeSet<String>) -> Result<(), String> {
+    if fields.get("focus").and_then(Value::text) != Some("all") {
+        return Err("stock transport terminal requires focus=all".into());
+    }
+    for id in [
+        "TCAP-host-campaign",
+        "TCAP-pinned-campaign",
+        "TCAP-pinned-identity",
+    ] {
+        if !passed.contains(id) {
+            return Err(format!("stock transport missing {id}"));
+        }
+    }
+    for client in ["host", "pinned"] {
+        for fmt in ["sha1", "sha256"] {
+            for protocol in ["git", "http", "ssh"] {
+                let id = format!("TCAP-{client}-{fmt}-{protocol}-clone");
+                if !passed.contains(&id) {
+                    return Err(format!("stock transport missing {id}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_events(
     bytes: &[u8],
     path: &str,
@@ -147,6 +178,11 @@ fn parse_events(
         );
         if identity.get_or_insert_with(|| current.clone()) != &current {
             return Err("mixed runs or candidate pins".into());
+        }
+        if current.1 == STOCK_TRANSPORT
+            && fields.get("focus").is_some_and(|v| v.text() != Some("all"))
+        {
+            return Err("stock transport release evidence requires focus=all".into());
         }
         failed |= number(&row, "attempt")? != 1
             || matches!(env.get("revision_dirty"), Some(Value::Bool(true)));
@@ -265,6 +301,14 @@ fn parse_events(
             VerdictKind::PassWithAcceptedDivergence
         };
         let (id, producer_id, revision, toolchain) = current;
+        if producer_id == STOCK_TRANSPORT
+            && matches!(
+                verdict_kind,
+                VerdictKind::Pass | VerdictKind::PassWithAcceptedDivergence
+            )
+        {
+            require_full_transport(fields, &passed)?;
+        }
         if binary_suite && binary.is_none() && (declared.is_some() || parent.is_some()) {
             return Err("release binary receipt lacks executable digest".into());
         }

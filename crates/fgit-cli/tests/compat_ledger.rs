@@ -12,6 +12,8 @@ use fgit_evidence::EvidenceRecord;
 use fgit_evidence::compat_ledger::{ReleaseProfile, TargetMatrix};
 use fgit_schema::json::{self, Value, number, object, text};
 
+const STOCK: &str = "scripts/e2e/suites/transport/stock_transport_capabilities.sh";
+
 #[test]
 fn missing_receipts_are_blocked_and_verify_never_repairs_changed_output() {
     let root = std::env::temp_dir().join(format!("fg-compat-cli-{}", std::process::id()));
@@ -131,6 +133,19 @@ fn write_controls(input: &Path, suites: BTreeSet<&str>, revision: &str, profile:
         summary.encode(1024 * 1024).unwrap(),
     )
     .unwrap();
+    let mut transport = vec![
+        text("TCAP-host-campaign"),
+        text("TCAP-pinned-campaign"),
+        text("TCAP-pinned-identity"),
+    ];
+    for client in ["host", "pinned"] {
+        for fmt in ["sha1", "sha256"] {
+            for protocol in ["http", "git", "ssh"] {
+                transport.push(text(format!("TCAP-{client}-{fmt}-{protocol}-clone")));
+            }
+        }
+    }
+    assertions.insert(STOCK, transport);
     for (i, suite) in suites.into_iter().enumerate() {
         let ids = assertions
             .remove(suite)
@@ -138,6 +153,13 @@ fn write_controls(input: &Path, suites: BTreeSet<&str>, revision: &str, profile:
         let count = ids.len() as u64;
         let mut log = String::new();
         let mut emit = |seq, kind, id, terminal| {
+            let mut fields = json::Object::from([
+                ("kind".into(), text("e2e-binary")),
+                ("fg_sha256".into(), text(&binary)),
+            ]);
+            if suite == STOCK && kind == "terminal" {
+                fields.insert("focus".into(), text("all"));
+            }
             let event = object([
                 ("schema", text("frankengit.e2e.v1")),
                 ("schema_version", number(1)),
@@ -154,10 +176,7 @@ fn write_controls(input: &Path, suites: BTreeSet<&str>, revision: &str, profile:
                         ("release_profile", text(profile)),
                     ]),
                 ),
-                (
-                    "fields",
-                    object([("kind", text("e2e-binary")), ("fg_sha256", text(&binary))]),
-                ),
+                ("fields", Value::Object(fields)),
                 (
                     "result",
                     object([("status", text("pass")), ("exit_code", number(0))]),
@@ -200,7 +219,12 @@ fn write_controls(input: &Path, suites: BTreeSet<&str>, revision: &str, profile:
             ("record_count", number(count + 2)),
         ]);
         emit(count + 2, "terminal", Value::Null, terminal);
-        fs::write(input.join(format!("{i}.ndjson")), log).unwrap();
+        let file = if suite == STOCK {
+            input.join("stock.ndjson")
+        } else {
+            input.join(format!("{i}.ndjson"))
+        };
+        fs::write(file, log).unwrap();
     }
     assert!(assertions.is_empty());
 }
@@ -344,6 +368,34 @@ fn complete_registered_profiles_round_trip_every_canonical_claim_and_require_tie
             assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason));
             assert!(!root.join("rejected").exists());
         }
+        // Keep the passing counts and the assertion inventory internally
+        // consistent. A diagnostic run cannot stand in for the full matrix.
+        let stock = input.join("stock.ndjson");
+        let full = fs::read_to_string(&stock).unwrap();
+        for narrowed in [
+            full.replace(r#""focus":"all""#, r#""focus":"absent-deletes""#),
+            full.replace(r#""focus":"all""#, r#""focus":"ref-errors""#),
+            full.replace(r#""focus":"all""#, r#""focus":"unreachable-wants""#),
+            full.replace(r#""focus""#, r#""other""#),
+            full.replacen(r#""fields":{"#, r#""fields":{"focus":"ref-errors","#, 1),
+            full.replace("TCAP-pinned-sha256-ssh-clone", "other-assertion"),
+            full.replace("TCAP-host-sha1-http-clone", "other-assertion"),
+            full.replace("TCAP-pinned-identity", "other-assertion"),
+        ] {
+            assert_ne!(narrowed, full);
+            fs::write(&stock, narrowed).unwrap();
+            for (action, dir) in [("generate", "rejected"), ("verify", "split")] {
+                let bad = replay(action, &[&input, &tier], dir);
+                assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+                assert!(String::from_utf8_lossy(&bad.stderr).contains("stock transport"));
+            }
+            assert!(!root.join("rejected").exists());
+        }
+        fs::write(&stock, full).unwrap();
+        assert_eq!(
+            replay("verify", &[&input, &tier], "split").status.code(),
+            Some(0)
+        );
         // Replacing the expected revision within the summary is not a way
         // to relabel the retained first attempts.
         let original = fs::read_to_string(&tier).unwrap();

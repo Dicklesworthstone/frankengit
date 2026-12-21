@@ -68,6 +68,21 @@ fn log() -> String {
 }
 
 #[test]
+fn focused_transport_cannot_relabel_an_earlier_event_or_a_single_check() {
+    let parse = |raw: &str| receipts::parse_run(raw.as_bytes(), "one.ndjson", &|| Ok(()));
+    let diagnostic = log().replace(r#""fields":{"#, r#""fields":{"focus":"ref-errors","#);
+    // Scope belongs to this particular producer, not to unrelated suites.
+    assert!(parse(&diagnostic).is_ok());
+    let stock = diagnostic.replace(
+        SUITE,
+        "scripts/e2e/suites/transport/stock_transport_capabilities.sh",
+    );
+    let retagged = stock.replace("ref-errors", "all");
+    assert!(matches!(parse(&stock), Err(e) if e.contains("focus=all")));
+    assert!(matches!(parse(&retagged), Err(e) if e.contains("stock transport missing")));
+}
+
+#[test]
 fn retained_run_claims_require_first_attempt_exact_pins_and_complete_counts() {
     let md = "## Git transport, object, and repository semantics\n| Surface | V1 target | Required semantics / oracle |\n| Receive | required-v1 | fixture |\n";
     let tsv = format!(
