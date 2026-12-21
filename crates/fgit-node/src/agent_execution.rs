@@ -1354,12 +1354,16 @@ impl OneNode {
             if !request.is_live() {
                 return Err(AgentExecutionRefusal::Cancelled);
             }
-            let proof = tree.prove_chain_non_revocation(ids).map_err(|err| match err {
-                RevocationTreeRefusal::IdIsRevoked(id) => AgentExecutionRefusal::CapabilityRevoked {
-                    capability_id: revocation_id_to_capability_id(id),
-                },
-                other => AgentExecutionRefusal::RevocationTree(other),
-            })?;
+            let proof = tree
+                .prove_chain_non_revocation(ids)
+                .map_err(|err| match err {
+                    RevocationTreeRefusal::IdIsRevoked(id) => {
+                        AgentExecutionRefusal::CapabilityRevoked {
+                            capability_id: revocation_id_to_capability_id(id),
+                        }
+                    }
+                    other => AgentExecutionRefusal::RevocationTree(other),
+                })?;
             Ok((root, proof))
         })
         .await
@@ -1424,14 +1428,17 @@ impl OneNode {
                         err,
                     ))
                 })?;
-                owned_proof = live_tree.prove_chain_non_revocation(&ids).map_err(|err| match err {
-                    RevocationTreeRefusal::IdIsRevoked(id) => {
-                        AgentExecutionRefusal::CapabilityRevoked {
-                            capability_id: revocation_id_to_capability_id(id),
-                        }
-                    }
-                    other => AgentExecutionRefusal::RevocationTree(other),
-                })?;
+                owned_proof =
+                    live_tree
+                        .prove_chain_non_revocation(&ids)
+                        .map_err(|err| match err {
+                            RevocationTreeRefusal::IdIsRevoked(id) => {
+                                AgentExecutionRefusal::CapabilityRevoked {
+                                    capability_id: revocation_id_to_capability_id(id),
+                                }
+                            }
+                            other => AgentExecutionRefusal::RevocationTree(other),
+                        })?;
                 &owned_proof
             };
 
@@ -1468,8 +1475,13 @@ impl OneNode {
         submission: Option<&SealedCapabilitySubmission>,
         policy: CapabilityGrantPolicyMode,
         expectation: &NodeCapabilityAdmissionExpectation<'_>,
-    ) -> Result<(Box<AgentExecutionReceipt>, Option<VerifiedAttenuatedCapability>), AgentExecutionRefusal>
-    {
+    ) -> Result<
+        (
+            Box<AgentExecutionReceipt>,
+            Option<VerifiedAttenuatedCapability>,
+        ),
+        AgentExecutionRefusal,
+    > {
         let verified = Box::pin(self.verify_attenuated_capability_submission_in(
             request,
             submission,

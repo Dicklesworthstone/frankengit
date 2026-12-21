@@ -668,10 +668,9 @@ impl Profiles {
         }
         let eviction_tracker = Mutex::new(crate::s3_fifo::RouteResidencyEvictionTracker::new(
             residency.map_or(16, |p| p.max_resident_routes),
-            residency.map_or(
-                crate::s3_fifo::EvictionPolicy::S3FifoAdaptive,
-                |p| p.eviction_policy,
-            ),
+            residency.map_or(crate::s3_fifo::EvictionPolicy::S3FifoAdaptive, |p| {
+                p.eviction_policy
+            }),
         ));
         Ok(Self::Routed {
             routes: selected,

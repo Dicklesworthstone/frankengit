@@ -19,8 +19,8 @@ use fgit_node::org_impact::{
     ArchitectureGraphShape, ImpactEdge, ImpactEvidencePath, ImpactNodeKey, ImpactOmission,
     ImpactTieGroup, InvalidationReason, JoinBudgets, JoinEngineMode, NodeOrgImpactConfig,
     NodeOrgImpactOutcome, NodeOrgImpactQuery, NodeOrgImpactRefusal, OrgImpactCycleReport,
-    OrgImpactExecutionOutcome, OrgImpactRefusal, OrgImpactReport, OrgImpactWorkBudget,
-    OrgRepoSpec, RepoSnapshotBinding, execute_org_impact_from_storage_with_join_engine,
+    OrgImpactExecutionOutcome, OrgImpactRefusal, OrgImpactReport, OrgImpactWorkBudget, OrgRepoSpec,
+    RepoSnapshotBinding, execute_org_impact_from_storage_with_join_engine,
     resume_org_impact_from_storage,
 };
 use fgit_types::{

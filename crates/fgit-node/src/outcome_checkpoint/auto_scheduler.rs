@@ -375,7 +375,10 @@ fn read_telemetry_file(storage_root: &Path) -> PersistedTelemetry {
         .unwrap_or_default()
 }
 
-fn write_telemetry_file_atomic(storage_root: &Path, telemetry: &PersistedTelemetry) -> io::Result<()> {
+fn write_telemetry_file_atomic(
+    storage_root: &Path,
+    telemetry: &PersistedTelemetry,
+) -> io::Result<()> {
     let dir = storage_root.join("maintenance");
     fs::create_dir_all(&dir)?;
     let dest = dir.join(TELEMETRY_FILE_NAME);
@@ -401,7 +404,10 @@ fn write_telemetry_file_atomic(storage_root: &Path, telemetry: &PersistedTelemet
     }
     let mut file = open.open(&tmp)?;
     let encoded = telemetry.encode();
-    if let Err(err) = file.write_all(encoded.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(err) = file
+        .write_all(encoded.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -548,9 +554,7 @@ pub enum AutoCheckpointTickOutcome {
     /// Head was already checkpointed at its current decision sequence (`published = false`).
     AlreadyCurrent(OutcomeCheckpointReceipt),
     /// Foreground push won head CAS or held publication custody; yielded cleanly.
-    YieldedToForegroundContention {
-        head_generation: u64,
-    },
+    YieldedToForegroundContention { head_generation: u64 },
     /// Joint foreground/maintenance budget refused to preserve foreground floor; backed off.
     BackedOffJointBudget {
         head_generation: u64,
@@ -881,10 +885,8 @@ impl OneNode {
                     state.clear_fault_backoff();
                     state.telemetry.debt_first_observed_unix_secs = None;
                     if receipt.published {
-                        state.telemetry.auto_checkpoints_published = state
-                            .telemetry
-                            .auto_checkpoints_published
-                            .saturating_add(1);
+                        state.telemetry.auto_checkpoints_published =
+                            state.telemetry.auto_checkpoints_published.saturating_add(1);
                         state.telemetry.last_published_head_generation =
                             Some(receipt.generation.get());
                         state.persist_if_changed(&self.storage_root);
@@ -925,13 +927,15 @@ impl OneNode {
                             if uncheckpointed_depth >= config.priority_threshold_decisions {
                                 // Priority escalation caps retry delay more tightly while
                                 // still honoring conserved foreground-floor joint budgets.
-                                backoff_ms = backoff_ms.min(config.initial_backoff_ms.saturating_mul(4));
+                                backoff_ms =
+                                    backoff_ms.min(config.initial_backoff_ms.saturating_mul(4));
                             }
                             state.telemetry.backoff_head_generation = Some(pos.head_generation);
                             state.telemetry.backoff_refusal_class = Some(class);
                             state.telemetry.backoff_attempts_on_head = attempts;
                             state.telemetry.backoff_next_retry_ms = backoff_ms;
-                            state.budget_backoff_until_ms = now_unix_ms().saturating_add(backoff_ms);
+                            state.budget_backoff_until_ms =
+                                now_unix_ms().saturating_add(backoff_ms);
                             state.persist_if_changed(&self.storage_root);
                             Ok(AutoCheckpointTickOutcome::BackedOffJointBudget {
                                 head_generation: pos.head_generation,
@@ -998,10 +1002,7 @@ pub struct AutoOutcomeCheckpointService {
 impl AutoOutcomeCheckpointService {
     /// Starts the background automatic outcome-checkpoint scheduler inside
     /// `node`'s owned Asupersync runtime blocking pool.
-    pub fn start(
-        node: &OneNode,
-        config: AutoOutcomeCheckpointConfig,
-    ) -> io::Result<Self> {
+    pub fn start(node: &OneNode, config: AutoOutcomeCheckpointConfig) -> io::Result<Self> {
         config.validate().map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1034,13 +1035,8 @@ impl AutoOutcomeCheckpointService {
         let task = node
             .runtime()
             .submit_blocking(move || {
-                let result = run_worker_loop(
-                    child_config,
-                    config,
-                    worker_stop,
-                    worker_wake,
-                    ready_tx,
-                );
+                let result =
+                    run_worker_loop(child_config, config, worker_stop, worker_wake, ready_tx);
                 let _ = outcome_tx.send(result);
             })
             .map_err(|err| {
@@ -1075,7 +1071,9 @@ impl AutoOutcomeCheckpointService {
     /// wakes the worker immediately.
     pub fn clear_fault_and_nudge(&self) {
         let (lock, cv) = &*self.wake;
-        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear_fault_requested = true;
         cv.notify_all();
     }
@@ -1085,7 +1083,9 @@ impl AutoOutcomeCheckpointService {
     pub fn request_stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
         let (lock, cv) = &*self.wake;
-        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.stop_requested = true;
         if let Some(active) = guard.active_request.as_ref() {
             active.cancel();
@@ -1158,7 +1158,9 @@ fn run_worker_loop(
     while !stop_flag.load(Ordering::Acquire) {
         {
             let (lock, _) = &*wake;
-            let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.stop_requested {
                 break;
             }
@@ -1171,7 +1173,9 @@ fn run_worker_loop(
         let request = Arc::new(node.request_context());
         {
             let (lock, _) = &*wake;
-            let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.stop_requested {
                 request.cancel();
                 break;
@@ -1185,7 +1189,9 @@ fn run_worker_loop(
 
         {
             let (lock, _) = &*wake;
-            let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.active_request = None;
         }
 
@@ -1205,7 +1211,9 @@ fn run_worker_loop(
             break;
         }
         let (lock, cv) = &*wake;
-        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.stop_requested {
             break;
         }

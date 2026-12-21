@@ -597,9 +597,8 @@ impl PackComputationCache {
                 Some(retained) => {
                     retained.freq = retained.freq.saturating_add(1).min(MAX_FREQ);
                     let cloned = Arc::clone(&retained.entry);
-                    let old_seq =
-                        (policy == PackEvictionPolicy::LruBaseline && retained.in_main)
-                            .then_some(retained.sequence);
+                    let old_seq = (policy == PackEvictionPolicy::LruBaseline && retained.in_main)
+                        .then_some(retained.sequence);
                     (cloned, old_seq)
                 }
                 None => {

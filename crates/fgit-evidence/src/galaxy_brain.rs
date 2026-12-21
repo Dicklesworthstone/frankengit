@@ -14,8 +14,7 @@ use std::fmt::Write as _;
 
 use fgit_crypto::sha256_digest;
 use fgit_statistics::decision_core::{
-    CompiledLossMatrix, CounterfactualFlip, DecisionOutcome, MAX_EVIDENCE_TERMS,
-    compiled_matrix,
+    CompiledLossMatrix, CounterfactualFlip, DecisionOutcome, MAX_EVIDENCE_TERMS, compiled_matrix,
 };
 
 /// Schema version for [`GalaxyBrainCard`].
@@ -186,7 +185,9 @@ pub enum GalaxyBrainRefusal {
 impl fmt::Display for GalaxyBrainRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidField { field, reason } => write!(f, "invalid card field {field}: {reason}"),
+            Self::InvalidField { field, reason } => {
+                write!(f, "invalid card field {field}: {reason}")
+            }
             Self::InvalidGitSha {
                 object_format,
                 observed_len,
@@ -204,7 +205,10 @@ impl fmt::Display for GalaxyBrainRefusal {
                 "galaxy-brain card budget exceeded for {field}: observed {observed} > limit {limit}"
             ),
             Self::DigestMismatch { expected, actual } => {
-                write!(f, "galaxy-brain card digest mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "galaxy-brain card digest mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::ReplayDivergence {
                 expected_id,
@@ -497,8 +501,14 @@ impl GalaxyBrainCard {
     ) -> Result<Self, GalaxyBrainRefusal> {
         let matrix: &CompiledLossMatrix = compiled_matrix(outcome.domain);
         let mut values = BTreeMap::new();
-        values.insert("domain".to_owned(), CardScalar::Text(outcome.domain.slug().to_owned()));
-        values.insert("decision".to_owned(), CardScalar::Text(outcome.action_name.to_owned()));
+        values.insert(
+            "domain".to_owned(),
+            CardScalar::Text(outcome.domain.slug().to_owned()),
+        );
+        values.insert(
+            "decision".to_owned(),
+            CardScalar::Text(outcome.action_name.to_owned()),
+        );
         values.insert(
             "decision_index".to_owned(),
             CardScalar::Unsigned(outcome.action_index as u128),
@@ -507,7 +517,10 @@ impl GalaxyBrainCard {
             "fallback_triggered".to_owned(),
             CardScalar::Bool(outcome.fallback_triggered),
         );
-        values.insert("margin_ppm".to_owned(), CardScalar::Unsigned(outcome.margin_ppm));
+        values.insert(
+            "margin_ppm".to_owned(),
+            CardScalar::Unsigned(outcome.margin_ppm),
+        );
         if let Some(reason) = outcome.fallback_reason {
             values.insert(
                 "fallback_reason".to_owned(),
@@ -515,16 +528,25 @@ impl GalaxyBrainCard {
             );
         }
         if let Some(runner_up) = outcome.runner_up_action_name {
-            values.insert("runner_up".to_owned(), CardScalar::Text(runner_up.to_owned()));
+            values.insert(
+                "runner_up".to_owned(),
+                CardScalar::Text(runner_up.to_owned()),
+            );
         }
         for (idx, state_name) in matrix.state_names.iter().enumerate() {
             if let Some(&p) = posterior_ppm.get(idx) {
-                values.insert(format!("posterior_ppm.{state_name}"), CardScalar::Unsigned(u128::from(p)));
+                values.insert(
+                    format!("posterior_ppm.{state_name}"),
+                    CardScalar::Unsigned(u128::from(p)),
+                );
             }
         }
         for (idx, el) in outcome.expected_losses_ppm.iter().enumerate() {
             if let Some(action_name) = matrix.action_names.get(idx) {
-                values.insert(format!("expected_loss_ppm.{action_name}"), CardScalar::Unsigned(*el));
+                values.insert(
+                    format!("expected_loss_ppm.{action_name}"),
+                    CardScalar::Unsigned(*el),
+                );
             }
         }
         match &outcome.counterfactual {
@@ -715,7 +737,11 @@ impl GalaxyBrainCard {
     #[must_use]
     pub fn render_unicode_box(&self) -> String {
         let mut lines = Vec::with_capacity(24);
-        lines.push(format!("Card ID      : {} [{}]", self.id, self.card_kind.as_str()));
+        lines.push(format!(
+            "Card ID      : {} [{}]",
+            self.id,
+            self.card_kind.as_str()
+        ));
         lines.push(format!("Title        : {}", self.title));
         lines.push(format!("Equation     : {}", self.equation));
         lines.push(format!("Substituted  : {}", self.substituted));
@@ -920,8 +946,7 @@ mod tests {
     use fgit_statistics::decision_core::{DecisionDomain, DecisionInput, PPM_SCALE};
 
     const SHA1_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
-    const SHA256_HEAD: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SHA256_HEAD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn all_eight_card_kinds_build_verify_render_and_flip_in_sha1_and_sha256() {
@@ -992,14 +1017,9 @@ mod tests {
                     flipped.action_index, outcome.action_index,
                     "card kind {kind} ({fmt}) counterfactual did not flip action"
                 );
-                let flipped_card = GalaxyBrainCard::from_decision_outcome(
-                    kind,
-                    &flipped,
-                    &perturbed,
-                    links,
-                    &[],
-                )
-                .expect("build flipped card");
+                let flipped_card =
+                    GalaxyBrainCard::from_decision_outcome(kind, &flipped, &perturbed, links, &[])
+                        .expect("build flipped card");
                 assert_ne!(flipped_card.card_sha256, card.card_sha256);
                 assert_ne!(flipped_card.id, card.id);
             }

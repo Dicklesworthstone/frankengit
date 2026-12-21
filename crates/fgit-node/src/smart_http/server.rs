@@ -1201,9 +1201,7 @@ fn serve_smart_http_profiles_on_runtime(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 runtime.wait_for(idle_accept_poll);
-                idle_accept_poll = idle_accept_poll
-                    .saturating_mul(2)
-                    .min(IDLE_ACCEPT_POLL_MAX);
+                idle_accept_poll = idle_accept_poll.saturating_mul(2).min(IDLE_ACCEPT_POLL_MAX);
                 continue;
             }
             Err(source) => {

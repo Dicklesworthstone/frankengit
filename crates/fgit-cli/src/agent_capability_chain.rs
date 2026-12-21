@@ -23,16 +23,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fgit_agent::{
-    CapabilityGrantPolicyMode, ClassSet, LogicalTime, OperationClass,
-};
+use fgit_agent::{CapabilityGrantPolicyMode, ClassSet, LogicalTime, OperationClass};
 use fgit_crypto::{
     CapabilityToken, CapabilityVerificationContext, ChainCaveat, DelegationChainRevocationProof,
-    EphemeralCapabilityKey, MAX_ENCODED_CAPABILITY_CHAIN_BYTES,
-    MAX_ENCODED_REVOCATION_PROOF_BYTES, REVOCATION_ROOT_ENCODED_LEN, RevocationId,
-    RevocationRootCommitment, RootCapabilityParams, SealedCapabilitySubmission,
-    ThirdPartyCaveatSpec, ThirdPartyDischargeBlock, ThirdPartyDischargeParams,
-    submission_revocable_ids, verify_sealed_capability_chain, zeroize_bytes_best_effort,
+    EphemeralCapabilityKey, MAX_ENCODED_CAPABILITY_CHAIN_BYTES, MAX_ENCODED_REVOCATION_PROOF_BYTES,
+    REVOCATION_ROOT_ENCODED_LEN, RevocationId, RevocationRootCommitment, RootCapabilityParams,
+    SealedCapabilitySubmission, ThirdPartyCaveatSpec, ThirdPartyDischargeBlock,
+    ThirdPartyDischargeParams, submission_revocable_ids, verify_sealed_capability_chain,
+    zeroize_bytes_best_effort,
 };
 use fgit_node::{
     GitDaemonSessionTimeout, NodeCapabilityAdmissionExpectation, NodeConfig, OneNode,
@@ -40,9 +38,7 @@ use fgit_node::{
 };
 use fgit_resource::{Grade, ResourceVector};
 use fgit_schema::json::{Value, number, object, text};
-use fgit_types::{
-    GitHashAlgorithm, RefName, RepositoryId, RepositoryIncarnationId, TenantId,
-};
+use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, RepositoryIncarnationId, TenantId};
 
 use crate::agent_verify_ecc::write_atomic_private;
 
@@ -138,15 +134,23 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
                 println!("{MINT_USAGE}");
                 return Ok(0);
             }
-            "--issuer-key-file" => issuer_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--ephemeral-key-out" => eph_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--ephemeral-seed-file" => eph_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
+            "--issuer-key-file" => {
+                issuer_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
+            "--ephemeral-key-out" => {
+                eph_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
+            "--ephemeral-seed-file" => {
+                eph_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
             "--token-out" => token_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--root-token-id" => root_id_raw = Some(next_arg(args, &mut i, flag)?),
             "--tenant" => tenant_raw = Some(next_arg(args, &mut i, flag)?),
             "--repository" => repo_raw = Some(next_arg(args, &mut i, flag)?),
             "--object-format" => format_raw = Some(next_arg(args, &mut i, flag)?),
-            "--not-before-epoch" => not_before = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
+            "--not-before-epoch" => {
+                not_before = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+            }
             "--expires-epoch" => expires = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
             "--max-bytes" => max_bytes = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
             "--ops" => ops_raw = Some(next_arg(args, &mut i, flag)?),
@@ -158,7 +162,11 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
                 let spec = parse_third_party_caveat(args, &mut i)?;
                 caveats.push(ChainCaveat::ThirdPartyDischarge(spec));
             }
-            other => return Err(format!("unknown flag for `fg agent mint-capability`: {other}")),
+            other => {
+                return Err(format!(
+                    "unknown flag for `fg agent mint-capability`: {other}"
+                ));
+            }
         }
     }
 
@@ -171,19 +179,21 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
     let eph_out_path = eph_key_out.ok_or("--ephemeral-key-out is required")?;
     let tok_out_path = token_out.ok_or("--token-out is required")?;
     let root_token_id = parse_revocation_id(
-        root_id_raw.as_deref().ok_or("--root-token-id is required")?,
+        root_id_raw
+            .as_deref()
+            .ok_or("--root-token-id is required")?,
         "--root-token-id",
     )?;
-    let tenant_id = parse_hex_16(tenant_raw.as_deref().ok_or("--tenant is required")?, "--tenant")?;
+    let tenant_id = parse_hex_16(
+        tenant_raw.as_deref().ok_or("--tenant is required")?,
+        "--tenant",
+    )?;
     let repository_id = parse_hex_16(
         repo_raw.as_deref().ok_or("--repository is required")?,
         "--repository",
     )?;
-    let hash_algorithm = parse_hash_alg(
-        format_raw
-            .as_deref()
-            .ok_or("--object-format is required")?,
-    )?;
+    let hash_algorithm =
+        parse_hash_alg(format_raw.as_deref().ok_or("--object-format is required")?)?;
     let ops_mask = parse_ops_mask(ops_raw.as_deref().ok_or("--ops is required")?)?;
 
     let mint_res = CapabilityToken::mint(
@@ -222,8 +232,14 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
             "active_ephemeral_pubkey",
             text(hex_bytes(&token.active_ephemeral_pk())),
         ),
-        ("final_chain_transcript_digest", text(hex_bytes(&transcript))),
-        ("token_bytes", number(u64::try_from(encoded.len()).unwrap_or(u64::MAX))),
+        (
+            "final_chain_transcript_digest",
+            text(hex_bytes(&transcript)),
+        ),
+        (
+            "token_bytes",
+            number(u64::try_from(encoded.len()).unwrap_or(u64::MAX)),
+        ),
     ]);
     println!("{}", doc.encode(16_384).map_err(|e| e.to_string())?);
     Ok(0)
@@ -252,9 +268,13 @@ pub fn run_attenuate_capability(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "--token-in" => token_in = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--holder-key-file" => holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
+            "--holder-key-file" => {
+                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
             "--next-key-out" => next_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--next-seed-file" => next_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
+            "--next-seed-file" => {
+                next_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
             "--token-out" => token_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--ref-prefix" => {
                 let prefix = next_arg(args, &mut i, flag)?;
@@ -331,15 +351,24 @@ pub fn run_attenuate_capability(args: &[String]) -> Result<u8, String> {
     let doc = object([
         ("type", text("agent_attenuate_capability")),
         ("schema_version", number(1)),
-        ("hop_count", number(u64::try_from(attenuated.blocks.len()).unwrap_or(u64::MAX))),
+        (
+            "hop_count",
+            number(u64::try_from(attenuated.blocks.len()).unwrap_or(u64::MAX)),
+        ),
         ("hop_capability_id", text(hex_bytes(&hop_id))),
         ("delegation_chain_ids", Value::Array(id_values)),
         (
             "active_ephemeral_pubkey",
             text(hex_bytes(&attenuated.active_ephemeral_pk())),
         ),
-        ("final_chain_transcript_digest", text(hex_bytes(&transcript))),
-        ("token_bytes", number(u64::try_from(encoded.len()).unwrap_or(u64::MAX))),
+        (
+            "final_chain_transcript_digest",
+            text(hex_bytes(&transcript)),
+        ),
+        (
+            "token_bytes",
+            number(u64::try_from(encoded.len()).unwrap_or(u64::MAX)),
+        ),
     ]);
     println!("{}", doc.encode(16_384).map_err(|e| e.to_string())?);
     Ok(0)
@@ -379,9 +408,17 @@ pub fn run_issue_discharge(args: &[String]) -> Result<u8, String> {
             "--tenant" => tenant_raw = Some(next_arg(args, &mut i, flag)?),
             "--repository" => repo_raw = Some(next_arg(args, &mut i, flag)?),
             "--object-format" => format_raw = Some(next_arg(args, &mut i, flag)?),
-            "--issued-at-epoch" => issued_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
-            "--expires-epoch" => expires_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
-            other => return Err(format!("unknown flag for `fg agent issue-discharge`: {other}")),
+            "--issued-at-epoch" => {
+                issued_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+            }
+            "--expires-epoch" => {
+                expires_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag for `fg agent issue-discharge`: {other}"
+                ));
+            }
         }
     }
 
@@ -403,15 +440,16 @@ pub fn run_issue_discharge(args: &[String]) -> Result<u8, String> {
                 ecc_raw.as_deref().ok_or("--ecc-commitment is required")?,
                 "--ecc-commitment",
             )?,
-            tenant_id: parse_hex_16(tenant_raw.as_deref().ok_or("--tenant is required")?, "--tenant")?,
+            tenant_id: parse_hex_16(
+                tenant_raw.as_deref().ok_or("--tenant is required")?,
+                "--tenant",
+            )?,
             repository_id: parse_hex_16(
                 repo_raw.as_deref().ok_or("--repository is required")?,
                 "--repository",
             )?,
             hash_algorithm: parse_hash_alg(
-                format_raw
-                    .as_deref()
-                    .ok_or("--object-format is required")?,
+                format_raw.as_deref().ok_or("--object-format is required")?,
             )?,
             issued_at_epoch: issued_at.ok_or("--issued-at-epoch is required")?,
             expires_at_epoch: expires_at.ok_or("--expires-epoch is required")?,
@@ -425,14 +463,23 @@ pub fn run_issue_discharge(args: &[String]) -> Result<u8, String> {
     let doc = object([
         ("type", text("agent_issue_discharge")),
         ("schema_version", number(1)),
-        ("verifier_pubkey", text(hex_bytes(&discharge.verifier_pubkey))),
-        ("verifier_key_id", text(hex_bytes(&discharge.verifier_key_id))),
+        (
+            "verifier_pubkey",
+            text(hex_bytes(&discharge.verifier_pubkey)),
+        ),
+        (
+            "verifier_key_id",
+            text(hex_bytes(&discharge.verifier_key_id)),
+        ),
         (
             "final_chain_transcript_digest",
             text(hex_bytes(&discharge.final_chain_transcript_digest)),
         ),
         ("ecc_commitment", text(hex_bytes(&discharge.ecc_commitment))),
-        ("discharge_bytes", number(u64::try_from(encoded.len()).unwrap_or(u64::MAX))),
+        (
+            "discharge_bytes",
+            number(u64::try_from(encoded.len()).unwrap_or(u64::MAX)),
+        ),
     ]);
     println!("{}", doc.encode(16_384).map_err(|e| e.to_string())?);
     Ok(0)
@@ -460,11 +507,19 @@ pub fn run_seal_capability(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "--token-in" => token_in = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--holder-key-file" => holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
+            "--holder-key-file" => {
+                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
             "--request-binding" => request_binding_raw = Some(next_arg(args, &mut i, flag)?),
             "--discharge" => discharge_paths.push(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            "--submission-out" => submission_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
-            other => return Err(format!("unknown flag for `fg agent seal-capability`: {other}")),
+            "--submission-out" => {
+                submission_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag for `fg agent seal-capability`: {other}"
+                ));
+            }
         }
     }
 
@@ -507,14 +562,26 @@ pub fn run_seal_capability(args: &[String]) -> Result<u8, String> {
     let doc = object([
         ("type", text("agent_seal_capability")),
         ("schema_version", number(1)),
-        ("hop_count", number(u64::try_from(submission.token.blocks.len()).unwrap_or(u64::MAX))),
-        ("final_chain_transcript_digest", text(hex_bytes(&transcript))),
+        (
+            "hop_count",
+            number(u64::try_from(submission.token.blocks.len()).unwrap_or(u64::MAX)),
+        ),
+        (
+            "final_chain_transcript_digest",
+            text(hex_bytes(&transcript)),
+        ),
         (
             "request_binding_digest",
             text(hex_bytes(&submission.final_seal.request_binding_digest)),
         ),
-        ("discharge_count", number(u64::try_from(submission.discharges.len()).unwrap_or(u64::MAX))),
-        ("submission_bytes", number(u64::try_from(encoded.len()).unwrap_or(u64::MAX))),
+        (
+            "discharge_count",
+            number(u64::try_from(submission.discharges.len()).unwrap_or(u64::MAX)),
+        ),
+        (
+            "submission_bytes",
+            number(u64::try_from(encoded.len()).unwrap_or(u64::MAX)),
+        ),
     ]);
     println!("{}", doc.encode(16_384).map_err(|e| e.to_string())?);
     Ok(0)
@@ -603,8 +670,8 @@ pub fn run_export_revocation_proof(args: &[String]) -> Result<u8, String> {
         return Err("provide --submission, --token, or at least one --id".into());
     }
 
-    let _signals = TerminationSignals::install()
-        .map_err(|e| format!("install termination signals: {e}"))?;
+    let _signals =
+        TerminationSignals::install().map_err(|e| format!("install termination signals: {e}"))?;
     let cfg = NodeConfig::new(storage_root, tenant, repository)
         .with_object_format(object_format)
         .with_expected_repository_incarnation(expected_inc)
@@ -635,17 +702,17 @@ pub fn run_export_revocation_proof(args: &[String]) -> Result<u8, String> {
     let doc = object([
         ("type", text("agent_export_revocation_proof")),
         ("schema_version", number(1)),
-        (
-            "revocation_root_epoch",
-            number(root.revocation_root_epoch),
-        ),
+        ("revocation_root_epoch", number(root.revocation_root_epoch)),
         ("leaf_count", number(root.leaf_count)),
         (
             "merkle_root",
             text(hex_bytes(root.merkle_root.bytes().as_bytes())),
         ),
         ("checked_ids", Value::Array(checked)),
-        ("proof_bytes", number(u64::try_from(proof_bytes.len()).unwrap_or(u64::MAX))),
+        (
+            "proof_bytes",
+            number(u64::try_from(proof_bytes.len()).unwrap_or(u64::MAX)),
+        ),
     ]);
     println!("{}", doc.encode(16_384).map_err(|e| e.to_string())?);
     Ok(0)
@@ -701,7 +768,9 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
             }
             "--request-binding" => req_binding_raw = Some(next_arg(args, &mut i, flag)?),
             "--ecc-commitment" => ecc_raw = Some(next_arg(args, &mut i, flag)?),
-            "--revocation-root" => rev_root_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
+            "--revocation-root" => {
+                rev_root_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+            }
             "--revocation-proof" => {
                 rev_proof_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
@@ -728,8 +797,7 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
         MAX_ENCODED_CAPABILITY_CHAIN_BYTES,
         false,
     )?;
-    let submission =
-        SealedCapabilitySubmission::decode(&sub_bytes).map_err(|e| e.to_string())?;
+    let submission = SealedCapabilitySubmission::decode(&sub_bytes).map_err(|e| e.to_string())?;
     let trusted_issuer_pubkey = parse_hex_32(
         issuer_pk_raw
             .as_deref()
@@ -740,16 +808,16 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
         Some(hex) => Some(parse_hex_32(hex, "--producer-pubkey")?),
         None => None,
     };
-    let tenant_bytes = parse_hex_16(tenant_raw.as_deref().ok_or("--tenant is required")?, "--tenant")?;
+    let tenant_bytes = parse_hex_16(
+        tenant_raw.as_deref().ok_or("--tenant is required")?,
+        "--tenant",
+    )?;
     let repo_bytes = parse_hex_16(
         repo_raw.as_deref().ok_or("--repository is required")?,
         "--repository",
     )?;
-    let hash_algorithm = parse_hash_alg(
-        format_raw
-            .as_deref()
-            .ok_or("--object-format is required")?,
-    )?;
+    let hash_algorithm =
+        parse_hash_alg(format_raw.as_deref().ok_or("--object-format is required")?)?;
     let req_bytes = requested_bytes.ok_or("--requested-bytes is required")?;
     let ops_mask = parse_ops_mask(ops_raw.as_deref().ok_or("--ops is required")?)?;
     let now_epoch = current_epoch.ok_or("--current-epoch is required")?;
@@ -779,10 +847,7 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
             Some(ppath) => {
                 let pbytes =
                     read_regular_bounded(&ppath, MAX_ENCODED_REVOCATION_PROOF_BYTES, false)?;
-                Some(
-                    DelegationChainRevocationProof::decode(&pbytes)
-                        .map_err(|e| e.to_string())?,
-                )
+                Some(DelegationChainRevocationProof::decode(&pbytes).map_err(|e| e.to_string())?)
             }
             None => None,
         };
@@ -858,8 +923,8 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
             min_revocation_epoch: min_rev_epoch,
             revocation_proof: &rev_proof,
         };
-        let verified = verify_sealed_capability_chain(&submission, &ctx)
-            .map_err(|e| e.to_string())?;
+        let verified =
+            verify_sealed_capability_chain(&submission, &ctx).map_err(|e| e.to_string())?;
         (verified, "offline_zero_secret")
     };
 
@@ -879,7 +944,10 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
         ("schema_version", number(1)),
         ("verified", Value::Bool(true)),
         ("mode", text(mode_label)),
-        ("hop_count", number(u64::try_from(verified.hop_count).unwrap_or(u64::MAX))),
+        (
+            "hop_count",
+            number(u64::try_from(verified.hop_count).unwrap_or(u64::MAX)),
+        ),
         ("root_token_id", text(hex_bytes(&verified.root_token_id))),
         ("delegation_chain_ids", Value::Array(chain_ids)),
         ("verified_verifier_key_ids", Value::Array(verifier_ids)),
@@ -947,8 +1015,7 @@ fn parse_third_party_caveat(
             _ => break,
         }
     }
-    ThirdPartyCaveatSpec::new(verifier_pubkey, expected_ecc, max_expires)
-        .map_err(|e| e.to_string())
+    ThirdPartyCaveatSpec::new(verifier_pubkey, expected_ecc, max_expires).map_err(|e| e.to_string())
 }
 
 fn read_private_seed(path: &Path) -> Result<[u8; 32], String> {
@@ -1033,8 +1100,7 @@ fn parse_u64(raw: &str, label: &str) -> Result<u64, String> {
 
 fn parse_ops_mask(raw: &str) -> Result<u64, String> {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid hex --ops mask {raw:?}"));
+        return u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex --ops mask {raw:?}"));
     }
     if let Ok(num) = raw.parse::<u64>() {
         return Ok(num);
@@ -1058,7 +1124,9 @@ fn parse_hash_alg(raw: &str) -> Result<GitHashAlgorithm, String> {
     match raw {
         "sha1" => Ok(GitHashAlgorithm::Sha1),
         "sha256" => Ok(GitHashAlgorithm::Sha256),
-        other => Err(format!("--object-format must be sha1 or sha256, got {other:?}")),
+        other => Err(format!(
+            "--object-format must be sha1 or sha256, got {other:?}"
+        )),
     }
 }
 
@@ -1129,10 +1197,8 @@ mod tests {
 
     #[test]
     fn cli_end_to_end_mint_attenuate_discharge_seal_and_offline_zero_secret_verify() {
-        let dir = std::env::temp_dir().join(format!(
-            "fgit-cap-chain-cli-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("fgit-cap-chain-cli-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

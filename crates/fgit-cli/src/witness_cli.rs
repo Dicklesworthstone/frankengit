@@ -60,7 +60,9 @@ pub fn run_witness(args: &[String]) -> Result<(u8, String), String> {
         "matrices" => run_matrices(&args[1..]),
         "decide" => run_decide(&args[1..], false),
         "verify-card" => run_decide(&args[1..], true),
-        other => Err(format!("unknown `fg witness` subcommand {other:?}\n{WITNESS_USAGE}")),
+        other => Err(format!(
+            "unknown `fg witness` subcommand {other:?}\n{WITNESS_USAGE}"
+        )),
     }
 }
 
@@ -153,7 +155,9 @@ fn run_matrices(args: &[String]) -> Result<(u8, String), String> {
     }
 
     if as_json {
-        let mut out = String::from("{\"schema_version\":1,\"type\":\"compiled_loss_matrices\",\"matrices\":[");
+        let mut out = String::from(
+            "{\"schema_version\":1,\"type\":\"compiled_loss_matrices\",\"matrices\":[",
+        );
         for (idx, m) in ALL_COMPILED_MATRICES.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
@@ -232,8 +236,8 @@ fn run_decide(args: &[String], verify_mode: bool) -> Result<(u8, String), String
             }
             "--card-kind" => {
                 let raw = take_value(args, &mut i, "--card-kind")?;
-                card_kind = CardKind::parse(&raw)
-                    .ok_or_else(|| format!("unknown --card-kind {raw:?}"))?;
+                card_kind =
+                    CardKind::parse(&raw).ok_or_else(|| format!("unknown --card-kind {raw:?}"))?;
             }
             "--claim-id" => {
                 claim_id = take_value(args, &mut i, "--claim-id")?;
@@ -306,7 +310,10 @@ fn run_decide(args: &[String], verify_mode: bool) -> Result<(u8, String), String
                 }
                 return Ok((
                     0,
-                    format!("verified=true card_id={} card_sha256={}\n", card.id, card.card_sha256),
+                    format!(
+                        "verified=true card_id={} card_sha256={}\n",
+                        card.id, card.card_sha256
+                    ),
                 ));
             }
             Err(err) => {
@@ -494,7 +501,10 @@ mod tests {
         .expect("decide compact");
         assert_eq!(rc, 0);
         assert!(compact.contains("decision=promote"));
-        assert!(!compact.contains('╭'), "box must stay collapsed without --explain");
+        assert!(
+            !compact.contains('╭'),
+            "box must stay collapsed without --explain"
+        );
 
         // With --explain: renders Unicode box with math glyphs
         let (rc_e, explained) = run_witness(&vec_s(&[
@@ -590,9 +600,8 @@ mod tests {
         doc_card.verify_digest().expect("doc digest");
         assert_eq!(doc_card.card_kind, CardKind::ObstructionWitness);
 
-        let compat_card =
-            build_compat_ledger_explain_card(57, 0, "sha256", "", "trace-compat-1")
-                .expect("compat card");
+        let compat_card = build_compat_ledger_explain_card(57, 0, "sha256", "", "trace-compat-1")
+            .expect("compat card");
         compat_card.verify_digest().expect("compat digest");
         assert_eq!(compat_card.card_kind, CardKind::EFdr);
     }

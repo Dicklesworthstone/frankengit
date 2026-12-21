@@ -142,9 +142,7 @@ pub(super) async fn observe_authority_head_id(
         .authenticate_authority_head_in(request)
         .await
         .map_err(|error| error.to_string())?;
-    let body = authenticated
-        .body()
-        .map_err(|error| error.to_string())?;
+    let body = authenticated.body().map_err(|error| error.to_string())?;
     fgit_authority::authority_head_identity(&body).map_err(|error| error.to_string())
 }
 
@@ -516,7 +514,11 @@ mod tests {
         let limits = SearchLimits::default();
         for (failure, expected_class, expected, kind) in [
             (
-                classify_lexical_failure(lexical(SearchError::Budget("index files")), Some(&target), cfg),
+                classify_lexical_failure(
+                    lexical(SearchError::Budget("index files")),
+                    Some(&target),
+                    cfg,
+                ),
                 "budget_index_files",
                 limits.max_files,
                 "regular files",
@@ -685,7 +687,12 @@ mod tests {
         };
         assert_ne!(
             d_base,
-            config_digest(IndexKind::Lexical, None, GitHashAlgorithm::Sha1, narrower_files)
+            config_digest(
+                IndexKind::Lexical,
+                None,
+                GitHashAlgorithm::Sha1,
+                narrower_files
+            )
         );
         let narrower_bytes = SearchLimits {
             max_total_bytes: base.max_total_bytes - 1,
@@ -693,7 +700,12 @@ mod tests {
         };
         assert_ne!(
             d_base,
-            config_digest(IndexKind::Lexical, None, GitHashAlgorithm::Sha1, narrower_bytes)
+            config_digest(
+                IndexKind::Lexical,
+                None,
+                GitHashAlgorithm::Sha1,
+                narrower_bytes
+            )
         );
     }
 

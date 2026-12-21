@@ -136,7 +136,10 @@ impl AtpBearerToken {
     /// to this token and `repository_id` when no explicit
     /// `--manifest-signing-key-file` is supplied.
     #[must_use]
-    pub fn derive_manifest_signing_key(&self, repository_id: RepositoryId) -> DsseEd25519SigningKey {
+    pub fn derive_manifest_signing_key(
+        &self,
+        repository_id: RepositoryId,
+    ) -> DsseEd25519SigningKey {
         DsseEd25519SigningKey::from_seed(derive_key(
             MANIFEST_SIGNING_KEY_SALT,
             self.0.as_bytes(),
@@ -563,12 +566,8 @@ pub async fn atp_rpc_export_fountain(
     )
     .await?;
     let verifying_key = security.resolve_manifest_verifying_key(token);
-    let (package_bytes, rejected) = decode_and_verify_fountain_package(
-        &fountain_wire,
-        &verifying_key,
-        peer_id,
-        path_id,
-    )?;
+    let (package_bytes, rejected) =
+        decode_and_verify_fountain_package(&fountain_wire, &verifying_key, peer_id, path_id)?;
     Ok((package_bytes, metrics, rejected))
 }
 
@@ -795,8 +794,13 @@ async fn rpc_round_trip_encrypted(
     let server_pub = security.resolve_expected_server_pub(token);
     let auth_digest = token.auth_digest();
 
-    let (handshake, msg1_wire) =
-        NoiseInitiatorHandshake::initiate(&binding, client_static, ephemeral, server_pub, &auth_digest)?;
+    let (handshake, msg1_wire) = NoiseInitiatorHandshake::initiate(
+        &binding,
+        client_static,
+        ephemeral,
+        server_pub,
+        &auth_digest,
+    )?;
     let msg1_len = u32::try_from(msg1_wire.len())
         .map_err(|_| AtpNetError::InvalidFrame("msg1 len overflow"))?;
 
@@ -873,7 +877,8 @@ async fn rpc_round_trip_encrypted(
             return Err(err);
         }
     };
-    let mut bytes_received = 4_u64.saturating_add(u64::try_from(msg2_wire.len()).unwrap_or(u64::MAX));
+    let mut bytes_received =
+        4_u64.saturating_add(u64::try_from(msg2_wire.len()).unwrap_or(u64::MAX));
 
     let (_server_payload, mut session) = match handshake.finish(&msg2_wire) {
         Ok(pair) => pair,
@@ -1127,7 +1132,9 @@ pub fn decode_and_verify_fountain_package(
         let manifest = SignedSymbolManifest::from_wire_bytes(&raw[pos..pos + manifest_len])?;
         pos += manifest_len;
         if usize::try_from(manifest.body.block_id).ok() != Some(expected_block_id) {
-            return Err(AtpNetError::InvalidFrame("fountain block sequence mismatch"));
+            return Err(AtpNetError::InvalidFrame(
+                "fountain block sequence mismatch",
+            ));
         }
         let mut decoder = MerkleGuardedRaptorDecoder::new(&manifest, trusted_key)?;
 
@@ -2243,7 +2250,9 @@ pub async fn fetch_git_smart_http_pack_in(
         }
     }
     if pack_bytes.len() < 12 || &pack_bytes[..4] != b"PACK" {
-        return Err(AtpNetError::InvalidFrame("Smart HTTP fallback missing PACK payload"));
+        return Err(AtpNetError::InvalidFrame(
+            "Smart HTTP fallback missing PACK payload",
+        ));
     }
     Ok((advertised, pack_bytes))
 }
@@ -2251,7 +2260,9 @@ pub async fn fetch_git_smart_http_pack_in(
 fn parse_http_fallback_url(url: &str) -> Result<(SocketAddr, String, String), AtpNetError> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or(AtpNetError::InvalidFrame("Smart HTTP fallback URL must start with http://"))?;
+        .ok_or(AtpNetError::InvalidFrame(
+            "Smart HTTP fallback URL must start with http://",
+        ))?;
     let (authority, path_raw) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -2393,10 +2404,13 @@ async fn http_post_upload_pack(
     .map_err(|e| AtpNetError::Io(e.to_string()))?;
     let _ = stream.shutdown(Shutdown::Both);
 
-    let sep = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(AtpNetError::InvalidFrame("Smart HTTP response missing headers"))?;
+    let sep =
+        raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(AtpNetError::InvalidFrame(
+                "Smart HTTP response missing headers",
+            ))?;
     let headers_str = std::str::from_utf8(&raw_resp[..sep])
         .map_err(|_| AtpNetError::InvalidFrame("Smart HTTP response headers utf8"))?;
     let status_line = headers_str
@@ -2409,9 +2423,10 @@ async fn http_post_upload_pack(
         )));
     }
     let body_raw = &raw_resp[sep + 4..];
-    let is_chunked = headers_str
-        .lines()
-        .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = headers_str.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
     if is_chunked {
         decode_http_chunked(body_raw)
     } else {

@@ -1606,9 +1606,8 @@ impl OneNode {
         candidates.extend(backups);
 
         if race_report.winner_endpoint.is_none() {
-            if let Some(AtpNetError::Noise(
-                err @ NoiseError::NonLoopbackPlaintextRefused { .. },
-            )) = race_report.first_error.clone()
+            if let Some(AtpNetError::Noise(err @ NoiseError::NonLoopbackPlaintextRefused { .. })) =
+                race_report.first_error.clone()
             {
                 return Err(AtpTransferRefusal::Network(AtpNetError::Noise(err)));
             }
@@ -1624,23 +1623,21 @@ impl OneNode {
                 });
                 let fallback_telemetry = evaluator.finalize();
                 return self
-                    .complete_git_smart_http_fallback_in(
-                        SmartHttpFallbackInput {
-                            request,
-                            session,
-                            materialized: &materialized,
-                            http_url,
-                            bearer_token: query.git_http_fallback_token.as_deref(),
-                            query: &query,
-                            race_report,
-                            telemetry: fallback_telemetry,
-                            polluted_symbols_rejected,
-                            demoted_paths,
-                            recovered_abandoned_effects,
-                            cancel_flag,
-                            cancel_notify,
-                        },
-                    )
+                    .complete_git_smart_http_fallback_in(SmartHttpFallbackInput {
+                        request,
+                        session,
+                        materialized: &materialized,
+                        http_url,
+                        bearer_token: query.git_http_fallback_token.as_deref(),
+                        query: &query,
+                        race_report,
+                        telemetry: fallback_telemetry,
+                        polluted_symbols_rejected,
+                        demoted_paths,
+                        recovered_abandoned_effects,
+                        cancel_flag,
+                        cancel_notify,
+                    })
                     .await;
             }
             return Err(AtpTransferRefusal::Network(
@@ -1803,7 +1800,11 @@ impl OneNode {
                         last_error = Some(AtpNetError::SymbolPollution(events));
                         continue;
                     }
-                    Err(err @ (AtpNetError::Unauthorized | AtpNetError::Noise(_) | AtpNetError::SymbolAuth(_))) => {
+                    Err(
+                        err @ (AtpNetError::Unauthorized
+                        | AtpNetError::Noise(_)
+                        | AtpNetError::SymbolAuth(_)),
+                    ) => {
                         if !demoted_paths.contains(&cand_ep.path_id) {
                             demoted_paths.push(cand_ep.path_id);
                         }
@@ -1982,23 +1983,21 @@ impl OneNode {
                 if let Some(ref http_url) = query.git_http_fallback_url {
                     let fallback_telemetry = evaluator.finalize();
                     return self
-                        .complete_git_smart_http_fallback_in(
-                            SmartHttpFallbackInput {
-                                request,
-                                session,
-                                materialized: &materialized,
-                                http_url,
-                                bearer_token: query.git_http_fallback_token.as_deref(),
-                                query: &query,
-                                race_report,
-                                telemetry: fallback_telemetry,
-                                polluted_symbols_rejected,
-                                demoted_paths,
-                                recovered_abandoned_effects,
-                                cancel_flag,
-                                cancel_notify,
-                            },
-                        )
+                        .complete_git_smart_http_fallback_in(SmartHttpFallbackInput {
+                            request,
+                            session,
+                            materialized: &materialized,
+                            http_url,
+                            bearer_token: query.git_http_fallback_token.as_deref(),
+                            query: &query,
+                            race_report,
+                            telemetry: fallback_telemetry,
+                            polluted_symbols_rejected,
+                            demoted_paths,
+                            recovered_abandoned_effects,
+                            cancel_flag,
+                            cancel_notify,
+                        })
                         .await;
                 }
                 let final_err = match last_error {

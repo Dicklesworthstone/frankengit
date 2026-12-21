@@ -861,7 +861,8 @@ pub fn decode_chunk_striped(
             });
         }
 
-        let engine_oid = sub_block_engine_object_id(manifest.native_oid, chunk_index, sub_idx as u8);
+        let engine_oid =
+            sub_block_engine_object_id(manifest.native_oid, chunk_index, sub_idx as u8);
 
         // Collect all surviving authenticated symbols for this sub-block.
         let mut sub_symbols: Vec<(Symbol, AuthenticationTag)> = Vec::with_capacity(max_buffered);
@@ -884,7 +885,11 @@ pub fn decode_chunk_striped(
                 } else {
                     SymbolKind::Repair
                 };
-                let symbol = Symbol::new(SymbolId::new(engine_oid, 0, rec.esi), rec.data.clone(), kind);
+                let symbol = Symbol::new(
+                    SymbolId::new(engine_oid, 0, rec.esi),
+                    rec.data.clone(),
+                    kind,
+                );
                 let tag = AuthenticationTag::from_bytes(rec.tag);
                 // Strictly authenticate EVERY symbol against the keyed SecurityContext
                 // in constant time before trusting systematic fast-path OR feeding the
@@ -961,7 +966,9 @@ pub fn decode_chunk_striped(
                 | SymbolAcceptResult::Duplicate => {}
             }
         }
-        let decoded = decoder.into_data().map_err(|_| RaptorRefusal::DecodeFailed)?;
+        let decoded = decoder
+            .into_data()
+            .map_err(|_| RaptorRefusal::DecodeFailed)?;
         if decoded.len() != sub_len {
             return Err(RaptorRefusal::CandidateLengthMismatch);
         }
@@ -988,7 +995,8 @@ pub fn encode_object_chunked_striped(
     security: &SecurityContext,
     live: &mut dyn FnMut() -> bool,
 ) -> Result<(ChunkedRaptorQManifest, Vec<Vec<DomainShardBundle>>), RaptorRefusal> {
-    let mut verifier = StreamingObjectVerifier::new(object_format, object_kind, payload.len() as u64);
+    let mut verifier =
+        StreamingObjectVerifier::new(object_format, object_kind, payload.len() as u64);
     verifier.update(payload);
     let (native_oid, payload_commitment) = verifier.finish()?;
 
@@ -1060,8 +1068,7 @@ where
         emit_chunk(chunk.chunk_index, &decoded)?;
     }
     let (recomputed_oid, recomputed_commitment) = verifier.finish()?;
-    if recomputed_oid != manifest.native_oid
-        || recomputed_commitment != manifest.payload_commitment
+    if recomputed_oid != manifest.native_oid || recomputed_commitment != manifest.payload_commitment
     {
         return Err(RaptorRefusal::CandidateCommitmentMismatch);
     }
@@ -1143,7 +1150,11 @@ fn oid_from_bytes(format: GitHashAlgorithm, bytes: &[u8]) -> Result<GitOid, Rapt
     }
 }
 
-fn sub_block_engine_object_id(native_oid: GitOid, chunk_index: u32, sub_block_index: u8) -> ObjectId {
+fn sub_block_engine_object_id(
+    native_oid: GitOid,
+    chunk_index: u32,
+    sub_block_index: u8,
+) -> ObjectId {
     let mut h = Sha256Hasher::new();
     h.update(ENGINE_OID_DOMAIN);
     h.update(&[format_wire_code(native_oid.algorithm())]);

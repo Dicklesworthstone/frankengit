@@ -124,18 +124,21 @@ pub fn verify_native_object(
 ) -> Result<ParsedObject, PackError> {
     authenticate(format, expected_oid, || {
         let parsed = fgit_git_object::parse_object_body(object_type, content, profile, limits)?;
-        let oid = fgit_crypto::screened_git_object_id(format, object_type, content).map_err(
-            |err| match err {
-                CollisionDefenseError::Suspected(ev) => ObjectError::CollisionAttackDetected(ev),
-                CollisionDefenseError::DetectorUnavailable => {
-                    ObjectError::CollisionAttackDetected(CollisionEvidence {
-                        block_index: 0,
-                        disturbance_vector: None,
-                        detail: "SHA-1 collision detector unavailable",
-                    })
+        let oid =
+            fgit_crypto::screened_git_object_id(format, object_type, content).map_err(|err| {
+                match err {
+                    CollisionDefenseError::Suspected(ev) => {
+                        ObjectError::CollisionAttackDetected(ev)
+                    }
+                    CollisionDefenseError::DetectorUnavailable => {
+                        ObjectError::CollisionAttackDetected(CollisionEvidence {
+                            block_index: 0,
+                            disturbance_vector: None,
+                            detail: "SHA-1 collision detector unavailable",
+                        })
+                    }
                 }
-            },
-        )?;
+            })?;
         Ok((oid, parsed))
     })
 }

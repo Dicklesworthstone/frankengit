@@ -11,13 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fgit_object_fabric::fabric::StoreRefusal;
 use fgit_raptorq::{
     CHUNK_BLOCK_BYTES, ChunkedRaptorQManifest, DomainShardBundle, ProtectedKeyMetadata,
-    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry,
-    encode_chunk_striped, encode_object_chunked_striped, reconstruct_object_chunked_striped,
+    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry, encode_chunk_striped,
+    encode_object_chunked_striped, reconstruct_object_chunked_striped,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 
-use super::super::{StorageMaintenanceRefusal, atomic_write_synced, hex_encode, native_object_type};
+use super::super::{
+    StorageMaintenanceRefusal, atomic_write_synced, hex_encode, native_object_type,
+};
 use super::{
     RaptorKeyRing, check_distinct_device, ensure_live, paths_overlap,
     resolve_store_path_without_creating,
@@ -425,7 +427,9 @@ impl OneNode {
 
         for oid in closure_ids {
             ensure_live(request, caller_live)?;
-            let whole = self.fabric.read_whole_bounded(*oid, self.max_object_bytes)?;
+            let whole = self
+                .fabric
+                .read_whole_bounded(*oid, self.max_object_bytes)?;
             ensure_live(request, caller_live)?;
             let payload = whole.object.payload();
             let kind = whole.object.envelope().object_kind();
@@ -459,7 +463,9 @@ impl OneNode {
                 for (domain_idx, shard) in chunk_shards.iter().enumerate() {
                     ensure_live(request, caller_live)?;
                     let wire = shard.encode();
-                    let shards_dir = validated.roots[domain_idx].join("striped_v2").join("shards");
+                    let shards_dir = validated.roots[domain_idx]
+                        .join("striped_v2")
+                        .join("shards");
                     let dest = shard_file_path(
                         &validated.roots[domain_idx],
                         *oid,
@@ -533,10 +539,11 @@ impl OneNode {
                             chunk.chunk_index,
                             domain_idx as u16,
                         );
-                        let bytes = fs::read(&sp).map_err(|error| StorageMaintenanceRefusal::Io {
-                            operation: "verify_migrated_striped_shard",
-                            detail: error.to_string(),
-                        })?;
+                        let bytes =
+                            fs::read(&sp).map_err(|error| StorageMaintenanceRefusal::Io {
+                                operation: "verify_migrated_striped_shard",
+                                detail: error.to_string(),
+                            })?;
                         if fgit_crypto::sha256_digest(&bytes) != *expected_shard_digest {
                             return Err(StorageMaintenanceRefusal::Raptor(
                                 RaptorRefusal::CandidateCommitmentMismatch,
@@ -612,21 +619,13 @@ impl OneNode {
         request: &NodeRequestContext,
         options: StripedRepairOptions,
     ) -> Result<StripedRepairReport, StorageMaintenanceRefusal> {
-        Box::pin(self.repair_raptorq_striped_controlled_in(
-            request,
-            options,
-            &mut || true,
-            || {},
-        ))
-        .await
+        Box::pin(self.repair_raptorq_striped_controlled_in(request, options, &mut || true, || {}))
+            .await
     }
 
     /// Controlled variant of [`Self::repair_raptorq_striped_in`] with cooperative
     /// cancellation and a deterministic `before_revalidate` fault-drill hook.
-    pub async fn repair_raptorq_striped_controlled_in<
-        L: FnMut() -> bool,
-        H: FnMut(),
-    >(
+    pub async fn repair_raptorq_striped_controlled_in<L: FnMut() -> bool, H: FnMut()>(
         &self,
         request: &NodeRequestContext,
         options: StripedRepairOptions,
@@ -681,8 +680,10 @@ impl OneNode {
 
         // Cache verifying contexts per ProtectedKeyMetadata (enforcing KeyLifecycle
         // rotation/revocation/erasure before decoding any symbol!).
-        let mut verifying_contexts: BTreeMap<(u32, [u8; 32]), asupersync::security::SecurityContext> =
-            BTreeMap::new();
+        let mut verifying_contexts: BTreeMap<
+            (u32, [u8; 32]),
+            asupersync::security::SecurityContext,
+        > = BTreeMap::new();
 
         for oid in closure_ids {
             ensure_live(request, caller_live)?;
@@ -743,19 +744,23 @@ impl OneNode {
             if !primary_healthy {
                 objects_missing_or_corrupt = objects_missing_or_corrupt.saturating_add(1);
             }
-            if primary_healthy && !(options.apply && options.heal_missing_domains && any_domain_missing)
+            if primary_healthy
+                && !(options.apply && options.heal_missing_domains && any_domain_missing)
             {
                 continue;
             }
 
             // Quarantine streaming chunk-by-chunk reconstruction under <= 16 MiB scratch!
-            let total_len = usize::try_from(manifest.total_payload_bytes)
-                .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::CandidateLengthMismatch))?;
+            let total_len = usize::try_from(manifest.total_payload_bytes).map_err(|_| {
+                StorageMaintenanceRefusal::Raptor(RaptorRefusal::CandidateLengthMismatch)
+            })?;
             if manifest.total_payload_bytes > self.max_object_bytes {
-                return Err(StorageMaintenanceRefusal::Raptor(RaptorRefusal::SourceTooLarge {
-                    offered: manifest.total_payload_bytes,
-                    maximum: self.max_object_bytes,
-                }));
+                return Err(StorageMaintenanceRefusal::Raptor(
+                    RaptorRefusal::SourceTooLarge {
+                        offered: manifest.total_payload_bytes,
+                        maximum: self.max_object_bytes,
+                    },
+                ));
             }
             let mut reconstructed_chunks: Vec<Vec<u8>> = Vec::with_capacity(manifest.chunks.len());
             let mut full_body: Vec<u8> = if !primary_healthy {
@@ -768,13 +773,7 @@ impl OneNode {
             let reconstruct_res = reconstruct_object_chunked_striped(
                 &manifest,
                 &verify_security,
-                |chunk_idx| {
-                    load_surviving_shards(
-                        &validated.roots,
-                        &manifest,
-                        chunk_idx,
-                    )
-                },
+                |chunk_idx| load_surviving_shards(&validated.roots, &manifest, chunk_idx),
                 |_chunk_idx, chunk_bytes| {
                     if !primary_healthy {
                         full_body.extend_from_slice(chunk_bytes);
@@ -800,19 +799,23 @@ impl OneNode {
 
             // Acquire exclusive GC/publication lease and revalidate live authority head
             // + retention membership immediately before touching primary or domain storage!
-            let _lease = self
-                .try_object_gc_lease()
-                .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::PlacementPublicationRefused))?;
+            let _lease = self.try_object_gc_lease().map_err(|_| {
+                StorageMaintenanceRefusal::Raptor(RaptorRefusal::PlacementPublicationRefused)
+            })?;
             ensure_live(request, caller_live)?;
-            let current_auth = self
-                .authenticate_authority_head_in(request)
-                .await
-                .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved))?;
-            let current_body = current_auth
-                .body()
-                .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved))?;
-            let current_head = fgit_authority::authority_head_identity(&current_body)
-                .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved))?;
+            let current_auth =
+                self.authenticate_authority_head_in(request)
+                    .await
+                    .map_err(|_| {
+                        StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved)
+                    })?;
+            let current_body = current_auth.body().map_err(|_| {
+                StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved)
+            })?;
+            let current_head =
+                fgit_authority::authority_head_identity(&current_body).map_err(|_| {
+                    StorageMaintenanceRefusal::Raptor(RaptorRefusal::AuthorityHeadMoved)
+                })?;
             if current_head != authority_head {
                 return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
                     expected: authority_head,
@@ -833,9 +836,9 @@ impl OneNode {
             // Publish verified repaired primary object!
             if !primary_healthy {
                 let kind = native_object_type(manifest.object_kind)?;
-                let rebuilt = self
-                    .verified_git_object(kind, full_body)
-                    .map_err(|_| StorageMaintenanceRefusal::Raptor(RaptorRefusal::CandidateCommitmentMismatch))?;
+                let rebuilt = self.verified_git_object(kind, full_body).map_err(|_| {
+                    StorageMaintenanceRefusal::Raptor(RaptorRefusal::CandidateCommitmentMismatch)
+                })?;
                 if rebuilt.identity() != *oid {
                     return Err(StorageMaintenanceRefusal::Raptor(
                         RaptorRefusal::CandidateCommitmentMismatch,
@@ -933,11 +936,7 @@ impl OneNode {
         })
     }
 
-    fn check_primary_object_healthy(
-        &self,
-        oid: GitOid,
-        manifest: &ChunkedRaptorQManifest,
-    ) -> bool {
+    fn check_primary_object_healthy(&self, oid: GitOid, manifest: &ChunkedRaptorQManifest) -> bool {
         let limit = self.max_object_bytes.min(manifest.total_payload_bytes);
         let Ok(whole) = self.fabric.read_whole_bounded(oid, limit) else {
             return false;

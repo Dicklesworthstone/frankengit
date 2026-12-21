@@ -57,13 +57,13 @@ pub use fgit_graph::org_impact::{
     OrgImpactResourceCounters, OrgImpactSnapshot, OrgImpactStepOutcome, OrgImpactWitness,
     OrgImpactWorkBudget, OrgLiveState, RepoLiveAuthority, RepoSnapshotBinding,
 };
+use fgit_graph::{
+    AllowAllPredicate, AnnotatedRow, ConjunctiveQuery, QueryRelation, execute_conjunctive_join,
+};
 pub use fgit_graph::{
     ArchitectureAdvisoryFence, BuilderProfileId, GraphAuthorityClass, GraphGenerationId,
     JoinBudgets, JoinEngineMode, JoinTelemetryReceipt, LeapfrogRefusal, ProvenancePolynomial,
     ProvenanceWitnessId, TriePredicateFilter,
-};
-use fgit_graph::{
-    AllowAllPredicate, AnnotatedRow, ConjunctiveQuery, QueryRelation, execute_conjunctive_join,
 };
 use fgit_object_fabric::ArtifactPayloadKind;
 use fgit_object_fabric::provenance::{EvidenceClass, ProvenanceGraph, ProvenanceNode};

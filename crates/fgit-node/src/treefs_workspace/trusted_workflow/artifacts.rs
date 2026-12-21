@@ -8,12 +8,12 @@ use super::{
     SparseWorkspacePlan, TreePath, TrustedWorkflowFailure, TrustedWorkflowRun, WorkerFailure,
     WorkflowJob, WorkflowPlan, Write, fs, hex,
 };
-#[cfg(test)]
-use super::{StepObservation, WorkflowLimits, WorkflowReport};
 use super::{
     GitOid, RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId, RepositoryIncarnationId,
     TenantId,
 };
+#[cfg(test)]
+use super::{StepObservation, WorkflowLimits, WorkflowReport};
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactScope, LocalArtifactStore};
 use fgit_object_fabric::artifact::{
@@ -539,13 +539,7 @@ impl<'a> Collector<'a> {
             return Ok(existing.clone());
         }
         let job_inputs = self.inputs.iter().find(|inputs| inputs.job_id == job_id);
-        output_custody::build_job_capsule(
-            &self.capsule_context(),
-            job_id,
-            None,
-            report,
-            job_inputs,
-        )
+        output_custody::build_job_capsule(&self.capsule_context(), job_id, None, report, job_inputs)
     }
 
     pub(super) fn record_output_store_receipt(

@@ -109,13 +109,7 @@ impl LocalSearch for Request<'_> {
                 // unrepresentable path, or expected-loss full_rebuild) cleanly runs
                 // the full canonical `discover(...)` traversal.
                 if let Some(delta_discovery) = try_discover_ivm_tree_diff(
-                    reuse,
-                    base,
-                    source,
-                    capability,
-                    now,
-                    limits,
-                    cancelled,
+                    reuse, base, source, capability, now, limits, cancelled,
                 )? {
                     discovery = delta_discovery;
                     Ok(())
@@ -321,9 +315,9 @@ impl<A: GitHashAlgorithm, S: ObjectSource<A>> IvmTreefsWalker<'_, A, S> {
         tree_oid: &A::Oid,
     ) -> Result<Option<BTreeMap<Vec<u8>, (TreeEntryMode, A::Oid)>>, SearchError> {
         check(self.cancelled)?;
-        let Ok(body) = self
-            .base
-            .read_object(self.source, tree_oid, GitObjectKind::Tree, self.root_grant)
+        let Ok(body) =
+            self.base
+                .read_object(self.source, tree_oid, GitObjectKind::Tree, self.root_grant)
         else {
             return Ok(None);
         };
@@ -360,7 +354,8 @@ impl<A: GitHashAlgorithm, S: ObjectSource<A>> IvmTreefsWalker<'_, A, S> {
         is_add: bool,
     ) -> Result<bool, SearchError> {
         check(self.cancelled)?;
-        if depth > self.limits.max_depth || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
+        if depth > self.limits.max_depth
+            || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
         {
             return Ok(false);
         }
@@ -411,7 +406,8 @@ impl<A: GitHashAlgorithm, S: ObjectSource<A>> IvmTreefsWalker<'_, A, S> {
             self.acc.subtrees_skipped = self.acc.subtrees_skipped.saturating_add(1);
             return Ok(true);
         }
-        if depth > self.limits.max_depth || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
+        if depth > self.limits.max_depth
+            || self.acc.changed_files as usize > DEFAULT_MAX_DELTA_TUPLES
         {
             return Ok(false);
         }

@@ -113,9 +113,15 @@ impl fmt::Display for ReachabilityIndexRefusal {
                 field,
                 limit,
                 observed,
-            } => write!(f, "reachability bitmap budget exceeded ({field}): {observed} > {limit}"),
+            } => write!(
+                f,
+                "reachability bitmap budget exceeded ({field}): {observed} > {limit}"
+            ),
             Self::HashFormatMismatch { expected, observed } => {
-                write!(f, "reachability bitmap hash format mismatch: expected {expected:?}, got {observed:?}")
+                write!(
+                    f,
+                    "reachability bitmap hash format mismatch: expected {expected:?}, got {observed:?}"
+                )
             }
             Self::InvalidHeader => f.write_str("reachability bitmap invalid header or version"),
             Self::TruncatedInput => f.write_str("reachability bitmap truncated binary input"),
@@ -500,10 +506,9 @@ impl ReachabilityBitmapIndexV2 {
                 if expanded {
                     if !oid_to_dense.contains_key(&cur) {
                         let dense_id = oid_table.len() as u32;
-                        let (kind, size_bytes) = graph.node(&cur).map_or(
-                            (ObjectType::Blob, 0),
-                            |n| (n.kind, n.size_bytes),
-                        );
+                        let (kind, size_bytes) = graph
+                            .node(&cur)
+                            .map_or((ObjectType::Blob, 0), |n| (n.kind, n.size_bytes));
                         oid_table.push(cur);
                         oid_to_dense.insert(cur, dense_id);
                         object_kinds.push(kind);
@@ -1195,12 +1200,9 @@ pub fn compute_upload_pack_closure<G: ReachabilityObjectGraph>(
     // Fast path: walk ONLY unbitmapped frontier commits; OR precomputed Roaring bitmaps
     // for every bitmapped commit hit, then compute exact `want_bits \ have_bits` (ANDNOT)!
     let mut frontier_commits_walked = 0usize;
-    let Some((want_bits, want_extra)) = collect_roaring_with_frontier(
-        graph,
-        idx,
-        query.wants,
-        &mut frontier_commits_walked,
-    ) else {
+    let Some((want_bits, want_extra)) =
+        collect_roaring_with_frontier(graph, idx, query.wants, &mut frontier_commits_walked)
+    else {
         return fallback(
             ClosureFallbackReason::HiddenRefBoundaryGuard,
             idx.bitmap_generation,
@@ -1208,12 +1210,9 @@ pub fn compute_upload_pack_closure<G: ReachabilityObjectGraph>(
             false,
         );
     };
-    let Some((have_bits, have_extra)) = collect_roaring_with_frontier(
-        graph,
-        idx,
-        query.haves,
-        &mut frontier_commits_walked,
-    ) else {
+    let Some((have_bits, have_extra)) =
+        collect_roaring_with_frontier(graph, idx, query.haves, &mut frontier_commits_walked)
+    else {
         return fallback(
             ClosureFallbackReason::HiddenRefBoundaryGuard,
             idx.bitmap_generation,

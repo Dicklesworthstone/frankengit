@@ -65,12 +65,17 @@ impl fmt::Display for RoaringRefusal {
         match self {
             Self::TruncatedInput { field } => write!(f, "roaring truncated input at {field}"),
             Self::UnknownContainerTag { tag } => write!(f, "roaring unknown container tag {tag}"),
-            Self::NonCanonicalOrder { field } => write!(f, "roaring non-canonical order in {field}"),
+            Self::NonCanonicalOrder { field } => {
+                write!(f, "roaring non-canonical order in {field}")
+            }
             Self::BudgetExceeded {
                 field,
                 limit,
                 observed,
-            } => write!(f, "roaring budget exceeded for {field}: {observed} > {limit}"),
+            } => write!(
+                f,
+                "roaring budget exceeded for {field}: {observed} > {limit}"
+            ),
         }
     }
 }
@@ -198,7 +203,8 @@ impl Container {
                     return false;
                 }
                 let merge_prev = idx > 0 && u32::from(runs[idx - 1].end()) + 1 == u32::from(lo);
-                let merge_next = idx < runs.len() && u32::from(lo) + 1 == u32::from(runs[idx].start);
+                let merge_next =
+                    idx < runs.len() && u32::from(lo) + 1 == u32::from(runs[idx].start);
                 match (merge_prev, merge_next) {
                     (true, true) => {
                         let next_end = runs[idx].end();
@@ -395,7 +401,8 @@ impl Container {
                 for (l, r) in lhs.iter_mut().zip(rhs.iter()) {
                     *l |= *r;
                 }
-                Self::from_bitset_words(lhs).expect("union of two non-empty containers is non-empty")
+                Self::from_bitset_words(lhs)
+                    .expect("union of two non-empty containers is non-empty")
             }
         }
     }
@@ -473,7 +480,11 @@ impl Container {
                 }
             }
             (Self::Array(a), other_c) => {
-                let out: Vec<u16> = a.iter().copied().filter(|&v| !other_c.contains(v)).collect();
+                let out: Vec<u16> = a
+                    .iter()
+                    .copied()
+                    .filter(|&v| !other_c.contains(v))
+                    .collect();
                 if out.is_empty() {
                     None
                 } else {
@@ -560,7 +571,9 @@ impl Container {
                     let v = read_u16(bytes, cursor, "array_val")?;
                     if let Some(p) = prev {
                         if v <= p {
-                            return Err(RoaringRefusal::NonCanonicalOrder { field: "array_vals" });
+                            return Err(RoaringRefusal::NonCanonicalOrder {
+                                field: "array_vals",
+                            });
                         }
                     }
                     prev = Some(v);
@@ -670,7 +683,10 @@ impl RoaringBitmap {
     /// Exact number of stored `u32` elements.
     #[must_use]
     pub fn cardinality(&self) -> u64 {
-        self.chunks.values().map(|c| u64::from(c.cardinality())).sum()
+        self.chunks
+            .values()
+            .map(|c| u64::from(c.cardinality()))
+            .sum()
     }
 
     /// Number of non-empty 16-bit chunk containers.
@@ -979,7 +995,8 @@ mod tests {
 
         // Round-trip serialization across all 3 container variants
         let mut wire = Vec::new();
-        a.encode_bounded(&mut wire, MAX_ROARING_BYTES).expect("encode");
+        a.encode_bounded(&mut wire, MAX_ROARING_BYTES)
+            .expect("encode");
         let mut cur = 0;
         let decoded =
             RoaringBitmap::decode_bounded(&wire, &mut cur, MAX_ROARING_BYTES).expect("decode");
@@ -999,7 +1016,8 @@ mod tests {
             bm.encode_bounded(&mut wire, 64),
             Err(RoaringRefusal::BudgetExceeded { .. })
         ));
-        bm.encode_bounded(&mut wire, MAX_ROARING_BYTES).expect("encode");
+        bm.encode_bounded(&mut wire, MAX_ROARING_BYTES)
+            .expect("encode");
 
         // Truncated wire fails closed
         let mut cur = 0;

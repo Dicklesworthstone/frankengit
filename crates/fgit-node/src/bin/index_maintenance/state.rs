@@ -188,7 +188,9 @@ impl State {
                 .values()
                 .any(|row| row.suppressed_refusal.is_some())
         {
-            return Err(invalid("v3 progress requires at least one suppression watermark"));
+            return Err(invalid(
+                "v3 progress requires at least one suppression watermark",
+            ));
         }
         let mut out = format!("{magic} {}\n", self.binding);
         for (reference, row) in &self.rows {

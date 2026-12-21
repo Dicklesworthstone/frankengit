@@ -255,7 +255,11 @@ fn v3_suppression_watermark_roundtrips_validates_and_clears_back_to_v2() {
 
     // Baseline state without suppression encodes canonically as v2.
     let mut s = state();
-    assert!(s.encode().unwrap().starts_with(b"frankengit-index-worker-v2 "));
+    assert!(
+        s.encode()
+            .unwrap()
+            .starts_with(b"frankengit-index-worker-v2 ")
+    );
 
     // Recording a suppression watermark emits v3, preserves sibling rows as `- - - -`,
     // and survives canonical roundtrip + truncation refusal at every prefix.

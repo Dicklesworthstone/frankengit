@@ -149,13 +149,34 @@ fn invalid_identity_format_and_unbounded_arguments_refuse_before_node_open() {
 fn transient_backoff_is_bounded_monotone_and_overflow_safe() {
     let base = Duration::from_secs(2);
     let cap = Duration::from_secs(300);
-    assert_eq!(transient_backoff_duration(base, 0, cap), Duration::from_secs(2));
-    assert_eq!(transient_backoff_duration(base, 1, cap), Duration::from_secs(4));
-    assert_eq!(transient_backoff_duration(base, 2, cap), Duration::from_secs(8));
-    assert_eq!(transient_backoff_duration(base, 3, cap), Duration::from_secs(16));
-    assert_eq!(transient_backoff_duration(base, 7, cap), Duration::from_secs(256));
-    assert_eq!(transient_backoff_duration(base, 8, cap), Duration::from_secs(300));
-    assert_eq!(transient_backoff_duration(base, u32::MAX, cap), Duration::from_secs(300));
+    assert_eq!(
+        transient_backoff_duration(base, 0, cap),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, 1, cap),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, 2, cap),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, 3, cap),
+        Duration::from_secs(16)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, 7, cap),
+        Duration::from_secs(256)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, 8, cap),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        transient_backoff_duration(base, u32::MAX, cap),
+        Duration::from_secs(300)
+    );
     // Never shrinks below an operator-configured interval larger than cap.
     assert_eq!(
         transient_backoff_duration(Duration::from_secs(600), 1, cap),

@@ -653,7 +653,7 @@ mod native {
 
     #[test]
     fn permanent_budget_refusal_suppresses_zero_fsync_across_passes_restart_multi_ref_and_invalidates_on_config_or_ref_advance()
-    {
+     {
         use std::os::unix::fs::MetadataExt;
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
             for kind in [IndexKind::Lexical, IndexKind::Symbols] {
@@ -808,7 +808,10 @@ mod native {
                     &mut fresh_session,
                 )
                 .unwrap();
-                assert!(healthy_widened, "widening config_digest must index immediately");
+                assert!(
+                    healthy_widened,
+                    "widening config_digest must index immediately"
+                );
                 assert_eq!(widen_receipt.observed_current, 1);
                 assert_eq!(widen_receipt.suppressed_refusals, 0);
                 assert!(
@@ -867,10 +870,21 @@ mod native {
         };
         let mut session = ControllerSession::default();
         let mut r1 = MaintenanceReceipt::default();
-        let _ = run_controlled_with_session(&node, &options, &mut progress, None, &mut r1, &mut session)
-            .unwrap();
+        let _ = run_controlled_with_session(
+            &node,
+            &options,
+            &mut progress,
+            None,
+            &mut r1,
+            &mut session,
+        )
+        .unwrap();
         assert_eq!(r1.refused, 1);
-        assert!(progress.state.rows[over_ref.as_bytes()].suppressed_refusal.is_some());
+        assert!(
+            progress.state.rows[over_ref.as_bytes()]
+                .suppressed_refusal
+                .is_some()
+        );
 
         // Advance `refs/heads/over` by deleting 6 files (leaving 2 <= 4) via real native workspace patch.
         let mut patch = String::new();
@@ -929,10 +943,17 @@ mod native {
         assert!(healthy);
         assert_eq!(r2.observed_current, 1);
         assert_eq!(r2.suppressed_refusals, 0);
-        assert!(progress.state.rows[over_ref.as_bytes()].suppressed_refusal.is_none());
+        assert!(
+            progress.state.rows[over_ref.as_bytes()]
+                .suppressed_refusal
+                .is_none()
+        );
 
         // Armed pending candidate strictly takes precedence over suppression (runs recovery, never suppressed).
-        progress.state.begin_preparation(over_ref.as_bytes()).unwrap();
+        progress
+            .state
+            .begin_preparation(over_ref.as_bytes())
+            .unwrap();
         progress.arm(over_ref.as_bytes(), [0x99; 32]).unwrap();
         let mut r3 = MaintenanceReceipt::default();
         let healthy_pending = run_controlled_with_session(
@@ -945,9 +966,15 @@ mod native {
         )
         .unwrap();
         assert!(!healthy_pending);
-        assert_eq!(r3.attempts, 1, "pending recovery must run, not be suppressed");
+        assert_eq!(
+            r3.attempts, 1,
+            "pending recovery must run, not be suppressed"
+        );
         assert_eq!(r3.suppressed_refusals, 0);
-        assert_eq!(progress.state.rows[over_ref.as_bytes()].pending, Some([0x99; 32]));
+        assert_eq!(
+            progress.state.rows[over_ref.as_bytes()].pending,
+            Some([0x99; 32])
+        );
 
         progress.release().unwrap();
         node.shutdown().unwrap();

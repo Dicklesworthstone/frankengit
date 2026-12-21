@@ -569,8 +569,14 @@ mod tests {
 
         let pack_scan = table.prefix_scan(b"crates/fgit-pack/", 10);
         assert_eq!(pack_scan.len(), 3);
-        assert_eq!(pack_scan[0], (b"crates/fgit-pack/src/bitmap.rs".to_vec(), 303));
-        assert_eq!(pack_scan[2], (b"crates/fgit-pack/src/roaring.rs".to_vec(), 505));
+        assert_eq!(
+            pack_scan[0],
+            (b"crates/fgit-pack/src/bitmap.rs".to_vec(), 303)
+        );
+        assert_eq!(
+            pack_scan[2],
+            (b"crates/fgit-pack/src/roaring.rs".to_vec(), 505)
+        );
 
         let wire = table.encode_bounded(MAX_FST_BYTES).expect("encode");
         let decoded = FstRefPathTable::decode_bounded(&wire, MAX_FST_BYTES).expect("decode");
@@ -603,7 +609,12 @@ mod tests {
         }
         let table = builder.finish().expect("finish");
         for (k, v) in pairs {
-            assert_eq!(table.get(k), Some(v), "key {:?}", String::from_utf8_lossy(k));
+            assert_eq!(
+                table.get(k),
+                Some(v),
+                "key {:?}",
+                String::from_utf8_lossy(k)
+            );
         }
         let scanned = table.prefix_scan(b"ab", 10);
         assert_eq!(

@@ -9,11 +9,11 @@
 
 use crate::{Deadline, ObjectFormat, ObjectId, PackError, checkpoint};
 use core::fmt::{self, Display, Formatter};
-use fgit_git_object::ObjectError;
 use fgit_crypto::{
     CollisionDefenseError, CollisionEvidence, GitObjectKind, screened_git_object_id, sha1_digest,
     sha256_digest,
 };
+use fgit_git_object::ObjectError;
 use fgit_git_object::{AcceptanceProfile, HeaderField, ParseLimits, parse_commit};
 use fgit_types::{RepositoryCommitId, RepositoryId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

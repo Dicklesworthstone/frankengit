@@ -187,8 +187,7 @@ fn parse_hex_32(value: &str, label: &str) -> Result<[u8; 32], String> {
 }
 
 fn read_secret_key_file_32(path: &std::path::Path, label: &str) -> Result<[u8; 32], String> {
-    let raw = std::fs::read(path)
-        .map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    let raw = std::fs::read(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
     if raw.len() == 32 {
         let mut out = [0_u8; 32];
         out.copy_from_slice(&raw);
@@ -825,7 +824,11 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
                     }
                     "--peer-static-pubkey" => {
                         let bytes = parse_hex_32(value, "--peer-static-pubkey")?;
-                        set_once(&mut peer_static_pubkey, X25519PublicKey::from_bytes(bytes), flag)?;
+                        set_once(
+                            &mut peer_static_pubkey,
+                            X25519PublicKey::from_bytes(bytes),
+                            flag,
+                        )?;
                     }
                     "--client-static-key-file" => {
                         if value.is_empty() {
@@ -840,7 +843,9 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
                     }
                     "--git-http-fallback" => {
                         if value.is_empty() || !value.starts_with("http://") {
-                            return Err("--git-http-fallback must be an http://ip:port/... URL".into());
+                            return Err(
+                                "--git-http-fallback must be an http://ip:port/... URL".into()
+                            );
                         }
                         set_once(&mut git_http_fallback_url, value.clone(), flag)?;
                     }
@@ -848,7 +853,11 @@ fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
                         if value.is_empty() {
                             return Err("--git-http-fallback-token-file must be nonempty".into());
                         }
-                        set_once(&mut git_http_fallback_token_file, PathBuf::from(value), flag)?;
+                        set_once(
+                            &mut git_http_fallback_token_file,
+                            PathBuf::from(value),
+                            flag,
+                        )?;
                     }
                     "--principal" => set_once(
                         &mut principal,
@@ -1058,8 +1067,10 @@ pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
         cfg.server_static_key = Some(read_secret_key_file_32(key_path, "--static-key-file")?);
     }
     if let Some(ref key_path) = options.manifest_signing_key_file {
-        cfg.manifest_signing_key =
-            Some(read_secret_key_file_32(key_path, "--manifest-signing-key-file")?);
+        cfg.manifest_signing_key = Some(read_secret_key_file_32(
+            key_path,
+            "--manifest-signing-key-file",
+        )?);
     }
     cfg.allowed_client_static_keys = options.allowed_client_static_keys;
     cfg.ready_file = options.ready_file;

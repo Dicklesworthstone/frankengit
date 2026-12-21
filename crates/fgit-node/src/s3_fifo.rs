@@ -1576,15 +1576,27 @@ mod tests {
         // Verify A11 compiled asymmetric loss matrix exact decisions:
         let matrix = A11LossMatrix::default();
         // Pure high-reuse posterior -> AdmitMain (loss 1 vs 3 vs 30)
-        assert_eq!(matrix.evaluate(PPM_SCALE, 0, 0, true).0, AdmissionAction::AdmitMain);
+        assert_eq!(
+            matrix.evaluate(PPM_SCALE, 0, 0, true).0,
+            AdmissionAction::AdmitMain
+        );
         // Pure medium-reuse posterior -> AdmitSmall (loss 2 vs 4 vs 8)
-        assert_eq!(matrix.evaluate(0, PPM_SCALE, 0, true).0, AdmissionAction::AdmitSmall);
+        assert_eq!(
+            matrix.evaluate(0, PPM_SCALE, 0, true).0,
+            AdmissionAction::AdmitSmall
+        );
         // Pure one-hit-wonder posterior -> Reject (loss 1 vs 7 vs 18)
-        assert_eq!(matrix.evaluate(0, 0, PPM_SCALE, true).0, AdmissionAction::Reject);
+        assert_eq!(
+            matrix.evaluate(0, 0, PPM_SCALE, true).0,
+            AdmissionAction::Reject
+        );
 
         // Cache cap = 10_000 bytes (Small cap = 1_000 bytes -> oversize threshold = 250 bytes).
-        let mut cache: S3FifoCache<u64, Vec<u8>> =
-            S3FifoCache::new(S3FifoConfig::new(10_000, 100, EvictionPolicy::S3FifoAdaptive));
+        let mut cache: S3FifoCache<u64, Vec<u8>> = S3FifoCache::new(S3FifoConfig::new(
+            10_000,
+            100,
+            EvictionPolicy::S3FifoAdaptive,
+        ));
         // Item > max_bytes rejected immediately without panic or evicting anything.
         assert_eq!(
             cache.insert(1, digest_u64(1), vec![0_u8; 20_000], 20_000),
@@ -1672,7 +1684,11 @@ mod tests {
         let mut a = S3FifoCache::new(S3FifoConfig::new(4096, 64, EvictionPolicy::S3FifoAdaptive));
         let mut b = S3FifoCache::new(S3FifoConfig::new(4096, 64, EvictionPolicy::S3FifoAdaptive));
         for step in 0_u64..400 {
-            let key = if step % 3 == 0 { step % 15 } else { 1000 + step };
+            let key = if step % 3 == 0 {
+                step % 15
+            } else {
+                1000 + step
+            };
             let ga = a.get(&key).copied();
             let gb = b.get(&key).copied();
             assert_eq!(ga, gb);

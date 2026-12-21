@@ -615,9 +615,7 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             ));
             let close = node.shutdown().err().map(|e| e.to_string());
             let report = result.map_err(|e| e.to_string())?;
-            let non_claim_json = report
-                .non_claim
-                .map_or_else(|| "null".to_owned(), quote);
+            let non_claim_json = report.non_claim.map_or_else(|| "null".to_owned(), quote);
             let line = format!(
                 "{{\"schema\":\"frankengit.cli.repair_protect_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"domain_count\":{},\"key_epoch\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"objects_in_closure\":{},\"objects_protected\":{},\"chunked_large_objects_protected\":{},\"chunks_created\":{},\"raw_object_bytes\":{},\"total_striped_shard_bytes\":{},\"total_manifest_bytes\":{},\"total_striped_stored_bytes\":{},\"total_storage_amplification_per_mille\":{},\"migration_activated\":{},\"legacy_unstriped_retained\":{},\"node_closed\":{}}}",
                 quote(&report.authority_head.to_string()),
@@ -664,9 +662,7 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         ));
         let close = node.shutdown().err().map(|e| e.to_string());
         let report = result.map_err(|e| e.to_string())?;
-        let non_claim_json = report
-            .non_claim
-            .map_or_else(|| "null".to_owned(), quote);
+        let non_claim_json = report.non_claim.map_or_else(|| "null".to_owned(), quote);
         let epochs_json = format!(
             "[{}]",
             report

@@ -242,8 +242,7 @@ impl Collector<'_> {
                 });
             }
         }
-        let manifest =
-            self.log_manifest(report, build_input_capsule_id, check_receipt_id, &logs);
+        let manifest = self.log_manifest(report, build_input_capsule_id, check_receipt_id, &logs);
         if manifest.len() > MAX_MANIFEST_BYTES {
             return Err("log provenance manifest exceeds 1 MiB".into());
         }

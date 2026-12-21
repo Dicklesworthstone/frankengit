@@ -21,7 +21,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
-use fgit_resource::kinds::{ContainmentClass, ExitClass, NetworkPolicy, RunnerReaped, SandboxProfile};
+use fgit_resource::kinds::{
+    ContainmentClass, ExitClass, NetworkPolicy, RunnerReaped, SandboxProfile,
+};
 use fgit_runner::output_store::{
     FileOutputStore, OutputStoreLimits, OutputStorePin, OutputStoreRefusal, OutputStoreScope,
 };
@@ -91,9 +93,8 @@ pub fn output_store_scope(
     incarnation: RepositoryIncarnationId,
     trust_domain: &str,
 ) -> OutputStoreScope {
-    let mut preimage = Vec::with_capacity(
-        STORE_ID_DOMAIN.len() + 16 + 16 + 16 + trust_domain.len(),
-    );
+    let mut preimage =
+        Vec::with_capacity(STORE_ID_DOMAIN.len() + 16 + 16 + 16 + trust_domain.len());
     preimage.extend_from_slice(STORE_ID_DOMAIN);
     preimage.extend_from_slice(tenant.as_bytes());
     preimage.extend_from_slice(repository.as_bytes());
@@ -123,8 +124,8 @@ pub fn output_store_directory(artifact_root: &Path, scope: OutputStoreScope) -> 
 #[must_use]
 pub fn active_trusted_shell_reuse_policy() -> ReusePolicy {
     let seed = Commitment::of_bytes(SPOT_CHECK_SEED_DOMAIN);
-    let schedule = SpotCheckSchedule::new(0, 1, seed)
-        .expect("0/1 spot check schedule is always valid");
+    let schedule =
+        SpotCheckSchedule::new(0, 1, seed).expect("0/1 spot check schedule is always valid");
     ReusePolicy::release_verification(schedule)
 }
 
@@ -173,7 +174,9 @@ pub fn open_output_store_custody(
     verify_private_directory(&dir)?;
     let pin = match minimum_pin {
         Some(explicit) => Some(explicit),
-        None => read_output_store_pin(artifact_root, tenant, repository, incarnation, trust_domain)?,
+        None => {
+            read_output_store_pin(artifact_root, tenant, repository, incarnation, trust_domain)?
+        }
     };
     FileOutputStore::open(
         &dir.join("custody.fgos"),
@@ -259,11 +262,7 @@ pub(super) fn build_job_capsule(
             body.extend_from_slice(input.output.artifact_id.bytes().as_bytes());
             body.extend_from_slice(input.output.payload_sha256.bytes().as_bytes());
             body.extend_from_slice(&input.destination);
-            add_source(
-                tag.as_bytes(),
-                &body,
-                input.output.payload_bytes as u64,
-            );
+            add_source(tag.as_bytes(), &body, input.output.payload_bytes as u64);
         }
     }
     let source_objects: Vec<SourceObject> = sources
@@ -315,8 +314,11 @@ pub(super) fn build_job_capsule(
             ),
         )
         .map_err(|e| format!("runner steps arg: {e}"))?,
-        RunnerText::parse("arg_format", &format!("format:{}", format_token(ctx.object_format)))
-            .map_err(|e| format!("runner format arg: {e}"))?,
+        RunnerText::parse(
+            "arg_format",
+            &format!("format:{}", format_token(ctx.object_format)),
+        )
+        .map_err(|e| format!("runner format arg: {e}"))?,
         RunnerText::parse("arg_trust", &format!("trust:{}", ctx.trust_domain))
             .map_err(|e| format!("runner trust arg: {e}"))?,
     ];
@@ -495,14 +497,9 @@ pub(super) fn record_in_file_output_store(
         }
         Err(error) => return Err(format!("inspect output store journal: {error}")),
         Ok(_) => {
-            let minimum = read_output_store_pin(
-                artifact_root,
-                tenant,
-                repository,
-                incarnation,
-                trust_domain,
-            )
-            .map_err(|e| format!("read output store pin: {e}"))?;
+            let minimum =
+                read_output_store_pin(artifact_root, tenant, repository, incarnation, trust_domain)
+                    .map_err(|e| format!("read output store pin: {e}"))?;
             FileOutputStore::open(&journal_path, scope, limits, minimum, live)
                 .map_err(|e| format!("open output store: {e}"))?
         }
