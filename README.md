@@ -2037,6 +2037,47 @@ The algorithm palette includes reachability, SCC/condensation, dominators, bridg
 
 See [`docs/GRAPH_INTELLIGENCE_ARCHITECTURE.md`](docs/GRAPH_INTELLIGENCE_ARCHITECTURE.md).
 
+#### Why a lower-ranked file can still earn a place in the context
+
+Imagine a search for `authority` that finds two files about the same ref
+update and a third about the checkpoint that preserves it. The first file
+may already cover most of what the second contributes. With room for two
+files, the checkpoint code can add more information per token.
+
+On an indexed local repository, this example requests hybrid refinement
+and sets a separate token budget for the suggested context. The search
+term is the hexadecimal encoding of `authority`.
+
+```bash
+fg search --context "$STORE" "$TENANT" "$REPO" --trusted-local \
+  --object-format sha1 --refine-mode hybrid --refine-budget-ms 50 \
+  --celf-token-budget 4096 ref=refs/heads/main term_hex=617574686f72697479 \
+  context_selection=context-weighted-rrf-q16-v1
+```
+
+Look at `refinement.rank_changes` for the ranking and
+`refinement.celf_packet.selected_paths_hex` for the suggested files.
+The [selector](crates/fgit-graph/src/refinement/celf_context.rs) gives
+each additional match on an already covered topic the same or less weight.
+That lets it keep earlier gains as upper bounds in a priority queue. It
+recomputes a candidate's gain when the candidate reaches the front, then
+checks whether it still wins. This is the lazy part of cost-effective
+lazy forward selection (CELF).
+
+The selector compares exact gains per token before rounding for display.
+It also checks the best single file that fits. If that file wins, the
+greedy `trace` explains the alternative considered. Compare `achieved_ppm`
+with `upper_bound_ppm` to read the certificate. For example, a score of
+900 against an upper bound of 1,000 certifies at least 90% of the best
+feasible coverage under that scoring rule. It says nothing about how
+accurately those files answer the question.
+
+Check the packet's `mode` and `fallback_reason` first. A zero time budget
+or a pool below the configured minimum selects the deterministic ranked
+fallback. The [live example](scripts/e2e/suites/node/graph_refinement_live.sh)
+compares the generation and packet digests across the CLI, HTTP and MCP
+for the same query in each object format.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins
@@ -2468,6 +2509,42 @@ The [live campaign](scripts/e2e/suites/release/compat_ledger.sh) demonstrates
 the partial, failed and withdrawn cases with an existing executable. It also
 checks that a stale revision, a wrong release profile and an optimistic edit to
 a generated file cannot turn a blocked release into an approved one.
+
+### What happens if a large push stops halfway through?
+
+Suppose a non-atomic push contains 130 branch updates. The
+[receive coordinator](crates/fgit-admission/src/microbatch.rs) can publish
+them in groups of 64, 64 and 2. Each command has its own identity and
+outcome. A group shares one conditional change of the repository head.
+After a disconnect the first 128 decisions might already be durable,
+even if the client saw no status lines.
+
+An intervening background checkpoint can change the head without deciding
+any more commands. To continue across it, asynchronous admission checks
+the stored capsule against the exact predecessor and verifies the
+decisions it attributes to this push. An authorization tied to one exact
+head cannot be extended across a checkpoint this way.
+
+For a keyed HTTP push, the original principal with an `outcomes-read`
+grant can use the [receive recovery API](docs/HTTP_RECEIVE_SESSION_RECOVERY.md)
+when the server has enabled it. Read the per-command observations in
+wire order. A recorded refusal is terminal. An unresolved observation
+can still change. Listing today's refs cannot reconstruct that distinction
+after another writer has moved a branch.
+
+| Response `state` | What the caller knows |
+| --- | --- |
+| `session_not_observed` | There is no verified command list for this lookup. The push could still have taken effect. |
+| `partial` | The command count is known and at least one outcome remains unresolved. |
+| `complete` | Every outcome is terminal. Check each one for a commit or refusal. |
+
+If all updates must succeed together, request an atomic push. The
+[admission limits](docs/GIT_COMPATIBILITY_MATRIX.md) allow up to 4,096
+commands in one atomic push and 16,384 in a non-atomic session. Byte,
+object and work limits apply independently. The
+[many-ref suite](scripts/e2e/suites/transport/many_ref_admission.sh)
+compares the last permitted count with one additional command so that
+a server which fails halfway through a permitted push fails the test too.
 
 ### What a transport receipt proves
 
