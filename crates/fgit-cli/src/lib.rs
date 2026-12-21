@@ -2439,12 +2439,21 @@ fn parse_hex_bytes(hex: &str) -> Result<Vec<u8>, CliRefusal> {
     Ok(bytes)
 }
 
-fn parse_derived_id_from_hex<T>(
+fn parse_position_id<T: std::fmt::Display>(
     token: &str,
     encoded: &str,
     ctor: fn(DigestAlgorithmId, CodecVersion, DigestBytes) -> T,
 ) -> Result<T, CliRefusal> {
-    let (algorithm, hex_str) = if let Some(rest) = encoded.strip_prefix("alg:") {
+    // Receipts and PositionTarget display the full domain/version/algorithm/id.
+    // Only the exact display of the requested type can use that spelling.
+    let displayed = encoded.rsplit_once('/');
+    let (algorithm, hex_str) = if let Some((prefix, digest)) = displayed {
+        let code = prefix
+            .rsplit_once("/alg:")
+            .and_then(|(_, value)| value.parse::<u16>().ok())
+            .ok_or_else(|| CliRefusal::InvalidPosition(token.to_string()))?;
+        (code, digest)
+    } else if let Some(rest) = encoded.strip_prefix("alg:") {
         let (code_point, digest) = rest
             .split_once(':')
             .ok_or_else(|| CliRefusal::InvalidPosition(token.to_string()))?;
@@ -2455,12 +2464,19 @@ fn parse_derived_id_from_hex<T>(
     } else {
         (1, encoded)
     };
+    if hex_str.len() > 2 * fgit_types::hash::MAX_DIGEST_LEN {
+        return Err(CliRefusal::InvalidPosition(token.to_string()));
+    }
     let bytes = parse_hex_bytes(hex_str)?;
     let digest =
         DigestBytes::try_new(&bytes).map_err(|_| CliRefusal::InvalidPosition(token.to_string()))?;
     let algorithm = DigestAlgorithmId::try_new(algorithm)
         .map_err(|_| CliRefusal::InvalidPosition(token.to_string()))?;
-    Ok(ctor(algorithm, CANONICAL_CODEC_VERSION, digest))
+    let id = ctor(algorithm, CANONICAL_CODEC_VERSION, digest);
+    if displayed.is_some() && id.to_string() != encoded {
+        return Err(CliRefusal::InvalidPosition(token.to_string()));
+    }
+    Ok(id)
 }
 
 fn parse_position_target(token: &str) -> Result<PositionTarget, CliRefusal> {
@@ -2476,7 +2492,7 @@ fn parse_position_target(token: &str) -> Result<PositionTarget, CliRefusal> {
         return Ok(PositionTarget::Decision(seq));
     }
     if let Some(rest) = token.strip_prefix("commit:") {
-        let id = parse_derived_id_from_hex(token, rest, RepositoryCommitId::from_digest)?;
+        let id = parse_position_id(token, rest, RepositoryCommitId::from_digest)?;
         return Ok(PositionTarget::Commit(id));
     }
     if let Some(rest) = token.strip_prefix("sequence:") {
@@ -2488,11 +2504,11 @@ fn parse_position_target(token: &str) -> Result<PositionTarget, CliRefusal> {
         return Ok(PositionTarget::Sequence(seq));
     }
     if let Some(rest) = token.strip_prefix("head:") {
-        let id = parse_derived_id_from_hex(token, rest, RepositoryAuthorityHeadId::from_digest)?;
+        let id = parse_position_id(token, rest, RepositoryAuthorityHeadId::from_digest)?;
         return Ok(PositionTarget::Head(id));
     }
     if let Some(rest) = token.strip_prefix("capsule:") {
-        let id = parse_derived_id_from_hex(token, rest, RepositoryCapsuleId::from_digest)?;
+        let id = parse_position_id(token, rest, RepositoryCapsuleId::from_digest)?;
         return Ok(PositionTarget::Capsule(id));
     }
     if let Ok(seq) = token.parse::<u64>()

@@ -22,7 +22,7 @@ fge_assert_cmd FG038C-OFFLINE-002 'python3 is available for offline capsule veri
 
 FG_SHA256="$(fge_digest_file "$FG_BIN")"
 SOURCE_SHA="$(fge__git_revision "$REPO_ROOT")"
-TOOLCHAIN="$(rustc --version 2>/dev/null || printf 'unknown')"
+TOOLCHAIN="$(rustc --version)"
 WORK="$(fge_tempdir fg038c-forge-snapshot-offline)"
 EVIDENCE_NDJSON="$WORK/offline-snapshot-evidence.ndjson"
 REPLAY_SCRIPT="$WORK/replay.sh"
@@ -39,7 +39,7 @@ fge_phase action
 DRIVER_OUT="$WORK/driver.out"
 DRIVER_ERR="$WORK/driver.err"
 DRIVER_RC=0
-python3 - "$FG_BIN" "$WORK" "$EVIDENCE_NDJSON" "$SOURCE_SHA" "$TOOLCHAIN" "$FG_SHA256" >"$DRIVER_OUT" 2>"$DRIVER_ERR" <<'PY' || DRIVER_RC=$?
+python3 -I -B - "$FG_BIN" "$WORK" "$EVIDENCE_NDJSON" "$SOURCE_SHA" "$TOOLCHAIN" "$FG_SHA256" >"$DRIVER_OUT" 2>"$DRIVER_ERR" <<'PY' || DRIVER_RC=$?
 import hashlib
 import json
 import os
@@ -48,6 +48,9 @@ import subprocess
 import sys
 import time
 import zlib
+
+if not __debug__:
+    raise SystemExit("offline snapshot checks require enabled assertions")
 
 fg, work_str, ndjson_str, source_sha, toolchain, binary_sha = sys.argv[1:7]
 work = pathlib.Path(work_str)
@@ -232,6 +235,13 @@ try:
         cp_json = json.loads(cp_out)
         assert cp_json["published"] is True
         capsule_id = cp_json["capsule_id"]
+        covered = cp_json["source_head"]
+        activated = cp_json["published_head"]
+        assert covered != activated
+        capsule_position = f"capsule:{capsule_id}"
+        algorithm, digest = capsule_id.split("/")[-2:]
+        compact_position = f"capsule:{algorithm}:{digest}"
+        missing_position = compact_position[:-1] + ("1" if digest.endswith("0") else "0")
 
         # 2. Post-checkpoint suffix: policy epoch 1->2, issue reopen/close, PR close,
         #    private repo + collaborator grant & revoke + principal deprovision!
@@ -357,6 +367,33 @@ try:
         assert b"Policy Epoch: 1" in live_at_owner, "historical policy epoch must remain visible as data"
         assert b"open" in live_at_pr_open
 
+        # The actual receipt names two different heads at one decision.
+        # A later policy and PR change must not retarget either selector.
+        live_capsule, _, _, _ = run_fg(
+            f"{fmt}-live-capsule", ["at", *live_scope, capsule_position]
+        )
+        assert extract_head_token_from_at_summary(live_capsule) == covered
+        assert f"Decision Sequence: {pr_open_seq}\n".encode() in live_capsule
+        assert b"Policy Epoch: 1\n" in live_capsule
+        live_activation, _, _, _ = run_fg(
+            f"{fmt}-live-activation", ["at", *live_scope, f"head:{activated}"]
+        )
+        assert extract_head_token_from_at_summary(live_activation) == activated
+        assert f"Decision Sequence: {pr_open_seq}\n".encode() in live_activation
+        live_capsule_prs, _, _, _ = run_fg(
+            f"{fmt}-live-capsule-prs", ["at", *live_scope, capsule_position, "prs", "--actor", OWNER]
+        )
+        assert live_capsule_prs.splitlines()[1:] == live_at_pr_open.splitlines()[1:]
+        assert b"#1 [open] Offline capsule PR" in live_capsule_prs
+        live_reverse, _, _, _ = run_fg(
+            f"{fmt}-live-reverse", ["at", *live_scope, "latest", "diff", capsule_position]
+        )
+        assert b"0 ref changes, 1 pull request changes" in live_reverse
+        live_pair, _, _, _ = run_fg(
+            f"{fmt}-live-pair", ["at", *live_scope, capsule_position, "diff", f"head:{activated}"]
+        )
+        assert b"0 ref changes, 0 pull request changes" in live_pair
+
         # Current authorization on live node: revoked collaborator & deprovisioned principal refused!
         _, live_rev_err, _, _ = run_fg(
             f"{fmt}-live-at-revoked",
@@ -439,13 +476,19 @@ try:
 
         # 8. Repeated OFFLINE `fg at` on restored clean node: byte-identical to live baseline!
         at_checks = [
-            ("at-d1", [f"decision:{import_seq}"], live_at_d1),
-            ("at-head-refs", [f"head:{d1_head_token}", "refs"], live_at_head_refs),
-            ("at-pr-open", [f"decision:{pr_open_seq}", "prs"], live_at_pr_open),
-            ("at-diff", [f"decision:{pr_open_seq}", "diff", "latest"], live_at_diff),
-            ("at-owner", [f"decision:{import_seq}", "--actor", OWNER], live_at_owner),
+            ("at-d1", [f"decision:{import_seq}"], live_at_d1, d1_head_token),
+            ("at-head-refs", [f"head:{d1_head_token}", "refs"], live_at_head_refs, d1_head_token),
+            ("at-pr-open", [f"decision:{pr_open_seq}", "prs"], live_at_pr_open, covered),
+            ("at-diff", [f"decision:{pr_open_seq}", "diff", "latest"], live_at_diff, covered),
+            ("at-owner", [f"decision:{import_seq}", "--actor", OWNER], live_at_owner, d1_head_token),
+            ("at-capsule", [capsule_position], live_capsule, covered),
+            ("at-compact", [compact_position], live_capsule, covered),
+            ("at-activation", [f"head:{activated}"], live_activation, activated),
+            ("at-capsule-prs", [capsule_position, "prs", "--actor", OWNER], live_capsule_prs, covered),
+            ("at-reverse", ["latest", "diff", capsule_position], live_reverse, covered),
+            ("at-pair", [capsule_position, "diff", f"head:{activated}"], live_pair, covered),
         ]
-        for label, tail_args, live_expected in at_checks:
+        for label, tail_args, live_expected, selected_head in at_checks:
             off_1, _, rc1, dur1 = run_fg(
                 f"{fmt}-offline-{label}-run1", ["at", *off_scope, *tail_args], offline_env=True
             )
@@ -464,7 +507,7 @@ try:
                     "source": source_sha,
                     "toolchain": toolchain,
                     "capsule": {"capsule_id": capsule_id, "archive_sha256": archive_sha},
-                    "head": d1_head_token,
+                    "head": selected_head,
                     "range": f"[1..={pr_close_seq}]",
                     "predicate": "snapshot_projection",
                     "profile": PROFILE,
@@ -483,6 +526,21 @@ try:
                     },
                 }
             )
+
+        # Unknown IDs, including the right endpoint of a diff, never fall back
+        # to the live image. The actor check must precede historical disclosure.
+        for label, args, reason in [
+            ("absent", [missing_position], b"not found in repository history"),
+            ("absent-right", ["latest", "diff", missing_position], b"not found in repository history"),
+            ("wrong-domain", [f"head:{capsule_id}"], b"invalid snapshot position"),
+            ("revoked-capsule", [capsule_position, "prs", "--actor", COLLAB], b"access denied"),
+            ("deprovisioned-capsule", [capsule_position, "--actor", DEPROV], b"access denied"),
+        ]:
+            refused_out, refused_err, _, _ = run_fg(
+                f"{fmt}-offline-{label}", ["at", *off_scope, *args], expected_exit=2, offline_env=True
+            )
+            assert not refused_out and reason in refused_err.lower(), (label, refused_out, refused_err)
+            passed += 1
 
         # 9. Offline current authorization: revoked collaborator & deprovisioned principal STILL refused!
         for auth_label, principal_hex in (("revoked-collab", COLLAB), ("deprovisioned", DEPROV)):

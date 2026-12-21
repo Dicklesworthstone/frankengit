@@ -195,6 +195,7 @@ mod bounded_receive_intake;
 mod adaptive_combiner;
 pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
 mod capsule_history;
+pub use capsule_history::SnapshotHistory;
 mod closure_selection;
 mod evidence_staging;
 mod joint_budget;
@@ -12614,6 +12615,28 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
     ) -> Result<Vec<HistoricalBatch>, AdmissionMaterializationRefusal> {
+        Ok(self
+            .snapshot_history_for_positions_in(
+                request,
+                fgit_forge::snapshot::PositionTarget::Latest,
+                None,
+            )
+            .await?
+            .batches)
+    }
+
+    /// Load one history for a snapshot or diff. Only retain the requested
+    /// positions, and only when reached from the authenticated authority head.
+    pub async fn snapshot_history_for_positions_in(
+        &self,
+        request: &NodeRequestContext,
+        target: fgit_forge::snapshot::PositionTarget,
+        other: Option<fgit_forge::snapshot::PositionTarget>,
+    ) -> Result<SnapshotHistory, AdmissionMaterializationRefusal> {
+        use fgit_forge::snapshot::PositionTarget;
+
+        let requested = |position| position == target || Some(position) == other;
+        let mut positions = BTreeMap::new();
         let HeadRead::Present(receipt) =
             AsyncAuthorityStore::read_head(&self.authority, request.authority(), &self.head_key)
                 .await
@@ -12632,6 +12655,7 @@ impl OneNode {
             .body()
             .map_err(AdmissionMaterializationRefusal::HeadBody)?;
         let mut successor_id = authority_head_id(&successor)?;
+        let source_head = successor_id;
         let mut successor_refs = read_historical_ref_state_in(
             &self.authority,
             request.authority(),
@@ -12644,6 +12668,13 @@ impl OneNode {
         let is_cancelled = || request.authority().checkpoint().is_err();
 
         loop {
+            let position = PositionTarget::Head(successor_id);
+            if requested(position) {
+                positions.insert(
+                    position,
+                    PublicationBasis::new(successor_id, successor.clone()),
+                );
+            }
             let (basis, batch) = match capsule_history::predecessor_in(
                 &self.authority,
                 request.authority(),
@@ -12655,6 +12686,15 @@ impl OneNode {
             {
                 capsule_history::HistoryStep::Genesis => break,
                 capsule_history::HistoryStep::Checkpoint { predecessor, .. } => {
+                    // Only this verified edge proves activation. Later decisions
+                    // carry the same last_checkpoint_id but cover different state.
+                    let capsule = successor
+                        .last_checkpoint_id
+                        .ok_or(AdmissionMaterializationRefusal::DecisionHistoryUnbound)?;
+                    let position = PositionTarget::Capsule(capsule);
+                    if requested(position) {
+                        positions.insert(position, predecessor.clone());
+                    }
                     // The verified edge preserves ref/forge state. Retain the
                     // real predecessor's identity for the actual batch below;
                     // the checkpoint does not create a historical batch row.
@@ -12746,7 +12786,12 @@ impl OneNode {
             successor_refs = predecessor_refs;
         }
         history.reverse();
-        Ok(history)
+        Ok(SnapshotHistory {
+            source_head,
+            genesis_refs: successor_refs,
+            batches: history,
+            positions,
+        })
     }
 
     /// [`Self::durable_admission_projection`] that publishes a receive's

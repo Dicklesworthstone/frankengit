@@ -14,7 +14,9 @@ use fgit_forge::snapshot::{
     ForgeSnapshot, ForgeSnapshotDiff, HistoricalBatch, PositionTarget, SnapshotDisclosurePolicy,
     SnapshotLimits, SnapshotRefusal, project_snapshot_from_history,
 };
-use fgit_node::{NodeRequestContext, OneNode, PullRequestChecksPage, PullRequestCommentsPage};
+use fgit_node::{
+    NodeRequestContext, OneNode, PullRequestChecksPage, PullRequestCommentsPage, SnapshotHistory,
+};
 use fgit_types::{GitOid, PrincipalId, RepositoryAuthorityHeadId};
 
 use crate::{AtReport, CliOutcome, CliRefusal, encode_derived_id};
@@ -105,42 +107,53 @@ fn project(
     target: PositionTarget,
     head_id: RepositoryAuthorityHeadId,
     head: &RepositoryAuthorityHeadBody,
-    history: &[HistoricalBatch],
+    history: &SnapshotHistory,
+    genesis_refs: &BTreeMap<Vec<u8>, GitOid>,
     live_refs: &BTreeMap<Vec<u8>, GitOid>,
 ) -> Result<ForgeSnapshot, CliRefusal> {
+    // A verified checkpoint selects an exact basis, not a cached PR table.
+    // Replay from genesis through that basis's complete decision prefix.
+    // Never seek by sequence alone: several heads can share one sequence.
+    let (replay_target, selected_id, selected) = match target {
+        PositionTarget::Head(_) | PositionTarget::Capsule(_) => {
+            let basis = history.selected_basis(target).ok_or(CliRefusal::Snapshot(
+                SnapshotRefusal::TargetNotFound { target },
+            ))?;
+            (PositionTarget::Latest, basis.id(), basis.body())
+        }
+        _ => (target, head_id, head),
+    };
     let mut result = project_snapshot_from_history(
-        target,
-        head_id,
-        head,
+        replay_target,
+        selected_id,
+        selected,
         &[],
-        history,
-        &BTreeMap::new(),
+        &history.batches,
+        genesis_refs,
         &SnapshotLimits::default(),
     )
     .map_err(CliRefusal::Snapshot)?;
-    let current = match target {
-        PositionTarget::Latest => true,
-        PositionTarget::Decision(sequence) => Some(sequence) == head.latest_decision_sequence,
-        PositionTarget::Head(id) => id == head_id,
-        _ => false,
-    };
-    if current {
-        if result.effective_decision_sequence != head.latest_decision_sequence
-            || result.ref_root != head.ref_root
-            || result.forge_position_root != head.forge_position_root
-            || result.historical_policy_epoch != head.policy_epoch
-            || result.effective_committed_rcr_id != head.latest_committed_rcr_id
+    result.target_position = target;
+    if replay_target == PositionTarget::Latest
+        || matches!(target, PositionTarget::Decision(seq) if Some(seq) == head.latest_decision_sequence)
+    {
+        if result.effective_decision_sequence != selected.latest_decision_sequence
+            || result.ref_root != selected.ref_root
+            || result.forge_position_root != selected.forge_position_root
+            || result.historical_policy_epoch != selected.policy_epoch
+            || result.effective_committed_rcr_id != selected.latest_committed_rcr_id
         {
             return Err(inconsistent(
-                "complete history does not reach the authenticated current state",
+                "complete history does not reach the authenticated snapshot state",
             ));
         }
-        // A checkpoint activation advances head identity/generation without
-        // inventing a decision batch. Current refs come from the independently
-        // authenticated same-head materialization, including nonempty genesis.
-        result.effective_head_id = head_id;
-        result.effective_head_generation = head.generation;
-        result.refs = live_refs.clone();
+        result.effective_head_id = selected_id;
+        result.effective_head_generation = selected.generation;
+        if selected_id == head_id && result.refs != *live_refs {
+            return Err(inconsistent(
+                "replayed refs disagree with current materialization",
+            ));
+        }
     }
     Ok(result)
 }
@@ -536,12 +549,26 @@ pub async fn read_in(
         .filter(|(name, _)| !admission.snapshot().hidden_refs.hides(name.as_bytes()))
         .map(|(name, id)| (name.as_bytes().to_vec(), *id))
         .collect();
-    let mut history = node.snapshot_history_in(request).await.map_err(|error| {
-        CliRefusal::Node(fgit_node::NodeRefusal::AdmissionMaterialization(Box::new(
-            error,
-        )))
-    })?;
-    order_history(&mut history, request)?;
+    let mut history = node
+        .snapshot_history_for_positions_in(request, target, diff_target)
+        .await
+        .map_err(|error| {
+            CliRefusal::Node(fgit_node::NodeRefusal::AdmissionMaterialization(Box::new(
+                error,
+            )))
+        })?;
+    if history.source_head != head_id {
+        return Err(inconsistent(
+            "authority head moved before snapshot history loading",
+        ));
+    }
+    order_history(&mut history.batches, request)?;
+    let genesis_refs = history
+        .genesis_refs
+        .refs()
+        .iter()
+        .map(|(name, id)| (name.as_bytes().to_vec(), *id))
+        .collect();
     ensure_current(node, request, initial).await?;
     let policy = if actor.is_some() {
         SnapshotDisclosurePolicy::Restricted {
@@ -554,9 +581,19 @@ pub async fn read_in(
     } else {
         SnapshotDisclosurePolicy::PermitAll
     };
-    let snapshot = policy
-        .filter_snapshot(project(target, head_id, head, &history, &live_refs)?)
-        .map_err(CliRefusal::Snapshot)?;
+    let select = |position| {
+        policy
+            .filter_snapshot(project(
+                position,
+                head_id,
+                head,
+                &history,
+                &genesis_refs,
+                &live_refs,
+            )?)
+            .map_err(CliRefusal::Snapshot)
+    };
+    let snapshot = select(target)?;
     let allowed = actor.is_some().then_some(&visible_live_refs);
     let native = if matches!(subcommand, None | Some("prs" | "diff")) {
         native_prs(node, request, snapshot.effective_head_id, allowed).await?
@@ -608,9 +645,7 @@ pub async fn read_in(
         }
         Some("diff") => {
             let other = diff_target.ok_or(CliRefusal::Usage)?;
-            let newer = policy
-                .filter_snapshot(project(other, head_id, head, &history, &live_refs)?)
-                .map_err(CliRefusal::Snapshot)?;
+            let newer = select(other)?;
             let newer_native = native_prs(node, request, newer.effective_head_id, allowed).await?;
             let diff = ForgeSnapshotDiff::diff(&snapshot, &newer);
             AtReport::Diff {

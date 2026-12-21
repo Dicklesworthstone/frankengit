@@ -2236,6 +2236,36 @@ coverage and verification of the production checkpoint path, not just parser
 coverage or an older passing revision. A complete time-travel product is not yet
 claimed. (Plan §31.8, backlog FG-038.)
 
+#### Reading both sides of a checkpoint
+
+Suppose a pull request was open when an operator checkpointed the repository
+and closed before the next backup. The checkpoint receipt identifies the
+state the operator captured and the head that published it. They share a
+decision number but have different head IDs. A later decision can still
+carry the old checkpoint pointer, so looking for the most recent occurrence
+of that pointer would select the wrong pull request state.
+
+For a newly published repository checkpoint, set `capsule_id` and
+`published_head` from the corresponding JSON receipt fields. Keep each
+field's complete string, including its algorithm.
+
+```bash
+fg at "$root" "$tenant" "$repo" "capsule:$capsule_id"
+fg at "$root" "$tenant" "$repo" "capsule:$capsule_id" prs
+fg at "$root" "$tenant" "$repo" "capsule:$capsule_id" diff "head:$published_head"
+fg at "$root" "$tenant" "$repo" latest diff "capsule:$capsule_id"
+```
+
+The first summary names the receipt's `source_head`. The first diff should
+report zero ref and PR changes because activation publishes no new decision.
+The second diff can show the later closure. The same commands work against
+a restored node with the retained history. The [position reader](docs/NATIVE_POSITION_SNAPSHOTS.md)
+checks the activation against its predecessor and replays complete batches
+from genesis. Current access rules still govern disclosure. The
+[offline campaign](scripts/e2e/suites/bisection/forge_snapshot_offline.sh)
+compares live and restored answers and checks both successful and refused
+queries.
+
 ### The evidence economy
 
 Evidence-Carrying Changes and check receipts will be content-addressed and

@@ -603,6 +603,87 @@ fn fg_at_projects_across_checkpoint_and_policy_epoch_transitions() {
     );
     assert_eq!(before_epoch, PolicyEpoch::try_new(1).unwrap());
 
+    // The capsule covers the predecessor. Its publication advanced the
+    // generation without advancing the decision sequence. Both positions
+    // must still be individually addressable after the policy change.
+    let capsule = PositionTarget::Capsule(cp.capsule_id);
+    let activated = PositionTarget::Head(cp.published_head);
+    let covered = PositionTarget::Head(cp.source_head);
+    assert_ne!(covered, activated);
+    let at = |target, other, verb| {
+        node.runtime().block_on(read_in(
+            &node, &request, &current, target, other, verb, None, None,
+        ))
+    };
+    let covered_seq = after_cp_head
+        .body()
+        .unwrap()
+        .latest_decision_sequence
+        .unwrap();
+    for (position, expected_head, generation) in [
+        (capsule, cp.source_head, cp.generation.get() - 1),
+        (covered, cp.source_head, cp.generation.get() - 1),
+        (activated, cp.published_head, cp.generation.get()),
+    ] {
+        assert_eq!(
+            crate::parse_position_target(&position.to_string()).unwrap(),
+            position
+        );
+        let CliOutcome::At(AtReport::Summary {
+            head_id,
+            target,
+            decision_sequence,
+            snapshot_summary,
+            prs_count,
+            ..
+        }) = at(position, None, None).unwrap()
+        else {
+            panic!("expected a positioned snapshot");
+        };
+        assert_eq!(
+            head_id,
+            encode_derived_id(expected_head.as_internal_object_id())
+        );
+        assert_eq!(target, position.to_string());
+        assert_eq!(decision_sequence, Some(covered_seq.get()));
+        assert_eq!(prs_count, 1);
+        assert!(snapshot_summary.contains(&format!("Head: {expected_head} (gen {generation})")));
+        assert!(snapshot_summary.contains(&format!("Policy Epoch: {}", before_epoch.get())));
+        assert!(matches!(
+            at(position, None, Some("prs")).unwrap(),
+            CliOutcome::At(AtReport::PullRequests { pull_requests, .. })
+                if pull_requests.len() == 1 && pull_requests[0].2 == "closed"
+        ));
+    }
+    for (from, to, expected) in [
+        (capsule, activated, 0),
+        (activated, capsule, 0),
+        (PositionTarget::Decision(pre_checkpoint_seq), capsule, 1),
+        (capsule, PositionTarget::Decision(pre_checkpoint_seq), 1),
+    ] {
+        assert!(matches!(
+            at(from, Some(to), Some("diff")).unwrap(),
+            CliOutcome::At(AtReport::Diff { ref_changes_count: 0, pr_changes_count, .. })
+                if pr_changes_count == expected
+        ));
+    }
+    let compact = format!(
+        "capsule:{}",
+        encode_derived_id(cp.capsule_id.as_internal_object_id())
+    );
+    assert_eq!(crate::parse_position_target(&compact).unwrap(), capsule);
+    let missing =
+        crate::parse_position_target(&format!("capsule:alg:2:{}", "ab".repeat(32))).unwrap();
+    for (target, other, verb) in [
+        (missing, None, None),
+        (activated, Some(missing), Some("diff")),
+    ] {
+        assert!(matches!(
+            at(target, other, verb),
+            Err(CliRefusal::Snapshot(SnapshotRefusal::TargetNotFound { target })) if target == missing
+        ));
+    }
+
     let pre_prs = node
         .runtime()
         .block_on(read_in(
@@ -641,6 +722,36 @@ fn fg_at_projects_across_checkpoint_and_policy_epoch_transitions() {
         })
     ));
     node.shutdown().unwrap();
+}
+
+#[test]
+fn snapshot_selectors_round_trip_without_crossing_domains_or_versions() {
+    use crate::parse_position_target;
+    let hex = "ab".repeat(32);
+    for prefix in ["head", "commit", "capsule"] {
+        let target = parse_position_target(&format!("{prefix}:alg:2:{hex}")).unwrap();
+        let display = target.to_string();
+        assert_eq!(parse_position_target(&display).unwrap(), target);
+        for invalid in [
+            display.replace("/v1.0/", "/v2.0/"),
+            display.replace("/alg:2/", "/alg:02/"),
+            display.replace(&hex, &hex.to_uppercase()),
+            format!("{display}/extra"),
+            display.replacen(prefix, if prefix == "head" { "capsule" } else { "head" }, 1),
+            format!(
+                "{prefix}:alg:2:{}",
+                "ef".repeat(fgit_types::hash::MAX_DIGEST_LEN + 1)
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_position_target(&invalid),
+                    Err(CliRefusal::InvalidPosition(_))
+                ),
+                "{invalid}"
+            );
+        }
+    }
 }
 
 #[test]

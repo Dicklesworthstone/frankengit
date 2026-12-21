@@ -17,10 +17,35 @@ The existing `--actor <principal>` and `--expected-incarnation <id>` options
 remain available. This is the existing local operator command surface; a
 principal spelling is not a replacement for an authenticated deployment policy.
 
-Positions use `latest`, `decision:N`, `sequence:N`, `commit:<RCR-id>` or
-`head:<authority-head-id>`. A requested capsule still needs an available typed
-capsule projection and refuses when it is unavailable. The command does not
-invent a capsule from a source backup.
+Positions use `latest`, `decision:N`, `sequence:N`, `commit:<RCR-id>`,
+`head:<authority-head-id>` or `capsule:<repository-capsule-id>`. Each typed
+selector accepts the full identity printed for its domain and codec version
+or the compact `alg:<code>:<digest>` form. A plain hex digest retains the
+legacy algorithm 1 interpretation. Keep the algorithm from the receipt.
+
+## Reading a checkpoint receipt
+
+For a newly published checkpoint (`published: true`), three fields make the
+distinction between captured state and publication observable.
+
+| Position | Selected state |
+| --- | --- |
+| `capsule:$capsule_id` | The exact predecessor covered by the verified capsule |
+| `head:$source_head` | The same predecessor addressed directly |
+| `head:$published_head` | The activation, one generation later at the same decision |
+
+The history walker records a capsule only at the verified activation edge.
+Subsequent decisions can carry the same checkpoint pointer. A staged body or
+an archive digest cannot select a snapshot. The walker retains at most the
+two requested bases, so both diff endpoints use one authenticated history.
+
+Selection and replay are separate. The capsule supplies an exact position.
+The CLI still reconstructs the state from authenticated genesis refs and
+complete batches through the covered decision. The summary's replay line
+therefore reports genesis. This path requires retained history, including
+after a backup restore. It cannot reconstruct a pruned prefix from a
+standalone capsule. Unknown positions, inconsistent roots, and exhausted
+history budgets refuse the request.
 
 ## Native state and historical selection
 
@@ -82,9 +107,8 @@ returned when a bound is exhausted.
 This slice exposes native PR lifecycle/metadata and per-PR workflow observations
 through existing position selection. It does not claim the full plan section
 31.8 forge snapshot: review conversations, every issue/queue projection,
-retention roots and complete capsule projection remain separate surfaces.
-Historical ref reconstruction retains the existing projector's genesis profile;
-current refs come from the exact authenticated materialization.
+retention roots and accelerated replay from a capsule alone remain separate
+surfaces. Replayed current refs must agree with the same-head materialization.
 
 The native regression sources exercise real SHA-1 and SHA-256 import and PR
 publications, current aliases, historical open/closed state, reopen differences,
