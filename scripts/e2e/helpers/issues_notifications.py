@@ -9,6 +9,8 @@ import sys
 
 
 def campaign(fg, work, fmt):
+    if not __debug__:
+        raise RuntimeError("This campaign requires Python assertions. Run python3 -I.")
     root = work / ("node-" + fmt)
     tenant = "11" * 16
     repository = "22" * 16
@@ -416,20 +418,22 @@ def campaign(fg, work, fmt):
     passed("DISCUSSION-ISOLATION")
 
     # 5. INBOX-PREFS-AND-REBUILD
-    author_inbox = invoke(
-        [
-            "inbox",
-            "list",
-            root,
-            tenant,
-            repository,
-            "--trusted-local",
-            "--object-format",
-            fmt,
-            "--principal",
-            author,
+    def inbox_args(action, *flags, principal=author):
+        return [
+            "inbox", action, root, tenant, repository, "--trusted-local",
+            "--object-format", fmt, "--principal", principal, *flags,
         ]
-    )
+
+    def inbox(*flags, action="list", principal=author):
+        page = invoke(inbox_args(action, *flags, principal=principal))
+        assert page["type"] == "notification_inbox"
+        assert page["principal_id"] == principal and page["read_only"] is True
+        assert page["complete"] is (page["next_after"] is None)
+        if action == "rebuild":
+            assert page["rebuilt"] is True
+        return page
+
+    author_inbox = inbox()
     assert len(author_inbox["threads"]) == 1
     assert author_inbox["threads"][0]["number"] == "1"
     assert author_inbox["threads"][0]["unread"] is True
@@ -437,34 +441,21 @@ def campaign(fg, work, fmt):
     assert "author" in author_inbox["threads"][0]["reasons"]
 
     # Reviewer also sees issue #1 because CommentAnchored records participation.
-    reviewer_inbox = invoke(
-        [
-            "inbox",
-            "list",
-            root,
-            tenant,
-            repository,
-            "--trusted-local",
-            "--object-format",
-            fmt,
-            "--principal",
-            reviewer,
-        ]
-    )
+    reviewer_inbox = inbox(principal=reviewer)
     assert len(reviewer_inbox["threads"]) == 1
     assert "participant" in reviewer_inbox["threads"][0]["reasons"]
 
     # Subscribe -> mark read -> mute -> automatic -> unread
-    for step_idx, (act, extra) in enumerate(
+    for step_idx, (act, extra, mode, through) in enumerate(
         [
-            ("subscribe", ()),
-            ("read", ("--read-through", "17")),
-            ("mute", ()),
-            ("automatic", ()),
-            ("unread", ()),
+            ("subscribe", (), "subscribed", None),
+            ("read", ("--read-through", "17"), "subscribed", "17"),
+            ("mute", (), "muted", "17"),
+            ("automatic", (), "participating", "17"),
+            ("unread", (), "participating", None),
         ]
     ):
-        invoke(
+        receipt = invoke(
             [
                 "inbox",
                 act,
@@ -484,21 +475,18 @@ def campaign(fg, work, fmt):
                 *extra,
             ]
         )
+        assert receipt["command_committed"] is True and receipt["action"] == act
+        current = inbox("--include-muted")
+        thread, = current["threads"]
+        assert thread["number"] == "1" and thread["preference_version"] == str(step_idx + 1)
+        assert thread["mode"] == mode and thread["read_through"] == through
+        assert thread["unread"] is (through is None)
+        assert ("subscribed" in thread["reasons"]) == (mode == "subscribed")
+        if mode == "muted":
+            assert inbox()["threads"] == []
 
-    before_rebuild = invoke(
-        [
-            "inbox",
-            "list",
-            root,
-            tenant,
-            repository,
-            "--trusted-local",
-            "--object-format",
-            fmt,
-            "--principal",
-            author,
-        ]
-    )
+    before_rebuild = inbox()
+    assert before_rebuild["threads"] == current["threads"]
     # Corrupt every derived SQLite file under projections/inbox and explicitly rebuild.
     inbox_dir = root / "projections" / "inbox"
     sqlite_files = list(inbox_dir.glob("*.sqlite"))
@@ -729,6 +717,60 @@ def campaign(fg, work, fmt):
     assert opt_non_auth["skipped_optional_schemas"] == ["forge-issue-reactions@1.0"]
     assert opt_non_auth["first_skipped_position"] == 2
     passed("SCHEMA-EVOLUTION-UPCAST")
+
+    # Add to the live repository only after checking every original issue frame.
+    # Own activity on #2 must not consume the next unread slot after #1.
+    for number in (2, 3, 4):
+        issue_mut(
+            "open", number, 0, f"inbox-open-{number}",
+            fields=("--title", f"Inbox thread {number}", "--body", "Inbox continuation"),
+        )
+        if number != 2:
+            issue_mut(
+                "comment", number, 1, f"inbox-comment-{number}", principal=reviewer,
+                fields=("--body", "An update from a second author"),
+            )
+
+    def numbers(page):
+        return [thread["number"] for thread in page["threads"]]
+
+    whole = inbox("--unread-only")
+    assert numbers(whole) == ["1", "3", "4"] and whole["complete"] is True
+    token = whole["snapshot_token"]
+    flags = ("--unread-only", "--limit", 1, "--expected-head", token)
+    first = inbox(*flags)
+    assert numbers(first) == ["1"] and first["next_after"] == "1"
+    missing_pin = invoke(
+        inbox_args("list", "--after", first["next_after"]), expected=2, decode=False
+    )
+    assert b"nonzero --after requires --expected-head" in missing_pin.stderr
+
+    # Change exactly one preference. Check both the new view and the original
+    # pinned continuation, including a rebuild between the two cursor steps.
+    mute = invoke([
+        "inbox", "mute", root, tenant, repository, 3, "--trusted-local",
+        "--object-format", fmt, "--principal", author, "--expected-version", 0,
+        "--idempotency-key", "inbox-mute-3",
+    ])
+    assert mute["command_committed"] is True
+    latest = inbox("--unread-only")
+    assert latest["snapshot_token"] != token and numbers(latest) == ["1", "4"]
+    with_muted = inbox("--unread-only", "--include-muted")
+    assert numbers(with_muted) == ["1", "3", "4"]
+    assert with_muted["threads"][1]["mode"] == "muted"
+    assert with_muted["threads"][1]["unread"] is True
+    second = inbox(*flags, "--after", first["next_after"], action="rebuild")
+    assert numbers(second) == ["3"] and second["next_after"] == "3"
+    last = inbox(*flags, "--after", second["next_after"])
+    assert numbers(last) == ["4"] and last["complete"] is True
+    for page in (first, second, last):
+        for field in ("source_head", "source_generation", "snapshot_token",
+                      "forge_position_root", "outbox_root"):
+            assert page[field] == whole[field], field
+    assert first["threads"] + second["threads"] + last["threads"] == whole["threads"]
+    assert inbox("--unread-only") == latest
+    assert inbox("--unread-only", action="rebuild")["threads"] == latest["threads"]
+    passed("INBOX-PINNED-CONTINUATION")
 
     return {"format": fmt, "result": "passed", "calls": calls, "checks": checks}
 
