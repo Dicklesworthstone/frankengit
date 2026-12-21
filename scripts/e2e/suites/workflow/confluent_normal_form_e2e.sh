@@ -64,7 +64,8 @@ main() {
     local src="$work/${fmt}-src"
     local node="$work/${fmt}-node"
     local runs="$work/${fmt}-runs"
-    mkdir -m 700 -p "$runs"
+    mkdir -p "$runs"
+    chmod 700 "$runs"
 
     # Build a minimal valid bare Git repository (SHA-1 or SHA-256) with a real workflow file.
     python3 - "$src" "$fmt" <<'PY'
