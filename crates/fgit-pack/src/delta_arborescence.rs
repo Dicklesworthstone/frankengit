@@ -171,8 +171,12 @@ pub enum ArborescenceRefusal {
     DepthLimitExceeded { observed: usize, limit: usize },
     /// Configured `max_workspace_bytes` was zero or exceeded `16 MiB`.
     InvalidWorkspaceBudget { offered: usize, maximum: usize },
-    /// Root index was outside `0..num_nodes`.
+    /// The root slot was missing, occupied, or inconsistent with the graph dimensions.
     InvalidRootNode { root: usize, num_nodes: usize },
+    /// The supplied incoming edge belonged to a different vertex.
+    MisplacedIncomingEdge { node: usize, destination: usize },
+    /// The sum of the chosen edge weights cannot be represented in a `u64`.
+    WeightOverflow,
     /// Directed graph edge referenced an out-of-range vertex.
     VertexOutOfRange { vertex: usize, num_nodes: usize },
     /// Directed self-loop `(u -> u)` is forbidden.
@@ -216,8 +220,18 @@ impl fmt::Display for ArborescenceRefusal {
                 "arborescence workspace budget {offered} outside 1..={maximum}"
             ),
             Self::InvalidRootNode { root, num_nodes } => {
-                write!(f, "root node {root} outside 0..{num_nodes}")
+                write!(
+                    f,
+                    "invalid root node {root} for graph with {num_nodes} vertices"
+                )
             }
+            Self::MisplacedIncomingEdge { node, destination } => {
+                write!(
+                    f,
+                    "incoming edge for vertex {node} ends at vertex {destination}"
+                )
+            }
+            Self::WeightOverflow => f.write_str("arborescence total weight exceeds u64"),
             Self::VertexOutOfRange { vertex, num_nodes } => {
                 write!(f, "vertex {vertex} outside 0..{num_nodes}")
             }
@@ -361,7 +375,9 @@ pub fn chu_liu_edmonds_arborescence(
         if v != root {
             let e = edges[chosen[v]];
             incoming[v] = Some(e);
-            total_weight = total_weight.saturating_add(e.weight);
+            total_weight = total_weight
+                .checked_add(e.weight)
+                .ok_or(ArborescenceRefusal::WeightOverflow)?;
         }
     }
     Ok(ArborescenceSolution {
@@ -555,9 +571,10 @@ pub fn enforce_max_delta_depth(
         });
     }
     let root = num_objects;
-    if solution.incoming.len() != num_objects + 1
+    if solution.incoming.len().checked_sub(1) != Some(num_objects)
         || root_weights.len() != num_objects
         || tie_keys.len() != num_objects
+        || solution.incoming[root].is_some()
     {
         return Err(ArborescenceRefusal::InvalidRootNode {
             root,
@@ -571,6 +588,12 @@ pub fn enforce_max_delta_depth(
         let Some(edge) = solution.incoming[v] else {
             return Err(ArborescenceRefusal::UnreachableNode { node: v });
         };
+        if edge.dst != v {
+            return Err(ArborescenceRefusal::MisplacedIncomingEdge {
+                node: v,
+                destination: edge.dst,
+            });
+        }
         if edge.src == root {
             parents.push(None);
         } else {
@@ -603,7 +626,8 @@ pub fn enforce_max_delta_depth(
             let total_weight = edge_weights
                 .iter()
                 .copied()
-                .fold(0_u64, u64::saturating_add);
+                .try_fold(0_u64, u64::checked_add)
+                .ok_or(ArborescenceRefusal::WeightOverflow)?;
             return Ok(DepthBoundedArborescence {
                 parents,
                 depths,
@@ -1069,6 +1093,11 @@ pub fn plan_cluster_delta_arborescence(
     // Step 4: Exact Chu-Liu/Edmonds minimum spanning arborescence!
     let solution =
         chu_liu_edmonds_arborescence(n + 1, root, &edges, deadline).map_err(|err| match err {
+            ArborescenceRefusal::WeightOverflow => {
+                PackWriteError::Pack(crate::PackError::IntegerOverflow {
+                    context: "minimum arborescence weight",
+                })
+            }
             ArborescenceRefusal::Cancelled => {
                 PackWriteError::Pack(crate::PackError::DeadlineExceeded)
             }
@@ -1083,6 +1112,11 @@ pub fn plan_cluster_delta_arborescence(
     let mut bounded =
         enforce_max_delta_depth(n, &solution, &root_weights, &tie_keys, max_depth, deadline)
             .map_err(|err| match err {
+                ArborescenceRefusal::WeightOverflow => {
+                    PackWriteError::Pack(crate::PackError::IntegerOverflow {
+                        context: "depth-bounded arborescence weight",
+                    })
+                }
                 ArborescenceRefusal::Cancelled => {
                     PackWriteError::Pack(crate::PackError::DeadlineExceeded)
                 }
@@ -1230,15 +1264,11 @@ pub fn plan_cluster_delta_arborescence(
         let pos = items.len();
         emission_pos[v] = Some(pos);
         let delta = match bounded.parents[v] {
-            None => {
-                total_forest_bytes = total_forest_bytes.saturating_add(root_weights[v]);
-                None
-            }
+            None => None,
             Some(p) => {
                 let base_emission_index =
                     emission_pos[p].expect("topological parent emitted first");
                 let program = selected[v].take().expect("validated delta program present");
-                total_forest_bytes = total_forest_bytes.saturating_add(program.len() as u64);
                 delta_entries += 1;
                 Some(ArborescenceEmissionDelta {
                     base_emission_index,
@@ -1247,6 +1277,15 @@ pub fn plan_cluster_delta_arborescence(
                 })
             }
         };
+        let cost = delta
+            .as_ref()
+            .map_or(root_weights[v], |d| d.program.len() as u64);
+        total_forest_bytes =
+            total_forest_bytes
+                .checked_add(cost)
+                .ok_or(crate::PackError::IntegerOverflow {
+                    context: "emitted arborescence weight",
+                })?;
         items.push(ArborescenceEmissionItem {
             object_index: v,
             delta,

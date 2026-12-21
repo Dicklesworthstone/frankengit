@@ -282,6 +282,64 @@ fn sparse_graphs_through_forty_nodes_match_exhaustive_optimum() {
 }
 
 #[test]
+fn solver_rejects_unrepresentable_totals_and_misplaced_incoming_edges() {
+    let edge = |src, dst, weight| DirectedGraphEdge {
+        id: dst,
+        src,
+        dst,
+        weight,
+        tie_key: [0; 32],
+    };
+    let mut edges = [edge(2, 0, u64::MAX - 1), edge(2, 1, 1)];
+    let mut sol = chu_liu_edmonds_arborescence(3, 2, &edges, &mut || true).unwrap();
+    assert_eq!(sol.total_weight, u64::MAX);
+    let weights = [u64::MAX - 1, 1];
+    let keys = [[0; 32], [1; 32]];
+    let repair = |s: &fgit_pack::ArborescenceSolution| {
+        enforce_max_delta_depth(2, s, &weights, &keys, 1, &mut || true)
+    };
+    assert_eq!(repair(&sol).unwrap().total_weight, u64::MAX);
+    assert!(matches!(
+        enforce_max_delta_depth(usize::MAX, &sol, &weights, &keys, 1, &mut || true),
+        Err(ArborescenceRefusal::InvalidRootNode { .. })
+    ));
+    sol.incoming[2] = Some(edges[0]);
+    assert!(matches!(
+        repair(&sol),
+        Err(ArborescenceRefusal::InvalidRootNode { .. })
+    ));
+    sol.incoming[2] = None;
+    sol.incoming.swap(0, 1);
+    assert_eq!(
+        repair(&sol),
+        Err(ArborescenceRefusal::MisplacedIncomingEdge {
+            node: 0,
+            destination: 1
+        })
+    );
+    edges[1].weight = 2;
+    assert_eq!(
+        chu_liu_edmonds_arborescence(3, 2, &edges, &mut || true),
+        Err(ArborescenceRefusal::WeightOverflow)
+    );
+    // The optimum fits but either promotion needed for depth one overflows.
+    let chain = [edge(3, 0, u64::MAX - 2), edge(0, 1, 1), edge(1, 2, 1)];
+    let sol = chu_liu_edmonds_arborescence(4, 3, &chain, &mut || true).unwrap();
+    let weights = [u64::MAX - 2, 2, 2];
+    let keys = [[0; 32]; 3];
+    assert_eq!(
+        enforce_max_delta_depth(3, &sol, &weights, &keys, 2, &mut || true)
+            .unwrap()
+            .total_weight,
+        u64::MAX
+    );
+    assert_eq!(
+        enforce_max_delta_depth(3, &sol, &weights, &keys, 1, &mut || true),
+        Err(ArborescenceRefusal::WeightOverflow)
+    );
+}
+
+#[test]
 fn nested_cycles_expand_the_original_edges_and_cancel_during_contraction() {
     // Each contraction adds one more vertex to the cycle containing vertex 0.
     let root = 512;
