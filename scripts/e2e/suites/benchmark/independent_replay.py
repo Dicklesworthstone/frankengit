@@ -16,8 +16,10 @@ from fractions import Fraction
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -53,21 +55,43 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def replay_latency(values: list) -> list[pt.Sample]:
+    """Recover decimal milliseconds before the integer conversion to microseconds."""
+    if not isinstance(values, list) or not values:
+        raise AssertionError("missing latency observations")
+    result = []
+    for value in values:
+        if type(value) not in (int, float) or value < 0 or (type(value) is float and not math.isfinite(value)):
+            raise AssertionError("invalid latency observation")
+        # Fraction(1.001) uses the binary approximation, which floors to
+        # 1,000 microseconds and can turn a strictly slower pair into a tie.
+        result.append(value if type(value) is int else Fraction(str(value)))
+    return result
+
+
 def check_sample_rows(report: dict, samples: list[dict]) -> None:
     """A digest binds bytes. Also check which measurements those bytes describe."""
     rows = report["rows"]
     if len(rows) != len(pt.WORKLOADS) or {row["id"] for row in rows} != pt.WORKLOADS.keys():
         raise AssertionError("missing or duplicate benchmark target")
     controls = report["e_process_aa_gates"]
+    digest = report.get("fgit_benchmark_sha256")
+    if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise AssertionError("invalid native evaluator digest")
+    evaluator = "fgit-benchmark-binary" if digest else "exact-integer-mirror"
     alarms = 0
     eligible = set()
     for row, sample in zip(rows, samples, strict=True):
         if (sample["schema"] != "frankengit.perf_target_sample.v1" or sample["row_id"] != row["id"]
                 or sample["sha"] != report["sha"] or sample["fg_sha256"] != report["fg_sha256"]):
             raise AssertionError("sample identity differs from report")
+        workload = pt.WORKLOADS[row["id"]]
+        if (row["unit"] != workload.unit or row["object_format"] != workload.object_format
+                or type(row["oracle_ok"]) is not bool):
+            raise AssertionError(f"{row['id']} control eligibility differs from workload")
         for field in ("raw_samples_a1", "raw_samples_a2", "verdict", "stats", "timing_credit_allowed",
                       "measured_corpus", "object_format", "evidence_class", "oracle_ok", "threshold_ok",
-                      "unit", "e_process_aa_gate"):
+                      "unit", "limits", "e_process_aa_gate"):
             # JSON distinguishes booleans from integer 0 and 1, unlike Python equality.
             if json.dumps(sample[field], sort_keys=True) != json.dumps(row[field], sort_keys=True):
                 raise AssertionError(f"{row['id']} {field} differs between samples and report")
@@ -78,10 +102,19 @@ def check_sample_rows(report: dict, samples: list[dict]) -> None:
             raise AssertionError("A/A control summary differs from sample")
         # Recompute the numeric verdict from the observations rather than trusting
         # a matching report/sample pair that may share a stale control receipt.
-        expected = pt.compute_e_process_aa_gates([row]).get(row["id"])
+        expected = None
+        if workload.unit in ("ms", "s") and row["oracle_ok"]:
+            a1 = replay_latency(row["raw_samples_a1"])
+            a2 = replay_latency(row["raw_samples_a2"])
+            if len(a1) != len(a2):
+                raise AssertionError("unbalanced latency observations")
+            pairs = dict(row, raw_samples_a1=a1, raw_samples_a2=a2)
+            expected = pt.compute_e_process_aa_gates([pairs])[row["id"]]
         if expected is None:
-            if control is not None:
+            if control is not None or row["verdict"] == "UNSTABLE_CONTROL":
                 raise AssertionError("A/A control attached to ineligible row")
+            if row["timing_credit_allowed"] is not row["oracle_ok"]:
+                raise AssertionError("timing credit inconsistent with oracle")
             continue
         eligible.add(row["id"])
         if not isinstance(control, dict) or any(
@@ -89,6 +122,18 @@ def check_sample_rows(report: dict, samples: list[dict]) -> None:
             for key, value in expected.items()
         ):
             raise AssertionError(f"{row['id']} A/A control disagrees with raw pairs")
+        if control.get("evaluator") != evaluator:
+            raise AssertionError(f"{row['id']} evaluator differs from campaign")
+        if digest:
+            fmt, oid = pt._gate_identity(row, report["sha"])
+            tag = row["id"].lower()
+            expected_links = dict(object_format=fmt, git_sha=oid, evidence_id=f"ev-eproc-{tag}",
+                                  trace_id=f"trace-eproc-{tag}")
+            card = control.get("galaxy_brain_card")
+            links = card.get("evidence_links") if isinstance(card, dict) else None
+            if (not isinstance(links, dict) or card.get("card_kind") != "e_fdr"
+                    or any(links.get(k) != v for k, v in expected_links.items())):
+                raise AssertionError(f"{row['id']} evaluator evidence belongs to another control")
         alarm = expected["verdict"] == "regression_detected"
         if (row["verdict"] == "UNSTABLE_CONTROL") != alarm or row["timing_credit_allowed"] is not (not alarm):
             raise AssertionError("A/A control inconsistent with timing credit")
@@ -136,6 +181,53 @@ def run_benchmark_consumer(
     samples = [json.loads(line) for line in out_ndjson.read_text(encoding="utf-8").splitlines() if line.strip()]
     check_sample_rows(report, samples)
     return proc.returncode, report, samples, proc.stdout.decode()
+
+
+def check_storage_components(snapshot: dict) -> None:
+    parts = snapshot["components"]
+    if set(parts) != set(pt.ladder.STORAGE_COMPONENTS):
+        raise AssertionError("unexpected storage components")
+    for field in ("regular_inodes", "logical_bytes", "allocated_bytes"):
+        values = [part[field] for part in parts.values()]
+        if (any(type(x) is not int or x < 0 for x in values)
+                or type(snapshot[field]) is not int or sum(values) != snapshot[field]):
+            raise AssertionError(f"storage component mismatch for {field}")
+
+
+def check_restore_samples(restores: list[dict], a1: list, a2: list) -> None:
+    observations = [(n, i, value) for n, samples in enumerate((a1, a2), 1)
+                    for i, value in enumerate(samples)]
+    if len(restores) != len(observations):
+        raise AssertionError("missing restore samples")
+    for op, (n, i, value) in zip(restores, observations, strict=True):
+        phases = [op[k] for k in ("export_ms", "verify_ms", "restore_ms")]
+        if (any(type(t) is not int or t < 0 for t in (*phases, op["rto_ms"], op["pass"], op["iteration"], value))
+                or (op["pass"], op["iteration"], op["rto_ms"]) != (n, i, value)
+                or sum(phases) != value):
+            raise AssertionError("restore latency differs from the timed phases")
+        check_storage_components(op["storage_at_close"])
+        check_storage_components(op["storage_after_readback"])
+
+
+def check_storage_samples(footprints: list[dict], a1: list, a2: list) -> list[dict]:
+    if len(footprints) != 2:
+        raise AssertionError("expected one storage measurement per pass")
+    accounting = []
+    for n, (fp, values) in enumerate(zip(footprints, (a1, a2), strict=True), 1):
+        check_storage_components(fp["after_import"])
+        check_storage_components(fp["fg_store"])
+        stored = fp["fg_store"]["logical_bytes"]
+        packed = fp["packed_git_objects"]["logical_bytes"]
+        if (type(fp["pass"]) is not int or fp["pass"] != n
+                or type(packed) is not int or packed <= 0 or stored <= 0):
+            raise AssertionError("invalid storage pass or logical byte count")
+        exact_amp = Fraction(100 * stored, packed)
+        # The report serializes percentage samples as JSON numbers for display.
+        if len(values) != 1 or type(values[0]) not in (int, float) or values[0] != float(exact_amp):
+            raise AssertionError("storage amplification differs from logical byte counts")
+        accounting.append({"pass": n, "fg_logical_bytes": stored, "packed_git_logical_bytes": packed,
+                           "recomputed_amplification_pct": round(float(exact_amp), 4)})
+    return accounting
 
 
 def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[str, Any]:
@@ -248,27 +340,18 @@ def independently_verify_report(report: dict[str, Any], fg_sha256: str) -> dict[
                 )
             row_summary["independent_transport_accounting"] = recomputed
 
+            for n, samples in enumerate((a1, a2), 1):
+                ratios = [x["same_request_ratio_pct"] for x in obs_list if x["pass"] == n]
+                if samples != ratios:
+                    raise AssertionError("PERF-002 samples differ from matched HTTP exchanges")
+
+        if row_id == "PERF-009":
+            check_restore_samples(row["extra"]["restores"], a1, a2)
+
         # Independently recalculate PERF-010 raw logical storage amplification from recorded totals.
         if row_id == "PERF-010":
             fps = row["extra"].get("footprints", [])
-            if len(fps) < 2:
-                raise AssertionError("PERF-010 missing paired A1/A2 footprints")
-            recomputed_fp: list[dict[str, Any]] = []
-            for fp in fps:
-                fg_l = int(fp["fg_store"]["logical_bytes"])
-                git_l = int(fp["packed_git_objects"]["logical_bytes"])
-                if fg_l <= 0 or git_l <= 0:
-                    raise AssertionError("PERF-010 non-positive storage byte count")
-                exact_amp = Fraction(fg_l * 100, git_l)
-                recomputed_fp.append(
-                    {
-                        "pass": fp["pass"],
-                        "fg_logical_bytes": fg_l,
-                        "packed_git_logical_bytes": git_l,
-                        "recomputed_amplification_pct": round(float(exact_amp), 4),
-                    }
-                )
-            row_summary["independent_storage_accounting"] = recomputed_fp
+            row_summary["independent_storage_accounting"] = check_storage_samples(fps, a1, a2)
 
         summary[row_id] = row_summary
 

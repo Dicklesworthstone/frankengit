@@ -1922,6 +1922,46 @@ class IndependentSemanticAndCostReplayTests(unittest.TestCase):
             with self.assertRaises(transport.Incomplete):
                 pt._gate_identity(row, "c" * 40)
 
+    def test_replay_binds_restore_phases_and_storage_components_to_each_pass(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "authority.fsqlite").write_bytes(b"pages")
+            store = pt.measured_store(Path(root))
+        restores = [{"pass": n, "iteration": 0, "export_ms": 1, "verify_ms": 2, "restore_ms": n,
+                     "rto_ms": 3 + n, "storage_at_close": store, "storage_after_readback": store}
+                    for n in (1, 2)]
+        footprints = [{"pass": n, "fg_store": store, "after_import": store,
+                       "packed_git_objects": {"logical_bytes": 4 * n}} for n in (1, 2)]
+        replay.check_restore_samples(restores, [4], [5])
+        replay.check_storage_samples(footprints, [125.0], [62.5])
+        with self.assertRaisesRegex(AssertionError, "restore"):
+            replay.check_restore_samples(restores, [5], [4])
+        with self.assertRaisesRegex(AssertionError, "storage"):
+            replay.check_storage_samples(footprints, [62.5], [125.0])
+        restores[0]["verify_ms"] += 1
+        with self.assertRaisesRegex(AssertionError, "restore"):
+            replay.check_restore_samples(restores, [4], [5])
+        for field in ("allocated_bytes", "logical_bytes", "regular_inodes"):
+            altered = deepcopy(footprints)
+            altered[0]["fg_store"]["components"]["authority_db"][field] += 1
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "component"):
+                replay.check_storage_samples(altered, [125.0], [62.5])
+
+    def test_replay_preserves_microseconds_in_fractional_milliseconds(self):
+        targets = pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)
+        observations = [pt.RowMeasurement(row, pt.WORKLOADS[row.row_id].unit, [1] * 24,
+                                          [Fraction(1001, 1000)] * 24,
+                                          row.row_id == "PERF-001", "control") for row in targets]
+        args = Namespace(smoke=True, strict_thresholds=False, fg="fg")
+        report, raw = pt.prepare_report(args, observations, "control", False, "0" * 64, {}, "", {}, {"os": "control"})
+        self.assertEqual(report["e_process_aa_failures"], 1)
+        parsed = json.loads(json.dumps(report, default=pt.json_percent))
+        samples = [json.loads(line) for line in raw.splitlines()]
+        replay.check_sample_rows(parsed, samples)
+        for bad in (True, "1", -1):
+            parsed["rows"][0]["raw_samples_a1"][0] = samples[0]["raw_samples_a1"][0] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "latency"):
+                replay.check_sample_rows(parsed, samples)
+
     def test_replay_refuses_an_alarm_changed_in_both_report_and_samples(self):
         targets = pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)
         observations = [pt.RowMeasurement(row, pt.WORKLOADS[row.row_id].unit, [100] * 40, [115] * 40,
@@ -1930,6 +1970,19 @@ class IndependentSemanticAndCostReplayTests(unittest.TestCase):
         report, raw = pt.prepare_report(args, observations, "control", False, "0" * 64, {}, "", {}, {"os": "control"})
         samples = [json.loads(line) for line in raw.splitlines()]
         replay.check_sample_rows(report, samples)
+        for field, value in (("unit", "pct"), ("object_format", "sha256"), ("oracle_ok", 1)):
+            altered, records = deepcopy(report), deepcopy(samples)
+            altered["rows"][0][field] = records[0][field] = value
+            if field == "unit":
+                altered["rows"][0]["e_process_aa_gate"] = records[0]["e_process_aa_gate"] = None
+                altered["e_process_aa_gates"] = {}
+                altered["e_process_aa_failures"] = 0
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "eligibility"):
+                replay.check_sample_rows(altered, records)
+        for digest in ("broken", "c" * 64):
+            altered = dict(report, fgit_benchmark_sha256=digest)
+            with self.subTest(digest=digest), self.assertRaisesRegex(AssertionError, "evaluator"):
+                replay.check_sample_rows(altered, samples)
         report["e_process_aa_gates"]["PERF-001"]["alarm_step"] = 1
         samples[0]["e_process_aa_gate"]["alarm_step"] = 1
         with self.assertRaisesRegex(AssertionError, "raw pairs"):
