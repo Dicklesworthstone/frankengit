@@ -2881,6 +2881,42 @@ SHA-256. Compare the two runs of the same candidate in `raw_samples_a1` and
 `raw_samples_a2` to see how much the measurement moves without a code change.
 Keep the revision and binary fixed throughout the run.
 
+#### When the control itself slows down
+
+Suppose one sweep consistently takes 100 ms per operation and the next
+takes 115 ms on the same build. Both can fit under the registered latency
+ceiling. The difference still makes that run a poor baseline for comparing
+two builds. The driver pairs readings by iteration within each latency row
+and follows two signals. One records how often the second reading is
+slower. The other measures the size of the slowdown, capping each ratio
+at two. Each wager depends only on earlier pairs. The implementation rounds
+gains down and losses up before combining the two integer scores.
+
+The short runs collect two pairs in smoke mode or three in a full run for
+repeatable operations. Below eight pairs the statistical check reports
+`insufficient_support_fallback` and the deterministic checks still apply.
+To collect a longer control with prebuilt binaries and the pinned Git
+oracle installed, run the [performance suite](scripts/e2e/suites/benchmark/perf_targets.sh).
+
+```bash
+FG_BIN=/path/to/fg FG_BENCH_BIN=/path/to/fgit-benchmark \
+  PERF_TARGETS_SAMPLES_PER_PASS=24 bash scripts/e2e/suites/benchmark/perf_targets.sh
+```
+
+The optional count ranges from 8 to 64. Fixed-size workloads keep their
+own sample counts. With `FG_BENCH_BIN` set, a missing evaluator, failed
+invocation or inconsistent receipt makes the measurement incomplete.
+Without it the driver uses Python integer arithmetic. The
+[dual-format control](scripts/e2e/suites/benchmark/e_process_perf_gate.sh)
+checks agreement against Rust with interleaved measurements of `fg doctor`.
+
+Look for `alarm_step` under the row's `e_process_aa_gate`. Crossing the
+[configured threshold](crates/fgit-benchmark/src/e_process_gate.rs) makes
+the row `UNSTABLE_CONTROL`, withholds timing credit and returns a failing
+exit status. Check `oracle_ok` and `threshold_ok` separately. The two
+registry sweeps run back to back, so an alarm can reflect host load or cache
+drift. It cannot by itself attribute a regression to a code change.
+
 | Question | Where to look |
 | --- | --- |
 | Did clone latency move? | `PERF-001` times a direct clone with an empty destination and fresh server process. The OS page cache can still be warm. The client checks its refs, object set and strict fsck outside the timer. |

@@ -1023,6 +1023,10 @@ class PerfTargetsUnitTests(unittest.TestCase):
             replay.check_sample_rows(duplicate, samples)
         with self.assertRaisesRegex(AssertionError, "identity"):
             replay.check_sample_rows(report, samples[::-1])
+        tampered = deepcopy(report)
+        tampered["e_process_aa_failures"] = 1
+        with self.assertRaisesRegex(AssertionError, "failure count"):
+            replay.check_sample_rows(tampered, samples)
         for field, value in (("raw_samples_a1", [True]), ("raw_samples_a2", [0]),
                              ("extra", {}), ("timing_credit_allowed", True), ("oracle_ok", 0)):
             mutated = deepcopy(samples)
@@ -1814,6 +1818,80 @@ class IndependentSemanticAndCostReplayTests(unittest.TestCase):
         )
         self.assertEqual(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: --limit must be 1..100"), [])
         self.assertTrue(pt.verify_perf007_limit_refusal("issues", 2, "", "fg: storage root not found"))
+
+    def test_e_process_matches_native_predictable_integer_bets(self):
+        # Independently recorded fgit-benchmark controls. A bet that is twice
+        # the configured cap incorrectly fires at step 27 on alternating ties.
+        for candidate, verdict, step, wealth, ratio in (
+            ([200, 100] * 20, "admitted", None, 37_000_359, 73_725_668),
+            ([115] * 40, "regression_detected", 24, 107_055_959, 2_353_832),
+            ([120, 80] * 20, "admitted", None, 350_524, 425_997),
+        ):
+            with self.subTest(candidate=candidate[:2]):
+                result = pt._exact_integer_e_process_eval([(100, item) for item in candidate])
+                self.assertEqual((result["verdict"], result["alarm_step"], result["wealth_ppm"],
+                                  result["ratio_wealth_ppm"]), (verdict, step, wealth, ratio))
+
+    def test_control_alarm_withholds_credit_without_changing_oracle_or_fixed_threshold(self):
+        rows = pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)
+        hw = dict(os="linux", arch="x86_64", cpu_model="control", ram_gib=32, nvme_observed=True)
+        for strict in (False, True):
+            args = Namespace(smoke=False, strict_thresholds=strict, fg="fg")
+            for count, candidate, alarm in ((40, 115, True), (40, 100, False), (4, 115, False)):
+                measurement = pt.RowMeasurement(rows[0], "ms", [100] * count, [candidate] * count, True, "control")
+                report, raw = pt.prepare_report(args, [measurement], "control", False, "0" * 64, {}, "", {}, hw)
+                row = report["rows"][0]
+                sample = json.loads(raw)
+                self.assertTrue(row["threshold_ok"])
+                self.assertTrue(row["oracle_ok"])
+                self.assertEqual(report["active_threshold_failures"], 0)
+                self.assertEqual(report["oracle_failures"], 0)
+                self.assertEqual(report["e_process_aa_failures"], int(alarm))
+                self.assertEqual(pt.campaign_exit_code(report), int(alarm))
+                for item in (row, sample):
+                    self.assertIs(item["timing_credit_allowed"], not alarm)
+                    self.assertEqual(item["verdict"], "UNSTABLE_CONTROL" if alarm else "PASS")
+                    self.assertEqual(item["e_process_aa_gate"], report["e_process_aa_gates"]["PERF-001"])
+
+    def test_requested_evaluator_cannot_disappear_or_be_replaced_by_the_mirror(self):
+        row = dict(id="PERF-001", unit="ms", object_format="sha1", threshold="<= 5000 ms",
+                   raw_samples_a1=[100] * 8, raw_samples_a2=[101] * 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            for binary in (Path(tmp) / "absent", Path(sys.executable)):
+                for evaluate in (pt.compute_e_process_aa_gates, pt.compute_cvar_dro_tail_gates):
+                    with self.subTest(binary=binary, evaluate=evaluate.__name__), self.assertRaises(transport.Incomplete):
+                        evaluate([row], fgit_benchmark_bin=binary, git_sha="a" * 40)
+            outputs = Namespace(fg=Path("fg"), repo_root=REPO_ROOT, fgit_benchmark=Path(tmp) / "benchmark",
+                                out_json=Path(tmp) / "benchmark", out_ndjson=Path(tmp) / "samples")
+            with self.assertRaisesRegex(pt.ladder.LadderError, "overlap"):
+                pt.check_outputs(outputs)
+
+    def test_native_gate_identity_uses_verified_corpus_tip_for_different_hash_domain(self):
+        row = dict(id="PERF-005", object_format="sha256", extra={"source_tip": "b" * 64})
+        self.assertEqual(pt._gate_identity(row, "c" * 40), ("sha256", "b" * 64))
+        self.assertEqual(pt._gate_identity(row, "c" * 64), ("sha256", "c" * 64))
+        for invalid in (None, "", "a" * 40, "0" * 64, "g" * 64):
+            row["extra"]["source_tip"] = invalid
+            with self.assertRaises(transport.Incomplete):
+                pt._gate_identity(row, "c" * 40)
+
+    def test_replay_refuses_an_alarm_changed_in_both_report_and_samples(self):
+        targets = pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)
+        observations = [pt.RowMeasurement(row, pt.WORKLOADS[row.row_id].unit, [100] * 40, [115] * 40,
+                                          row.row_id == "PERF-001", "control") for row in targets]
+        args = Namespace(smoke=True, strict_thresholds=False, fg="fg")
+        report, raw = pt.prepare_report(args, observations, "control", False, "0" * 64, {}, "", {}, {"os": "control"})
+        samples = [json.loads(line) for line in raw.splitlines()]
+        replay.check_sample_rows(report, samples)
+        report["e_process_aa_gates"]["PERF-001"]["alarm_step"] = 1
+        samples[0]["e_process_aa_gate"]["alarm_step"] = 1
+        with self.assertRaisesRegex(AssertionError, "raw pairs"):
+            replay.check_sample_rows(report, samples)
+
+    def test_control_excludes_ineligible_and_non_latency_observations(self):
+        rec = dict(id="PERF-001", unit="ms", raw_samples_a1=[100] * 40, raw_samples_a2=[120] * 40)
+        for change in ({"unit": "pct"}, {"oracle_ok": False}):
+            self.assertEqual(pt.compute_e_process_aa_gates([{**rec, **change}]), {})
 
     def test_e_process_aa_gates_admit_aa_alarm_regression_and_fallback_low_n(self) -> None:
         # 1. Interleaved A/A pairs stay well below 100_000_000 ppm (alpha = 0.01) and admit.

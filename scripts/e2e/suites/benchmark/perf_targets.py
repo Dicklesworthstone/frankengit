@@ -1892,10 +1892,11 @@ def measure_all_targets(
     work: Path,
     *,
     smoke: bool = False,
+    samples_per_pass: int | None = None,
 ) -> list[RowMeasurement]:
     """Run two full A-A sweeps over all 10 target rows on real fg + git."""
     by_id = {r.row_id: r for r in rows}
-    iters = 2 if smoke else 3
+    iters = samples_per_pass if samples_per_pass is not None else (2 if smoke else 3)
     size = SMOKE if smoke else FULL
     commits = size.commits
 
@@ -2403,6 +2404,8 @@ def check_outputs(args: argparse.Namespace) -> None:
     """Failure reports must respect the same input boundaries as measurements."""
     oracle = Path(os.environ.get("FGIT_ORACLE_ROOT") or Path.home() / ".cache/frankengit/git-oracle")
     protected = {args.fg.resolve(), oracle.resolve()}
+    if benchmark := getattr(args, "fgit_benchmark", None):
+        protected.add(benchmark.resolve())
     for repo in (args.repo_root, Path(__file__).resolve().parents[4]):
         protected.update((repo / name).resolve() for name in INPUT_FILES)
     if manifest := os.environ.get("FGIT_ORACLE_PIN_MANIFEST"):
@@ -2447,6 +2450,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--strict-thresholds", action="store_true")
     parser.add_argument(
+        "--samples-per-pass", type=int, choices=range(8, 65), metavar="8..64",
+        help="Repeatable measurements per A/A pass (default 2 smoke, 3 full). Fixed-size rows keep their own counts.",
+    )
+    parser.add_argument(
         "--fgit-benchmark",
         type=Path,
         default=None,
@@ -2480,6 +2487,9 @@ def run_campaign(args: argparse.Namespace) -> int:
         # Execute the same file we fingerprint even for a bare filename.
         args.fg = args.fg.resolve(strict=True)
         fg_sha256 = transport.digest(args.fg)
+        benchmark = _benchmark_binary(getattr(args, "fgit_benchmark", None))
+        benchmark_sha256 = transport.digest(benchmark) if benchmark else None
+        args.fgit_benchmark = benchmark
         with tempfile.TemporaryDirectory(prefix="fgit-perf-targets-") as tmp:
             work = Path(tmp).resolve()
             if os.environ.get("FGIT_GIT_ORACLE_BIN"):
@@ -2490,12 +2500,18 @@ def run_campaign(args: argparse.Namespace) -> int:
             sha, dirty = git.metadata()
             hw = detect_hardware_profile(work)
             corpus = capture_corpus(args.repo_root, inputs)
-            measurements = measure_all_targets(corpus, args.fg, git, rows, work, smoke=args.smoke)
+            measurements = measure_all_targets(
+                corpus, args.fg, git, rows, work, smoke=args.smoke,
+                samples_per_pass=getattr(args, "samples_per_pass", None),
+            )
+            report, samples = prepare_report(args, measurements, sha, dirty, fg_sha256, git.identity, version, inputs, hw)
             check_driver_inputs(inputs)
+            if benchmark and transport.digest(benchmark) != benchmark_sha256:
+                raise transport.Incomplete("benchmark evaluator changed during measurement")
+            report["fgit_benchmark_sha256"] = benchmark_sha256
             if (git.metadata()[0] != sha or transport.digest(args.fg) != fg_sha256
                     or inputs != input_digests(args.repo_root)):
                 raise transport.Incomplete("candidate or source revision changed during measurement")
-        report, samples = prepare_report(args, measurements, sha, dirty, fg_sha256, git.identity, version, inputs, hw)
     except (OSError, RuntimeError, ladder.LadderError, ValueError, KeyError,
             subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         # A campaign without two complete passes must never reuse a previous report.
@@ -2517,13 +2533,22 @@ def run_campaign(args: argparse.Namespace) -> int:
     # never trigger a second write over the other writer's results.
     publish_report(args, report, samples)
     print_report(report)
-    return int(report["oracle_failures"] > 0 or report["active_threshold_failures"] > 0)
+    return campaign_exit_code(report)
+
+
+def campaign_exit_code(report: dict) -> int:
+    """An unstable control cannot qualify a measurement, even with advisory targets."""
+    return int(any(report[key] > 0 for key in (
+        "oracle_failures", "active_threshold_failures", "e_process_aa_failures",
+    )))
 
 
 def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement], sha: str, dirty: bool,
                    fg_sha256: str, git_identity: dict, version: str, inputs: dict[str, str], hw: dict) -> tuple[dict, str]:
     row_reports: list[dict[str, Any]] = []
     ndjson_lines: list[str] = []
+    e_process_aa_gates: dict[str, dict[str, Any]] = {}
+    e_process_aa_failures = 0
     oracle_failures = 0
     active_threshold_failures = 0
     specified_threshold_exceeded = 0
@@ -2626,6 +2651,18 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             "verdict": verdict,
             "extra": m.extra,
         }
+        gates = compute_e_process_aa_gates(
+            [rec], fgit_benchmark_bin=getattr(args, "fgit_benchmark", None), git_sha=sha,
+        )
+        control = gates.get(m.row.row_id)
+        rec["e_process_aa_gate"] = control
+        e_process_aa_gates.update(gates)
+        if control and control["verdict"] == "regression_detected":
+            e_process_aa_failures += 1
+            verdict = "UNSTABLE_CONTROL"
+            rec["verdict"] = verdict
+            rec["timing_credit_allowed"] = False
+            limits.append("paired latency control crossed the e-process threshold")
         row_reports.append(rec)
         ndjson_lines.append(
             json.dumps(
@@ -2635,7 +2672,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
                     "fg_sha256": fg_sha256,
                     "row_id": m.row.row_id,
                     "evidence_class": evidence_class,
-                    "timing_credit_allowed": effective_oracle_ok,
+                    "timing_credit_allowed": rec["timing_credit_allowed"],
+                    "e_process_aa_gate": control,
                     "measured_corpus": actual_corpus,
                     "object_format": m.row.object_format,
                     "hot_cold_state": m.row.hot_cold_state,
@@ -2658,11 +2696,6 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
 
     pipeline_budget_certificates = compute_pipeline_budget_certificates(row_reports)
     info_budget_cards = compute_info_budget_cards(row_reports, ndjson_lines)
-    e_process_aa_gates = compute_e_process_aa_gates(
-        row_reports,
-        fgit_benchmark_bin=getattr(args, "fgit_benchmark", None),
-        git_sha=sha,
-    )
     tail_gate_mode = getattr(args, "tail_gate", "cvar-dro")
     cvar_dro_tail_gates = compute_cvar_dro_tail_gates(
         row_reports,
@@ -2710,6 +2743,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "pipeline_budget_certificates": pipeline_budget_certificates,
         "info_budget_cards": info_budget_cards,
         "e_process_aa_gates": e_process_aa_gates,
+        "e_process_aa_failures": e_process_aa_failures,
+        "samples_per_pass": getattr(args, "samples_per_pass", None) or (2 if args.smoke else 3),
         "tail_gate_mode": tail_gate_mode,
         "cvar_dro_tail_gates": cvar_dro_tail_gates,
         "rows": row_reports,
@@ -3000,9 +3035,11 @@ def _exact_integer_e_process_eval(
     comp_alpha = max(1, alpha_ppm // 2)
     comp_threshold = (ppm * ppm + comp_alpha - 1) // comp_alpha
     # Mirror `fgit_statistics::e_process::BoundedRatioEProcess` predictable bet caps.
-    neg_cap = (500_000 * ppm) // max(1, bound_ppm - null_mean)
-    pos_cap = (500_000 * ppm) // max(1, null_mean)
-    bet_cap = max(1, min(neg_cap, pos_cap))
+    if not 0 < null_mean < bound_ppm:
+        raise transport.Incomplete("invalid bounded-ratio e-process support")
+    bet_cap = min(500_000 * ppm // bound_ppm, ppm * (ppm - 1) // null_mean)
+    if bet_cap == 0:
+        raise transport.Incomplete("invalid bounded-ratio e-process support")
 
     fallback_reason: str | None = None
     if len(pairs_us) < min_samples:
@@ -3016,7 +3053,7 @@ def _exact_integer_e_process_eval(
     alarm_step: int | None = None
     reg_pairs = 0
     obs_count = 0
-    sum_centered = 0
+    past_sum = 0
     sum_sq = 0
 
     for idx, (base_us, cand_us) in enumerate(pairs_us):
@@ -3048,12 +3085,13 @@ def _exact_integer_e_process_eval(
 
             # 2. Exact BoundedRatioEProcess (predictable Kelly bet from X_1..X_{t-1}).
             if not ratio_latched:
-                if obs_count == 0 or sum_centered <= 0:
-                    bet_ppm = min(100_000, bet_cap)
+                if obs_count == 0:
+                    bet_ppm = max(1, bet_cap // 4)
                 else:
-                    mean_diff = sum_centered // obs_count
-                    second_moment = max(sum_sq // obs_count, (100_000 * 100_000) // ppm)
-                    raw_bet = (mean_diff * ppm) // max(1, second_moment)
+                    # Keep squared deviations in ppm² until after averaging.
+                    excess = max(0, past_sum // obs_count - null_mean)
+                    second_moment = max(sum_sq // obs_count, 10_000_000_000)
+                    raw_bet = excess * ppm * ppm // second_moment
                     bet_ppm = max(1, min(raw_bet, bet_cap))
 
                 diff = ratio_ppm - null_mean
@@ -3065,8 +3103,8 @@ def _exact_integer_e_process_eval(
                     ratio_wealth = (ratio_wealth * max(0, ppm - loss)) // ppm
 
                 obs_count += 1
-                sum_centered += diff
-                sum_sq += (diff * diff) // ppm
+                past_sum += ratio_ppm
+                sum_sq += diff * diff
                 if ratio_wealth >= comp_threshold:
                     ratio_latched = True
 
@@ -3105,101 +3143,116 @@ def _to_exact_positive_int_units(value: Sample, unit: str) -> int:
     return int(frac * 1_000)
 
 
+def _benchmark_binary(requested: Path | None) -> Path | None:
+    if requested is None:
+        return None
+    binary = Path(requested).resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise transport.Incomplete(f"requested benchmark evaluator is unavailable: {binary}")
+    return binary
+
+
+def _gate_identity(rec: dict, git_sha: str | None) -> tuple[str, str]:
+    # PERF-005 measures a SHA-256 corpus even in a SHA-1 source checkout.
+    # Its verified corpus tip is recorded by the push oracle. Never fabricate
+    # a zero hash to make the source revision fit a different object format.
+    fmt = rec.get("object_format", "sha1")
+    width = {"sha1": 40, "sha256": 64}.get(fmt)
+    oid = (git_sha or "").lower()
+    if len(oid) != width:
+        oid = rec.get("extra", {}).get("source_tip", "")
+    if (not width or not isinstance(oid, str) or len(oid) != width
+            or not re.fullmatch(r"[0-9a-f]+", oid) or not oid.strip("0")):
+        raise transport.Incomplete(f"{rec['id']} lacks a matching {fmt} gate identity")
+    return fmt, oid
+
+
+def _native_gate(binary: Path, rec: dict, git_sha: str | None, command: str,
+                 samples: str, options: list[str]) -> dict[str, Any]:
+    fmt, oid = _gate_identity(rec, git_sha)
+    paired = command == "e-process-gate"
+    prefix = "eproc" if paired else "tail"
+    row = rec["id"].lower()
+    evidence = f"ev-{prefix}-{row}"
+    trace = f"trace-{prefix}-{row}"
+    with tempfile.TemporaryDirectory(prefix="fgit-perf-gate-") as tmp:
+        observations, result = Path(tmp) / "samples", Path(tmp) / "gate.json"
+        observations.write_text(samples, encoding="ascii")
+        proc = transport.capture([
+            str(binary), command, "--pairs-tsv" if paired else "--samples-file", str(observations),
+            *options, "--out", str(result), "--population", f"perf_{row.replace('-', '_')}",
+            "--selection", "aa_control_paired" if paired else "aa_combined_latency",
+            "--evidence-id", evidence, "--trace-id", trace, "--git-sha", oid, "--object-format", fmt,
+        ], timeout=30)
+        if proc.stderr:
+            print(proc.stderr.decode(errors="replace"), file=sys.stderr, end="")
+        if not result.is_file() or result.stat().st_size > 1_048_576:
+            raise transport.Incomplete(f"{command} returned {proc.returncode} without a bounded receipt for {row}")
+        try:
+            payload = json.loads(result.read_bytes())
+        except (ValueError, RecursionError) as error:
+            raise transport.Incomplete(f"malformed {command} receipt for {row}") from error
+
+    if not isinstance(payload, dict):
+        raise transport.Incomplete(f"invalid {command} receipt for {row}")
+    if paired:
+        code = {"admitted": 0, "regression_detected": 3, "insufficient_support_fallback": 4}
+        card = payload.get("galaxy_brain_card")
+        links = card.get("evidence_links") if isinstance(card, dict) else None
+        expected = dict(object_format=fmt, git_sha=oid, evidence_id=evidence, trace_id=trace)
+        if (not isinstance(links, dict) or card.get("card_kind") != "e_fdr"
+                or any(links.get(k) != v for k, v in expected.items())):
+            raise transport.Incomplete(f"unbound e-process receipt for {row}")
+        payload["schema"] = "frankengit.e_process_perf_gate.v1"
+    else:
+        code = {"admitted": 0, "fallback_admitted": 0, "refused_tail_budget_exceeded": 1,
+                "fallback_refused_tail_budget_exceeded": 1}
+        if (payload.get("schema") != "frankengit.benchmark.tail_budget_gate.v1"
+                or payload.get("object_format") != fmt or type(payload.get("exit_code")) is not int
+                or payload["exit_code"] != proc.returncode or payload.get("admitted") is not (proc.returncode == 0)):
+            raise transport.Incomplete(f"invalid tail-gate receipt for {row}")
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or code.get(verdict) != proc.returncode:
+        raise transport.Incomplete(f"{command} verdict disagrees with exit {proc.returncode} for {row}")
+    payload["evaluator"] = "fgit-benchmark-binary"
+    return payload
+
+
 def compute_e_process_aa_gates(
     row_reports: list[dict[str, Any]],
     *,
     fgit_benchmark_bin: Path | None = None,
     git_sha: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate every measured perf_targets.py A1/A2 row under the anytime-valid
-    integer e-process gate (`frankengit-15zs`), invoking the compiled
-    `fgit-benchmark e-process-gate` binary when supplied and falling back to its
-    bit-exact integer mirror otherwise."""
-    bench_bin: Path | None = None
-    if fgit_benchmark_bin is not None:
-        candidate = Path(fgit_benchmark_bin)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            bench_bin = candidate.resolve()
-
+    """Compare eligible paired latency passes. An explicitly selected evaluator is mandatory."""
+    binary = _benchmark_binary(fgit_benchmark_bin)
     gates: dict[str, dict[str, Any]] = {}
     for rec in row_reports:
+        unit = rec.get("unit", "ms")
+        if unit not in ("ms", "s") or not rec.get("oracle_ok", True):
+            continue
         row_id = rec["id"]
         a1 = rec.get("raw_samples_a1") or []
         a2 = rec.get("raw_samples_a2") or []
-        unit = rec.get("unit", "ms")
-        obj_fmt = rec.get("object_format", "sha1")
-        if obj_fmt not in ("sha1", "sha256"):
-            obj_fmt = "sha1"
-        if len(a1) != len(a2):
-            gates[row_id] = {
-                "schema": "frankengit.e_process_perf_gate.v1",
-                "evaluator": "fgit-benchmark-binary" if bench_bin else "exact-integer-mirror",
-                "verdict": "insufficient_support_fallback",
-                "sample_count": min(len(a1), len(a2)),
-                "regression_pair_count": 0,
-                "wealth_ppm": 1_000_000,
-                "bernoulli_wealth_ppm": 1_000_000,
-                "ratio_wealth_ppm": 1_000_000,
-                "threshold_ppm": 100_000_000,
-                "alarm_step": None,
-                "fallback_reason": "evidence_gap",
-            }
+        if not a1 or len(a1) != len(a2):
+            gates[row_id] = _exact_integer_e_process_eval([])
             continue
-
-        pairs_us = [
+        pairs = [
             (_to_exact_positive_int_units(x, unit), _to_exact_positive_int_units(y, unit))
-            for x, y in zip(a1, a2)
+            for x, y in zip(a1, a2, strict=True)
         ]
-
-        if bench_bin is not None and pairs_us:
-            expected_len = 64 if obj_fmt == "sha256" else 40
-            raw_sha = (git_sha or "").lower()
-            valid_sha = (
-                raw_sha
-                if len(raw_sha) == expected_len and all(c in "0123456789abcdef" for c in raw_sha)
-                else ("0" * expected_len)
-            )
-            with tempfile.TemporaryDirectory(prefix="fgit-eproc-gate-") as tmp:
-                tmp_path = Path(tmp)
-                tsv_path = tmp_path / f"{row_id}.tsv"
-                out_path = tmp_path / f"{row_id}.json"
-                tsv_path.write_text(
-                    "".join(f"{b}\t{c}\n" for b, c in pairs_us),
-                    encoding="utf-8",
-                )
-                proc = subprocess.run(
-                    [
-                        str(bench_bin),
-                        "e-process-gate",
-                        "--pairs-tsv",
-                        str(tsv_path),
-                        "--out",
-                        str(out_path),
-                        "--population",
-                        f"perf_{row_id.lower().replace('-', '_')}",
-                        "--selection",
-                        "aa_control_paired",
-                        "--evidence-id",
-                        f"ev-eproc-{row_id.lower()}",
-                        "--trace-id",
-                        f"trace-eproc-{row_id.lower()}",
-                        "--git-sha",
-                        valid_sha,
-                        "--object-format",
-                        obj_fmt,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode in (0, 3, 4) and out_path.is_file():
-                    payload = json.loads(out_path.read_text(encoding="utf-8"))
-                    payload["schema"] = "frankengit.e_process_perf_gate.v1"
-                    payload["evaluator"] = "fgit-benchmark-binary"
-                    gates[row_id] = payload
-                    continue
-
-        gates[row_id] = _exact_integer_e_process_eval(pairs_us)
+        expected = _exact_integer_e_process_eval(pairs)
+        if binary is None:
+            gates[row_id] = expected
+            continue
+        payload = _native_gate(binary, rec, git_sha, "e-process-gate",
+                               "".join(f"{b}\t{c}\n" for b, c in pairs), [])
+        # JSON booleans must not stand in for a zero/one count.
+        for key, value in expected.items():
+            if key != "evaluator" and (key not in payload or type(payload[key]) is not type(value)
+                                       or payload[key] != value):
+                raise transport.Incomplete(f"{row_id} native e-process disagrees on {key}")
+        gates[row_id] = payload
     return gates
 
 
@@ -3348,86 +3401,30 @@ def compute_cvar_dro_tail_gates(
     fgit_benchmark_bin: Path | None = None,
     git_sha: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate every latency row (`unit == 'ms'`) under exact integer `CVaR_0.99`
-    + posterior-centered 1-Wasserstein DRO (`frankengit-7mfqd`), invoking the
-    compiled `fgit-benchmark tail-budget-gate` binary when supplied and falling
-    back to its bit-exact integer mirror otherwise."""
-    bench_bin: Path | None = None
-    if fgit_benchmark_bin is not None:
-        candidate = Path(fgit_benchmark_bin)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            bench_bin = candidate.resolve()
-
+    """Evaluate eligible latency rows with the requested evaluator."""
+    binary = _benchmark_binary(fgit_benchmark_bin)
     gates: dict[str, dict[str, Any]] = {}
     for rec in row_reports:
         budget_us = _extract_tail_budget_us(rec)
-        if budget_us is None:
+        if budget_us is None or not rec.get("oracle_ok", True):
             continue
         row_id = rec["id"]
         combined = list(rec.get("raw_samples_a1") or []) + list(rec.get("raw_samples_a2") or [])
         if not combined:
             continue
         samples_us = [_to_exact_positive_int_units(x, "ms") for x in combined]
-        obj_fmt = rec.get("object_format", "sha1")
-        if obj_fmt not in ("sha1", "sha256"):
-            obj_fmt = "sha1"
-
-        if bench_bin is not None:
-            expected_len = 64 if obj_fmt == "sha256" else 40
-            raw_sha = (git_sha or "").lower()
-            valid_sha = (
-                raw_sha
-                if len(raw_sha) == expected_len and all(c in "0123456789abcdef" for c in raw_sha)
-                else ("0" * expected_len)
-            )
-            with tempfile.TemporaryDirectory(prefix="fgit-tail-gate-") as tmp:
-                tmp_path = Path(tmp)
-                samples_file = tmp_path / f"{row_id}.samples"
-                out_path = tmp_path / f"{row_id}.json"
-                samples_file.write_text(
-                    "".join(f"{s}\n" for s in samples_us),
-                    encoding="utf-8",
-                )
-                proc = subprocess.run(
-                    [
-                        str(bench_bin),
-                        "tail-budget-gate",
-                        "--samples-file",
-                        str(samples_file),
-                        "--tail-budget-us",
-                        str(budget_us),
-                        "--tail-gate",
-                        tail_gate_mode,
-                        "--out",
-                        str(out_path),
-                        "--population",
-                        f"perf_{row_id.lower().replace('-', '_')}",
-                        "--selection",
-                        "aa_combined_latency",
-                        "--evidence-id",
-                        f"ev-tail-{row_id.lower()}",
-                        "--trace-id",
-                        f"trace-tail-{row_id.lower()}",
-                        "--git-sha",
-                        valid_sha,
-                        "--object-format",
-                        obj_fmt,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode in (0, 1) and out_path.is_file():
-                    payload = json.loads(out_path.read_text(encoding="utf-8"))
-                    payload["evaluator"] = "fgit-benchmark-binary"
-                    gates[row_id] = payload
-                    continue
-
-        gates[row_id] = _exact_integer_cvar_dro_eval(
-            samples_us,
-            budget_us,
-            mode=tail_gate_mode,
-        )
+        if binary is None:
+            gates[row_id] = _exact_integer_cvar_dro_eval(samples_us, budget_us, mode=tail_gate_mode)
+            continue
+        payload = _native_gate(binary, rec, git_sha, "tail-budget-gate",
+                               "".join(f"{s}\n" for s in samples_us),
+                               ["--tail-budget-us", str(budget_us), "--tail-gate", tail_gate_mode])
+        card = payload.get("tail_risk_card")
+        if (not isinstance(card, dict) or card.get("sample_count") != len(samples_us)
+                or card.get("tail_budget_us") != budget_us or card.get("mode") != tail_gate_mode
+                or card.get("verdict") != payload["verdict"]):
+            raise transport.Incomplete(f"{row_id} native tail-gate inputs disagree")
+        gates[row_id] = payload
     return gates
 
 
@@ -3435,7 +3432,7 @@ def print_report(report: dict) -> None:
     sha, fg_sha256, hw = report["sha"], report["fg_sha256"], report["hardware"]
     print(json.dumps({k: report[k] for k in (
         "gzl_smoke_mode", "threshold_enforcement_state", "specified_threshold_exceeded",
-        "active_threshold_failures", "oracle_failures",
+        "active_threshold_failures", "oracle_failures", "e_process_aa_failures",
     )}, sort_keys=True))
     if report["specified_threshold_exceeded"]:
         print("WARNING: specified performance targets exceeded in advisory mode", file=sys.stderr)
@@ -3450,7 +3447,7 @@ def print_report(report: dict) -> None:
         if not rec.get("timing_credit_allowed", rec["oracle_ok"]):
             print(
                 f"  {rec['id']} [{rec['verdict']:18s}] {rec['metric']:38s} "
-                f"timing=WITHHELD(no_credit) | {rec['threshold_detail']}"
+                f"timing=WITHHELD(no_credit) | {rec['threshold_detail']} | {', '.join(rec['limits'])}"
             )
             continue
         s = {key: display(value) for key, value in rec["stats"].items()}

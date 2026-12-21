@@ -58,17 +58,43 @@ def check_sample_rows(report: dict, samples: list[dict]) -> None:
     rows = report["rows"]
     if len(rows) != len(pt.WORKLOADS) or {row["id"] for row in rows} != pt.WORKLOADS.keys():
         raise AssertionError("missing or duplicate benchmark target")
+    controls = report["e_process_aa_gates"]
+    alarms = 0
+    eligible = set()
     for row, sample in zip(rows, samples, strict=True):
         if (sample["schema"] != "frankengit.perf_target_sample.v1" or sample["row_id"] != row["id"]
                 or sample["sha"] != report["sha"] or sample["fg_sha256"] != report["fg_sha256"]):
             raise AssertionError("sample identity differs from report")
         for field in ("raw_samples_a1", "raw_samples_a2", "verdict", "stats", "timing_credit_allowed",
-                      "measured_corpus", "object_format", "evidence_class", "oracle_ok", "threshold_ok"):
+                      "measured_corpus", "object_format", "evidence_class", "oracle_ok", "threshold_ok",
+                      "unit", "e_process_aa_gate"):
             # JSON distinguishes booleans from integer 0 and 1, unlike Python equality.
             if json.dumps(sample[field], sort_keys=True) != json.dumps(row[field], sort_keys=True):
                 raise AssertionError(f"{row['id']} {field} differs between samples and report")
         if json.dumps(sample.get("extra", {}), sort_keys=True) != json.dumps(row["extra"], sort_keys=True):
             raise AssertionError(f"{row['id']} observations differ between samples and report")
+        control = row["e_process_aa_gate"]
+        if json.dumps(control, sort_keys=True) != json.dumps(controls.get(row["id"]), sort_keys=True):
+            raise AssertionError("A/A control summary differs from sample")
+        # Recompute the numeric verdict from the observations rather than trusting
+        # a matching report/sample pair that may share a stale control receipt.
+        expected = pt.compute_e_process_aa_gates([row]).get(row["id"])
+        if expected is None:
+            if control is not None:
+                raise AssertionError("A/A control attached to ineligible row")
+            continue
+        eligible.add(row["id"])
+        if not isinstance(control, dict) or any(
+            key != "evaluator" and (key not in control or json.dumps(control[key]) != json.dumps(value))
+            for key, value in expected.items()
+        ):
+            raise AssertionError(f"{row['id']} A/A control disagrees with raw pairs")
+        alarm = expected["verdict"] == "regression_detected"
+        if (row["verdict"] == "UNSTABLE_CONTROL") != alarm or row["timing_credit_allowed"] is not (not alarm):
+            raise AssertionError("A/A control inconsistent with timing credit")
+        alarms += int(alarm)
+    if set(controls) != eligible or type(report["e_process_aa_failures"]) is not int or report["e_process_aa_failures"] != alarms:
+        raise AssertionError("wrong A/A control coverage or failure count")
 
 
 def run_benchmark_consumer(
@@ -102,7 +128,8 @@ def run_benchmark_consumer(
             f"perf_targets.py failed ({proc.returncode})\nSTDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
         )
     report = json.loads(out_json.read_text(encoding="utf-8"))
-    if (report.get("oracle_failures") != 0 or proc.returncode != int(report["active_threshold_failures"] > 0)
+    if (report.get("oracle_failures") != 0 or report.get("e_process_aa_failures") != 0
+            or proc.returncode != int(report["active_threshold_failures"] > 0)
             or report.get("gzl_smoke_mode") is not smoke
             or report.get("samples_sha256") != sha256_file(out_ndjson)):
         raise RuntimeError(f"unqualified benchmark consumer output: {proc.stderr[-600:]!r}")

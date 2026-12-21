@@ -49,6 +49,12 @@ fi
 if [[ "${PERF_TARGETS_STRICT:-0}" == "1" ]]; then
   EXTRA_ARGS+=("--strict-thresholds")
 fi
+if [[ -n "${PERF_TARGETS_SAMPLES_PER_PASS:-}" ]]; then
+  EXTRA_ARGS+=("--samples-per-pass" "$PERF_TARGETS_SAMPLES_PER_PASS")
+fi
+if [[ -n "${FG_BENCH_BIN:-}" ]]; then
+  EXTRA_ARGS+=("--fgit-benchmark" "$FG_BENCH_BIN")
+fi
 
 fge_phase action
 set +e
@@ -65,7 +71,7 @@ cat "$RUN_LOG"
 
 fge_phase assert
 fge_assert_exit PERF-LANE-004 0 "$RUN_RC" \
-  "perf_targets.py completed all registry rows with A-A controls and zero oracle failures"
+  "All performance rows completed without oracle failures, unstable A/A controls or enforced threshold failures"
 fge_assert_file PERF-LANE-005 "$REPORT_JSON" "perf_targets_report.json artifact was emitted"
 fge_assert_file PERF-LANE-006 "$SAMPLES_NDJSON" "perf_targets_samples.ndjson artifact was emitted"
 if [[ -f "$REPORT_JSON" ]]; then

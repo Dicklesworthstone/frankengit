@@ -4,7 +4,7 @@
 #
 # Drives real prebuilt `fg` and `fgit-benchmark` binaries across BOTH SHA-1 and
 # SHA-256 repositories with:
-#   1. Interleaved A/A control (`fg issue list` arm A vs arm B, AB/BA order):
+#   1. Interleaved A/A control (`fg doctor` arm A vs arm B, AB/BA order):
 #      must stay strictly below 100_000_000 ppm (alpha = 0.01), exit 0 (admitted),
 #      emit valid SHA-256-committed Galaxy-Brain `e_fdr` card and `compare_ppm`.
 #   2. Planted-regression A/B control (deterministic injected candidate latency):
@@ -55,17 +55,20 @@ fge_assert_cmd EPROC-002 'FG_BENCH_BIN names a prebuilt executable fgit-benchmar
   test -n "$FG_BENCH_BIN" -a -x "$FG_BENCH_BIN"
 fge_assert_cmd EPROC-003 'python3 is available to drive dual-hash interleaved timing controls' \
   command -v python3
+check_integer_gate_sources() {
+  local file rc
+  for file in fgit-statistics fgit-benchmark; do
+    grep -q '^#!\[forbid(unsafe_code)\]' "$REPO_ROOT/crates/$file/src/lib.rs" || return 1
+  done
+  for file in fgit-statistics/src/e_process.rs fgit-benchmark/src/e_process_gate.rs; do
+    rc=0
+    grep -E '\b(f32|f64)\b' "$REPO_ROOT/crates/$file" || rc=$?
+    # Only "no matches" is conclusive. An unreadable module must also fail.
+    [[ $rc == 1 ]] || return 1
+  done
+}
 fge_assert_cmd EPROC-004 'fgit-statistics and fgit-benchmark forbid unsafe and e-process modules use zero floats' \
-  bash -c '
-    grep -q "^#!\[forbid(unsafe_code)\]" "$1" &&
-    grep -q "^#!\[forbid(unsafe_code)\]" "$2" &&
-    ! grep -E "\b(f32|f64)\b" "$3" &&
-    ! grep -E "\b(f32|f64)\b" "$4"
-  ' _ \
-    "$REPO_ROOT/crates/fgit-statistics/src/lib.rs" \
-    "$REPO_ROOT/crates/fgit-benchmark/src/lib.rs" \
-    "$REPO_ROOT/crates/fgit-statistics/src/e_process.rs" \
-    "$REPO_ROOT/crates/fgit-benchmark/src/e_process_gate.rs"
+  check_integer_gate_sources
 
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 fge_context fgit_benchmark_digest "$(fge_digest_file "$FG_BENCH_BIN")"
@@ -86,6 +89,7 @@ import os
 import subprocess
 import sys
 import time
+from argparse import Namespace
 from pathlib import Path
 
 repo_root = Path(sys.argv[1]).resolve()
@@ -316,6 +320,26 @@ for obj_fmt, hex_len, fill_char in (("sha1", 40, "a"), ("sha256", 64, "b")):
     assert pt_gates["PERF-005"]["verdict"] == "regression_detected", pt_gates["PERF-005"]
     assert pt_gates["PERF-005"]["wealth_ppm"] == reg_report["wealth_ppm"], (pt_gates["PERF-005"], reg_report)
 
+    # Reuse measured pairs through the actual report and process-exit decision.
+    # These are doctor controls, not a measurement of the registered clone or push workloads.
+    rows = {row.row_id: row for row in pt.load_performance_targets(repo_root / pt.REGISTRY)}
+    target = rows["PERF-001" if obj_fmt == "sha1" else "PERF-005"]
+    for pairs, alarm in ((aa_pairs, False), (reg_pairs, True)):
+        observation = pt.RowMeasurement(
+            target, "ms", [pt.Fraction(a, 1_000) for a, _ in pairs],
+            [pt.Fraction(b, 1_000) for _, b in pairs], True, "doctor control only",
+        )
+        args = Namespace(fg=fg_bin, fgit_benchmark=bench_bin, smoke=True, strict_thresholds=False)
+        report, samples = pt.prepare_report(
+            args, [observation], git_sha, False, "control", {}, "", {}, {"os": "control"},
+        )
+        sample = json.loads(samples)
+        assert report["e_process_aa_failures"] == int(alarm)
+        assert pt.campaign_exit_code(report) == int(alarm)
+        assert sample["timing_credit_allowed"] is (not alarm)
+        assert sample["e_process_aa_gate"] == report["e_process_aa_gates"][target.row_id]
+        assert (sample["verdict"] == "UNSTABLE_CONTROL") == alarm
+
     formats_summary[obj_fmt] = {
         "aa_control": {
             "exit_code": aa_rc,
@@ -345,6 +369,7 @@ for obj_fmt, hex_len, fill_char in (("sha1", 40, "a"), ("sha256", 64, "b")):
             "card_sha256": few_report["galaxy_brain_card"]["card_sha256"],
         },
         "perf_targets_binary_parity_ok": True,
+        "perf_targets_control_exit_verified": True,
     }
 
     for label, rep in (("aa", aa_report), ("reg", reg_report), ("few", few_report)):
@@ -407,6 +432,7 @@ for fmt in ("sha1", "sha256"):
     assert row["planted_regression"]["expected_loss_b_exceeds_a_ppm"] > 990_000, row
     assert row["insufficient_support_fallback"]["verdict"] == "insufficient_support_fallback", row
     assert row["perf_targets_binary_parity_ok"] is True, row
+    assert row["perf_targets_control_exit_verified"] is True, row
 ' "$SUMMARY_JSON"
 
 fge_note e-process-perf-gate-complete 'Verified anytime-valid integer e-process gate across real SHA-1 and SHA-256 fg traces (A/A admission, planted-regression refusal, PolicyGate fallback, bit-identical replay, and perf_targets.py binary parity).'
