@@ -360,21 +360,38 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
+    run_with_stdio(
+        arguments,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+    )
+}
+
+/// Runs the production MCP server loop over caller-supplied `BufRead`/`Write`
+/// streams using the exact same launch validation, parity enforcement,
+/// protocol framing, and explicit node shutdown as [`run`].
+pub fn run_with_stdio(
+    arguments: &[String],
+    reader: &mut impl std::io::BufRead,
+    writer: &mut impl std::io::Write,
+) -> Result<(), String> {
     let options = parse_options(arguments)?;
     let maximum = options.max_messages;
     let mut backend = backend::NodeTools::open(options)?;
-    let served = protocol::serve(
-        &mut std::io::stdin().lock(),
-        &mut std::io::stdout().lock(),
-        &mut backend,
-        maximum,
-    );
+    let served = protocol::serve(reader, writer, &mut backend, maximum);
     let closed = backend.close();
     match (served, closed) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
     }
+}
+
+/// Returns the complete registered server tool catalog across both the main
+/// MCP server and `--protection-admin` profile for parity verification.
+#[must_use]
+pub fn registered_tool_names() -> Vec<&'static str> {
+    backend::all_registered_tool_names()
 }
 fn parse_options(arguments: &[String]) -> Result<Options, String> {
     if arguments.len() < 3 || arguments.len() > 128 {

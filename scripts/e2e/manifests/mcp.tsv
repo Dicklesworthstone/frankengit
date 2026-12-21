@@ -1,0 +1,28 @@
+# FG-096c expected-suite manifest -- profile: mcp
+#
+# Columns and semantics match manifests/harness.tsv (FG-091): this profile
+# owns the top-level `suites/mcp` area and pins its exact release surface by
+# full-corpus suite id. Set equality is enforced against discovery: no
+# missing, no unregistered, no renamed alias.
+#
+# Root compatibility entrypoints `scripts/e2e/mcp_contract.sh`,
+# `scripts/e2e/mcp_security.sh`, and `scripts/e2e/mcp_cancel_retry.sh` forward
+# directly to these three required suites so both root-path callers and
+# `run_all.sh --profile mcp` execute the exact same live implementation.
+#
+# columns, tab-separated:
+#   suite_id           the id run_all derives from the script path
+#   owning_bead        the capability bead that owns the suite
+#   gate               the gate/profile this entry belongs to
+#   script_path        repository-relative path
+#   targets            supported target classes, or "any"
+#   classification     required | optional
+#   proof_class        what a pass establishes, in claim-lattice terms
+#   expected_terminal  the terminal status a pass must carry
+#
+suites-mcp-mcp_cancel_retry	frankengit-fg096c-mcp-evidence-w2xl	g5	scripts/e2e/suites/mcp/mcp_cancel_retry.sh	linux	required	fault	pass
+suites-mcp-mcp_contract	frankengit-fg096c-mcp-evidence-w2xl	g5	scripts/e2e/suites/mcp/mcp_contract.sh	linux	required	mechanism	pass
+suites-mcp-mcp_security	frankengit-fg096c-mcp-evidence-w2xl	g5	scripts/e2e/suites/mcp/mcp_security.sh	linux	required	security	pass
+suites-mcp-mcp_stdio_live_client	frankengit-root-doctrine-x2mv.4.17	g5	scripts/e2e/suites/mcp/mcp_stdio_live_client.sh	linux	optional	mechanism	pass
+suites-mcp-reviewed_merge_lifecycle	frankengit-fg096b-mcp-server-kr90	g5	scripts/e2e/suites/mcp/reviewed_merge_lifecycle.sh	linux	optional	mechanism	pass
+suites-mcp-reviewed_merge_scale	frankengit-fg096b-mcp-server-kr90	g5	scripts/e2e/suites/mcp/reviewed_merge_scale.sh	linux	optional	mechanism	pass
