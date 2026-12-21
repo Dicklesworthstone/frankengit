@@ -52,13 +52,14 @@ import argparse
 import hashlib
 import json
 import os
-import resource
 import signal
 import subprocess
 import tempfile
 import time
 import zlib
 from pathlib import Path
+
+from many_ref_admission import run_command_measured
 
 TENANT = "11" * 16
 REPOSITORY = "22" * 16
@@ -75,22 +76,21 @@ def run_fg(
     args: list[str],
     expected_code: int | tuple[int, ...],
     label: str,
-) -> tuple[subprocess.CompletedProcess, int]:
-    t0 = time.monotonic_ns()
+) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         [fg_bin, *args],
         capture_output=True,
         text=True,
         check=False,
+        timeout=300,
     )
-    elapsed_ms = (time.monotonic_ns() - t0) // 1_000_000
     allowed = (expected_code,) if isinstance(expected_code, int) else expected_code
     if proc.returncode not in allowed:
         raise RuntimeError(
             f"{label}: expected exit {allowed}, got {proc.returncode}\n"
             f"stdout:\n{proc.stdout[-4000:]}\nstderr:\n{proc.stderr[-4000:]}"
         )
-    return proc, elapsed_ms
+    return proc
 
 
 def write_loose_object(git_dir: Path, alg: str, kind: str, payload: bytes) -> bytes:
@@ -132,7 +132,8 @@ def build_commit(
     return write_loose_object(git_dir, alg, "commit", payload)
 
 
-def make_jsonl_blob(family: int, seed_tag: str, lines: int, prefix_note: str = "", suffix_note: str = "") -> bytes:
+def make_ledger(family: int, seed_tag: str, lines: int, corpus: str,
+                prefix_note: str = "", suffix_note: str = "") -> bytes:
     chunks: list[bytes] = []
     if prefix_note:
         chunks.append((json.dumps({"event": "branch_header", "note": prefix_note}) + "\n").encode("utf-8"))
@@ -140,14 +141,17 @@ def make_jsonl_blob(family: int, seed_tag: str, lines: int, prefix_note: str = "
         # High-entropy deterministic payload per line so zlib alone cannot compress away
         # cross-branch duplication, while exact OFS_DELTA copies crush it by >95%!
         h = hashlib.sha256(f"fam-{family}-{seed_tag}-row-{i}".encode("ascii")).hexdigest()
-        row = f'{{"fam":{family},"seq":{i:05d},"hash":"{h}","payload":"{h[::-1]}"}}\n'
+        # Preserve the historical byte stream as a separate control. Leading
+        # zeros are illegal in JSON numbers and changing them alters Git IDs.
+        seq = f"{i:05d}" if corpus == "legacy" else f"{i:5d}"
+        row = f'{{"fam":{family},"seq":{seq},"hash":"{h}","payload":"{h[::-1]}"}}\n'
         chunks.append(row.encode("utf-8"))
     if suffix_note:
         chunks.append((json.dumps({"event": "branch_tail", "note": suffix_note}) + "\n").encode("utf-8"))
     return b"".join(chunks)
 
 
-def build_multibranch_jsonl_repo(git_dir: Path, alg: str, seed: int) -> dict:
+def build_multibranch_jsonl_repo(git_dir: Path, alg: str, seed: int, corpus: str) -> dict:
     """Builds a multi-branch JSONL-heavy repo where 8 distinct 128 KiB JSONL ledgers
     have cross-branch shifted variants separated by 44 unrelated filler blobs (>32
     entry linear delta_window), simulating real multi-branch agent-fork histories."""
@@ -161,11 +165,12 @@ def build_multibranch_jsonl_repo(git_dir: Path, alg: str, seed: int) -> dict:
     (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
 
     # 1) Base commit on main with 8 large JSONL ledgers (~110 KiB each, incompressible per-row hashes)
-    base_blobs: dict[int, bytes] = {}
     base_entries: list[tuple[str, bytes]] = []
     for fam in range(8):
-        body = make_jsonl_blob(fam, f"{alg}-{seed}", lines=650)
-        base_blobs[fam] = body
+        body = make_ledger(fam, f"{alg}-{seed}", lines=650, corpus=corpus)
+        if corpus == "jsonl":
+            for expected, row in enumerate(body.splitlines()):
+                require(json.loads(row)["seq"] == expected, "invalid ledger sequence")
         oid = write_loose_object(git_dir, alg, "blob", body)
         base_entries.append((f"ledger_{fam:02d}.jsonl", oid))
     t_main = build_tree(git_dir, alg, base_entries)
@@ -190,10 +195,11 @@ def build_multibranch_jsonl_repo(git_dir: Path, alg: str, seed: int) -> dict:
     for b_idx, b_name in enumerate(["fork-alpha", "fork-beta", "fork-gamma"]):
         b_entries = list(noise_entries)
         for fam in range(8):
-            edited = make_jsonl_blob(
+            edited = make_ledger(
                 fam,
                 f"{alg}-{seed}",
                 lines=650,
+                corpus=corpus,
                 prefix_note=f"{b_name}-prepend-{fam}-{b_idx}",
                 suffix_note=f"{b_name}-append-{fam}-{b_idx}",
             )
@@ -238,25 +244,32 @@ def run_git(git_bin: str, args: list[str], label: str) -> subprocess.CompletedPr
     return proc
 
 
-def verify_pack_with_pinned_git(git_bin: str, root: Path, alg: str, pack_path: Path, tag: str) -> None:
+def verify_pack_with_pinned_git(
+    git_bin: str, root: Path, alg: str, pack_path: Path, tag: str, branches: dict[str, str]
+) -> None:
     repo_dir = root / f"verify-{tag}"
     init_args = ["init", "--bare", str(repo_dir)]
     if alg == "sha256":
         init_args = ["init", "--bare", "--object-format=sha256", str(repo_dir)]
     run_git(git_bin, init_args, f"git init bare ({tag})")
-    pack_dst = repo_dir / "objects" / "pack" / f"pack-{tag}.pack"
+    data = pack_path.read_bytes()
+    trailer = data[-hashlib.new(alg).digest_size:].hex()
+    pack_dst = repo_dir / "objects" / "pack" / f"pack-{trailer}.pack"
     pack_dst.parent.mkdir(parents=True, exist_ok=True)
-    pack_dst.write_bytes(pack_path.read_bytes())
+    pack_dst.write_bytes(data)
     run_git(git_bin, ["-C", str(repo_dir), "index-pack", "--strict", str(pack_dst)], f"git index-pack --strict ({tag})")
-    run_git(git_bin, ["-C", str(repo_dir), "fsck", "--strict", "--full"], f"git fsck --strict --full ({tag})")
+    # fsck in a bare repo with no refs cannot establish which history was
+    # exported. Require the closure of every independently computed source tip.
+    run_git(git_bin, ["-C", str(repo_dir), "fsck", "--strict", "--full", *branches.values()],
+            f"git fsck --strict --full ({tag})")
 
 
-def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
+def run_format(fg_bin: str, git_bin: str, alg: str, seed: int, corpus: str) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"fg-szl7-{alg}-") as td:
         root = Path(td)
         git_src = root / "src.git"
         storage = root / "primary"
-        meta = build_multibranch_jsonl_repo(git_src, alg, seed)
+        meta = build_multibranch_jsonl_repo(git_src, alg, seed, corpus)
 
         run_fg(fg_bin, ["init", str(storage), TENANT, REPOSITORY, alg], 0, "fg init")
         run_fg(
@@ -268,7 +281,7 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
 
         # 1) Explicit adversarial refusal controls: unknown --delta-base-mode fails closed!
         bad_pack = root / "should-not-exist.pack"
-        run_fg(
+        refused_export = run_fg(
             fg_bin,
             [
                 "export",
@@ -276,6 +289,8 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
                 TENANT,
                 REPOSITORY,
                 str(bad_pack),
+                "--pack-compression",
+                "adaptive",
                 "--delta-base-mode",
                 "invalid-topology",
             ],
@@ -284,20 +299,28 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
         )
         require(not bad_pack.exists(), "refused fg export must not create pack file")
 
-        run_fg(
+        # The positive and negative invocations differ only in the mode.
+        # Missing operator flags also return 2, before mode parsing.
+        stop_file = root / "http.stop"
+        token_value = hashlib.sha256(f"szl7-http-token-{alg}-{seed}".encode("ascii")).hexdigest()
+        token_file = root / "http.token"
+        token_file.write_text(token_value + "\n", encoding="utf-8")
+        os.chmod(token_file, 0o600)
+        serve_args = [
+            "serve-http", str(storage), TENANT, REPOSITORY, "127.0.0.1:0",
+            "--trusted-local", "--token-file", str(token_file), "--principal", ACTOR,
+            "--continuous", "--stop-file", str(stop_file),
+            "--pack-compression", "adaptive", "--delta-base-mode",
+        ]
+        refused_http = run_fg(
             fg_bin,
-            [
-                "serve-http",
-                str(storage),
-                TENANT,
-                REPOSITORY,
-                "127.0.0.1:0",
-                "--delta-base-mode",
-                "invalid-topology",
-            ],
+            [*serve_args, "invalid-topology"],
             2,
             "unknown --delta-base-mode on fg serve-http fails closed",
         )
+        for refusal in (refused_export, refused_http):
+            require("invalid --delta-base-mode" in refusal.stderr and "invalid-topology" in refusal.stderr,
+                    f"wrong refusal for {refusal.args[1]}: {refusal.stderr[-1000:]}")
 
         # 2) Interleaved A/A + A/B benchmark on real `fg export`!
         #    Order: linear_1, arb_1, linear_2, arb_2 (adaptive compression held constant!)
@@ -307,33 +330,30 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
             ("arb_1", "arborescence"),
             ("linear_2", "linear"),
             ("arb_2", "arborescence"),
+            ("default", None),
         ]:
             out_pack = root / f"{label}.pack"
-            _, ms = run_fg(
-                fg_bin,
-                [
-                    "export",
-                    str(storage),
-                    TENANT,
-                    REPOSITORY,
-                    str(out_pack),
-                    "--pack-compression",
-                    "adaptive",
-                    "--delta-base-mode",
-                    mode,
-                ],
-                0,
-                f"fg export ({label})",
-            )
+            args = [fg_bin, "export", str(storage), TENANT, REPOSITORY, str(out_pack),
+                    "--pack-compression", "adaptive"]
+            if mode is not None:
+                args.extend(["--delta-base-mode", mode])
+            proc, seconds, metrics = run_command_measured(args, root, label, timeout=300)
+            require(proc.returncode == 0,
+                    f"export {label} exited {proc.returncode}: {proc.stderr[-4000:]!r}")
+            require(metrics.max_rss_kib and metrics.max_rss_kib > 0, f"missing export RSS for {label}")
             data = out_pack.read_bytes()
             samples[label] = {
                 "path": out_pack,
                 "bytes": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
-                "duration_ms": ms,
+                "duration_ms": int(seconds * 1000),
+                "peak_rss_kib": metrics.max_rss_kib,
+                "cpu_seconds": metrics.cpu_seconds,
             }
 
         # A/A bit-exact determinism & rollback identity!
+        require(samples["default"]["sha256"] == samples["linear_1"]["sha256"],
+                "default export differed from explicit linear rollback")
         require(
             samples["linear_1"]["sha256"] == samples["linear_2"]["sha256"],
             f"linear A/A control diverged: {samples['linear_1']} vs {samples['linear_2']}",
@@ -346,46 +366,17 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
         linear_bytes = samples["linear_1"]["bytes"]
         arb_bytes = samples["arb_1"]["bytes"]
         savings_permille = ((linear_bytes - arb_bytes) * 1000) // linear_bytes
-        require(
-            arb_bytes <= linear_bytes and savings_permille >= 100,
-            f"expected >=10% (>=100 permille) pack byte reduction on multi-branch JSONL corpus: "
-            f"linear={linear_bytes}B, arb={arb_bytes}B, savings={savings_permille} permille",
-        )
 
         # 3) Verify BOTH linear rollback and arborescence packs directly with pinned git-2.54.0!
-        verify_pack_with_pinned_git(git_bin, root, alg, samples["linear_1"]["path"], "linear")
-        verify_pack_with_pinned_git(git_bin, root, alg, samples["arb_1"]["path"], "arborescence")
+        verify_pack_with_pinned_git(git_bin, root, alg, samples["linear_1"]["path"], "linear", meta["branches"])
+        verify_pack_with_pinned_git(git_bin, root, alg, samples["arb_1"]["path"], "arborescence", meta["branches"])
 
         # 4) Live `fg serve-http --delta-base-mode arborescence` + pinned git-2.54.0 HTTP clone!
-        stop_file = root / "http.stop"
-        token_value = hashlib.sha256(f"szl7-http-token-{alg}-{seed}".encode("ascii")).hexdigest()
-        token_file = root / "http.token"
-        token_file.write_text(token_value + "\n", encoding="utf-8")
-        os.chmod(token_file, 0o600)
         srv_out = root / "http.stdout"
         srv_err = root / "http.stderr"
         with srv_out.open("w", encoding="utf-8") as out_fh, srv_err.open("w", encoding="utf-8") as err_fh:
             srv = subprocess.Popen(
-                [
-                    fg_bin,
-                    "serve-http",
-                    str(storage),
-                    TENANT,
-                    REPOSITORY,
-                    "127.0.0.1:0",
-                    "--trusted-local",
-                    "--token-file",
-                    str(token_file),
-                    "--principal",
-                    ACTOR,
-                    "--continuous",
-                    "--stop-file",
-                    str(stop_file),
-                    "--pack-compression",
-                    "adaptive",
-                    "--delta-base-mode",
-                    "arborescence",
-                ],
+                [fg_bin, *serve_args, "arborescence"],
                 stdout=out_fh,
                 stderr=err_fh,
                 text=True,
@@ -425,6 +416,7 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
                     text=True,
                     env=clone_env,
                     check=False,
+                    timeout=300,
                 )
                 require(
                     clone_proc.returncode == 0,
@@ -441,6 +433,10 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
                     f"pinned git HTTP clone fsck --strict failed ({fsck_proc.returncode}): {fsck_proc.stderr}",
                 )
                 cloned_ledger = (http_clone_dir / "ledger_00.jsonl").read_bytes()
+                for branch, expected in meta["branches"].items():
+                    tip = run_git(git_bin, ["-C", str(http_clone_dir), "rev-parse", f"refs/remotes/origin/{branch}"],
+                                  f"clone tip {branch}")
+                    require(tip.stdout.strip() == expected, f"wrong HTTP clone tip for {branch}")
                 cloned_sha = hashlib.sha256(cloned_ledger).hexdigest()
                 require(
                     cloned_sha == meta["expected_alpha_ledger0_sha256"],
@@ -452,11 +448,20 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
                     srv.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     srv.send_signal(signal.SIGTERM)
-                    srv.wait(timeout=5)
+                    try:
+                        srv.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        srv.kill()
+                        srv.wait()
+                    raise
+                require(srv.returncode == 0, f"serve-http shutdown exited {srv.returncode}")
 
-        child_rss_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         return {
             "object_format": alg,
+            "corpus": corpus,
+            "corpus_seed": seed,
+            "verified_branch_tips": meta["branches"],
+            "default_pack_sha256": samples["default"]["sha256"],
             "linear_pack_bytes": linear_bytes,
             "arborescence_pack_bytes": arb_bytes,
             "savings_permille": savings_permille,
@@ -466,7 +471,9 @@ def run_format(fg_bin: str, git_bin: str, alg: str, seed: int) -> dict:
             "arborescence_pack_sha256": samples["arb_1"]["sha256"],
             "linear_duration_ms": [samples["linear_1"]["duration_ms"], samples["linear_2"]["duration_ms"]],
             "arborescence_duration_ms": [samples["arb_1"]["duration_ms"], samples["arb_2"]["duration_ms"]],
-            "child_max_rss_kb": child_rss_kb,
+            "child_max_rss_kb": max(row["peak_rss_kib"] for row in samples.values()),
+            "export_peak_rss_kib": {k: v["peak_rss_kib"] for k, v in samples.items()},
+            "export_cpu_seconds": {k: v["cpu_seconds"] for k, v in samples.items()},
             "oracle_index_pack_and_fsck_strict": True,
             "http_arborescence_clone_verified": True,
         }
@@ -479,13 +486,23 @@ def main() -> None:
     parser.add_argument("--summary", required=True)
     args = parser.parse_args()
 
-    results = [
-        run_format(args.fg_bin, args.git_bin, "sha1", 1),
-        run_format(args.fg_bin, args.git_bin, "sha256", 2),
-    ]
+    # Retain observations and check correctness across both formats even
+    # when one of the measured packs misses the size threshold.
+    results = []
     with open(args.summary, "w", encoding="utf-8") as fh:
-        for row in results:
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
+        for corpus in ("jsonl", "legacy"):
+            for alg, seed in (("sha1", 1), ("sha256", 2)):
+                row = run_format(args.fg_bin, args.git_bin, alg, seed, corpus)
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+                fh.flush()
+                results.append(row)
+    misses = [
+        f"{row['corpus']}/{row['object_format']} linear={row['linear_pack_bytes']}B "
+        f"arborescence={row['arborescence_pack_bytes']}B savings={row['savings_permille']} permille"
+        for row in results
+        if row["arborescence_pack_bytes"] > row["linear_pack_bytes"] or row["savings_permille"] < 100
+    ]
+    require(not misses, "expected >=10% pack byte reduction for every corpus and format: " + ", ".join(misses))
     print(json.dumps({"ok": True, "formats": results}, sort_keys=True))
 
 
@@ -494,7 +511,7 @@ if __name__ == "__main__":
 PYEOF
 
 fge_phase action
-fge_capture driver_run env PYTHONPATH="${REPOSITORY_ROOT}/scripts/e2e:${PYTHONPATH:-}" \
+fge_capture driver_run env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPOSITORY_ROOT}/scripts/e2e/helpers:${REPOSITORY_ROOT}/scripts/e2e:${PYTHONPATH:-}" \
   python3 "${driver}" --fg-bin "${FG_BIN}" --git-bin "${GIT_ORACLE_BIN}" --summary "${summary}" || true
 DRIVER_RC=$FGE_LAST_EXIT
 if [[ "$DRIVER_RC" -ne 0 && -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
@@ -504,4 +521,6 @@ fge_assert_eq 'FG-SZL7-E2E-002' 0 "${DRIVER_RC}" \
   'Interleaved A/A & A/B arborescence vs linear pack benchmark + HTTP clone + pinned git-2.54.0 fsck across SHA-1 & SHA-256'
 
 fge_phase teardown
-fge_note summary "Verified depth-bounded Chu-Liu/Edmonds delta-base arborescence (--delta-base-mode arborescence vs linear rollback) on multi-branch JSONL-heavy corpora across SHA-1 & SHA-256 with >=10% pack reduction, A/A bit-exact determinism, live fg serve-http clone, unknown-mode refusal, and pinned git-2.54.0 index-pack --strict + fsck --strict --full."
+if [[ "$DRIVER_RC" -eq 0 ]]; then
+  fge_note summary "Both object formats met the synthetic JSONL pack reduction threshold. Checked repeated exports, default and linear equivalence, HTTP clone tips, unknown-mode diagnostics and strict pinned Git checks. Peak RSS is measured per export."
+fi
