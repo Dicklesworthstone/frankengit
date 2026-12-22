@@ -467,9 +467,6 @@ class Campaign:
             self.facts[f"{fmt}_fanout_restart_budget"] = True
             assert command("outbox-after", ["outbox"]) == before, "canonical state changed"
             self.facts[f"{fmt}_canonical_unsettled"] = True
-            (self.root / f"{fmt}-receiver.json").write_text(json.dumps([
-                {**record, "body": record["body"].decode("utf-8")}
-                for record in receiver.records], indent=2) + "\n", encoding="utf-8")
             self.exercise_canonical(fmt, legacy_storage=storage, legacy_outbox=before)
 
     def exercise_canonical(self, fmt, legacy_storage, legacy_outbox):
