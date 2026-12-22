@@ -18,6 +18,7 @@ use fgit_runtime::BudgetClass;
 use fgit_types::{AsciiSlug, RefusalCode};
 use fsqlite_types::cx::Cx;
 
+use crate::webhook::{ProjectionCompactionRefusal, WebhookStore};
 use crate::{
     LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode,
     PackContextCheckpoint, checkpoint_pack_context,
@@ -421,6 +422,26 @@ impl OneNode {
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
         self.receive_publication_admitted()?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        self.compact_terminal_entries_in(request, &context, limits, max_entries, crash_boundary)
+            .await
+    }
+
+    async fn compact_terminal_entries_in(
+        &self,
+        request: &NodeRequestContext,
+        context: &AdmissionContext,
+        limits: AdmissionLimits,
+        max_entries: usize,
+        crash_boundary: CompactionCrashBoundary,
+    ) -> Result<Option<CompactionReport>, NodeReceiveTransportRefusal> {
         let checkpoint = || match checkpoint_pack_context(request.authority()) {
             PackContextCheckpoint::Live => Ok(()),
             PackContextCheckpoint::Stopped {
@@ -435,21 +456,13 @@ impl OneNode {
                 fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
             ))
         })?;
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
-        };
         let projection = self
-            .durable_admission_projection(&context)
+            .durable_admission_projection(context)
             .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
         let report = Box::pin(compact_settled_outbox_async(
             &self.authority,
             request.authority(),
-            &context,
+            context,
             &projection,
             limits,
             max_entries,
@@ -478,6 +491,38 @@ impl OneNode {
         max_entries: usize,
         crash_boundary: CompactionCrashBoundary,
     ) -> Result<Option<CompactionReport>, NodeReceiveTransportRefusal> {
+        self.settle_and_compact_projection_outbox_checked_in(
+            request,
+            session,
+            limits,
+            max_entries,
+            crash_boundary,
+        )
+        .await
+        .map_err(|error| {
+            let code = match error {
+                ProjectionCompactionRefusal::Node(error) => return error,
+                ProjectionCompactionRefusal::RegistryUnavailable => RefusalCode::EvidenceInvalid,
+                ProjectionCompactionRefusal::Outstanding { .. } => {
+                    RefusalCode::ObligationsOutstanding
+                }
+            };
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+            ))
+        })
+    }
+
+    /// As above, with a bounded diagnostic for trusted-local operators.
+    /// A projection receipt cannot stand in for webhook delivery.
+    pub async fn settle_and_compact_projection_outbox_checked_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        limits: AdmissionLimits,
+        max_entries: usize,
+        crash_boundary: CompactionCrashBoundary,
+    ) -> Result<Option<CompactionReport>, ProjectionCompactionRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
@@ -497,6 +542,56 @@ impl OneNode {
                 fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
             ))
         })?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let root = self.storage_root().join("webhooks");
+        let (_registration_guard, active) = WebhookStore::fence_projection_compaction(&root)
+            .map_err(|_| ProjectionCompactionRefusal::RegistryUnavailable)?;
+        if let Some(webhook_id) = active {
+            // Count retained projection entries only for diagnostics. A
+            // concurrent publish could add one even after an empty snapshot,
+            // so this branch must NEVER grant projection settlement.
+            let snapshot = self
+                .read_forge_outbox_snapshot_in(request, fgit_codec::MAX_OUTBOX_STATE_ENTRIES, None)
+                .await
+                .map_err(|error| {
+                    use selection::ForgeDeliveryReadRefusal as R;
+                    let code = match error {
+                        R::Cancelled => RefusalCode::CancellationInProgress,
+                        R::BudgetExceeded => RefusalCode::ResourceBudgetExceeded,
+                        R::Admission(e) => return NodeReceiveTransportRefusal::Admission(e),
+                        R::Cell(e) => return NodeReceiveTransportRefusal::CellState(e),
+                        _ => RefusalCode::EvidenceInvalid,
+                    };
+                    NodeReceiveTransportRefusal::Admission(Box::new(
+                        fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+                    ))
+                })?;
+            let retained = snapshot
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.effect_class().as_str() == "forge-event"
+                        && entry.destination().as_str() == "forge-projection"
+                })
+                .count();
+            if retained > 0 {
+                return Err(ProjectionCompactionRefusal::Outstanding {
+                    webhook_id,
+                    retained,
+                });
+            }
+            return self
+                .compact_terminal_entries_in(request, &context, limits, max_entries, crash_boundary)
+                .await
+                .map_err(Into::into);
+        }
         let sync = self
             .sync_forge_read_model_in(request)
             .await
@@ -526,14 +621,6 @@ impl OneNode {
             sync.watermark.authority_generation.get(),
             sync.reconciliation_sha256
         );
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
-        };
         let projection = self
             .durable_admission_projection(&context)
             .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;

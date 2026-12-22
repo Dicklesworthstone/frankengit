@@ -43,6 +43,46 @@ GitHub webhook JSON schema. Output is capped at 64 MiB. Repository shutdown
 must complete before any successful result is emitted. Both commands are
 read-only; neither sends a webhook nor acknowledges an obligation.
 
+## Reclaim outbox space without dropping a webhook
+
+The active outbox is [bounded by the codec](../crates/fgit-codec/src/canonical_state.rs).
+If publication reaches that limit, inspect the retained entries and the
+intended readers before reclaiming space.
+
+```sh
+fg webhook outbox ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
+fg webhook list ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
+fg webhook compact ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+  --principal PRINCIPAL_ID --max-entries 1024
+```
+
+Plain `compact` moves entries with canonical terminal receipts into immutable
+history. It keeps unfinished work. A successful reply with
+`no_eligible_settled_entries` frees no slots. A canonical dispatcher can
+also retire a completed delivery in the same publication that records its
+receipt. In that case the slot is already free.
+
+Use `--settle-projection` only when the built-in projection is the sole
+remaining reader of those forge events. Reading an event into the projection
+does not establish that a webhook received it. While a local webhook is
+active, this command refuses projection settlement for retained
+`forge-event` entries addressed to `forge-projection`. The diagnostic names
+the lowest active registration ID and gives the total number of retained
+entries of that class. This is a conservative hold across filters and
+registration dates. The count includes entries a legacy sweep may already
+have sent. It is **not** a per-webhook backlog. An unreadable or busy
+registration store also blocks projection settlement.
+
+For new deliveries, choose the complete intended route set **before the
+first send** and use [canonical dispatch or fanout](WEBHOOK_DISPATCHER.md#canonical-dispatch-with-an-explicit-route-intent).
+If a canonical sweep pauses with an outstanding route, resume with the same
+principal and route set. Check the retired receipt after the last route
+finishes. An existing legacy journal cannot be converted into a canonical
+acknowledgement. Keep that history and the retained outbox intact. There
+is no automatic migration or forced discard in this command. The local
+registration check does not establish completion for other readers such
+as notification or event-feed consumers.
+
 ## Recover a retired delivery receipt
 
 ```

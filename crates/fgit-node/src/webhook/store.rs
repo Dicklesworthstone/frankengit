@@ -530,6 +530,23 @@ pub struct WebhookStore {
 }
 
 impl WebhookStore {
+    /// Serialize projection settlement with local registration and rotation.
+    /// Reload under the writer lock, never from a possibly stale open handle.
+    /// The caller keeps the returned guard through the authority decision.
+    pub(crate) fn fence_projection_compaction(
+        root_dir: &Path,
+    ) -> Result<(impl Drop, Option<u64>), String> {
+        ensure_directory(root_dir)?;
+        let path = root_dir.join("registrations.json");
+        let writer = lock_writer(&path)?;
+        let active = load_registrations(&path)?
+            .into_iter()
+            .filter(|registration| registration.active)
+            .map(|registration| registration.id.0)
+            .min();
+        Ok((writer, active))
+    }
+
     pub fn open(root_dir: PathBuf) -> Result<Self, String> {
         ensure_directory(&root_dir)?;
         let dead_letters =
@@ -797,6 +814,33 @@ mod tests {
         assert!(queue.try_push(letter()).is_err());
         queue.push(letter());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+    }
+
+    #[test]
+    fn projection_fence_reloads_registrations_and_excludes_concurrent_writers() {
+        let dir = Directory::new();
+        let store = WebhookStore::open(dir.0.clone()).unwrap();
+        let (guard, active) = WebhookStore::fence_projection_compaction(&dir.0).unwrap();
+        assert_eq!(active, None);
+        assert!(store.register(registration(4)).is_err());
+        drop(guard);
+        let other = WebhookStore::open(dir.0.clone()).unwrap();
+        other.register(registration(4)).unwrap();
+        other.register(registration(2)).unwrap();
+        assert!(store.list().is_empty());
+        let (guard, active) = WebhookStore::fence_projection_compaction(&dir.0).unwrap();
+        assert_eq!(active, Some(2));
+        drop(guard);
+        for id in [2, 4] {
+            let mut disabled = registration(id);
+            disabled.active = false;
+            other.register(disabled).unwrap();
+        }
+        let (guard, active) = WebhookStore::fence_projection_compaction(&dir.0).unwrap();
+        assert_eq!(active, None);
+        drop(guard);
+        std::fs::write(dir.0.join("registrations.json"), "broken").unwrap();
+        assert!(WebhookStore::fence_projection_compaction(&dir.0).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ fge_init fg046-webhook-delivery
 fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-fg046-webhooks-qs6
-fge_context related_beads 'frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
+fge_context related_beads 'frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55 frankengit-webhook-compact-drops-undelivered-n0x85'
 fge_context evidence_class native_cli_loopback_http
 fge_context non_claim 'No outbound HTTPS/TLS, receiver-side exactly-once delivery, Rust unit-test result, automatic backoff timing or power-loss proof.'
 fge_phase setup
@@ -54,6 +54,12 @@ for format in sha1 sha256; do
         printf -v assertion 'FG-046-NATIVE-%03d' "$index"
         fge_assert_eq "$assertion" true "$(fact "${format}_${axis}")" "$format $axis through real fg"
         index=$((index + 1))
+    done
+done
+for format in sha1 sha256; do
+    for count in 1 3; do
+        fge_assert_eq "FG-046-COMPACT-$format-$count" true "$(fact "${format}_compact_preserves_$count")" \
+            "$format projection compaction preserves all $count legacy deliveries across restarts"
     done
 done
 if [ -f "$summary" ]; then fge_artifact "$summary" native-webhook-summary; fi

@@ -31,6 +31,41 @@ mod persistence;
 mod store;
 pub use store::{DeadLetterQueue, WebhookStore};
 
+/// Trusted-local projection compaction diagnostics. No event, destination,
+/// delivery ID or endpoint secret is disclosed by the registration fence.
+#[derive(Debug)]
+pub enum ProjectionCompactionRefusal {
+    Node(crate::NodeReceiveTransportRefusal),
+    RegistryUnavailable,
+    Outstanding { webhook_id: u64, retained: usize },
+}
+
+impl From<crate::NodeReceiveTransportRefusal> for ProjectionCompactionRefusal {
+    fn from(error: crate::NodeReceiveTransportRefusal) -> Self {
+        Self::Node(error)
+    }
+}
+
+impl std::fmt::Display for ProjectionCompactionRefusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Node(error) => std::fmt::Display::fmt(error, out),
+            Self::RegistryUnavailable => out.write_str(
+                "cannot lock and verify webhook registrations for projection settlement",
+            ),
+            Self::Outstanding {
+                webhook_id,
+                retained,
+            } => write!(
+                out,
+                "ObligationsOutstanding: active webhook {webhook_id} prevents projection settlement (retained={retained} forge entries). Legacy observations cannot settle delivery. See fg webhook dispatch --help for canonical fanout."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProjectionCompactionRefusal {}
+
 /// Bind a non-secret HTTP route scope to the network policy for its entire
 /// canonical delivery. Local registration and journal identities stay stable.
 #[must_use]

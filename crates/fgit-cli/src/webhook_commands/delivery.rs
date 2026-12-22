@@ -278,7 +278,7 @@ fn compact(options: &Options) -> Result<String, String> {
         let session = fgit_node::LoopbackReceiveSession::authenticated(principal, idempotency);
         let report = if options.settle_projection {
             node.runtime()
-                .block_on(node.settle_and_compact_projection_outbox_in(
+                .block_on(node.settle_and_compact_projection_outbox_checked_in(
                     &request,
                     &session,
                     fgit_admission::AdmissionLimits::default(),

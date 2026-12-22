@@ -48,6 +48,12 @@ usage: fg webhook dispatch --help
 usage: fg webhook dispatch-migrate --help
 usage: fg webhook dispatch-status --help
 
+Compact moves terminal entries with canonical receipts into history.
+--settle-projection also reconciles forge entries when no local webhook is active.
+An active webhook keeps retained forge entries. Legacy dispatch cannot release
+them. Use dispatch fanout --canonical-principal with the complete intended route
+set before any legacy sends. See docs/WEBHOOK_OPERATOR_DELIVERY.md.
+
 Legacy manual deliver/replay can duplicate an effect and never settle its canonical
 obligation. Replay contacts the receiver; diagnostic dead letters are retained.
 Exit 0: acceptance observed; 1: transient failure; 2: refusal; 3: outcome unknown.

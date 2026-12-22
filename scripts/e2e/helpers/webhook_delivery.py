@@ -105,8 +105,10 @@ class Campaign:
         (self.root / f"{stem}.out").write_bytes(result.stdout)
         (self.root / f"{stem}.err").write_bytes(result.stderr)
         self.last_stderr = result.stderr.decode("utf-8", errors="replace")
+        redacted = [arg if i == 0 or argv[i - 1] not in ("--secret", "--new-secret", "--body", "--title")
+                    else "[redacted]" for i, arg in enumerate(argv)]
         with (self.root / "commands.jsonl").open("a", encoding="utf-8") as journal:
-            journal.write(json.dumps({"step": stem, "argv": argv,
+            journal.write(json.dumps({"step": stem, "argv": redacted,
                                       "exit_code": result.returncode}) + "\n")
         if result.stderr:
             sys.stderr.buffer.write(result.stderr)
@@ -120,6 +122,61 @@ class Campaign:
     def run(self, label, args, expected=0):
         _, stdout = self.run_status(label, args, (expected,))
         return stdout
+
+    def exercise_compaction(self, fmt, count):
+        """Run compact before first dispatch or between successful sweeps."""
+        label = f"{fmt}-compact-{count}"
+        storage = self.root / label
+        scope = [storage, TENANT, REPOSITORY, "--trusted-local"]
+        fmt_args = ["--object-format", fmt]
+        compact = ["webhook", "compact", *scope, "--principal", PRINCIPAL, *fmt_args]
+        self.run(label + "-init", ["init", storage, TENANT, REPOSITORY, fmt])
+
+        def snapshot():
+            return json.loads(self.run(label + "-outbox", ["webhook", "outbox", *scope, *fmt_args]))
+
+        # An identical store with no registration can still reclaim capacity.
+        if count == 1:
+            self.run(label + "-projection", ["issue", "open", *scope[:3], "99", "--trusted-local",
+                     "--principal", PRINCIPAL, "--idempotency-key", f"{label}-projection",
+                     "--expected-version", "0", "--title", "Projection only", "--body", "Control", *fmt_args])
+            projected = json.loads(self.run(label + "-unregistered", [*compact, "--settle-projection"]))
+            assert projected["compacted_entries"] == 1 and not snapshot()["entries"]
+
+        with contextlib.closing(Receiver()) as receiver:
+            self.run(label + "-register", ["webhook", "register", *scope, "--id", "74",
+                     "--url", receiver.url, "--secret", SECRET.hex(), "--permissive-for-tests"])
+            expected = []
+            for number in range(1, count + 1):
+                self.run(label + "-issue", ["issue", "open", *scope[:3], number, "--trusted-local",
+                         "--principal", PRINCIPAL, "--idempotency-key", f"{label}-{number}",
+                         "--expected-version", "0", "--title", "Webhook compaction probe",
+                         "--body", "Private fixture text", *fmt_args])
+                before = snapshot()
+                entry, = [e for e in before["entries"] if e["delivery_id"] not in expected]
+                expected.append(entry["delivery_id"])
+                if number == (1 if count == 1 else 2):
+                    plain = json.loads(self.run(label + "-plain", compact))
+                    assert plain["compacted"] is False and snapshot() == before
+                    code, output = self.run_status(label + "-settle", [*compact, "--settle-projection"], (0, 2))
+                    refusal = self.last_stderr
+                    unchanged = snapshot() == before
+                self.run(label + "-dispatch", ["webhook", "dispatch", *scope, "--id", "74",
+                         "--destination", entry["destination"], "--at-least-once",
+                         "--permissive-for-tests", *fmt_args])
+            delivered = []
+            for request in receiver.records:
+                headers = {k.lower(): v for k, v in request["headers"].items()}
+                signature = hmac.new(SECRET, request["body"], hashlib.sha256).hexdigest()
+                assert hmac.compare_digest(headers["x-frankengit-signature-256"], "sha256=" + signature)
+                assert headers["x-frankengit-attempt"] == "1"
+                delivered.append(headers["x-frankengit-delivery"])
+            assert delivered == expected, (label, len(delivered), "received of", count)
+            assert code == 2 and not output and unchanged
+            assert "webhook 74" in refusal and f"retained={1 if count == 1 else 2}" in refusal
+            assert not any(key in refusal for key in expected)
+            assert SECRET.hex() not in refusal and "Private fixture text" not in refusal
+        self.facts[f"{fmt}_compact_preserves_{count}"] = True
 
     def exercise(self, fmt):
         storage = self.root / f"node-{fmt}"
@@ -456,7 +513,13 @@ class Campaign:
             assert part_lines[1]["type"] == "webhook_dispatch_canonical_sweep"
             assert part_lines[1]["attempts"] == 1 and part_lines[1]["accepted_routes"] == 1
             assert part_lines[1]["pending_routes"] == 1
-            assert len(command("outbox-4-part", ["outbox"])["entries"]) == 1
+            partial = command("outbox-4-part", ["outbox"])
+            assert len(partial["entries"]) == 1
+            compact = ["webhook", "compact", *scope, "--principal", PRINCIPAL, "--settle-projection", *format_args]
+            self.run(f"{fmt}-canon-compact-partial", compact, 2)
+            assert "ObligationsOutstanding" in self.last_stderr
+            assert entry4["delivery_id"] not in self.last_stderr
+            assert command("outbox-4-kept", ["outbox"]) == partial
             raw_done = self.run(f"{fmt}-canon-fanout-resume", fanout_cmd, 0)
             done_lines = [json.loads(line) for line in raw_done.splitlines() if line.strip()]
             assert len(done_lines) == 2
@@ -464,6 +527,7 @@ class Campaign:
             assert done_lines[0]["canonical_settled"] is True and done_lines[0]["active_retired"] is True
             assert done_lines[1]["attempts"] == 1 and done_lines[1]["accepted_routes"] == 2
             assert command("outbox-4-done", ["outbox"])["entries"] == []
+            assert json.loads(self.run(f"{fmt}-canon-compact-done", compact))["compacted"] is False
             receiver.check(3, SECRET, inspected4, 1)
             receiver.check(4, SECRET, inspected4, 1)
             receipt4 = command("receipt-4", ["receipt"], sel4)
@@ -609,6 +673,8 @@ def main():
     try:
         for fmt in ("sha1", "sha256"):
             campaign.exercise(fmt)
+            for count in (1, 3):
+                campaign.exercise_compaction(fmt, count)
         complete = True
     finally:
         args.summary.write_text(json.dumps({"complete": complete, "facts": campaign.facts,
