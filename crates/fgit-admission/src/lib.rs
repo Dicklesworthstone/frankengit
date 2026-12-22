@@ -74,6 +74,7 @@ pub mod microbatch;
 mod owned_ref_state_tests;
 pub mod policy_bridge;
 mod projection_failure;
+mod ref_staging;
 pub mod witness_cas;
 pub mod workflow_fusion;
 
@@ -1399,8 +1400,8 @@ pub struct CommitMaterialization {
 /// in this crate while allowing an asynchronous owner of durable storage to
 /// await those staging writes without rebuilding the semantic request or fold.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedCanonicalCommit {
-    next_ref_state: CanonicalRefState,
+pub struct PreparedCanonicalCommit<'state> {
+    next_ref_state: ref_staging::PreparedRefState<'state>,
     object_closure: PreparedCanonicalClosure,
     materialization: CommitMaterialization,
 }
@@ -1462,11 +1463,11 @@ impl PartialEq for PreparedCanonicalClosure {
 
 impl Eq for PreparedCanonicalClosure {}
 
-impl PreparedCanonicalCommit {
+impl PreparedCanonicalCommit<'_> {
     /// Immutable successor ref state whose root is named by the materialization.
     #[must_use]
     pub const fn next_ref_state(&self) -> &CanonicalRefState {
-        &self.next_ref_state
+        self.next_ref_state.state()
     }
 
     /// Encode the exact successor body already bound by [`Self::ref_root`].
@@ -1476,7 +1477,7 @@ impl PreparedCanonicalCommit {
     /// returns canonical bytes only; the selected store must still accept the
     /// immutable write before the materialization can be published.
     pub fn ref_state_frame(&self) -> Result<Vec<u8>, CodecRefusal> {
-        encode_body(&self.next_ref_state)
+        encode_body(self.next_ref_state())
     }
 
     /// Immutable closure body whose root is bound by the RCR.
@@ -1547,7 +1548,7 @@ impl PreparedCanonicalCommit {
     ) {
         (
             self.materialization,
-            self.next_ref_state,
+            self.next_ref_state.into_owned(),
             self.object_closure,
         )
     }
@@ -1919,6 +1920,12 @@ impl CanonicalRefState {
         mut self,
         effects: &BTreeMap<RefName, RefEffect>,
     ) -> Result<Self, RefusalCode> {
+        self.apply_ref_effects(effects);
+        self.validate_ref_namespaces(effects)?;
+        Ok(self)
+    }
+
+    fn apply_ref_effects(&mut self, effects: &BTreeMap<RefName, RefEffect>) {
         for (name, effect) in effects {
             match effect {
                 RefEffect::Set(oid) => {
@@ -1929,6 +1936,12 @@ impl CanonicalRefState {
                 }
             }
         }
+    }
+
+    fn validate_ref_namespaces(
+        &self,
+        effects: &BTreeMap<RefName, RefEffect>,
+    ) -> Result<(), RefusalCode> {
         // Judged on the RESULTING set, so creating `a` in the transaction that
         // deletes `a/b` stays legal, as it is upstream.
         for (name, effect) in effects {
@@ -1936,7 +1949,7 @@ impl CanonicalRefState {
                 return Err(RefusalCode::RefNameConflict);
             }
         }
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -2095,6 +2108,12 @@ impl CanonicalRefDelta {
     /// Computes the domain-pinned canonical root for this ref delta.
     pub fn root(&self) -> Result<Digest, RefusalCode> {
         canonical_ref_delta_root(self)
+    }
+
+    /// Reference updates and deletions recorded by this delta.
+    #[must_use]
+    pub const fn changes(&self) -> &BTreeMap<RefName, Option<fgit_types::GitOid>> {
+        &self.changes
     }
 
     /// Applies this authenticated ref delta to `state`, enforcing the exact
@@ -2363,7 +2382,7 @@ pub fn prepare_canonical_commit(
     current: CanonicalRefState,
     root_layout: RootLayoutVersion,
     evidence: CommitEvidence,
-) -> Result<PreparedCanonicalCommit, RefusalCode> {
+) -> Result<PreparedCanonicalCommit<'static>, RefusalCode> {
     prepare_canonical_commit_reusing_closure(
         basis,
         request,
@@ -2394,7 +2413,7 @@ pub fn prepare_canonical_commit_reusing_closure(
     root_layout: RootLayoutVersion,
     evidence: CommitEvidence,
     reusable: Option<PreparedCanonicalClosure>,
-) -> Result<PreparedCanonicalCommit, RefusalCode> {
+) -> Result<PreparedCanonicalCommit<'static>, RefusalCode> {
     prepare_canonical_commit_for_layout_reusing_closure(
         basis,
         request,
@@ -2427,7 +2446,31 @@ pub fn prepare_canonical_commit_for_layout_reusing_closure(
     inherited_closure: Option<&PermittedObjectClosure>,
     evidence: CommitEvidence,
     reusable: Option<PreparedCanonicalClosure>,
-) -> Result<PreparedCanonicalCommit, RefusalCode> {
+) -> Result<PreparedCanonicalCommit<'static>, RefusalCode> {
+    prepare_canonical_commit_from_ref_state(
+        basis,
+        request,
+        fold,
+        closure,
+        ref_staging::RefStateInput::Owned(current),
+        root_layout,
+        inherited_closure,
+        evidence,
+        reusable,
+    )
+}
+
+fn prepare_canonical_commit_from_ref_state<'state>(
+    basis: &PublicationBasis,
+    request: &TransactionRequest,
+    fold: &TransactionFoldReport,
+    closure: &ValidatedClosure,
+    current: ref_staging::RefStateInput<'state>,
+    root_layout: RootLayoutVersion,
+    inherited_closure: Option<&PermittedObjectClosure>,
+    evidence: CommitEvidence,
+    reusable: Option<PreparedCanonicalClosure>,
+) -> Result<PreparedCanonicalCommit<'state>, RefusalCode> {
     let effects = fold
         .effects()
         .ok_or(RefusalCode::ConflictingSemanticEffects)?;
@@ -2435,8 +2478,8 @@ pub fn prepare_canonical_commit_for_layout_reusing_closure(
         return Err(RefusalCode::ConflictingSemanticEffects);
     }
 
-    let next_ref_state = current.into_applied(&effects.refs)?;
-    let ref_root = ref_state_root(root_layout, &next_ref_state)?;
+    let next_ref_state = current.apply(&effects.refs)?;
+    let ref_root = ref_state_root(root_layout, next_ref_state.state())?;
     let empty_inherited = PermittedObjectClosure::default();
     let effective_inherited = if root_layout.commits_authority_object_closure_merkle() {
         match inherited_closure {
@@ -3345,10 +3388,27 @@ fn prepare_publication_from_snapshot(
     snapshot: &AdmissionSnapshot,
 ) -> Result<PublicationPreparation, AdmissionError> {
     let model_request = model_request(context, &lowered.semantic, tx_id, closure)?;
-    if hides_any_target(snapshot, &lowered.semantic) {
-        return Ok(PublicationPreparation::Refuse(
-            RefusalCode::HiddenRefUnauthorized,
-        ));
+    Ok(
+        match prepare_publication_fold(context, &lowered.semantic, &model_request, snapshot) {
+            Err(code) => PublicationPreparation::Refuse(code),
+            Ok(fold) => PublicationPreparation::Commit(Box::new(PreparedCommit {
+                request: model_request,
+                fold,
+            })),
+        },
+    )
+}
+
+/// Fold an already complete request without taking its object closure away
+/// from its owner. Session batching can reuse that allocation across commands.
+fn prepare_publication_fold(
+    context: &AdmissionContext,
+    semantic: &fgit_authority::SemanticRequest,
+    model_request: &TransactionRequest,
+    snapshot: &AdmissionSnapshot,
+) -> Result<TransactionFoldReport, RefusalCode> {
+    if hides_any_target(snapshot, semantic) {
+        return Err(RefusalCode::HiddenRefUnauthorized);
     }
     // A required protection verdict must exist before publication can proceed.
     // Compilation and evaluation errors are typed refusals, never skipped checks.
@@ -3357,18 +3417,15 @@ fn prepare_publication_from_snapshot(
             target,
             context.principal_id,
             &snapshot.refs,
-            lowered.semantic.ref_commands(),
+            semantic.ref_commands(),
         )
     {
-        return Ok(PublicationPreparation::Refuse(code));
+        return Err(code);
     }
-    let fold = IntentEvaluator::new().evaluate(snapshot.as_fold_basis(), &model_request);
+    let fold = IntentEvaluator::new().evaluate(snapshot.as_fold_basis(), model_request);
     match &fold.outcome {
-        FoldOutcome::Aborted { code, .. } => Ok(PublicationPreparation::Refuse(*code)),
-        FoldOutcome::Folded(_) => Ok(PublicationPreparation::Commit(Box::new(PreparedCommit {
-            request: model_request,
-            fold,
-        }))),
+        FoldOutcome::Aborted { code, .. } => Err(*code),
+        FoldOutcome::Folded(_) => Ok(fold),
     }
 }
 
@@ -4091,6 +4148,15 @@ fn model_request(
     tx_id: TxId,
     closure: &ValidatedClosure,
 ) -> Result<TransactionRequest, AdmissionError> {
+    model_request_with_promised_closure(context, semantic, tx_id, closure.objects.clone())
+}
+
+fn model_request_with_promised_closure(
+    context: &AdmissionContext,
+    semantic: &fgit_authority::SemanticRequest,
+    tx_id: TxId,
+    promised_closure: BTreeSet<GitOid>,
+) -> Result<TransactionRequest, AdmissionError> {
     let intents = semantic
         .ref_commands()
         .iter()
@@ -4131,7 +4197,7 @@ fn model_request(
             intents,
             mismatch_policy: fgit_types::MismatchPolicy::TxnAbort,
         }],
-        promised_closure: closure.objects.clone(),
+        promised_closure,
         atomic: semantic.atomic(),
         durability: DurabilityProfile::CanonicalSource,
     })
@@ -5229,6 +5295,7 @@ mod tests {
     #![forbid(unsafe_code)]
 
     mod absent_delete;
+    mod borrowed_ref_state;
     mod option_work;
     mod prepared_closure;
     mod receive_batch;

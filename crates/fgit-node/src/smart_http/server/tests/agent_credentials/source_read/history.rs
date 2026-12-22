@@ -154,6 +154,7 @@ fn sponsored_http_history_routes_require_their_independent_scope_in_both_formats
         }
         for action in [
             "commit",
+            "ref-history",
             "tree",
             "blob",
             "search",

@@ -15,9 +15,10 @@ use fgit_authority::{
     TerminalOutcome,
 };
 use fgit_chronicle::PublicationBasis;
+use fgit_forge::event::account::AccountKind;
 use fgit_forge::event::agent_credential::{
     AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant, AgentCredentialId,
-    SOURCE_BRANCH_CREATE, SOURCE_PUBLISH, SourcePublicationScope,
+    SOURCE_BRANCH_CREATE, SOURCE_PUBLISH, SourcePublicationScope, SponsorKind,
 };
 use fgit_forge::{
     AggregateId, AggregateVersion, ExpectedVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
@@ -526,7 +527,7 @@ where
         basis: &PublicationBasis,
         _: &AuthenticatedHead,
         _: &AdmissionSnapshot,
-        _: &NativeMergeBasis,
+        resolved: &NativeMergeBasis,
         event: &ForgeEvent,
         projection: &P,
     ) -> Result<ValidatedClosure, PreparationFailure> {
@@ -573,6 +574,15 @@ where
         let current = states.iter().find(|state| state.id == id);
         match &change.action {
             AgentCredentialAction::Issue(_) | AgentCredentialAction::IssueSource { .. } => {
+                super::principal_lifecycle::validate_credential_issuance(
+                    store,
+                    cx,
+                    basis,
+                    resolved,
+                    &[grant.agent, grant.sponsor],
+                    &cancelled,
+                )
+                .await?;
                 if current.is_some() {
                     return Err(refuse(RefusalCode::EvidenceStale).into());
                 }
@@ -590,6 +600,50 @@ where
                 }) {
                     return Err(refuse(RefusalCode::ProtectedRefTransitionDenied).into());
                 }
+                // A host precheck cannot authorize against an earlier account
+                // state. Revalidate every account-bound sponsor on this exact
+                // basis, including after another publication wins the head CAS.
+                // Legacy trusted-local sponsors without an account retain the
+                // existing explicit operator-attestation contract.
+                let accounts = super::accounts::read_all_from_roots(
+                    store,
+                    cx,
+                    basis,
+                    &resolved.forge,
+                    &resolved.outbox,
+                    &cancelled,
+                )
+                .await?;
+                if let Some(account) = accounts
+                    .iter()
+                    .find(|account| account.principal == grant.sponsor)
+                {
+                    let sponsor_kind = match account.kind {
+                        AccountKind::Human => SponsorKind::Human,
+                        AccountKind::Organisation => SponsorKind::Service,
+                    };
+                    if !account.lifecycle.is_active() || grant.sponsor_kind != sponsor_kind {
+                        return Err(refuse(RefusalCode::ProtectedRefTransitionDenied).into());
+                    }
+                }
+                // Derive usage from the selected canonical grants, never the
+                // mutable quota projection. The configured host can enforce its
+                // cap again on every replan; absent profiles remain optional.
+                // A future proposed issued_at cannot make currently live
+                // credentials disappear from the host's capacity count.
+                let now = projection.agent_credential_now().unwrap_or(grant.issued_at);
+                let active_count = states
+                    .iter()
+                    .filter(|state| {
+                        state.grant.sponsor == grant.sponsor
+                            && !state.revoked
+                            && state.grant.expires_at > now
+                    })
+                    .count();
+                projection.check_agent_credential_capacity(
+                    grant.sponsor,
+                    u64::try_from(active_count).unwrap_or(u64::MAX),
+                )?;
             }
             AgentCredentialAction::Revoke(_) | AgentCredentialAction::RevokeSource { .. } => {
                 if current.is_none_or(|state| {

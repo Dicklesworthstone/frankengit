@@ -1016,36 +1016,37 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         assert!(team.members.contains(&BOB));
     });
 
-    // === IDEMPOTENT RERUN: returns original receipt verbatim and revokes NOTHING new ===
-    // Account-level `create_account_token_in` fails closed while ALICE is deprovisioned;
-    // plant a standalone PAT #99 directly at the primitive layer to prove idempotent
-    // rerun returns the cached receipt verbatim without re-running fan-out.
-    let pat99_num = PrincipalTokenNumber::try_new(99).unwrap();
-    let pat99_raw = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "99".repeat(32));
-    let (_, pat99_out) = op_node
-        .runtime()
-        .block_on(op_node.admit_principal_token_durable_in(
-            &op_req,
-            &op_session(ADMIN, "post-deprov-fresh-pat"),
-            &PrincipalTokenCommand {
-                number: pat99_num,
-                expected_version: ExpectedVersion::NewStream,
-                action: PrincipalTokenAction::Create {
-                    principal: ALICE,
-                    token_sha256: sha256_digest(pat99_raw.as_bytes()),
-                    scopes: vec!["read".to_owned()],
-                    ref_scope_spec: "all".to_owned(),
-                    expires_at: None,
-                    label: "post-deprov-test".to_owned(),
-                },
-            },
-            limits,
-        ))
-        .unwrap();
-    assert!(matches!(
-        pat99_out.outcome,
-        DecisionOutcome::Committed { .. }
-    ));
+    // A durable deprovisioned state requires explicit reactivation before any
+    // fresh credential can be issued, including through the trusted operator API.
+    let fresh_pat = || CreateAccountTokenRequest {
+        account_number: alice_acct,
+        explicit_number: Some(PrincipalTokenNumber::try_new(99).unwrap()),
+        scopes: vec!["read".to_owned()],
+        ref_scope_spec: "all".to_owned(),
+        expires_at: None,
+        label: "reactivated-pat".to_owned(),
+    };
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.create_account_token_in(
+                &op_req,
+                &op_session(ADMIN, "post-deprov-fresh-pat"),
+                fresh_pat(),
+                limits,
+            ))
+            .is_err(),
+        "deprovisioned principals must not receive fresh credentials"
+    );
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.read_principal_tokens_in(&op_req))
+            .unwrap()
+            .iter()
+            .all(|token| token.number.get() != 99),
+        "refused issuance must publish no credential"
+    );
 
     let replay = op_node
         .runtime()
@@ -1058,22 +1059,6 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         .expect("idempotent rerun must return original receipt verbatim");
     assert!(replay.idempotent_replay);
     assert_eq!(replay.receipt, receipt.receipt);
-
-    // Prove the idempotent rerun did NOT touch the newly issued PAT #99.
-    let pat99_active = op_node.runtime().block_on(async {
-        op_node
-            .read_principal_tokens_in(&op_req)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|t| t.number == pat99_num)
-            .unwrap()
-            .is_active()
-    });
-    assert!(
-        pat99_active,
-        "idempotent replay must NEVER revoke new credentials issued after original deprovision"
-    );
 
     // === MEMBERSHIP-ONLY REACTIVATION: restores Org & Team ONLY, NEVER any revoked credential ===
     let react = op_node
@@ -1108,6 +1093,40 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         .unwrap();
     assert!(react_replay.idempotent_replay);
     assert_eq!(react_replay.record, react.record);
+
+    // Reactivation admits a fresh issuance. Replaying the earlier deprovision
+    // receipt must still return the original result and leave this new PAT alone.
+    let post_reactivation_pat = op_node
+        .runtime()
+        .block_on(op_node.create_account_token_in(
+            &op_req,
+            &op_session(ADMIN, "post-reactivation-fresh-pat"),
+            fresh_pat(),
+            limits,
+        ))
+        .expect("explicit reactivation must allow fresh credentials");
+    let replay_after_reactivation = op_node
+        .runtime()
+        .block_on(op_node.deprovision_principal_in(
+            &op_req,
+            &op_session(ADMIN, "deprov-alice-001"),
+            &deprov_params,
+            limits,
+        ))
+        .unwrap();
+    assert!(replay_after_reactivation.idempotent_replay);
+    assert_eq!(replay_after_reactivation.receipt, receipt.receipt);
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.read_principal_tokens_in(&op_req))
+            .unwrap()
+            .iter()
+            .find(|token| token.number == post_reactivation_pat.number)
+            .unwrap()
+            .is_active(),
+        "receipt replay must leave credentials issued after reactivation intact"
+    );
 
     // Org & team restored for Alice...
     op_node.runtime().block_on(async {
@@ -1293,7 +1312,7 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
         let params_a = DeprovisionPrincipalRequest {
             target_principal: ALICE,
             reason: "containment test".to_owned(),
-            http_credentials_files: vec![http_creds_path],
+            http_credentials_files: vec![http_creds_path.clone()],
             ssh_deploy_keys_files: Vec::new(),
             target_repositories: Vec::new(),
         };
@@ -1846,6 +1865,36 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
     let tok_agent_deprov = mint_repo_b_agent(BOB, agent_deprov, "ag-agent-deprov");
     let tok_bob_control = mint_repo_b_agent(BOB, AGENT_BOB, "ag-bob-control");
 
+    // Pre-mint an unrevoked standalone PAT for ALICE on repo_b (deliberately
+    // omitted from target_repositories) so it survives fan-out and tests
+    // live-auth fail-closed enforcement through identity_authority.
+    let surviving_pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "ab".repeat(32));
+    let (_, pat_pre_out) = repo_b
+        .runtime()
+        .block_on(repo_b.admit_principal_token_durable_in(
+            &b_req,
+            &op_session(ADMIN, "surviving-pat-alice-pre"),
+            &PrincipalTokenCommand {
+                number: PrincipalTokenNumber::try_new(99).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: PrincipalTokenAction::Create {
+                    principal: ALICE,
+                    token_sha256: sha256_digest(surviving_pat.as_bytes()),
+                    scopes: vec!["read".to_owned()],
+                    ref_scope_spec: String::new(),
+                    expires_at: None,
+                    label: "surviving-pat".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .expect("admit standalone PAT fixture on repo_b");
+    assert!(matches!(pat_pre_out.outcome, DecisionOutcome::Committed { .. }));
+    repo_b
+        .runtime()
+        .block_on(repo_b.authenticate_principal_token_in(&b_req, surviving_pat.as_bytes(), now))
+        .expect("ALICE standalone PAT on repo_b must authenticate before deprovision");
+
     // Pre-deprovision baseline: ALL keys and agent credentials on repo_b succeed!
     let dk_auth = CanonicalDeployKeyAuthorizer::for_node(&repo_b, None);
     assert!(
@@ -1958,8 +2007,22 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
         ))
         .expect("BOB control agent cred must keep working");
 
-    // 3. Surviving unrevoked standalone PAT for deprovisioned ALICE MUST fail closed on live auth!
-    let surviving_pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "ab".repeat(32));
+    // 3. Surviving unrevoked standalone PAT for deprovisioned ALICE MUST fail closed on live auth,
+    //    AND minting a new standalone PAT for deprovisioned ALICE MUST be refused at admission!
+    let pat_err = repo_b
+        .runtime()
+        .block_on(repo_b.authenticate_principal_token_in(
+            &b_req,
+            surviving_pat.as_bytes(),
+            now,
+        ))
+        .err()
+        .expect("surviving PAT on un-fanned repo_b must be refused");
+    assert!(
+        matches!(pat_err, NodeReceiveTransportRefusal::Unauthenticated),
+        "surviving PAT for deprovisioned ALICE must fail Unauthenticated, got {pat_err:?}"
+    );
+    let post_deprov_pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "ac".repeat(32));
     let (_, pat_out) = id_node
         .runtime()
         .block_on(id_node.admit_principal_token_durable_in(
@@ -1970,30 +2033,26 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
                 expected_version: ExpectedVersion::NewStream,
                 action: PrincipalTokenAction::Create {
                     principal: ALICE,
-                    token_sha256: sha256_digest(surviving_pat.as_bytes()),
+                    token_sha256: sha256_digest(post_deprov_pat.as_bytes()),
                     scopes: vec!["read".to_owned()],
                     ref_scope_spec: String::new(),
                     expires_at: None,
-                    label: "surviving-pat".to_owned(),
+                    label: "blocked-pat-after-deprov".to_owned(),
                 },
             },
             limits,
         ))
-        .expect("admit standalone PAT fixture");
-    assert!(matches!(pat_out.outcome, DecisionOutcome::Committed { .. }));
-    let pat_err = id_node
-        .runtime()
-        .block_on(id_node.authenticate_principal_token_for_target_in(
-            &id_req,
-            surviving_pat.as_bytes(),
-            now,
-            REPO_ID,
-        ))
-        .err()
-        .expect("surviving PAT must be refused");
+        .expect("admit standalone PAT refusal check");
     assert!(
-        matches!(pat_err, NodeReceiveTransportRefusal::Unauthenticated),
-        "surviving PAT for deprovisioned ALICE must fail Unauthenticated, got {pat_err:?}"
+        matches!(
+            pat_out.outcome,
+            DecisionOutcome::Refused {
+                code: RefusalCode::ProtectedRefTransitionDenied,
+                ..
+            }
+        ),
+        "minting a standalone PAT for deprovisioned ALICE must refuse at admission, got {:?}",
+        pat_out.outcome
     );
     // Permitted twin: BOB's PAT still authenticates!
     id_node
@@ -2670,4 +2729,995 @@ fn deprovisioned_principal_cannot_be_resurrected_via_stale_fallback_files_split_
     let _ = TcpStream::connect(addr);
     let _ = server_handle.join().unwrap();
     id_node.shutdown().unwrap();
+}
+
+mod secondary_repositories {
+    use super::*;
+    use fgit_forge::event::principal_lifecycle::{
+        MAX_CONTAINMENT_FAILURES_PER_RECEIPT, PrincipalLifecycleStatus,
+    };
+    use fgit_node::{DeprovisionTargetRepository, NodeReceiveTransportRefusal};
+    use fgit_types::RefusalCode;
+
+    struct Credentials {
+        principal: PrincipalId,
+        account: AccountNumber,
+        session: String,
+        pat: String,
+        account_key: [u8; 32],
+        deploy_key: [u8; 32],
+        agent: String,
+    }
+
+    fn assert_decision(outcome: DecisionOutcome, permitted: bool) {
+        if permitted {
+            assert!(
+                matches!(outcome, DecisionOutcome::Committed { .. }),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    DecisionOutcome::Refused {
+                        code: RefusalCode::ProtectedRefTransitionDenied,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    async fn try_account_action(
+        node: &OneNode,
+        number: AccountNumber,
+        action: AccountAction,
+        key: &str,
+    ) -> Result<DecisionOutcome, NodeReceiveTransportRefusal> {
+        let req = node.command_request_context(None);
+        let expected_version = node
+            .read_account_in(&req, number)
+            .await
+            .unwrap()
+            .map_or(ExpectedVersion::NewStream, |account| {
+                ExpectedVersion::Exactly(account.version)
+            });
+        node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, key),
+            &AccountCommand {
+                number,
+                expected_version,
+                action,
+            },
+            AdmissionLimits::default(),
+        )
+        .await
+        .map(|(_, terminal)| terminal.outcome)
+    }
+
+    async fn account_action(
+        node: &OneNode,
+        number: AccountNumber,
+        action: AccountAction,
+        key: &str,
+    ) -> DecisionOutcome {
+        try_account_action(node, number, action, key).await.unwrap()
+    }
+
+    async fn create_pat(
+        node: &OneNode,
+        principal: PrincipalId,
+        number: u64,
+        raw: &str,
+        key: &str,
+    ) -> DecisionOutcome {
+        let req = node.command_request_context(None);
+        node.admit_principal_token_durable_in(
+            &req,
+            &op_session(ADMIN, key),
+            &PrincipalTokenCommand {
+                number: PrincipalTokenNumber::try_new(number).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: PrincipalTokenAction::Create {
+                    principal,
+                    token_sha256: sha256_digest(raw.as_bytes()),
+                    scopes: vec!["read".to_owned()],
+                    ref_scope_spec: "all".to_owned(),
+                    expires_at: None,
+                    label: "cross-repository token".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        )
+        .await
+        .unwrap()
+        .1
+        .outcome
+    }
+
+    fn seed_principals(node: &OneNode, repository: RepositoryId) -> Vec<Credentials> {
+        let req = node.command_request_context(None);
+        let limits = AdmissionLimits::default();
+        let now = now_secs();
+        node.runtime().block_on(async {
+            for (number, principal, handle) in
+                [(1, ADMIN, "admin"), (2, ALICE, "alice"), (3, BOB, "bob")]
+            {
+                assert_decision(
+                    account_action(
+                        node,
+                        AccountNumber::try_new(number).unwrap(),
+                        AccountAction::Create {
+                            principal,
+                            kind: AccountKind::Human,
+                            identity: AccountIdentityKey::OperatorHandle {
+                                handle: handle.to_owned(),
+                            },
+                        },
+                        &format!("cross-account-{number}"),
+                    )
+                    .await,
+                    true,
+                );
+            }
+            node.assign_repository_owner_in(
+                &req,
+                &op_session(ADMIN, "cross-owner"),
+                repository,
+                AccountNumber::try_new(1).unwrap(),
+                format!("/{repository}.git"),
+                limits,
+            )
+            .await
+            .unwrap();
+            let organisation = OrganisationNumber::try_new(1).unwrap();
+            let (_, outcome) = node
+                .admit_organisation_durable_in(
+                    &req,
+                    &op_session(ADMIN, "cross-org"),
+                    &OrganisationCommand {
+                        number: organisation,
+                        expected_version: ExpectedVersion::NewStream,
+                        action: OrganisationAction::Create {
+                            slug: "acme".to_owned(),
+                            display_name: "Acme".to_owned(),
+                            initial_owners: vec![ADMIN],
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert_decision(outcome.outcome, true);
+            let mut credentials = Vec::new();
+            for (number, principal, agent_principal, seed) in [
+                (2, ALICE, AGENT_ALICE, 0xA0_u8),
+                (3, BOB, AGENT_BOB, 0xB0_u8),
+            ] {
+                let account = AccountNumber::try_new(number).unwrap();
+                let session = generate_account_session_token();
+                let pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", hex_bytes(&[seed; 32]));
+                let account_key = test_pubkey(seed + 1);
+                let deploy_key = test_pubkey(seed + 2);
+                node.grant_repository_collaborator_in(
+                    &req,
+                    &op_session(ADMIN, &format!("cross-collaborator-{number}")),
+                    repository,
+                    account,
+                    CollaboratorPermission::Write,
+                    None,
+                    limits,
+                )
+                .await
+                .unwrap();
+                let (_, outcome) = node
+                    .admit_organisation_durable_in(
+                        &req,
+                        &op_session(ADMIN, &format!("cross-member-{number}")),
+                        &OrganisationCommand {
+                            number: organisation,
+                            expected_version: ExpectedVersion::Exactly(
+                                fgit_forge::AggregateVersion::try_new(number - 1).unwrap(),
+                            ),
+                            action: OrganisationAction::AddMember {
+                                principal,
+                                role: OrganisationRole::Member,
+                            },
+                        },
+                        limits,
+                    )
+                    .await
+                    .unwrap();
+                assert_decision(outcome.outcome, true);
+                for (kind, action) in [
+                    (
+                        "session",
+                        AccountAction::StartSession {
+                            session_id: 1,
+                            token_sha256: sha256_digest(session.as_bytes()),
+                            strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                            issued_at: now.saturating_sub(1),
+                            expires_at: now + 3600,
+                            label: "browser".to_owned(),
+                        },
+                    ),
+                    (
+                        "ssh",
+                        AccountAction::AddSshKey {
+                            key_id: 1,
+                            public_key: account_key,
+                            label: "laptop".to_owned(),
+                        },
+                    ),
+                ] {
+                    assert_decision(
+                        account_action(node, account, action, &format!("cross-{kind}-{number}"))
+                            .await,
+                        true,
+                    );
+                }
+                assert_decision(
+                    create_pat(
+                        node,
+                        principal,
+                        number,
+                        &pat,
+                        &format!("cross-pat-{number}"),
+                    )
+                    .await,
+                    true,
+                );
+                let (_, outcome) = node
+                    .admit_deploy_key_durable_in(
+                        &req,
+                        &op_session(ADMIN, &format!("cross-deploy-{number}")),
+                        &DeployKeyCommand {
+                            number: DeployKeyNumber::try_new(number).unwrap(),
+                            expected_version: ExpectedVersion::NewStream,
+                            action: DeployKeyAction::Create {
+                                principal,
+                                public_key: deploy_key,
+                                scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                                ref_scope_spec: "all".to_owned(),
+                                label: "orphan key".to_owned(),
+                            },
+                        },
+                        limits,
+                    )
+                    .await
+                    .unwrap();
+                assert_decision(outcome.outcome, true);
+                let agent = node
+                    .create_account_agent_credential_in(
+                        &req,
+                        &op_session(principal, &format!("cross-agent-{number}")),
+                        CreateAccountAgentCredentialRequest {
+                            account_number: account,
+                            agent_principal,
+                            operations: ISSUES_READ,
+                            issued_at: now.saturating_sub(1),
+                            expires_at: now + 3600,
+                            source_scope: None,
+                        },
+                        limits,
+                    )
+                    .await
+                    .unwrap();
+                assert_decision(agent.outcome.outcome, true);
+                credentials.push(Credentials {
+                    principal,
+                    account,
+                    session,
+                    pat,
+                    account_key,
+                    deploy_key,
+                    agent: agent.raw_token,
+                });
+            }
+            let (_, outcome) = node
+                .admit_team_durable_in(
+                    &req,
+                    &op_session(ADMIN, "cross-team"),
+                    &TeamCommand {
+                        number: TeamNumber::try_new(1).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: TeamAction::Create {
+                            organisation,
+                            slug: "team".to_owned(),
+                            display_name: "Team".to_owned(),
+                            initial_members: vec![ALICE, BOB],
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert_decision(outcome.outcome, true);
+            credentials
+        })
+    }
+
+    fn assert_credentials(
+        node: &OneNode,
+        repository: RepositoryId,
+        credentials: &Credentials,
+        permitted: bool,
+    ) {
+        let req = node.command_request_context(None);
+        node.runtime().block_on(async {
+            assert_eq!(
+                node.authenticate_account_session_in(
+                    &req,
+                    credentials.session.as_bytes(),
+                    now_secs(),
+                    None,
+                )
+                .await
+                .is_ok(),
+                permitted,
+                "account session"
+            );
+            assert_eq!(
+                node.authenticate_principal_token_in(&req, credentials.pat.as_bytes(), now_secs(),)
+                    .await
+                    .is_ok(),
+                permitted,
+                "canonical PAT"
+            );
+            assert_eq!(
+                node.authorize_account_ssh_key_in(
+                    &req,
+                    &credentials.account_key,
+                    repository,
+                    repository,
+                    SshGitService::UploadPack,
+                )
+                .await
+                .is_ok(),
+                permitted,
+                "account SSH key"
+            );
+            assert_eq!(
+                node.authorize_canonical_deploy_key_in(
+                    &req,
+                    &credentials.deploy_key,
+                    repository,
+                    repository,
+                    SshGitService::UploadPack,
+                )
+                .await
+                .is_ok(),
+                permitted,
+                "canonical deploy key"
+            );
+            assert_eq!(
+                node.authenticate_agent_request_in(
+                    &req,
+                    credentials.agent.as_bytes(),
+                    &IdempotencyKey::new(b"cross-probe".to_vec()).unwrap(),
+                    ISSUES_READ,
+                    [0; 32],
+                    0,
+                    1024,
+                )
+                .await
+                .is_ok(),
+                permitted,
+                "sponsored agent credential"
+            );
+            let account = node
+                .read_account_in(&req, credentials.account)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(account.sessions.get(&1).unwrap().revoked, !permitted);
+            assert_eq!(account.ssh_keys.get(&1).unwrap().is_active(), permitted);
+        });
+    }
+
+    fn assert_issuance(
+        node: &OneNode,
+        credentials: &Credentials,
+        permitted: bool,
+        key_prefix: &str,
+    ) {
+        let req = node.command_request_context(None);
+        let limits = AdmissionLimits::default();
+        let now = now_secs();
+        let number = credentials.account.get();
+        let seed = 0xC0 + u8::try_from(number).unwrap();
+        node.runtime().block_on(async {
+            for (kind, action) in [
+                (
+                    "session",
+                    AccountAction::StartSession {
+                        session_id: 2,
+                        token_sha256: [seed; 32],
+                        strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                        issued_at: now.saturating_sub(1),
+                        expires_at: now + 3600,
+                        label: "new session".to_owned(),
+                    },
+                ),
+                (
+                    "ssh",
+                    AccountAction::AddSshKey {
+                        key_id: 2,
+                        public_key: test_pubkey(seed),
+                        label: "new SSH key".to_owned(),
+                    },
+                ),
+            ] {
+                let result = try_account_action(
+                    node,
+                    credentials.account,
+                    action,
+                    &format!("{key_prefix}-{kind}"),
+                )
+                .await;
+                if permitted {
+                    assert_decision(result.unwrap(), true);
+                } else {
+                    match result {
+                        Ok(outcome) => assert_decision(outcome, false),
+                        Err(NodeReceiveTransportRefusal::Admission(ref error))
+                            if matches!(
+                                error.as_ref(),
+                                fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                                    RefusalCode::AgentIdentityRevoked
+                                )
+                            ) => {}
+                        Err(other) => {
+                            panic!("expected refusal for {kind} on deprovisioned principal, got {other:?}");
+                        }
+                    }
+                }
+            }
+            assert_decision(
+                create_pat(
+                    node,
+                    credentials.principal,
+                    number + 100,
+                    &format!("{PRINCIPAL_TOKEN_PREFIX}{}", hex_bytes(&[seed; 32])),
+                    &format!("{key_prefix}-pat"),
+                )
+                .await,
+                permitted,
+            );
+            let (_, outcome) = node
+                .admit_deploy_key_durable_in(
+                    &req,
+                    &op_session(ADMIN, &format!("{key_prefix}-deploy")),
+                    &DeployKeyCommand {
+                        number: DeployKeyNumber::try_new(number + 100).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: DeployKeyAction::Create {
+                            principal: credentials.principal,
+                            public_key: test_pubkey(seed + 16),
+                            scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                            ref_scope_spec: "all".to_owned(),
+                            label: "new deploy key".to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert_decision(outcome.outcome, permitted);
+            let issued = node
+                .create_account_agent_credential_in(
+                    &req,
+                    &op_session(credentials.principal, &format!("{key_prefix}-agent")),
+                    CreateAccountAgentCredentialRequest {
+                        account_number: credentials.account,
+                        agent_principal: PrincipalId::from_bytes([seed; 16]),
+                        operations: ISSUES_READ,
+                        issued_at: now.saturating_sub(1),
+                        expires_at: now + 3600,
+                        source_scope: None,
+                    },
+                    limits,
+                )
+                .await;
+            if permitted {
+                assert_decision(issued.unwrap().outcome.outcome, true);
+            } else {
+                match issued {
+                    Ok(issued) => assert_decision(issued.outcome.outcome, false),
+                    Err(fgit_node::AccountOperationRefusal::InvalidLifecycleTransition {
+                        ref state,
+                        ..
+                    }) if state == "deprovisioned" => {}
+                    Err(other) => {
+                        panic!(
+                            "expected deprovisioned refusal for agent credential issuance, got {other:?}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn selected_repository(
+        root: &Path,
+        repository: RepositoryId,
+        format: GitHashAlgorithm,
+    ) -> DeprovisionTargetRepository {
+        DeprovisionTargetRepository {
+            storage_root: root.to_path_buf(),
+            tenant_id: TENANT,
+            repository_id: repository,
+            object_format: format,
+        }
+    }
+
+    fn run_all_kinds(format: GitHashAlgorithm) {
+        let dir = TempDir::new("cross-repository").unwrap();
+        let primary_root = dir.path().join("primary");
+        let target_root = dir.path().join("target");
+        let untouched_root = dir.path().join("untouched");
+        let target_repository = RepositoryId::from_bytes([0x61; 16]);
+        let untouched_repository = RepositoryId::from_bytes([0x62; 16]);
+        for root in [&primary_root, &target_root, &untouched_root] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let primary = init_serving_node(&primary_root, REPO_ID, format);
+        let primary_credentials = seed_principals(&primary, REPO_ID);
+        let target = init_serving_node(&target_root, target_repository, format);
+        let target_credentials = seed_principals(&target, target_repository);
+        assert_credentials(&target, target_repository, &target_credentials[0], true);
+        target.shutdown().unwrap();
+        let untouched = init_serving_node(&untouched_root, untouched_repository, format);
+        let untouched_credentials = seed_principals(&untouched, untouched_repository);
+        untouched.shutdown().unwrap();
+
+        let req = primary.command_request_context(None);
+        let mut params = DeprovisionPrincipalRequest {
+            target_principal: ALICE,
+            reason: "cross-repository departure".to_owned(),
+            http_credentials_files: Vec::new(),
+            ssh_deploy_keys_files: Vec::new(),
+            target_repositories: vec![
+                selected_repository(&target_root, target_repository, format),
+                selected_repository(&primary_root.join("."), REPO_ID, format),
+                selected_repository(&target_root.join("."), target_repository, format),
+            ],
+        };
+        let receipt = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "cross-deprovision"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(receipt.receipt.is_complete());
+        assert_eq!(
+            receipt.receipt.revoked_credentials.len(),
+            16,
+            "one entry per kind per selected authority"
+        );
+        assert_eq!(
+            receipt.receipt.removed_organisations.len(),
+            1,
+            "child membership numbers must stay local"
+        );
+        assert_eq!(
+            receipt.receipt.removed_teams,
+            vec![TeamNumber::try_new(1).unwrap()]
+        );
+        let target_prefix = format!("repository:{TENANT}:{target_repository}:");
+        for kind in [
+            DeprovisionedCredentialKind::AccountSession,
+            DeprovisionedCredentialKind::AccountSshKey,
+            DeprovisionedCredentialKind::PersonalAccessToken,
+            DeprovisionedCredentialKind::CanonicalDeployKey,
+            DeprovisionedCredentialKind::AgentCredential,
+            DeprovisionedCredentialKind::RepositoryCollaborator,
+            DeprovisionedCredentialKind::OrganisationMembership,
+            DeprovisionedCredentialKind::TeamMembership,
+        ] {
+            assert_eq!(
+                receipt
+                    .receipt
+                    .revoked_credentials
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind == kind && entry.location.starts_with(&target_prefix)
+                    })
+                    .count(),
+                1,
+                "secondary receipt must contain {kind:?} exactly once"
+            );
+        }
+        assert_credentials(&primary, REPO_ID, &primary_credentials[0], false);
+        assert_credentials(&primary, REPO_ID, &primary_credentials[1], true);
+        let target = open_serving_node(&target_root, target_repository, format);
+        let target_req = target.command_request_context(None);
+        let lifecycle = target
+            .runtime()
+            .block_on(target.read_principal_lifecycle_in(&target_req, ALICE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lifecycle.status, PrincipalLifecycleStatus::Deprovisioned);
+        assert_eq!(
+            lifecycle.deprovision_receipts.len(),
+            1,
+            "duplicate aliases must not repeat the operation"
+        );
+        assert_eq!(
+            lifecycle
+                .latest_receipt()
+                .unwrap()
+                .revoked_credentials
+                .len(),
+            8
+        );
+        assert_eq!(lifecycle.restorable_organisations.len(), 1);
+        assert_eq!(
+            lifecycle.restorable_teams,
+            vec![TeamNumber::try_new(1).unwrap()]
+        );
+        assert_credentials(&target, target_repository, &target_credentials[0], false);
+        assert_credentials(&target, target_repository, &target_credentials[1], true);
+        assert_issuance(&target, &target_credentials[0], false, "denied-alice");
+        assert_issuance(&target, &target_credentials[1], true, "permitted-bob");
+
+        let untouched = open_serving_node(&untouched_root, untouched_repository, format);
+        assert_credentials(
+            &untouched,
+            untouched_repository,
+            &untouched_credentials[0],
+            true,
+        );
+        let untouched_req = untouched.command_request_context(None);
+        assert!(
+            untouched
+                .runtime()
+                .block_on(untouched.read_principal_lifecycle_in(&untouched_req, ALICE),)
+                .unwrap()
+                .is_none()
+        );
+        drop(untouched_req);
+        untouched.shutdown().unwrap();
+
+        let reactivated = target
+            .runtime()
+            .block_on(target.reactivate_principal_in(
+                &target_req,
+                &op_session(ADMIN, "cross-reactivate-target"),
+                ALICE,
+                "rehired in this repository".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert_eq!(reactivated.record.restored_organisations.len(), 1);
+        assert_eq!(
+            reactivated.record.restored_teams,
+            vec![TeamNumber::try_new(1).unwrap()]
+        );
+        assert_issuance(&target, &target_credentials[0], true, "reactivated-alice");
+        assert_credentials(&target, target_repository, &target_credentials[0], false);
+        assert_eq!(
+            primary
+                .runtime()
+                .block_on(primary.read_principal_lifecycle_in(&req, ALICE),)
+                .unwrap()
+                .unwrap()
+                .status,
+            PrincipalLifecycleStatus::Deprovisioned,
+            "target reactivation must not reactivate the primary"
+        );
+
+        params.target_repositories.reverse();
+        let replay = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "cross-deprovision"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(
+            replay.receipt, receipt.receipt,
+            "published parent replay stays immutable after child reactivation"
+        );
+        assert!(
+            target
+                .runtime()
+                .block_on(target.read_principal_tokens_in(&target_req))
+                .unwrap()
+                .iter()
+                .any(|token| token.number.get() == 102 && token.is_active())
+        );
+        drop(target_req);
+        target.shutdown().unwrap();
+        drop(req);
+        primary.shutdown().unwrap();
+    }
+
+    #[test]
+    fn all_canonical_kinds_sha1() {
+        run_all_kinds(GitHashAlgorithm::Sha1);
+    }
+
+    #[test]
+    fn all_canonical_kinds_sha256() {
+        run_all_kinds(GitHashAlgorithm::Sha256);
+    }
+
+    #[test]
+    fn receipt_survives_unpublished_parent_and_reordered_retry() {
+        let dir = TempDir::new("cross-retry").unwrap();
+        let primary_root = dir.path().join("primary");
+        let target_root = dir.path().join("target");
+        let empty_root = dir.path().join("empty");
+        for root in [&primary_root, &target_root, &empty_root] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let format = GitHashAlgorithm::Sha1;
+        let target_repository = RepositoryId::from_bytes([0x63; 16]);
+        let empty_repository = RepositoryId::from_bytes([0x64; 16]);
+        let primary = init_serving_node(&primary_root, REPO_ID, format);
+        let target = init_serving_node(&target_root, target_repository, format);
+        let credentials = seed_principals(&target, target_repository);
+        target.shutdown().unwrap();
+        init_serving_node(&empty_root, empty_repository, format)
+            .shutdown()
+            .unwrap();
+        let req = primary.command_request_context(None);
+        let mut params = DeprovisionPrincipalRequest {
+            target_principal: ALICE,
+            reason: "retry deprovision".to_owned(),
+            http_credentials_files: Vec::new(),
+            ssh_deploy_keys_files: Vec::new(),
+            target_repositories: vec![
+                selected_repository(&target_root, target_repository, format),
+                selected_repository(&empty_root, empty_repository, format),
+            ],
+        };
+        // A complete child receipt is durable before the parent's bounded receipt
+        // can be encoded. No timing hook or rollback of canonical state is needed.
+        for index in 0..=MAX_CONTAINMENT_FAILURES_PER_RECEIPT {
+            let unresolved_alias = dir
+                .path()
+                .join(format!("missing-{index}"))
+                .join("..")
+                .join("empty");
+            params.target_repositories.push(selected_repository(
+                &unresolved_alias,
+                empty_repository,
+                format,
+            ));
+        }
+        let error = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "cross-retry"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, PrincipalDeprovisionRefusal::Transport(_)),
+            "{error:?}"
+        );
+        assert!(
+            primary
+                .runtime()
+                .block_on(primary.read_principal_lifecycle_in(&req, ALICE),)
+                .unwrap()
+                .is_none(),
+            "an overbound receipt must not be truncated or published"
+        );
+
+        let target = open_serving_node(&target_root, target_repository, format);
+        let target_req = target.command_request_context(None);
+        let original = target
+            .runtime()
+            .block_on(target.read_principal_lifecycle_in(&target_req, ALICE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.deprovision_receipts.len(), 1);
+        target
+            .runtime()
+            .block_on(target.reactivate_principal_in(
+                &target_req,
+                &op_session(ADMIN, "cross-retry-reactivate"),
+                ALICE,
+                "explicit later reactivation".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        let fresh_pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "de".repeat(32));
+        assert_decision(
+            target.runtime().block_on(create_pat(
+                &target,
+                ALICE,
+                99,
+                &fresh_pat,
+                "cross-retry-fresh-token",
+            )),
+            true,
+        );
+        drop(target_req);
+        target.shutdown().unwrap();
+
+        // Resolve every original target without dropping an obligation from
+        // the request. All aliases now identify the same empty authority.
+        for index in 0..=MAX_CONTAINMENT_FAILURES_PER_RECEIPT {
+            fs::create_dir_all(dir.path().join(format!("missing-{index}"))).unwrap();
+        }
+        params.target_repositories.reverse();
+        let error = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "cross-retry"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(receipt) = error else {
+            panic!("reactivated target must prevent a new complete parent receipt: {error:?}");
+        };
+        assert_eq!(
+            receipt.receipt.revoked_credentials.len(),
+            8,
+            "original child inventory must survive retry exactly once"
+        );
+        assert_eq!(receipt.receipt.containment_failures.len(), 1);
+        assert!(
+            receipt.receipt.containment_failures[0]
+                .location
+                .starts_with(&format!("repository:{TENANT}:{target_repository}:"))
+        );
+        assert!(
+            receipt.receipt.containment_failures[0]
+                .reason
+                .contains("no longer canonically deprovisioned")
+        );
+        let target = open_serving_node(&target_root, target_repository, format);
+        let target_req = target.command_request_context(None);
+        let after = target
+            .runtime()
+            .block_on(target.read_principal_lifecycle_in(&target_req, ALICE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.deprovision_receipts, original.deprovision_receipts,
+            "target order, path alias and head movement must not change the child retry key"
+        );
+        assert_eq!(after.status, PrincipalLifecycleStatus::Active);
+        assert!(
+            target
+                .runtime()
+                .block_on(target.authenticate_principal_token_in(
+                    &target_req,
+                    fresh_pat.as_bytes(),
+                    now_secs(),
+                ))
+                .is_ok(),
+            "replaying the child must not revoke credentials issued after reactivation"
+        );
+        assert_credentials(&target, target_repository, &credentials[0], false);
+        let replay_error = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "cross-retry"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(replay) = replay_error else {
+            panic!("expected containment replay");
+        };
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.receipt, receipt.receipt);
+        drop(target_req);
+        target.shutdown().unwrap();
+        drop(req);
+        primary.shutdown().unwrap();
+    }
+
+    #[test]
+    fn containment_preserves_credential_kinds_and_repository_identity() {
+        let dir = TempDir::new("cross-containment").unwrap();
+        let primary_root = dir.path().join("primary");
+        let target_root = dir.path().join("target");
+        for root in [&primary_root, &target_root] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let format = GitHashAlgorithm::Sha1;
+        let target_repository = RepositoryId::from_bytes([0x65; 16]);
+        let primary = init_serving_node(&primary_root, REPO_ID, format);
+        let target = init_serving_node(&target_root, target_repository, format);
+        let target_req = target.command_request_context(None);
+        let (_, outcome) = target
+            .runtime()
+            .block_on(target.admit_organisation_durable_in(
+                &target_req,
+                &op_session(CAROL, "cross-sole-owner"),
+                &OrganisationCommand {
+                    number: OrganisationNumber::try_new(1).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: OrganisationAction::Create {
+                        slug: "solo".to_owned(),
+                        display_name: "Sole owner".to_owned(),
+                        initial_owners: vec![CAROL],
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert_decision(outcome.outcome, true);
+        drop(target_req);
+        target.shutdown().unwrap();
+        let req = primary.command_request_context(None);
+        let wrong_identity = DeprovisionTargetRepository {
+            tenant_id: TenantId::from_bytes([0x99; 16]),
+            ..selected_repository(&primary_root, REPO_ID, format)
+        };
+        let params = DeprovisionPrincipalRequest {
+            target_principal: CAROL,
+            reason: "cross-containment".to_owned(),
+            http_credentials_files: Vec::new(),
+            ssh_deploy_keys_files: Vec::new(),
+            target_repositories: vec![
+                selected_repository(&target_root, target_repository, format),
+                wrong_identity,
+            ],
+        };
+        let error = primary
+            .runtime()
+            .block_on(primary.deprovision_principal_in(
+                &req,
+                &op_session(CAROL, "cross-containment"),
+                &params,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(receipt) = error else {
+            panic!("expected containment, got {error:?}");
+        };
+        assert!(
+            receipt.receipt.containment_failures.iter().any(|entry| {
+                entry.kind == DeprovisionedCredentialKind::OrganisationMembership
+                    && entry
+                        .location
+                        .starts_with(&format!("repository:{TENANT}:{target_repository}:"))
+                    && entry.location.ends_with("canonical:org/1")
+            }),
+            "a child containment receipt must preserve its specific failure kind and location"
+        );
+        assert!(
+            receipt.receipt.containment_failures.iter().any(|entry| {
+                entry.location.starts_with(&format!(
+                    "repository:{}:{REPO_ID}:",
+                    TenantId::from_bytes([0x99; 16]),
+                )) && entry.reason.contains("unable to open target repository")
+            }),
+            "the current root must not suppress a mismatched configured tenant"
+        );
+        let target = open_serving_node(&target_root, target_repository, format);
+        let target_req = target.command_request_context(None);
+        let lifecycle = target
+            .runtime()
+            .block_on(target.read_principal_lifecycle_in(&target_req, CAROL))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lifecycle.status, PrincipalLifecycleStatus::Deprovisioned);
+        assert!(!lifecycle.latest_receipt().unwrap().is_complete());
+        drop(target_req);
+        target.shutdown().unwrap();
+        drop(req);
+        primary.shutdown().unwrap();
+    }
 }

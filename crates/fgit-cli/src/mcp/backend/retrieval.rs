@@ -9,10 +9,11 @@ mod tests;
 #[cfg(test)]
 use super::{NodeConfig, OneNode, Options, ReadTools, hex};
 use super::{
-    NodeTools, Object, Tool, ToolError, Value, json, object, require_fields, string, text,
+    NodeTools, Object, Tool, ToolError, Value, json, object, require_fields, string, text, unhex,
 };
 use fgit_node::source_retrieval::context::{ranked, refinement::CELF_PROFILE};
 use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
+use fgit_types::{MAX_REF_NAME_LEN, RefName};
 
 pub(super) const INITIAL: &str = "frankengit_source_initial";
 pub(super) const CONTEXT: &str = "frankengit_source_context";
@@ -80,7 +81,7 @@ pub(super) fn tools() -> Vec<Tool> {
 /// Translate JSON arguments into the routes' form fields. Shape and type
 /// errors refuse here; the node owns every semantic rule and bound.
 pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String)>, ToolError> {
-    let mut allowed: Vec<&str> = vec!["reference"];
+    let mut allowed: Vec<&str> = vec!["reference", "reference_hex"];
     allowed.extend(LISTS.iter().map(|(name, ..)| *name));
     allowed.extend(STRINGS);
     allowed.extend(LIMITS);
@@ -93,8 +94,8 @@ pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String
         return Err(ToolError::invalid("unsupported_index_source"));
     }
     token_profile(args)?;
-    let reference = string(args, "reference")?.ok_or(ToolError::invalid("reference_required"))?;
-    let mut out = vec![("ref".to_owned(), reference.to_owned())];
+    let (name, value) = reference_field(args)?;
+    let mut out = vec![(name.to_owned(), value.to_owned())];
     for (name, field, maximum) in LISTS {
         let Some(value) = args.get(name) else {
             continue;
@@ -143,6 +144,24 @@ pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String
         out.push(("context_selection".to_owned(), value.to_owned()));
     }
     Ok(out)
+}
+
+/// Preserve the caller's exact native bytes and reject ambiguous encodings
+/// before opening a source read. Both variants use the HTTP ref parser too.
+fn reference_field(args: &Object) -> Result<(&'static str, &str), ToolError> {
+    let (field, value, bytes) = match (string(args, "reference")?, string(args, "reference_hex")?) {
+        (Some(value), None) if value.len() <= MAX_REF_NAME_LEN => {
+            ("ref", value, value.as_bytes().to_vec())
+        }
+        (Some(_), None) => return Err(ToolError::invalid("invalid_ref")),
+        (None, Some(value)) => ("ref_hex", value, unhex(value, MAX_REF_NAME_LEN)?),
+        (None, None) => return Err(ToolError::invalid("reference_required")),
+        _ => return Err(ToolError::invalid("exactly_one_reference_required")),
+    };
+    if !bytes.starts_with(b"refs/") || RefName::try_new(&bytes).is_err() {
+        return Err(ToolError::invalid("invalid_ref"));
+    }
+    Ok((field, value))
 }
 
 pub(super) fn token_profile(args: &Object) -> Result<LexicalTokenProfile, ToolError> {
@@ -370,7 +389,22 @@ pub(super) fn input_schema(context: bool) -> Value {
     };
     properties.insert(
         "reference".into(),
-        string_schema(4096, "Full visible ref, such as refs/heads/main."),
+        string_schema(
+            MAX_REF_NAME_LEN as u64,
+            "Full visible UTF-8 ref. Supply exactly one of reference and reference_hex.",
+        ),
+    );
+    properties.insert(
+        "reference_hex".into(),
+        object([
+            ("type", text("string")),
+            ("maxLength", json::number((MAX_REF_NAME_LEN * 2) as u64)),
+            ("pattern", text("^(?:[0-9a-f]{2})+$")),
+            (
+                "description",
+                text("Full visible ref as exact lowercase hex bytes, including non-UTF-8 names returned by frankengit_ref_list. Mutually exclusive with reference."),
+            ),
+        ]),
     );
     properties.insert(
         "terms_hex".into(),
@@ -457,9 +491,13 @@ pub(super) fn input_schema(context: bool) -> Value {
     object([
         ("type", text("object")),
         ("properties", Value::Object(properties)),
+        ("required", Value::Array(vec![text("terms_hex")])),
         (
-            "required",
-            Value::Array(vec![text("reference"), text("terms_hex")]),
+            "oneOf",
+            Value::Array(vec![
+                object([("required", Value::Array(vec![text("reference")]))]),
+                object([("required", Value::Array(vec![text("reference_hex")]))]),
+            ]),
         ),
         ("additionalProperties", Value::Bool(false)),
     ])

@@ -12,7 +12,7 @@
 //! closed set of permitted intent kinds so a leaked key for one plane component
 //! cannot invoke intents owned by another.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -21,9 +21,10 @@ use fgit_crypto::VerifyingKey;
 use fgit_forge::event::plane_channel::is_valid_plane_label;
 use fgit_types::{RepositoryId, TenantId};
 
-use super::PlaneIntentKind;
+use super::{PlaneIntentKind, PlaneQueryKind};
 
 const HEADER: &str = "frankengit-plane-keys-v1";
+const QUERY_HEADER: &str = "frankengit-plane-keys-v2";
 const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 const MAX_PINNED_KEYS: usize = 128;
 
@@ -58,6 +59,9 @@ pub struct PlaneKeyRing {
     pub tenant_id: TenantId,
     pub repository_id: RepositoryId,
     pub keys: Vec<PinnedPlaneKey>,
+    // Query authority is opt-in and belongs to an exact rotation entry, never
+    // merely a reusable key label. Existing v1 files and new() grant none.
+    query_permissions: BTreeMap<(String, [u8; 32]), BTreeSet<PlaneQueryKind>>,
 }
 
 impl PlaneKeyRing {
@@ -93,7 +97,36 @@ impl PlaneKeyRing {
             tenant_id,
             repository_id,
             keys,
+            query_permissions: BTreeMap::new(),
         })
+    }
+
+    /// Explicitly grant read queries to one already-pinned key entry.
+    pub fn with_query_permissions(
+        mut self,
+        key_id: &str,
+        verifying_key: &VerifyingKey,
+        allowed_queries: BTreeSet<PlaneQueryKind>,
+    ) -> Result<Self, String> {
+        if !self
+            .keys
+            .iter()
+            .any(|key| key.key_id == key_id && key.verifying_key == *verifying_key)
+        {
+            return Err("query permissions name an unpinned key entry".to_owned());
+        }
+        self.query_permissions.insert(
+            (key_id.to_owned(), *verifying_key.as_bytes()),
+            allowed_queries,
+        );
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn permits_query(&self, key: &PinnedPlaneKey, kind: PlaneQueryKind) -> bool {
+        self.query_permissions
+            .get(&(key.key_id.clone(), *key.verifying_key.as_bytes()))
+            .is_some_and(|allowed| allowed.contains(&kind))
     }
 
     /// Load and strictly validate an operator-owned private key file.
@@ -189,11 +222,12 @@ impl PlaneKeyRing {
             .next()
             .ok_or_else(|| "plane key file is missing its header line".to_owned())?;
         let header_parts: Vec<&str> = header_line.split_whitespace().collect();
-        if header_parts.len() != 3 || header_parts[0] != HEADER {
+        if header_parts.len() != 3 || !matches!(header_parts[0], HEADER | QUERY_HEADER) {
             return Err(format!(
                 "plane key file header must be '{HEADER} <tenant_hex> <repository_hex>'"
             ));
         }
+        let query_format = header_parts[0] == QUERY_HEADER;
         let tenant_id = TenantId::from_hex(header_parts[1])
             .map_err(|_| "plane key file header contains invalid tenant ID".to_owned())?;
         let repository_id = RepositoryId::from_hex(header_parts[2])
@@ -206,15 +240,17 @@ impl PlaneKeyRing {
         }
 
         let mut keys = Vec::new();
+        let mut query_permissions = BTreeMap::new();
         for (idx, line) in lines.enumerate() {
             if keys.len() >= MAX_PINNED_KEYS {
                 return Err(format!("plane key file exceeds {MAX_PINNED_KEYS} entries"));
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() != 5 {
+            if parts.len() != if query_format { 6 } else { 5 } {
                 return Err(format!(
-                    "plane key entry {} must have 5 whitespace-separated fields: <key_id> <pub_hex> <not_before> <not_after> <intents>",
-                    idx + 1
+                    "plane key entry {} must have {} whitespace-separated fields",
+                    idx + 1,
+                    if query_format { 6 } else { 5 }
                 ));
             }
             let key_id = parts[0].to_owned();
@@ -249,6 +285,21 @@ impl PlaneKeyRing {
                     allowed_intents.insert(kind);
                 }
             }
+            if query_format {
+                let mut allowed_queries = BTreeSet::new();
+                if parts[5] != "none" {
+                    for token in parts[5].split(',') {
+                        let kind = PlaneQueryKind::from_wire_name(token).ok_or_else(|| {
+                            format!(
+                                "plane key entry {} grants unknown query kind {token:?}",
+                                idx + 1
+                            )
+                        })?;
+                        allowed_queries.insert(kind);
+                    }
+                }
+                query_permissions.insert((key_id.clone(), pub_bytes), allowed_queries);
+            }
             keys.push(PinnedPlaneKey {
                 key_id,
                 verifying_key: VerifyingKey::from_bytes(pub_bytes),
@@ -257,7 +308,9 @@ impl PlaneKeyRing {
                 allowed_intents,
             });
         }
-        Self::new(tenant_id, repository_id, keys)
+        let mut ring = Self::new(tenant_id, repository_id, keys)?;
+        ring.query_permissions = query_permissions;
+        Ok(ring)
     }
 
     /// Return all pinned entries matching `key_id` (supports rotation with

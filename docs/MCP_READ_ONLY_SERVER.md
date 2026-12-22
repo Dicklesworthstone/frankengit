@@ -67,6 +67,12 @@ listing, Initial retrieval and source context. The separate `--allow-agent-conte
 ceiling exposes only `frankengit_agent_context`, which also requires `source-read`.
 Neither launch flag grants the other.
 
+Trusted-local `--allow-source` also exposes `frankengit_source_ref_history` for
+canonical creation, movement and deletion of an exact reference, including
+deleted names. It preserves the original snapshot and full-width decimal-string
+positions. This safety-history tool is excluded from sponsored sessions; see
+[reference safety history](REFERENCE_SAFETY_HISTORY.md#authenticated-http-and-trusted-local-mcp).
+
 With `source-history-read`, `--allow-source` exposes only
 `frankengit_source_log`, `frankengit_source_blame`,
 `frankengit_source_historical_tree`, `frankengit_source_historical_blob`, and

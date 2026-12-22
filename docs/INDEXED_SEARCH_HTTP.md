@@ -78,6 +78,7 @@ Optional fields:
 |---|---|
 | `source_mode` | `revalidated` (default) checks current source visibility and reuses the index only for the same namespace, ref, native commit and root tree. `exact` also requires the original repository head/RCR/forge position and retains the original response profile. |
 | `channel` | `content` (default) or `path`; the same channel applies to every term. |
+| `ranked` | `false` by default; `true` selects ANY-term coverage/rarity top-k. Requires `source_mode=revalidated` and forbids `after`. |
 | `token_profile` | `ascii-word-postings-v1` (default) or `unicode-word-postings-v1`; must match the persisted generation and remain unchanged on continuation. |
 | Repeated `path_prefix_hex` | Up to 128 TreeFS-valid raw path prefixes, 4096 bytes each and 32 KiB combined; slash-component matching. |
 | `expected_head`, `expected_commit` | Exact canonical source snapshot token and complete nonzero native commit ID. |
@@ -105,7 +106,50 @@ Punctuation, non-ASCII tokens, regex syntax and unknown channels refuse; they ar
 not silently interpreted as another search language. Prefixes only narrow scope.
 Source service grants are whole-repository reads, not sparse agent capabilities.
 
+## Ranked ANY-term queries
+
+Add `ranked=true` to the same authenticated request to return files containing
+**any** normalized term. The selected channel, token profile and path scope
+still apply. For example, the request above with `ranked=true` searches for
+`needle OR nested` under `dir`, prioritizing files containing both words.
+An absent selector or `ranked=false` preserves ordinary AND matching and paging.
+Only the exact strings `true` and `false` are accepted.
+
+Ranked queries use `type: source_search_index_ranked` and
+`profile: source-lexical-coverage-rarity-v1`, with `query_mode: any` and
+`candidate_scan_complete: true`. Ordering is descending distinct matched-term
+count, descending inverse-frequency weight, then ascending raw path. The weight
+is the integer sum `floor((N + 1) * 65536 / (df + 1))` over matched terms, where
+`N` includes every indexed document in the query's path scope and `df` counts
+documents containing the term in that scope. This uses complete corpus
+statistics, including matches beyond the returned top-k.
+
+The response adds numeric `scoped_documents`, `matched_documents`,
+`term_document_frequencies` (aligned with normalized `terms_hex`) and
+`rarity_scale: 65536`. `ranking_order` is
+`["matched_terms_desc", "rarity_q16_desc", "raw_path_asc"]`. Each hit includes
+numeric `matched_terms`, canonical decimal-string `rarity_q16` and ordered
+first-occurrence spans for just the terms it contains. Sparse `query_index`
+values refer to the original normalized query, not a renumbered hit-local list.
+
+The full bounded candidate scan must finish before any ranked result succeeds.
+`complete:false` means additional matching documents were excluded by `limit`;
+`next_after` is always null. To retrieve more, repeat the query with a larger
+limit and its original source and exact index pins. A document-ID cursor cannot
+continue relevance order. `ranked=true` with `after` returns
+`unsupported_ranked_continuation`; exact source mode returns
+`unsupported_ranked_source_mode`.
+
+The existing current-source and indexed-source envelopes, native hash domain,
+omission inventory, source authorization and finite read/output budgets remain
+in force. `candidate_scan_complete` describes the indexed query scope;
+`coverage_complete` separately describes omitted source files. Neither a
+complete top-k nor zero matches establishes absence in an omitted file.
+
 ## Responses and continuation
+
+The following pagination contract applies to ordinary AND queries. Ranked
+queries use the top-k contract above.
 
 The default response uses `type: source_search_index_current` and
 `profile: source-lexical-revalidated-v1`. It preserves `current_source` and

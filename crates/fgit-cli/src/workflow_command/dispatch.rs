@@ -2,6 +2,8 @@
 
 use super::{Options, parse};
 use std::io::Write;
+mod parameters;
+type DispatchInputs = std::collections::BTreeMap<Vec<u8>, Vec<(String, String)>>;
 
 const USAGE: &str = "usage: fg workflow dispatch <storage-root> <tenant-id> <repository-id> <ref>
   --trusted-local --event push|workflow_dispatch
@@ -10,6 +12,8 @@ const USAGE: &str = "usage: fg workflow dispatch <storage-root> <tenant-id> <rep
   --expected-head <snapshot-token> --expected-commit <native-oid>
   [--expected-incarnation <id>] [--object-format sha1|sha256]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
+  [--dispatch-input <workflow-path:NAME=VALUE> ...]
+  [--dispatch-input-hex <workflow-path-hex:NAME=VALUE> ...]
   [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
   [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
   [--artifact-root <absolute-private-directory>]
@@ -28,6 +32,10 @@ all of them, and execute those declaring the selected event. All selected code
 must be trusted with your host-user privileges. This is NOT a hostile-code sandbox.
 The event is an operator-supplied selection key, not evidence of an accepted push.
 No unattended trigger, automatic retry, secret injection or green check is created.
+Manual input values require --event workflow_dispatch and name exact workflow
+files. Every supplied name/type and required/defaulted value is validated before
+any child starts. Values enter declared env bindings, never shell interpolation.
+At most 64 explicit values and 64 KiB total; saved plans retain them (not secrets).
 
 At most 32 definitions, 1 MiB workflow text, 128 selected jobs and 512 selected
 steps. Workflows share the selected run and captured-output budgets, defaulting
@@ -58,12 +66,12 @@ No matching triggers yields an explicit zero-run report, not a passing check.
 Exit 0: selected runs succeeded (possibly zero); 1: non-green/stopped dispatch;
 2: invalid request, infrastructure, output or node-close failure.";
 
-fn options(args: &[String]) -> Result<(Options, String), String> {
+fn options(args: &[String]) -> Result<(Options, String, DispatchInputs), String> {
     if args.first().map(String::as_str) != Some("dispatch") || args.len() < 5 {
         return Err(USAGE.into());
     }
     if args.len() > 2102
-        || args.iter().any(|s| s.len() > 8192)
+        || args.iter().any(|s| s.len() > 16384)
         || args.iter().map(String::len).sum::<usize>() > 128 * 1024
     {
         return Err("dispatch arguments exceed the bounded profile".into());
@@ -73,6 +81,7 @@ fn options(args: &[String]) -> Result<(Options, String), String> {
     let mut ordinary = args[..5].to_vec();
     ordinary[0] = "run".into();
     let mut event = None;
+    let mut dispatch_inputs = DispatchInputs::new();
     let mut cursor = 5;
     while cursor < args.len() {
         let flag = &args[cursor];
@@ -82,6 +91,12 @@ fn options(args: &[String]) -> Result<(Options, String), String> {
                 return Err("supply one --event: push or workflow_dispatch".into());
             }
             event = Some(value.clone());
+            cursor += 2;
+        } else if matches!(flag.as_str(), "--dispatch-input" | "--dispatch-input-hex") {
+            let value = args
+                .get(cursor + 1)
+                .ok_or("missing dispatch input selector")?;
+            parameters::insert(&mut dispatch_inputs, value, flag == "--dispatch-input-hex")?;
             cursor += 2;
         } else {
             ordinary.push(flag.clone());
@@ -103,7 +118,9 @@ fn options(args: &[String]) -> Result<(Options, String), String> {
                 .into(),
         );
     }
-    Ok((parsed, event.ok_or("--event is mandatory")?))
+    let event = event.ok_or("--event is mandatory")?;
+    parameters::validate(&dispatch_inputs, &parsed.workflow, &event)?;
+    Ok((parsed, event, dispatch_inputs))
 }
 
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
@@ -111,20 +128,20 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(0);
     }
-    let (options, event) = options(args)?;
+    let (options, event, dispatch_inputs) = options(args)?;
     #[cfg(target_os = "linux")]
     {
-        execute(options, &event)
+        execute(options, &event, &dispatch_inputs)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (options, event);
+        let _ = (options, event, dispatch_inputs);
         Err("trusted workflow dispatch requires Linux; no alternative runner is selected".into())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn execute(options: Options, event: &str) -> Result<u8, String> {
+fn execute(options: Options, event: &str, dispatch_inputs: &DispatchInputs) -> Result<u8, String> {
     use fgit_node::{NodeConfig, OneNode};
     let artifact_config = options
         .artifacts
@@ -158,7 +175,7 @@ fn execute(options: Options, event: &str) -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
         let (result, cleanup) = super::with_signal_request(&node, signals, |request| {
             node.runtime()
-                .block_on(node.dispatch_trusted_workflows_with_artifacts_in(
+                .block_on(node.dispatch_trusted_workflows_with_inputs_in(
                     request,
                     &options.reference,
                     &options.workflow,
@@ -169,6 +186,7 @@ fn execute(options: Options, event: &str) -> Result<u8, String> {
                     expected,
                     options.limits,
                     artifact_config.as_ref(),
+                    dispatch_inputs,
                 ))
                 .map_err(|e| e.to_string())
         })?;
@@ -230,6 +248,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_parameters_are_distinct_from_source_prefixes_and_survive_intake() {
+        let mut input = args();
+        input[7] = "workflow_dispatch".into();
+        input.extend([
+            "--dispatch-input".into(),
+            ".github/workflows/release.yml:version=1.2=3:beta".into(),
+            "--dispatch-input-hex".into(),
+            "2e6769746875622f776f726b666c6f77732fff2e796d6c:ship=false".into(),
+        ]);
+        let (parsed, event, values) = options(&input).unwrap();
+        assert_eq!(event, "workflow_dispatch");
+        assert_eq!(parsed.inputs, [b".github".to_vec()]);
+        assert_eq!(
+            values[b".github/workflows/release.yml".as_slice()],
+            [("version".into(), "1.2=3:beta".into())]
+        );
+        assert_eq!(
+            values[b".github/workflows/\xff.yml".as_slice()],
+            [("ship".into(), "false".into())]
+        );
+        input[7] = "push".into();
+        assert!(options(&input).is_err());
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn dispatch_preserves_shared_execution_budgets_and_refuses_ambiguous_flags() {
         assert_eq!(options(&args()).unwrap().0.limits, Default::default());
@@ -242,7 +285,7 @@ mod tests {
         ] {
             input.extend([flag.into(), value.into()]);
         }
-        let (parsed, event) = options(&input).unwrap();
+        let (parsed, event, _) = options(&input).unwrap();
         assert_eq!(event, "push");
         assert_eq!(parsed.limits.step_timeout.as_secs(), 900);
         assert_eq!(parsed.limits.run_timeout.as_secs(), 1800);
@@ -268,7 +311,7 @@ mod tests {
             "--max-artifact-input-total-mib".into(),
             "2".into(),
         ]);
-        let (parsed, event) = options(&input).unwrap();
+        let (parsed, event, _) = options(&input).unwrap();
         assert_eq!(event, "push");
         let config = parsed.artifacts.unwrap().node_config().unwrap();
         assert!(config.selections().is_empty());
@@ -317,7 +360,7 @@ mod tests {
 
     #[test]
     fn dispatch_preserves_explicit_trust_source_pins_and_directory_selection() {
-        let (parsed, event) = options(&args()).unwrap();
+        let (parsed, event, _) = options(&args()).unwrap();
         assert_eq!(event, "push");
         assert_eq!(parsed.workflow, b".github/workflows");
         assert_eq!(parsed.inputs, [b".github".to_vec()]);
@@ -370,7 +413,7 @@ mod tests {
         let mut input = args();
         input[9] = "--event".into();
         input[11] = "--event".into();
-        let (parsed, event) = options(&input).unwrap();
+        let (parsed, event, _) = options(&input).unwrap();
         assert_eq!(event, "push");
         assert_eq!(parsed.workflow, b"--event");
     }
@@ -422,7 +465,7 @@ mod tests {
             "--max-artifact-total-mib".into(),
             "6".into(),
         ]);
-        let (parsed, event) = options(&input).unwrap();
+        let (parsed, event, _) = options(&input).unwrap();
         assert_eq!(event, "push");
         let contract = parsed.artifacts.unwrap().node_config().unwrap();
         assert_eq!(contract.selections().len(), 2);
@@ -446,7 +489,7 @@ mod tests {
             "--max-artifact-total-mib".into(),
             "6".into(),
         ]);
-        let (parsed, event) = options(&input).unwrap();
+        let (parsed, event, _) = options(&input).unwrap();
         assert_eq!(event, "push");
         let config = parsed.artifacts.unwrap().node_config().unwrap();
         assert!(config.capture_logs());

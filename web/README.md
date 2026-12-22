@@ -16,7 +16,8 @@ Run everything through [`scripts/site.sh`](scripts/site.sh):
 | `serve` | Serves `out` locally on port 8788 (`PORT` overrides), running the real `worker.js` |
 | `dev` | `build`, then `serve` |
 | `share [--replace]` | Renders the link-preview images in `media/share/` with Chrome. Rerun after changing a chapter title; the build only copies them |
-| `test` | Typechecks `src/` (the Worker through its declaration file, `worker.d.ts`) |
+| `test` | Typechecks `src/`, tests generated pages, and runs the hosted-account contracts |
+| `test-auth` | Runs the hosted-account contracts with Node 24+, without building the site |
 | `smoke [url]` | Opens every page at desktop and phone sizes in Chrome. Fails on an HTTP error, a console error, sideways scrolling or a figure that never starts |
 | `deploy` | `build`, then `wrangler deploy` |
 
@@ -43,7 +44,7 @@ Run everything through [`scripts/site.sh`](scripts/site.sh):
 The Worker routes `/forge/<slug>.git/` to an exact configured origin, route and repository ID. The legacy `FORGE_ORIGIN` + `FORGE_ROUTE` settings configure the `frankengit` slug. In production the origin is a Cloudflare Tunnel to `fg serve-http` listening on loopback.
 
 - An explicit `Authorization` header reaches fg unchanged, including a stock Git client's Basic credentials and canonical personal access tokens. Invalid or revoked credentials are never retried with the operator's identity. This allows fg to enforce the caller's current collaborator grants and write scopes.
-- Without an explicit header, an exact `__Host-frankengit-session=fg_ses_<64 lowercase hex>` cookie becomes a Bearer session. Other cookies are not forwarded. Malformed or duplicate session cookies refuse; cookie-authenticated mutations require the request's actual same-origin `Origin`. The Worker does not issue sessions. The current native profile accepts sessions on account self-management routes and deliberately refuses them on generic Git/forge routes; those routes still require a supported personal access token for authenticated access. Hosted sign-in and any broader session grant remain separate work.
+- Without an explicit header, an exact `__Host-frankengit-session=fg_ses_<64 lowercase hex>` cookie becomes a Bearer session. Other cookies are not forwarded. Malformed or duplicate session cookies refuse; cookie-authenticated mutations require the request's actual same-origin `Origin`. The hosted sign-in flow below obtains a session minted by fg. The native profile accepts sessions on account self-management routes and refuses them on generic Git/forge routes; those routes require a supported personal access token for authenticated access.
 - Anonymous access requires a fresh authenticated `GET <route>/api/v1/visibility` answer that matches the configured route and repository ID, reports controlled public visibility, and names an active or read-only owner. The `FORGE_TOKEN` secret is used only for that bounded probe. Content is then requested **without** an operator credential, through fg's native public-read authorization, and visibility is checked again before returning the response. Closing, deleted, uncontrolled, missing and unverifiable repositories refuse.
 - `/forge/_status` (optionally `?repository=<slug>`) follows the same public visibility checks and reads the Git advertisement anonymously. Ref counts and the main tip are omitted on refusal. Visibility replies are bounded to 8 KiB and six seconds; advertisements to 4 MiB and six seconds.
 - Every repository response uses `Cache-Control: no-store` and varies on Authorization and Cookie. Origin requests also bypass caches. Private and missing Git routes have the same 401 response and Basic/Bearer challenges, so Git can request credentials without learning whether a private route exists. An origin failure during a forwarded operation returns 503; it does not establish that a write was uncommitted.
@@ -73,6 +74,188 @@ FORGE_ORIGIN=http://127.0.0.1:8091 FORGE_ROUTE=/<repository-id>.git FORGE_TOKEN=
 ```
 
 Setting `FORGE_UI_DIR` to `../crates/fgit-node/src/smart_http/server/browser` makes the local server use the interface's HTML, CSS and scripts from the working tree instead of those compiled into the running `fg`, so interface changes show up without a rebuild.
+
+## Hosted GitHub sign-in and account settings
+
+The Worker serves `/signin`, GitHub OAuth start/callback, `/account`, token creation/revocation,
+SSH key management, and canonical sign-out. This slice signs in **already-provisioned human accounts** whose
+canonical identity is `ExternalNumericId { provider: "github", external_id, login }`.
+The numeric GitHub ID selects the account; renaming or re-registering a login cannot select
+another principal. Unknown identities are refused. Invitation/signup, email-link sign-in,
+terms acceptance, and repository provisioning remain open work under `frankengit-epic-zy8q.27`.
+
+The GitHub consent requests only `user:email`, uses state and S256 PKCE, and requires a verified
+email from the authenticated email endpoint. The provider token and email addresses are
+discarded after the profile check. They never become a Git credential or a stored account
+directory. The browser receives only fg's newly committed session, in a host-only
+`__Host-frankengit-session` cookie with Secure, HttpOnly, SameSite=Lax and a bounded Max-Age.
+OAuth callbacks are single-use and bound to a separate HttpOnly browser nonce.
+
+`HostedSignInBroker` is a SQLite-backed Durable Object. One object owns each configured
+tenant/repository/sender-key tuple. Its storage contains bounded OAuth flows, salted client
+rate buckets, a monotone sender counter, configuration/incarnation pins, and at most one
+pending **exact signed frame**. It contains no canonical accounts, PATs, session secrets or
+GitHub tokens. Storage transactions cover state changes; outbound requests never run inside
+`blockConcurrencyWhile`. The first implementation permits ten starts per client per minute
+and at most 256 retained flows, each expiring after ten minutes.
+
+After issuance, the broker re-reads the exact canonical session and repository incarnation
+before releasing the credential. A repository recreation or revoked/deprovisioned principal
+therefore cannot turn a stale issuance response into a usable browser sign-in.
+
+### Configure the native authority and Worker
+
+Provision the account through the trusted-local `fg account create` operation, and configure
+the repository's administrator policy and canonical ownership. Select the same identity
+repository in `AUTH_FORGE_SLUG` and the Worker repository map. Start `fg serve-http` with its
+ratified tunnel/proxy profile, the exact `--trusted-origin`, `--plane-keys-file`, and
+`--plane-credential-key-file`. The node remains loopback-only and performs no OAuth HTTPS calls.
+
+The private plane key file uses the v2 format from
+[`PLANE_ACCOUNT_INTENTS.md`](../docs/PLANE_ACCOUNT_INTENTS.md). Grant the dedicated sign-in key
+only these mutation kinds:
+
+```text
+start_account_session,end_account_session
+```
+
+Its separate query permission column must be:
+
+```text
+lookup_account_identity,resolve_own_outcome
+```
+
+Existing v1 key files grant no query permissions. The broker uses the query to read the current
+account version, next session identifier, principal lifecycle, and sender high-water mark from
+one canonical basis. The query also reports canonical session usage and the native limit at
+its signed timestamp. A full account is refused before allocating a sender sequence, so one
+account reaching its session limit cannot occupy the shared recovery slot. Creation refuses
+a backwards clock step after the lookup. It submits an exact-version session request through the ordinary signed
+intent route. A query cannot mint, stage, seal, advance a sequence or mutate an account.
+
+Set these deployment values; secrets go through `wrangler secret put`, never checked-in vars:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `AUTH_PUBLIC_ORIGIN` | variable | Exact HTTPS browser origin; defaults to the checked-in `https://frankengit.com` |
+| `AUTH_FORGE_SLUG` | variable, optional | Identity repository's configured slug; defaults to `frankengit` |
+| `AUTH_TENANT_ID` | variable | Native tenant ID, exactly 32 lowercase hex characters |
+| `AUTH_PLANE_KEY_ID` | variable | Dedicated pinned sender key ID |
+| `AUTH_PLANE_SIGNING_KEY_PKCS8` | secret | Canonical base64 of the Ed25519 PKCS#8 DER private key; fg pins its public key |
+| `AUTH_CREDENTIAL_KEY_ID` | variable | Public 64-hex fingerprint of the native credential minting key; **never** the seed |
+| `GITHUB_OAUTH_CLIENT_ID` | variable or secret | OAuth application's client ID |
+| `GITHUB_OAUTH_CLIENT_SECRET` | secret | OAuth application's client secret |
+| `AUTH_SESSION_SECONDS` | variable, optional | Session lifetime; defaults to 3,600 seconds and is bounded to 86,400 |
+| `HOSTED_SIGNIN` | Durable Object binding | Bound in `wrangler.jsonc` with the `hosted-signin-v1` SQLite migration |
+
+Register `${AUTH_PUBLIC_ORIGIN}/auth/github/callback` as the OAuth callback URL. Remote native
+origins must use HTTPS; literal loopback HTTP is allowed for a colocated development listener.
+Deploying the Worker applies the declared Durable Object migration. No live client ID, private
+key, minting seed, OAuth secret, or deployment action is supplied by this source change.
+
+The static Bun preview has no Durable Object binding. Use Wrangler's local Worker/SQLite
+runtime with an HTTPS public origin for auth integration, or a configured staging deployment.
+The recorded-response unit tests below exercise the production handlers and disk persistence;
+they do not establish live GitHub, Cloudflare, or native-fg integration.
+
+### Use and recover the account flow
+
+Successful sign-in lands at `/account`. The page reads the account and token list directly
+from fg with the visitor's session. Its token form defaults to explicit Git read/receive and
+source read/publish scopes. The native account API validates all scope and lifecycle rules.
+The PAT is shown only in the immediate successful response; use it as the password when stock
+Git prompts. Subsequent lists show credential metadata and canonical revoke controls. Sign-out
+calls fg's current-session end operation and clears the cookie only after confirmed completion
+or canonical rejection of an already-invalid session. Every account response is `no-store`.
+The account page also shows the canonical active-session count and offers **Sign out everywhere**.
+That action ends all browser sessions through fg's existing end-all operation, including the
+current session. It is useful after a lost browser or before the account reaches its session
+limit; personal access tokens have their own revoke controls.
+
+The **SSH keys** link opens `/account/ssh-keys`. It lists active and removed keys with their
+native key IDs and standard OpenSSH SHA-256 fingerprints. Add a label and the Ed25519 public
+key from a `.pub` file, or its 64-character hexadecimal public key. The page normalizes the
+public bytes before submission and rejects private-key input, other algorithms, multiple keys,
+and malformed encodings. Compare the displayed fingerprint with
+`ssh-keygen -lf ~/.ssh/id_ed25519.pub` on the device that holds the private key.
+
+| Browser request | Session-authenticated native account operation |
+| --- | --- |
+| `GET /account/ssh-keys` | Read the account and `GET /api/v1/account/ssh-keys` |
+| `POST /account/ssh-keys` | `POST /api/v1/account/ssh-keys` with the public key, label and form idempotency key |
+| `POST /account/ssh-keys/<key-id>/remove` | `POST /api/v1/account/ssh-keys/<key-id>/remove` with a reason and form idempotency key |
+
+These requests use the visitor's existing session and fg's canonical account operations.
+The browser cannot select an account, principal, key ID to allocate, or authority server.
+Read-only and closing accounts cannot add a key; existing keys retain their remove controls.
+SSH authentication still requires a server configured for account keys and the current
+repository and account permissions. Account keys and repository deploy keys remain distinct.
+
+The adapter checks the account identity on lists and the exact key, account, label and
+transaction receipt on successful writes. Key IDs retain their full unsigned 64-bit precision.
+Every mutation requires the actual same-origin `Origin`; response bodies are private and
+uncacheable. Forms are bounded to 8 KiB, key input to 2 KiB, and native responses to 1 MiB
+and at most 4,096 key records. A lost or malformed write response stays unconfirmed and is
+never retried automatically. Inspect the key list before retrying or removing a key after an
+uncertain result. The hosted contract tests exercise this adapter; they do not establish a live
+provider sign-in or SSH transport qualification.
+
+The **Account status** link opens `/account/lifecycle`. It reads the canonical lifecycle notice
+and owned-repository inventory from `GET /api/v1/account`, preserving full unsigned 64-bit
+account IDs and timestamps. Repository routes are displayed as data; the inventory does not
+claim collaborator access or make a browser session into a Git credential.
+
+Active and read-only accounts can request closure at `POST /account/close` after typing
+`CLOSE`. The adapter sends only a reason and form idempotency key to the existing native close
+endpoint. The server supplies the request time and seven-day notice, immediately disables
+account writes, and returns the deletion eligibility date. Reaching that date does not itself
+delete the account: deletion requires the separate native retention decision. A closing account
+can use `POST /account/close/cancel` before the deadline; the server rechecks eligibility and
+restores the prior active or read-only state. Cancellation never lifts an existing read-only
+restriction. The status page shows the current notice and allowed action instead of assuming
+that an earlier response still describes current state.
+
+Both forms require the actual same-origin `Origin` and an existing account session. The browser
+cannot supply an account, principal, notice period, deletion timestamp, or authority server.
+Successful receipts must match the account, operation and native timestamp relationships;
+closure also binds the actor and reason. Lost or unusable write responses remain unconfirmed,
+without automatic retry; follow **Check your account status** to read the current state before
+submitting another request. All lifecycle responses retain the account pages' no-store, bounded
+body and script-free policy. These adapter tests do not establish a live hosted deletion journey
+or add an account-export download endpoint.
+
+Before any plane mutation is sent, its exact bytes and recovery metadata are durable. A failed
+or lost response retains that slot. The next callback or alarm queries the original sender,
+actor, sequence, body digest and full-frame digest. If a session committed without a delivered
+native reply, the broker reads that exact session and revokes it through a fresh version-checked
+intent before proceeding. Temporary principal deprovisioning does not replace revocation:
+reactivation must not revive the orphan. An interrupted request can resend only its original
+bytes. Once the broker has verified the native credential and cleared its pending slot, a
+subsequently lost browser response cannot replay the secret; that session expires normally.
+
+A directly observed native terminal-refusal receipt binds the sender, sequence, intent and
+full-frame digest and permits immediate cleanup. A common account-version conflict has a
+separate safe recovery: one canonical lookup must show the same account/incarnation, a newer
+account version, and a sender high-water below the pending sequence. Those coupled facts
+prove the old exact version cannot publish, including from an in-flight attempt. The broker
+checks the journaled version against the signed bytes, releases an obsolete start, and uses a
+later sequence. An obsolete end retains its revocation duty and is retried at a fresh version.
+
+The native query currently proves committed outcomes from authenticated canonical history.
+Unverifiable refusal seals remain `unknown`; unknown is never treated as non-commit. An expired
+pending frame without either of the proofs above can therefore block this sender until the
+original session's maximum lifetime ends or canonical recovery succeeds. After that lifetime, a late publication cannot create a
+live credential; the broker can release custody while retaining its advanced counter. It does
+not relabel the unknown transaction as refused or reuse its sequence. A changed repository
+incarnation, signing configuration or minting fingerprint fails closed. Rotate to a separately
+pinned sender key for deliberate configuration changes and reconcile old pending work before
+retiring that sender. Do not roll back or erase the durable sender state as a retry mechanism.
+
+Run `bash web/scripts/site.sh test-auth` with Node 24+ for the OAuth/state/cookie, exact wire,
+SQLite reopen, ambiguous-response recovery, and settings contracts. The native query and
+credential race tests live under `crates/fgit-node/src/plane_channel/`; execute those in the
+normal native verification lane before production rollout. No live-provider or first-push
+E2E claim follows from these recorded-response tests.
 
 ## Generated repository pages
 

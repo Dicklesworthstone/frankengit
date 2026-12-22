@@ -312,19 +312,13 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
             "agent_operation_not_granted"
         );
     }
-    assert!(
-        !backend
-            .tools()
-            .iter()
-            .any(|tool| tool.name == "frankengit_source_publish")
-    );
-    assert_eq!(
-        backend
-            .call("frankengit_source_publish", &Object::new())
-            .unwrap_err()
-            .code,
-        "tool_not_granted"
-    );
+    for name in ["frankengit_source_publish", "frankengit_source_ref_history"] {
+        assert!(!backend.tools().iter().any(|tool| tool.name == name));
+        assert_eq!(
+            backend.call(name, &Object::new()).unwrap_err().code,
+            "tool_not_granted"
+        );
+    }
     assert_eq!(
         backend
             .call(

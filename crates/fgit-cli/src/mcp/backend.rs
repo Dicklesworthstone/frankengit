@@ -26,6 +26,7 @@ mod pull_reviews;
 mod pull_writes;
 mod pulls;
 mod queues;
+mod ref_history;
 mod refs;
 mod related;
 mod retrieval;
@@ -276,6 +277,9 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
             candidate::tool()
         });
         tools.push(refs::tool());
+        if options.agent_token_file.is_none() {
+            tools.push(ref_history::tool());
+        }
         tools.push(default_branch::read_tool());
         tools.push(graph_views::read_tool());
         tools.extend(retrieval::tools());
@@ -609,6 +613,9 @@ impl NodeTools {
         }
         if self.options.reads.source() && name == refs::NAME {
             return refs::call(self, args);
+        }
+        if self.options.reads.source() && name == ref_history::NAME {
+            return ref_history::call(self, args);
         }
         if self.options.reads.source() && name == tags::INSPECT {
             return tags::inspect(self, args);

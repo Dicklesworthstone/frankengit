@@ -1,11 +1,13 @@
-# Paginated MCP indexed source search
+# MCP indexed source search: pages and ranked results
 
 `frankengit_source_search_index` exposes complete, bounded page sequences over
 the existing persisted native lexical and path indexes. It fills the paging gap
 between a small Initial/context result and an exhaustive indexed document
 search. It uses the same source selection, immutable generation reader,
-current-source verification and complete-page renderer as
+current-source verification and complete-result renderer as
 [the indexed HTTP API](INDEXED_SEARCH_HTTP.md).
+An explicit `ranked:true` selects the native ANY-term coverage/rarity scorer for
+exploratory queries; the default remains paginated AND matching.
 
 The tool requires `--allow-source`. An ordinary trusted-local launch supplies
 operator source-read authority; a sponsored launch independently authenticates
@@ -52,8 +54,8 @@ The default index stores whole ASCII alphanumeric/underscore words. An explicit
 lowercase conversion; the persisted generation must use the same profile.
 See [Unicode source search](UNICODE_SOURCE_SEARCH.md) for rebuilding an index,
 combining-mark semantics and the limits on normalization. Query tokens are
-lowercased, sorted, deduplicated and conjoined: every returned document contains
-every normalized token in the selected channel. `content` searches regular-file
+lowercased, sorted and deduplicated. The default conjunction requires every
+normalized token in each returned document. `content` searches regular-file
 bytes; `path` searches raw repository path bytes. Each row contains the first
 original byte span of each normalized token, rather than every occurrence.
 
@@ -69,6 +71,7 @@ without selecting `src2/file.rs`. They narrow the existing source grant.
 | `path_prefixes_hex` | Optional array of up to 128 native raw prefixes, at most 4,096 decoded bytes each and **8,192 decoded bytes combined**. |
 | `source_mode` | `revalidated` by default; `exact` is explicit. |
 | `channel` | `content` by default, or `path`. All terms use one channel. |
+| `ranked` | Optional JSON boolean, false by default. True selects ANY-term coverage/rarity top-k, requires revalidated source mode and forbids `after`. |
 | `token_profile` | `ascii-word-postings-v1` by default, or explicit `unicode-word-postings-v1`. Must match the retained generation and remain unchanged on continuation. |
 | `expected_head` | Optional exact current algorithm-qualified authority snapshot token; mandatory on continuation. |
 | `expected_commit` | Optional exact nonzero native commit, 40 or 64 lowercase hex digits according to the launch hash domain; mandatory on continuation. |
@@ -138,6 +141,45 @@ Authority movement, commit movement, an unavailable retained generation, or an
 unresolved minimum checkpoint refuses. A cursor does not authorize a historical
 source read, and changing the query creates a different search. Restart with a
 new first-page request when a new source snapshot is intended.
+
+## Ranked ANY-term queries
+
+Add `"ranked": true` to the example arguments and supply multiple `terms_hex`
+to find files matching any of those words. The same source-read launch ceiling,
+canonical sponsored credential checks, channel, token profile, path scope and
+generation selection apply. No new tool or broader grant is required.
+
+The result uses `type:"source_search_index_ranked"`,
+`profile:"source-lexical-coverage-rarity-v1"`, `query_mode:"any"` and
+`candidate_scan_complete:true`. It includes `scoped_documents`,
+`matched_documents`, per-query-term `term_document_frequencies`,
+`rarity_scale:"65536"` and per-hit `matched_terms` and `rarity_q16`. All of these
+counters, including array entries, are canonical decimal strings in MCP.
+`ranking_order` is
+`["matched_terms_desc", "rarity_q16_desc", "raw_path_asc"]`.
+
+Hits are ordered by descending number of distinct matched terms, descending
+inverse-frequency weight, then ascending raw path bytes. Scores use the
+[native coverage/rarity formula](PERSISTENT_LEXICAL_INDEX.md#ranked-exploratory-queries)
+over the entire selected indexed path scope, never just the returned hits.
+Each hit contains first-occurrence spans for the terms it actually contains;
+their increasing `query_index` values may skip absent terms. They still index
+the complete normalized `terms_hex` array.
+
+`complete` means all matching indexed documents fit within the requested limit.
+A truncated top-k has `complete:false` and `next_after:null`; there is no
+document-ID continuation for relevance ordering. Repeat with a larger limit
+and the original `expected_head`, `expected_commit`, `index_token` and
+`index_number` to request more from the same source/generation. The existing
+100-hit tool ceiling and finite work, payload and response limits still apply.
+
+`ranked:true` with exact source mode refuses as
+`unsupported_ranked_source_mode`; any `after` argument refuses as
+`unsupported_ranked_continuation`. Non-boolean selectors refuse as
+`invalid_ranked_selector`. The adapter validates score arithmetic, rank order,
+unique document identities, sparse spans and complete-corpus frequency
+consistency before normalizing the result. Current and indexed provenance and
+the full omission inventory remain separate from ranking completeness.
 
 ## Current-source and exact modes
 

@@ -405,6 +405,11 @@ pub(super) fn lower(node: &Node) -> Result<Vec<Trigger>, WorkflowRefusal> {
                     Node::Scalar { value, .. } if value.is_empty() => {}
                     Node::Mapping { entries, .. } => {
                         for (key, value, span) in entries {
+                            // graph::lower validates this entire declaration
+                            // through inputs::lower before returning a graph.
+                            if name == "workflow_dispatch" && key == "inputs" {
+                                continue;
+                            }
                             if matches!(key.as_str(), "paths" | "paths-ignore")
                                 && matches!(name.as_str(), "push" | "pull_request")
                             {

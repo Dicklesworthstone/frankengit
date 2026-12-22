@@ -2,8 +2,8 @@
 
 `fg serve-ssh --repositories-file` serves an explicit catalog of existing
 repositories through one encrypted SSH listener. Each route selects a tenant,
-repository, expected canonical incarnation, storage root and live deploy-key
-source. A path is an operator routing hint. The selected node authenticates its
+repository, expected canonical incarnation, storage root and live credential
+source. Canonical-only routes do not require a deploy-key file. A path is an operator routing hint. The selected node authenticates its
 canonical authority head before serving Git; the catalog does not publish
 repository state or create an account/organization identity registry.
 
@@ -76,6 +76,25 @@ engineering/core.git /srv/frankengit/core 11111111111111111111111111111111 22222
 research/models.git /srv/frankengit/models 44444444444444444444444444444444 55555555555555555555555555555555 66666666666666666666666666666666 /etc/frankengit/models.keys read-only -
 ```
 
+The sixth field selects an optional deploy-key file. An absolute path keeps the
+existing strict, live file behavior. `-` selects canonical credentials without
+a file: configure the identity authority for account-owned repositories, or use
+`--canonical-deploy-keys --unowned-repositories` for repository-local deploy
+keys in an explicitly unowned deployment. A route with `-` and neither
+canonical source refuses before any repository root is opened. It never means
+anonymous access.
+
+A canonical-only catalog can therefore use rows such as:
+
+```text
+frankengit-ssh-repositories-v1
+engineering/core.git /srv/frankengit/core 11111111111111111111111111111111 22222222222222222222222222222222 33333333333333333333333333333333 - read-write -
+engineering/tools.git /srv/frankengit/tools 11111111111111111111111111111111 55555555555555555555555555555555 66666666666666666666666666666666 - read-only -
+```
+
+Fill in the real IDs and incarnations, then use the identity-authority listener
+command below. There is no placeholder or generated deploy-key file to maintain.
+
 The final field enables the [receive LFS payload policy](RECEIVE_LFS_PAYLOAD_POLICY.md)
 for that repository, using an existing absolute private custody root. `-`
 disables that optional policy. LFS storage still scopes payloads by tenant,
@@ -87,8 +106,12 @@ choose each route's policy explicitly in the table.
 Every storage root is resolved before any node opens. Duplicate route paths,
 duplicate tenant/repository/incarnation triples, symlink aliases of the same
 root, and ancestor/descendant storage roots refuse the entire catalog. Distinct
-tenants may use the same repository ID. Any malformed row, missing key file,
-invalid identity, stale incarnation, or unavailable required LFS root refuses
+tenants may use the same repository ID with independent standalone credential
+sources. A shared identity authority requires distinct repository IDs across
+all routes, because ownership in that authority is keyed by repository ID;
+otherwise two tenants could resolve to the same ownership record. Source and
+identity-domain checks precede root opening. Any malformed row, missing configured
+key file, invalid identity, stale incarnation, or unavailable required LFS root refuses
 startup before listener bind. A valid first row cannot hide a later failure.
 
 ## Start the listener
@@ -97,10 +120,17 @@ startup before listener bind. A valid first row cannot hide a later failure.
 fg serve-ssh 127.0.0.1:2222 \
   --repositories-file /etc/frankengit/repositories \
   --host-key-file /etc/frankengit/ssh-host-key \
+  --identity-storage-root "$IDENTITY_STORAGE" \
+  --identity-tenant "$IDENTITY_TENANT" --identity-repository "$IDENTITY_REPOSITORY" \
   --allow-receive \
   --max-in-flight 8 \
   --continuous --stop-file /run/frankengit/ssh.stop
 ```
+
+The identity options select the authority that records account ownership for all
+routes. For an explicitly unowned standalone catalog, replace the identity
+options with `--unowned-repositories`. Neither choice is implicit; see
+[SSH repository ownership](GIT_SERVICE_LIFETIME.md#ssh-repository-ownership).
 
 The host-key file uses the existing single-repository SSH host-key format.
 Use the existing [service lifetime controls](GIT_SERVICE_LIFETIME.md) for stop
@@ -133,10 +163,11 @@ authorization. An unknown route, an unauthorized key, a denied service and an
 unavailable authorization source produce the same command refusal, without
 repository data. This is response uniformity, not constant-time route secrecy.
 
-When canonical account/organisation authorization is active (via `v2` per-route
-identity authority, global `--identity-*`, or local canonical ownership), every
-SSH Git command reauthenticates the live canonical `RepositoryAuthorityHead`
-with zero credential caching across commands:
+For a canonical-only row (`-` in the deploy-keys column), each command checks
+the current account/organisation key registry in the configured identity
+authority (per-route `v2` identity, global `--identity-*`, or local canonical
+ownership) and then repository-local canonical deploy keys with zero credential
+caching across commands:
 
 - Human repository owners and explicit `write` collaborators gain read+write;
   `read` collaborators gain read-only.
@@ -150,11 +181,18 @@ with zero credential caching across commands:
 - Removing an account SSH key, removing an organisation member, setting an
   owning account `ReadOnly`, or deprovisioning a principal takes effect on the
   very next SSH command without restarting the listener; revoked account keys
-  never fall back to deploy-key files.
+  never fall back to deploy-key files. No absent-file fallback is synthesized.
 
-Each optional deploy-key file supports the existing legacy and
-[v2 ref-write ceiling](SSH_REF_WRITE_SCOPES.md) formats. It is fully reread at
-each command. Atomically replacing that file changes the principal, read/write
+For a row with a deploy-key file, `--canonical-deploy-keys` explicitly enables
+that canonical chain before the file fallback. A removed account key or revoked
+canonical deploy key refuses instead of falling through. Without that flag, the
+file remains the sole credential source and configured identity adds
+owner-lifecycle checks without admitting another key or widening the source's
+grant.
+
+Each configured deploy-key file supports the existing legacy and
+[v2 ref-write ceiling](SSH_REF_WRITE_SCOPES.md) formats. It is fully reread whenever
+that source is used for a command. Atomically replacing that file changes the principal, read/write
 service grants and ref ceiling for later commands without restarting the
 listener. An already authorized command retains its selected principal and
 ceiling. An invalid replacement grants nothing; there is no last-good-table
@@ -164,11 +202,11 @@ A push requires all three deployment/credential gates:
 
 1. The listener was started with `--allow-receive`.
 2. The catalog row selects `read-write`.
-3. The selected key grants `write`, and every original ref command lies within
-   its ref-write ceiling.
+3. The selected canonical or file credential grants `write`, and every original
+   ref command lies within its ref-write ceiling.
 
 Repository protection and native admission still apply. `write` does not
-grant `read`, and neither catalog mode grants access to an unlisted key. Ref
+grant `read`; a key must be admitted by its selected credential source. Ref
 ceilings are checked before any sibling ref can publish. The routing table is a
 startup snapshot; changing a route, incarnation or deployment ceiling requires
 a controlled restart. Updating a key file alone does not change those bounds.
@@ -234,7 +272,9 @@ cargo test --locked -p fgit-cli --bin fg ssh_server -- --test-threads=1
    `ssh-keygen`, `ssh`, and stock `git clone`/`fetch`/`ls-remote`/`push`,
    verifying org Owner/Maintainer/Member roles, outsider zero-disclosure
    uniformity against absent routes, cross-tenant isolation, live revocation
-   without restart, and startup guards.
+   without restart, and startup guards. The account-security E2E suite
+   (`scripts/e2e/suites/account_security/accounts.sh`) also exercises stock Git
+   push, clone and live key revocation on two canonical-only `v1` routes.
 
 Per the v1 ruling on `frankengit-b5ph`, repository and tenant names are
 immutable in v1, so explicit catalog routing against pinned canonical

@@ -87,6 +87,7 @@ fn arguments(extra: &[&str]) -> Vec<String> {
         "/operator/repositories",
         "--host-key-file",
         "/operator/host-key",
+        "--unowned-repositories",
     ]
     .into_iter()
     .chain(extra.iter().copied())
@@ -262,6 +263,53 @@ fn exact_table_line_and_route_limits_have_one_byte_or_record_refused_twins() {
         MAX_SSH_REPOSITORY_ROUTES,
     );
     assert!(records(&table(&rows)).unwrap_err().contains("64 routes"));
+}
+
+#[test]
+fn routed_ownership_uses_the_same_explicit_contract_before_catalog_io() {
+    let mut base = arguments(&[]);
+    base.retain(|value| value != "--unowned-repositories");
+    assert_eq!(
+        run(&base).err().unwrap(),
+        super::super::identity::REQUIRED
+    );
+    for format in ["sha1", "sha256"] {
+        let mut configured = base.clone();
+        configured.extend(
+            [
+                "--identity-storage-root",
+                "/operator/identity",
+                "--identity-tenant",
+                "11111111111111111111111111111111",
+                "--identity-repository",
+                "22222222222222222222222222222222",
+                "--identity-object-format",
+                format,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let parsed = parse(&configured).unwrap();
+        assert_eq!(
+            parsed.identity.as_ref().unwrap().object_format.as_str(),
+            format
+        );
+        configured.push("--unowned-repositories".into());
+        assert!(
+            parse(&configured)
+                .err()
+                .unwrap()
+                .contains("cannot be combined")
+        );
+    }
+    for extra in [
+        vec!["--unowned-repositories"],
+        vec!["--identity-object-format", "sha1"],
+        vec!["--identity-storage-root", "/operator/identity"],
+    ] {
+        assert!(parse(&arguments(&extra)).is_err(), "{extra:?}");
+    }
+    assert!(parse(&arguments(&[])).unwrap().identity.is_none());
 }
 
 #[test]
@@ -792,20 +840,16 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
 
     // 1. CLI parsing: --unowned-repositories accepted, duplicate refused,
     //    and combined with --identity-* refused.
-    let unowned_args = arguments(&["--unowned-repositories"]);
+    let unowned_args = arguments(&[]);
     assert!(parse(&unowned_args).unwrap().unowned_repositories);
     assert!(
-        parse(&arguments(&[
-            "--unowned-repositories",
-            "--unowned-repositories"
-        ]))
-        .err()
-        .unwrap()
-        .contains("duplicate --unowned-repositories")
+        parse(&arguments(&["--unowned-repositories"]))
+            .err()
+            .unwrap()
+            .contains("duplicate --unowned-repositories")
     );
     assert!(
         parse(&arguments(&[
-            "--unowned-repositories",
             "--identity-storage-root",
             "/tmp/id",
             "--identity-tenant",
@@ -815,7 +859,7 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
         ]))
         .err()
         .unwrap()
-        .contains("--unowned-repositories cannot be combined with --identity-*")
+        .contains("cannot be combined with")
     );
 
     // 2. Without --identity-* and without --unowned-repositories, an unowned/separately-owned
@@ -883,7 +927,7 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     let contradict = open_route_with_identity(&record, cfg, true, false, None, true)
         .expect_err("--unowned-repositories must refuse on locally owned route");
     assert!(
-        contradict.contains("already has a canonical owner"),
+        contradict.contains("SSH ownership assertion refused"),
         "unexpected: {contradict}"
     );
     drop(scratch);
@@ -1082,4 +1126,195 @@ fn capacity_quota_flags_configure_routes_and_refuse_invalid_combinations() {
         err_bad.contains("invalid --capacity-account"),
         "unexpected error: {err_bad}"
     );
+}
+
+#[test]
+fn canonical_only_catalog_rows_keep_file_fallbacks_explicit() {
+    let mut row = fields();
+    row[5] = "-".into();
+    let canonical = records(&table(&[row.join(" ")])).unwrap().pop().unwrap();
+    assert!(canonical.keys.is_none());
+    assert_eq!(canonical.root, Path::new("/srv/frankengit/repository"));
+    assert_eq!(
+        validate_key_source(&canonical, false, None).unwrap_err(),
+        MISSING_KEY_SOURCE
+    );
+    assert!(validate_key_source(&canonical, true, None).is_ok());
+    let identity = IdentityAuthorityConfig::new(
+        PathBuf::from("/operator/identity"),
+        TENANT,
+        REPOSITORY,
+        GitHashAlgorithm::Sha256,
+    );
+    assert!(validate_key_source(&canonical, false, Some(&identity)).is_ok());
+
+    let fallback = record();
+    assert_eq!(
+        fallback.keys.as_deref(),
+        Some(Path::new("/operator/deploy-keys"))
+    );
+    assert!(validate_key_source(&fallback, false, None).is_ok());
+    assert!(validate_key_source(&fallback, true, Some(&identity)).is_ok());
+}
+
+#[test]
+fn a_missing_authorization_source_in_any_route_refuses_before_roots_are_opened() {
+    let scratch = Scratch::new();
+    let mut first = fields();
+    first[1] = scratch
+        .0
+        .join("first-must-not-open")
+        .to_str()
+        .unwrap()
+        .into();
+    let mut second = fields();
+    second[0] = "team/second.git".into();
+    second[1] = scratch
+        .0
+        .join("second-must-not-open")
+        .to_str()
+        .unwrap()
+        .into();
+    second[3] = RepositoryId::from_bytes([0x55; 16]).to_string();
+    second[5] = "-".into();
+    let catalog = scratch.0.join("catalog");
+    private_write(&catalog, &table(&[first.join(" "), second.join(" ")]));
+    let args: Vec<String> = [
+        "serve-ssh",
+        "127.0.0.1:0",
+        "--repositories-file",
+        catalog.to_str().unwrap(),
+        "--host-key-file",
+        scratch.0.join("host-must-not-open").to_str().unwrap(),
+        "--unowned-repositories",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(run(&args).err().unwrap(), MISSING_KEY_SOURCE);
+    assert!(!scratch.0.join("first-must-not-open").exists());
+    assert!(!scratch.0.join("second-must-not-open").exists());
+    assert!(!scratch.0.join("host-must-not-open").exists());
+}
+
+#[test]
+fn canonical_only_routes_open_without_credential_files_in_both_object_formats() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let mut record = record();
+        record.root = scratch.0.join("repository");
+        record.keys = None;
+        let (node, _) = OneNode::init(
+            NodeConfig::new(record.root.clone(), TENANT, REPOSITORY).with_object_format(format),
+        )
+        .unwrap();
+        record.incarnation = node.repository_incarnation_id();
+        node.shutdown().unwrap();
+        let args = arguments(&[]);
+        let options = parse(&args).unwrap();
+        let identity =
+            IdentityAuthorityConfig::new(record.root.clone(), TENANT, REPOSITORY, format);
+
+        for (canonical, identity, unowned) in [(true, None, true), (false, Some(&identity), false)]
+        {
+            for (global, per_route) in [(false, true), (true, false), (true, true)] {
+                record.receive = per_route;
+                let (node, route) = open_route_with_identity(
+                    &record,
+                    configuration(&record, &options, 1).unwrap(),
+                    global,
+                    canonical,
+                    identity,
+                    unowned,
+                )
+                .unwrap();
+                assert_eq!(node.cell_state(), CellState::Serving);
+                assert_eq!(node.object_format(), format);
+                assert_eq!(node.repository_incarnation_id(), record.incarnation);
+                assert!(
+                    format!("{route:?}")
+                        .contains(&format!("allow_receive: {}", global && per_route))
+                );
+                drop(route);
+                node.shutdown().unwrap();
+                assert!(!scratch.0.join("deploy-keys").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_authorization_does_not_hide_an_invalid_configured_fallback() {
+    let scratch = Scratch::new();
+    let mut record = record();
+    record.root = scratch.0.join("must-not-open");
+    let key_file = scratch.0.join("keys");
+    record.keys = Some(key_file.clone());
+    let args = arguments(&[]);
+    let options = parse(&args).unwrap();
+
+    let error = open_route_with_identity(
+        &record,
+        configuration(&record, &options, 1).unwrap(),
+        false,
+        true,
+        None,
+        true,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("invalid route deploy keys"), "{error}");
+    private_write(&key_file, b"bad first row\n");
+    for (contents, mode) in [
+        (b"bad first row\n".to_vec(), 0o600),
+        (format!("{}bad final row\n", deploy_keys()).into_bytes(), 0o600),
+        (deploy_keys().into_bytes(), 0o644),
+    ] {
+        fs::write(&key_file, contents).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(mode)).unwrap();
+        let error = open_route_with_identity(
+            &record,
+            configuration(&record, &options, 1).unwrap(),
+            true,
+            true,
+            None,
+            true,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("invalid route deploy keys"), "{error}");
+        assert!(!record.root.exists());
+    }
+}
+
+#[test]
+fn shared_identity_cannot_alias_repository_ids_across_tenant_routes() {
+    let first = record();
+    let mut second = first.clone();
+    second.route = "other/repository.git".into();
+    second.root = PathBuf::from("/other/repository");
+    second.tenant = TenantId::from_bytes([0x55; 16]);
+    let identity = IdentityAuthorityConfig::new(
+        PathBuf::from("/operator/identity"),
+        TENANT,
+        RepositoryId::from_bytes([0x66; 16]),
+        GitHashAlgorithm::Sha1,
+    );
+    for records in [
+        vec![first.clone(), second.clone()],
+        vec![second.clone(), first.clone()],
+    ] {
+        // Independent standalone credential domains may reuse an ID.
+        assert!(validate_catalog_key_sources(&records, false, None).is_ok());
+        for canonical in [false, true] {
+            assert!(
+                validate_catalog_key_sources(&records, canonical, Some(&identity))
+                    .unwrap_err()
+                    .contains("distinct repository IDs")
+            );
+        }
+    }
+    second.repository = RepositoryId::from_bytes([0x77; 16]);
+    second.keys = None;
+    assert!(validate_catalog_key_sources(&[first, second], false, Some(&identity)).is_ok());
 }

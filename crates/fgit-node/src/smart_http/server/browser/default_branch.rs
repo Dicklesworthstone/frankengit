@@ -21,6 +21,16 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("branches.mjs"),
         )),
+        // The shared reference client imports these data validators. Serving
+        // them does not widen the default-branch transport's closed route set.
+        b"/ui/default-branch/ref-history.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("ref-history.mjs"),
+        )),
+        b"/ui/default-branch/source-reference.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("source-reference.mjs"),
+        )),
         b"/ui/default-branch/pulls-core.mjs" => Some((
             "text/javascript; charset=utf-8",
             include_str!("pulls-core.mjs"),
@@ -113,6 +123,8 @@ mod tests {
             "default-branch.mjs",
             "default-branch-view.mjs",
             "branches.mjs",
+            "ref-history.mjs",
+            "source-reference.mjs",
             "pulls-core.mjs",
             "pulls-actions.mjs",
             "pulls-comments.mjs",

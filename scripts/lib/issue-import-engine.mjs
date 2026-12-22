@@ -7,11 +7,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { IssueClient, mutationRequest, natural, MAX_RECEIPT_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/issues.mjs';
 import { MilestoneClient, milestoneMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/milestones.mjs';
 import { DiscussionClient, discussionMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/discussions.mjs';
-import { issueConnectionOptions, connectIssueToken, runIssueOperation } from './forge-issue-operator.mjs';
+import { issueConnectionOptions, issuePreparationScope, connectIssueToken, runIssueOperation } from './forge-issue-operator.mjs';
 import { runMilestoneOperation } from './forge-milestone-operator.mjs';
 import { runDiscussionOperation } from './forge-discussion-operator.mjs';
 import { operatorError, operatorPath, privateRecordPath, readPrivateOperatorFile,
   readSynchronizedOperatorRecord, saveOperatorRecord, recordDigest, parseOperatorJson } from './forge-operator-io.mjs';
+import { isCredentialToken, MAX_CREDENTIAL_TOKEN_BYTES } from '../operator/credential_token.mjs';
 
 // Source adapters are repository code, never supplied by a custody file or CLI.
 // Both adapters share the exact native request, terminal, lock and retry path.
@@ -29,7 +30,9 @@ const collection = discussion ? 'discussions' : 'issues';
 const OPERATOR_SCHEMA = `frankengit-${entity}-operator-v1`;
 const SCHEMA = `frankengit-${kind}-${entity}-import-v1`, LIMIT = 256 * 1024;
 const MAPPED_SCHEMA = 'frankengit-native-issue-import-v2';
-function captureSchema(capture) {
+const SCOPED_SCHEMA = `frankengit-${kind}-issue-import-v${kind === 'native' ? 3 : 2}`;
+function captureSchema(capture, scoped = false) {
+  if (scoped) return SCOPED_SCHEMA;
   return kind === 'native' && entity === 'issue' && capture.schema === 'frankengit-native-issue-capture-v3' ? MAPPED_SCHEMA : SCHEMA;
 }
 const RECORD_BYTES_LIMIT = 16 * 1024 * 1024;
@@ -41,11 +44,13 @@ const exact = (value, names) => value && typeof value === 'object' && !Array.isA
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 function options(raw, preparing) {
   const allowed = ['workdir', 'href', 'tenant', 'repository', 'tokenFile', 'timeoutMs', 'signal', 'onProgress',
-    ...(preparing ? ['captureFile', 'offset', 'maxRequestBytes'] : ['operation', 'confirm', 'retryUnresolved', 'maxMutations', 'quotaPauseMs'])];
+    ...(preparing ? ['captureFile', 'offset', 'maxRequestBytes', ...(entity === 'issue' ? ['principal', 'incarnation'] : [])]
+      : ['operation', 'confirm', 'retryUnresolved', 'maxMutations', 'quotaPauseMs'])];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('destination_options');
   const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 }, discussion ? 'discussion' : 'issue');
   o.workdir = operatorPath(raw.workdir);
   if (preparing) {
+    if (entity === 'issue') Object.assign(o, issuePreparationScope(raw));
     o.captureFile = operatorPath(raw.captureFile); o.offset = natural(raw.offset ?? 0, 'number offset');
     if (milestone && o.offset !== 0) fail('mapped_milestones_have_no_offset');
     o.maxRequestBytes = natural(raw.maxRequestBytes ?? RECORD_BYTES_LIMIT, 'request byte limit', 1, RECORD_BYTES_LIMIT);
@@ -88,10 +93,10 @@ async function synchronizeDirectory(path) {
   try { await fd.sync(); } finally { await fd.close(); }
 }
 async function tokenFingerprint(path, check) {
-  const bytes = await readPrivateOperatorFile(path, 65, check);
+  const bytes = await readPrivateOperatorFile(path, MAX_CREDENTIAL_TOKEN_BYTES + 1, check);
   try {
     const token = bytes.toString('ascii').replace(/\n$/, '');
-    if (bytes.some(b => b > 127) || !/^[0-9a-f]{64}$/.test(token)) fail('native_token');
+    if (bytes.some(b => b > 127) || !isCredentialToken(token)) fail('native_token');
     return recordDigest(Buffer.from(token));
   } finally { bytes.fill(0); }
 }
@@ -130,12 +135,12 @@ async function prepare(raw) {
       try {
         await connectIssueToken(client, o, life.check);
         await client.stage(step.number, step.expected_version, step.action, step.fields,
-          { tenant: o.tenant, repository: o.repository });
+          { tenant: o.tenant, repository: o.repository, ...issuePreparationScope(o) });
         const exported = client.exportReceipt();
         if (Buffer.byteLength(exported) > MAX_RECEIPT_BYTES) fail('receipt_limit');
         const receipt = JSON.parse(exported);
         if (receipt.request.credential_fingerprint !== fingerprint) fail('native_credential_changed');
-        const record = encode({ schema: OPERATOR_SCHEMA, href: o.href,
+        const record = encode({ schema: o.principal === undefined ? OPERATOR_SCHEMA : 'frankengit-issue-operator-v2', href: o.href,
           tenant: o.tenant, repository: o.repository, receipt });
         requestBytes += record.length;
         if (requestBytes > o.maxRequestBytes) fail('request_byte_limit');
@@ -143,7 +148,8 @@ async function prepare(raw) {
         requests.push(saved.sha256);
       } finally { client.disconnect(); }
     }
-    const manifest = { schema: captureSchema(source), href: o.href, tenant: o.tenant, repository: o.repository,
+    const manifest = { schema: captureSchema(source, o.principal !== undefined), href: o.href, tenant: o.tenant, repository: o.repository,
+      ...issuePreparationScope(o),
       credential_fingerprint: fingerprint, source_sha256: recordDigest(bytes),
       steps_sha256: recordDigest(encode(steps)), offset: o.offset, step_count: steps.length,
       request_sha256: requests, request_bytes: requestBytes };
@@ -160,21 +166,24 @@ async function load(o, check) {
   const root = await directory(o.workdir);
   const bytes = await readSynchronizedOperatorRecord(join(root, 'manifest.json'), LIMIT, check);
   const digest = recordDigest(bytes), m = canonical(bytes);
+  const scoped = entity === 'issue' && m.schema === SCOPED_SCHEMA;
   if (digest !== o.confirm || !exact(m, ['schema', 'href', 'tenant', 'repository', 'credential_fingerprint',
+    ...(scoped ? ['principal', 'incarnation'] : []),
     'source_sha256', 'steps_sha256', 'offset', 'step_count', 'request_sha256', 'request_bytes']) ||
-    !(m.schema === SCHEMA || (kind === 'native' && entity === 'issue' && m.schema === MAPPED_SCHEMA)) ||
+    !(scoped || m.schema === SCHEMA || (kind === 'native' && entity === 'issue' && m.schema === MAPPED_SCHEMA)) ||
     m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository ||
     !hash(m.credential_fingerprint) || !hash(m.source_sha256) || !hash(m.steps_sha256)) fail('plan_mismatch');
   const sourceBytes = await readPrivateOperatorFile(join(root, 'capture.json'), CAPTURE_LIMIT, check);
   if (recordDigest(sourceBytes) !== m.source_sha256) fail('source_package_changed');
   const capture = parseCapture(sourceBytes), steps = issueImportSteps(capture, m.offset);
-  if (m.schema !== captureSchema(capture) || (milestone && m.offset !== 0)) fail('capture_profile_mismatch');
+  if (m.schema !== captureSchema(capture, scoped) || (milestone && m.offset !== 0)) fail('capture_profile_mismatch');
   if (steps.length !== m.step_count || recordDigest(encode(steps)) !== m.steps_sha256 ||
       !Array.isArray(m.request_sha256) || m.request_sha256.length !== steps.length ||
       m.request_sha256.some(value => !hash(value)) || !Number.isSafeInteger(m.request_bytes) ||
       m.request_bytes < 1 || m.request_bytes > RECORD_BYTES_LIMIT) fail('step_plan_changed');
-  if (await tokenFingerprint(o.tokenFile, check) !== m.credential_fingerprint) fail('original_native_credential_required');
-  const selected = { root, digest, manifest: m, capture, steps }; let total = 0;
+  if (scoped) issuePreparationScope(m);
+  if (await tokenFingerprint(o.tokenFile, check) !== m.credential_fingerprint && !scoped) fail('original_native_credential_required');
+  const selected = { root, digest, manifest: m, capture, steps, scoped }; let total = 0;
   // Validate the complete immutable request set before the first network call.
   // No missing or changed later request can be silently replaced after a prefix.
   for (const [index, step] of steps.entries()) {
@@ -182,6 +191,14 @@ async function load(o, check) {
     if (!record) fail('request_custody_incomplete');
     total += record.length;
     if (total > RECORD_BYTES_LIMIT || requestRecord(record, selected, step) !== m.request_sha256[index]) fail('prepared_request_changed');
+    // Verify EVERY original key using the shipped client's own commitment
+    // codec before any outcome read or mutation. A digest-valid later request
+    // must not defer a key/body/scope mismatch until after a committed prefix.
+    const client = new Client({ href: o.href, timeoutMs: o.timeoutMs });
+    try {
+      await connectIssueToken(client, o, check);
+      await client.restoreReceipt(JSON.stringify(canonical(record).receipt)); check();
+    } finally { client.disconnect(); }
   }
   if (total !== m.request_bytes) fail('request_byte_count');
   return selected;
@@ -198,6 +215,7 @@ async function inspect(raw) {
     const selected = await load(o, life.check), m = selected.manifest;
     life.check();
     return { type: `${kind}_${entity}_import_verified`, plan_sha256: selected.digest,
+      ...(selected.scoped ? { principal: m.principal, incarnation: m.incarnation } : {}),
       source: selected.capture.source, source_sha256: m.source_sha256, offset: m.offset,
       ...(milestone ? { phase: selected.capture.phase,
         milestones: selected.capture.milestones.map(row => ({ source: row.source_number, destination: row.destination_number })) }
@@ -224,16 +242,20 @@ async function senderLock(root, digest) {
 }
 function requestRecord(bytes, selected, step) {
   const value = canonical(bytes), p = value.receipt?.request;
-  const expected = request(step.number, step.expected_version, step.action, step.fields);
   const m = selected.manifest;
-  if (!exact(value, ['schema', 'href', 'tenant', 'repository', 'receipt']) || value.schema !== OPERATOR_SCHEMA ||
+  const binding = { tenant: m.tenant, repository: m.repository,
+    ...(selected.scoped ? { principal: m.principal, incarnation: m.incarnation } : {}) };
+  const expected = request(step.number, step.expected_version, step.action, step.fields, binding);
+  if (!exact(value, ['schema', 'href', 'tenant', 'repository', 'receipt']) ||
+      value.schema !== (selected.scoped ? 'frankengit-issue-operator-v2' : OPERATOR_SCHEMA) ||
+      value.receipt?.schema !== `frankengit-${entity}-retry-v${selected.scoped ? 2 : 1}` ||
       value.href !== m.href || value.tenant !== m.tenant || value.repository !== m.repository ||
       !p || p.number !== expected.number || p.expected_version !== expected.expected_version || p.action !== expected.action ||
       p.body !== expected.body || !encode(p.fields).equals(encode(expected.fields)) ||
-      p.credential_fingerprint !== m.credential_fingerprint || !exact(p.binding, ['tenant', 'repository']) ||
-      p.binding.tenant !== m.tenant || p.binding.repository !== m.repository) fail('request_plan_mismatch');
-  // The existing operator additionally verifies the original receipt's key/body
-  // commitment before any outcome query or resend. No parallel key codec here.
+      p.credential_fingerprint !== m.credential_fingerprint || !exact(p.binding, Object.keys(binding)) ||
+      Object.keys(binding).some(key => p.binding[key] !== binding[key])) fail('request_plan_mismatch');
+  // Whole-plan load and the active operator both restore with the shipped
+  // client's exact commitment codec. There is no parallel key codec here.
   return recordDigest(bytes);
 }
 function terminal(value) {

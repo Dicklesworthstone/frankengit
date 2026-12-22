@@ -62,9 +62,12 @@ Save each selected batch privately, then the APIs in
 
 - `prepareNativeIssueImport`: explicit destination URL ending in `/ui/issues/`,
   tenant/repository, native token file, absent private workdir, capture file and
-  offset. Preparation contacts no server. Retain its returned `plan_sha256`.
+  offset. Optional paired `principal` and `incarnation` select scoped requests.
+  Preparation contacts no server. Retain its returned `plan_sha256`.
 - `inspectPreparedNativeIssueImport`: verifies all retained requests and source
-  bytes against that plan and original credential without network access.
+  bytes, including every key/body commitment, against that plan without network
+  access. Legacy plans require the original credential; scoped plans can use a
+  replacement credential, whose actual authority is checked later by the server.
 - `runNativeIssueImport`: `operation: 'run'` or `'status'` and the original
   `confirm` pin. Status makes outcome queries, never issue mutations. A run
   queries original keys before dispatch; `retryUnresolved: true` explicitly
@@ -98,8 +101,9 @@ tampered lock request cannot turn a valid earlier prefix into an executable plan
 
 Source files must remain stable, private and owner-controlled. The output is
 create-only. These are not hostile same-UID isolation or power-loss proofs.
-Node.js 22.16 or later is the tested operator runtime. No Rust code, dependency,
-Git object, PR, review, credential, outbox settlement or native protocol changes.
+Use the repository-pinned Node runtime (`node scripts/verify_js.mjs runtime`)
+for qualification. The operator consumes the native issue API; it creates no
+Git objects, PRs, reviews, credentials or outbox settlement authority.
 
 Run `node --test tests/operator/native_issue_import.test.mjs`. The tests execute
 the complete production archive reader, native issue client, source compiler,
@@ -110,7 +114,7 @@ peer. They are not a Rust fg server, live deployment or whole-workspace test.
 
 The `scripts/migrate_native_issues.mjs` command runs the complete bounded
 archive import without hand-writing capture files or calling each batch.
-Use Node.js 22.16 or later with stable owner-private POSIX directories. Export
+Use the repository-pinned Node runtime with stable owner-private POSIX directories. Export
 and independently review the source archive first using `archive_native_issues.mjs`.
 Keep its original `archive_sha256` as `ARCHIVE_SHA`. The destination requires its
 own current scoped native credential; source archive possession is never a grant.
@@ -140,6 +144,39 @@ last. Retain its returned `plan_sha256` independently as `PLAN_SHA`. A partial
 preparation keeps diagnostic custody without a runnable root; the command never
 overwrites it, automatically starts execution, or implicitly retries preparation.
 
+### Prepare for credential rotation
+
+For an issue-only archive, add paired
+`--principal-id ORIGINAL_PRINCIPAL_HEX --repository-incarnation ORIGINAL_INCARNATION_HEX`
+to `prepare`. Both IDs are exactly 32 lowercase hexadecimal characters. The
+library equivalents are `principal` and `incarnation`. They constrain the
+destination; offline preparation does not authenticate a principal or grant
+permission. Native admission checks the authenticated caller and incarnation.
+
+The scoped root uses `frankengit-native-issue-migration-v3`; its child batches use
+`frankengit-native-issue-import-v3`. Each child retains
+`frankengit-issue-operator-v2` / `frankengit-issue-retry-v2` receipts, with the
+expected principal and incarnation in the original form body and all four
+destination IDs in the key commitment. Existing issue-only v1 and milestone-aware
+v2 migration/import schemas remain distinct and retain their original bytes and
+credential restrictions.
+
+After rotation, use the unchanged original pin, directory and destination flags
+with the replacement token file. `status` only observes original outcomes;
+`run` first recovers each saved key and may continue with a credential for the
+same principal and incarnation. Even an absent key must match both identities.
+An uncertain started request still requires explicit `--retry-unresolved` before
+one exact resend; absence never establishes non-commit. Scope cannot be added or
+changed on restart, and no key, fingerprint, body or expected version is replaced.
+
+The complete coordinator refuses scoped preparation of archive v2 or a
+`--milestone-map`: those archives require milestone create/close children whose
+legacy requests do not carry this scoped issue contract. The direct issue-batch
+library can accept a mapped issue capture-v3 with the pair because that capture
+contains only issue mutations, including explicit milestone membership against
+an existing destination milestone. It does not create or close milestones, and
+it does not confer rotation support on the milestone migration coordinator.
+
 ```sh
 node scripts/migrate_native_issues.mjs inspect \
   --workdir /srv/migration/native-prepared --confirm "$PLAN_SHA" \
@@ -157,7 +194,7 @@ node scripts/migrate_native_issues.mjs run \
 ```
 
 `inspect` is offline. Every capture, ordered source population, original request,
-credential binding, count and byte total is checked. `run` performs that complete
+key/body commitment, identity binding, count and byte total is checked. `run` performs that complete
 preflight before the first outcome query, then submits through the same issue
 API and exact-key operator used by GitHub imports. Target number collisions
 remain native refusals. The tool never overwrites an existing issue or refreshes

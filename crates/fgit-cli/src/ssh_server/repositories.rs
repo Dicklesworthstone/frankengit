@@ -13,7 +13,7 @@ use fgit_cli::CliOutcome;
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, IdentityAuthorityConfig,
     MAX_SSH_REPOSITORY_ROUTES, NodeConfig, OneNode, SshRepositoryRoute, SshServerLimits,
-    SshServerReceipt,
+    SshServerReceipt, UnownedRepositoryAuthorizer,
 };
 use fgit_types::{GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId};
 
@@ -88,6 +88,7 @@ struct Options<'a> {
     receive: bool,
     canonical_deploy_keys: bool,
     unowned_repositories: bool,
+    identity: Option<IdentityAuthorityConfig>,
     limits: SshServerLimits,
     stop: Option<PathBuf>,
     flags: BTreeMap<&'a str, &'a str>,
@@ -303,6 +304,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
             }
             "--unowned-repositories" if !unowned_repositories => {
                 unowned_repositories = true;
+                flags.insert(name, "");
                 index += 1;
             }
             "--allow-receive"
@@ -354,6 +356,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     let [listen] = positional.as_slice() else {
         return Err(USAGE.into());
     };
+    let identity = super::identity::parse_optional(&flags)?;
     let table = absolute_path(
         flags
             .get("--repositories-file")
@@ -402,6 +405,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         receive,
         canonical_deploy_keys,
         unowned_repositories,
+        identity,
         limits,
         stop,
         flags,
@@ -553,6 +557,49 @@ fn open_route(
     open_route_with_identity(record, config, receive, false, None, true)
 }
 
+const MISSING_KEY_SOURCE: &str =
+    "an SSH route without a deploy-key file requires --canonical-deploy-keys or a configured identity authority";
+
+fn validate_key_source(
+    record: &Record,
+    canonical_deploy_keys: bool,
+    identity: Option<&IdentityAuthorityConfig>,
+) -> Result<(), String> {
+    let effective_identity = record.identity.as_ref().or(identity);
+    if record.keys.is_none() && !canonical_deploy_keys && effective_identity.is_none() {
+        return Err(MISSING_KEY_SOURCE.into());
+    }
+    Ok(())
+}
+
+fn validate_catalog_key_sources(
+    records: &[Record],
+    canonical_deploy_keys: bool,
+    identity: Option<&IdentityAuthorityConfig>,
+) -> Result<(), String> {
+    let mut identity_repositories = BTreeSet::new();
+    for record in records {
+        validate_key_source(record, canonical_deploy_keys, identity)?;
+        // Ownership in one identity authority is keyed by RepositoryId.
+        // A route's tenant/incarnation cannot disambiguate a repeated ID there.
+        if let Some(effective_identity) = record.identity.as_ref().or(identity)
+            && !identity_repositories.insert((
+                effective_identity.storage_root.clone(),
+                effective_identity.tenant_id,
+                effective_identity.repository_id,
+                effective_identity.object_format,
+                record.repository,
+            ))
+        {
+            return Err(
+                "a shared SSH identity authority requires distinct repository IDs across routes"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn open_route_with_identity(
     record: &Record,
     config: NodeConfig,
@@ -609,17 +656,29 @@ fn open_route_with_identity(
             .generation();
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
-        let has_local_owner = super::validate_ssh_ownership_posture(
-            &node,
-            record.repository,
-            effective_identity.is_some(),
-            unowned_repositories,
-        )?;
+        let has_local_owner = if unowned_repositories {
+            false
+        } else {
+            super::validate_ssh_ownership_posture(
+                &node,
+                record.repository,
+                effective_identity.is_some(),
+                false,
+            )?
+        };
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys || effective_identity.is_some() || has_local_owner {
+            if canonical_deploy_keys
+                || (effective_identity.is_some() && file_authorizer.is_none())
+                || has_local_owner
+            {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(
                     &node,
                     file_authorizer,
+                ))
+            } else if effective_identity.is_some() {
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
+                    &node,
+                    file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?,
                 ))
             } else if let Some(file_auth) = file_authorizer {
                 file_auth
@@ -629,6 +688,14 @@ fn open_route_with_identity(
                     record.route
                 ));
             };
+        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if unowned_repositories {
+            Arc::new(
+                UnownedRepositoryAuthorizer::try_for_node(&node, authorizer)
+                    .map_err(|error| format!("SSH ownership assertion refused: {error}"))?,
+            )
+        } else {
+            authorizer
+        };
         SshRepositoryRoute::try_new(
             record.route.clone(),
             &node,
@@ -650,9 +717,24 @@ fn open_route_with_identity(
 
 pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
     let options = parse(arguments)?;
+    if !options.unowned_repositories && options.identity.is_none() && !options.table.exists() {
+        return Err(super::identity::REQUIRED.into());
+    }
     let catalog = read_table_catalog(&options.table)?;
     let catalog_version = catalog.version;
     let mut records = catalog.records;
+    if !options.unowned_repositories
+        && options.identity.is_none()
+        && !(catalog_version == CatalogVersion::V2
+            && records.iter().all(|record| record.identity.is_some()))
+    {
+        return Err(super::identity::REQUIRED.into());
+    }
+    validate_catalog_key_sources(
+        &records,
+        options.canonical_deploy_keys,
+        options.identity.as_ref(),
+    )?;
     resolve_roots(&mut records)?;
     let configurations = records
         .iter()
@@ -665,44 +747,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         .map(|path| crate::service_stop::StopFile::arm(path))
         .transpose()
         .map_err(|error| format!("cannot arm SSH stop control: {error}"))?;
-    let identity = match (
-        options.flags.get("--identity-storage-root"),
-        options.flags.get("--identity-tenant"),
-        options.flags.get("--identity-repository"),
-    ) {
-        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
-            let id_tenant = TenantId::from_hex(id_tenant)
-                .map_err(|_| "invalid --identity-tenant".to_owned())?;
-            let id_repo = RepositoryId::from_hex(id_repo)
-                .map_err(|_| "invalid --identity-repository".to_owned())?;
-            let id_format = match options.flags.get("--identity-object-format").copied() {
-                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
-                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
-                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
-            };
-            Some(IdentityAuthorityConfig::new(
-                PathBuf::from(*id_root),
-                id_tenant,
-                id_repo,
-                id_format,
-            ))
-        }
-        (None, None, None) => {
-            if options.flags.contains_key("--identity-object-format") {
-                return Err(
-                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
-                        .into(),
-                );
-            }
-            None
-        }
-        _ => {
-            return Err(
-                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
-                    .into(),
-            );
-        }
-    };
+    let identity = options.identity.as_ref();
     let mut configurations = configurations.into_iter();
     let first = configurations
         .next()
@@ -712,7 +757,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         first,
         options.receive,
         options.canonical_deploy_keys,
-        identity.as_ref(),
+        identity,
         options.unowned_repositories,
     )?;
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
@@ -723,7 +768,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 config,
                 options.receive,
                 options.canonical_deploy_keys,
-                identity.as_ref(),
+                identity,
                 options.unowned_repositories,
             )?;
             node.shutdown()

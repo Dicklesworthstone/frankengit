@@ -199,6 +199,9 @@ function waitForListeningLine(child, expectedType, timeoutMs = 20000) {
 }
 
 function waitForExit(child, timeoutMs = 15000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ code: child.exitCode, sig: child.signalCode });
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("Timed out waiting for server exit")), timeoutMs);
     child.on("exit", (code, sig) => {
@@ -664,6 +667,9 @@ async function main() {
     FG_BIN,
     [
       "serve-ssh", storage, TENANT, REPO, "127.0.0.1:0",
+      "--identity-storage-root", storage,
+      "--identity-tenant", TENANT,
+      "--identity-repository", REPO,
       "--host-key-file", hostKeyPath,
       "--canonical-deploy-keys", "--allow-receive",
       "--continuous", "--stop-file", sshStop,
@@ -678,6 +684,9 @@ async function main() {
     GIT_SSH_COMMAND: `ssh -i ${keyPath} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes`,
   });
 
+  const catalogStop = path.join(WORK, "ssh-catalog.stop");
+  let catalogProc = null;
+  let catalogRoutes = [];
   try {
     // Stock `git clone` and `git push` over OpenSSH with account SSH key #1!
     const sshCloneDir = path.join(WORK, "ssh-clone");
@@ -718,6 +727,65 @@ async function main() {
       sshPushedOid
     );
 
+    // The catalog uses canonical account keys for two owned repositories.
+    // Neither route has a deploy-key file, including an empty placeholder.
+    catalogRoutes = [
+      { repository: REPO, storage, route: `${TENANT}/${REPO}.git` },
+      { repository: REPO_2, storage: storageRepo2, route: `${TENANT}/${REPO_2}.git` },
+    ];
+    const catalogRows = catalogRoutes.map((entry) => {
+      const doctor = runFg(["doctor", entry.storage, TENANT, entry.repository]).stdout;
+      const incarnation = doctor.match(/repository_incarnation=([0-9a-f]{32})/);
+      assert.ok(incarnation, `doctor omitted canonical incarnation: ${doctor}`);
+      return `${entry.route} ${entry.storage} ${TENANT} ${entry.repository} ${incarnation[1]} - read-write -`;
+    });
+    const catalogFile = path.join(WORK, "ssh-repositories");
+    fs.writeFileSync(
+      catalogFile,
+      `frankengit-ssh-repositories-v1\n${catalogRows.join("\n")}\n`,
+      { mode: 0o600 }
+    );
+    assert.ok(catalogRows.every((row) => row.split(" ")[5] === "-"));
+    catalogProc = spawn(
+      FG_BIN,
+      [
+        "serve-ssh", "127.0.0.1:0",
+        "--repositories-file", catalogFile,
+        "--host-key-file", hostKeyPath,
+        "--identity-storage-root", storage,
+        "--identity-tenant", TENANT,
+        "--identity-repository", REPO,
+        "--allow-receive", "--continuous", "--stop-file", catalogStop,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const catalogReady = await waitForListeningLine(catalogProc, "ssh_listening");
+    assert.equal(catalogReady.repositories, 2);
+    const [, catalogPort] = catalogReady.address.split(":");
+    for (const entry of catalogRoutes) {
+      entry.url = `ssh://git@127.0.0.1:${catalogPort}/${entry.route}`;
+      t0 = Date.now();
+      runCmd("git", [
+        "-C", sshCloneDir, "push", entry.url, "HEAD:refs/heads/catalog-probe",
+      ], { env: sshEnvFor(key1Path), timeout: 120000 });
+      const clone = path.join(WORK, `catalog-clone-${entry.repository}`);
+      runCmd("git", ["clone", "--branch", "catalog-probe", entry.url, clone], {
+        env: sshEnvFor(key2Path), timeout: 120000,
+      });
+      assert.equal(runCmd("git", ["-C", clone, "rev-parse", "HEAD"]).stdout.trim(), sshPushedOid);
+      assert.equal(fs.readFileSync(path.join(clone, "ssh-push.txt"), "utf8"),
+                   "pushed via account SSH key\n");
+      recordProbe({
+        operation: "ssh_canonical_catalog_push_clone",
+        credential_kind: "ssh_key",
+        repository: entry.repository,
+        route: `/${entry.route}`,
+        transport: "ssh",
+        outcome: "admitted",
+        elapsed_ms: Date.now() - t0,
+      });
+    }
+
     // Remove account SSH key #1 WITHOUT restarting `fg serve-ssh`;
     // next command with key #1 MUST FAIL while twin key #2 STILL SUCCEEDS!
     runFg([
@@ -747,9 +815,41 @@ async function main() {
 
     const k2After = runCmd("git", ["ls-remote", sshUrl], { env: sshEnvFor(key2Path) });
     assert.equal(k2After.status, 0, "active SSH key #2 twin must remain permitted");
+    for (const entry of catalogRoutes) {
+      t0 = Date.now();
+      const removed = runCmd("git", ["ls-remote", entry.url], {
+        env: sshEnvFor(key1Path), allowFail: true, timeout: 120000,
+      });
+      assert.ifError(removed.error);
+      assert.equal(removed.signal, null, "revocation probe must finish without a signal");
+      assert.equal(removed.status, 128, "removed key must be refused by stock Git on every route");
+      assert.ok(!removed.stdout.includes(sshPushedOid), "refused key disclosed a repository ref");
+      const active = runCmd("git", ["ls-remote", entry.url, "refs/heads/catalog-probe"], {
+        env: sshEnvFor(key2Path), timeout: 120000,
+      });
+      assert.equal(active.stdout.trim(), `${sshPushedOid}\trefs/heads/catalog-probe`);
+      recordProbe({
+        operation: "ssh_canonical_catalog_live_revocation",
+        credential_kind: "ssh_key",
+        repository: entry.repository,
+        route: `/${entry.route}`,
+        transport: "ssh",
+        outcome: "refused",
+        refusal_cause: "ssh_key_revoked",
+        elapsed_ms: Date.now() - t0,
+      });
+    }
   } finally {
     fs.writeFileSync(sshStop, "stop\n");
-    await waitForExit(sshProc);
+    const exits = [waitForExit(sshProc)];
+    if (catalogProc) {
+      fs.writeFileSync(catalogStop, "stop\n");
+      exits.push(waitForExit(catalogProc));
+    }
+    const results = await Promise.all(exits);
+    for (const result of results) {
+      assert.equal(result.code, 0, "SSH service must drain successfully");
+    }
   }
 
   // 7. Sponsored agent credential: >30d refused, 30d accepted, list, revoke

@@ -1961,11 +1961,21 @@ impl CapacityQuotaStore {
         account: PrincipalId,
         current_active_count: u64,
     ) -> Result<(), CapacityQuotaError> {
+        self.check_agent_credential_cap_excluding(account, current_active_count, None)
+    }
+
+    pub fn check_agent_credential_cap_excluding(
+        &self,
+        account: PrincipalId,
+        current_active_count: u64,
+        exclude_reservation_id: Option<&str>,
+    ) -> Result<(), CapacityQuotaError> {
         let outcome = self.with_locked_ledger(|doc| {
             let now_secs = now_unix_secs();
             let now_ms = now_unix_ms();
             doc.reap_dead_reservations(now_secs);
-            let in_flight = doc.in_flight_agent_credentials_for_account(account, None);
+            let in_flight =
+                doc.in_flight_agent_credentials_for_account(account, exclude_reservation_id);
             let effective = current_active_count.saturating_add(in_flight);
             let st = doc.accounts.entry(account).or_default();
             st.active_agent_credentials = current_active_count;

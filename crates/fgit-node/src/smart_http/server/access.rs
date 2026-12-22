@@ -11,8 +11,9 @@
 //!    `Err(Status::Unauthorized)` at the exact same control-flow point as an
 //!    absent repository route, yielding byte-for-byte identical status,
 //!    headers, and body across every `fg` route. For canonically `Public`
-//!    repositories, non-mutating anonymous requests receive a one-request
-//!    strictly read-only `CredentialSource::PublicAnonymousRead` grant.
+//!    repositories, eligible non-mutating anonymous requests receive a
+//!    one-request strictly read-only `CredentialSource::PublicAnonymousRead`
+//!    grant. Authenticated-only reads such as safety history stay excluded.
 //! 2. [`serve`] handles:
 //!    - `GET  <route>/api/v1/visibility` (authenticated read of live visibility)
 //!    - `POST <route>/api/v1/visibility` (owner-only visibility change)
@@ -199,12 +200,15 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
         };
     }
     if suffix.starts_with("/api/v1/source/") {
-        if envelope.method == "GET"
-            || source::Request::parse(envelope).is_ok_and(|req| !req.is_mutation())
-        {
+        let request = source::Request::parse(envelope).ok();
+        if envelope.method == "GET" || request.as_ref().is_some_and(|req| !req.is_mutation()) {
             return RoutePolicy {
                 requirement: AccessRequirement::Read,
-                allow_anonymous_on_public: true,
+                // Safety history can disclose deleted and unreachable former
+                // tips; public live-source access does not authorize it.
+                allow_anonymous_on_public: !request
+                    .as_ref()
+                    .is_some_and(source::Request::requires_repository_read),
             };
         }
         return RoutePolicy {
@@ -1711,6 +1715,11 @@ mod tests {
                 "GET /r.git/api/v1/source/search?q=needle HTTP/1.1\r\nHost: localhost\r\n\r\n",
                 AccessRequirement::Read,
                 true,
+            ),
+            (
+                "POST /r.git/api/v1/source/ref-history HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 19\r\n\r\n",
+                AccessRequirement::Read,
+                false,
             ),
             (
                 "GET /r.git/api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n",

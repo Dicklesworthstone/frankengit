@@ -31,6 +31,24 @@ function text(value, maximum, field, singleLine = false) {
   return value;
 }
 function opaque(value, field) { return text(value, 256, field, true); }
+// The original mutation must commit to both native identity guards before a
+// replacement credential can recover it. Legacy two-field bindings describe
+// only a repository, so they retain their original credential restriction.
+function scopedIssueBinding(binding) {
+  if (binding === null) return false;
+  object(binding);
+  const keys = Object.keys(binding);
+  if (keys.length === 2 && ['tenant', 'repository'].every(key => own(binding, key))) {
+    opaque(binding.tenant, 'tenant'); opaque(binding.repository, 'repository');
+    return false;
+  }
+  const scoped = ['tenant', 'repository', 'principal', 'incarnation'];
+  if (keys.length !== scoped.length || scoped.some(key => !own(binding, key) ||
+      typeof binding[key] !== 'string' || !/^[0-9a-f]{32}$/.test(binding[key]))) {
+    fail('Invalid issue recovery identity binding.');
+  }
+  return true;
+}
 export function snapshotToken(value) {
   if (typeof value !== 'string' || !/^alg:[1-9][0-9]{0,4}:(?:[0-9a-f]{2}){1,64}$/.test(value) ||
       Number(value.split(':')[1]) > 65535) fail('Invalid snapshot token.');
@@ -86,7 +104,8 @@ export function issueAction(name, fields) {
   else if (name === 'add-labels' && !result.labels?.length) fail('Name at least one label to add.');
   return result;
 }
-export function mutationRequest(number, version, action, fields) {
+export function mutationRequest(number, version, action, fields, binding = null) {
+  const scoped = scopedIssueBinding(binding);
   natural(number, 'issue number', 1);
   const append = action === 'append-comment';
   const addAssignees = action === 'add-assignees';
@@ -109,6 +128,10 @@ export function mutationRequest(number, version, action, fields) {
   }
   if (checked.assignees) for (const id of checked.assignees) form.append('assignee', id);
   for (const name of ['milestone', 'expected_milestone_version']) if (own(checked, name)) form.append(name, String(checked[name]));
+  if (scoped) {
+    form.append('expected_principal', binding.principal);
+    form.append('expected_incarnation', binding.incarnation);
+  }
   const body = form.toString();
   if (body.length > MAX_FORM_BYTES) fail('Encoded issue form exceeds 256 KiB.');
   return { number, expected_version: version, action, fields: checked, body };
@@ -327,6 +350,10 @@ export function issueSearchPage(reply, input, options = {}) {
 export function publication(reply, pending, status = 200, entity = 'issue') {
   if (!['issue', 'milestone', 'notification', 'discussion', 'discussion_notification', 'pull_request_notification'].includes(entity)) fail('Unsupported publication profile.');
   identity(reply, pending.binding);
+  if (entity === 'issue' && scopedIssueBinding(pending.binding) &&
+      (reply.principal_id !== pending.binding.principal || reply.repository_incarnation !== pending.binding.incarnation)) {
+    fail('Issue publication identity changed.');
+  }
   if (['notification', 'discussion_notification', 'pull_request_notification'].includes(entity) && pending.binding?.principal && reply.principal_id !== pending.binding.principal) fail('Notification principal changed.');
   if (entity === 'discussion_notification' && reply.target_kind !== 'discussion') fail('Notification target kind changed.');
   if (entity === 'pull_request_notification' && reply.target_kind !== 'pull_request') fail('Notification target kind changed.');
@@ -362,7 +389,7 @@ export function recoveredOutcome(reply, pending) {
       reply.read_only !== true || reply.request_reexecuted !== false || reply.absence_proves_non_commit !== false ||
       reply.session_completeness_established !== false || typeof reply.terminal !== 'boolean') fail('Invalid recovery response.');
   opaque(reply.repository_incarnation, 'repository incarnation'); opaque(reply.principal_id, 'principal');
-  if (pending.binding?.principal && (reply.principal_id !== pending.binding.principal || reply.repository_incarnation !== pending.binding.incarnation)) fail('Notification recovery identity changed.');
+  if (pending.binding?.principal && (reply.principal_id !== pending.binding.principal || reply.repository_incarnation !== pending.binding.incarnation)) fail('Recovery identity changed.');
   if (!['key_not_observed', 'seal_not_observed', 'undecided', 'committed', 'refused'].includes(reply.state) ||
       reply.terminal !== ['committed', 'refused'].includes(reply.state)) fail('Invalid recovery state.');
   if (reply.transaction !== null) opaque(object(reply.transaction).tx_id, 'transaction');
@@ -440,7 +467,7 @@ function rootFor(href, kind = 'issue') {
 const asHex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 const clone = value => structuredClone(value);
 function httpError(status) {
-  const error = new Error(({ 401: 'Token rejected or revoked. Authenticate with the original credential.',
+  const error = new Error(({ 401: 'Token rejected or revoked. Reconnect explicitly before recovering the original request.',
     403: 'Required issue or outcome scope is missing, or the endpoint is disabled.',
     404: 'Repository or issue endpoint unavailable.', 409: 'Snapshot or expected version changed. Reload explicitly.',
     429: 'Quota exhausted. Retry after the server quota window.' })[status] ?? `API request failed (HTTP ${status}).`);
@@ -451,6 +478,7 @@ function httpError(status) {
 export class IssueClient {
   #root; #fetch; #crypto; #token = ''; #fingerprint = ''; #epoch = 0; #pending = null;
   #binding = null; #controllers = new Set(); #readControllers = new Set(); #busy = false; #timeout; #profile;
+  #recoveryRequired = false;
   // WebIDL fetch refuses any receiver but the global (Chrome: "Illegal invocation"),
   // so the stored fetch is always invoked as a plain call, never as a method of this client.
   constructor({ href, fetchImpl = globalThis.fetch, cryptoImpl = globalThis.crypto, timeoutMs = 30_000 }, metadataProfile = null) {
@@ -469,10 +497,12 @@ export class IssueClient {
   }
   get #kind() { return this.#profile?.kind ?? 'issue'; }
   get #notification() { return ['notification', 'discussion_notification', 'pull_request_notification'].includes(this.#kind); }
+  get #scopedIssue() { return this.#kind === 'issue' && Boolean(this.#pending?.binding?.principal); }
   get #family() { return this.#kind === 'pull_request_notification' ? 'notifications/pulls' : this.#kind === 'discussion_notification' ? 'notifications/discussions' : this.#kind === 'discussion' ? 'discussions' : this.#kind === 'notification' ? 'notifications' : this.#kind === 'milestone' ? 'milestones' : 'issues'; }
   get #keyPrefix() { return this.#kind === 'pull_request_notification' ? 'fgpn' : this.#kind === 'discussion_notification' ? 'fgdn' : this.#kind === 'discussion' ? 'fgdi' : this.#kind === 'notification' ? 'fgni' : this.#kind === 'milestone' ? 'fgmi' : 'fgui'; }
   get connected() { return Boolean(this.#token); }
   get busy() { return this.#busy; }
+  get recoveryRequired() { return this.#scopedIssue && this.#recoveryRequired; }
   get pending() {
     if (!this.#pending) return null;
     const { credential_fingerprint: _, ...safe } = this.#pending;
@@ -494,7 +524,7 @@ export class IssueClient {
     const digest = await this.#crypto.subtle.digest('SHA-256', encoder.encode(token));
     if (epoch !== this.#epoch) fail('Connection superseded.');
     const fingerprint = asHex(new Uint8Array(digest));
-    if (this.#pending && this.#pending.credential_fingerprint !== fingerprint) fail('An unresolved change belongs to another credential.');
+    if (this.#pending && !this.#scopedIssue && this.#pending.credential_fingerprint !== fingerprint) fail('An unresolved change belongs to another credential.');
     this.#token = token; this.#fingerprint = fingerprint;
     this.#binding = this.#pending?.binding ? clone(this.#pending.binding) : null;
   }
@@ -502,6 +532,7 @@ export class IssueClient {
     this.#epoch += 1;
     for (const controller of this.#controllers) controller.abort();
     this.#token = ''; this.#fingerprint = ''; this.#binding = null;
+    if (this.#scopedIssue) this.#recoveryRequired = true;
     // An unresolved request is a responsibility, not a discarded failed write.
     // Keep its token-free recovery record, including any private draft text.
   }
@@ -598,12 +629,15 @@ export class IssueClient {
     this.#binding = { ...checked.binding };
     return checked;
   }
-  async #requestKey(request, fingerprint, nonce) {
+  async #requestKey(request, fingerprint, nonce, binding = null) {
     const fields = [this.#root.origin, this.#root.route, fingerprint, nonce,
       request.number, request.expected_version, request.action, request.body];
     // Keep every legacy issue key byte unchanged. Milestone requests add both
     // an independent digest domain and a distinct public key prefix.
-    const message = JSON.stringify(this.#profile ? [`frankengit-${this.#kind}-request-v1`, ...fields] : fields);
+    const scoped = this.#kind === 'issue' && scopedIssueBinding(binding);
+    const message = JSON.stringify(scoped ? ['frankengit-issue-request-v2', ...fields,
+      binding.tenant, binding.repository, binding.principal, binding.incarnation]
+      : this.#profile ? [`frankengit-${this.#kind}-request-v1`, ...fields] : fields);
     const digest = await this.#crypto.subtle.digest('SHA-256', encoder.encode(message));
     return `${this.#keyPrefix}-${nonce}-${asHex(new Uint8Array(digest))}`;
   }
@@ -618,7 +652,8 @@ export class IssueClient {
       // This is not an observed repository or a grant: it only tightens reply
       // checks and never installs a view binding or selects a native principal.
       object(expectedBinding);
-      if (Object.keys(expectedBinding).length !== 2 ||
+      const scoped = this.#kind === 'issue' && scopedIssueBinding(expectedBinding);
+      if ((!scoped && Object.keys(expectedBinding).length !== 2) ||
           !['tenant', 'repository'].every(key => own(expectedBinding, key) &&
             typeof expectedBinding[key] === 'string' && /^[0-9a-f]{32}$/.test(expectedBinding[key]))) fail('Invalid expected issue repository.');
       if (binding && (binding.tenant !== expectedBinding.tenant || binding.repository !== expectedBinding.repository)) fail('Expected issue repository differs from the observed binding.');
@@ -628,21 +663,23 @@ export class IssueClient {
     this.#busy = true;
     try {
       const nonce = asHex(this.#crypto.getRandomValues(new Uint8Array(16)));
-      const key = await this.#requestKey(request, fingerprint, nonce);
+      const key = await this.#requestKey(request, fingerprint, nonce, binding);
       if (epoch !== this.#epoch) fail('Connection superseded.');
       this.#pending = { ...request, key, binding, sent: false, exported: false, credential_fingerprint: fingerprint };
+      this.#recoveryRequired = false;
       return this.pending;
     } finally { this.#busy = false; }
   }
   discardUnsent() {
     if (this.#busy || this.#pending?.sent || this.#pending?.exported) fail('A dispatched or exported change cannot be discarded as a failed write.');
     this.#pending = null;
+    this.#recoveryRequired = false;
   }
   exportReceipt() {
     if (!this.#pending) fail('No prepared change.');
     // Once a receipt leaves this page, another session may dispatch it.
     this.#pending.exported = true;
-    return JSON.stringify({ schema: `frankengit-${this.#kind}-retry-v1`, origin: this.#root.origin, route: this.#root.route,
+    return JSON.stringify({ schema: `frankengit-${this.#kind}-retry-v${this.#scopedIssue ? 2 : 1}`, origin: this.#root.origin, route: this.#root.route,
       request: this.#pending }, null, 2);
   }
   async restoreReceipt(serialized) {
@@ -659,11 +696,12 @@ export class IssueClient {
     text(serialized, MAX_RECEIPT_BYTES, 'recovery receipt');
     const receipt = object(JSON.parse(serialized, this.#notification ? inboxInteger : undefined));
     const request = object(receipt.request);
-    const schema = `frankengit-${this.#kind}-retry-v1`;
+    const scoped = this.#kind === 'issue' && scopedIssueBinding(request.binding);
+    const schema = `frankengit-${this.#kind}-retry-v${scoped ? 2 : 1}`;
     const keyPattern = new RegExp(`^${this.#keyPrefix}-[0-9a-f]{32}-[0-9a-f]{64}$`);
     if (receipt.schema !== schema || receipt.origin !== this.#root.origin || receipt.route !== this.#root.route ||
         typeof request.credential_fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(request.credential_fingerprint) ||
-        (!lookupOnly && request.credential_fingerprint !== this.#fingerprint) || typeof request.key !== 'string' || !keyPattern.test(request.key)) {
+        (!lookupOnly && !scoped && request.credential_fingerprint !== this.#fingerprint) || typeof request.key !== 'string' || !keyPattern.test(request.key)) {
       fail('Recovery receipt does not belong to this repository and credential.');
     }
     if (this.#notification) {
@@ -684,26 +722,32 @@ export class IssueClient {
     const epoch = this.#epoch, fingerprint = request.credential_fingerprint;
     this.#busy = true;
     try {
-      const key = await this.#requestKey(checked, fingerprint, request.key.split('-')[1]);
+      const key = await this.#requestKey(checked, fingerprint, request.key.split('-')[1], request.binding);
       if (epoch !== this.#epoch) fail('Connection superseded.');
       if (key !== request.key) fail('Recovery key does not commit to this exact request.');
       if (lookupOnly) return await this.#lookupOutcome({ key, binding: request.binding });
       this.#pending = { ...checked, key, binding: request.binding && clone(request.binding),
         credential_fingerprint: fingerprint, sent: true, exported: true };
+      this.#recoveryRequired = scoped;
       return this.pending; // Imported records are ALWAYS treated as possibly sent.
     } finally { this.#busy = false; }
   }
   async send() {
     if (!this.connected || !this.#pending) fail('Connect and prepare an issue change first.');
     if (this.#busy) fail('An issue request is already in flight.');
+    if (this.#scopedIssue && this.#recoveryRequired) fail('Recover the original scoped request before explicitly retrying it.');
     this.#busy = true;
-    const pending = this.#pending; pending.sent = true;
+    const pending = this.#pending, epoch = this.#epoch;
+    pending.sent = true;
+    if (this.#scopedIssue) this.#recoveryRequired = true;
     try {
       const raw = await this.#request(`${this.#family}/${pending.number}/${pending.action}`, {
         method: 'POST', body: pending.body, key: pending.key, maximum: 16 * 1024, terminalReply: true,
       });
+      if (epoch !== this.#epoch || pending !== this.#pending) fail('Connection superseded.');
       const terminal = publication(raw.reply, pending, raw.status, this.#kind);
       this.#pending = null;
+      this.#recoveryRequired = false;
       return terminal;
     } catch (error) { error.outcomeUnknown = true; throw error; }
     finally { this.#busy = false; }
@@ -716,10 +760,13 @@ export class IssueClient {
     if (!this.connected || !this.#pending) fail('Connect and restore the original recovery receipt first.');
     if (this.#busy) fail('An issue request is already in flight.');
     this.#busy = true;
-    const pending = this.#pending;
+    const pending = this.#pending, epoch = this.#epoch;
+    if (this.#scopedIssue) this.#recoveryRequired = true;
     try {
       const result = await this.#lookupOutcome(pending);
+      if (epoch !== this.#epoch || pending !== this.#pending) fail('Connection superseded.');
       if (result.terminal) this.#pending = null;
+      this.#recoveryRequired = false;
       return result;
     } finally { this.#busy = false; }
   }

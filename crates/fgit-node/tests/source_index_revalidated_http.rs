@@ -11,6 +11,9 @@ use fgit_node::source_retrieval::current_index::{
 use fgit_types::{GitHashAlgorithm, RefName};
 use support::*;
 
+#[path = "source_index_revalidated_http/ranked.rs"]
+mod ranked;
+
 fn reference() -> RefName {
     RefName::try_new(b"refs/heads/main").unwrap()
 }

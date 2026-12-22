@@ -278,6 +278,7 @@ struct Projection {
     protected: Option<RefName>,
     equivalent_authority: bool,
     authority_tracks_refs: bool,
+    forget_preparation: Option<(usize, bool)>,
 }
 
 impl Projection {
@@ -332,6 +333,7 @@ impl AdmissionProjection for Projection {
         fold: &TransactionFoldReport,
         closure: &ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
+        assert_eq!(request.promised_closure, closure.objects);
         self.check(request)?;
         self.inner.materialize_commit(basis, request, fold, closure)
     }
@@ -346,20 +348,64 @@ impl AdmissionProjection for Projection {
 }
 struct ObservedRefBatch<'a> {
     projection: &'a Projection,
-    store: &'a AsyncMemory,
 }
 
 impl crate::microbatch::RefBatchStaging for ObservedRefBatch<'_> {
     async fn prepare<'a>(
         &'a mut self,
-        state: &'a crate::microbatch::BatchRefState,
+        state: crate::microbatch::BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
+        assert_eq!(request.promised_closure, closure.objects);
+        self.projection.check(request)?;
+        let evidence = self
+            .projection
+            .inner
+            .evidence
+            .commit_evidence(state.basis(), request, fold)
+            .map_err(ProjectionFailure::Refuse)?;
+        let prepared = state
+            .prepare_canonical_commit(
+                request,
+                fold,
+                closure,
+                fgit_types::layout::RootLayoutVersion::LegacyWholeBody,
+                None,
+                evidence,
+                None,
+            )
+            .map_err(ProjectionFailure::Refuse)?;
+        // The model store owns independent historical snapshots; the real
+        // node instead stages encoded frames from the same guarded state.
         self.projection
-            .materialize_batch_commit_async(self.store, &(), state, request, fold, closure)
-            .await
+            .inner
+            .store
+            .stage_ref_state(prepared.ref_root(), prepared.next_ref_state().clone())
+            .map_err(ProjectionFailure::Unavailable)?;
+        self.projection
+            .inner
+            .store
+            .stage_permitted_object_closure(
+                prepared.object_closure_root(),
+                prepared.object_closure().clone(),
+            )
+            .map_err(ProjectionFailure::Unavailable)?;
+        if let Some((ordinal, commit)) = self.projection.forget_preparation
+            && self.projection.materializations.load(Ordering::SeqCst) == ordinal
+        {
+            let materialization = prepared.clone().into_materialization();
+            std::mem::forget(prepared);
+            return if commit {
+                Ok(materialization)
+            } else {
+                Err(ProjectionFailure::Refuse(
+                    RefusalCode::ProtectedRefTransitionDenied,
+                ))
+            };
+        }
+        Ok(prepared.into_materialization())
     }
 
     fn flush(&mut self) -> impl Future<Output = Result<(), RefusalCode>> + Send {
@@ -376,13 +422,10 @@ impl crate::microbatch::RefBatchStaging for ObservedRefBatch<'_> {
 impl AsyncAdmissionProjection<AsyncMemory> for Projection {
     fn begin_ref_batch<'a>(
         &'a self,
-        store: &'a AsyncMemory,
-        (): &'a (),
+        _: &'a AsyncMemory,
+        _: &'a (),
     ) -> impl crate::microbatch::RefBatchStaging + 'a {
-        ObservedRefBatch {
-            projection: self,
-            store,
-        }
+        ObservedRefBatch { projection: self }
     }
     fn supports_ref_microbatching(&self) -> bool {
         true
@@ -441,6 +484,7 @@ impl AsyncAdmissionProjection<AsyncMemory> for Projection {
         closure: &'a ValidatedClosure,
     ) -> impl Future<Output = Result<CommitMaterialization, ProjectionFailure>> + Send + 'a {
         std::future::poll_fn(move |_| {
+            assert_eq!(request.promised_closure, closure.objects);
             std::task::Poll::Ready(self.check(request).and_then(|()| {
                 crate::microbatch::materialize_canonical(
                     &self.inner,
@@ -504,6 +548,7 @@ fn setup(initial: &[(&[u8], u8)]) -> (AsyncMemory, SharedCanonical, Projection) 
         protected: None,
         equivalent_authority: true,
         authority_tracks_refs: false,
+        forget_preparation: None,
     };
     (
         AsyncMemory {
@@ -1146,3 +1191,53 @@ fn an_equivalent_foreign_cas_replan_continues_own_chunks_in_the_same_attempt() {
 
 #[path = "receive_batch/large_session.rs"]
 mod large_session;
+
+#[path = "receive_batch/request_closure.rs"]
+mod request_closure;
+
+#[test]
+fn forgotten_preparation_stops_commit_and_refusal_before_siblings_flush_or_cas() {
+    for ordinal in [1, 2] {
+        for commit in [false, true] {
+            let (store, staging, mut projection) = setup(&[]);
+            projection.forget_preparation = Some((ordinal, commit));
+            let receive = validated(
+                &store,
+                vec![
+                    command("refs/tags/guard-first", 0, 1),
+                    command("refs/tags/guard-second", 0, 1),
+                    command("refs/tags/guard-after", 0, 1),
+                ],
+                false,
+            );
+            let before = read_basis(&store.inner, &context().head_key).unwrap().0;
+            let interrupted = run(&store, &projection, &receive).unwrap_err();
+            assert!(matches!(
+                interrupted.admission_error(),
+                AdmissionError::MaterializationMismatch("microbatch unrestored ref state")
+            ));
+            assert!(interrupted.completed_commands().is_empty());
+            assert_eq!(projection.materializations.load(Ordering::SeqCst), ordinal);
+            assert_eq!(projection.flushes.load(Ordering::SeqCst), 0);
+            assert_eq!(projection.refusals.load(Ordering::SeqCst), 0);
+            assert_eq!(store.publications.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                read_basis(&store.inner, &context().head_key).unwrap().0,
+                before
+            );
+            assert!(current_refs(&store, &staging).is_empty());
+
+            // Original seals remain retryable once the materializer consumes
+            // preparations normally. Only this permitted twin publishes.
+            projection.forget_preparation = None;
+            let retried = run(&store, &projection, &receive).unwrap();
+            assert_eq!(retried.commands.len(), 3);
+            assert!(retried.commands.iter().all(|command| matches!(
+                command.terminal.outcome,
+                DecisionOutcome::Committed { .. }
+            )));
+            assert_eq!(current_refs(&store, &staging).len(), 3);
+            assert_eq!(store.publications.load(Ordering::SeqCst), 1);
+        }
+    }
+}

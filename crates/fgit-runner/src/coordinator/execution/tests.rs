@@ -46,6 +46,26 @@ fn source() -> Vec<SourceObject> {
     vec![SourceObject::new(Commitment::of_bytes(b"source"), 6)]
 }
 
+#[test]
+fn command_profile_cannot_admit_unbound_manual_parameters_even_when_unused() {
+    let source = "name: manual\non:\n  workflow_dispatch:\n    inputs:\n      release:\n        type: string\n        required: true\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: true\n";
+    let unbound = compile(source, &Limits::default()).unwrap();
+    assert!(unbound.has_unbound_dispatch_inputs());
+    assert!(matches!(
+        enqueue(&mut coordinator(), unbound),
+        Err(CoordinatorRefusal::WorkflowRefusal(
+            crate::workflow::WorkflowError::UnboundDispatchInputs
+        ))
+    ));
+    let bound = crate::workflow::WorkflowPlan::compile_with_dispatch_inputs(
+        source,
+        &[("release".into(), "v1".into())],
+    )
+    .unwrap();
+    assert!(!bound.graph().has_unbound_dispatch_inputs());
+    assert!(enqueue(&mut coordinator(), bound.graph().clone()).is_ok());
+}
+
 struct Fixture {
     calls: usize,
     exit: ExitClass,

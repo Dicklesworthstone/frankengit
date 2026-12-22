@@ -39,6 +39,7 @@ export function snapshot(row) {
 }
 export async function peer({ rows = [], tenantId = tenant, repositoryId = repository, fault, afterMutation } = {}) {
   const token = randomBytes(32).toString('hex'), calls = [], decisions = new Map();
+  const credentials = new Map([[token, { principal: actor, incarnation: '8'.repeat(32) }]]);
   const source = new Map(rows.map(row => [row.number, structuredClone(row)]));
   let sequence = 0;
   const common = { schema_version: 1, tenant_id: tenantId, repository_id: repositoryId };
@@ -50,13 +51,14 @@ export async function peer({ rows = [], tenantId = tenant, repositoryId = reposi
       const call = { method: req.method, path: url.pathname, query: url.searchParams, body, key };
       calls.push(call);
       const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(encode(value)); };
-      if (req.headers.authorization !== `Bearer ${token}`) return send({}, 401);
+      const authenticated = credentials.get(req.headers.authorization?.replace(/^Bearer /, ''));
+      if (!authenticated) return send({}, 401);
       if (fault && await fault({ req, res, call, decisions, send })) return;
       if (url.pathname.endsWith('/outcomes')) {
-        const d = decisions.get(key);
+        const d = authenticated.principal === actor ? decisions.get(key) : null;
         return send({ ...common, type: 'transaction_outcome', selector: 'transaction', command_index: null,
           read_only: true, request_reexecuted: false, absence_proves_non_commit: false, session_completeness_established: false,
-          repository_incarnation: '8'.repeat(32), principal_id: actor, state: d?.outcome ?? 'key_not_observed',
+          repository_incarnation: authenticated.incarnation, principal_id: authenticated.principal, state: d?.outcome ?? 'key_not_observed',
           terminal: Boolean(d), transaction: d ? { tx_id: d.tx_id } : null,
           decision: d ? { kind: d.outcome, decision_sequence: d.decision_sequence,
             repository_commit_id: d.repository_commit_id, refusal_record_id: d.refusal_record_id, code: d.refusal_code } : null });
@@ -81,14 +83,19 @@ export async function peer({ rows = [], tenantId = tenant, repositoryId = reposi
           next_after_version: row && row.events.length > after + events.length ? after + events.length : null }, row ? 200 : 404);
       }
       if (req.method !== 'POST' || !action || !key) return send({}, 400);
+      const form = new URLSearchParams(body), scoped = form.has('expected_principal') || form.has('expected_incarnation');
+      if (scoped && (form.get('expected_principal') !== authenticated.principal || form.get('expected_incarnation') !== authenticated.incarnation)) {
+        return send({ error: 'issue_identity_changed' }, 409);
+      }
       const old = decisions.get(key);
       if (old) return send(old, old.outcome === 'committed' ? 200 : 409);
-      const form = new URLSearchParams(body), expected = Number(form.get('expected_version')), row = source.get(number);
+      const expected = Number(form.get('expected_version')), row = source.get(number);
       const current = row ? snapshot(row) : null;
       const permitted = action === 'comment' ? !current?.locked : action === 'lock' ? current?.locked === false
         : action === 'unlock' ? current?.locked === true : true;
       const committed = expected === (row?.events.length ?? 0) && (action === 'open') === !row && permitted;
       const d = { ...common, type: 'issue_publication', number, expected_version: expected, action,
+        ...(scoped ? { repository_incarnation: authenticated.incarnation } : {}),
         outcome: committed ? 'committed' : 'refused', delivery_acknowledged: null, principal_id: actor,
         tx_id: `fixture-tx-${++sequence}`, decision_sequence: sequence, repository_commit_id: committed ? `fixture-rcr-${sequence}` : null,
         refusal_record_id: committed ? null : `fixture-refusal-${sequence}`,
@@ -106,7 +113,7 @@ export async function peer({ rows = [], tenantId = tenant, repositoryId = reposi
     } catch (error) { res.destroy(error); }
   });
   const port = await listenForFetch(server);
-  return { href: `http://127.0.0.1:${port}/repository/ui/issues/`, token, calls, source, decisions,
+  return { href: `http://127.0.0.1:${port}/repository/ui/issues/`, token, calls, source, decisions, credentials,
     async close() { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
 }
 export async function setup(t, rows = fixtureIssues(), options = {}) {

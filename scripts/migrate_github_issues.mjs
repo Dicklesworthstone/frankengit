@@ -9,7 +9,8 @@ const USAGE = `usage: node scripts/migrate_github_issues.mjs <prepare|inspect|ru
   --confirm <original-plan-sha256> (inspect/run/status)
   --sources <absolute-private-sources-json> --sources-sha256 <independent-pin> (prepare)
   --url <native-repository-url> --tenant <32-hex> --repository <32-hex>
-  --token-file <absolute-private-original-token>
+  --token-file <absolute-private-token>
+  [--principal-id <32-hex> --repository-incarnation <32-hex>] (prepare only)
   [--timeout-ms <1..3600000>]
   [--max-mutations <1..10000> --retry-unresolved] (run only)
 
@@ -17,6 +18,10 @@ prepare delegates complete pinned capture preparation to the shipped importer.
 Its destination must not exist. inspect verifies retained custody without network
 access. Neither operation submits mutations or implicitly runs the migration.
 Preparation/inspection timeout is at most 300000 ms. Retain the returned plan pin.
+The optional identity pair creates scope-bound original requests. A replacement
+token can resume only that same principal and incarnation after outcome lookup.
+Omitting the pair preserves the original-credential-only plan. Restart cannot
+add or change scope; an absent outcome never proves the request did not commit.
 
 run validates the COMPLETE pinned migration before submitting original child
 requests in order. One mutation budget and deadline cover every batch. An
@@ -33,12 +38,13 @@ operation/output/cleanup failed. A migration is NOT a cross-batch transaction.
 See docs/GITHUB_ISSUE_MIGRATION_EXECUTION.md.`;
 
 function options(args) {
-  if (!Array.isArray(args) || !['prepare', 'inspect', 'run', 'status'].includes(args[0]) || args.length > 24 ||
+  if (!Array.isArray(args) || !['prepare', 'inspect', 'run', 'status'].includes(args[0]) || args.length > 28 ||
       args.some(arg => typeof arg !== 'string' || arg.length > 8192 || /[\0\r\n]/.test(arg))) throw new Error(USAGE);
   const fields = new Map();
   const names = new Map([['--workdir', 'workdir'], ['--confirm', 'confirm'], ['--url', 'href'],
     ['--tenant', 'tenant'], ['--repository', 'repository'], ['--token-file', 'tokenFile'],
     ['--sources', 'sources'], ['--sources-sha256', 'sourcesSha256'],
+    ['--principal-id', 'principal'], ['--repository-incarnation', 'incarnation'],
     ['--timeout-ms', 'timeoutMs'], ['--max-mutations', 'maxMutations'], ['--retry-unresolved', 'retryUnresolved']]);
   for (let index = 1; index < args.length;) {
     const flag = args[index++];
@@ -52,6 +58,8 @@ function options(args) {
     ...(preparing ? ['--sources', '--sources-sha256'] : ['--confirm'])]) if (!fields.has(key)) throw new Error(USAGE);
   if ((preparing && fields.has('--confirm')) || (!preparing && (fields.has('--sources') || fields.has('--sources-sha256'))) ||
       (args[0] !== 'run' && (fields.has('--max-mutations') || fields.has('--retry-unresolved')))) throw new Error(USAGE);
+  if (fields.has('--principal-id') !== fields.has('--repository-incarnation') ||
+      ['--principal-id', '--repository-incarnation'].some(key => fields.has(key) && (!preparing || !/^[0-9a-f]{32}$/.test(fields.get(key))))) throw new Error(USAGE);
   const result = { operation: args[0] };
   for (const [flag, value] of fields) result[names.get(flag)] = value;
   for (const [key, max] of [['timeoutMs', 3600000], ['maxMutations', 10000]]) if (result[key] !== undefined) {

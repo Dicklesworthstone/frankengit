@@ -36,9 +36,16 @@
           "properties": {
             "reference": {
               "type": "string",
-              "description": "Full visible native ref, such as refs/heads/main.",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -177,7 +184,7 @@
               "x-classification": "system_metadata"
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },
@@ -5182,9 +5189,16 @@
             },
             "reference": {
               "type": "string",
-              "description": "Full visible ref (e.g. refs/heads/main).",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -5255,7 +5269,7 @@
               "x-classification": "selector_position"
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },
@@ -5397,9 +5411,16 @@
             },
             "reference": {
               "type": "string",
-              "description": "Full visible ref (e.g. refs/heads/main).",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -5459,7 +5480,7 @@
               "x-classification": "selector_position"
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },
@@ -5681,6 +5702,74 @@
       },
       "additionalProperties": false
     },
+    "frankengit_source_ref_history": {
+      "title": "frankengit_source_ref_history",
+      "description": "Read bounded canonical creation, movement and deletion of one exact direct ref, including deleted or unreachable former tips. Requires trusted-local source access; sponsored credentials and their source-history-read grant cannot discover or call this tool. Current hidden-ref policy and repeated snapshot checks apply before disclosure. Old OIDs grant no object access, retention or restoration. Not Git reflog compatibility.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reference": {
+              "type": "string",
+              "description": "Exact full UTF-8 refs/* name, at most 1024 encoded bytes. Supply exactly one of reference or ref_hex; the ref may be deleted.",
+              "x-classification": "selector_position",
+              "maxLength": 1024
+            },
+            "ref_hex": {
+              "type": "string",
+              "description": "Exact raw refs/* name as lowercase hex, at most 1024 decoded bytes. No normalization, wildcard, HEAD or Git revision selector.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "object_format": {
+              "type": "string",
+              "description": "Optional sha1 or sha256 expectation; mismatch with the launch-bound native repository refuses.",
+              "x-classification": "selector_position",
+              "maxLength": 6,
+              "pattern": "^(sha1|sha256)$"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Returned-change bound 1..100; default 50.",
+              "x-classification": "selector_position"
+            },
+            "before_decision": {
+              "type": "string",
+              "description": "Exclusive positive u64 decision position as a canonical decimal string. A continuation requires its original expected_head.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]{0,19}$"
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Algorithm-qualified current authority snapshot token. Optional initially, required with before_decision. Authority movement refuses the whole page.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            },
+            "max_history_edges": {
+              "type": "integer",
+              "description": "Narrow the native predecessor-edge budget to 1..4096; includes checkpoints and skipped prefixes.",
+              "x-classification": "selector_position"
+            },
+            "max_decisions": {
+              "type": "integer",
+              "description": "Narrow the terminal-decision budget to 1..65536; refusals and skipped prefixes still consume work.",
+              "x-classification": "selector_position"
+            },
+            "max_ref_state_bytes": {
+              "type": "integer",
+              "description": "Narrow decoded historical ref-state bytes to 1..67108864. Does not replace current-authority materialization bounds.",
+              "x-classification": "selector_position"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_source_related": {
       "title": "frankengit_source_related",
       "description": "Discover current regular files that changed alongside exact seed paths in bounded first-parent history. Requires SOURCE_HISTORY_READ; current-source and path-scoped publication grants do not confer history access. Snapshot-bound, deterministic-derived advisory evidence with exact witness commits; no blob contents, semantic inference, transaction or publication.",
@@ -5818,7 +5907,7 @@
     },
     "frankengit_source_search_index": {
       "title": "frankengit_source_search_index",
-      "description": "Page all matching documents in a persisted native content or path index under a source-read grant. Sponsored calls require a current canonical source-read credential. Continuation requires the original source head, commit and exact index identity/number. Current-source mode preserves original index provenance; exact mode is explicit. Completeness describes the page sequence, while coverage separately identifies omitted source files. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
+      "description": "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in current-source mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -5832,7 +5921,7 @@
             },
             "terms_hex": {
               "type": "array",
-              "description": "1..32 complete word tokens encoded as lowercase hex, at most 128 decoded input bytes each. ASCII by default; Unicode requires token_profile. Lowercased, sorted and deduplicated native conjunction; no substring, regex or semantic interpretation.",
+              "description": "1..32 complete word tokens encoded as lowercase hex, at most 128 decoded input bytes each. ASCII by default; Unicode requires token_profile. Lowercased, sorted and deduplicated conjunction by default; ranked:true explicitly selects ANY-term coverage/rarity order. No substring, regex or semantic interpretation.",
               "x-classification": "untrusted_content",
               "maxLength": 16384
             },
@@ -5855,6 +5944,11 @@
               "x-classification": "selector_position",
               "maxLength": 7,
               "pattern": "^(content|path)$"
+            },
+            "ranked": {
+              "type": "boolean",
+              "description": "False by default. True selects bounded ANY-term coverage/rarity top-k over the complete indexed query scope. Requires revalidated source_mode and forbids after; repeat with original source and exact index pins and a larger limit for more results.",
+              "x-classification": "selector_position"
             },
             "token_profile": {
               "type": "string",
@@ -5904,14 +5998,14 @@
             },
             "after": {
               "type": "string",
-              "description": "Positive canonical decimal u64 document cursor from next_after. Requires original expected_head, expected_commit, index_token and index_number; repeat query, mode and channel unchanged.",
+              "description": "Positive canonical decimal u64 document cursor from next_after. Requires original expected_head, expected_commit, index_token and index_number; repeat query, mode and channel unchanged. Unsupported with ranked:true.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^[1-9][0-9]*$"
             },
             "limit": {
               "type": "integer",
-              "description": "Page size from 1 through 100 inclusive; default 20. An incomplete page always contains the requested count and a next_after cursor.",
+              "description": "Page size or ranked top-k from 1 through 100 inclusive; default 20. Default AND pages continue with next_after; ranked top-k has no cursor and can be repeated with exact pins and a larger limit.",
               "x-classification": "selector_position"
             },
             "max_work": {

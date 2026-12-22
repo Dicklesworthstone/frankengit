@@ -1,5 +1,7 @@
 //! Real persisted lexical indexes and MCP pages. No replacement search engine,
 //! foreign Git, fabricated result documents or execution claims.
+mod ranked;
+
 use super::super::super::super::protocol::{ReadTools, Server};
 use super::*;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
@@ -461,8 +463,10 @@ fn absent_index_and_work_or_payload_exhaustion_refuse_without_rebuilding_or_part
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (_scratch, mut backend, _) = seeded(format, false);
         let before = head_bytes(&backend);
-        for _ in 0..2 {
-            let error = backend.call(NAME, &query("content")).unwrap_err();
+        for ranked in [false, true] {
+            let mut args = query("content");
+            args.insert("ranked".into(), Value::Bool(ranked));
+            let error = backend.call(NAME, &args).unwrap_err();
             assert_eq!(error.code, "source_index_uninitialized");
             assert!(!error.invalid);
         }
@@ -517,6 +521,20 @@ fn source_write_or_unverified_agent_context_never_enables_the_indexed_read_handl
     backend.options.agent_token_file = Some(PathBuf::from("must-not-open"));
     assert_eq!(
         super::call(&backend, &hostile).unwrap_err().code,
+        "agent_request_required"
+    );
+    backend.options.agent_token_file = None;
+    let mut ranked = query("content");
+    ranked.insert("ranked".into(), Value::Bool(true));
+    backend.options.reads = backend.options.reads.with_source(false);
+    assert_eq!(
+        super::call(&backend, &ranked).unwrap_err().code,
+        "tool_not_granted"
+    );
+    backend.options.reads = backend.options.reads.with_source(true);
+    backend.options.agent_token_file = Some(PathBuf::from("must-not-open"));
+    assert_eq!(
+        super::call(&backend, &ranked).unwrap_err().code,
         "agent_request_required"
     );
     backend.options.agent_token_file = None;

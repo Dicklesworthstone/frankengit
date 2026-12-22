@@ -61,6 +61,16 @@
 <button id="load" type="button">Load a fresh snapshot</button> <button id="more" type="button">Next pinned page</button> <button id="cancel" type="button">Cancel reads and clear snapshot</button>
 <pre id="snapshot"></pre><p id="page-state"></p><ul id="refs"></ul>
 <p>A page is not a complete repository inventory. Hidden references are not disclosed. Byte-only names are displayed as exact hex and can be selected for an atomic batch. Single-operation text commands require UTF-8 branch names.</p></section>
+<section aria-labelledby="history-heading"><h2 id="history-heading">Reference safety history</h2>
+<p>See the old and new tips recorded by native decisions, including before a force update or deletion. Choose a listed reference above, or enter an exact name even when it no longer exists. This history has its own pinned snapshot.</p>
+<label>Name encoding <select id="history-encoding"><option value="text">Reference text</option><option value="hex">Exact hexadecimal bytes</option></select></label>
+<label>Full reference name <input id="history-ref" placeholder="refs/heads/deleted-topic" maxlength="1024" autocomplete="off" spellcheck="false"></label>
+<label>History object format <select id="history-format"><option value="">Resolve from repository</option><option value="sha1">Require SHA-1</option><option value="sha256">Require SHA-256</option></select></label>
+<label>Changes per page <input id="history-limit" type="number" min="1" max="100" value="50"></label>
+<button id="history-load" type="button">Load fresh reference history</button> <button id="history-more" type="button">Older changes at this snapshot</button>
+<pre id="history-snapshot"></pre><p id="history-state" aria-live="polite"></p><ol id="history-entries"></ol>
+<p>This view requires repository Read permission and source serving. Narrow source-history-read and sponsored credentials do not grant access to deleted reference history. Current hidden-reference rules still apply.</p>
+<p>Old object IDs do not grant object access or permission to restore a reference, and do not guarantee that an old object is retained. This view does not publish changes. Use the separate branch controls for an authorized exact change.</p></section>
 <section><h2>Prepare a branch change</h2>
 <label>Operation <select id="operation"><option value="create">Create a branch from the selected branch tip</option><option value="update">Advance the selected branch to another listed tip</option><option value="rename">Rename the selected branch atomically</option><option value="delete">Delete the selected branch</option></select></label>
 <label>Selected branch <select id="selected"><option value="">Choose a listed branch</option></select></label>

@@ -1,6 +1,7 @@
 use super::*;
 use crate::workflow::{
-    JobReport, WorkflowError, WorkflowExecutor, WorkflowJob, WorkflowLimits, WorkflowPlan,
+    JobReport, WorkflowDefinition, WorkflowError, WorkflowExecutor, WorkflowJob, WorkflowLimits,
+    WorkflowPlan,
 };
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
@@ -55,6 +56,25 @@ impl Drop for Temp {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn manual_bindings_must_resolve_before_process_launch_and_stay_literal() {
+    let source = "name: manual\non:\n  workflow_dispatch:\n    inputs:\n      value:\n        type: string\n        required: true\njobs:\n  test:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: printf '%s' \"$VALUE\"\n        env:\n          VALUE: ${{ inputs.value }}\n";
+    let definition = WorkflowDefinition::compile(source).unwrap();
+    let temp = Temp::new();
+    let unbound = &definition.graph().jobs[0].steps[0].context;
+    assert!(temp.execute("touch forbidden", unbound, &|| true).is_err());
+    assert!(!temp.0.join("forbidden").exists());
+    let value = "$(touch injected);${{ inputs.value }}\nλ";
+    let plan = definition
+        .bind_dispatch_inputs(&[("value".into(), value.into())])
+        .unwrap();
+    let step = &plan.graph().jobs[0].steps[0];
+    let result = temp.execute(&step.run, &step.context, &|| true).unwrap();
+    assert_eq!(result.outcome, StepOutcome::Succeeded);
+    assert_eq!(result.stdout, value.as_bytes());
+    assert!(!temp.0.join("injected").exists());
 }
 
 #[test]

@@ -191,15 +191,35 @@ The server's terminal observation can resolve a lost response without resending.
 `retry` performs the same lookup first. If it is terminal, no write follows.
 Otherwise this explicitly requested operation can send the **same request and
 key once**. It never creates a fresh key, selects a new expected version, edits
-private text, switches credentials or silently abandons the original request.
+private text or silently abandons the original request.
 Concurrent retries retain the same native idempotency identity; the immutable
 record is not a client-side authority lock. Outcome lookup failures stop retry.
-Records are not retired automatically, and credential rotation across an
-unresolved request is deliberately unsupported by the existing client contract.
+Records are not retired automatically. Legacy v1 records require the original
+credential; their original form and key cannot be upgraded in place.
 These rules also apply after lock changes: retrying a committed lock or comment
 recovers its original result, while a comment refused under a lock keeps that
 refusal under its original key after unlocking. A new operation needs a fresh
 record and key; recovery never refreshes its predecessor.
+
+### Scoped importer records and replacement credentials
+
+The issue importers can prepare `frankengit-issue-operator-v2` records containing
+`frankengit-issue-retry-v2` receipts. Select paired `--principal-id` and
+`--repository-incarnation` during importer preparation. Those exact 32-hex IDs
+are offline expectations, not authentication. The native form includes
+`expected_principal` and `expected_incarnation`; the new key commitment also
+binds tenant and repository. The server checks the current authenticated caller
+and incarnation before admitting that original request.
+
+`forge_issues.mjs status|retry` can consume these retained importer records with
+a replacement credential for the same principal and incarnation. The original
+receipt, credential fingerprint, body and key stay unchanged. Every restored
+scoped receipt must complete an original-key outcome lookup before one explicit
+send, and even a nonterminal or absent outcome must match all saved identities.
+An outcome failure prevents sending; a send failure requires recovery again.
+Current grants and revocation still apply. A different principal or recreated
+repository refuses, and an absent outcome never proves that an earlier attempt
+did not commit. Direct `forge_issues.mjs` actions retain their existing v1 profile.
 
 Use a fresh record only for a genuinely new operation. An exported/prepared
 record is treated as potentially sent. A crash while initially writing a record

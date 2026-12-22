@@ -1,8 +1,10 @@
 //! One explicit local dispatch, not an unattended or remotely trusted trigger.
 //! All definitions and inputs come from one immutable authenticated snapshot.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 mod merge_candidate;
+mod parameters;
 
 use super::super::{
     Arc, BTreeSet, ByteCount, DirBuilderExt, FETCH_BYTES, FETCH_OBJECTS, File, Format,
@@ -19,7 +21,9 @@ use fgit_forge::review::{ComparisonMode, SourcePathChanges};
 // An admitted candidate executes its own tree while PR filters compare the
 // original incoming branch. The override is supplied only by native selection.
 type PathBasis = (Option<GitOid>, ComparisonMode, Option<GitOid>);
-use fgit_runner::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, WorkflowError};
+use fgit_runner::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, WorkflowDefinition, WorkflowError};
+
+type DispatchInputs = BTreeMap<Vec<u8>, Vec<(String, String)>>;
 
 pub(super) const MAX_WORKFLOWS: usize = 32;
 pub(super) const WORKFLOW_DEFINITION_LIMIT: &str = "workflow_definition_limit";
@@ -56,6 +60,7 @@ struct Definition {
     graph: [u8; 32],
     run_id: [u8; 16],
     selected: bool,
+    plan: Option<WorkflowPlan>,
 }
 
 /// Durable multi-workflow execution observations. No member grants approval.
@@ -149,8 +154,9 @@ impl TrustedWorkflowDispatch {
 
     fn manifest_json(&self) -> String {
         let definitions = self.definitions.iter().map(|d| format!(
-            "{{\"path_hex\":\"{}\",\"blob\":\"{}\",\"graph_sha256\":\"{}\",\"run_id\":\"{}\",\"selected\":{}}}",
+            "{{\"path_hex\":\"{}\",\"blob\":\"{}\",\"graph_sha256\":\"{}\",\"run_id\":\"{}\",\"selected\":{}{}}}",
             hex(&d.path), d.blob, hex(&d.graph), hex(&d.run_id), d.selected,
+            parameters::resolved_json(d.plan.as_ref()),
         )).collect::<Vec<_>>().join(",");
         format!(
             "{{\"type\":\"trusted_workflow_dispatch_plan\",{},\"workflows\":[{definitions}]}}",
@@ -260,7 +266,41 @@ impl OneNode {
         limits: WorkflowLimits,
         artifacts: Option<&TrustedWorkflowArtifactConfig>,
     ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
-        self.dispatch_trusted_workflows_with_trigger_branch_in(
+        self.dispatch_trusted_workflows_with_inputs_in(
+            request,
+            reference,
+            directory,
+            event,
+            run_id,
+            parent,
+            read_prefixes,
+            expected,
+            limits,
+            artifacts,
+            &BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Bind manual parameters by exact workflow path before reserving a batch.
+    /// Every supplied workflow must be discovered and selected; unknown names,
+    /// duplicates, invalid values and missing required inputs refuse all work.
+    /// Values are environment data, never script text or injected secrets.
+    pub async fn dispatch_trusted_workflows_with_inputs_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        directory: &[u8],
+        event: &str,
+        run_id: [u8; 16],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        expected: (RepositoryAuthorityHeadId, GitOid),
+        limits: WorkflowLimits,
+        artifacts: Option<&TrustedWorkflowArtifactConfig>,
+        dispatch_inputs: &BTreeMap<Vec<u8>, Vec<(String, String)>>,
+    ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
+        self.dispatch_workflows_with_parameters(
             request,
             reference,
             directory,
@@ -274,6 +314,7 @@ impl OneNode {
             None,
             None,
             None::<fn() -> Result<(), TrustedWorkflowFailure>>,
+            dispatch_inputs,
         )
         .await
     }
@@ -296,6 +337,43 @@ impl OneNode {
         path_basis: Option<PathBasis>,
         reserve: Option<impl FnOnce() -> Result<(), TrustedWorkflowFailure> + Send>,
     ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
+        self.dispatch_workflows_with_parameters(
+            request,
+            reference,
+            directory,
+            event,
+            run_id,
+            parent,
+            read_prefixes,
+            expected,
+            limits,
+            artifacts,
+            pull_target,
+            path_basis,
+            reserve,
+            &BTreeMap::new(),
+        )
+        .await
+    }
+
+    async fn dispatch_workflows_with_parameters(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        directory: &[u8],
+        event: &str,
+        run_id: [u8; 16],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        expected: impl Into<Snapshot>,
+        limits: WorkflowLimits,
+        artifacts: Option<&TrustedWorkflowArtifactConfig>,
+        pull_target: Option<&RefName>,
+        path_basis: Option<PathBasis>,
+        reserve: Option<impl FnOnce() -> Result<(), TrustedWorkflowFailure> + Send>,
+        dispatch_inputs: &DispatchInputs,
+    ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
+        parameters::validate(directory, event, dispatch_inputs)?;
         let expected = expected.into();
         if !event_supported(event) {
             return Err(TrustedWorkflowFailure::InvalidInput(
@@ -334,6 +412,7 @@ impl OneNode {
                     trigger_reference,
                     path_basis,
                     reserve,
+                    dispatch_inputs,
                 )
                 .await
             }
@@ -353,6 +432,7 @@ impl OneNode {
                     trigger_reference,
                     path_basis,
                     reserve,
+                    dispatch_inputs,
                 )
                 .await
             }
@@ -375,6 +455,7 @@ impl OneNode {
         trigger_reference: Option<&RefName>,
         path_basis: Option<PathBasis>,
         reserve: Option<impl FnOnce() -> Result<(), TrustedWorkflowFailure> + Send>,
+        dispatch_inputs: &DispatchInputs,
     ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
         let (reserve_before_discovery, reserve_after_preflight) =
             if expected.settle_definition_refusal {
@@ -452,6 +533,7 @@ impl OneNode {
                             reserve_after_preflight,
                             expected.settle_definition_limit,
                             expected.watch_owns_completion,
+                            dispatch_inputs,
                         )?;
                         if !expected.watch_owns_completion {
                             report.persist_report()?;
@@ -517,6 +599,7 @@ fn dispatch_at<A: GitHashAlgorithm>(
     reserve_after_preflight: Option<impl FnOnce() -> Result<(), TrustedWorkflowFailure>>,
     settle_definition_limit: bool,
     watch_owns_completion: bool,
+    dispatch_inputs: &DispatchInputs,
 ) -> Result<TrustedWorkflowDispatch, TrustedWorkflowFailure> {
     let invalid = TrustedWorkflowFailure::InvalidInput;
     let live = || workspace_request_live(request) && started.elapsed() < limits.run_timeout;
@@ -557,7 +640,8 @@ fn dispatch_at<A: GitHashAlgorithm>(
                 std::str::from_utf8(body)
                     .map_err(|_| invalid("workflow is not UTF-8"))
                     .and_then(|source| {
-                        WorkflowPlan::compile(source).map_err(TrustedWorkflowFailure::Workflow)
+                        WorkflowDefinition::compile(source)
+                            .map_err(TrustedWorkflowFailure::Workflow)
                     })
             }
             // Git symlink text is a verified blob in the original source.
@@ -625,18 +709,7 @@ fn dispatch_at<A: GitHashAlgorithm>(
             fgit_runner::workflow::TriggerSelectionError::Cancelled =>
                 invalid("dispatch stopped during branch selection"),
         })?;
-        if let Some(config) = artifacts {
-            config.validate_workflow(entry.path().as_bytes(), &plan)?;
-            if !selected
-                && config
-                    .selected_workflows()
-                    .any(|path| path == entry.path().as_bytes())
-            {
-                return Err(invalid(
-                    "artifact workflow is not selected by this dispatch event",
-                ));
-            }
-        }
+        let mut graph = sha256_digest(plan.graph().canonical_bytes().as_bytes());
         if selected {
             jobs += plan.graph().jobs.len();
             steps += plan
@@ -650,6 +723,35 @@ fn dispatch_at<A: GitHashAlgorithm>(
             }
         }
         let path = entry.path().as_bytes().to_vec();
+        let prepared = if selected {
+            let supplied = dispatch_inputs.get(&path).map_or(&[][..], Vec::as_slice);
+            match parameters::bind(plan, event, supplied) {
+                Ok(bound) => {
+                    graph = sha256_digest(bound.graph().canonical_bytes().as_bytes());
+                    Some(bound)
+                }
+                Err(error) if reserve_after_preflight.is_some() => {
+                    definition_refusal = Some((entry, error));
+                    definitions.clear();
+                    jobs = 0;
+                    reference_filtered = false;
+                    path_changes = None;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        if let Some(config) = artifacts {
+            if let Some(bound) = &prepared {
+                config.validate_workflow(&path, bound)?;
+            } else if config.selected_workflows().any(|selected| selected == path) {
+                return Err(invalid(
+                    "artifact workflow is not selected by this dispatch event",
+                ));
+            }
+        }
         let child = child_id(run_id, event, &path);
         if child == [0; 16] || !ids.insert(child) {
             return Err(invalid("dispatch child identity collision"));
@@ -658,12 +760,24 @@ fn dispatch_at<A: GitHashAlgorithm>(
             path,
             blob: GitOid::from_hex(node.object_format, &hex(entry.source_oid().digest_bytes()))
                 .map_err(|_| invalid("workflow blob identity width"))?,
-            graph: sha256_digest(plan.graph().canonical_bytes().as_bytes()),
+            graph,
             run_id: child,
             selected,
+            plan: prepared,
         });
     }
     let preflight_admitted = definition_refusal.is_none() && excess_definitions.is_none();
+    if preflight_admitted
+        && dispatch_inputs.keys().any(|path| {
+            !definitions
+                .iter()
+                .any(|definition| definition.selected && &definition.path == path)
+        })
+    {
+        return Err(invalid(
+            "manual input selector names an absent or unselected workflow",
+        ));
+    }
     if preflight_admitted
         && artifacts.is_some_and(|config| {
             config
@@ -797,7 +911,8 @@ fn dispatch_at<A: GitHashAlgorithm>(
             TrustedWorkflowFailure::InvalidInput(NON_REGULAR_DEFINITION) => {
                 WORKFLOW_DEFINITION_SYMLINK
             }
-            TrustedWorkflowFailure::InvalidInput(_) => "invalid_utf8",
+            TrustedWorkflowFailure::InvalidInput("workflow is not UTF-8") => "invalid_utf8",
+            TrustedWorkflowFailure::InvalidInput(_) => "workflow_compile_refused",
             _ => "workflow_compile_refused",
         };
         let diagnostic = error.to_string().chars().take(256).collect::<String>();
@@ -907,6 +1022,9 @@ fn dispatch_at<A: GitHashAlgorithm>(
                 artifact_session.as_ref(),
                 tag_tip,
                 !watch_owns_completion,
+                Some(definition.plan.as_ref().ok_or_else(||
+                    "selected workflow lost its preflight plan".to_owned()
+                )?.clone()),
             )
             .map_err(|error| {
                 format!(

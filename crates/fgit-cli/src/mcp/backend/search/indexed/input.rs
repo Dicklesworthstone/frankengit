@@ -14,6 +14,7 @@ pub(super) const FIELDS: &[&str] = &[
     "path_prefixes_hex",
     "source_mode",
     "channel",
+    "ranked",
     "token_profile",
     "expected_head",
     "expected_commit",
@@ -59,6 +60,7 @@ pub(super) struct Query {
     pub fields: Vec<(String, String)>,
     pub reference: String,
     pub mode: Mode,
+    pub ranked: bool,
     pub query: LexicalQuery,
     pub head: Option<String>,
     pub commit: Option<GitOid>,
@@ -159,6 +161,17 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, To
         Some("exact") => Mode::Exact,
         _ => return Err(ToolError::invalid("invalid_index_source_mode")),
     };
+    let ranked = match args.get("ranked") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return Err(ToolError::invalid("invalid_ranked_selector")),
+    };
+    if ranked && mode == Mode::Exact {
+        return Err(ToolError::invalid("unsupported_ranked_source_mode"));
+    }
+    if ranked && args.contains_key("after") {
+        return Err(ToolError::invalid("unsupported_ranked_continuation"));
+    }
     let channel = match string(args, "channel")? {
         None | Some("content") => LexicalChannel::Content,
         Some("path") => LexicalChannel::Path,
@@ -222,6 +235,9 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, To
         ("max_work".into(), max_work.to_string()),
         ("max_payload_bytes".into(), max_payload_bytes.to_string()),
     ];
+    if args.contains_key("ranked") {
+        fields.push(("ranked".into(), ranked.to_string()));
+    }
     for value in terms {
         fields.push(("term_hex".into(), hex(&value)));
     }
@@ -246,6 +262,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, To
         fields,
         reference: reference.to_owned(),
         mode,
+        ranked,
         query,
         head: expected_head,
         commit,
@@ -293,11 +310,19 @@ pub(super) fn schema() -> Value {
     );
     properties.insert(
         "terms_hex".into(),
-        strings(256, 32, 1, "1..32 complete word tokens in lowercase hex; 128 decoded input bytes each. ASCII is the default; Unicode requires token_profile. Tokens are lowercased, sorted and deduplicated; conjunction, not regex or substrings."),
+        strings(256, 32, 1, "1..32 complete word tokens in lowercase hex; 128 decoded input bytes each. ASCII is the default; Unicode requires token_profile. Tokens are lowercased, sorted and deduplicated; conjunction by default, ANY-term coverage/rarity order only with ranked:true. No regex or substrings."),
     );
     properties.insert(
         "path_prefixes_hex".into(),
         strings(8192, 128, 0, "Optional native raw path prefixes, 4096 decoded bytes each and 8192 decoded bytes combined. Slash-component scope only; no host paths."),
+    );
+    properties.insert(
+        "ranked".into(),
+        object([
+            ("type", text("boolean")),
+            ("default", Value::Bool(false)),
+            ("description", text("Opt in to ANY-term coverage/rarity top-k over the complete indexed query scope. Requires revalidated source_mode and forbids after. Repeat with source and generation pins and a larger limit for more results.")),
+        ]),
     );
     for (name, choices, default) in [
         ("source_mode", ["revalidated", "exact"], "revalidated"),
@@ -344,7 +369,7 @@ pub(super) fn schema() -> Value {
     for name in ["index_number", "minimum_index_number", "after"] {
         properties.insert(
             name.into(),
-            string_field(20, "Positive canonical decimal u64 string. after additionally requires original expected_head, expected_commit and exact index pair.", Some("^[1-9][0-9]*$")),
+            string_field(20, "Positive canonical decimal u64 string. after additionally requires original expected_head, expected_commit and exact index pair, and is unsupported with ranked:true.", Some("^[1-9][0-9]*$")),
         );
     }
     for (name, default, maximum) in [

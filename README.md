@@ -54,6 +54,15 @@ cancellation, retry, and the existing 8 KiB protected-source profile.
 
 For source search, `fg search --progressive` and the authenticated HTTP endpoint stream authorized lexical, path and symbol matches first, followed by ranked excerpts from the same snapshot. Clients retain the initial matches when refinement exhausts its budget. See [progressive source context](docs/SOURCE_CONTEXT.md#progressive-ranked-context) for the command, endpoint and response format.
 
+Exploratory lexical search now exposes the existing native ANY-term scorer
+through authenticated HTTP, MCP and the embedded browser. Choose **Ranked
+content words (ANY)** or **Ranked path words (ANY)** to find files containing
+some of several query terms, ordered by matched-word coverage, scoped word
+rarity and raw path. Results retain current/index provenance, omissions and
+finite work limits. Opening a hit verifies its Git blob and checks which query
+words occur in those bytes. See [ranked browser search](docs/BROWSER_INDEXED_SEARCH.md#ranked-exploratory-search)
+and [the HTTP/MCP ranking contract](docs/PERSISTENT_LEXICAL_INDEX.md#ranked-exploratory-queries).
+
 Standalone object proofs are available through authenticated HTTP and MCP for
 repositories initialized with `--root-layout authority-object-merkle-v2`.
 Clients supply an independently trusted authority head and exact SHA-1 or SHA-256
@@ -96,6 +105,14 @@ once review protection is installed, and exact retries recover their original
 outcome after later branch or policy changes. See the
 [default-branch guide](docs/NATIVE_DEFAULT_BRANCH.md) for the trusted-local CLI,
 raw-byte names, recovery and supported authenticated layouts.
+
+`fg reflog <storage-root> <tenant-id> <repository-id> --trusted-local --ref refs/heads/topic`
+shows native canonical creation, movement and deletion of one exact reference,
+including a deleted branch's former tips. Each row names its original decision,
+transaction and RCR; pages retain one authority snapshot and current hidden-ref
+policy. Use `fg reflog --help` and the
+[reference safety history guide](docs/REFERENCE_SAFETY_HISTORY.md) for pagination,
+raw ref names, bounds and the supported native read scope.
 
 Remote administrators can inspect and select the same canonical default at
 `/ui/default-branch/` or `/api/v1/default-branch`. Writes require the explicit
@@ -265,7 +282,13 @@ clone, fetch and push:
   no repository, and a failed credential-source check refuses the complete
   listing. The home links to enabled source browsers and keeps credentials in
   memory only.
-- `fg serve-ssh` uses ed25519 deploy keys and per-session key exchange. Its
+- `fg serve-ssh` uses ed25519 deploy keys and per-session key exchange. Both
+  single-repository and routed service require the complete `--identity-*`
+  authority bundle, or an explicit `--unowned-repositories` assertion for a
+  standalone deployment. Configured identity checks govern canonical, file and
+  inline keys, including owner lifecycle. See
+  [SSH ownership configuration](docs/GIT_SERVICE_LIFETIME.md#ssh-repository-ownership).
+  Its
   private `--deploy-keys-file` is reloaded before each Git command, so key
   revocation, rotation and scope changes take effect without restarting the
   listener. The [v2 deploy-key format](docs/SSH_REF_WRITE_SCOPES.md) adds exact-ref
@@ -282,7 +305,9 @@ clone, fetch and push:
   `--repositories-file` to serve up to 64 exact `tenant/repository` routes on
   one listener, with separate live key grants, incarnation checks, writer
   gates and cache domains. Each row selects read-only or read-write service
-  and optional LFS payload enforcement.
+  and optional LFS payload enforcement. A `-` key-file field selects canonical
+  credentials without a deploy-key file; configured file sources retain their
+  explicit grants unless the canonical chain is separately enabled.
 - `fg serve` and `fg serve-ssh` support `--continuous --stop-file <path>`, with
   SIGTERM/SIGINT requesting the same drain. The owned listener closes before
   accepted sessions settle; [service lifetime controls](docs/GIT_SERVICE_LIFETIME.md)

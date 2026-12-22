@@ -316,6 +316,19 @@ where
         None
     }
 
+    /// Apply an optional host capacity profile to a canonical count selected
+    /// from the exact deciding basis before issuing one more sponsored grant.
+    /// Called again after a lost head CAS; the count is never taken from a
+    /// mutable usage projection. Hosts without this profile retain existing
+    /// behavior. Revocation does not call this hook.
+    fn check_agent_credential_capacity(
+        &self,
+        _sponsor: fgit_types::PrincipalId,
+        _active_count: u64,
+    ) -> Result<(), ProjectionFailure> {
+        Ok(())
+    }
+
     /// Checks the caller's cancellation and work budget between storage steps.
     fn merge_checkpoint(&self, _cx: &S::Context) -> Result<(), RefusalCode> {
         Ok(())

@@ -13,7 +13,7 @@ use fgit_authority::{
     AsyncAuthorityStore, IdempotencyKey, OutcomeLookup, ScopedEntry, SealAttempt, SemanticRequest,
     TerminalOutcome,
 };
-use fgit_chronicle::{PublicationBasis, PublicationPlan};
+use fgit_chronicle::{PublicationBasis, PublicationPlan, PublicationVerdict};
 use fgit_codec::CryptoBodyIdentity;
 use fgit_crypto::sha256_digest;
 use fgit_forge::event::account::{AccountAction, AccountCommand};
@@ -149,6 +149,12 @@ pub enum PlaneAdmissionRefusal {
     Reordered { sequence: u64, high_water: u64 },
     /// The underlying canonical intent was refused on the deciding basis.
     IntentRefused(RefusalCode),
+    /// An actual terminal decision for the exact derived sealed request.
+    /// Preflight validation refusals must never use this variant.
+    TerminalIntentRefused {
+        tx_id: TxId,
+        outcome: TerminalOutcome,
+    },
     /// Injected test/transport interruption between verification and publication.
     InterruptedBeforePublication,
     /// Underlying authority/storage admission failure.
@@ -253,6 +259,24 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
+    Ok(read_latest_message_at(store, cx, basis, key_id, cancelled)
+        .await?
+        .map(|(version, record)| (version, record.sequence)))
+}
+
+/// Read the last accepted signed frame at this exact authenticated basis.
+/// The record contains no assertion body, token digest, or credential secret.
+pub async fn read_latest_message_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    key_id: &str,
+    cancelled: &C,
+) -> Result<Option<(AggregateVersion, NativePlaneChannelEvent)>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     if cancelled() {
         return Err(unavailable(RefusalCode::CancellationInProgress));
     }
@@ -290,7 +314,84 @@ where
     if record.key_id != key_id || record.sequence == 0 {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
     }
-    Ok(Some((event.version, record.sequence)))
+    Ok(Some((event.version, record.clone())))
+}
+
+/// Prove that a scoped recovered seal committed this exact plane message in
+/// the history of `basis`. A matching ordinary idempotency-key string alone
+/// never proves plane provenance. No newer head or accelerator can supply the
+/// answer, and missing historical evidence is an error, not a false abort.
+pub async fn read_committed_message_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    seal: &fgit_codec::TransactionSealBody,
+    key_id: &str,
+    sequence: u64,
+    message_sha256: &[u8; 32],
+    cancelled: &C,
+) -> Result<bool, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if seal.repository_id != basis.body().repository_id {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
+    let mut successor = basis.body().clone();
+    let mut walked = 0;
+    loop {
+        let step = fgit_chronicle::read_history_step_async(
+            store,
+            cx,
+            &successor,
+            &mut walked,
+            fgit_authority::MAX_REPLAY_BATCHES,
+            cancelled,
+        )
+        .await
+        .map_err(|_| {
+            unavailable(if cancelled() {
+                RefusalCode::CancellationInProgress
+            } else {
+                RefusalCode::EvidenceInvalid
+            })
+        })?;
+        match step {
+            fgit_chronicle::HistoryStep::Genesis => return Ok(false),
+            fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. } => {
+                successor = predecessor.body().clone();
+            }
+            fgit_chronicle::HistoryStep::Decision { predecessor, batch } => {
+                if let Some(record) = batch
+                    .committed_rcrs
+                    .iter()
+                    .find(|rcr| rcr.tx_id == seal.tx_id)
+                {
+                    if record.canonical_request_digest != seal.canonical_request_digest {
+                        return Err(unavailable(RefusalCode::EvidenceInvalid));
+                    }
+                    let events = storage::read_events(
+                        store,
+                        cx,
+                        seal.repository_id,
+                        record.forge_event_batch_root,
+                    )
+                    .await?;
+                    if cancelled() {
+                        return Err(unavailable(RefusalCode::CancellationInProgress));
+                    }
+                    return Ok(events.events.iter().any(|event| {
+                        matches!(&event.payload,
+                            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(message)
+                            if message.key_id == key_id && message.sequence == sequence
+                                && message.message_sha256 == *message_sha256)
+                    }));
+                }
+                successor = predecessor.body().clone();
+            }
+        }
+    }
 }
 
 /// Build the deterministic SealAttempt binding a plane channel message digest
@@ -554,11 +655,13 @@ where
         .await
         .map_err(AdmissionError::from)?
         {
-            Some(OutcomeLookup::Decided(TerminalOutcome {
-                outcome: fgit_types::DecisionOutcome::Refused { code, .. },
-                ..
-            })) => {
-                return Err(PlaneAdmissionRefusal::IntentRefused(code));
+            Some(OutcomeLookup::Decided(
+                outcome @ TerminalOutcome {
+                    outcome: fgit_types::DecisionOutcome::Refused { .. },
+                    ..
+                },
+            )) => {
+                return Err(PlaneAdmissionRefusal::TerminalIntentRefused { tx_id, outcome });
             }
             Some(OutcomeLookup::Decided(_)) => {
                 // Already committed at an earlier head; loop back so the high-water
@@ -650,17 +753,46 @@ where
         projection
             .merge_publication_checkpoint(cx)
             .map_err(unavailable)?;
-        if let Some(outcome) = crate::outcome_after_publish_async(
+        // The ordinary admission helper deliberately recovers a terminal
+        // result even when another attempt published it. Credential issuance
+        // cannot erase that distinction: only the attempt that wins this CAS
+        // may return its one-time secret. Two identical requests can both pass
+        // the high-water check before either publishes.
+        match fgit_chronicle::publish_with_cumulative_async(
             store,
             cx,
-            context,
+            &context.head_key,
             receipt.token(),
             &publication,
+            context.tenant_id,
             &cumulative,
         )
-        .await?
+        .await
+        .map_err(AdmissionError::from)?
         {
-            return Ok((tx_id, outcome));
+            PublicationVerdict::Published(_) => {
+                if let OutcomeLookup::Decided(outcome) = fgit_authority::resolve_outcome_async(
+                    store,
+                    cx,
+                    &context.head_key,
+                    context.tenant_id,
+                    context.repository_id,
+                    tx_id,
+                )
+                .await
+                .map_err(AdmissionError::from)?
+                {
+                    return Ok((tx_id, outcome));
+                }
+            }
+            PublicationVerdict::Lost(_) | PublicationVerdict::AlreadyDecided { .. } => {
+                // A concurrent winner may have committed this exact request.
+                // Re-read its canonical high-water before any further attempt;
+                // an already committed sequence yields replay/reorder rather
+                // than another credential. An unrelated winner still permits
+                // replanning this same sealed request against the new head.
+                // Ordinary read-only transaction recovery remains available.
+            }
         }
     }
 

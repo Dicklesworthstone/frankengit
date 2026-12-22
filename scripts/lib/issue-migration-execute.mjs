@@ -98,7 +98,10 @@ function inspection(value, confirm) {
       value.network_accessed !== false || value.mutation_submitted !== false || value.atomic_migration !== false ||
       !Array.isArray(value.batches)) fail('inspection_result');
   const mapped = kind === 'native' && entity === 'issue' && value.schema_version === 2;
-  if (value.schema_version !== undefined && value.schema_version !== 1 && !mapped) fail('inspection_profile');
+  const scoped = entity === 'issue' && value.schema_version === (kind === 'native' ? 3 : 2);
+  if (value.schema_version !== undefined && value.schema_version !== 1 && !mapped && !scoped) fail('inspection_profile');
+  if (scoped ? ![value.principal, value.incarnation].every(id => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id))
+    : value.principal !== undefined || value.incarnation !== undefined) fail('inspection_scope');
   integer(value.batches.length, 1, MAX_BATCHES, 'batch_count');
   integer(value.steps, 1, MAX_STEPS, 'step_count');
   const owned = structuredClone(value); let steps = 0, bytes = 0;
@@ -185,10 +188,14 @@ function buildExecutor(backend) {
       if (o.operation === 'run') release = await senderLock(o.workdir, identity, o.confirm);
       verified = inspection(await backend.inspect({ ...connection(), workdir: o.workdir, confirm: o.confirm }), o.confirm);
       summary.total_batches = verified.batches.length; summary.total_steps = verified.steps;
-      if (verified.schema_version === 2) {
+      if (kind === 'native' && entity === 'issue' && verified.schema_version === 2) {
         if (typeof backend.runMilestoneBatch !== 'function') fail('milestone_backend');
         summary.schema_version = 2; summary.milestones = verified.milestones;
         summary.milestone_map = structuredClone(verified.milestone_map);
+      }
+      if (verified.principal !== undefined) {
+        summary.schema_version = verified.schema_version;
+        summary.principal = verified.principal; summary.incarnation = verified.incarnation;
       }
       // Pin every child directory before any outcome query or mutation. Request,
       // credential and complete population validation belong to the real inspector.

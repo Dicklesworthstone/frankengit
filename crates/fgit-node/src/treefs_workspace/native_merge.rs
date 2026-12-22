@@ -733,6 +733,16 @@ impl<'node> NodeNativeMergeProjection<'node> {
             staging: None,
         })
     }
+
+    pub(crate) fn with_excluded_agent_credential_reservation(
+        mut self,
+        reservation_id: Option<String>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_excluded_agent_credential_reservation(reservation_id);
+        self
+    }
 }
 
 impl NodeNativeMergeProjection<'_> {
@@ -823,6 +833,33 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
 
     fn agent_credential_now(&self) -> Option<u64> {
         crate::agent_credentials::epoch_seconds()
+    }
+
+    fn check_agent_credential_capacity(
+        &self,
+        sponsor: fgit_types::PrincipalId,
+        active_count: u64,
+    ) -> Result<(), ProjectionFailure> {
+        let store = self.node.open_capacity_quota_store().map_err(|_| {
+            ProjectionFailure::Unavailable(RefusalCode::DurabilityProfileUnavailable)
+        })?;
+        let Some(store) = store else {
+            return Ok(());
+        };
+        store
+            .check_agent_credential_cap_excluding(
+                sponsor,
+                active_count,
+                self.inner.excluded_agent_credential_reservation(),
+            )
+            .map_err(|error| match error {
+                crate::capacity_quota::CapacityQuotaError::Refused(_) => {
+                    ProjectionFailure::Refuse(RefusalCode::QuotaExceeded)
+                }
+                crate::capacity_quota::CapacityQuotaError::Io(_) => {
+                    ProjectionFailure::Unavailable(RefusalCode::DurabilityProfileUnavailable)
+                }
+            })
     }
 
     fn validate_default_branch_target_async<'a>(

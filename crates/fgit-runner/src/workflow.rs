@@ -93,6 +93,7 @@ pub enum WorkflowError {
     UnsupportedStepContext,
     UnsupportedStepShell,
     UnsupportedOutputValues,
+    UnboundDispatchInputs,
     UnsupportedRunner(String),
     ExecutionLimit,
 }
@@ -106,6 +107,76 @@ impl std::fmt::Display for WorkflowError {
 }
 impl std::error::Error for WorkflowError {}
 
+/// A validated definition whose manual parameters have not been selected.
+/// Definitions support event selection but cannot execute. Binding produces
+/// the only executable plan type.
+#[derive(Clone, Debug)]
+pub struct WorkflowDefinition {
+    graph: WorkflowGraph,
+    source: Commitment,
+}
+
+impl WorkflowDefinition {
+    pub fn compile(source: &str) -> Result<Self, WorkflowError> {
+        let graph = workflow::compile(source, &workflow::Limits::default())
+            .map_err(WorkflowError::Schema)?;
+        preflight_graph(&graph)?;
+        Ok(Self {
+            graph,
+            source: Commitment::of_bytes(source.as_bytes()),
+        })
+    }
+
+    #[must_use]
+    pub const fn graph(&self) -> &WorkflowGraph {
+        &self.graph
+    }
+
+    pub fn bind_dispatch_inputs(
+        self,
+        supplied: &[(String, String)],
+    ) -> Result<WorkflowPlan, WorkflowError> {
+        let graph = self
+            .graph
+            .bind_dispatch_inputs(supplied)
+            .map_err(WorkflowError::Schema)?;
+        if graph.has_unbound_dispatch_inputs() {
+            return Err(WorkflowError::UnboundDispatchInputs);
+        }
+        preflight_graph(&graph)?;
+        let graph_id = Commitment::of_bytes(graph.canonical_bytes().as_bytes());
+        Ok(WorkflowPlan {
+            graph,
+            source: self.source,
+            graph_id,
+        })
+    }
+}
+
+fn preflight_graph(graph: &WorkflowGraph) -> Result<(), WorkflowError> {
+    if graph.jobs.is_empty()
+        || graph.jobs.len() > MAX_JOBS
+        || graph.jobs.iter().map(|job| job.steps.len()).sum::<usize>() > MAX_STEPS
+    {
+        return Err(WorkflowError::ExecutionLimit);
+    }
+    // Preflight the ENTIRE graph before the first workspace or process.
+    for job in &graph.jobs {
+        if job.runs_on != TRUSTED_RUNNER_LABEL {
+            return Err(WorkflowError::UnsupportedRunner(job.runs_on.clone()));
+        }
+        if job.steps.is_empty() {
+            return Err(WorkflowError::ExecutionLimit);
+        }
+        for step in &job.steps {
+            if step.run.trim().is_empty() || step.run.contains('\0') || step.run.contains("${{") {
+                return Err(WorkflowError::InvalidScript);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Immutable compiler output: callers cannot mutate a validated DAG in place.
 #[derive(Clone, Debug)]
 pub struct WorkflowPlan {
@@ -115,35 +186,16 @@ pub struct WorkflowPlan {
 }
 impl WorkflowPlan {
     pub fn compile(source: &str) -> Result<Self, WorkflowError> {
-        let graph = workflow::compile(source, &workflow::Limits::default())
-            .map_err(WorkflowError::Schema)?;
-        if graph.jobs.is_empty()
-            || graph.jobs.len() > MAX_JOBS
-            || graph.jobs.iter().map(|job| job.steps.len()).sum::<usize>() > MAX_STEPS
-        {
-            return Err(WorkflowError::ExecutionLimit);
-        }
-        // Preflight the ENTIRE graph before the first workspace or process.
-        for job in &graph.jobs {
-            if job.runs_on != TRUSTED_RUNNER_LABEL {
-                return Err(WorkflowError::UnsupportedRunner(job.runs_on.clone()));
-            }
-            if job.steps.is_empty() {
-                return Err(WorkflowError::ExecutionLimit);
-            }
-            for step in &job.steps {
-                if step.run.trim().is_empty() || step.run.contains('\0') || step.run.contains("${{")
-                {
-                    return Err(WorkflowError::InvalidScript);
-                }
-            }
-        }
-        let graph_id = Commitment::of_bytes(graph.canonical_bytes().as_bytes());
-        Ok(Self {
-            graph,
-            source: Commitment::of_bytes(source.as_bytes()),
-            graph_id,
-        })
+        Self::compile_with_dispatch_inputs(source, &[])
+    }
+
+    /// Resolve manual values before admission. The source binds the exact YAML;
+    /// graph identity additionally includes every resolved typed parameter.
+    pub fn compile_with_dispatch_inputs(
+        source: &str,
+        supplied: &[(String, String)],
+    ) -> Result<Self, WorkflowError> {
+        WorkflowDefinition::compile(source)?.bind_dispatch_inputs(supplied)
     }
     #[must_use]
     pub const fn source_commitment(&self) -> Commitment {

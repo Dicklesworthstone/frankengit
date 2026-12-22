@@ -1,5 +1,48 @@
 # Continuous raw Git and SSH service
 
+## SSH repository ownership
+
+Both forms of `fg serve-ssh` require an explicit ownership configuration before
+opening host keys, repository catalogs, stop controls or a listener:
+
+- For account-owned repositories, supply `--identity-storage-root`,
+  `--identity-tenant` and `--identity-repository` together. These identify the
+  authority that records repository ownership and account lifecycle. If it uses
+  SHA-256, also pass `--identity-object-format sha256`; the default is SHA-1.
+  When accounts live in the served repository itself, use that repository's
+  storage root and IDs for these three options.
+- For a standalone deployment with no canonical account owners, explicitly pass
+  `--unowned-repositories` instead. This is the operator's assertion about
+  **every** served route. The CLI cannot infer external ownership from a
+  repository directory. Do not use this assertion for an owned repository;
+  configure its identity authority before serving it or assigning an owner.
+
+The two choices are mutually exclusive. Partial identity options, an isolated
+format option, duplicate assertions and combining the assertion with any
+identity option refuse startup. Existing invocations with neither choice must
+be updated. The assertion grants no key access and does not enable writes.
+
+The unowned profile also authenticates the served repository's own ownership
+records before listening and before every authorized Git command. A local owner
+record or an unreadable ownership source refuses access for inline, file-backed
+and canonical credentials. Assigning a local owner therefore invalidates the
+running unowned profile for subsequent commands; configure the identity authority
+before continuing service. File ref-write ceilings remain intact. This local
+check cannot discover ownership recorded only in another authority, so the
+operator's assertion about external ownership remains necessary.
+
+With an identity authority configured, every selected credential source passes
+live owner-lifecycle checks: read-only or closing owners cannot receive pushes,
+and deleted owners cannot serve reads. An unavailable identity authority refuses
+authorization; it never selects the standalone profile.
+
+Without `--canonical-deploy-keys`, a supplied file or inline key remains the
+only credential source. Canonical key registrations cannot admit an unlisted
+key, change its principal, or widen its service scopes or ref-write ceiling.
+With `--canonical-deploy-keys`, the canonical account/deploy-key chain runs
+first and the supplied file or inline source is its explicit fallback. A removed
+account key or revoked canonical deploy key never falls through to that fallback.
+
 ## Operator interface
 
 Both native Git transports can remain available across an arbitrary number of
@@ -12,6 +55,8 @@ fg serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
 fg serve-ssh "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:2222 \
   --host-key-file /run/frankengit/host-key \
   --deploy-keys-file /run/frankengit/deploy-keys \
+  --identity-storage-root "$IDENTITY_STORAGE" \
+  --identity-tenant "$IDENTITY_TENANT" --identity-repository "$IDENTITY_REPOSITORY" \
   --continuous --stop-file /run/frankengit/ssh.stop --max-in-flight 4
 ```
 
@@ -31,8 +76,8 @@ human-readable completion line remains compatible with the bring-up script.
 
 On Unix, `--deploy-keys-file` selects a live authorization source in both bounded
 and continuous service modes. The server validates the complete file at startup
-and again before each Git command, after the peer proves possession of its SSH
-key and before a successful exec reply or repository data. The listener retains
+and again whenever that source is used for a Git command, after the peer proves
+possession of its SSH key and before a successful exec reply or repository data. The listener retains
 the source path, not a cached grant table. A relative path is anchored to the
 startup working directory.
 
@@ -70,10 +115,13 @@ chmod 600 "$next"
 mv -- "$next" "$key_dir/deploy-keys"
 ```
 
-That replacement authorizes only the listed key. Preserve other rows explicitly
-when they should remain authorized. An empty or comment-only replacement revokes
-all keys. A missing, unreadable, oversized, unsafe or malformed replacement
-refuses subsequent commands; the server never falls back to its previous grants.
+For that file source, the replacement authorizes only the listed key. Preserve
+other rows explicitly when they should remain authorized. An empty or
+comment-only replacement revokes all file grants. A missing, unreadable,
+oversized, unsafe or malformed replacement refuses commands using that source;
+the server never falls back to its previous grants. If the canonical chain is
+also enabled, canonical credentials remain governed by their own registrations
+and revocations; editing the fallback file does not revoke a canonical grant.
 A later valid replacement restores access without a restart. A concurrent file
 change can refuse that attempt, so use a fresh command after completing the
 replacement.

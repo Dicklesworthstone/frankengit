@@ -127,6 +127,7 @@ export const SCHEMA_REST_SURFACE_CATALOG: readonly SchemaRestSurfaceEntry[] = Ob
   Object.freeze({ tool: "frankengit_source_log", subsystem: "git-core", restApiPath: "/api/v1/source/log", readMutation: "read_only" }),
   Object.freeze({ tool: "frankengit_source_publish", subsystem: "git-core", restApiPath: "POST /{repository}/api/v1/source/apply", readMutation: "mutation" }),
   Object.freeze({ tool: "frankengit_source_publish_rebase", subsystem: "git-core", restApiPath: "/api/v1/source/rebase/apply", readMutation: "mutation" }),
+  Object.freeze({ tool: "frankengit_source_ref_history", subsystem: "git-core", restApiPath: "POST /{repository}/api/v1/source/ref-history", readMutation: "read_only" }),
   Object.freeze({ tool: "frankengit_source_related", subsystem: "git-core", restApiPath: "POST /{repository}/api/v1/source/related", readMutation: "read_only" }),
   Object.freeze({ tool: "frankengit_source_search", subsystem: "git-core", restApiPath: "GET /repos/{id}/search", readMutation: "read_only" }),
   Object.freeze({ tool: "frankengit_source_search_batch", subsystem: "git-core", restApiPath: "POST /repos/{id}/search/batch", readMutation: "read_only" }),

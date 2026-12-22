@@ -4,7 +4,7 @@
 import { constants } from 'node:fs';
 import { open, lstat, mkdir, realpath } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
-import { issueConnectionOptions } from './forge-issue-operator.mjs';
+import { issueConnectionOptions, issuePreparationScope } from './forge-issue-operator.mjs';
 import { prepareGithubIssueImport, inspectPreparedGithubIssueImport } from './github-issue-import.mjs';
 import { parseCapture, issueImportSteps, CAPTURE_LIMIT } from './github-issue-source.mjs';
 import { parseIssueInventory, INVENTORY_LIMIT } from './github-issue-inventory.mjs';
@@ -12,6 +12,7 @@ import { operatorError, operatorPath, privateRecordPath, absentRecord, readPriva
   readSynchronizedOperatorRecord, saveOperatorRecord, recordDigest, parseOperatorJson } from './forge-operator-io.mjs';
 
 export const MIGRATION_SCHEMA = 'frankengit-github-issue-migration-v1';
+const SCOPED_SCHEMA = 'frankengit-github-issue-migration-v2';
 export const MIGRATION_LIMITS = Object.freeze({ batches: 128, captureBytes: 64 * 1024 * 1024,
   requestBytes: 128 * 1024 * 1024, steps: 10000 });
 const MANIFEST_LIMIT = 256 * 1024;
@@ -34,11 +35,12 @@ function fields(value, names, required = names) {
 }
 function options(raw, preparing) {
   const common = ['workdir', 'href', 'tenant', 'repository', 'tokenFile', 'timeoutMs', 'signal', 'onProgress'];
-  const extra = preparing ? ['inventoryFile', 'inventorySha256', 'captures', 'offset', 'maxCaptureBytes', 'maxRequestBytes', 'maxSteps'] : ['confirm'];
+  const extra = preparing ? ['inventoryFile', 'inventorySha256', 'captures', 'offset', 'maxCaptureBytes', 'maxRequestBytes', 'maxSteps', 'principal', 'incarnation'] : ['confirm'];
   fields(raw, [...common, ...extra], ['workdir', 'href', 'tenant', 'repository', 'tokenFile', ...(preparing ? ['inventoryFile', 'inventorySha256', 'captures'] : ['confirm'])]);
   const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 });
   o.workdir = operatorPath(raw.workdir);
   if (preparing) {
+    Object.assign(o, issuePreparationScope(raw));
     o.inventoryFile = operatorPath(raw.inventoryFile); o.inventorySha256 = pin(raw.inventorySha256);
     o.offset = integer(raw.offset ?? 0, 0, Number.MAX_SAFE_INTEGER, 'offset');
     o.maxCaptureBytes = integer(raw.maxCaptureBytes ?? MIGRATION_LIMITS.captureBytes, 1, MIGRATION_LIMITS.captureBytes, 'capture_budget');
@@ -100,10 +102,11 @@ function childOptions(o, life, root, batch, confirm) {
   return { workdir: join(root, batchName(batch)), href: o.href, tenant: o.tenant, repository: o.repository,
     tokenFile: o.tokenFile, timeoutMs: o.timeoutMs, signal: life.signal, confirm };
 }
-function checkChild(child, inventory, row, offset) {
+function checkChild(child, inventory, row, offset, scope = {}) {
   if (child.source_sha256 !== row.capture_sha256 || child.offset !== offset || child.steps !== row.steps ||
       child.request_bytes !== row.request_bytes || !same(child.source, inventory.source) ||
-      !same(child.issues, batchIssues(inventory, row.batch))) fail('prepared_batch_mismatch');
+      !same(child.issues, batchIssues(inventory, row.batch)) ||
+      ['principal', 'incarnation'].some(key => child[key] !== scope[key])) fail('prepared_batch_mismatch');
 }
 
 export async function prepareGithubIssueMigration(raw) {
@@ -137,12 +140,12 @@ export async function prepareGithubIssueMigration(raw) {
       if (remaining < 1) fail('request_budget');
       const child = childOptions(o, life, root, row.batch, undefined);
       delete child.confirm;
-      const result = await prepareGithubIssueImport({ ...child, captureFile, offset: o.offset,
+      const result = await prepareGithubIssueImport({ ...child, ...issuePreparationScope(o), captureFile, offset: o.offset,
         maxRequestBytes: Math.min(remaining, 16 * 1024 * 1024) });
       const verified = await inspectPreparedGithubIssueImport({ ...child, confirm: result.plan_sha256 });
       const retained = { batch: row.batch, capture_sha256: row.sha256, plan_sha256: result.plan_sha256,
         steps: input.steps, request_bytes: verified.request_bytes };
-      checkChild(verified, inventory, retained, o.offset);
+      checkChild(verified, inventory, retained, o.offset, o);
       requestBytes += verified.request_bytes; batches.push(retained); prepared++;
       o.onProgress(Object.freeze({ phase: 'batch_prepared', batch: row.batch, steps: input.steps }));
       life.check(); await rootIdentity(root, identity);
@@ -151,16 +154,18 @@ export async function prepareGithubIssueMigration(raw) {
     // Partial preparations retain their files, but never become a runnable session.
     for (const row of batches) {
       const verified = await inspectPreparedGithubIssueImport(childOptions(o, life, root, row.batch, row.plan_sha256));
-      checkChild(verified, inventory, row, o.offset);
+      checkChild(verified, inventory, row, o.offset, o);
     }
     await rootIdentity(root, identity); life.check();
-    const manifest = { schema: MIGRATION_SCHEMA, href: o.href, tenant: o.tenant, repository: o.repository,
+    const manifest = { schema: o.principal === undefined ? MIGRATION_SCHEMA : SCOPED_SCHEMA,
+      href: o.href, tenant: o.tenant, repository: o.repository, ...issuePreparationScope(o),
       inventory_sha256: o.inventorySha256, offset: o.offset, capture_bytes: captureBytes,
       request_bytes: requestBytes, step_count: steps, batches };
     const bytes = encode(manifest);
     if (bytes.length > MANIFEST_LIMIT) fail('manifest_bytes');
     const saved = await saveOperatorRecord(join(root, 'migration.json'), bytes, life.check);
     return { type: 'github_issue_migration_prepared', workdir: root, plan_sha256: saved.sha256,
+      ...(o.principal === undefined ? {} : { schema_version: 2, ...issuePreparationScope(o) }),
       inventory_sha256: o.inventorySha256, source: inventory.source, issues: inventory.issues.length,
       excluded_pull_requests: inventory.excluded_pull_requests.length, batches: batches.length, steps,
       offset: o.offset, mutation_submitted: false, atomic_migration: false };
@@ -178,8 +183,11 @@ async function loadMigration(o, life) {
   const bytes = await readSynchronizedOperatorRecord(join(root, 'migration.json'), MANIFEST_LIMIT, life.check);
   if (recordDigest(bytes) !== o.confirm) fail('pin_mismatch');
   const m = parseOperatorJson(bytes, 'github_migration_json');
-  fields(m, ['schema', 'href', 'tenant', 'repository', 'inventory_sha256', 'offset', 'capture_bytes', 'request_bytes', 'step_count', 'batches']);
-  if (!encode(m).equals(bytes) || m.schema !== MIGRATION_SCHEMA || m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository) fail('manifest_mismatch');
+  const scoped = m.schema === SCOPED_SCHEMA;
+  fields(m, ['schema', 'href', 'tenant', 'repository', ...(scoped ? ['principal', 'incarnation'] : []),
+    'inventory_sha256', 'offset', 'capture_bytes', 'request_bytes', 'step_count', 'batches']);
+  if (!encode(m).equals(bytes) || (!scoped && m.schema !== MIGRATION_SCHEMA) || m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository) fail('manifest_mismatch');
+  if (scoped) issuePreparationScope(m);
   pin(m.inventory_sha256); integer(m.offset, 0, Number.MAX_SAFE_INTEGER, 'offset');
   integer(m.capture_bytes, 1, MIGRATION_LIMITS.captureBytes, 'capture_budget');
   integer(m.request_bytes, 1, MIGRATION_LIMITS.requestBytes, 'request_budget');
@@ -200,7 +208,7 @@ async function loadMigration(o, life) {
     if (validateCapture(inventory, row.batch, capture, m.offset, comments) !== row.steps) fail('total_mismatch');
     await rootIdentity(join(root, batchName(row.batch)));
     const verified = await inspectPreparedGithubIssueImport(childOptions(o, life, root, row.batch, row.plan_sha256));
-    checkChild(verified, inventory, row, m.offset); life.check(); await rootIdentity(root, identity);
+    checkChild(verified, inventory, row, m.offset, m); life.check(); await rootIdentity(root, identity);
   }
   if (captureBytes !== m.capture_bytes || requestBytes !== m.request_bytes || steps !== m.step_count) fail('total_mismatch');
   return { root, identity, manifest: m, inventory };
@@ -210,6 +218,7 @@ export async function inspectGithubIssueMigration(raw) {
   try {
     const { manifest, inventory } = await loadMigration(o, life);
     return { type: 'github_issue_migration_verified', plan_sha256: o.confirm,
+      ...(manifest.schema === SCOPED_SCHEMA ? { schema_version: 2, principal: manifest.principal, incarnation: manifest.incarnation } : {}),
       inventory_sha256: manifest.inventory_sha256, source: inventory.source, issues: inventory.issues.length,
       excluded_pull_requests: inventory.excluded_pull_requests.length, offset: manifest.offset,
       batches: manifest.batches, steps: manifest.step_count, request_bytes: manifest.request_bytes,

@@ -34,11 +34,7 @@ fn progressive_is_an_explicit_closed_variant_without_changing_other_context_sche
     );
     assert_eq!(
         progressive["required"],
-        Value::Array(vec![
-            text("operation"),
-            text("reference"),
-            text("terms_hex")
-        ])
+        Value::Array(vec![text("operation"), text("terms_hex")])
     );
     let agent = crate::mcp::backend::agent_context::tool();
     assert!(
@@ -47,7 +43,10 @@ fn progressive_is_an_explicit_closed_variant_without_changing_other_context_sche
             .unwrap()
             .contains_key("operation")
     );
-    assert!(!agent.schema.object().unwrap().contains_key("oneOf"));
+    assert_eq!(
+        agent.schema.object().unwrap()["oneOf"],
+        input_schema(true).object().unwrap()["oneOf"]
+    );
 }
 
 #[test]

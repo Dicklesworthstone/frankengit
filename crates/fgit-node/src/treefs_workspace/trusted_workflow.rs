@@ -767,6 +767,7 @@ fn run_at<A: GitHashAlgorithm>(
         artifact_session.as_ref(),
         tag_tip,
         true,
+        None,
     )
 }
 
@@ -786,6 +787,7 @@ fn run_inputs<A: GitHashAlgorithm>(
     artifact_session: Option<&artifacts::Session<'_>>,
     tag_tip: Option<GitOid>,
     persist_report_now: bool,
+    prepared_plan: Option<WorkflowPlan>,
 ) -> Result<TrustedWorkflowRun, TrustedWorkflowFailure> {
     let live = || workspace_request_live(request) && started.elapsed() < limits.run_timeout;
     if !live() {
@@ -805,11 +807,21 @@ fn run_inputs<A: GitHashAlgorithm>(
             "workflow must be a regular file",
         ));
     };
-    let plan = WorkflowPlan::compile(
-        std::str::from_utf8(body)
-            .map_err(|_| TrustedWorkflowFailure::InvalidInput("workflow is not UTF-8"))?,
-    )
-    .map_err(TrustedWorkflowFailure::Workflow)?;
+    // A dispatch passes the exact immutable plan admitted during whole-batch
+    // preflight. Never recompile it with empty/default manual parameters.
+    let plan = match prepared_plan {
+        Some(plan) if plan.source_commitment() == fgit_runner::Commitment::of_bytes(body) => plan,
+        Some(_) => {
+            return Err(TrustedWorkflowFailure::InvalidInput(
+                "prepared workflow does not match the pinned source blob",
+            ));
+        }
+        None => WorkflowPlan::compile(
+            std::str::from_utf8(body)
+                .map_err(|_| TrustedWorkflowFailure::InvalidInput("workflow is not UTF-8"))?,
+        )
+        .map_err(TrustedWorkflowFailure::Workflow)?,
+    };
     if let Some(session) = artifact_session {
         session.config.validate_workflow(workflow_path, &plan)?;
     }

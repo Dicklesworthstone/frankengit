@@ -118,6 +118,20 @@ impl OneNode {
         command: &AgentCredentialCommand,
         limits: AdmissionLimits,
     ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        self.admit_agent_credential_durable_with_reservation_in(
+            request, session, command, limits, None,
+        )
+        .await
+    }
+
+    pub(crate) async fn admit_agent_credential_durable_with_reservation_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &AgentCredentialCommand,
+        limits: AdmissionLimits,
+        excluded_reservation_id: Option<&str>,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
@@ -152,7 +166,8 @@ impl OneNode {
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&context.principal_id)?;
         let projection = NodeNativeMergeProjection::metadata(self, &context, authenticated)
-            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            .with_excluded_agent_credential_reservation(excluded_reservation_id.map(str::to_owned));
         let terminal = Box::pin(ledger::admit_async(
             &self.authority,
             request.authority(),
@@ -269,19 +284,15 @@ impl OneNode {
             },
         )
         .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        self.ensure_live_principals_at_in(
+            request,
+            selected.basis(),
+            &[state.grant.agent, state.grant.sponsor],
+        )
+        .await?;
         credential
             .authorize(operation)
             .map_err(|_| refused(RefusalCode::CapabilityScopeViolation))?;
-        if self
-            .is_any_principal_deprovisioned_at_basis_in(
-                request,
-                selected.basis(),
-                &[state.grant.sponsor, state.grant.agent],
-            )
-            .await?
-        {
-            return Err(NodeReceiveTransportRefusal::Unauthenticated);
-        }
         Box::pin(self.enforce_agent_access_and_lifecycle_in(
             request,
             selected.basis(),

@@ -67,7 +67,7 @@ fn stage(
         authority,
         cx,
         selected.basis(),
-        current,
+        crate::evidence_staging::RefCommitState::Owned(current),
         Some(selected.selected_closure().closure()),
         selected.root_layout(),
         &request,

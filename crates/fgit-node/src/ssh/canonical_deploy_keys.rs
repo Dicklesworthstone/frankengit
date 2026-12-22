@@ -1,16 +1,17 @@
 //! Live canonical account SSH key and deploy-key authorization for SSH
 //! repositories (`frankengit-root-doctrine-x2mv.4.13`, `frankengit-epic-zy8q.26`).
 //!
-//! Unlike `StaticDeployKeyAuthorizer`, every SSH Git command authenticates the
-//! current persisted `RepositoryAuthorityHead` and checks canonical account SSH
-//! keys (against the optional shared identity authority store or the repository
-//! itself) followed by canonical deploy-key records. No key table is cached
-//! across commands: removing an account SSH key or revoking/rotating a deploy
-//! key takes effect on the very next SSH command.
+//! The default constructors authenticate the current persisted
+//! `RepositoryAuthorityHead` for every SSH Git command and check canonical
+//! account SSH keys (against the optional shared identity authority store or
+//! the repository itself) followed by canonical deploy-key records. No key
+//! table is cached across commands: removing an account SSH key or
+//! revoking/rotating a deploy key takes effect on the very next SSH command.
 //!
-//! An explicitly removed account SSH key or revoked canonical deploy key ALWAYS
-//! fails closed with `DeployKeyRefusal::Revoked` and never falls back to a
-//! file-based key table.
+//! In canonical mode, an explicitly removed account SSH key or revoked deploy
+//! key fails closed with `DeployKeyRefusal::Revoked` and never falls back to a
+//! file-based key table. The explicit-source constructor instead uses canonical
+//! state only for owner lifecycle; its supplied source controls key grants.
 
 use std::sync::Arc;
 
@@ -25,7 +26,8 @@ use crate::{IdentityAuthorityConfig, NodeConfig, OneNode};
 /// Authorizes SSH Git commands against canonical `Account` SSH keys and
 /// canonical `DeployKey` records stored in authenticated authority state, with
 /// an optional fallback authorizer (for combined canonical + file-table
-/// deployments).
+/// deployments). The explicit-source constructor instead preserves one source's
+/// exact grants and uses canonical state only to enforce owner lifecycle.
 pub struct CanonicalDeployKeyAuthorizer {
     lanes: NodeLanes,
     identity_lanes: Option<NodeLanes>,
@@ -34,6 +36,7 @@ pub struct CanonicalDeployKeyAuthorizer {
     repository_id: RepositoryId,
     route_repository_id: RepositoryId,
     fallback: Option<Arc<dyn SshCommandAuthorizer>>,
+    explicit_source_only: bool,
 }
 
 impl CanonicalDeployKeyAuthorizer {
@@ -72,6 +75,7 @@ impl CanonicalDeployKeyAuthorizer {
             repository_id,
             route_repository_id,
             fallback,
+            explicit_source_only: false,
         }
     }
 
@@ -94,6 +98,18 @@ impl CanonicalDeployKeyAuthorizer {
             route_repository_id,
             fallback,
         )
+    }
+
+    /// Guard one explicitly selected credential source with live owner
+    /// lifecycle checks, without admitting additional canonical keys or
+    /// widening the source's principal, service scopes or ref-write ceiling.
+    /// This mode does not consult canonical key registrations or principal
+    /// revocation; those remain the selected source's responsibility.
+    #[must_use]
+    pub fn for_explicit_source(node: &OneNode, source: Arc<dyn SshCommandAuthorizer>) -> Self {
+        let mut authorizer = Self::for_node(node, Some(source));
+        authorizer.explicit_source_only = true;
+        authorizer
     }
 
     /// Attach a shared canonical identity/account authority store
@@ -320,6 +336,19 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
         }
         if self.identity_tenant_mismatch {
             return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        if self.explicit_source_only {
+            let source = self
+                .fallback
+                .as_ref()
+                .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+            let grant = source.authorize_command_grant(
+                authenticated_key,
+                repository_id,
+                service,
+            )?;
+            self.check_owner_lifecycle(service)?;
+            return Ok(grant);
         }
         // 1. Check canonical Account SSH keys first; a removed account key
         //    fails closed immediately (`DeployKeyRefusal::Revoked`) and never

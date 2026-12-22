@@ -3,6 +3,7 @@
 import { Transport, fail, copy, keys, record, integer, text, format, oid, opaque,
   principal, utf8, hex, unhex, form, binding, pinned, FORM_LIMIT } from './pulls-core.mjs';
 import { recovery, receiptScope } from './pulls-actions.mjs';
+import { refHistoryQuery, refHistoryPage, REF_HISTORY_REPLY_LIMIT } from './ref-history.mjs';
 
 export const RECEIPT_LIMIT = 64 * 1024;
 export const TRANSACTION_LIMIT = 32;
@@ -144,12 +145,15 @@ function receipt(root, pending) {
 }
 export class BranchClient {
   #transport; #scope = null; #page = null; #query = null; #refs = new Map(); #staged = []; #pending = null; #busy = false; #serial = 0;
+  #history = null; #historyQuery = null; #historyStale = false;
   constructor(options) { this.#transport = new Transport({ ...options, pageSuffix: '/ui/branches/' }); }
   get connected() { return this.#transport.connected; }
   get busy() { return this.#busy; }
   get page() { return this.#page ? copy(this.#page) : null; }
   get knownRefs() { return copy([...this.#refs.values()]); }
   get stagedChanges() { return copy(this.#staged); }
+  get historyPage() { return this.#history ? copy(this.#history) : null; }
+  get historyStale() { return this.#historyStale; }
   get pending() {
     if (!this.#pending) return null;
     const { fields, operation, scope, key, sent, exported, observedTx, observedPrincipal } = this.#pending;
@@ -158,7 +162,7 @@ export class BranchClient {
   async connect(token) { this.disconnect(); await this.#transport.connect(token, this.#pending?.fingerprint ?? null); }
   disconnect() { this.cancel(); this.#transport.disconnect(); this.#scope = null; }
   cancel() { this.#serial += 1; this.#transport.cancelReads(); this.#clear(); }
-  #clear() { this.#page = null; this.#query = null; this.#refs.clear(); this.#staged = []; }
+  #clear() { this.#page = null; this.#query = null; this.#refs.clear(); this.#staged = []; this.#history = null; this.#historyQuery = null; this.#historyStale = false; }
   #check(serial, epoch) {
     if (!this.connected || serial !== this.#serial || epoch !== this.#transport.epoch) fail('Reference operation cancelled or replaced.');
   }
@@ -186,6 +190,44 @@ export class BranchClient {
       this.#scope = selected.binding; this.#query = query; this.#page = copy(value);
       for (const row of value.refs) this.#refs.set(row.ref_hex, copy(row));
       return this.page;
+    });
+  }
+  // This observation deliberately does not require a currently listed tip:
+  // deletion history is selected by the exact ref bytes and current policy.
+  async readHistory({ next = false, ...input } = {}) {
+    return this.#exclusive(async () => {
+      this.#noPending();
+      if (typeof next !== 'boolean') fail('Invalid reference history continuation choice.');
+      let query, previous = null;
+      if (next) {
+        if (!this.#history || this.#historyStale || this.#history.next_before_decision === null) fail('Load a fresh reference history query; no usable continuation remains.');
+        previous = this.#history;
+        query = refHistoryQuery({ ...this.#historyQuery, object_format: previous.object_format,
+          before_decision: previous.next_before_decision, expected_head: previous.snapshot_token });
+      } else {
+        query = refHistoryQuery(input);
+        this.#history = null; this.#historyQuery = null; this.#historyStale = false;
+      }
+      const serial = this.#serial, epoch = this.#transport.epoch;
+      try {
+        const { value } = await this.#transport.request('source/ref-history', { method: 'POST', body: form(query), maximum: REF_HISTORY_REPLY_LIMIT });
+        const selected = refHistoryPage(value, query, this.#scope, previous); this.#check(serial, epoch);
+        this.#scope = selected.binding; this.#historyQuery = query; this.#history = copy(value);
+        return this.historyPage;
+      } catch (error) {
+        if (serial === this.#serial && epoch === this.#transport.epoch && error.status === 409) this.#historyStale = true;
+        if (!this.connected) this.#clear();
+        const message = {
+          403: 'Reference safety history requires repository Read permission and source serving. Narrow or sponsored read credentials cannot use this view.',
+          404: 'Repository or reference safety history endpoint unavailable.',
+          409: 'Reference history snapshot changed. Load a fresh history query explicitly.',
+          408: 'Reference history timed out. No complete page was accepted.',
+          413: 'Reference history exceeded its native work or response limit. No partial page was accepted.',
+          503: 'Reference history evidence is unavailable. No complete page was accepted.',
+        }[error.status];
+        if (message) error.message = message;
+        throw error;
+      }
     });
   }
   #selected(name) {

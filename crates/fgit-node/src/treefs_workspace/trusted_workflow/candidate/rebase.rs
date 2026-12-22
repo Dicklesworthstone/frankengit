@@ -161,6 +161,7 @@ impl OneNode {
             artifact_session.as_ref(),
             None,
             true,
+            None,
         )
     }
 }

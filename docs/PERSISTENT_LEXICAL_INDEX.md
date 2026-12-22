@@ -90,8 +90,14 @@ Exit 3 identifies top-k truncation or omitted files. Ranked queries have no
 document-ID continuation: `--after` refuses. Request more results with a larger
 `--max-results`, retaining source and generation pins to repeat the same query.
 Ordinary `--indexed-current` AND matching and pagination remain unchanged.
-The ranked entry point is currently the trusted-local CLI and native node API;
-it does not extend the HTTP/MCP search grammar.
+The same scorer is available through authenticated
+[`POST .../source/search-index`](INDEXED_SEARCH_HTTP.md#ranked-any-term-queries)
+with `ranked=true` and the
+[`frankengit_source_search_index` MCP tool](MCP_INDEXED_SEARCH.md#ranked-any-term-queries)
+with `ranked:true`. Both require current-source revalidation, retain the existing
+source-read grants and refuse document-ID cursors. HTTP and MCP independently
+validate the complete ranking metadata, ordering and score arithmetic before
+disclosure; the MCP result keeps all counters as canonical decimal strings.
 
 ## Explicit omissions and source coverage
 

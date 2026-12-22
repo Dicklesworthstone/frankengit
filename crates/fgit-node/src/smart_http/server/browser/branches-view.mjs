@@ -2,6 +2,7 @@
 // native command; editor controls cannot substitute a later tip during retry.
 import { BranchClient, expectedUpdates, RECEIPT_LIMIT, TRANSACTION_LIMIT } from './branches.mjs';
 import { decimal } from './pulls-core.mjs';
+import { mountRefHistory } from './ref-history-view.mjs';
 const display = (value, space) => JSON.stringify(value, null, space).replace(/[\u202a-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 const choiceValue = row => row.ref ?? `hex:${row.ref_hex}`;
 const branchRows = client => client.knownRefs.filter(row => row.ref_hex.startsWith('726566732f68656164732f'));
@@ -18,7 +19,7 @@ export function mountBranches(doc, options = {}) {
     'operation','selected','destination','target','selection','prepare','batch-add','batch-state','batch-changes','batch-clear','batch-prepare',
     'pending','confirm-send','send','recover','discard','save','receipt-file','restore','status'];
   const el = Object.fromEntries(ids.map(id => { const node = doc.getElementById(id); if (!node) throw new Error(`Missing branch control: ${id}`); return [id, node]; }));
-  let busy = false, revision = 0;
+  let busy = false, revision = 0, historyView = null;
   const node = (tag, value) => { const n = doc.createElement(tag); if (value !== undefined) n.textContent = value; return n; };
   const status = message => { el.status.textContent = message; };
   function choices(control, rows) {
@@ -34,6 +35,8 @@ export function mountBranches(doc, options = {}) {
     el.refs.replaceChildren();
     for (const row of page?.refs ?? []) {
       const li = node('li'); li.append(node('code', `${row.ref === null ? 'Byte-only name' : display(row.ref)} [${row.ref_hex}] → ${row.object_id}`));
+      const history = node('button', 'View reference changes'); history.type = 'button'; history.disabled = busy || !connected || !!p;
+      history.addEventListener('click', () => historyView.openReference(row)); li.append(history);
       el.refs.append(li);
     }
     el.snapshot.textContent = page ? `Snapshot ${page.snapshot_token}\nSource head ${page.source_head}\nRepository incarnation ${page.repository_incarnation}` : 'No selected reference snapshot.';
@@ -64,6 +67,7 @@ export function mountBranches(doc, options = {}) {
     el.recover.disabled = busy || !connected || !p;
     el.discard.disabled = busy || !p || p.sent || p.exported; el.save.disabled = busy || !p;
     el.restore.disabled = busy || !connected || !!p; el['receipt-file'].disabled = busy || !connected || !!p;
+    historyView?.render();
   }
   async function perform(work) {
     if (busy) return; busy = true; const version = revision; render();
@@ -80,6 +84,7 @@ export function mountBranches(doc, options = {}) {
   }
   function disconnect() {
     revision += 1; client.disconnect(); el.token.value = ''; el.destination.value = ''; el['receipt-file'].value = '';
+    historyView?.clear();
     el['confirm-send'].checked = false; status('Disconnected. Any outstanding request remains recoverable with its original credential.'); render();
   }
   function confirmedResult(result, report) {
@@ -91,7 +96,7 @@ export function mountBranches(doc, options = {}) {
     report('Connected. Load references or restore the original recovery receipt.');
   }));
   el.disconnect.addEventListener('click', disconnect);
-  el.cancel.addEventListener('click', () => { revision += 1; client.cancel(); el['confirm-send'].checked = false; status('Snapshot and unprepared batch cleared. An already submitted mutation is not cancelled or rolled back.'); render(); });
+  el.cancel.addEventListener('click', () => { revision += 1; client.cancel(); historyView.clear(); el['confirm-send'].checked = false; status('Snapshots, reference history and unprepared batch cleared. An already submitted mutation is not cancelled or rolled back.'); render(); });
   el.load.addEventListener('click', () => perform(async report => {
     el['confirm-send'].checked = false;
     await client.list({ objectFormat: el.format.value, namespace: el.namespace.value, limit: decimal(el['page-size'].value, 'page size', 1) });
@@ -146,6 +151,7 @@ export function mountBranches(doc, options = {}) {
   const events = options.events ?? globalThis;
   events.addEventListener?.('beforeunload', event => { if (client.pending) { event.preventDefault(); event.returnValue = ''; } });
   events.addEventListener?.('pagehide', disconnect);
+  historyView = mountRefHistory(doc, { client, perform, busy: () => busy });
   render(); return { client, disconnect, render };
 }
 if (typeof document !== 'undefined') mountBranches(document);

@@ -1052,6 +1052,8 @@ impl OneNode {
         if !snap.is_active() || snap.expires_at.is_some_and(|exp| now_secs >= exp) {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
+        self.ensure_live_principals_at_in(request, &basis, &[snap.principal])
+            .await?;
 
         let owner = repository_ownership::read_snapshot_at(
             &self.authority,
@@ -1081,12 +1083,6 @@ impl OneNode {
         if all_accounts
             .iter()
             .any(|acc| acc.principal == snap.principal && acc.lifecycle.is_deleted())
-        {
-            return Err(NodeReceiveTransportRefusal::Unauthenticated);
-        }
-        if self
-            .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[snap.principal])
-            .await?
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
@@ -2536,7 +2532,15 @@ impl OneNode {
             action: AgentCredentialAction::issuance(grant, source_scope),
         };
         let (tx_id, outcome) = self
-            .admit_agent_credential_durable_in(request, session, &command, limits)
+            .admit_agent_credential_durable_with_reservation_in(
+                request,
+                session,
+                &command,
+                limits,
+                agent_cred_reservation
+                    .as_ref()
+                    .map(|(guard, _, _)| guard.reservation_id()),
+            )
             .await?;
         if matches!(
             outcome.outcome,
@@ -3087,7 +3091,7 @@ impl OneNode {
             .await
     }
 
-    async fn is_any_principal_deprovisioned_in_configured_identity_in(
+    pub(crate) async fn is_any_principal_deprovisioned_in_configured_identity_in(
         &self,
         request: &NodeRequestContext,
         principals: &[PrincipalId],

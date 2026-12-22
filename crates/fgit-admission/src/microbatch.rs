@@ -7,6 +7,8 @@
 //! The working ref state is private derived preparation, never an authority
 //! head and never visible to readers before that CAS succeeds.
 
+use std::collections::BTreeSet;
+
 use fgit_authority::{
     AsyncAuthorityStore, AuthenticatedHead, AuthorityStore, AuthorityVersionToken,
     CumulativeOutcomes, HeadRead, HeadReadReceipt, ImmutableRead, OutcomeLookup, PutOutcome,
@@ -21,25 +23,103 @@ use fgit_chronicle::{
 };
 use fgit_codec::{CryptoBodyIdentity, RefusalRecordBody, RepositoryDecisionBatchBody, encode_body};
 use fgit_txn::combiner::BatchBounds;
-use fgit_types::{DecisionOutcome, Digest, RefusalCode, TxId};
+use fgit_types::{DecisionOutcome, Digest, GitOid, RefusalCode, TxId};
 
 use super::{
     AdmissionContext, AdmissionError, AdmissionEvidence, AdmissionInput, AdmissionLimits,
     AdmissionProjection, AdmissionSnapshot, AsyncAdmissionProjection, CanonicalAdmissionProjection,
     CanonicalAdmissionStore, CanonicalRefState, CommitMaterialization, LoweredRequest,
-    PlannedPublication, PreparedCommit, ProjectionFailure, PublicationPreparation, SessionPlan,
-    TransactionFoldReport, TransactionRequest, ValidatedClosure, ValidationBasis,
-    basis_from_authenticated, canonical_ref_state_root, complete_async_commit_materialization,
-    complete_commit_materialization, permitted_object_closure_root, prepare_canonical_commit,
-    prepare_publication_from_snapshot, prepare_refusal_record, prepare_refusal_record_async,
-    read_basis, read_basis_async, refusal_body_bytes, refusal_record_id, seal_attempt,
-    validate_commit_materialization,
+    PlannedPublication, PreparedCommit, ProjectionFailure, SessionPlan, TransactionFoldReport,
+    TransactionRequest, ValidatedClosure, ValidationBasis, basis_from_authenticated,
+    canonical_ref_state_root, complete_async_commit_materialization,
+    complete_commit_materialization, model_request_with_promised_closure,
+    permitted_object_closure_root, prepare_canonical_commit, prepare_publication_fold,
+    prepare_refusal_record, prepare_refusal_record_async, read_basis, read_basis_async,
+    refusal_body_bytes, refusal_record_id, seal_attempt, validate_commit_materialization,
 };
 
 /// Maximum logical transactions sharing one receive publication.
 pub const MAX_BATCH_DECISIONS: usize = 64;
 /// Maximum canonical decision-batch bytes staged for one receive publication.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
+
+/// One invocation's immutable input and reusable owned request closure.
+///
+/// Only one command is materialized at a time. Its complete request owns this
+/// set until staging finishes or the command is refused, then returns the set
+/// for the next command. The original validation remains immutably borrowed
+/// across chunk boundaries and CAS replans, so reuse cannot change its members.
+pub(super) struct SessionRequestClosure<'input> {
+    source: &'input ValidatedClosure,
+    objects: Option<BTreeSet<GitOid>>,
+    #[cfg(test)]
+    pub(super) copies: usize,
+}
+
+impl<'input> SessionRequestClosure<'input> {
+    pub(super) const fn new(source: &'input ValidatedClosure) -> Self {
+        Self {
+            source,
+            objects: None,
+            #[cfg(test)]
+            copies: 0,
+        }
+    }
+
+    pub(super) fn prepare<'request>(
+        &'request mut self,
+        context: &AdmissionContext,
+        lowered: &LoweredRequest,
+        tx_id: TxId,
+        snapshot: &AdmissionSnapshot,
+    ) -> Result<BatchPreparation<'request>, AdmissionError> {
+        let objects = self.objects.take().unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.copies += 1;
+            }
+            self.source.objects.clone()
+        });
+        let request =
+            model_request_with_promised_closure(context, &lowered.semantic, tx_id, objects)?;
+        match prepare_publication_fold(context, &lowered.semantic, &request, snapshot) {
+            Ok(fold) => Ok(BatchPreparation::Commit(PreparedBatchCommit {
+                prepared: Box::new(PreparedCommit { request, fold }),
+                reusable: &mut self.objects,
+            })),
+            Err(code) => {
+                self.objects = Some(request.promised_closure);
+                Ok(BatchPreparation::Refuse(code))
+            }
+        }
+    }
+}
+
+pub(super) enum BatchPreparation<'request> {
+    Refuse(RefusalCode),
+    Commit(PreparedBatchCommit<'request>),
+}
+
+/// Return ownership even when staging refuses, errors, or its future is dropped.
+/// The materializer receives an immutable borrow of the complete request.
+pub(super) struct PreparedBatchCommit<'request> {
+    prepared: Box<PreparedCommit>,
+    reusable: &'request mut Option<BTreeSet<GitOid>>,
+}
+
+impl std::ops::Deref for PreparedBatchCommit<'_> {
+    type Target = PreparedCommit;
+
+    fn deref(&self) -> &Self::Target {
+        &self.prepared
+    }
+}
+
+impl Drop for PreparedBatchCommit<'_> {
+    fn drop(&mut self) {
+        *self.reusable = Some(std::mem::take(&mut self.prepared.request.promised_closure));
+    }
+}
 
 /// Private staging lifecycle for one unpublished ref chunk and one CAS attempt.
 /// Preparations may retain bounded immutable frames. A semantic refusal applies
@@ -50,7 +130,7 @@ pub trait RefBatchStaging: Send {
     /// the private overlay; they are publishable only after the final flush.
     fn prepare<'a>(
         &'a mut self,
-        state: &'a BatchRefState,
+        state: BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
@@ -85,13 +165,13 @@ where
 {
     async fn prepare<'a>(
         &'a mut self,
-        state: &'a BatchRefState,
+        state: BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
         self.projection
-            .materialize_batch_commit_async(self.store, self.cx, state, request, fold, closure)
+            .materialize_batch_commit_async(self.store, self.cx, &state, request, fold, closure)
             .await
     }
 
@@ -109,6 +189,7 @@ where
 pub struct BatchRefState {
     basis: PublicationBasis,
     refs: CanonicalRefState,
+    preparation_open: bool,
 }
 
 impl BatchRefState {
@@ -122,6 +203,56 @@ impl BatchRefState {
     #[must_use]
     pub const fn refs(&self) -> &CanonicalRefState {
         &self.refs
+    }
+}
+
+/// Exclusive preparation access without permission to replace or advance the
+/// driver's state. Its shared view supports ordinary materializers; the only
+/// mutable operation lends an opaque, automatically restored successor.
+pub struct BatchRefPreparation<'a> {
+    state: &'a mut BatchRefState,
+}
+
+impl std::ops::Deref for BatchRefPreparation<'_> {
+    type Target = BatchRefState;
+
+    fn deref(&self) -> &Self::Target {
+        self.state
+    }
+}
+
+impl<'a> BatchRefPreparation<'a> {
+    /// Prepare an exact successor using only the touched refs as undo state.
+    ///
+    /// The preparation exclusively borrows this private map and restores it
+    /// when consumed or dropped, including on semantic or storage failure.
+    /// Only the admission driver advances accepted effects after independently
+    /// validating the returned materialization. Immutable staging and authority
+    /// publication retain their ordinary completion and cancellation contracts.
+    pub fn prepare_canonical_commit(
+        self,
+        request: &TransactionRequest,
+        fold: &TransactionFoldReport,
+        closure: &ValidatedClosure,
+        root_layout: fgit_types::layout::RootLayoutVersion,
+        inherited_closure: Option<&super::PermittedObjectClosure>,
+        evidence: super::CommitEvidence,
+        reusable: Option<super::PreparedCanonicalClosure>,
+    ) -> Result<super::PreparedCanonicalCommit<'a>, RefusalCode> {
+        super::prepare_canonical_commit_from_ref_state(
+            &self.state.basis,
+            request,
+            fold,
+            closure,
+            super::ref_staging::RefStateInput::Borrowed(
+                &mut self.state.refs,
+                Some(&mut self.state.preparation_open),
+            ),
+            root_layout,
+            inherited_closure,
+            evidence,
+            reusable,
+        )
     }
 }
 
@@ -199,6 +330,7 @@ impl BatchAttempt {
                 let state = BatchRefState {
                     basis: basis.clone(),
                     refs,
+                    preparation_open: false,
                 };
                 (Some(snapshot), Some(state), None)
             }
@@ -215,15 +347,15 @@ impl BatchAttempt {
         })
     }
 
-    fn prepare(
+    fn prepare<'request>(
         &self,
         context: &AdmissionContext,
         request: &LoweredRequest,
-        closure: &ValidatedClosure,
         tx_id: TxId,
-    ) -> Result<PublicationPreparation, AdmissionError> {
+        closure: &'request mut SessionRequestClosure<'_>,
+    ) -> Result<BatchPreparation<'request>, AdmissionError> {
         if let Some(code) = self.snapshot_refusal {
-            return Ok(PublicationPreparation::Refuse(code));
+            return Ok(BatchPreparation::Refuse(code));
         }
         let snapshot = self
             .snapshot
@@ -231,7 +363,7 @@ impl BatchAttempt {
             .ok_or(AdmissionError::MaterializationMismatch(
                 "microbatch snapshot",
             ))?;
-        prepare_publication_from_snapshot(context, request, closure, tx_id, snapshot)
+        closure.prepare(context, request, tx_id, snapshot)
     }
 
     fn state(&self) -> Result<&BatchRefState, AdmissionError> {
@@ -240,6 +372,25 @@ impl BatchAttempt {
             .ok_or(AdmissionError::MaterializationMismatch(
                 "microbatch ref state",
             ))
+    }
+
+    fn preparation_state(&mut self) -> Result<BatchRefPreparation<'_>, AdmissionError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or(AdmissionError::MaterializationMismatch(
+                "microbatch ref state",
+            ))?;
+        Ok(BatchRefPreparation { state })
+    }
+
+    fn require_restored_ref_state(&self) -> Result<(), AdmissionError> {
+        if self.state()?.preparation_open {
+            return Err(AdmissionError::MaterializationMismatch(
+                "microbatch unrestored ref state",
+            ));
+        }
+        Ok(())
     }
 
     fn commit(
@@ -665,6 +816,7 @@ where
     let chunk_size = bounds()?.max_decisions() as usize;
     let mut known = vec![None; plan.lowered.len()];
     let mut validation = input.validation_basis;
+    let mut request_closure = SessionRequestClosure::new(input.closure);
     // One invocation may publish many chunks. Retain its authenticated history
     // only while the exact store token matches, or after authority verifies our
     // own winning successor. A foreign head always requires a fresh collection.
@@ -796,9 +948,9 @@ where
                 }
                 let lowered = &plan.lowered[index];
                 let tx_id = plan.tx_ids[index];
-                let code = match attempt.prepare(context, lowered, input.closure, tx_id)? {
-                    PublicationPreparation::Refuse(code) => code,
-                    PublicationPreparation::Commit(prepared) => {
+                let code = match attempt.prepare(context, lowered, tx_id, &mut request_closure)? {
+                    BatchPreparation::Refuse(code) => code,
+                    BatchPreparation::Commit(prepared) => {
                         match complete_commit_materialization(
                             projection.materialize_batch_commit(
                                 attempt.state()?,
@@ -910,6 +1062,7 @@ where
     let chunk_size = bounds()?.max_decisions() as usize;
     let mut known = vec![None; plan.lowered.len()];
     let mut validation = input.validation_basis;
+    let mut request_closure = SessionRequestClosure::new(input.closure);
     let mut owned_closure_root = input.closure.object_closure_root;
     let mut cumulative_cache: Option<CumulativeOutcomes> = None;
     let mut seals = Vec::with_capacity(plan.lowered.len());
@@ -1084,19 +1237,21 @@ where
                 }
                 let lowered = &plan.lowered[index];
                 let tx_id = plan.tx_ids[index];
-                let code = match attempt.prepare(context, lowered, input.closure, tx_id)? {
-                    PublicationPreparation::Refuse(code) => code,
-                    PublicationPreparation::Commit(prepared) => {
-                        match complete_async_commit_materialization(
-                            staging
-                                .prepare(
-                                    attempt.state()?,
-                                    &prepared.request,
-                                    &prepared.fold,
-                                    input.closure,
-                                )
-                                .await,
-                        )? {
+                let code = match attempt.prepare(context, lowered, tx_id, &mut request_closure)? {
+                    BatchPreparation::Refuse(code) => code,
+                    BatchPreparation::Commit(prepared) => {
+                        let materialization = staging
+                            .prepare(
+                                attempt.preparation_state()?,
+                                &prepared.request,
+                                &prepared.fold,
+                                input.closure,
+                            )
+                            .await;
+                        // Even a deliberately forgotten guard must not let
+                        // tentative refs reach a sibling, refusal flush or CAS.
+                        attempt.require_restored_ref_state()?;
+                        match complete_async_commit_materialization(materialization)? {
                             PlannedPublication::Commit(materialization) => {
                                 attempt = attempt.commit(
                                     context,

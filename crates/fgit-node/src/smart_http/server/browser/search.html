@@ -65,7 +65,7 @@
     <p class="hint">The token stays in page memory, is cleared from its input on Connect, and is discarded on disconnect or page exit. HTTPS is required outside loopback. No writes or automatic retries are available here.</p>
     <form id="search-form" role="search" autocomplete="off">
       <div class="controls">
-        <label>Search mode<select id="mode"><option value="literal">Single literal</option><option value="batch">Batch of literals</option><option value="regex">Native byte regex</option><option value="indexed-content">Indexed content words (AND)</option><option value="indexed-path">Indexed path words (AND)</option><option value="symbols">Rust declarations (indexed)</option><option value="initial">Combined indexed search</option></select></label>
+        <label>Search mode<select id="mode"><option value="literal">Single literal</option><option value="batch">Batch of literals</option><option value="regex">Native byte regex</option><option value="indexed-content">Indexed content words (AND)</option><option value="indexed-path">Indexed path words (AND)</option><option value="ranked-content">Ranked content words (ANY)</option><option value="ranked-path">Ranked path words (ANY)</option><option value="symbols">Rust declarations (indexed)</option><option value="initial">Combined indexed search</option></select></label>
         <label>Query encoding<select id="encoding"><option value="utf8">UTF-8 text</option><option value="hex">Lowercase hex bytes</option></select></label>
         <label>Indexed source<select id="index-source-mode" disabled aria-describedby="index-source-help"><option value="revalidated" selected>Current Git source</option><option value="exact">Exact index snapshot (strict)</option></select></label>
         <label>Indexed words<select id="index-token-profile" disabled aria-describedby="query-help"><option value="ascii-word-postings-v1" selected>ASCII</option><option value="unicode-word-postings-v1">Unicode 17</option></select></label>
@@ -91,7 +91,7 @@
       <div class="controls">
         <label>Path prefixes (optional, one per line)<textarea id="prefixes" rows="2" maxlength="66048" spellcheck="false" placeholder="crates/fgit-node"></textarea></label>
         <label>Prefix encoding<select id="prefix-encoding"><option value="utf8">UTF-8 text</option><option value="hex">Lowercase hex bytes</option></select></label>
-        <label>Matches / indexed documents per page<input id="max-matches" type="number" min="1" max="4096" value="100" required></label>
+        <label>Matches / indexed document limit<input id="max-matches" type="number" min="1" max="4096" value="100" required></label>
       </div>
       <details><summary>Bounded work limits</summary><div class="controls">
         <label>Source bytes<input id="max-bytes" type="number" min="1" max="67108864" value="67108864" required></label>

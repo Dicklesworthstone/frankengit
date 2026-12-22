@@ -23,7 +23,7 @@ use crate::workflow::registry;
 use crate::workflow::yaml::{Node, Span};
 use crate::workflow::{
     StepContext, StepOutputReference, TimeoutMinutes, WorkflowRefusal, conditions, context,
-    deadline, matrix, outputs,
+    deadline, inputs, matrix, outputs,
 };
 use std::collections::BTreeMap;
 
@@ -71,6 +71,9 @@ pub const COMPOUND_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v14";
 pub const MATRIX_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v15";
 /// Result predicates over every settled member of a direct matrix dependency.
 pub const MATRIX_RESULT_CANONICAL_VERSION: &str = "fgit-workflow/v16";
+/// Typed manual input declarations and the complete one-shot resolved binding.
+/// Workflows with no declared inputs retain their previous canonical bytes.
+pub const DISPATCH_INPUT_CANONICAL_VERSION: &str = "fgit-workflow/v17";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -141,6 +144,8 @@ pub struct WorkflowGraph {
     pub triggers: Vec<Trigger>,
     /// Jobs in topological order with a lexicographic tie-break.
     pub jobs: Vec<Job>,
+    /// Declaration and one-shot resolution state cannot be forged by callers.
+    pub(super) dispatch_inputs: inputs::DispatchInputs,
     /// Span of the whole document.
     pub span: Span,
 }
@@ -151,7 +156,7 @@ pub struct WorkflowGraph {
 /// one has to be escaped or a crafted `run:` could forge a record. Backslash is
 /// escaped first, otherwise `\t` in the source and an escaped tab would decode
 /// to the same bytes.
-fn escape(value: &str) -> String {
+pub(super) fn escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('\t', "\\t")
@@ -159,6 +164,36 @@ fn escape(value: &str) -> String {
 }
 
 impl WorkflowGraph {
+    /// A nonempty manual input declaration, whether bound or not.
+    #[must_use]
+    pub fn has_dispatch_inputs(&self) -> bool {
+        !self.dispatch_inputs.is_empty()
+    }
+
+    /// Definition graphs with declarations must be bound before any execution.
+    /// Requiredness is checked at binding, so unselected workflows can compile.
+    #[must_use]
+    pub fn has_unbound_dispatch_inputs(&self) -> bool {
+        self.dispatch_inputs.is_unbound()
+    }
+
+    /// Complete typed values, including defaults and unused declarations.
+    #[must_use]
+    pub const fn resolved_dispatch_inputs(
+        &self,
+    ) -> Option<&BTreeMap<String, super::DispatchInputValue>> {
+        self.dispatch_inputs.resolved()
+    }
+
+    /// Validate an invocation and create an immutable resolved graph. Input
+    /// values enter only owned environment strings, never executable text.
+    pub fn bind_dispatch_inputs(
+        &self,
+        supplied: &[(String, String)],
+    ) -> Result<Self, WorkflowRefusal> {
+        inputs::bind(self, supplied)
+    }
+
     /// The canonical byte form: one record per line, tab-separated fields.
     ///
     /// This is the normative identity of the graph. It is deliberately a flat
@@ -171,7 +206,9 @@ impl WorkflowGraph {
             .jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
-        let version = if self
+        let version = if self.has_dispatch_inputs() {
+            DISPATCH_INPUT_CANONICAL_VERSION
+        } else if self
             .conditions()
             .flat_map(Condition::predicates)
             .any(|term| match &term.reference {
@@ -184,7 +221,8 @@ impl WorkflowGraph {
                     })
                 }
                 _ => false,
-            }) {
+            })
+        {
             MATRIX_RESULT_CANONICAL_VERSION
         } else if self
             .conditions()
@@ -231,6 +269,7 @@ impl WorkflowGraph {
         };
         let mut lines = vec![version.to_owned()];
         lines.push(format!("name\t{}", escape(&self.name)));
+        self.dispatch_inputs.append_canonical(&mut lines);
         for trigger in &self.triggers {
             lines.push(format!("trigger\t{}", escape(&trigger.name)));
             if let Some(filter) = &trigger.branch_filter {
@@ -352,6 +391,14 @@ impl WorkflowGraph {
                         escape(key),
                         escape(reference.step_id()),
                         escape(reference.output_name()),
+                    ));
+                }
+                for (key, reference) in step.context.dispatch_environment() {
+                    lines.push(format!(
+                        "step-env-input\t{}\t{index}\t{}\t{}",
+                        escape(&job.id),
+                        escape(key),
+                        escape(reference.name())
                     ));
                 }
                 if let Some(directory) = step.context.working_directory() {
@@ -801,6 +848,8 @@ pub fn lower(document: &Node) -> Result<WorkflowGraph, WorkflowRefusal> {
         .get("on")
         .ok_or(WorkflowRefusal::FieldMissing { path: "on", span })?;
     let triggers = super::triggers::lower(on)?;
+    let dispatch_inputs = inputs::lower(on)?;
+    inputs::validate_source_bindings(document, &dispatch_inputs)?;
 
     let jobs_node = document
         .get("jobs")
@@ -825,6 +874,7 @@ pub fn lower(document: &Node) -> Result<WorkflowGraph, WorkflowRefusal> {
         name,
         triggers,
         jobs: topological_order(jobs, span)?,
+        dispatch_inputs,
         span,
     })
 }

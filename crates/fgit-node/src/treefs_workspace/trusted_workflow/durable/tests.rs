@@ -22,6 +22,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "dispatch_input_tests.rs"]
+mod dispatch_input_tests;
 #[path = "tag_tests.rs"]
 mod tag_tests;
 
@@ -448,6 +450,23 @@ pub(super) fn workflow_node(
     temp: &Temp,
     format: GitHashAlgorithm,
 ) -> (OneNode, NodeConfig, GitOid) {
+    workflow_node_with_source(temp, format, SOURCE)
+}
+
+fn workflow_node_with_source(
+    temp: &Temp,
+    format: GitHashAlgorithm,
+    workflow_source: &str,
+) -> (OneNode, NodeConfig, GitOid) {
+    workflow_node_with_extra_source(temp, format, workflow_source, None)
+}
+
+fn workflow_node_with_extra_source(
+    temp: &Temp,
+    format: GitHashAlgorithm,
+    workflow_source: &str,
+    additional: Option<(&[u8], &str)>,
+) -> (OneNode, NodeConfig, GitOid) {
     let source = temp.0.join("source");
     fs::create_dir_all(source.join("refs/heads")).unwrap();
     fs::write(source.join("HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -460,10 +479,28 @@ pub(super) fn workflow_node(
         format,
         GitObjectKind::Blob,
         "blob",
-        SOURCE.as_bytes(),
+        workflow_source.as_bytes(),
     );
     let tree = [b"100644 workflow.yml\0".as_slice(), workflow.as_bytes()].concat();
-    let workflow_tree = loose(&source, format, GitObjectKind::Tree, "tree", &tree);
+    let mut entries = std::collections::BTreeMap::from([(b"workflow.yml".to_vec(), workflow)]);
+    if let Some((name, body)) = additional {
+        let id = loose(
+            &source,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            body.as_bytes(),
+        );
+        assert!(entries.insert(name.to_vec(), id).is_none());
+    }
+    let mut directory = Vec::new();
+    for (name, id) in entries {
+        directory.extend_from_slice(b"100644 ");
+        directory.extend_from_slice(&name);
+        directory.push(0);
+        directory.extend_from_slice(id.as_bytes());
+    }
+    let workflow_tree = loose(&source, format, GitObjectKind::Tree, "tree", &directory);
     let tree = [b"40000 ci\0".as_slice(), workflow_tree.as_bytes(), &tree].concat();
     let tree = loose(&source, format, GitObjectKind::Tree, "tree", &tree);
     let body = format!(

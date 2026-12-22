@@ -26,6 +26,7 @@
 //!    recorded organisation and team memberships ONLY and never restores any
 //!    revoked credential.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -69,6 +70,9 @@ use crate::{
 
 const MAX_CREDENTIAL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 static FILE_REWRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+mod tests;
 
 /// Typed refusals for canonical external-subject link operations.
 #[derive(Debug)]
@@ -139,8 +143,9 @@ impl From<NodeReceiveTransportRefusal> for ExternalSubjectLinkRefusal {
 }
 
 /// Optional additional repository root to include in a principal deprovisioning
-/// fan-out (for multi-repository deployments where sponsored agent credentials
-/// or repository-local deploy keys live in target repository authorities).
+/// fan-out. Each selected authority retains its own complete canonical receipt,
+/// lifecycle state and membership restoration inventory. Reactivation remains
+/// an explicit operation on each repository.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeprovisionTargetRepository {
     pub storage_root: PathBuf,
@@ -1294,28 +1299,71 @@ impl OneNode {
             }
         }
 
-        // 2H. Extra target repositories (for multi-repo deployments where
-        //     sponsored agent credentials / deploy keys / PATs live in per-repo authorities).
-        for (repo_idx, extra) in params.target_repositories.iter().enumerate() {
-            if extra.storage_root == self.service_config.storage_root
-                && extra.repository_id == self.repository_id
-            {
+        // 2H. Each additional authority performs the same complete local
+        //     operation. Its durable lifecycle blocks new issuance there and
+        //     its own receipt retains local membership restoration inventory.
+        //     These are separate canonical publications, not a cross-repository
+        //     atomic transaction. A completed child receipt survives a retry of
+        //     the parent before the parent's receipt has been published.
+        let current_root = fs::canonicalize(&self.service_config.storage_root).ok();
+        let mut visited_targets = BTreeSet::new();
+        for extra in &params.target_repositories {
+            checkpoint(request)?;
+            let repo_tag = format!("repository:{}:{}", extra.tenant_id, extra.repository_id);
+            let target_location = format!("{repo_tag}:{}", extra.storage_root.display());
+            let target_digest = encode_hex(&sha256_digest(repo_tag.as_bytes()));
+            let target_root = match fs::canonicalize(&extra.storage_root) {
+                Ok(root) => root,
+                Err(err) => {
+                    failures.push(ContainmentFailureEntry {
+                        kind: DeprovisionedCredentialKind::AgentCredential,
+                        id_digest: target_digest,
+                        location: target_location,
+                        reason: format!("unable to resolve target repository: {err}"),
+                    });
+                    continue;
+                }
+            };
+            if current_root.as_ref() == Some(&target_root) {
+                if extra.tenant_id == self.tenant_id
+                    && extra.repository_id == self.repository_id
+                    && extra.object_format == self.object_format
+                {
+                    continue;
+                }
+                failures.push(ContainmentFailureEntry {
+                    kind: DeprovisionedCredentialKind::AgentCredential,
+                    id_digest: target_digest,
+                    location: target_location,
+                    reason: format!(
+                        "unable to open target repository: configured identity ({}, {}, {}) contradicts current root ({}, {}, {})",
+                        extra.tenant_id,
+                        extra.repository_id,
+                        extra.object_format.as_str(),
+                        self.tenant_id,
+                        self.repository_id,
+                        self.object_format.as_str(),
+                    ),
+                });
                 continue;
             }
-            let repo_tag = format!("repo-{repo_idx}:{}", extra.repository_id);
-            let cfg = NodeConfig::new(
-                extra.storage_root.clone(),
+            if !visited_targets.insert((
+                target_root.clone(),
                 extra.tenant_id,
                 extra.repository_id,
-            )
-            .with_object_format(extra.object_format);
+                extra.object_format,
+            )) {
+                continue;
+            }
+            let cfg = NodeConfig::new(target_root, extra.tenant_id, extra.repository_id)
+                .with_object_format(extra.object_format);
             let mut extra_node = match Self::open_existing(cfg) {
                 Ok(n) => n,
                 Err(err) => {
                     failures.push(ContainmentFailureEntry {
                         kind: DeprovisionedCredentialKind::AgentCredential,
-                        id_digest: encode_hex(&sha256_digest(repo_tag.as_bytes())),
-                        location: format!("repo:{}", extra.storage_root.display()),
+                        id_digest: target_digest,
+                        location: target_location,
                         reason: format!("unable to open target repository: {err}"),
                     });
                     continue;
@@ -1325,66 +1373,103 @@ impl OneNode {
                 let _ = extra_node.shutdown();
                 failures.push(ContainmentFailureEntry {
                     kind: DeprovisionedCredentialKind::AgentCredential,
-                    id_digest: encode_hex(&sha256_digest(repo_tag.as_bytes())),
-                    location: format!("repo:{}", extra.storage_root.display()),
+                    id_digest: target_digest,
+                    location: target_location,
                     reason: format!("unable to bring target repository into service: {err}"),
                 });
                 continue;
             }
-            let extra_fanout = FanoutRevokeContext {
+            // Bind retry identity to authenticated repository identities, not
+            // mutable heads, path spellings, or the order of catalog entries.
+            let receipt_tag = format!("{repo_tag}:{}", extra_node.repository_incarnation_id());
+            let child_session = derive_sub_session(
                 authenticated,
-                target,
-                reason: &reason,
-                now,
-                limits,
-                repo_tag: &repo_tag,
+                &format!(
+                    "repository:{}:{}:{}:deprovision:{receipt_tag}",
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id(),
+                ),
+            );
+            let child_params = DeprovisionPrincipalRequest {
+                target_principal: target,
+                reason: reason.clone(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
             };
             let extra_req = extra_node.request_context();
-            let step_res = extra_node.runtime().block_on(async {
+            let step_res =
                 extra_node
-                    .revoke_canonical_pats_for_principal(
+                    .runtime()
+                    .block_on(Box::pin(extra_node.deprovision_principal_in(
                         &extra_req,
-                        &extra_fanout,
-                        &mut revoked,
-                        &mut failures,
-                    )
-                    .await?;
-                extra_node
-                    .revoke_canonical_deploy_keys_for_principal(
-                        &extra_req,
-                        &extra_fanout,
-                        &mut revoked,
-                        &mut failures,
-                    )
-                    .await?;
-                extra_node
-                    .revoke_canonical_agent_credentials_for_principal(
-                        &extra_req,
-                        &extra_fanout,
-                        &mut revoked,
-                        &mut failures,
-                    )
-                    .await?;
-                extra_node
-                    .revoke_canonical_collaborators_for_principal(
-                        &extra_req,
-                        &extra_fanout,
-                        &mut revoked,
-                        &mut failures,
-                    )
-                    .await?;
-                extra_node
-                    .verify_no_live_credentials_remain(&extra_req, target, &repo_tag, &mut failures)
-                    .await
-            });
+                        &child_session,
+                        &child_params,
+                        limits,
+                    )));
+            let child_receipt = match step_res {
+                Ok(receipt) => Some(receipt.receipt),
+                Err(PrincipalDeprovisionRefusal::ContainmentFailure(receipt)) => {
+                    Some(receipt.receipt)
+                }
+                Err(err) => {
+                    failures.push(ContainmentFailureEntry {
+                        kind: DeprovisionedCredentialKind::AgentCredential,
+                        id_digest: target_digest.clone(),
+                        location: target_location.clone(),
+                        reason: format!("target repository deprovisioning failed: {err}"),
+                    });
+                    None
+                }
+            };
+            if let Some(receipt) = child_receipt {
+                // An original child receipt may outlive explicit reactivation.
+                // Preserve its retry result without sweeping later credentials,
+                // but never turn it into a newly completed parent operation
+                // while the child's currently observed lifecycle is active.
+                let lifecycle_error = match extra_node
+                    .runtime()
+                    .block_on(extra_node.read_principal_lifecycle_in(&extra_req, target))
+                {
+                    Ok(Some(snapshot))
+                        if snapshot.status == PrincipalLifecycleStatus::Deprovisioned =>
+                    {
+                        None
+                    }
+                    Ok(_) => {
+                        Some("target principal is no longer canonically deprovisioned".to_owned())
+                    }
+                    Err(err) => Some(format!(
+                        "unable to verify target principal lifecycle: {err}"
+                    )),
+                };
+                if let Some(reason) = lifecycle_error {
+                    failures.push(ContainmentFailureEntry {
+                        kind: DeprovisionedCredentialKind::AgentCredential,
+                        id_digest: target_digest.clone(),
+                        location: format!("{receipt_tag}:principal-lifecycle/{target}"),
+                        reason,
+                    });
+                }
+                // Membership numbers belong to the child's authority. Copy
+                // audit entries only; reactivation reads the child's receipt.
+                for mut entry in receipt.revoked_credentials {
+                    entry.location = format!("{receipt_tag}:{}", entry.location);
+                    revoked.push(entry);
+                }
+                for mut entry in receipt.containment_failures {
+                    entry.location = format!("{receipt_tag}:{}", entry.location);
+                    failures.push(entry);
+                }
+            }
             drop(extra_req);
-            let _ = extra_node.shutdown();
-            if let Err(err) = step_res {
+            if let Err(err) = extra_node.shutdown() {
                 failures.push(ContainmentFailureEntry {
                     kind: DeprovisionedCredentialKind::AgentCredential,
-                    id_digest: encode_hex(&sha256_digest(repo_tag.as_bytes())),
-                    location: format!("repo:{}", extra.storage_root.display()),
-                    reason: format!("target repository fan-out failed: {err}"),
+                    id_digest: target_digest,
+                    location: target_location,
+                    reason: format!("target repository shutdown failed: {err}"),
                 });
             }
         }
@@ -1447,6 +1532,7 @@ impl OneNode {
         }
 
         // 4. Durably commit the canonical receipt into `PrincipalLifecycle(target)`.
+        checkpoint(request)?;
         normalize_receipt_entries(&mut revoked, &mut failures);
         let reason = sanitize_bounded_text(
             &reason,

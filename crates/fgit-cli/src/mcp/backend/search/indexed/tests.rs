@@ -1,5 +1,7 @@
 //! Closed MCP input, exact counters, coverage and native-document boundary checks.
 //! Persisted source/index behavior is exercised separately by integration_tests.
+mod ranked;
+
 use super::*;
 use fgit_schema::mcp::{PaginationRules, ReadMutationClass};
 use fgit_types::GitHashAlgorithm;
@@ -153,6 +155,7 @@ fn closed_arguments_preserve_native_query_semantics_and_independent_limits() {
     );
     let query = parse(&args).unwrap();
     assert_eq!(query.mode, input::Mode::Revalidated);
+    assert!(!query.ranked);
     assert_eq!(query.query.terms(), &[b"needle".to_vec()]);
     assert_eq!(query.query.prefixes(), &[b"src".to_vec()]);
     assert_eq!(
@@ -668,7 +671,9 @@ fn served_schema_registry_and_actual_output_keys_remain_in_parity() {
             .iter()
             .filter(|field| {
                 field.required
-                    || (mode == input::Mode::Revalidated && field.name != "token_profile")
+                    || (mode == input::Mode::Revalidated
+                        && ["current_source", "indexed_source", "distinct_provenance"]
+                            .contains(&field.name))
             })
             .map(|field| field.name)
             .collect();
@@ -684,6 +689,9 @@ fn request_errors_remain_distinct_from_missing_stale_and_over_budget_indexes() {
         "unsupported_index_channel",
         "incomplete_index_generation",
         "index_continuation_requires_pins",
+        "invalid_ranked_selector",
+        "unsupported_ranked_source_mode",
+        "unsupported_ranked_continuation",
     ] {
         assert!(refusal(code).invalid, "{code}");
     }

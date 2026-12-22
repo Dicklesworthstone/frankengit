@@ -9,10 +9,16 @@ use fgit_forge::event::issue::{
 };
 use fgit_forge::event::notification::{NotificationTarget, NotificationTargetKind};
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
-use fgit_types::{CANONICAL_CODEC_VERSION, PrincipalId, RepositoryAuthorityHeadId};
+use fgit_types::{
+    CANONICAL_CODEC_VERSION, PrincipalId, RepositoryAuthorityHeadId, RepositoryIncarnationId,
+};
 use fgit_wire::smart_http::{BodyFraming, head::Envelope};
 
 use super::ApiError;
+
+#[cfg(test)]
+#[path = "request/identity_tests.rs"]
+mod identity_tests;
 
 pub(super) const MAX_FORM_BYTES: usize = 256 * 1024;
 
@@ -73,6 +79,20 @@ pub(super) enum Command {
     AddLabels(IssueLabelsIntent),
     Milestone(fgit_forge::event::milestone::MilestoneCommand),
     Notification(super::notifications::BoundNotificationCommand),
+}
+
+/// Optional equality guards for an issue mutation. These constrain the current
+/// authenticated session and node; they never choose a principal or repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct IssueMutationScope {
+    pub expected_principal: PrincipalId,
+    pub expected_incarnation: RepositoryIncarnationId,
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedCommand {
+    pub command: Command,
+    pub issue_scope: Option<IssueMutationScope>,
 }
 
 #[derive(Debug)]
@@ -195,23 +215,42 @@ impl<'a> Request<'a> {
         )
     }
 
-    pub(super) fn command(&self, body: &[u8]) -> Result<Command, ApiError> {
+    pub(super) fn command(&self, body: &[u8]) -> Result<ParsedCommand, ApiError> {
         if let Operation::NotificationMutate { target, action } = self.operation {
-            return super::notifications::command(target, action, body).map(Command::Notification);
+            return super::notifications::command(target, action, body).map(|command| {
+                ParsedCommand {
+                    command: Command::Notification(command),
+                    issue_scope: None,
+                }
+            });
         }
         if let Operation::MilestoneMutate { number, action } = self.operation {
-            return super::milestones::command(number, action, body).map(Command::Milestone);
+            return super::milestones::command(number, action, body).map(|command| ParsedCommand {
+                command: Command::Milestone(command),
+                issue_scope: None,
+            });
         }
         let Operation::Mutate { number, action } = self.operation else {
             return Err(ApiError::bad("not_a_mutation"));
         };
-        let fields = form(body, MAX_LABELS + 4)?;
+        let fields = form(body, MAX_LABELS + 6)?;
         let (mut title, mut text, mut version, mut clear_labels) = (None, None, None, None);
+        let (mut expected_principal, mut expected_incarnation) = (None, None);
         let mut labels = Vec::new();
         let mut assignees = Vec::new();
         let (mut milestone, mut milestone_version) = (None, None);
         for (key, value) in fields {
             match key.as_str() {
+                "expected_principal" => set_once(
+                    &mut expected_principal,
+                    PrincipalId::from_hex(&value)
+                        .map_err(|_| ApiError::bad("invalid_principal_guard"))?,
+                )?,
+                "expected_incarnation" => set_once(
+                    &mut expected_incarnation,
+                    RepositoryIncarnationId::from_hex(&value)
+                        .map_err(|_| ApiError::bad("invalid_incarnation_guard"))?,
+                )?,
                 "expected_version"
                     if !matches!(action, "append-comment" | "add-assignees" | "add-labels") =>
                 {
@@ -256,6 +295,18 @@ impl<'a> Request<'a> {
                 _ => return Err(ApiError::bad("unknown_or_inapplicable_field")),
             }
         }
+        let issue_scope = match (expected_principal, expected_incarnation) {
+            (None, None) => None,
+            (Some(expected_principal), Some(expected_incarnation)) => Some(IssueMutationScope {
+                expected_principal,
+                expected_incarnation,
+            }),
+            _ => return Err(ApiError::bad("incomplete_issue_identity")),
+        };
+        let parsed = |command| ParsedCommand {
+            command,
+            issue_scope,
+        };
         if action == "append-comment" {
             let intent = IssueCommentIntent {
                 number,
@@ -264,7 +315,7 @@ impl<'a> Request<'a> {
             intent
                 .validate()
                 .map_err(|_| ApiError::bad("invalid_issue_content"))?;
-            return Ok(Command::AppendComment(intent));
+            return Ok(parsed(Command::AppendComment(intent)));
         }
         if action == "add-assignees" {
             assignees.sort();
@@ -275,7 +326,7 @@ impl<'a> Request<'a> {
             intent
                 .validate()
                 .map_err(|_| ApiError::bad("invalid_issue_content"))?;
-            return Ok(Command::AddAssignees(intent));
+            return Ok(parsed(Command::AddAssignees(intent)));
         }
         if action == "add-labels" {
             labels.sort();
@@ -286,7 +337,7 @@ impl<'a> Request<'a> {
             intent
                 .validate()
                 .map_err(|_| ApiError::bad("invalid_issue_content"))?;
-            return Ok(Command::AddLabels(intent));
+            return Ok(parsed(Command::AddLabels(intent)));
         }
         let version = version.ok_or_else(|| ApiError::bad("expected_version_required"))?;
         if (action == "open") != (version == 0) {
@@ -348,11 +399,11 @@ impl<'a> Request<'a> {
         action
             .validate()
             .map_err(|_| ApiError::bad("invalid_issue_content"))?;
-        Ok(Command::Versioned(IssueCommand {
+        Ok(parsed(Command::Versioned(IssueCommand {
             number,
             expected_version,
             action,
-        }))
+        })))
     }
 }
 
@@ -559,7 +610,10 @@ mod tests {
         let head = head::parse(bytes.as_bytes(), HttpLimits::default())
             .unwrap()
             .unwrap();
-        Request::parse(&head)?.unwrap().command(form)
+        Request::parse(&head)?
+            .unwrap()
+            .command(form)
+            .map(|parsed| parsed.command)
     }
 
     fn command(action: &str, form: &[u8]) -> Result<IssueCommand, ApiError> {

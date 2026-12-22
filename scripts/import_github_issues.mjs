@@ -26,15 +26,21 @@ Usage: node scripts/import_github_issues.mjs prepare
   --capture PRIVATE_FILE --workdir NEW_PRIVATE_DIRECTORY
   --url https://HOST/REPOSITORY_ROUTE/ui/issues/ --tenant-id HEX --repository-id HEX
   --token-file PRIVATE_NATIVE_TOKEN [--offset NUMBER] [--timeout-ms 1..300000]
+  [--principal-id HEX --repository-incarnation HEX]
 
 Usage: node scripts/import_github_issues.mjs run|status
   --workdir DIRECTORY --url https://HOST/REPOSITORY_ROUTE/ui/issues/
-  --tenant-id HEX --repository-id HEX --token-file PRIVATE_ORIGINAL_NATIVE_TOKEN
+  --tenant-id HEX --repository-id HEX --token-file PRIVATE_NATIVE_TOKEN
   --confirm PREPARED_PLAN_SHA256 [--timeout-ms 1..300000]
   [--max-mutations 1..2200] [--retry-unresolved] (retry is run-only)
 
 Prepare seals a source copy, exact number mapping, every original request/key
 and the original native credential fingerprint without network or publication.
+Pair --principal-id and --repository-incarnation during prepare to pin a new
+scope-bound plan. Its original forms and keys can recover and resume with a
+replacement token for that same principal and incarnation, after outcome lookup.
+Plans prepared without the pair still require the original credential. Scope
+cannot be added on restart, and an unknown outcome is never proof of non-commit.
 Run verifies the complete private request set before any destination access. Restart checks canonical original outcomes;
 only explicit --retry-unresolved permits an exact resend. Never recreate a lost
 request or change a conflicting version. Keep the entire work directory.
@@ -81,7 +87,7 @@ export function importArguments(args) {
   const allowed = operation === 'capture' ? ['--repository', '--issue', '--out', '--token-file', '--timeout-ms', '--max-read-bytes', '--source-retries']
     : operation === 'inspect' ? ['--capture', '--offset']
     : ['map-assignees', 'map-milestones'].includes(operation) ? ['--capture', '--map', '--out', '--timeout-ms']
-    : operation === 'prepare' ? [...destination, '--capture', '--offset']
+    : operation === 'prepare' ? [...destination, '--capture', '--offset', '--principal-id', '--repository-incarnation']
     : ['run', 'status'].includes(operation) ? [...destination, '--confirm', '--max-mutations', ...(operation === 'run' ? ['--retry-unresolved'] : [])] : [];
   if (!allowed.length) throw operatorError('github_import_operation');
   for (let i = 1; i < args.length; i += 2) {
@@ -95,6 +101,10 @@ export function importArguments(args) {
     : ['map-assignees', 'map-milestones'].includes(operation) ? ['--capture', '--map', '--out']
     : ['--workdir', '--url', '--tenant-id', '--repository-id', '--token-file', operation === 'prepare' ? '--capture' : '--confirm'];
   if (required.some(k => !values.has(k)) || (operation === 'capture' && !issues.length)) throw operatorError('github_import_required_option');
+  if (values.has('--principal-id') !== values.has('--repository-incarnation') ||
+      ['--principal-id', '--repository-incarnation'].some(key => values.has(key) && !/^[0-9a-f]{32}$/.test(values.get(key)))) {
+    throw operatorError('github_import_expected_identity');
+  }
   if (values.has('--source-retries') && integer(values.get('--source-retries')) > 10) throw operatorError('github_import_source_retries');
   return { operation, values, issues };
 }
@@ -108,7 +118,8 @@ export async function runGithubImportCommand(args, signal) {
       repository: values.get('--repository-id'), tokenFile: values.get('--token-file'), signal,
       timeoutMs: integer(values.get('--timeout-ms') ?? '300000') };
     const result = operation === 'prepare'
-      ? await prepareGithubIssueImport({ ...common, captureFile: values.get('--capture'), offset: integer(values.get('--offset') ?? '0') })
+      ? await prepareGithubIssueImport({ ...common, captureFile: values.get('--capture'), offset: integer(values.get('--offset') ?? '0'),
+        ...(values.has('--principal-id') ? { principal: values.get('--principal-id'), incarnation: values.get('--repository-incarnation') } : {}) })
       : await runGithubIssueImport({ ...common, operation, confirm: values.get('--confirm'),
         retryUnresolved: values.has('--retry-unresolved'), maxMutations: integer(values.get('--max-mutations') ?? '100') });
     return { text: operatorJson(result), exitCode: operation === 'prepare' || result.complete ? 0 : result.stop_reason === 'terminal_refusal' ? 3 : 1 };

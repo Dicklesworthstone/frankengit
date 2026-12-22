@@ -127,7 +127,7 @@ where
     .await
 }
 
-struct DeployKeyValidation;
+pub(super) struct DeployKeyValidation;
 
 impl<S, P> metadata::MetadataValidation<S, P> for DeployKeyValidation
 where
@@ -182,6 +182,23 @@ where
                 );
             }
         }
+        let credential_principal = match &ev.action {
+            DeployKeyAction::Create { principal, .. } => Some(*principal),
+            DeployKeyAction::Rotate { .. } => previous.map(|key| key.principal),
+            DeployKeyAction::Revoke { .. } => None,
+        };
+        if let Some(principal) = credential_principal {
+            super::principal_lifecycle::validate_credential_issuance(
+                store,
+                cx,
+                basis,
+                resolved,
+                &[principal, ev.actor],
+                &cancelled,
+            )
+            .await?;
+        }
+
         let proposed_key = match &ev.action {
             DeployKeyAction::Create { public_key, .. } => Some(*public_key),
             DeployKeyAction::Rotate { new_public_key } => Some(*new_public_key),

@@ -24,7 +24,7 @@ const MAX_PAYLOAD: u64 = fgit_node::source_retrieval::current_index::MAX_INDEX_B
 pub(super) fn tool() -> Tool {
     Tool {
         name: NAME,
-        description: "Page all matching documents in a persisted native content or path index under a source-read grant. Sponsored calls require a current canonical source-read credential. Continuation requires the original source head, commit and exact index identity/number. Current-source mode preserves original index provenance; exact mode is explicit. Completeness describes the page sequence, while coverage separately identifies omitted source files. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
+        description: "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in revalidated mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
         schema: input::schema(),
     }
 }

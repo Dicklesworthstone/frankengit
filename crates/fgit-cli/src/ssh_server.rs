@@ -17,11 +17,13 @@ use fgit_crypto::sha256_digest;
 use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyScope};
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, NodeConfig, OneNode,
-    RepositoryResolutionInput, SshServerLimits, SshServerReceipt,
+    RepositoryResolutionInput, SshServerLimits, SshServerReceipt, UnownedRepositoryAuthorizer,
 };
 use fgit_ssh::{SigningKey, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 
+#[path = "ssh_server/identity.rs"]
+mod identity;
 #[path = "ssh_server/repositories.rs"]
 mod repositories;
 
@@ -29,7 +31,7 @@ const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-
   --host-key-file <path>
   (--deploy-key <pubkey-hex> --principal <principal-id-hex> --scopes <read|write|read,write> | --deploy-keys-file <path> | --canonical-deploy-keys)
   [--canonical-deploy-keys]
-  [--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories]
+  (--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories)
   [--allow-receive]
   [--require-lfs-payloads <absolute-private-directory>]
   [--expected-incarnation <id>]
@@ -58,13 +60,39 @@ See docs/MULTI_REPOSITORY_SSH.md for the bounded, incarnation-pinned route table
 
 enum SshAuthorizerConfig {
     Static(Arc<dyn SshCommandAuthorizer>),
+    Guarded(Arc<dyn SshCommandAuthorizer>),
     Canonical {
         fallback: Option<Arc<dyn SshCommandAuthorizer>>,
+        require_unowned: bool,
     },
 }
 
-#[cfg(test)]
 impl SshAuthorizerConfig {
+    fn bind(self, node: &OneNode) -> Result<Arc<dyn SshCommandAuthorizer>, fgit_ssh::AuthRefusal> {
+        let (authorizer, require_unowned): (Arc<dyn SshCommandAuthorizer>, bool) = match self {
+            Self::Static(auth) => (auth, true),
+            Self::Guarded(auth) => (
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(node, auth)),
+                false,
+            ),
+            Self::Canonical {
+                fallback,
+                require_unowned,
+            } => (
+                Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, fallback)),
+                require_unowned,
+            ),
+        };
+        if require_unowned {
+            Ok(Arc::new(UnownedRepositoryAuthorizer::try_for_node(
+                node, authorizer,
+            )?))
+        } else {
+            Ok(authorizer)
+        }
+    }
+
+    #[cfg(test)]
     fn authorize_command(
         &self,
         authenticated_key: &[u8; 32],
@@ -73,10 +101,12 @@ impl SshAuthorizerConfig {
     ) -> Result<PrincipalId, fgit_ssh::AuthRefusal> {
         match self {
             Self::Static(auth)
+            | Self::Guarded(auth)
             | Self::Canonical {
                 fallback: Some(auth),
+                ..
             } => auth.authorize_command(authenticated_key, repository_id, service),
-            Self::Canonical { fallback: None } => Err(fgit_ssh::AuthRefusal::DeployKey(
+            Self::Canonical { fallback: None, .. } => Err(fgit_ssh::AuthRefusal::DeployKey(
                 fgit_identity::deploy_key::DeployKeyRefusal::NoBindingForKey,
             )),
         }
@@ -85,12 +115,12 @@ impl SshAuthorizerConfig {
 
 struct Prepared {
     configuration: NodeConfig,
-    repository: RepositoryId,
     listen: String,
     limits: SshServerLimits,
     host_signing_key: SigningKey,
     authorizer: SshAuthorizerConfig,
     allow_receive: bool,
+    #[cfg(test)]
     unowned_repositories: bool,
     stop_file: Option<PathBuf>,
 }
@@ -238,9 +268,9 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             }
             canonical_deploy_keys = true;
             index += 1;
-        } else if argument == "--unowned-repositories" {
-            if unowned_repositories {
-                return Err("duplicate --unowned-repositories".into());
+        } else if argument == identity::UNOWNED_FLAG {
+            if flags.insert(argument, "").is_some() {
+                return Err(format!("duplicate {argument}"));
             }
             unowned_repositories = true;
             index += 1;
@@ -289,6 +319,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
         return Err(USAGE.into());
     };
 
+    let identity = identity::parse(&flags)?;
     let stop_file = match (continuous, flags.get("--stop-file")) {
         (false, None) => None,
         (true, Some(path)) if !path.is_empty() && !flags.contains_key("--max-sessions") => {
@@ -372,6 +403,24 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             None
         };
 
+    let authorizer = if canonical_deploy_keys {
+        SshAuthorizerConfig::Canonical {
+            fallback: explicit_authorizer,
+            require_unowned: identity.is_none(),
+        }
+    } else if let Some(auth) = explicit_authorizer {
+        if identity.is_some() {
+            SshAuthorizerConfig::Guarded(auth)
+        } else {
+            SshAuthorizerConfig::Static(auth)
+        }
+    } else {
+        return Err(
+            "either --deploy-key, --deploy-keys-file, or --canonical-deploy-keys must be provided"
+                .into(),
+        );
+    };
+
     let mut configuration = NodeConfig::new(PathBuf::from(*root), tenant, repository);
     if let Some(value) = flags.get("--expected-incarnation") {
         configuration =
@@ -379,81 +428,15 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                 RepositoryIncarnationId::from_hex(value).map_err(|e| e.to_string())?,
             ));
     }
-    let any_identity_flag = [
-        "--identity-storage-root",
-        "--identity-tenant",
-        "--identity-repository",
-        "--identity-object-format",
-    ]
-    .iter()
-    .any(|flag| flags.contains_key(flag));
-    if unowned_repositories && any_identity_flag {
-        return Err("--unowned-repositories cannot be combined with --identity-*".into());
+    if let Some(identity) = identity {
+        if identity.tenant_id != tenant {
+            return Err(format!(
+                "--identity-tenant {} must match repository tenant {tenant}",
+                identity.tenant_id
+            ));
+        }
+        configuration = configuration.with_identity_authority(identity);
     }
-    let has_identity_authority = match (
-        flags.get("--identity-storage-root"),
-        flags.get("--identity-tenant"),
-        flags.get("--identity-repository"),
-    ) {
-        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
-            let id_tenant = TenantId::from_hex(id_tenant)
-                .map_err(|_| "invalid --identity-tenant".to_owned())?;
-            if id_tenant != tenant {
-                return Err(format!(
-                    "--identity-tenant {id_tenant} must match repository tenant {tenant}"
-                ));
-            }
-            let id_repo = RepositoryId::from_hex(id_repo)
-                .map_err(|_| "invalid --identity-repository".to_owned())?;
-            let id_format = match flags.get("--identity-object-format").copied() {
-                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
-                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
-                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
-            };
-            configuration =
-                configuration.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
-                    PathBuf::from(*id_root),
-                    id_tenant,
-                    id_repo,
-                    id_format,
-                ));
-            true
-        }
-        (None, None, None) => {
-            if flags.contains_key("--identity-object-format") {
-                return Err(
-                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
-                        .into(),
-                );
-            }
-            false
-        }
-        _ => {
-            return Err(
-                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
-                    .into(),
-            );
-        }
-    };
-
-    if !canonical_deploy_keys && explicit_authorizer.is_none() {
-        return Err(
-            "either --deploy-key, --deploy-keys-file, or --canonical-deploy-keys must be provided"
-                .into(),
-        );
-    }
-    let authorizer = if canonical_deploy_keys || has_identity_authority {
-        SshAuthorizerConfig::Canonical {
-            fallback: explicit_authorizer,
-        }
-    } else if let Some(auth) = explicit_authorizer {
-        SshAuthorizerConfig::Static(auth)
-    } else {
-        return Err(
-            "either --deploy-key, --deploy-keys-file, or --canonical-deploy-keys must be provided"
-                .into(),
-        );
-    };
     if let Some(cap_dir) = flags.get("--capacity-state-dir") {
         let mut cap_cfg = fgit_node::CapacityQuotaConfig::new(PathBuf::from(*cap_dir));
         if let Some(raw_acct) = flags.get("--capacity-account") {
@@ -468,14 +451,17 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     let configuration =
         crate::guarded_git_server::apply_session_and_envelope_flags(configuration, &flags)?;
 
+    #[cfg(not(test))]
+    let _ = unowned_repositories;
+
     Ok(Prepared {
         configuration,
-        repository,
         listen: (*listen).to_owned(),
         limits,
         host_signing_key,
         authorizer,
         allow_receive,
+        #[cfg(test)]
         unowned_repositories,
         stop_file,
     })
@@ -490,7 +476,6 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
     }
     let prepared = parse(arguments)?;
     let lfs_payloads_required = prepared.configuration.receive_lfs_root().is_some();
-    let has_identity_authority = prepared.configuration.identity_authority().is_some();
     let stop = prepared
         .stop_file
         .as_ref()
@@ -508,21 +493,10 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
             .map_err(|e| e.to_string())?;
         node.bring_into_service(selected.receipt().generation())
             .map_err(|e| e.to_string())?;
-        let has_local_owner = validate_ssh_ownership_posture(
-            &node,
-            prepared.repository,
-            has_identity_authority,
-            prepared.unowned_repositories,
-        )?;
-        let authorizer: Arc<dyn SshCommandAuthorizer> = match prepared.authorizer {
-            SshAuthorizerConfig::Static(auth) if has_local_owner => {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_node(&node, Some(auth)))
-            }
-            SshAuthorizerConfig::Static(auth) => auth,
-            SshAuthorizerConfig::Canonical { fallback } => {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_node(&node, fallback))
-            }
-        };
+        let authorizer = prepared
+            .authorizer
+            .bind(&node)
+            .map_err(|error| format!("SSH ownership assertion refused: {error}"))?;
 
         let listener = TcpListener::bind(&prepared.listen).map_err(|e| e.to_string())?;
         let listen_address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -611,6 +585,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ownership_selection_is_required_before_host_key_io() {
+        let base: Vec<String> = [
+            "serve-ssh",
+            "not-opened",
+            "11111111111111111111111111111111",
+            "22222222222222222222222222222222",
+            "127.0.0.1:0",
+            "--host-key-file",
+            "must-not-be-read",
+            "--canonical-deploy-keys",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(parse(&base).err().unwrap(), identity::REQUIRED);
+        for extra in [
+            vec!["--allow-receive"],
+            vec!["--continuous", "--stop-file", "must-not-be-created"],
+        ] {
+            let mut arguments = base.clone();
+            arguments.extend(extra.into_iter().map(str::to_owned));
+            assert_eq!(parse(&arguments).err().unwrap(), identity::REQUIRED);
+        }
+        for extra in [
+            vec!["--identity-tenant", "11111111111111111111111111111111"],
+            vec!["--identity-object-format", "sha256"],
+            vec!["--unowned-repositories", "--unowned-repositories"],
+            vec!["--unowned-repositories", "--identity-storage-root", "identity"],
+        ] {
+            let mut arguments = base.clone();
+            arguments.extend(extra.into_iter().map(str::to_owned));
+            let error = parse(&arguments).err().unwrap();
+            assert!(!error.contains("host key"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_parse_scopes() {
         assert_eq!(parse_scopes("read").unwrap(), vec![DeployKeyScope::Read]);
         assert_eq!(parse_scopes("write").unwrap(), vec![DeployKeyScope::Write]);
@@ -650,6 +661,7 @@ mod tests {
                 &"44".repeat(16),
                 "--scopes",
                 "read,write",
+                "--unowned-repositories",
             ]
             .into_iter()
             .chain(extra.iter().copied())
@@ -720,6 +732,7 @@ mod tests {
                 &"44".repeat(16),
                 "--scopes",
                 "read,write",
+                "--unowned-repositories",
             ]
             .into_iter()
             .chain(extra.iter().copied())
@@ -1043,7 +1056,7 @@ mod tests {
             parse(&combined)
                 .err()
                 .unwrap()
-                .contains("--unowned-repositories cannot be combined with --identity-*")
+                .contains("cannot be combined with")
         );
 
         // --identity-* WITHOUT any deploy-key credential source still refuses.
@@ -1070,15 +1083,14 @@ mod tests {
                 .contains("must match repository tenant")
         );
 
-        // --identity-* WITH an inline/file deploy key wraps it in CanonicalDeployKeyAuthorizer
-        // so owner ReadOnly/Closing/Deleted lifecycle is enforced even without --canonical-deploy-keys.
+        // --identity-* WITH an inline/file deploy key wraps it in Guarded
+        // (CanonicalDeployKeyAuthorizer::for_explicit_source) so owner
+        // ReadOnly/Closing/Deleted lifecycle is enforced without widening the
+        // explicit key's grant to canonical keys.
         let with_id = parse(&with_inline_key(&id_flags)).unwrap();
         assert!(!with_id.unowned_repositories);
         assert!(with_id.configuration.identity_authority().is_some());
-        assert!(matches!(
-            with_id.authorizer,
-            SshAuthorizerConfig::Canonical { fallback: Some(_) }
-        ));
+        assert!(matches!(with_id.authorizer, SshAuthorizerConfig::Guarded(_)));
     }
 
     #[test]
@@ -1258,7 +1270,7 @@ mod tests {
             argv.extend(cred_args.into_iter().map(str::to_owned));
             let err = run(&argv).unwrap_err();
             assert!(
-                err.contains("refusing to serve SSH deploy keys"),
+                err.contains("SSH ownership configuration is required"),
                 "owned repo without identity flags must refuse at startup: {err}"
             );
         }
@@ -1282,7 +1294,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(
-            standalone_err.contains("refusing to serve SSH deploy keys"),
+            standalone_err.contains("SSH ownership configuration is required"),
             "unexpected: {standalone_err}"
         );
         assert!(

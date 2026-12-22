@@ -1108,6 +1108,11 @@ impl WorkflowCoordinator {
 }
 
 fn validate_graph(graph: &WorkflowGraph) -> Result<(), CoordinatorRefusal> {
+    if graph.has_unbound_dispatch_inputs() {
+        return Err(CoordinatorRefusal::WorkflowRefusal(
+            WorkflowError::UnboundDispatchInputs,
+        ));
+    }
     if graph.jobs.is_empty() || graph.jobs.len() > MAX_JOBS {
         return Err(CoordinatorRefusal::WorkflowRefusal(
             WorkflowError::ExecutionLimit,

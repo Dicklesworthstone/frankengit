@@ -183,6 +183,7 @@ impl OneNode {
                         None::<fn() -> Result<(), TrustedWorkflowFailure>>,
                         false,
                         false,
+                        &std::collections::BTreeMap::new(),
                     )
                     .and_then(|report| {
                         report.persist_report()?;
