@@ -64,12 +64,50 @@ fn nearest_reachable_marker_defines_the_offset_not_input_order_or_a_foreign_hist
             assert!(!ids(&graph, &request).contains(&root.0));
             assert!(!ids(&graph, &request).contains(&unrelated.0));
         }
+        // No supplied marker is reachable from the tip, so nothing is deepened:
+        // the request selects what a fetch without --deepen selects.
         let no_match = relative(tip.0, 1, vec![unrelated.0, unknown], vec![]);
-        assert_eq!(update(&graph, &no_match).shallow, vec![tip.0]);
-        assert_eq!(
-            ids(&graph, &no_match),
-            BTreeSet::from(<[GitOid; 3]>::from(tip))
-        );
+        assert_eq!(update(&graph, &no_match), UNCHANGED);
+        let mut plain = no_match.clone();
+        plain.options = plain.options.with_deepen_relative(false);
+        plain.deepen = None;
+        assert_eq!(ids(&graph, &no_match), ids(&graph, &plain));
+        assert!(ids(&graph, &no_match).contains(&root.0));
+    }
+}
+
+const UNCHANGED: ShallowUpdate = ShallowUpdate {
+    shallow: vec![],
+    unshallow: vec![],
+};
+
+#[test]
+fn relative_deepening_of_a_complete_clone_changes_nothing_and_still_sends_new_commits() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut graph = Graph::new(format);
+        let root = graph.commit(&[]);
+        let first = graph.commit(&[root.0]);
+        let second = graph.commit(&[first.0]);
+        let tip = graph.commit(&[second.0]);
+        let tag = graph.add(ObjectType::Tag, vec![(tip.0, ObjectType::Commit)]);
+        for increment in [1, 3, 1000, 2_147_483_646] {
+            let current = relative(tip.0, increment, vec![], vec![tip.0]);
+            assert_eq!(update(&graph, &current), UNCHANGED);
+            assert!(ids(&graph, &current).is_empty());
+            // Two commits behind: both arrive, and the clone stays complete.
+            let behind = relative(tag, increment, vec![], vec![first.0]);
+            assert_eq!(update(&graph, &behind), UNCHANGED);
+            let selected = ids(&graph, &behind);
+            assert!(selected.contains(&second.0) && selected.contains(&tip.0));
+            assert!(!selected.contains(&first.0) && !selected.contains(&root.0));
+            // Permitted twin: with one reachable boundary the depth does move.
+            let shallow = relative(tip.0, 1, vec![second.0], vec![tip.0]);
+            assert_eq!(update(&graph, &shallow).shallow, vec![first.0]);
+            assert_eq!(update(&graph, &shallow).unshallow, vec![second.0]);
+        }
+        // An absolute depth keeps shortening history, as in Git.
+        let absolute = super::request(tip.0, Some(1), vec![], vec![tip.0]);
+        assert_eq!(update(&graph, &absolute).shallow, vec![tip.0]);
     }
 }
 
@@ -99,7 +137,11 @@ fn relative_depth_does_not_turn_unknown_markers_into_permission_or_overflow_into
     let tip = graph.commit(&[root.0]);
     let unknown = GitOid::from_hex(graph.format, &"e".repeat(40)).unwrap();
     let mut query = relative(tip.0, 1, vec![unknown], vec![]);
-    assert_eq!(update(&graph, &query).shallow, vec![tip.0]);
+    // The unknown marker is dropped, so the answer is the one for no marker.
+    // Nothing in it tells the client whether the object exists here.
+    assert_eq!(update(&graph, &query), UNCHANGED);
+    let unmarked = relative(tip.0, 1, vec![], vec![]);
+    assert_eq!(ids(&graph, &query), ids(&graph, &unmarked));
     query.wants.push(unknown);
     assert!(
         matches!(select(&graph.objects,&query,&PackLimits::default(),&mut || true),Err(NodePackMaterializationRefusal::RequestedWantOutsideClosure(id)) if id==unknown)

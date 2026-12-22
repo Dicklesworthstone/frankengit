@@ -376,6 +376,9 @@ expect_exit FG-000B-ORACLE-024 64 "loopback push refuses refs outside refs/heads
 expect_exit FG-000B-ORACLE-025 64 "loopback fetch refuses an unknown protocol version" \
     "${ORACLE}" fetch-loopback testgit "${RUN_DIRECTORY}" fetch-v3 127.0.0.1:9418 "${PUSH_REPO}" pushsrc v3 \
       'refs/heads/*:refs/remotes/origin/*'
+expect_exit FG-000B-ORACLE-069 64 "loopback fetch refuses a caller-supplied Git option as its tag mode" \
+    "${ORACLE}" fetch-loopback testgit "${RUN_DIRECTORY}" fetch-option 127.0.0.1:9418 "${PUSH_REPO}" pushsrc v1 \
+      'refs/heads/*:refs/remotes/origin/*' --upload-pack=/bin/false
 "${ORACLE}" push-loopback testgit "${RUN_DIRECTORY}" push-permitted 127.0.0.1:9418 "${PUSH_REPO}" pushsrc atomic \
   +refs/heads/topic:refs/heads/topic :refs/tags/old >/dev/null
 PUSH_CAPTURE_EXIT=$?

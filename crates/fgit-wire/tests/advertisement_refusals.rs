@@ -133,6 +133,46 @@ fn unsorted_and_duplicate_advertisements_share_the_named_refusal() {
     );
 }
 
+#[test]
+fn a_peeled_record_must_directly_follow_its_own_tag() {
+    let limits = limits(4, 64);
+    let refs = |names: [&[u8]; 4]| names.map(|name| checked_ref(name, &limits)).to_vec();
+    // Git's order. `^` sorts after `.`, so this is not plain byte order.
+    advertisement(
+        refs([
+            b"refs/tags/v1",
+            b"refs/tags/v1^{}",
+            b"refs/tags/v1.0",
+            b"refs/tags/v1.0^{}",
+        ]),
+        &limits,
+    )
+    .expect("each peel beside its tag is the order Git clients read");
+    // Byte order over the full names: a client would lose the peel of v1.
+    let separated = advertisement(
+        refs([
+            b"refs/tags/v1",
+            b"refs/tags/v1.0",
+            b"refs/tags/v1.0^{}",
+            b"refs/tags/v1^{}",
+        ]),
+        &limits,
+    )
+    .expect_err("a peel that is separated from its tag must be refused");
+    assert_eq!(separated, WireError::UnsortedOrDuplicateAdvertisement);
+    let repeated = advertisement(
+        refs([
+            b"refs/tags/v1",
+            b"refs/tags/v1^{}",
+            b"refs/tags/v1^{}",
+            b"refs/tags/v2",
+        ]),
+        &limits,
+    )
+    .expect_err("a second peel of the same tag must be refused");
+    assert_eq!(repeated, WireError::UnsortedOrDuplicateAdvertisement);
+}
+
 // ---------------------------------------------------------------------------
 // RefNameTooLarge — public-field construction must still be re-validated
 // ---------------------------------------------------------------------------

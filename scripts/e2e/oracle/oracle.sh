@@ -18,7 +18,7 @@
 #   oracle.sh clone-loopback <pin-id> <run-directory> <label> <127.0.0.1:port> <repository-path> <destination>
 #   oracle.sh clone-v1-loopback <same arguments as clone-loopback>
 #   oracle.sh ls-remote-tags-loopback <pin-id> <run-directory> <label> <127.0.0.1:port> <repository-path>
-#   oracle.sh fetch-loopback <pin-id> <run-directory> <label> <127.0.0.1:port> <repository-path> <existing-workdir> <v1|v2> <refspec>
+#   oracle.sh fetch-loopback <pin-id> <run-directory> <label> <127.0.0.1:port> <repository-path> <existing-workdir> <v0|v1|v2> <refspec> [follow-tags]
 #   oracle.sh compare <left-transcript> <right-transcript> <byte_equal|semantically_equal_declared|divergent> [accepted-divergence-id]
 #
 # FGIT_ORACLE_ROOT defaults to ~/.cache/frankengit/git-oracle. It is outside
@@ -723,6 +723,15 @@ oracle_validate_loopback_fetch_protocol() {
     esac
 }
 
+# The only choice a suite has about tags. Anything else would be a caller-owned
+# Git argument.
+oracle_validate_loopback_fetch_tag_mode() {
+    case "$1" in
+        no-tags|follow-tags) ;;
+        *) oracle_die "REFUSED" "loopback fetch tag mode must be follow-tags when given" ;;
+    esac
+}
+
 # A loopback push is the receive-pack counterpart of the loopback fetch, and it
 # is held to the same shape: fixed endpoint, fixed repository path, fixed
 # `git push --porcelain` invocation, and a closed refspec grammar. A refspec
@@ -995,6 +1004,8 @@ oracle_run_loopback_fetch() {
     local work_directory="$5"
     local protocol="$6"
     local refspec="$7"
+    local tag_mode="${8:-no-tags}"
+    local -a tag_options=(--no-tags)
     local run_directory=""
     local install_dir=""
     local sandbox_workdir=""
@@ -1009,6 +1020,9 @@ oracle_run_loopback_fetch() {
     oracle_require_work_directory "$(oracle_validate_run_directory "${supplied_run_directory}")" "${work_directory}"
     oracle_validate_loopback_fetch_protocol "${protocol}"
     oracle_validate_loopback_fetch_refspec "${refspec}"
+    oracle_validate_loopback_fetch_tag_mode "${tag_mode}"
+    # Git's own default: fetch annotated tags that point at history it has.
+    [[ "${tag_mode}" == follow-tags ]] && tag_options=()
     run_directory="$(oracle_validate_run_directory "${supplied_run_directory}")"
     sandbox_workdir="/work/${work_directory}"
     install_dir="$(oracle_install_dir)"
@@ -1044,7 +1058,7 @@ oracle_run_loopback_fetch() {
         --setenv GIT_CONFIG_VALUE_2 "${protocol#v}" \
         --setenv GIT_ASKPASS /bin/false \
         --setenv GIT_TERMINAL_PROMPT 0 \
-        -- /oracle/bin/git fetch --no-tags "${remote_url}" "${refspec}"
+        -- /oracle/bin/git fetch "${tag_options[@]}" "${remote_url}" "${refspec}"
 }
 
 oracle_clone_loopback() {
@@ -1157,6 +1171,7 @@ oracle_fetch_loopback() {
     local work_directory="$6"
     local protocol="$7"
     local refspec="$8"
+    local tag_mode="${9:-no-tags}"
     local run_directory=""
     local transcript_directory=""
     local exit_code=0
@@ -1169,6 +1184,7 @@ oracle_fetch_loopback() {
     oracle_validate_relative_directory "${work_directory}"
     oracle_validate_loopback_fetch_protocol "${protocol}"
     oracle_validate_loopback_fetch_refspec "${refspec}"
+    oracle_validate_loopback_fetch_tag_mode "${tag_mode}"
     run_directory="$(oracle_validate_run_directory "${supplied_run_directory}")"
     oracle_require_work_directory "${run_directory}" "${work_directory}"
     transcript_directory="${run_directory}/transcripts/${label}"
@@ -1177,7 +1193,7 @@ oracle_fetch_loopback() {
 
     set +e
     oracle_run_loopback_fetch "${requested_id}" "${run_directory}" "${endpoint}" "${repository_path}" \
-        "${work_directory}" "${protocol}" "${refspec}" > "${transcript_directory}/stdout.bin" \
+        "${work_directory}" "${protocol}" "${refspec}" "${tag_mode}" > "${transcript_directory}/stdout.bin" \
         2> "${transcript_directory}/stderr.bin"
     exit_code=$?
     set -e
@@ -1195,6 +1211,7 @@ oracle_fetch_loopback() {
         printf 'work_directory=%s\n' "${work_directory}"
         printf 'protocol=%s\n' "${protocol}"
         printf 'refspec=%s\n' "${refspec}"
+        [[ "${tag_mode}" == no-tags ]] || printf 'tag_mode=%s\n' "${tag_mode}"
         printf 'exit_code=%s\n' "${exit_code}"
         printf 'stdout_sha256=%s\n' "$(oracle_sha256 "${transcript_directory}/stdout.bin")"
         printf 'stderr_sha256=%s\n' "$(oracle_sha256 "${transcript_directory}/stderr.bin")"
@@ -1471,7 +1488,7 @@ main() {
             oracle_tag_refs_loopback "$@"
             ;;
         fetch-loopback)
-            [[ "$#" -eq 8 ]] || usage
+            [[ "$#" -eq 8 || "$#" -eq 9 ]] || usage
             oracle_fetch_loopback "$@"
             ;;
         push-loopback)

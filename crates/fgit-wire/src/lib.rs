@@ -1243,6 +1243,9 @@ pub(crate) fn parse_ref_name(text: &[u8], limits: &WireLimits) -> Result<Vec<u8>
         .map_err(|_| WireError::InvalidRefName)
 }
 
+/// Marks the record that carries what an annotated tag finally points at.
+const PEEL_SUFFIX: &[u8] = b"^{}";
+
 /// Validates one ADVERTISED ref name: a strict ref name, optionally carrying
 /// the exact `^{}` peel suffix that upstream v0/v1 advertisements append for
 /// annotated tags and for the empty-repository `capabilities^{}` record.
@@ -1253,7 +1256,6 @@ pub(crate) fn parse_advertised_ref_name(
     text: &[u8],
     limits: &WireLimits,
 ) -> Result<Vec<u8>, WireError> {
-    const PEEL_SUFFIX: &[u8] = b"^{}";
     // The byte cap applies to the name AS ADVERTISED, suffix included, the
     // same way the strict grammar capped a bare name.
     if text.len() > limits.max_ref_name_bytes {
@@ -1333,6 +1335,20 @@ impl AdvertisedRef {
             oid,
             name: parse_advertised_ref_name(name, limits)?,
         })
+    }
+
+    /// The advertisement order: ref names in byte order, each peeled record
+    /// directly after the tag it belongs to.
+    ///
+    /// A v0/v1 client pairs `<tag>^{}` with the record right before it and
+    /// ignores the peel otherwise. Plain byte order over the full names breaks
+    /// that pairing, because `.`, `-`, `/`, digits and capitals sort before
+    /// `^`: `v1^{}` would land behind `v1.0`.
+    #[must_use]
+    pub fn advertisement_key(&self) -> (&[u8], bool) {
+        self.name
+            .strip_suffix(PEEL_SUFFIX)
+            .map_or((self.name.as_slice(), false), |base| (base, true))
     }
 }
 
@@ -1870,7 +1886,7 @@ fn validate_advertised_refs_while(
             limit: limits.max_advertised_refs,
         });
     }
-    let mut previous: Option<&[u8]> = None;
+    let mut previous: Option<(&[u8], bool)> = None;
     for reference in refs {
         checkpoint()?;
         if reference.oid.algorithm() != object_format {
@@ -1880,12 +1896,11 @@ fn validate_advertised_refs_while(
             });
         }
         parse_advertised_ref_name(&reference.name, limits)?;
-        if let Some(previous_name) = previous
-            && previous_name >= reference.name.as_slice()
-        {
+        let key = reference.advertisement_key();
+        if previous.is_some_and(|previous| previous >= key) {
             return Err(WireError::UnsortedOrDuplicateAdvertisement);
         }
-        previous = Some(&reference.name);
+        previous = Some(key);
     }
     Ok(())
 }

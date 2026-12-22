@@ -175,7 +175,9 @@ pub fn legacy_advertised_refs(
             append(AdvertisedRef::new(target, &name, limits)?)?;
         }
     }
-    output.sort_by(|left, right| left.name.cmp(&right.name));
+    // Not by full name: `^` sorts after `.`, `-`, `/` and digits, so `v1^{}`
+    // would move behind `v1.0` and the client would no longer see that v1 peels.
+    output.sort_by(|left, right| left.advertisement_key().cmp(&right.advertisement_key()));
     Ok(output)
 }
 
@@ -185,12 +187,16 @@ pub fn legacy_advertised_refs(
 pub struct LegacyTagRepository<'a, R: UploadPackRepository> {
     source: &'a R,
     refs: Vec<AdvertisedRef>,
+    byte_name_order: bool,
 }
 impl<'a, R: UploadPackRepository> LegacyTagRepository<'a, R> {
     pub(crate) fn new(source: &'a R, limits: &WireLimits) -> Result<Self, WireError> {
+        let refs = legacy_advertised_refs(source, limits)?;
+        let byte_name_order = refs.is_sorted_by(|left, right| left.name <= right.name);
         Ok(Self {
             source,
-            refs: legacy_advertised_refs(source, limits)?,
+            refs,
+            byte_name_order,
         })
     }
 }
@@ -202,8 +208,10 @@ impl<R: UploadPackRepository> UploadPackRepository for LegacyTagRepository<'_, R
         &self.refs
     }
     fn sorted_advertised_refs(&self) -> Option<&[AdvertisedRef]> {
-        // legacy_advertised_refs sorts this complete immutable projection.
-        Some(&self.refs)
+        // The wire order keeps each peeled record beside its tag. That is plain
+        // byte order only when no tag name extends another one before `^`; a
+        // false hint here would make the binary search miss existing refs.
+        self.byte_name_order.then_some(self.refs.as_slice())
     }
     fn contains_want(&self, oid: AnyGitOid) -> bool {
         self.source.contains_want(oid)

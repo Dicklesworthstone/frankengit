@@ -84,7 +84,7 @@ scripts/e2e/oracle/oracle.sh ls-remote-tags-loopback \
   git-2.54.0 <run-directory> <label> 127.0.0.1:<port> /<id>.git
 scripts/e2e/oracle/oracle.sh fetch-loopback \
   git-2.54.0 <run-directory> <label> 127.0.0.1:<port> /<id>.git \
-  <relative-repository> v0|v1|v2 'refs/heads/*:refs/remotes/origin/*'
+  <relative-repository> v0|v1|v2 'refs/heads/*:refs/remotes/origin/*' [follow-tags]
 scripts/e2e/oracle/oracle.sh push-loopback \
   git-2.54.0 <run-directory> <label> 127.0.0.1:<port> /<id>.git \
   <relative-repository> plain|atomic <refspec>...
@@ -94,7 +94,9 @@ Each command accepts no caller-provided Git options. It fixes the remote to the
 numeric loopback `git://` URL, accepts only the `git` transport, clears ambient
 configuration and credentials, and keeps Bubblewrap mount/process isolation.
 `fetch-loopback` sets only `protocol.version` and maps `refs/heads/*` to
-`refs/remotes/origin/*` with matching names. `push-loopback` always runs
+`refs/remotes/origin/*` with matching names. It passes `--no-tags` unless the
+last argument is the word `follow-tags`, which leaves Git's own default in place.
+`push-loopback` always runs
 `git push --porcelain [--atomic]` and takes 1..16 refspecs from a closed
 grammar: `[+]refs/heads/<name>:refs/heads/<name>`, the same for `refs/tags/`,
 or `:refs/heads/<name>` / `:refs/tags/<name>` to delete. It refuses renaming

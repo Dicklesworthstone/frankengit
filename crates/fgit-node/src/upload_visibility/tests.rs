@@ -1401,6 +1401,81 @@ fn legacy_peeled_records_are_bounded_and_do_not_duplicate_existing_records() {
     }
 }
 
+#[test]
+fn every_peeled_record_directly_follows_its_tag_even_when_tag_names_extend_each_other() {
+    const PREFIXED: [&str; 6] = ["v1", "v1-rc1", "v1.0", "v1.0.1", "v2.0", "v2/x"];
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // The twin's names do not extend each other, so byte order was right.
+        for (tags, byte_ordered) in [(&PREFIXED[..], false), (&["a1", "b1"][..], true)] {
+            let tag_id = |name: &str| git_object_id(format, GitObjectKind::Blob, name.as_bytes());
+            let leaf = git_object_id(format, GitObjectKind::Blob, b"leaf");
+            // Exactly the visible entries fit: a hidden tag may neither appear
+            // nor use up a place, although its name sorts between the others.
+            let limits = WireLimits {
+                max_advertised_refs: tags.len() * 2,
+                ..WireLimits::default()
+            };
+            let mut hidden_refs = RefVisibility::new();
+            hidden_refs.push_rule(b"refs/tags/v1.1", &limits).unwrap();
+            hidden_refs.push_rule(b"refs/tags/a1.1", &limits).unwrap();
+            let snapshot = AdmissionSnapshot {
+                refs: tags
+                    .iter()
+                    .chain(&["v1.1", "a1.1"])
+                    .map(|name| {
+                        let full = format!("refs/tags/{name}");
+                        (RefName::try_new(full.as_bytes()).unwrap(), tag_id(name))
+                    })
+                    .collect(),
+                hidden_refs,
+                ..AdmissionSnapshot::default()
+            };
+            let mut repository =
+                AdmissionUploadPackRepository::from_snapshot(&snapshot, format, &limits).unwrap();
+            for name in tags.iter().chain(&["v1.1", "a1.1"]) {
+                repository.tag_peels.insert(tag_id(name), leaf);
+            }
+            let records = tags::legacy_advertised_refs(&repository, &limits).unwrap();
+            let expected: Vec<Vec<u8>> = tags
+                .iter()
+                .flat_map(|name| {
+                    [
+                        format!("refs/tags/{name}"),
+                        format!("refs/tags/{name}^{{}}"),
+                    ]
+                })
+                .map(String::into_bytes)
+                .collect();
+            let names: Vec<_> = records.iter().map(|record| record.name.clone()).collect();
+            assert_eq!(names, expected);
+            assert!(records.chunks(2).all(|pair| pair[1].oid == leaf));
+            let tighter = WireLimits {
+                max_advertised_refs: tags.len() * 2 - 1,
+                ..limits.clone()
+            };
+            assert!(matches!(
+                tags::legacy_advertised_refs(&repository, &tighter),
+                Err(WireError::TooManyAdvertisedRefs { .. })
+            ));
+            // The wire encoder must accept this order, not only this projection.
+            fgit_wire::V1Advertisement::new(
+                records.clone(),
+                fgit_wire::Capabilities::default(),
+                format,
+                &limits,
+            )
+            .unwrap()
+            .encode(&limits)
+            .unwrap();
+            // The ordering hint is given only when it is true: --shallow-exclude
+            // resolves names by binary search over it.
+            let legacy = tags::LegacyTagRepository::new(&repository, &limits).unwrap();
+            assert_eq!(legacy.advertised_refs(), records);
+            assert_eq!(legacy.sorted_advertised_refs().is_some(), byte_ordered);
+        }
+    }
+}
+
 mod partial_clone;
 mod stored_object_ceiling;
 mod unreachable_wants;

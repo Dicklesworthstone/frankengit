@@ -76,12 +76,18 @@ mutation, append forge events, or update the outbox.
 
 ### Relative deepening
 
-The native provider follows the pinned Git 2.54.0 server's generation rule:
-find the nearest reachable supplied client boundary from all wanted tips, then
+The native provider follows Git's generation rule: find the nearest reachable supplied client boundary from all wanted tips, then
 add the requested increment. Tags preserve their target's generation. Multiple
 paths use shortest generations; unrelated or unknown markers cannot choose
-the offset. With no reachable old boundary, the offset is zero. This is not an
-independent N-step expansion from every supplied marker.
+the offset. This is not an independent N-step expansion from every supplied
+marker.
+
+With no reachable old boundary there is nothing to deepen. The request then
+changes no boundary and transfers what an ordinary fetch transfers. This differs
+on purpose from the pinned Git 2.54.0 server, which takes the increment as an
+absolute depth and so cuts a complete clone down to N commits. Git calls that a
+regression and fixed it in 2.55.0 (commit `2431f5e0e5`); Git 2.47.3 did not have
+it. Comparisons of this case therefore use Git 2.55.0 or later as the reference.
 
 The offset search shares the existing graph, cancellation callback and finite
 work ledger with the desired/known closure calculations. It does not reread

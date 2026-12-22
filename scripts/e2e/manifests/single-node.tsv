@@ -242,6 +242,7 @@ suites-treefs-path_security	frankengit-fg026b-treefs-pathsec-37z	single-node	scr
 suites-treefs-shared_host_materialization	frankengit-root-doctrine-x2mv.4.40	single-node	scripts/e2e/suites/treefs/shared_host_materialization.sh	linux	optional	mechanism	pass
 suites-treefs-sparse_workspace_host	frankengit-audit-treefs-host-zb0q	single-node	scripts/e2e/suites/treefs/sparse_workspace_host.sh	linux	optional	mechanism	pass
 suites-treefs-unclaimed_interruption_points	frankengit-release-gate-unsupported-cells-olg41	single-node	scripts/e2e/suites/treefs/unclaimed_interruption_points.sh	linux	optional	mechanism	pass
+suites-wire-fetch_edge_differential	frankengit-deepen-hides-history-kv3ag	single-node	scripts/e2e/suites/wire/fetch_edge_differential.sh	linux	optional	differential	pass
 suites-wire-receivepack_adversarial	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_adversarial.sh	linux	required	differential	pass
 suites-wire-receivepack_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_differential.sh	linux	required	differential	pass
 suites-wire-receivepack_push_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_push_differential.sh	linux	required	differential	pass
