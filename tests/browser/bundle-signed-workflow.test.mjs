@@ -219,9 +219,12 @@ async function interruptRecovery(f, phase, disconnect = false) {
     child.send('probe');
     assert.equal(await reply, 'parked');
     if (disconnect) {
-      const closed = once(child, 'close');
+      // With explicit IPC disconnection, Node can emit exit and stderr EOF
+      // without a ChildProcess close event. Observe both directly.
+      const drained = Promise.all([exit, once(child.stderr, 'end')]);
       child.disconnect();
-      assert.deepEqual(await Promise.race([closed, timeout]), [1, null]);
+      const [ended] = await Promise.race([drained, timeout]);
+      assert.deepEqual(ended, [1, null]);
       assert.equal(stderr, '');
       return ready;
     }
