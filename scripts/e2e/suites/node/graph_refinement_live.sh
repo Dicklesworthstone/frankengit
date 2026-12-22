@@ -3,11 +3,11 @@
 # Context Packets across `fg search`, `fg related`, `fg serve-http`, and `fg mcp`
 # (`frankengit-6f16`, Plan §27 / §47 D10 / DoD 11).
 #
-# Drives ONLY the real prebuilt `fg` binary and pinned sandboxed `git` oracle —
-# zero cargo-test wrappers, zero mocks, isolated loopback only.
+# Drives the prebuilt fg, shipped Node source client and pinned sandboxed
+# Git oracle on isolated loopback. Use the Node version in tests/node-version.
 #
 # Usage:
-#   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/node/graph_refinement_live.sh
+#   FGE_NODE=/abs/path/to/node FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/node/graph_refinement_live.sh
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
@@ -20,6 +20,7 @@ fge_init node-graph-refinement-live
 fge_kind e2e-binary
 fge_context bead frankengit-6f16
 fge_context helper_runtime python3
+NODE="${FGE_NODE:-$(command -v node || true)}"
 fge_context evidence_class e2e_binary_graph_refinement_live
 fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 fge_context non_claim 'Verifies live OneNode::refine_source_initial_local_in hybrid graph+semantic refinement and integer Knapsack-CELF context packets across real fg search (--initial/--context/--progressive), fg related, fg serve-http, and fg mcp in both SHA-1 and SHA-256 locally, including budget=0 fallback, private-repo authorization refusal, and invalid-flag refusal; does not claim external neural model quality or multi-region replication.'
@@ -35,7 +36,8 @@ fi
 fge_assert_cmd REFINE-001 'FG_BIN names a prebuilt executable fg binary' \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 refinement_tools_available() {
-  command -v python3 && test -x "$GIT_ORACLE_BIN"
+  command -v python3 && test -x "$GIT_ORACLE_BIN" && test -x "$NODE" &&
+    "$NODE" "$REPO_ROOT/scripts/verify_js.mjs" runtime
 }
 refinement_integer_sources() {
   python3 -IB - "$@" <<'PY'
@@ -51,7 +53,7 @@ for path in sys.argv[1:]:
             assert not re.search(r"\bf(?:32|64)\b", line), (path, line)
 PY
 }
-fge_assert_cmd REFINE-002 'python3 and pinned git oracle are available' refinement_tools_available
+fge_assert_cmd REFINE-002 'python3, pinned Node and pinned git oracle are available' refinement_tools_available
 fge_assert_cmd REFINE-003 'celf_context.rs and local_semantic.rs forbid unsafe and use zero floats in code' \
   refinement_integer_sources \
     "$REPO_ROOT/crates/fgit-graph/src/refinement/celf_context.rs" \
@@ -68,7 +70,8 @@ NDJSON_LOG="${FGE_ARTIFACT_DIR}/${NDJSON_REL}"
 fge_phase action
 fge_run_timeout 180 graph-refinement-live-driver \
   env PYTHONDONTWRITEBYTECODE=1 python3 -IB - \
-    "$FG_BIN" "$GIT_ORACLE_BIN" "$WORK" "$SUMMARY_JSON" "$NDJSON_LOG" <<'PY' || true
+    "$FG_BIN" "$GIT_ORACLE_BIN" "$WORK" "$SUMMARY_JSON" "$NDJSON_LOG" \
+    "$NODE" "$REPO_ROOT/scripts/fg_source_context.mjs" <<'PY' || true
 import hashlib
 import http.client
 import json
@@ -86,6 +89,7 @@ git_bin = Path(sys.argv[2]).resolve()
 work = Path(sys.argv[3]).resolve()
 summary_path = Path(sys.argv[4]).resolve()
 ndjson_path = Path(sys.argv[5]).resolve()
+context_cli = sys.argv[6:8]
 
 TENANT = "61616161616161616161616161616161"
 OTHER_TENANT = "64646464646464646464646464646464"
@@ -312,6 +316,70 @@ def source_server(store, tenant, repo_hex, incarnation, owner, token, label):
                 proc.communicate()
             raise
         assert proc.returncode == 0, (proc.returncode, server_err)
+
+
+def operator_packet(directory, endpoint, scope, expected, current):
+    # The CLI requires private files. Keep the synthetic read token off argv.
+    root = directory / ("operator-current" if current else "operator-strict")
+    root.mkdir(mode=0o700)
+
+    def private(name, text):
+        path = root / name
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+            out.write(text)
+        return str(path)
+
+    def partial(*args):
+        result = run_cmd([*context_cli, *args], allow_fail=True)
+        assert result.returncode == 3, (result.returncode, result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    query = {
+        "schema": "frankengit-source-context-query-v1", "scope": scope,
+        "reference": "refs/heads/main", "terms": ["catalog"], "selection": "context-celf-v1",
+        "limits": {"context_max_files": 32, "refine_budget_ms": 50, "celf_token_budget": 128},
+    }
+    if current:
+        query["index_source"] = "current-native-v1"
+    token = private("token", HTTP_TOKEN_A)
+    base = root / "base"
+    initial, saved = partial("capture", "--progressive", "--endpoint", endpoint, "--token-file", token,
+                             "--query-file", private("query", json.dumps(query)), "--output", str(base))
+    assert (initial["phase"], saved["phase"]) == ("Initial", "Refined") and not initial["exported"]
+    assert initial["source"] == saved["source"] and not saved["complete"]
+    assert saved.get("index_source") == query.get("index_source")
+    original = {name: (base / name).read_bytes() for name in ("capture.json", "manifest.json", "context.txt")}
+    assert hashlib.sha256(original["manifest.json"]).hexdigest() == saved["manifest_sha256"]
+    assert hashlib.sha256(original["capture.json"]).hexdigest() == saved["capture_sha256"]
+    captured = json.loads(original["capture.json"])
+    assert captured["native_response"]["refinement"]["celf_packet"] == expected
+    pin = ["--bundle", str(base), "--expected-sha256", saved["manifest_sha256"]]
+    reads = []
+    for tokens in (36, 1):
+        inspected, = partial("inspect", *pin, "--preview-tokens", str(tokens))
+        preview = inspected["budget_preview"]
+        positions = sorted((c["preview_position"], c["path_hex"]) for c in preview["candidates"]
+                           if c["preview_position"] is not None)
+        followup = {"terms": query["terms"], "limits": {"celf_token_budget": tokens}}
+        destination = root / f"child-{tokens}"
+        child, = partial("continue", *pin, "--followup-file", private(f"query-{tokens}", json.dumps(followup)),
+                         "--token-file", token, "--output", str(destination))
+        assert child["continued_from"]["manifest_sha256"] == saved["manifest_sha256"]
+        assert child["source"] == saved["source"] and child.get("index_source") == query.get("index_source")
+        material = json.loads((destination / "capture.json").read_bytes())
+        assert material["summary"]["query"]["minimum_lexical"] == saved["lexical_checkpoint"]
+        reply = material["native_response"]
+        packet = reply["refinement"]["celf_packet"]
+        assert packet["token_budget"] == tokens
+        assert list(enumerate(packet["selected_paths_hex"], 1)) == positions
+        for key in ("mode", "fallback_reason", "token_budget", "total_tokens", "achieved_ppm", "upper_bound_ppm"):
+            assert preview[key] == packet[key], key
+        assert [f["path_hex"] for f in reply["files"]] == sorted(packet["selected_paths_hex"])
+        assert reply["source_blobs_read"] == preview["selected_count"] == len(positions)
+        reads.append(reply["source_blobs_read"])
+    assert reads == [2, 0], reads
+    assert all((base / name).read_bytes() == data for name, data in original.items())
+    return reads
 
 
 def tenant_context(server, obj_fmt, tenant, repo_hex):
@@ -568,6 +636,13 @@ for obj_fmt, repo_hex in formats:
         check_reads(last["answer"], packet)
         require_source_error(http_post(port, packet_route, packet_form, auth_b), 401, "unauthorized")
 
+        scope = dict(tenant_id=TENANT, repository_id=repo_hex, repository_incarnation=incarnation,
+                     object_format=obj_fmt)
+        operator_reads = {
+            mode: operator_packet(store.parent, f"http://127.0.0.1:{port}{route}", scope, packet, mode == "current")
+            for mode in ("strict", "current")
+        }
+
         rel_form = urlencode([
             ("object_format", obj_fmt),
             ("ref", "refs/heads/main"),
@@ -744,6 +819,7 @@ for obj_fmt, repo_hex in formats:
         "catalog_items": len(paths),
         "catalog_packet_blob_reads": hydrated["source_blobs_read"],
         "catalog_packet_source_bytes": hydrated["source_bytes_read"],
+        "operator_reads_at_36_and_1_tokens": operator_reads,
     }
     receipts.append({
         "schema": "frankengit.graph_refinement_live_receipt.v1",
@@ -787,7 +863,7 @@ print(json.dumps(summary, indent=2, sort_keys=True))
 PY
 
 fge_assert_exit REFINE-004 0 "$FGE_LAST_EXIT" \
-  'dual-hash (SHA-1 & SHA-256) live CLI, HTTP, and MCP refinement + CELF + fallback + auth refusal checks passed'
+  'dual-hash CLI, HTTP, MCP and operator packet reads agree with refinement, fallback and refusal controls'
 if [ -f "$SUMMARY_JSON" ]; then
   fge_artifact "$SUMMARY_REL" graph_refinement_live_summary
 fi
@@ -809,6 +885,7 @@ for fmt in ("sha1", "sha256"):
     assert row["catalog_mode"] == "knapsack_celf_density", row
     assert 0 < row["catalog_tokens"] <= 128 and 1 < row["catalog_items"] < 32, row
     assert row["catalog_packet_blob_reads"] == row["catalog_items"] and row["catalog_packet_source_bytes"] > 0, row
+    assert row["operator_reads_at_36_and_1_tokens"] == {"strict": [2, 0], "current": [2, 0]}, row
     assert row["cli_hybrid_initial_ok"] is True, row
     assert row["cli_hybrid_context_ok"] is True, row
     assert row["cli_progressive_ok"] is True, row

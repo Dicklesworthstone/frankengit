@@ -209,6 +209,36 @@ sets `path_hex` to `null` and gives `path_sha256` over the original
 path bytes to keep the JSON line bounded. The full paths remain in
 the pinned retrieval hits.
 
+### Requesting the smaller packet
+
+For the `recover` example above, suppose the preview at five tokens
+selects the files you want. Start from the original packet bundle with
+its 128-token allowance. Put only the terms and the tighter limit in
+a new private follow-up file. The command inherits the endpoint, source
+pins, path restrictions and other limits from the checked parent.
+
+```sh
+(
+  set -eC
+  umask 077
+  printf '%s\n' '{"terms":["recover"],"limits":{"celf_token_budget":5}}' \
+    > /srv/context-inputs/smaller.json
+  node scripts/fg_source_context.mjs continue \
+    --bundle /srv/context-exports/investigation-001 \
+    --expected-sha256 "$RETAINED_MANIFEST_SHA256" \
+    --followup-file /srv/context-inputs/smaller.json \
+    --token-file /srv/context-inputs/source.token \
+    --output /srv/context-exports/investigation-002
+)
+```
+
+Read `continued_from.manifest_sha256` in the printed receipt to identify
+the parent. Retain the child's own `manifest_sha256` separately. Exit 3
+with `type: "source_context_export"` means you have a usable partial
+bundle. Adding `--require-complete` instead leaves the destination absent
+on a partial read. The [continuation contract](SOURCE_CONTEXT_CONTINUATION.md)
+explains why a larger offline preview cannot raise the parent limit.
+
 ## See ranked hits while excerpts are loading
 
 Append `--progressive` to the capture command above or to `continue`. This
@@ -478,3 +508,18 @@ FG_NATIVE_BIN=/absolute/path/to/fg node --test \
 The case uses two paths with one shared blob. Only the second fits
 the four-token budget. It checks ordinary and progressive capture and
 compares the selected excerpt with a fresh pinned read.
+
+The [live graph suite](../scripts/e2e/suites/node/graph_refinement_live.sh)
+also exercises the 32-candidate greedy selector. It starts with a
+progressive capture, inspects two budgets offline and requests each
+selection from the same parent. It compares the predicted priority
+order, costs and objective bounds with the native answers, checks the
+actual blob reads and confirms that the three parent files stayed
+byte-identical. It covers both index settings and both object formats.
+Use the [pinned oracle](../scripts/e2e/oracle/) and the Node version
+from `tests/node-version`.
+
+```sh
+FG_BIN=/absolute/path/to/fg FGE_NODE="$(command -v node)" \
+  bash scripts/e2e/suites/node/graph_refinement_live.sh
+```

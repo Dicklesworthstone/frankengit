@@ -2273,6 +2273,30 @@ score changes reported by the node and the files that would enter or
 leave the selection. This runs locally, even when the original budget
 couldn't fit a single file. The original excerpts stay intact.
 
+#### Taking a smaller packet back to the server
+
+Suppose a teammate needs a shorter reading list for the same revision.
+You can try several budgets offline, then spend a single read on the
+one you want. In the [live graph example](scripts/e2e/suites/node/graph_refinement_live.sh),
+the query `catalog` matches 32 files. A 36-token preview picks two.
+At one token the same query still finds all the candidates, and the
+node reads zero source blobs. An empty excerpt list alone cannot tell
+you whether the index found anything.
+
+To reproduce the decision on your own data, keep the manifest hash from
+the original `context-celf-v1` capture. Use `inspect --preview-tokens`
+and sort the candidates with a non-null `preview_position` by that
+position. Then [continue from the pinned bundle](docs/REMOTE_SOURCE_CONTEXT.md#requesting-the-smaller-packet)
+with the original terms and a smaller allowance. This works even if the
+new selection includes a path whose bytes you never downloaded.
+
+The preview uses the scores already in the bundle. The follow-up checks
+read access again, pins the source revision and requires at least the
+previously observed index checkpoints. A newer eligible index can change
+the candidate pool. Use the new bundle's selected paths when deciding
+which excerpts to show. Keep the parent and child receipts together so
+you can trace the decision back to the original query.
+
 #### Why the packet has two path orders
 
 Suppose the search ranks `z` ahead of `a/a` and both fit. The native
