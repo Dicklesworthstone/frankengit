@@ -225,6 +225,9 @@ impl LocalFilesystemFabric {
             return Err(StoreRefusal::ManifestRealityMismatch);
         }
         let manifest_id = self.write_manifest(manifest)?;
+        // Record `compacted-generation-v1` durably BEFORE any compacted `.seg`
+        // file becomes visible (`frankengit-rollback-after-bulk-push-015yy`).
+        self.ensure_storage_feature_recorded(super::KnownStorageFeature::CompactedGenerationV1)?;
         let seg_path = self.compacted_segment_path(manifest_id);
         let _outcome = self.write_immutable_bytes(
             &seg_path,
@@ -339,6 +342,10 @@ impl LocalFilesystemFabric {
         sorted_manifests.dedup();
         let (locations, active_seg_names, total_seg_bytes) =
             self.verify_and_index_manifests(&sorted_manifests)?;
+
+        // Ensure `compacted-generation-v1` is durably recorded BEFORE writing
+        // the generation descriptor or active pointer.
+        self.ensure_storage_feature_recorded(super::KnownStorageFeature::CompactedGenerationV1)?;
 
         let gen_id_hex = hex(request
             .generation_id

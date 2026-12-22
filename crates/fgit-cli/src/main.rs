@@ -1544,8 +1544,9 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::Doctor(report)) => {
+            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
             println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
                 report.authority_head().receipt().generation().get(),
                 report.repository_incarnation_id(),
                 report.object_format().as_str(),
@@ -1553,13 +1554,15 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     .sampled_object()
                     .map_or_else(String::new, |identity| format!(
                         "; verified object sample {identity}"
-                    ),)
+                    )),
+                features_suffix,
             );
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::DoctorWithJointBudget(report)) => {
+            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
             println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
                 report.authority_head().receipt().generation().get(),
                 report.repository_incarnation_id(),
                 report.object_format().as_str(),
@@ -1567,7 +1570,8 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     .sampled_object()
                     .map_or_else(String::new, |identity| format!(
                         "; verified object sample {identity}"
-                    ),)
+                    )),
+                features_suffix,
             );
             let jb = report.joint_budget();
             let total_refused: u64 = fgit_node::ServiceClass::ALL
@@ -1600,8 +1604,9 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::DoctorWithJointBudgetRecovery { report, recovery }) => {
+            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
             println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
                 report.authority_head().receipt().generation().get(),
                 report.repository_incarnation_id(),
                 report.object_format().as_str(),
@@ -1609,7 +1614,8 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     .sampled_object()
                     .map_or_else(String::new, |identity| format!(
                         "; verified object sample {identity}"
-                    ),)
+                    )),
+                features_suffix,
             );
             match &recovery {
                 fgit_node::JointBudgetLedgerRecovery::Healthy { .. } => {
@@ -1973,6 +1979,31 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn format_doctor_storage_features_suffix(storage_root_arg: Option<&String>) -> String {
+    let Some(root) = storage_root_arg else {
+        return String::new();
+    };
+    let Ok(summary) =
+        fgit_object_fabric::local::inspect_storage_features_read_only(std::path::Path::new(root))
+    else {
+        return String::new();
+    };
+    let features = if summary.features.is_empty() {
+        "none".to_owned()
+    } else {
+        summary
+            .features
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "; storage_features={features}; oldest_supported_release={}",
+        summary.oldest_release
+    )
 }
 
 #[cfg(test)]

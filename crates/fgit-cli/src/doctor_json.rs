@@ -239,10 +239,50 @@ fn cold_index_skipped_paths_finding(storage_root: &Path) -> Option<RepoDoctorFin
     })
 }
 
+fn storage_features_finding(
+    root: &Path,
+) -> Option<(
+    fgit_object_fabric::local::StorageFeaturesSummary,
+    RepoDoctorFinding,
+)> {
+    let summary = fgit_object_fabric::local::inspect_storage_features_read_only(root).ok()?;
+    let list = if summary.features.is_empty() {
+        "none".to_owned()
+    } else {
+        summary
+            .features
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let finding = RepoDoctorFinding {
+        code: "FG_DOCTOR_STORAGE_FEATURES",
+        domain: "storage_features",
+        severity: "info",
+        claim_class: "CLAIM-006",
+        observed_basis: format!(
+            "storage_features={list}; oldest_supported_release={}; record_present={}",
+            summary.oldest_release, summary.record_present
+        ),
+        auto_repaired: false,
+        remediation: if summary.features.is_empty() {
+            "Store uses baseline loose storage only; rolling back to older compatible releases works in place."
+        } else {
+            "Store uses post-baseline storage features; rolling back to a release older than oldest_supported_release requires restoring a pre-upgrade backup."
+        },
+        non_claim: REPO_DOCTOR_NON_CLAIM,
+        passed: true,
+    };
+    Some((summary, finding))
+}
+
 fn render_repo_doctor_outcome_json_with_root(
     outcome: &CliOutcome,
     storage_root: Option<&Path>,
 ) -> (u8, String) {
+    let storage_features_info = storage_root.and_then(storage_features_finding);
+    let storage_summary = storage_features_info.as_ref().map(|(s, _)| s);
     match outcome {
         CliOutcome::Doctor(report) => {
             let repo_finding = healthy_repo_finding(report);
@@ -296,6 +336,10 @@ fn render_repo_doctor_outcome_json_with_root(
                 top_basis = format!("{top_basis}; {}", cold_finding.observed_basis);
                 findings.push(cold_finding);
             }
+            if let Some((_, feat_finding)) = &storage_features_info {
+                top_basis = format!("{top_basis}; {}", feat_finding.observed_basis);
+                findings.push(feat_finding.clone());
+            }
             let json = render_envelope(&EnvelopeParams {
                 overall_status: "ok",
                 code: repo_finding.code,
@@ -304,6 +348,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 auto_repaired: false,
                 remediation: repo_finding.remediation,
                 report: Some(report),
+                storage_features: storage_summary,
                 include_joint_budget: false,
                 recovery_status: None,
                 degradation,
@@ -363,7 +408,10 @@ fn render_repo_doctor_outcome_json_with_root(
                 "{}; {}",
                 repo_finding.observed_basis, jb_finding.observed_basis
             );
-            let findings = [repo_finding, jb_finding];
+            let mut findings = vec![repo_finding, jb_finding];
+            if let Some((_, feat_finding)) = &storage_features_info {
+                findings.push(feat_finding.clone());
+            }
             let json = render_envelope(&EnvelopeParams {
                 overall_status: overall,
                 code: top_code,
@@ -372,6 +420,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 auto_repaired: false,
                 remediation: top_rem,
                 report: Some(report),
+                storage_features: storage_summary,
                 include_joint_budget: true,
                 recovery_status: None,
                 degradation: None,
@@ -422,7 +471,10 @@ fn render_repo_doctor_outcome_json_with_root(
                 "{}; {}",
                 repo_finding.observed_basis, rec_finding.observed_basis
             );
-            let findings = [repo_finding, rec_finding];
+            let mut findings = vec![repo_finding, rec_finding];
+            if let Some((_, feat_finding)) = &storage_features_info {
+                findings.push(feat_finding.clone());
+            }
             let json = render_envelope(&EnvelopeParams {
                 overall_status: "ok",
                 code: findings[1].code,
@@ -431,6 +483,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 auto_repaired,
                 remediation: findings[1].remediation,
                 report: Some(report),
+                storage_features: storage_summary,
                 include_joint_budget: true,
                 recovery_status: Some(recovery_status),
                 degradation: None,
@@ -463,6 +516,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 auto_repaired: false,
                 remediation: finding.remediation,
                 report: None,
+                storage_features: None,
                 include_joint_budget: false,
                 recovery_status: None,
                 degradation: None,
@@ -498,6 +552,7 @@ pub fn render_repo_doctor_refusal_json(refusal: &CliRefusal) -> String {
         auto_repaired: false,
         remediation: finding.remediation,
         report: None,
+        storage_features: None,
         include_joint_budget: false,
         recovery_status: None,
         degradation,
@@ -575,7 +630,7 @@ fn healthy_repo_finding(report: &DoctorReport) -> RepoDoctorFinding {
     }
 }
 
-const fn refusal_exit_code(refusal: &CliRefusal) -> u8 {
+fn refusal_exit_code(refusal: &CliRefusal) -> u8 {
     match refusal {
         CliRefusal::Usage
         | CliRefusal::Tenant(_)
@@ -583,6 +638,15 @@ const fn refusal_exit_code(refusal: &CliRefusal) -> u8 {
         | CliRefusal::RepositoryIncarnation(_)
         | CliRefusal::Principal(_)
         | CliRefusal::Object(_) => 2,
+        CliRefusal::Node(fgit_node::NodeRefusal::Fabric(fabric))
+            if matches!(
+                fabric.as_ref(),
+                fgit_object_fabric::fabric::StoreRefusal::UnsupportedStorageFeature { .. }
+                    | fgit_object_fabric::fabric::StoreRefusal::StorageFeaturesCorrupt { .. }
+            ) =>
+        {
+            2
+        }
         _ => 1,
     }
 }
@@ -633,7 +697,21 @@ fn classify_refusal(
         ),
         _ => {
             let lower = message.to_ascii_lowercase();
-            if lower.contains("incarnation") {
+            if lower.contains("unsupported storage feature") {
+                (
+                    "FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE",
+                    "storage_features",
+                    "critical",
+                    "Upgrade to at least the release named in the refusal, or restore a pre-upgrade backup taken before the storage feature became active.",
+                )
+            } else if lower.contains("storage-features record is corrupt") {
+                (
+                    "FG_DOCTOR_STORAGE_FEATURES_CORRUPT",
+                    "storage_features",
+                    "critical",
+                    "Do not mutate the damaged storage-features.v1 record in place; restore the repository from a verified backup.",
+                )
+            } else if lower.contains("incarnation") {
                 (
                     "FG_DOCTOR_INCARNATION_MISMATCH",
                     "repository_incarnation",
@@ -756,6 +834,7 @@ struct EnvelopeParams<'a> {
     auto_repaired: bool,
     remediation: &'a str,
     report: Option<&'a DoctorReport>,
+    storage_features: Option<&'a fgit_object_fabric::local::StorageFeaturesSummary>,
     include_joint_budget: bool,
     recovery_status: Option<&'a str>,
     degradation: Option<DegradationDecisionReceipt>,
@@ -868,6 +947,30 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
         }
         None => {
             out.push_str(",\"degradation\":null,\"degradation_mode\":null");
+        }
+    }
+    match params.storage_features {
+        Some(summary) => {
+            out.push_str(",\"storage_features\":[");
+            for (idx, entry) in summary.features.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"name\":{},\"oldest_release\":{}}}",
+                    json_quote(&entry.name),
+                    json_quote(&entry.oldest_release)
+                );
+            }
+            let _ = write!(
+                out,
+                "],\"oldest_supported_release\":{}",
+                json_quote(&summary.oldest_release)
+            );
+        }
+        None => {
+            out.push_str(",\"storage_features\":null,\"oldest_supported_release\":null");
         }
     }
     out.push_str(",\"findings\":[");

@@ -3,9 +3,70 @@
 This document defines the normative upgrade, rollback, and mixed-version recovery
 contract for the single-node, single-tenant FrankenGit release profile
 (`frankengit-root-doctrine-x2mv.4.62`, DoD item 14; exit test
-`frankengit-epic-zy8q.14` / `CG2c`).
+`frankengit-epic-zy8q.14` / `CG2c`; storage-feature rollback guard
+`frankengit-rollback-after-bulk-push-015yy`).
 
-## 1. Upgrade Classes for Canonical Format Changes
+## 1. Plain-Language Operator Rollback Guide
+
+**Always take a verified backup before upgrading `fg`.** Do not treat a binary
+swap as a guaranteed in-place downgrade once the new binary has written to the
+store.
+
+### Which operations allow an in-place downgrade vs. require a backup restore
+
+Each repository tracks post-baseline on-disk file formats in an authenticated
+record (`<storage_root>/storage-features.v1`) written strictly **before** the
+first file of that format becomes visible. Run `fg doctor <storage-root> <tenant> <repo>`
+at any time to inspect the active `storage_features` and the
+`oldest_supported_release` that can open the store directly.
+
+- **In-place rollback still works** when `fg doctor` reports
+  `storage_features=none` (only baseline loose objects and compatible canonical
+  bodies were written since the upgrade, such as small pushes under 64 objects).
+- **Rolling back to an older release requires restoring your pre-upgrade backup**
+  after ANY of the following operations runs on the upgraded binary:
+  1. **A push of 64 or more objects** (`SEGMENT_BATCH_MIN_OBJECTS`), which
+     activates `batch-segments-v1` (`segments/<ns>/<digest>.seg`).
+  2. **A `fg import` of 64 or more objects**, which also activates
+     `batch-segments-v1`.
+  3. **`fg compact --apply`**, which activates `compacted-generation-v1`
+     (`compacted/<ns>/`).
+  4. **Attaching a cross-repository deduplication pool** (`fg dedup`), which
+     activates `dedup-pool-v1` (`dedup_pool_binding.fgdp`).
+
+Any release containing the `storage-features.v1` check (`>= 0.1.0-rc1`) refuses
+to open a store naming an unknown storage feature — for both reads and writes —
+with exit `2`, the feature name, and the oldest release that understands it,
+without modifying a single byte in the store. Pre-check builds (such as
+`8f85a91ae`, `4254b6f8c`, and `fc7715ffc`) predate this record and **must not**
+be pointed at a store that has written `batch-segments-v1`,
+`compacted-generation-v1`, or `dedup-pool-v1` files: restore the pre-upgrade
+backup instead.
+
+### What happens to work done since the upgrade
+
+Rolling back by restoring a pre-upgrade backup returns the repository to the
+exact canonical state captured when that backup was taken. **Commits, refs,
+issues, pull requests, and reviews published after the backup are NOT present in
+the restored store.** Before switching back to the older binary, stop writers,
+preserve the newer storage root aside (do not overwrite it in place), and export
+any post-upgrade commits you need (for example via `git bundle create` or
+`git push` to a mirror) so you can replay them after restoring.
+
+### Restoring cleanly (exclude `index/`)
+
+When restoring a storage copy for rollback:
+1. Stop the running `fg` service so no process is writing to the store.
+2. Move the newer storage root aside rather than deleting it until the rollback
+   is verified.
+3. Restore the pre-upgrade backup into place, **leaving out any copied `index/`
+   directory** (its ownership marker is bound to the lock file's device and
+   inode, so a copied `index/` is refused on startup; `fg` rebuilds derived
+   indexes cleanly from canonical storage).
+4. Start the older `fg` binary and verify with `fg doctor`, `fg fsck`, and a
+   test `git clone`.
+
+## 2. Upgrade Classes for Canonical Bodies and Storage Features
 
 Every canonical body in FrankenGit is framed with the `FGC1` envelope
 ([`crates/fgit-codec/src/wire.rs`](../crates/fgit-codec/src/wire.rs)) carrying an
@@ -18,25 +79,31 @@ explicit `(schema_family, schema_major, schema_minor)` triple:
   `DecodedBody::unknown_suffix` when read through preserving decoders, or fails
   closed on strict exact-minor decoders when silent omission would weaken a
   security guard (e.g., hidden-ref visibility rules).
+- **Post-baseline storage file kinds** in `crates/fgit-object-fabric/src/` MUST
+  be declared in [`scripts/upgrade_schema_policy.json`](../scripts/upgrade_schema_policy.json)
+  (`storage_features`) with their upgrade class and oldest supported release,
+  and MUST be recorded in `<storage_root>/storage-features.v1` strictly before
+  their first file becomes visible.
 
-Any commit that changes a production `CanonicalBody`'s `SCHEMA_MAJOR` MUST
+Any commit that changes a production `CanonicalBody`'s `SCHEMA_MAJOR` OR adds a
+new on-disk storage file kind under `crates/fgit-object-fabric/src/` MUST
 declare its upgrade class in
-[`scripts/upgrade_schema_policy.json`](../scripts/upgrade_schema_policy.json)
-(`major_transitions`):
+[`scripts/upgrade_schema_policy.json`](../scripts/upgrade_schema_policy.json):
 
 | Upgrade Class | Normative Behavior Across `(old_fg, new_fg)` |
 | --- | --- |
 | `compatible` | `new_fg` opens `old_fg` storage in place; rolling back to `old_fg` reads both pre-upgrade and post-upgrade state in place without misreading, passing `fg fsck`, `fg doctor`, and stock `git clone`. |
-| `migrate-forward` | `new_fg` opens `old_fg` storage and may write forward-migrated canonical bodies; `old_fg` refuses newer bodies with a typed error (exit `2`) without misreading, and downgrade uses an explicit backup restore. |
-| `refuse-older` | `new_fg` introduces a breaking schema major; `old_fg` MUST refuse newer bodies with a typed error (exit `2`) naming the unsupported format/schema version and never misread. |
+| `migrate-forward` | `new_fg` opens `old_fg` storage and may write forward-migrated canonical bodies or storage files; `old_fg` refuses newer bodies/features with a typed error (exit `2`) without misreading, and downgrade requires restoring a pre-upgrade backup. |
+| `refuse-older` | `new_fg` introduces a breaking schema major or post-baseline storage feature; `old_fg` MUST refuse newer bodies/features with a typed error (exit `2`) naming the unsupported format/feature and oldest supported release, and never misread. |
 
 If any production canonical body family's `SCHEMA_MAJOR` changes between
-`sha_old` and `sha_new` without an explicit declaration in
+`sha_old` and `sha_new`, OR any production source file under
+`crates/fgit-object-fabric/src/` can write a storage file kind absent from
 [`scripts/upgrade_schema_policy.json`](../scripts/upgrade_schema_policy.json),
-`./scripts/verify.sh upgrade` fails closed (`undeclared_schema_major_change`,
-exit `2`).
+`./scripts/verify.sh upgrade` fails closed (`undeclared_schema_major_change` or
+`undeclared_storage_feature_file_kind`, exit `2`).
 
-## 2. Canonical Verification Entrypoint (`LANE-013`)
+## 3. Canonical Verification Entrypoint (`LANE-013`)
 
 Run the repository-owned two-binary upgrade campaign via:
 
@@ -60,14 +127,16 @@ Optional overrides for release verification (`EXIT TEST CG2c` /
   exports an isolated `git archive <old_sha>` tree outside the checkout — it
   never creates a `git worktree` or side branch.
 
-## 3. Campaign Stages (SHA-1 and SHA-256)
+## 4. Campaign Stages (SHA-1 and SHA-256)
 
 For both `sha1` and `sha256` repositories, `./scripts/verify.sh upgrade` runs:
 
-1. **Schema-family major-version audit:** extracts all production
+1. **Schema-family & storage-feature policy audit:** extracts all production
    `CanonicalBody` families at both `sha_old` and `sha_new`, records every
-   `SCHEMA_MAJOR` change with its declared upgrade class, and fails closed on
-   any undeclared major change.
+   `SCHEMA_MAJOR` change with its declared upgrade class, scans
+   `crates/fgit-object-fabric/src/` for every on-disk storage file kind and
+   `KnownStorageFeature`, and fails closed on any undeclared major change or
+   undeclared storage file kind (naming the source file).
 2. **Stage 1 (`old_create`):** populates a real repository with `old_fg`
    (`fg init`, `fg import`, `fg issue open` + `comment`, `fg protection set`,
    real `fg workflow run` -> `recover` -> `publish`, `fg backup export`,
@@ -75,18 +144,29 @@ For both `sha1` and `sha256` repositories, `./scripts/verify.sh upgrade` runs:
 3. **Stage 2 (`upgrade_in_place`):** stops `old_fg` and opens the exact same
    storage root with `new_fg`; verifies `fg fsck`, `fg doctor`, issue &
    protection visibility, byte-identical baseline `fg bundle export`, live
-   `fg serve-http --allow-receive` + stock `git clone` + stock `git push`, and a
-   post-upgrade `fg issue open`.
-4. **Stage 3 (`rollback_to_old`):** stops `new_fg` and re-opens the upgraded
-   storage with `old_fg` under the declared rollback rule (`compatible`
+   `fg serve-http --allow-receive` + stock `git clone` + stock `git push` (small
+   push staying below 64 objects), and a post-upgrade `fg issue open`.
+4. **Stage 3 (`rollback_to_old`):** stops `new_fg` and re-opens the small-push
+   upgraded storage with `old_fg` under the declared rollback rule (`compatible`
    forward-compatible read + `fg fsck` + `fg doctor` + stock `git clone`, or
    typed exit-2 refusal for `migrate-forward` / `refuse-older`).
-5. **Stage 4 (`planted_future_major`):** mutates ONLY `schema_major` of the
+5. **Stage 3b (`storage_feature_drills`):** forks three isolated post-upgrade
+   copies of the upgraded store and exercises each declared storage-feature
+   trigger independently on `new_fg`:
+   - a push of at least 64 objects (`batch-segments-v1`);
+   - a `fg import` of at least 64 objects (`batch-segments-v1`);
+   - `fg compact --apply` (`compacted-generation-v1`).
+   Verifies `storage-features.v1` and `fg doctor` report the active feature and
+   oldest release, verifies `new_fg` reads every object cleanly, and enforces
+   the declared rollback class against `old_fg` (typed exit-2 refusal with zero
+   store mutation for builds carrying the storage-feature check, or explicit
+   backup-required policy verification for pre-check historical builds).
+6. **Stage 4 (`planted_future_major`):** mutates ONLY `schema_major` of the
    `authority-head` `FGC1` frame in `authority.fsqlite` (`fgit_head_slot` and
    matching `fgit_version_issuance`) to unknown future major `99`; verifies BOTH
    `old_fg` and `new_fg` refuse `fg fsck` and `fg doctor` with exit `2` and a
    typed schema/major error, while an unmodified permitted twin passes on both.
-6. **Stage 5 (`mixed_version_restore`):** restores `old_fg`'s backup archive
+7. **Stage 5 (`mixed_version_restore`):** restores `old_fg`'s backup archive
    into a fresh storage root (`--destination-instance 2`) using `new_fg backup
    restore` and verifies `new_fg doctor`, `new_fg fsck`, preserved issues and
    branch protection, and byte-identical `fg bundle export`.
@@ -97,16 +177,20 @@ Every run writes:
   `step`, `elapsed_ms`, `outcome`, and `refusal_cause`.
 - Machine-readable receipt (`upgrade_receipt.json`, schema
   `frankengit.upgrade_campaign.v1`) carrying both SHAs, both binary SHA-256
-  digests, `old_sha_selection`, and the full schema-family audit.
+  digests, `old_sha_selection`, the schema-family audit, and the storage-feature
+  audit and drill results.
 
-## 4. Explicit Non-Claims
+## 5. Explicit Non-Claims
 
 - This contract and `LANE-013` cover **single-node, single-tenant** upgrades,
   rollback, and mixed-version recovery only.
+- Converting batch segments or compacted generations back into loose single-file
+  objects is out of scope; rolling back after those features activate uses a
+  pre-upgrade backup restore.
 - Hosted multi-node rolling upgrades (`frankengit-fg036b-distributed-faults-3ab`)
   and multi-region mixed-version operation are explicitly excluded.
 
-## 5. Licence
+## 6. Licence
 
 FrankenGit is licensed under `LicenseRef-MIT-OpenAI-Anthropic-Rider` (the MIT
 licence plus the OpenAI/Anthropic rider; **not** OSI-approved open source — see

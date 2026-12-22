@@ -38,6 +38,17 @@ pub use compacted::{
     compacted_segment_limits,
 };
 
+#[path = "local_features.rs"]
+mod features;
+pub use features::{
+    BASELINE_OLDEST_RELEASE, KnownStorageFeature, MAX_FEATURE_NAME_BYTES, MAX_RELEASE_NAME_BYTES,
+    MAX_STORAGE_FEATURES, MAX_STORAGE_FEATURES_RECORD_BYTES, STORAGE_FEATURES_FILENAME,
+    STORAGE_FEATURES_LOCK_FILENAME, STORAGE_FEATURES_MAGIC, STORAGE_FEATURES_VERSION,
+    StorageFeatureEntry, StorageFeatureRecord, StorageFeaturesSummary,
+    detect_on_disk_storage_features, inspect_storage_features_read_only,
+    record_storage_features_atomic, storage_features_path, validate_storage_features_read_only,
+};
+
 #[path = "local_segments.rs"]
 mod segments;
 pub use segments::{
@@ -341,6 +352,7 @@ pub struct LocalFilesystemFabric {
     staging_leases: Arc<staging::StageLeases>,
     compacted_cache: Arc<std::sync::RwLock<compacted::CompactedIndexCache>>,
     segments_cache: Arc<std::sync::RwLock<segments::BatchSegmentsCache>>,
+    recorded_features: Arc<std::sync::RwLock<BTreeSet<KnownStorageFeature>>>,
 }
 
 impl LocalFilesystemFabric {
@@ -358,6 +370,15 @@ impl LocalFilesystemFabric {
                 maximum: 0,
             });
         }
+        // Validate any authenticated storage-features record BEFORE creating
+        // directories or mutating any byte in `config.root`
+        // (`frankengit-rollback-after-bulk-push-015yy`).
+        let persisted_features = features::validate_storage_features_read_only(&config.root)?;
+        let mut initial_features = persisted_features
+            .as_ref()
+            .map(|(_, known)| known.clone())
+            .unwrap_or_default();
+
         let fabric = Self {
             root: config.root,
             namespace: config.namespace,
@@ -370,6 +391,7 @@ impl LocalFilesystemFabric {
             staging_leases: Arc::default(),
             compacted_cache: Arc::new(Self::new_compacted_cache()),
             segments_cache: Arc::new(Self::new_batch_segments_cache()),
+            recorded_features: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         };
         for directory in [
             fabric.root.clone(),
@@ -381,19 +403,51 @@ impl LocalFilesystemFabric {
         ] {
             fabric.create_directory(&directory)?;
         }
+        // Legacy stores created before `storage-features.v1` existed: detect
+        // any post-baseline storage features already present on disk once and
+        // record them atomically (`frankengit-rollback-after-bulk-push-015yy`).
+        if persisted_features.is_none() {
+            let detected = features::detect_on_disk_storage_features(&fabric.root)?;
+            if !detected.is_empty() {
+                let list: Vec<KnownStorageFeature> = detected.iter().copied().collect();
+                let (_, recorded) = features::record_storage_features_atomic(&fabric.root, &list)?;
+                initial_features = recorded;
+            }
+        }
+        if let Ok(mut guard) = fabric.recorded_features.write() {
+            *guard = initial_features;
+        }
         // Fail closed on open if a published compaction generation pointer or
         // high-water mark exists and is corrupt or rolled back (INV-012).
         fabric.ensure_compacted_index_fresh()?;
         Ok(fabric)
     }
 
+    /// Ensures `feature` is durably recorded in `<root>/storage-features.v1`
+    /// strictly before any file belonging to that feature becomes visible.
+    pub(super) fn ensure_storage_feature_recorded(
+        &self,
+        feature: KnownStorageFeature,
+    ) -> Result<(), StoreRefusal> {
+        if let Ok(guard) = self.recorded_features.read()
+            && guard.contains(&feature)
+        {
+            return Ok(());
+        }
+        let (_, recorded) = features::record_storage_features_atomic(&self.root, &[feature])?;
+        if let Ok(mut guard) = self.recorded_features.write() {
+            *guard = recorded;
+        }
+        Ok(())
+    }
+
     /// Opens an existing namespace-scoped local fabric strictly read-only.
     ///
     /// Unlike [`Self::open`], this never creates or modifies any directory or
     /// file inside `config.root`, making it safe for read-only inspection tools
-    /// and unwritable storage trees while still enforcing anti-rollback checks
-    /// (`INV-012`) and verified object readback across loose, batch-segment,
-    /// and compacted storage tiers.
+    /// and unwritable storage trees while still enforcing storage-feature
+    /// compatibility, anti-rollback checks (`INV-012`), and verified object
+    /// readback across loose, batch-segment, and compacted storage tiers.
     pub fn open_read_only(config: LocalFilesystemConfig) -> Result<Self, StoreRefusal> {
         if config.namespace.is_empty() {
             return Err(StoreRefusal::EmptyNamespace);
@@ -415,6 +469,10 @@ impl LocalFilesystemFabric {
                 kind: std::io::ErrorKind::NotADirectory,
             });
         }
+        let persisted_features = features::validate_storage_features_read_only(&config.root)?;
+        let initial_features = persisted_features
+            .map(|(_, known)| known)
+            .unwrap_or_default();
         let fabric = Self {
             root: config.root,
             namespace: config.namespace,
@@ -427,6 +485,7 @@ impl LocalFilesystemFabric {
             staging_leases: Arc::default(),
             compacted_cache: Arc::new(Self::new_compacted_cache()),
             segments_cache: Arc::new(Self::new_batch_segments_cache()),
+            recorded_features: Arc::new(std::sync::RwLock::new(initial_features)),
         };
         fabric.ensure_compacted_index_fresh()?;
         Ok(fabric)

@@ -107,6 +107,17 @@ pub enum StoreRefusal {
         observed_sequence: u64,
         high_water_sequence: u64,
     },
+    /// Repository's authenticated `storage-features.v1` record requires a
+    /// storage feature that this binary does not implement.
+    UnsupportedStorageFeature {
+        feature: String,
+        oldest_release: String,
+    },
+    /// Repository's authenticated `storage-features.v1` record failed
+    /// structural, bounds, ordering, uniqueness, or SHA-256 verification.
+    StorageFeaturesCorrupt {
+        detail: String,
+    },
     InvalidStreamingBudget,
     StreamingBudgetExceeded {
         offered: u64,
@@ -225,6 +236,17 @@ impl fmt::Display for StoreRefusal {
             } => write!(
                 formatter,
                 "compaction anti-rollback refused generation sequence {observed_sequence} below high-water {high_water_sequence}"
+            ),
+            Self::UnsupportedStorageFeature {
+                feature,
+                oldest_release,
+            } => write!(
+                formatter,
+                "unsupported storage feature '{feature}': this repository requires FrankenGit >= {oldest_release}; roll back by restoring a pre-upgrade backup rather than opening this store with an older release"
+            ),
+            Self::StorageFeaturesCorrupt { detail } => write!(
+                formatter,
+                "authenticated storage-features record is corrupt or unreadable: {detail}"
             ),
             Self::InvalidStreamingBudget => formatter
                 .write_str("verified stream budget must have positive byte and chunk bounds"),

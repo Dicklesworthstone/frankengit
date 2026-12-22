@@ -293,6 +293,49 @@ class VerifyUpgradeUnitTests(unittest.TestCase):
         diff = vu.diff_canonical_families(old_fams, new_fams, policy)
         self.assertIn(diff["effective_upgrade_class"], vu.VALID_UPGRADE_CLASSES)
 
+    def test_storage_feature_audit_passes_on_live_workspace_and_fails_on_planted_undeclared_file_kind(self) -> None:
+        repo_root = SCRIPTS_DIR.parent
+        policy = json.loads((repo_root / "scripts" / "upgrade_schema_policy.json").read_text(encoding="utf-8"))
+        discovered = vu.extract_storage_file_kinds_from_workspace(repo_root)
+        self.assertIn("segments", discovered["paths"])
+        self.assertIn("compacted", discovered["paths"])
+        self.assertIn("dedup_pool_binding.fgdp", discovered["paths"])
+        self.assertIn("batch-segments-v1", discovered["known_features"])
+        self.assertIn("compacted-generation-v1", discovered["known_features"])
+        self.assertIn("dedup-pool-v1", discovered["known_features"])
+
+        audit = vu.audit_storage_features_policy(discovered, policy)
+        self.assertEqual(audit["status"], "pass")
+
+        # Planted negative (AC 5): an undeclared file kind in a new storage module MUST fail
+        # closed AND name the exact offending source file.
+        planted_sources = {
+            "crates/fgit-object-fabric/src/local_planted_tier.rs": """
+                fn tier_dir(&self) -> PathBuf {
+                    self.root.join("planted-pack-v99")
+                }
+            """,
+        }
+        planted_discovered = vu.extract_storage_file_kinds_from_sources(planted_sources)
+        with self.assertRaises(vu.UpgradeCampaignError) as ctx:
+            vu.audit_storage_features_policy(planted_discovered, policy)
+        self.assertEqual(ctx.exception.cause, "undeclared_storage_feature_file_kind")
+        self.assertIn("planted-pack-v99", ctx.exception.message)
+        self.assertIn("crates/fgit-object-fabric/src/local_planted_tier.rs", ctx.exception.message)
+
+        # Permitted twin: declaring `planted-pack-v99` in policy passes cleanly.
+        twin_policy = json.loads(json.dumps(policy))
+        twin_policy["storage_features"].append(
+            {
+                "feature": "planted-pack-v99",
+                "upgrade_class": "refuse-older",
+                "oldest_release": "9.9.0",
+                "paths": ["planted-pack-v99"],
+            }
+        )
+        twin_audit = vu.audit_storage_features_policy(planted_discovered, twin_policy)
+        self.assertEqual(twin_audit["status"], "pass")
+
 
 if __name__ == "__main__":
     unittest.main()

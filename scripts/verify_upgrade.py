@@ -865,6 +865,228 @@ def diff_canonical_families(
 
 
 # ---------------------------------------------------------------------------
+# On-disk storage file-kind & storage-feature policy audit
+# (`frankengit-rollback-after-bulk-push-015yy`)
+# ---------------------------------------------------------------------------
+
+_ROOT_JOIN_LIT_RE = re.compile(
+    r"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*\"([^\"]+)\"\s*\)"
+)
+_ROOT_JOIN_CONST_RE = re.compile(
+    r"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*([A-Z][A-Z0-9_]*)\s*\)"
+)
+_ROOT_JOIN_LOOP_RE = re.compile(
+    r"\bfor\s+(\w+)\s+in\s+\[([^\]]+)\]\s*\{([^}]*)\}", re.DOTALL
+)
+_STR_CONST_DEF_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*\"([^\"]+)\"\s*;"
+)
+_KNOWN_FEATURE_ARM_RE = re.compile(r"Self::[A-Za-z0-9_]+\s*=>\s*\"([a-z][a-z0-9-]*)\"")
+
+
+def _strip_rust_comments(src: str) -> str:
+    """Remove Rust line and block comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] in ("/", "*"):
+            nxt = _advance_rust_non_code(src, i)
+            out.append(" ")
+            i = nxt if nxt is not None else i + 1
+            continue
+        if ch in ('"', "'", "r", "b", "c"):
+            nxt = _advance_rust_non_code(src, i)
+            if nxt is not None:
+                out.append(src[i:nxt])
+                i = nxt
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_storage_file_kinds_from_sources(files: dict[str, str]) -> dict[str, Any]:
+    """Extract every on-disk file/directory kind joined onto a repository
+    storage root in production `fgit-object-fabric` Rust sources, plus every
+    `KnownStorageFeature` identifier in `local_features.rs`."""
+    cleaned: dict[str, str] = {}
+    all_str_consts: dict[str, str] = {}
+    local_str_consts: dict[str, dict[str, str]] = {}
+
+    for path, raw in sorted(files.items()):
+        if not path.startswith("crates/fgit-object-fabric/src/"):
+            continue
+        if _is_test_rust_path(path):
+            continue
+        src = _strip_rust_comments(_strip_cfg_test_items(raw))
+        cleaned[path] = src
+        consts: dict[str, str] = {}
+        for m in _STR_CONST_DEF_RE.finditer(src):
+            consts[m.group(1)] = m.group(2)
+            all_str_consts[m.group(1)] = m.group(2)
+        local_str_consts[path] = consts
+
+    paths_map: dict[str, set[str]] = {}
+    known_features: dict[str, str] = {}
+
+    def record_path(kind: str, rel_path: str) -> None:
+        paths_map.setdefault(kind, set()).add(rel_path)
+
+    for path, src in cleaned.items():
+        consts = local_str_consts[path]
+        for m in _ROOT_JOIN_LIT_RE.finditer(src):
+            record_path(m.group(1), path)
+        for m in _ROOT_JOIN_CONST_RE.finditer(src):
+            const_name = m.group(1)
+            resolved = consts.get(const_name) or all_str_consts.get(const_name)
+            if resolved is not None:
+                record_path(resolved, path)
+        for m in _ROOT_JOIN_LOOP_RE.finditer(src):
+            var_name, items_raw, body = m.group(1), m.group(2), m.group(3)
+            if re.search(rf"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*{re.escape(var_name)}\s*\)", body):
+                for lit in re.findall(r"\"([^\"]+)\"", items_raw):
+                    record_path(lit, path)
+        if path.endswith("/local_features.rs"):
+            fn_m = re.search(r"pub\s+const\s+fn\s+as_str\s*\(\s*self\s*\)[^{]*\{", src)
+            if fn_m:
+                end_idx = _find_matching_delim(src, fn_m.end() - 1, "{", "}")
+                fn_body = src[fn_m.end() : end_idx]
+                for arm in _KNOWN_FEATURE_ARM_RE.finditer(fn_body):
+                    known_features[arm.group(1)] = path
+
+    return {
+        "paths": {k: sorted(v) for k, v in sorted(paths_map.items())},
+        "known_features": dict(sorted(known_features.items())),
+    }
+
+
+def extract_storage_file_kinds_at_sha(repo_root: Path, sha: str) -> dict[str, Any]:
+    tree_proc = run_cmd(
+        ["git", "ls-tree", "-r", "--name-only", sha, "crates/fgit-object-fabric/src/"],
+        cwd=repo_root,
+    )
+    wanted = [
+        p
+        for p in tree_proc.stdout.splitlines()
+        if p.endswith(".rs") and not _is_test_rust_path(p)
+    ]
+    cat_input = "".join(f"{sha}:{p}\n" for p in wanted).encode("utf-8")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=str(repo_root),
+        input=cat_input,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise UpgradeCampaignError(
+            "git_cat_file_failed",
+            f"git cat-file --batch failed for {sha}: {proc.stderr.decode(errors='replace')}",
+        )
+    data = proc.stdout
+    pos = 0
+    files: dict[str, str] = {}
+    for rel_path in wanted:
+        nl = data.index(b"\n", pos)
+        header = data[pos:nl].decode("utf-8")
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) < 3 or parts[1] == "missing":
+            continue
+        size = int(parts[2])
+        content = data[pos : pos + size]
+        pos += size + 1
+        files[rel_path] = content.decode("utf-8", errors="replace")
+    return extract_storage_file_kinds_from_sources(files)
+
+
+def extract_storage_file_kinds_from_workspace(repo_root: Path) -> dict[str, Any]:
+    src_root = repo_root / "crates" / "fgit-object-fabric" / "src"
+    files: dict[str, str] = {}
+    for rs_path in sorted(src_root.rglob("*.rs")):
+        rel = rs_path.relative_to(repo_root).as_posix()
+        if _is_test_rust_path(rel):
+            continue
+        files[rel] = rs_path.read_text(encoding="utf-8", errors="replace")
+    return extract_storage_file_kinds_from_sources(files)
+
+
+def audit_storage_features_policy(
+    discovered: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail closed if production storage source can write a file kind or
+    storage feature not declared in `scripts/upgrade_schema_policy.json`,
+    naming the exact offending source file(s)."""
+    baseline_paths = {str(p) for p in policy.get("baseline_storage_paths", [])}
+    meta_paths = {str(p) for p in policy.get("storage_feature_metadata_paths", [])}
+    declared_features: dict[str, dict[str, Any]] = {}
+    feature_paths: dict[str, str] = {}
+
+    for row in policy.get("storage_features", []):
+        feat = str(row.get("feature", "")).strip()
+        uclass = row.get("upgrade_class")
+        oldest = str(row.get("oldest_release", "")).strip()
+        paths = [str(p) for p in row.get("paths", [])]
+        if not feat or uclass not in VALID_UPGRADE_CLASSES or not oldest or not paths:
+            raise UpgradeCampaignError(
+                "invalid_storage_feature_policy",
+                f"invalid storage_features entry in scripts/upgrade_schema_policy.json: {row!r}",
+            )
+        declared_features[feat] = {
+            "feature": feat,
+            "upgrade_class": uclass,
+            "oldest_release": oldest,
+            "paths": paths,
+        }
+        for p in paths:
+            feature_paths[p] = feat
+
+    allowed_paths = baseline_paths | meta_paths | set(feature_paths)
+    undeclared_paths: list[dict[str, Any]] = []
+    for path_kind, sources in sorted(discovered.get("paths", {}).items()):
+        if path_kind not in allowed_paths:
+            undeclared_paths.append({"path_kind": path_kind, "sources": sources})
+
+    if undeclared_paths:
+        details = "; ".join(
+            f"file kind {item['path_kind']!r} in {', '.join(item['sources'])}"
+            for item in undeclared_paths
+        )
+        raise UpgradeCampaignError(
+            "undeclared_storage_feature_file_kind",
+            f"undeclared storage file kind(s) found in source: {details}. "
+            f"Declare each file kind in scripts/upgrade_schema_policy.json "
+            f"(storage_features or baseline_storage_paths) with its upgrade_class.",
+        )
+
+    undeclared_features: list[dict[str, str]] = []
+    for feat_name, src_file in sorted(discovered.get("known_features", {}).items()):
+        if feat_name not in declared_features:
+            undeclared_features.append({"feature": feat_name, "source": src_file})
+
+    if undeclared_features:
+        details = "; ".join(
+            f"feature {item['feature']!r} in {item['source']}" for item in undeclared_features
+        )
+        raise UpgradeCampaignError(
+            "undeclared_storage_feature_file_kind",
+            f"undeclared KnownStorageFeature(s) in source: {details}. "
+            f"Declare each feature in scripts/upgrade_schema_policy.json (storage_features).",
+        )
+
+    return {
+        "discovered_path_count": len(discovered.get("paths", {})),
+        "discovered_paths": discovered.get("paths", {}),
+        "discovered_known_features": discovered.get("known_features", {}),
+        "declared_features": declared_features,
+        "status": "pass",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Isolated source build without git worktree (AGENTS.md Standing Policy)
 # ---------------------------------------------------------------------------
 
@@ -1187,12 +1409,162 @@ def serve_and_exercise_git(
                 proc.wait(timeout=10)
 
 
+def _snapshot_tree_digests(root: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_dir():
+            digests[rel] = "dir"
+        elif p.is_file():
+            digests[rel] = sha256_file(p)
+    return digests
+
+
+def _binary_supports_storage_feature_check(bin_path: Path, scratch: Path, algorithm: str) -> bool:
+    """Probe whether `bin_path` contains the `storage-features.v1` open check
+    by checking whether `fg doctor` prints `storage_features=` on a clean
+    throwaway store."""
+    probe_dir = scratch / f"probe-{algorithm}"
+    if probe_dir.exists():
+        shutil.rmtree(probe_dir)
+    run_cmd([str(bin_path), "init", str(probe_dir), TENANT, REPOSITORY, algorithm])
+    doc = run_cmd([str(bin_path), "doctor", str(probe_dir), TENANT, REPOSITORY], check=False)
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    return doc.returncode == 0 and "storage_features=" in (doc.stdout + doc.stderr)
+
+
+def push_bulk_over_http(
+    fg_bin: Path,
+    node_dir: Path,
+    work_dir: Path,
+    *,
+    branch_name: str,
+    file_count: int = 80,
+) -> str:
+    """Push ONE commit containing `file_count` distinct blobs (>= 64 objects,
+    triggering `batch-segments-v1`) over live `fg serve-http --allow-receive`."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    token = "cd" * 32
+    tok_path = work_dir / "bulk_token.txt"
+    tok_path.write_text(f"{token}\n", encoding="utf-8")
+    os.chmod(tok_path, 0o600)
+    stop_file = work_dir / "serve.stop"
+    out_path = work_dir / "serve.out"
+    err_path = work_dir / "serve.err"
+    cmd = [
+        str(fg_bin),
+        "serve-http",
+        str(node_dir),
+        TENANT,
+        REPOSITORY,
+        "127.0.0.1:0",
+        "--trusted-local",
+        "--token-file",
+        str(tok_path),
+        "--principal",
+        OWNER,
+        "--allow-receive",
+        "--continuous",
+        "--stop-file",
+        str(stop_file),
+        "--max-in-flight",
+        "2",
+    ]
+    with out_path.open("w", encoding="utf-8") as out_f, err_path.open("w", encoding="utf-8") as err_f:
+        proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, text=True)
+        try:
+            deadline = time.monotonic() + 30.0
+            ready: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                for ln in out_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        rec = json.loads(ln)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("type") == "smart_http_listening":
+                        ready = rec
+                        break
+                if ready is not None:
+                    break
+                if proc.poll() is not None:
+                    raise UpgradeCampaignError(
+                        "serve_http_early_exit",
+                        f"fg serve-http exited early ({proc.returncode}): {err_path.read_text(encoding='utf-8')[-2000:]}",
+                    )
+                time.sleep(0.05)
+            if ready is None:
+                raise UpgradeCampaignError("serve_http_timeout", "fg serve-http did not become ready within 30s")
+            url = ready["url"]
+            clone_dir = work_dir / "bulk-clone"
+            run_cmd(["git", "-c", f"http.extraHeader=Authorization: Bearer {token}", "clone", url, str(clone_dir)])
+            run_cmd(["git", "config", "user.name", "Bulk Push"], cwd=clone_dir)
+            run_cmd(["git", "config", "user.email", "bulk@example.invalid"], cwd=clone_dir)
+            run_cmd(["git", "checkout", "-b", branch_name], cwd=clone_dir)
+            bulk_subdir = clone_dir / "bulk_payload"
+            bulk_subdir.mkdir(exist_ok=True)
+            for idx in range(file_count):
+                (bulk_subdir / f"item_{idx:03d}.txt").write_text(
+                    f"bulk-push-object-{idx:03d}-payload\n", encoding="utf-8"
+                )
+            env = {
+                "GIT_AUTHOR_DATE": "1700003000 +0000",
+                "GIT_COMMITTER_DATE": "1700003000 +0000",
+            }
+            run_cmd(["git", "add", "bulk_payload"], cwd=clone_dir, env=env)
+            run_cmd(["git", "commit", "-m", f"Bulk push with {file_count} files ({file_count + 2} objects)"], cwd=clone_dir, env=env)
+            pushed_oid = run_cmd(["git", "rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            run_cmd(
+                [
+                    "git",
+                    "-c",
+                    f"http.extraHeader=Authorization: Bearer {token}",
+                    "push",
+                    "origin",
+                    f"HEAD:refs/heads/{branch_name}",
+                ],
+                cwd=clone_dir,
+            )
+            stop_file.write_text("stop\n", encoding="utf-8")
+            proc.wait(timeout=30)
+            if proc.returncode != 0:
+                raise UpgradeCampaignError(
+                    "bulk_push_serve_drain_failed",
+                    f"fg serve-http exited {proc.returncode}: {err_path.read_text(encoding='utf-8')[-2000:]}",
+                )
+            return pushed_oid
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def build_bulk_bare_repo(work_dir: Path, bare_dir: Path, algorithm: str, file_count: int = 80) -> str:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    run_cmd(["git", "init", f"--object-format={algorithm}", "-b", "bulk-import", str(work_dir)])
+    run_cmd(["git", "config", "user.name", "Bulk Import"], cwd=work_dir)
+    run_cmd(["git", "config", "user.email", "bulk-import@example.invalid"], cwd=work_dir)
+    for idx in range(file_count):
+        (work_dir / f"import_{idx:03d}.txt").write_text(
+            f"bulk-import-object-{idx:03d}-payload\n", encoding="utf-8"
+        )
+    env = {
+        "GIT_AUTHOR_DATE": "1700004000 +0000",
+        "GIT_COMMITTER_DATE": "1700004000 +0000",
+    }
+    run_cmd(["git", "add", "."], cwd=work_dir, env=env)
+    run_cmd(["git", "commit", "-m", f"Bulk import with {file_count} files"], cwd=work_dir, env=env)
+    oid = run_cmd(["git", "rev-parse", "HEAD"], cwd=work_dir).stdout.strip()
+    run_cmd(["git", "clone", "--bare", str(work_dir), str(bare_dir)])
+    return oid
+
+
 def run_format_campaign(
     *,
     algorithm: str,
     old_bin: Path,
     new_bin: Path,
     effective_upgrade_class: str,
+    storage_feature_audit: dict[str, Any],
     scratch_root: Path,
     logger: StepLogger,
 ) -> dict[str, Any]:
@@ -1454,6 +1826,147 @@ def run_format_campaign(
 
     rollback_info = timed("rollback_to_old", "rollback_verification", rollback_check)
 
+    # ---- Stage 3b: Storage-feature drills (bulk push >=64 objects, bulk import >=64 objects, compact --apply) ----
+    def run_storage_feature_drills() -> dict[str, Any]:
+        declared_feats = storage_feature_audit.get("declared_features", {})
+        old_has_feature_check = _binary_supports_storage_feature_check(
+            old_bin, root / "feature-probe", algorithm
+        )
+
+        def verify_feature_copy(
+            copy_dir: Path,
+            expected_feature: str,
+            drill_name: str,
+        ) -> dict[str, Any]:
+            if not (copy_dir / "storage-features.v1").is_file():
+                raise UpgradeCampaignError(
+                    "missing_storage_features_record",
+                    f"{drill_name}: expected {copy_dir / 'storage-features.v1'} after activating {expected_feature}",
+                )
+            new_doc = run_cmd([str(new_bin), "doctor", str(copy_dir), TENANT, REPOSITORY])
+            if expected_feature not in new_doc.stdout:
+                raise UpgradeCampaignError(
+                    "doctor_missing_storage_feature",
+                    f"{drill_name}: new fg doctor did not list {expected_feature!r}: {new_doc.stdout}",
+                )
+            if "oldest_supported_release=" not in new_doc.stdout:
+                raise UpgradeCampaignError(
+                    "doctor_missing_oldest_release",
+                    f"{drill_name}: new fg doctor did not report oldest_supported_release: {new_doc.stdout}",
+                )
+            run_cmd([
+                str(new_bin), "fsck", str(copy_dir), TENANT, REPOSITORY,
+                "--trusted-local", "--object-format", algorithm,
+            ])
+
+            policy_row = declared_feats.get(expected_feature)
+            if policy_row is None:
+                raise UpgradeCampaignError(
+                    "undeclared_storage_feature_file_kind",
+                    f"{drill_name}: feature {expected_feature!r} absent from upgrade_schema_policy.json",
+                )
+            declared_class = policy_row["upgrade_class"]
+            if declared_class == "compatible":
+                run_cmd([
+                    str(old_bin), "fsck", str(copy_dir), TENANT, REPOSITORY,
+                    "--trusted-local", "--object-format", algorithm,
+                ])
+                return {
+                    "feature": expected_feature,
+                    "declared_class": declared_class,
+                    "old_binary_checked": True,
+                    "rollback_mode": "compatible_in_place",
+                }
+            if old_has_feature_check:
+                before = _snapshot_tree_digests(copy_dir)
+                old_doc = run_cmd([str(old_bin), "doctor", str(copy_dir), TENANT, REPOSITORY], check=False)
+                old_fsck = run_cmd([
+                    str(old_bin), "fsck", str(copy_dir), TENANT, REPOSITORY,
+                    "--trusted-local", "--object-format", algorithm,
+                ], check=False)
+                after = _snapshot_tree_digests(copy_dir)
+                if before != after:
+                    raise UpgradeCampaignError(
+                        "rollback_refusal_mutated_store",
+                        f"{drill_name}: old binary mutated store during refusal",
+                    )
+                if old_doc.returncode != 2 or old_fsck.returncode != 2:
+                    # Both old and new binaries might BOTH know this feature if old >= 0.1.0-rc1.
+                    if old_doc.returncode == 0 and old_fsck.returncode == 0:
+                        return {
+                            "feature": expected_feature,
+                            "declared_class": declared_class,
+                            "old_binary_checked": True,
+                            "rollback_mode": "both_binaries_know_feature",
+                        }
+                    raise UpgradeCampaignError(
+                        "feature_rollback_unexpected_exit",
+                        f"{drill_name}: old binary returned doctor={old_doc.returncode}, fsck={old_fsck.returncode}",
+                    )
+                combined = old_doc.stderr + "\n" + old_fsck.stderr
+                if expected_feature not in combined:
+                    raise UpgradeCampaignError(
+                        "feature_rollback_missing_name",
+                        f"{drill_name}: old binary exit-2 refusal omitted {expected_feature!r}: {combined[:400]}",
+                    )
+                return {
+                    "feature": expected_feature,
+                    "declared_class": declared_class,
+                    "old_binary_checked": True,
+                    "rollback_mode": "typed_exit2_refusal_zero_mutation",
+                }
+            # Historical pre-check baseline (e.g., Dec 8 8f85a91ae): policy explicitly
+            # declares `refuse-older` / backup-required for rollback.
+            return {
+                "feature": expected_feature,
+                "declared_class": declared_class,
+                "old_binary_checked": False,
+                "rollback_mode": "backup_required_for_pre_check_binary",
+            }
+
+        # Drill 1: bulk push >= 64 objects on isolated copy
+        push_copy = root / "node-drill-bulk-push"
+        shutil.copytree(node, push_copy)
+        bulk_push_oid = push_bulk_over_http(
+            new_bin, push_copy, root / "drill-bulk-push-http", branch_name="bulk64", file_count=80
+        )
+        push_res = verify_feature_copy(push_copy, "batch-segments-v1", "bulk_push_64_objects")
+        push_res["pushed_oid"] = bulk_push_oid
+
+        # Drill 2: bulk fg import >= 64 objects on isolated copy
+        import_copy = root / "node-drill-bulk-import"
+        shutil.copytree(node, import_copy)
+        bulk_bare = root / "bulk-import.git"
+        bulk_import_oid = build_bulk_bare_repo(root / "bulk-import-work", bulk_bare, algorithm, file_count=80)
+        run_cmd([
+            str(new_bin), "import", str(import_copy), TENANT, REPOSITORY, OWNER,
+            "upgrade-bulk-import-64", str(bulk_bare),
+        ])
+        import_res = verify_feature_copy(import_copy, "batch-segments-v1", "bulk_import_64_objects")
+        import_res["imported_oid"] = bulk_import_oid
+
+        # Drill 3: fg compact --apply on isolated copy
+        compact_copy = root / "node-drill-compact"
+        shutil.copytree(node, compact_copy)
+        run_cmd([
+            str(new_bin), "compact", str(compact_copy), TENANT, REPOSITORY,
+            "--trusted-local", "--object-format", algorithm, "--apply",
+        ])
+        compact_res = verify_feature_copy(compact_copy, "compacted-generation-v1", "compact_apply")
+
+        return {
+            "old_binary_has_feature_check": old_has_feature_check,
+            "bulk_push_64_objects": push_res,
+            "bulk_import_64_objects": import_res,
+            "compact_apply": compact_res,
+        }
+
+    storage_drills_info = timed(
+        "storage_feature_drills",
+        "bulk_push_bulk_import_and_compact_feature_drills",
+        run_storage_feature_drills,
+    )
+
     # ---- Stage 4: Planted future-major body refused by BOTH binaries (+ permitted twin) ----
     def planted_future_major_check() -> dict[str, Any]:
         twin_ok = root / "node-twin-permitted"
@@ -1552,6 +2065,7 @@ def run_format_campaign(
         "baseline_bundle_sha256": old_digests["baseline_bundle_sha256"],
         "post_upgrade_pushed_oid": pushed_oid,
         "rollback": rollback_info,
+        "storage_feature_drills": storage_drills_info,
         "planted_future_major": future_major_info,
         "mixed_version_restore": restore_info,
         "status": "pass",
@@ -1621,6 +2135,22 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
 
+        # 1b. Storage-feature file-kind audit against upgrade_schema_policy.json
+        t_feat = time.monotonic()
+        discovered_storage = extract_storage_file_kinds_at_sha(repo_root, sha_new)
+        storage_audit = audit_storage_features_policy(discovered_storage, policy)
+        logger.record(
+            repo="workspace",
+            stage="storage_feature_audit",
+            step="storage_file_kind_policy_audit",
+            elapsed_ms=int((time.monotonic() - t_feat) * 1000),
+            outcome="pass",
+            detail=(
+                f"discovered_paths={storage_audit['discovered_path_count']} "
+                f"declared_features={len(storage_audit['declared_features'])}"
+            ),
+        )
+
         # 2. Resolve or build BOTH distinct `fg` binaries
         scratch_parent = Path(tempfile.mkdtemp(prefix="fg-upgrade-campaign-"))
         try:
@@ -1663,6 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
                     old_bin=old_bin,
                     new_bin=new_bin,
                     effective_upgrade_class=schema_diff["effective_upgrade_class"],
+                    storage_feature_audit=storage_audit,
                     scratch_root=scratch_parent / "repos",
                     logger=logger,
                 )
@@ -1679,6 +2210,7 @@ def main(argv: list[str] | None = None) -> int:
                 "new_binary_path": str(new_bin),
                 "new_binary_sha256": new_bin_sha,
                 "schema_audit": schema_diff,
+                "storage_feature_audit": storage_audit,
                 "formats": formats_out,
                 "steps_ndjson": str(ndjson_path),
                 "non_claims": [

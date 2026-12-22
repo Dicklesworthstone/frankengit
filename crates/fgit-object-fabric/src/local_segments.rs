@@ -654,6 +654,11 @@ impl LocalFilesystemFabric {
         segment_checkpoint(live)?;
         self.crash_if(LocalCrashPoint::AfterStageSync)?;
 
+        // Record `batch-segments-v1` durably BEFORE creating `segments/` or
+        // linking the first `.seg` file (`frankengit-rollback-after-bulk-push-015yy`).
+        self.ensure_storage_feature_recorded(super::KnownStorageFeature::BatchSegmentsV1)?;
+        self.crash_if(LocalCrashPoint::BeforeImmutablePublish)?;
+
         let seg_dir = self.batch_segments_dir();
         self.create_directory_for_batch(&seg_dir)?;
         if !self.managed_directory_exists(&seg_dir, StorageOperation::PublishImmutableBody)? {

@@ -431,6 +431,12 @@ fn export_with_deadline(
 ) -> Result<String, String> {
     deadline.checkpoint()?;
     regular(input)?;
+    if let Some(parent) = input.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fgit_object_fabric::local::validate_storage_features_read_only(parent)
+            .map_err(|e| e.to_string())?;
+    }
     require_absent(destination)?;
     let (bytes, bodies, issuance, generation, instance) = with_store_with_deadline(
         input,

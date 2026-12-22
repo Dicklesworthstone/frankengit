@@ -302,6 +302,11 @@ fn export(
     if !metadata.is_dir() {
         return Err("source root must be an existing directory, not a symlink".into());
     }
+    // Fail closed on unknown/corrupt storage features BEFORE opening
+    // `authority.fsqlite` so nothing in the source store is mutated
+    // (`frankengit-rollback-after-bulk-push-015yy`).
+    fgit_object_fabric::local::validate_storage_features_read_only(&options.root)
+        .map_err(|e| e.to_string())?;
     let database = options.root.join("authority.fsqlite");
     regular(&database)?;
     deadline.check()?;

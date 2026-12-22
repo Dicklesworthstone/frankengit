@@ -288,6 +288,13 @@ impl DedupPoolBinding {
     /// Atomically persists this binding inside `storage_root`.
     pub fn write_atomic(&self, storage_root: &Path) -> Result<(), DedupPoolRefusal> {
         let encoded = self.encode()?;
+        // Durably record `dedup-pool-v1` BEFORE making `dedup_pool_binding.fgdp`
+        // visible (`frankengit-rollback-after-bulk-push-015yy`).
+        crate::local::record_storage_features_atomic(
+            storage_root,
+            &[crate::local::KnownStorageFeature::DedupPoolV1],
+        )
+        .map_err(map_store_meta_err)?;
         let path = Self::binding_path(storage_root);
         let stage_dir = storage_root.join("staging");
         create_dir_synced(&stage_dir)?;
