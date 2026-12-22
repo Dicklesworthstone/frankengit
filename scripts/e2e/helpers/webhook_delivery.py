@@ -123,6 +123,97 @@ class Campaign:
         _, stdout = self.run_status(label, args, (expected,))
         return stdout
 
+    def exercise_filtered_resume(self, fmt):
+        """An unmatched subscription must not strand a partially delivered plan."""
+        label = f"{fmt}-filtered-resume"
+        storage = self.root / label
+        scope = [storage, TENANT, REPOSITORY, "--trusted-local"]
+        fmt_args = ["--object-format", fmt]
+        self.run(label + "-init", ["init", storage, TENANT, REPOSITORY, fmt])
+
+        def read(action, *selection):
+            return json.loads(self.run(f"{label}-{action}", [
+                "webhook", action, *scope, *selection, *fmt_args]))
+
+        with contextlib.ExitStack() as owned:
+            receivers = {i: owned.enter_context(contextlib.closing(Receiver())) for i in (7, 8, 9)}
+
+            def subscribe(i, family):
+                self.run(f"{label}-register-{i}", [
+                    "webhook", "register", *scope, "--id", i, "--url", receivers[i].url,
+                    "--filter", family, "--secret", SECRET.hex(), "--permissive-for-tests"])
+
+            def counts():
+                return [len(receiver.records) for receiver in receivers.values()]
+
+            subscribe(7, "issue")
+            subscribe(8, "discussion")
+            subscribe(9, "all")
+            self.run(label + "-publish", [
+                "issue", "open", *scope[:3], "1", "--trusted-local", "--principal", PRINCIPAL,
+                "--idempotency-key", label, "--expected-version", "0",
+                "--title", "Filtered subscriptions", "--body", "Private fixture text", *fmt_args])
+            entry, = read("outbox")["entries"]
+            selection = ["--delivery-id", entry["delivery_id"], "--destination", entry["destination"]]
+            inspected = read("inspect", *selection)
+
+            def sweep(step, expected, ids=(9, 8, 7), principal=PRINCIPAL):
+                cmd = ["webhook", "dispatch", "fanout", *scope, "--at-least-once",
+                       "--canonical-principal", principal, "--max-total-deliveries", "1",
+                       "--permissive-for-tests", *fmt_args]
+                for i in ids:
+                    cmd += ["--route", f"{i}:{entry['destination']}"]
+                raw = self.run(f"{label}-{step}", cmd, expected)
+                return [json.loads(line) for line in raw.splitlines()]
+
+            row, summary = sweep("pause", 1)
+            assert not row["active_retired"] and summary["pending_routes"] == 1
+            assert summary["attempts"] == summary["accepted_routes"] == 1
+            assert counts() == [1, 0, 0]
+            original_body = receivers[7].check(0, SECRET, inspected, 1)
+            partial = read("outbox")
+            assert len(partial["entries"]) == 1
+
+            def refuse(step, **options):
+                assert not sweep(step, 2, **options)
+                assert "canonical dispatch plan mismatch" in self.last_stderr
+                assert counts() == [1, 0, 0] and read("outbox") == partial
+
+            refuse("omitted", ids=(7, 8))
+            refuse("owner", principal="4" * 32)
+            subscribe(9, "discussion")
+            refuse("narrowed")
+            subscribe(7, "discussion")
+            refuse("empty")
+            subscribe(7, "issue")
+            subscribe(9, "all")
+            subscribe(8, "issue")
+            refuse("widened")
+            subscribe(8, "discussion")
+
+            row, summary = sweep("resume", 0)
+            assert row["active_retired"] and row["canonical_settled"]
+            assert summary["attempts"] == 1 and summary["accepted_routes"] == 2
+            assert summary["filtered_routes"] == 1 and summary["pending_routes"] == 0
+            assert counts() == [1, 0, 1]
+            assert receivers[9].check(0, SECRET, inspected, 1) == original_body
+            retired = read("outbox")
+            assert not retired["entries"]
+            receipt = read("receipt", *selection)
+            assert receipt["retired"] and receipt["disposition"] == "acknowledged"
+            final, = sweep("reopen", 0)
+            assert final["attempts"] == 0 and read("outbox") == retired
+            assert counts() == [1, 0, 1]
+            with (self.root / "compaction.ndjson").open("a", encoding="utf-8") as evidence:
+                for i, receiver in receivers.items():
+                    evidence.write(json.dumps({
+                        "schema": "frankengit.e2e.v1", "kind": "webhook_fanout",
+                        "format": fmt, "scenario": label, "fixture_sequence": 1, "webhook": i,
+                        "attempts_observed": len(receiver.records), "retired": receipt["retired"],
+                        "state": "accepted" if receiver.records else "filtered",
+                    }) + "\n")
+        self.facts[f"{fmt}_canonical_filtered_resume"] = True
+
     def exercise_projection_only(self, fmt):
         """Keep the unregistered control independent of the delivery-loss fixtures."""
         label = f"{fmt}-projection-only"
@@ -699,6 +790,7 @@ def main():
     campaign, complete = Campaign(args.fg, args.work), False
     try:
         for fmt in ("sha1", "sha256"):
+            campaign.exercise_filtered_resume(fmt)
             campaign.exercise(fmt)
             for count in (1, 3):
                 campaign.exercise_compaction(fmt, count)

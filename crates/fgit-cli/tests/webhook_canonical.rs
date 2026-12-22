@@ -591,6 +591,110 @@ fn killed_dispatch_and_manual_replay_recover_the_marker_without_another_http_sen
 }
 
 #[test]
+fn interrupted_filtered_fanout_recovers_only_the_selected_routes_without_resending() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let accepted = Receiver::new(vec![Some(204)]);
+        let excluded = Receiver::new(vec![]);
+        let interrupted = Receiver::new(vec![None]);
+        let fixture = Fixture::new(format, &accepted.url);
+        let store = WebhookStore::open(fixture.root.join("node/webhooks")).unwrap();
+        let original = store.get(WebhookId(7)).unwrap();
+        for (id, url, family) in [
+            (8, &excluded.url, "discussion"),
+            (9, &interrupted.url, "issue"),
+        ] {
+            store
+                .register(WebhookRegistration {
+                    id: WebhookId(id),
+                    url: SsrfPolicy::PERMISSIVE_FOR_TESTS.validate_url(url).unwrap(),
+                    filter: WebhookEventFilter::Selected(vec![family.to_owned()]),
+                    ..original.clone()
+                })
+                .unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fg"));
+        command
+            .args(["webhook", "dispatch", "fanout"])
+            .arg(fixture.root.join("node"))
+            .args([
+                TENANT,
+                REPOSITORY,
+                "--trusted-local",
+                "--object-format",
+                format.as_str(),
+                "--canonical-principal",
+                PRINCIPAL,
+                "--at-least-once",
+                "--permissive-for-tests",
+                "--attempt-timeout-secs",
+                "30",
+            ]);
+        for id in [9, 8, 7] {
+            command
+                .arg("--route")
+                .arg(format!("{id}:{}", fixture.destination.as_str()));
+        }
+        let mut child = OwnedChild(
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        interrupted.wait_for(1, &mut child);
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        let progress = || {
+            fixture.read(|node| {
+                let request = node.request_context();
+                node.runtime()
+                    .block_on(node.read_forge_dispatch_in(&request, fixture.key, None))
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let before = progress();
+        let routes = before.routes();
+        assert_eq!(
+            routes.iter().map(|m| m.route.id).collect::<Vec<_>>(),
+            [7, 9]
+        );
+        assert!(matches!(
+            routes[0].state,
+            fgit_resource::ReconcileState::Delivered { attempt: 1 }
+        ));
+        assert!(routes[1].in_flight);
+
+        let recovered = command.output().unwrap();
+        assert_eq!(
+            recovered.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
+        let output = String::from_utf8(recovered.stdout).unwrap();
+        assert!(output.contains("\"attempts\":0"), "{output}");
+        assert!(output.contains("\"active_retired\":false"), "{output}");
+        let after = progress();
+        assert!(after.finished_effect_root().is_some());
+        assert_eq!(after.routes()[0], routes[0]);
+        assert!(matches!(
+            after.routes()[1].state,
+            fgit_resource::ReconcileState::Indeterminate { .. }
+        ));
+        assert!(excluded.finish().is_empty());
+        for requests in [accepted.finish(), interrupted.finish()] {
+            assert_eq!(requests.len(), 1);
+            assert_signed(&requests[0]);
+            assert_eq!(
+                requests[0].headers["x-frankengit-delivery"],
+                fixture.key.as_str()
+            );
+        }
+    }
+}
+
+#[test]
 fn canonical_unknown_source_can_be_explicitly_replayed_without_a_local_diagnostic() {
     let receiver = Receiver::new(vec![None, Some(204)]);
     let fixture = Fixture::new(GitHashAlgorithm::Sha1, &receiver.url);

@@ -266,7 +266,11 @@ pub(super) fn execute(
                     .map_err(|e| e.to_string())?;
                 let previous = node
                     .runtime()
-                    .block_on(node.read_forge_dispatch_in(&request, key, None))
+                    .block_on(node.read_forge_dispatch_in(
+                        &request,
+                        key,
+                        Some(selected.source_head()),
+                    ))
                     .map_err(|e| e.to_string())?;
                 if previous.is_none() && configured.iter().any(|r| r.journal.has_entry(key)) {
                     return Err("legacy journal observation has no canonical dispatch marker; explicit reconciliation required before claim".into());
@@ -289,12 +293,6 @@ pub(super) fn execute(
                     )
                     .is_err()
                     {
-                        if previous.is_some() {
-                            return Err(
-                                "subscription narrowing cannot remove an owed canonical route"
-                                    .into(),
-                            );
-                        }
                         summary.filtered += 1;
                         continue;
                     }
@@ -311,6 +309,17 @@ pub(super) fn execute(
                         max_delay_millis: schedule.max_delay.as_nanos().div_ceil(1_000_000) as u64,
                     });
                     members.push(route);
+                }
+                // A configured route may never have matched this batch. Check
+                // the complete filtered plan, even when every route is now
+                // excluded. Admission rechecks it against the publication head.
+                if previous
+                    .as_ref()
+                    .is_some_and(|plan| !plan.matches_plan(principal, &definitions))
+                {
+                    return Err(
+                        "canonical dispatch plan mismatch: restore the original principal, matching routes and policies before resuming".into(),
+                    );
                 }
                 if members.is_empty() {
                     continue;
@@ -383,12 +392,13 @@ pub(super) fn execute(
         emit(
             output,
             &format!(
-                "{{\"type\":\"webhook_dispatch_canonical_sweep\",\"schema_version\":1,\"attempts\":{},\"accepted_routes\":{},\"rejected_routes\":{},\"unknown_routes\":{},\"pending_routes\":{},\"claimed_elsewhere\":{},\"stopped\":{},\"drained\":true,\"node_closed\":true}}",
+                "{{\"type\":\"webhook_dispatch_canonical_sweep\",\"schema_version\":1,\"attempts\":{},\"accepted_routes\":{},\"rejected_routes\":{},\"unknown_routes\":{},\"pending_routes\":{},\"filtered_routes\":{},\"claimed_elsewhere\":{},\"stopped\":{},\"drained\":true,\"node_closed\":true}}",
                 summary.attempts,
                 summary.accepted,
                 summary.rejected,
                 summary.unknown,
                 summary.pending,
+                summary.filtered,
                 summary.claimed,
                 summary.stopped
             ),

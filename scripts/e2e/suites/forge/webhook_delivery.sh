@@ -58,6 +58,8 @@ for format in sha1 sha256; do
     done
 done
 for format in sha1 sha256; do
+    fge_assert_eq "FG-046-FILTERED-$format" true "$(fact "${format}_canonical_filtered_resume")" \
+        "$format canonical retry sends only the owed matching route and recovers the retired receipt"
     fge_assert_eq "FG-046-COMPACT-$format-control" true "$(fact "${format}_compact_projection_only")" \
         "$format unregistered projection rejects an unsupported head condition then compacts without it"
     for count in 1 3; do
