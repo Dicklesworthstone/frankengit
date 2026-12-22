@@ -18,10 +18,9 @@
 #    the TreeFS design actually relies on, is recompute-determinism: the export
 #    plan is a pure function of base and overlay (journal.rs, ExportPhase::
 #    Planned), and staged objects are content-addressed and collectable
-#    (ExportPhase::Staged). So the campaign SIGKILLs a real process at each
-#    journal phase and requires the re-run to produce a byte-identical plan with
-#    no partial publication. That is a real crash campaign over the real
-#    guarantee, not a simulated one over an aspirational guarantee.
+#    (ExportPhase::Staged). The driver calls process::abort at each requested
+#    journal phase. The suite checks for SIGABRT, the absence of a partial
+#    fingerprint, and a byte-identical plan after a fresh process restarts.
 #
 # 3. WHAT IS REPORTED UNSUPPORTED, WITH THE MISSING CAPABILITY NAMED.
 #    docs/GIT_TREE_FS.md §14 lists eleven interruption points. Several of them
@@ -397,17 +396,8 @@ else
   fge_assert_eq FG-026D-DIFF-002 "$expected_cases" "$corpus_cases" \
     'every declared case is present in the corpus, so the differential is not vacuous'
 
-  # `|| true` is load-bearing. fge_cargo_test returns the command's
-  # exit status, so under `set -euo pipefail` a failing differential killed the
-  # script on this line -- before differential_exit was read and before
-  # FG-026D-DIFF-003 could record the failure. The run then reported 2
-  # assertions discovered instead of 16: the crash campaign, containment,
-  # overlap and obligation assertions never executed, and the evidence was
-  # truncated rather than damning. Observed for real when a peer's transient
-  # workspace breakage made the test fail to compile.
-  #
-  # Capturing the exit and asserting on it is the whole point; letting `set -e`
-  # pre-empt that turns a reportable failure into a missing report.
+  # Keep a failed differential visible to FG-026D-DIFF-003 and let the
+  # independent restart and containment checks run under set -e.
   fge_cargo_test FG-026D-DIFF-003-run \
     FGIT_TREEFS_EXPORT_CORPUS="$CORPUS" \
     -p fgit-treefs --test export_differential -- --ignored --nocapture || true
@@ -422,7 +412,7 @@ fi
 #
 # fgit-treefs performs no filesystem I/O: export builds an in-memory plan,
 # materialize returns a description of a loose-object layout without writing it,
-# and proposal refuses to publish. So a SIGKILL cannot corrupt on-disk state
+# and proposal refuses to publish. So a process abort cannot corrupt on-disk state
 # because there is no on-disk state, and a test claiming otherwise would be
 # proving a tautology (RH-5).
 #

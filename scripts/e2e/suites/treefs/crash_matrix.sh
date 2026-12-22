@@ -45,12 +45,9 @@ fge_context suite_scope 'GIT_TREE_FS §14 eleven-point interruption matrix; eigh
 # ---------------------------------------------------------------------------
 fge_phase action
 
-# `|| true` is load-bearing here, exactly as it is in export_crash.sh. fge_cargo_test
-# RETURNS the command's exit status and this script runs under `set -euo
-# pipefail`, so an unguarded failing run would kill the script ON THIS LINE --
-# before matrix_exit is read and before the assertion below could record the
-# failure. The run would then report far fewer assertions than it discovered,
-# which is a truncated record rather than a damning one.
+# Only the host test uses the probe as TMPDIR. Compiler files and the
+# runner's own captures belong outside the directory checked for residue.
+# Preserve the exit code through set -e so the assertion records failures.
 fge_cargo_test FG-076-MATRIX-001-run TMPDIR="$probe_dir" \
   -p fgit-treefs --test crash_matrix -- --nocapture || true
 matrix_exit=$FGE_LAST_EXIT
