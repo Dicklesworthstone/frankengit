@@ -20,9 +20,11 @@ use fgit_cli::http_catalog::{
 };
 use fgit_node::smart_http::server::{
     CatalogReloadFailure, CatalogReloadRequest, CatalogResidencyControls, CatalogResidencyPolicy,
-    HttpRepositoryRoute, HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES,
-    serve_http_catalog_bounded_with_reload, serve_http_catalog_bounded_with_residency,
-    serve_http_catalog_until_stopped_with_reload, serve_http_catalog_until_stopped_with_residency,
+    DEFAULT_SIGNAL_DRAIN_GRACE, HttpDrainControls, HttpRepositoryRoute, HttpRepositoryServices,
+    MAX_HTTP_REPOSITORY_ROUTES, serve_http_catalog_bounded_with_reload,
+    serve_http_catalog_bounded_with_residency,
+    serve_http_catalog_until_stopped_with_reload_and_drain,
+    serve_http_catalog_until_stopped_with_residency_and_drain,
 };
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
@@ -666,8 +668,15 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         Err(_) => CatalogReloadRequest::Requested(Err(CatalogReloadFailure::InvalidReloadControl)),
     };
     let receipt: GitDaemonServerReceipt = if let Some(control) = control {
+        let force_stop = || control.force_stop();
+        let stopped_by_signal = || control.stopped_by_signal();
+        let drain = HttpDrainControls {
+            force_stop: &force_stop,
+            stopped_by_signal: &stopped_by_signal,
+            signal_drain_grace: DEFAULT_SIGNAL_DRAIN_GRACE,
+        };
         if let Some(policy) = options.residency {
-            serve_http_catalog_until_stopped_with_residency(
+            serve_http_catalog_until_stopped_with_residency_and_drain(
                 &listener,
                 options.limits.max_in_flight(),
                 routes,
@@ -677,14 +686,16 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     poll_reload: &poll_reload,
                     on_drained: None,
                 },
+                drain,
             )
         } else {
-            serve_http_catalog_until_stopped_with_reload(
+            serve_http_catalog_until_stopped_with_reload_and_drain(
                 &listener,
                 options.limits.max_in_flight(),
                 routes,
                 &|| control.should_stop(),
                 &poll_reload,
+                drain,
             )
         }
     } else if let Some(policy) = options.residency {

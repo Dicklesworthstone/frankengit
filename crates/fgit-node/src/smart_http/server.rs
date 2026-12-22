@@ -48,7 +48,9 @@ pub use routing::{
     MAX_HTTP_REPOSITORY_ROUTES, NodeLaneRefusal, RouteResidencyStats, diff_catalog_routes,
     idle_retention_per_route, serve_http_catalog_bounded_with_reload,
     serve_http_catalog_bounded_with_residency, serve_http_catalog_until_stopped_with_reload,
+    serve_http_catalog_until_stopped_with_reload_and_drain,
     serve_http_catalog_until_stopped_with_residency,
+    serve_http_catalog_until_stopped_with_residency_and_drain,
 };
 pub mod archive_encoders {
     pub use super::discussions::{
@@ -125,6 +127,32 @@ fn byte_line_count(bytes: &[u8]) -> usize {
 type WorkflowDrainObserver<'a> =
     &'a dyn Fn(&crate::workflow_watch::WorkflowWatchReceipt) -> io::Result<()>;
 
+/// Default maximum wait for running HTTP requests after a single
+/// `SIGINT`/`SIGTERM` before cancelling them cleanly with no ref mutation
+/// (`frankengit-one-command-start-m19d3`).
+pub const DEFAULT_SIGNAL_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Bounded drain and immediate-stop controls for continuous HTTP listeners
+/// (`frankengit-one-command-start-m19d3`).
+///
+/// When shutdown is initiated by `SIGINT`/`SIGTERM` while requests are active:
+/// - the listener prints `"finishing running requests, press Ctrl-C again to stop now"`
+///   to stderr;
+/// - a second signal (`force_stop()` returning `true`) cancels remaining
+///   requests immediately;
+/// - if `signal_drain_grace` elapses after a signal stop, remaining requests
+///   are cancelled cleanly so shutdown never stalls for the full transfer
+///   timeout.
+///
+/// Stop-file shutdowns (`stopped_by_signal()` returning `false`) preserve full
+/// natural-deadline request draining unless `force_stop()` becomes `true`.
+#[derive(Clone, Copy)]
+pub struct HttpDrainControls<'a> {
+    pub force_stop: &'a dyn Fn() -> bool,
+    pub stopped_by_signal: &'a dyn Fn() -> bool,
+    pub signal_drain_grace: Duration,
+}
+
 #[derive(Default)]
 struct Controllers<'a> {
     maintenance: Option<crate::index_maintenance::MaintenanceGroup>,
@@ -132,6 +160,7 @@ struct Controllers<'a> {
     reload: Option<&'a dyn Fn() -> routing::CatalogReloadRequest>,
     residency: Option<routing::CatalogResidencyPolicy>,
     on_residency_drained: Option<&'a dyn Fn(&routing::CatalogResidencySnapshot)>,
+    drain: Option<HttpDrainControls<'a>>,
     #[cfg(target_os = "linux")]
     workflow: Option<crate::workflow_watch::WorkflowWatchConfig>,
     #[cfg(target_os = "linux")]
@@ -246,6 +275,8 @@ impl Profile {
 
 struct PendingSession {
     finished: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    peer_stream: Option<TcpStream>,
     join: Box<dyn FnOnce()>,
 }
 
@@ -1047,6 +1078,8 @@ fn serve_smart_http_profiles_on_runtime(
                 }) {
                     Ok(task) => pending_evictions.push(PendingSession {
                         finished: ev_finished,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        peer_stream: None,
                         join: Box::new(move || {
                             task.wait();
                         }),
@@ -1351,6 +1384,8 @@ fn serve_smart_http_profiles_on_runtime(
                 GitDaemonSessionWorkScaling::FLAT,
             );
             let finished = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let peer_stream = ready.stream.try_clone().ok();
             let completion = Completion {
                 finished: Arc::clone(&finished),
                 completed: Arc::clone(&completed),
@@ -1360,6 +1395,7 @@ fn serve_smart_http_profiles_on_runtime(
             let child_profiles = Arc::clone(&profiles);
             let child_metrics = Arc::clone(&metrics_registry);
             let child_auth_limiter = Arc::clone(&auth_limiter);
+            let child_cancel = Arc::clone(&cancel);
             match runtime.submit_blocking(move || {
                 let mut completion = completion;
                 completion.success = serve_connection_with_ingress(
@@ -1372,11 +1408,14 @@ fn serve_smart_http_profiles_on_runtime(
                         routes: Some(&child_profiles),
                         metrics: Some(&child_metrics),
                         auth_limiter: Some(&child_auth_limiter),
+                        cancel: Some(child_cancel),
                     },
                 );
             }) {
                 Ok(task) => pending.push(PendingSession {
                     finished,
+                    cancel,
+                    peer_stream,
                     join: Box::new(move || {
                         task.wait();
                     }),
@@ -1421,8 +1460,73 @@ fn serve_smart_http_profiles_on_runtime(
     if let Some(worker) = &mut workflow {
         worker.request_stop();
     }
-    for child in pending {
-        (child.join)();
+    if !pending.is_empty() {
+        let drain_started = Instant::now();
+        let by_signal = controllers
+            .drain
+            .is_some_and(|controls| (controls.stopped_by_signal)());
+        let grace = controllers
+            .drain
+            .map_or(DEFAULT_SIGNAL_DRAIN_GRACE, |controls| {
+                controls.signal_drain_grace
+            });
+        if by_signal {
+            eprintln!("finishing running requests, press Ctrl-C again to stop now");
+        }
+        let mut cancelled_in_flight = false;
+        while !pending.is_empty() {
+            let mut idx = 0;
+            while idx < pending.len() {
+                if pending[idx].finished.load(Ordering::Acquire) {
+                    (pending.swap_remove(idx).join)();
+                } else {
+                    idx += 1;
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            // Reject newly arriving connections during drain so multi-request
+            // Git clients fail immediately instead of stalling in the kernel
+            // accept backlog.
+            for _ in 0..ACCEPT_BURST_PER_TICK {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted = accepted.saturating_add(1);
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream.shutdown(Shutdown::Both);
+                        drop(stream);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            let force_now = controllers
+                .drain
+                .is_some_and(|controls| (controls.force_stop)());
+            let grace_expired = by_signal && drain_started.elapsed() >= grace;
+            if !cancelled_in_flight && (force_now || grace_expired) {
+                cancelled_in_flight = true;
+                if force_now {
+                    eprintln!(
+                        "fg: second termination signal received; stopping running requests now"
+                    );
+                } else {
+                    eprintln!(
+                        "fg: signal drain grace ({}s) elapsed; cancelling {} remaining request(s)",
+                        grace.as_secs(),
+                        pending.len()
+                    );
+                }
+                for child in &pending {
+                    child.cancel.store(true, Ordering::Release);
+                    if let Some(stream) = &child.peer_stream {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+            runtime.wait_for(Duration::from_millis(20));
+        }
     }
     for eviction in pending_evictions {
         (eviction.join)();
@@ -2283,6 +2387,7 @@ struct ConnectionIngress<'a> {
     routes: Option<&'a routing::Profiles>,
     metrics: Option<&'a Arc<metrics::MetricsRegistry>>,
     auth_limiter: Option<&'a Arc<ingress::AuthFailureLimiter>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(test)]
@@ -2303,6 +2408,7 @@ fn serve_connection_with_routes_and_metrics(
             routes,
             metrics,
             auth_limiter: None,
+            cancel: None,
         },
     )
 }
@@ -2319,6 +2425,7 @@ fn serve_connection_with_ingress(
         routes,
         metrics,
         auth_limiter,
+        cancel,
     } = ctx;
     let _in_flight = metrics.map(metrics::MetricsRegistry::begin_request);
     let peer_ip = known_peer_ip.or_else(|| stream.peer_addr().ok().map(|addr| addr.ip()));
@@ -2339,7 +2446,7 @@ fn serve_connection_with_ingress(
         let head_deadline =
             GitDaemonSessionDeadline::new(head_timeout, GitDaemonSessionWorkScaling::FLAT);
         let mut head_reader = CountingReader {
-            inner: DeadlineTcpStream::new(&mut stream, head_deadline),
+            inner: DeadlineTcpStream::new(&mut stream, head_deadline).with_cancel(cancel.clone()),
             metrics: metrics_ref,
         };
         read_head(&mut head_reader, limits)
@@ -2350,11 +2457,11 @@ fn serve_connection_with_ingress(
         Ok(prefetched_head)
     };
     let mut reader = CountingReader {
-        inner: DeadlineTcpStream::new(&mut stream, deadline.clone()),
+        inner: DeadlineTcpStream::new(&mut stream, deadline.clone()).with_cancel(cancel.clone()),
         metrics: metrics_ref,
     };
     let mut writer = ResponseWriter {
-        inner: DeadlineTcpStream::new(&mut output, deadline),
+        inner: DeadlineTcpStream::new(&mut output, deadline).with_cancel(cancel.clone()),
         timeout: ingress.timeout,
         started: false,
         preserve_request_deadline: false,
@@ -2385,6 +2492,10 @@ fn serve_connection_with_ingress(
     let mut proxy_credential_check: &'static str = "skipped";
     let mut proxy_forwarded: Option<trusted_proxy::ForwardedOrigin> = None;
     let mut proxy_logged = false;
+    // Git sends its first request without credentials and signs in after the
+    // 401. Only a refused credential is a failed sign-in
+    // (frankengit-normal-sign-in-hits-limit-77i0x).
+    let mut credential_presented = false;
     let mut served = (|| -> Result<(), Status> {
         let bytes = initial_head_result?;
         // This shared policy precedes every adapter return, including an
@@ -2392,8 +2503,9 @@ fn serve_connection_with_ingress(
         // adapter can reveal whether the configured repository route matched.
         let envelope = head::parse(&bytes, limits)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        credential_presented = envelope.authorization().is_some();
         if !trusted_proxy_active
-            && envelope.authorization().is_some()
+            && credential_presented
             && let Some(ip) = peer_ip
             && let Some(limiter) = auth_limiter
             && limiter.is_limited(ip, Instant::now())
@@ -3036,9 +3148,14 @@ fn serve_connection_with_ingress(
         if body_not_allowed && !initial.is_empty() {
             return Err(Status::BadRequest);
         }
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
         let node = profile
             .nodes
-            .lease_with_cancel(&|| !admission_deadline.expired())
+            .lease_with_cancel(&|| !admission_deadline.expired() && !is_cancelled())
             .map_err(|error| match error {
                 crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
                 other => {
@@ -3199,11 +3316,15 @@ fn serve_connection_with_ingress(
                     match request.operation {
                         Operation::Discover(service) => {
                             let discovery = match service {
-                                Service::UploadPack => node.smart_http_upload_discovery_while(
-                                    request,
-                                    WireLimits::default(),
-                                    &mut upload_liveness(writer.inner.stream)?,
-                                )?,
+                                Service::UploadPack => {
+                                    let mut peer_live = upload_liveness(writer.inner.stream)?;
+                                    let mut combined = || !is_cancelled() && peer_live();
+                                    node.smart_http_upload_discovery_while(
+                                        request,
+                                        WireLimits::default(),
+                                        &mut combined,
+                                    )?
+                                }
                                 Service::ReceivePack => node.smart_http_receive_discovery_in(
                                     request,
                                     &session,
@@ -3218,7 +3339,8 @@ fn serve_connection_with_ingress(
                                 .map_err(|source| io_error("write HTTP discovery body", source))?;
                         }
                         Operation::Rpc(Service::UploadPack) => {
-                            let mut live = upload_liveness(writer.inner.stream)?;
+                            let mut peer_live = upload_liveness(writer.inner.stream)?;
+                            let mut live = || !is_cancelled() && peer_live();
                             node.smart_http_upload_stream_in(
                                 request,
                                 &mut body,
@@ -3230,7 +3352,7 @@ fn serve_connection_with_ingress(
                             )?;
                         }
                         Operation::Rpc(Service::ReceivePack) => {
-                            let mut live = || true;
+                            let mut live = || !is_cancelled();
                             let outcome = node.smart_http_receive_body_in(
                                 request,
                                 &session,
@@ -3315,6 +3437,7 @@ fn serve_connection_with_ingress(
         result
     })();
     if !trusted_proxy_active
+        && credential_presented
         && matches!(
             served,
             Err(Status::Unauthorized | Status::UnauthorizedMalformedToken)
@@ -3476,7 +3599,11 @@ fn serve_connection_with_ingress(
     let started = Instant::now();
     let mut remaining = 64 * 1024;
     let mut buffer = [0_u8; 1024];
-    while remaining > 0 {
+    while remaining > 0
+        && !cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
         let budget = Duration::from_secs(1).saturating_sub(started.elapsed());
         if budget.is_zero() || stream.set_read_timeout(Some(budget)).is_err() {
             break;

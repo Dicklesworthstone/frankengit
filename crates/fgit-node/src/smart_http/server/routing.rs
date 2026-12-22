@@ -1347,5 +1347,57 @@ pub fn serve_http_catalog_until_stopped_with_reload(
     )
 }
 
+/// Serve a validated multi-repository HTTP catalog until stop with live reload,
+/// bounded signal drain, and immediate second-signal cancellation
+/// (`frankengit-one-command-start-m19d3`).
+pub fn serve_http_catalog_until_stopped_with_reload_and_drain(
+    listener: &TcpListener,
+    max_in_flight: usize,
+    routes: Vec<HttpRepositoryRoute>,
+    should_stop: &dyn Fn() -> std::io::Result<bool>,
+    poll_reload: &dyn Fn() -> CatalogReloadRequest,
+    drain: super::HttpDrainControls<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles = Profiles::routed(routes, max_in_flight)?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        max_in_flight,
+        profiles,
+        lifetime::Acceptance::UntilStopped(should_stop),
+        Controllers {
+            reload: Some(poll_reload),
+            drain: Some(drain),
+            ..Controllers::default()
+        },
+    )
+}
+
+/// Serve a validated multi-repository HTTP catalog until stop with bounded
+/// residency, live reload, bounded signal drain, and immediate second-signal
+/// cancellation (`frankengit-one-command-start-m19d3`).
+pub fn serve_http_catalog_until_stopped_with_residency_and_drain(
+    listener: &TcpListener,
+    max_in_flight: usize,
+    routes: Vec<HttpRepositoryRoute>,
+    should_stop: &dyn Fn() -> std::io::Result<bool>,
+    controls: CatalogResidencyControls<'_>,
+    drain: super::HttpDrainControls<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles = Profiles::routed_with_residency(routes, max_in_flight, Some(controls.policy))?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        max_in_flight,
+        profiles,
+        lifetime::Acceptance::UntilStopped(should_stop),
+        Controllers {
+            reload: Some(controls.poll_reload),
+            residency: Some(controls.policy),
+            on_residency_drained: controls.on_drained,
+            drain: Some(drain),
+            ..Controllers::default()
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests;

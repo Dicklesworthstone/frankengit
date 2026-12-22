@@ -61,6 +61,9 @@ const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
 
 const SETUP_USAGE: &str = "\
 usage:
+  fg setup start <directory>
+    [--listen <loopback-ip:port>] [--object-format sha1|sha256]
+    [--stop-file <path>] [--json]
   fg setup init <storage-root> <config-dir>
     [--tenant <32hex>] [--repository <32hex>] [--route </tenant/repo.git>]
     [--object-format sha1|sha256] [--ttl-secs <60..86400>]
@@ -70,6 +73,12 @@ usage:
     [--binary-path <abs-path>] [--now-unix <secs>]
   fg setup claim <config-dir> --token <fg_setup_...> --idempotency-key <key>
     [--principal <32hex>] [--label <text>] [--now-unix <secs>]";
+
+mod start;
+pub use start::{
+    SetupStartOptions, SetupStartReady, format_setup_start_human,
+    format_setup_start_json_listening, run_setup_start,
+};
 
 /// Typed outcome of [`setup_init`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,6 +177,7 @@ pub fn run_setup(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     match args[0].as_str() {
+        "start" => start::run_setup_start(&args[1..]),
         "init" => run_setup_init(&args[1..]),
         "claim" => run_setup_claim(&args[1..]),
         _ => Err(crate::program_name::format_usage(SETUP_USAGE)),

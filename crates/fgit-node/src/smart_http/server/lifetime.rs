@@ -151,6 +151,86 @@ impl OneNode {
             Controllers::default(),
         )
     }
+
+    /// Static-credential continuous listener with bounded signal drain and
+    /// immediate second-signal cancellation (`frankengit-one-command-start-m19d3`).
+    pub fn serve_smart_http_until_stopped_with_drain(
+        &self,
+        listener: &TcpListener,
+        max_in_flight: usize,
+        credential_digest: [u8; 32],
+        principal: PrincipalId,
+        allow_receive: bool,
+        should_stop: &dyn Fn() -> io::Result<bool>,
+        drain: super::HttpDrainControls<'_>,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_with_source_lifetime(
+            listener,
+            max_in_flight,
+            CredentialSource::Static {
+                digest: credential_digest,
+                principal,
+            },
+            RepositoryHttpServices::NONE
+                .with(RepositoryHttpService::Receive, allow_receive)
+                .with(RepositoryHttpService::Issues, false)
+                .with(RepositoryHttpService::Outcomes, false)
+                .with(RepositoryHttpService::Pulls, false)
+                .with(RepositoryHttpService::Source, false),
+            Acceptance::UntilStopped(should_stop),
+            Controllers {
+                drain: Some(drain),
+                ..Controllers::default()
+            },
+        )
+    }
+
+    /// Reloadable-credentials continuous listener with bounded signal drain and
+    /// immediate second-signal cancellation (`frankengit-one-command-start-m19d3`).
+    pub fn serve_repository_http_until_stopped_with_drain(
+        &self,
+        listener: &TcpListener,
+        max_in_flight: usize,
+        credentials_file: &Path,
+        services: super::HttpRepositoryServices,
+        should_stop: &dyn Fn() -> io::Result<bool>,
+        drain: super::HttpDrainControls<'_>,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_with_source_lifetime(
+            listener,
+            max_in_flight,
+            self.smart_http_credentials_source(credentials_file),
+            RepositoryHttpServices::from(services),
+            Acceptance::UntilStopped(should_stop),
+            Controllers {
+                drain: Some(drain),
+                ..Controllers::default()
+            },
+        )
+    }
+
+    /// Canonical-credentials continuous listener with bounded signal drain and
+    /// immediate second-signal cancellation (`frankengit-one-command-start-m19d3`).
+    pub fn serve_repository_http_with_canonical_credentials_until_stopped_with_drain(
+        &self,
+        listener: &TcpListener,
+        max_in_flight: usize,
+        services: super::HttpRepositoryServices,
+        should_stop: &dyn Fn() -> io::Result<bool>,
+        drain: super::HttpDrainControls<'_>,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_with_source_lifetime(
+            listener,
+            max_in_flight,
+            CredentialSource::CanonicalOnly,
+            RepositoryHttpServices::from(services),
+            Acceptance::UntilStopped(should_stop),
+            Controllers {
+                drain: Some(drain),
+                ..Controllers::default()
+            },
+        )
+    }
 }
 
 #[cfg(test)]

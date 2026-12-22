@@ -7925,12 +7925,16 @@ impl<F: Fn() -> Option<bool>> ClientLiveness<F> {
     }
 }
 
-/// A socket half whose every operation observes the shared session deadline.
+/// A socket half whose every operation observes the shared session deadline
+/// and optional shutdown-cancellation flag.
 struct DeadlineTcpStream<'stream> {
     stream: &'stream mut TcpStream,
     deadline: GitDaemonSessionDeadline,
     hard_deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
 }
+
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
 
 impl<'stream> DeadlineTcpStream<'stream> {
     const fn new(stream: &'stream mut TcpStream, deadline: GitDaemonSessionDeadline) -> Self {
@@ -7938,7 +7942,27 @@ impl<'stream> DeadlineTcpStream<'stream> {
             stream,
             deadline,
             hard_deadline: None,
+            cancel: None,
         }
+    }
+
+    fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "HTTP session cancelled by shutdown",
+            ));
+        }
+        Ok(())
     }
 
     fn restart_deadline(&mut self, deadline: GitDaemonSessionDeadline) {
@@ -7969,37 +7993,90 @@ impl<'stream> DeadlineTcpStream<'stream> {
     }
 
     fn prepare_read(&self) -> io::Result<()> {
-        self.stream
-            .set_read_timeout(Some(self.capped_remaining(self.deadline.remaining()?)?))
+        self.check_cancelled()?;
+        let mut timeout = self.capped_remaining(self.deadline.remaining()?)?;
+        if self.cancel.is_some() {
+            timeout = timeout.min(CANCEL_POLL_SLICE);
+        }
+        self.stream.set_read_timeout(Some(timeout))
     }
 
     fn prepare_write(&self) -> io::Result<()> {
-        self.stream.set_write_timeout(Some(
-            self.capped_remaining(self.deadline.remaining_write()?)?,
-        ))
+        self.check_cancelled()?;
+        let mut timeout = self.capped_remaining(self.deadline.remaining_write()?)?;
+        if self.cancel.is_some() {
+            timeout = timeout.min(CANCEL_POLL_SLICE);
+        }
+        self.stream.set_write_timeout(Some(timeout))
     }
 }
 
 impl Read for DeadlineTcpStream<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.prepare_read()?;
-        let read = self.stream.read(buffer)?;
-        // Only bytes the client actually delivered earn the session its
-        // work-scaled extension; a stalled peer earns nothing.
-        self.deadline.note_admitted(read);
-        Ok(read)
+        loop {
+            self.prepare_read()?;
+            match self.stream.read(buffer) {
+                Ok(read) => {
+                    // Only bytes the client actually delivered earn the session its
+                    // work-scaled extension; a stalled peer earns nothing.
+                    self.deadline.note_admitted(read);
+                    return Ok(read);
+                }
+                Err(error)
+                    if self.cancel.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    self.check_cancelled()?;
+                    let _ = self.capped_remaining(self.deadline.remaining()?)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
 impl Write for DeadlineTcpStream<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.prepare_write()?;
-        self.stream.write(buffer)
+        loop {
+            self.prepare_write()?;
+            match self.stream.write(buffer) {
+                Ok(written) => return Ok(written),
+                Err(error)
+                    if self.cancel.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    self.check_cancelled()?;
+                    let _ = self.capped_remaining(self.deadline.remaining_write()?)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.prepare_write()?;
-        self.stream.flush()
+        loop {
+            self.prepare_write()?;
+            match self.stream.flush() {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if self.cancel.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    self.check_cancelled()?;
+                    let _ = self.capped_remaining(self.deadline.remaining_write()?)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 

@@ -24,6 +24,7 @@ pub mod pinned_toolchain;
 pub mod program_name;
 pub mod release_attempt;
 pub mod release_rc_commands;
+pub mod service_stop;
 pub mod setup_commands;
 pub mod witness_cli;
 

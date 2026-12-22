@@ -1,0 +1,81 @@
+{
+  "first_start": [
+    {
+      "catalog_file": "<DIR>/config/repositories.table",
+      "config_dir": "<DIR>/config",
+      "credentials_file": "<DIR>/config/credentials/<TENANT>-<REPO>.tokens",
+      "env_file": "<DIR>/config/frankengit.env",
+      "expires_at_unix": "<UNIX>",
+      "incarnation_id": "<HEX32>",
+      "installation_conf": "<DIR>/config/installation.conf",
+      "issued_at_unix": "<UNIX>",
+      "repo_root": "<DIR>/store/<TENANT>-<REPO>",
+      "repository_id": "<REPO>",
+      "route": "/default/initial.git",
+      "schema_version": 1,
+      "setup_token": "fg_setup_<HEX64>",
+      "setup_token_file": "<DIR>/config/setup-token.json",
+      "storage_root": "<DIR>/store",
+      "tenant_id": "<TENANT>",
+      "token_sha256": "<HEX64>",
+      "type": "setup_initialized"
+    },
+    {
+      "claimed_at_unix": "<UNIX>",
+      "operator_token": "fg_pat_<HEX64>",
+      "operator_token_sha256": "<HEX64>",
+      "outcome": "committed",
+      "principal_id": "<HEX32>",
+      "schema_version": 1,
+      "setup_token_revoked": true,
+      "tx_id": "<TX>",
+      "type": "setup_claimed"
+    },
+    {
+      "address": "127.0.0.1:<PORT>",
+      "credential_mode": "reloadable",
+      "first_start": true,
+      "git_credentials_file": "<DIR>/config/git-credentials",
+      "lifetime": "continuous",
+      "object_format": "sha1",
+      "repositories": 1,
+      "route": "/default/initial.git",
+      "routing": "explicit-v1",
+      "schema_version": 1,
+      "token_file": "<DIR>/config/operator.token",
+      "type": "smart_http_listening",
+      "url": "http://127.0.0.1:<PORT>/default/initial.git"
+    },
+    {
+      "accepted": 0,
+      "completed_transports": 0,
+      "refused_transports": 0,
+      "schema_version": 1,
+      "type": "smart_http_drained"
+    }
+  ],
+  "restart": [
+    {
+      "address": "127.0.0.1:<PORT>",
+      "credential_mode": "reloadable",
+      "first_start": false,
+      "git_credentials_file": "<DIR>/config/git-credentials",
+      "lifetime": "continuous",
+      "object_format": "sha1",
+      "repositories": 1,
+      "route": "/default/initial.git",
+      "routing": "explicit-v1",
+      "schema_version": 1,
+      "token_file": "<DIR>/config/operator.token",
+      "type": "smart_http_listening",
+      "url": "http://127.0.0.1:<PORT>/default/initial.git"
+    },
+    {
+      "accepted": 0,
+      "completed_transports": 0,
+      "refused_transports": 0,
+      "schema_version": 1,
+      "type": "smart_http_drained"
+    }
+  ]
+}

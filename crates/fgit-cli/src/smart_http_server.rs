@@ -108,6 +108,13 @@ entries cause a draining error, not silent continued service. Do not combine
 --continuous with --max-sessions or --idle-timeout-secs; all per-request deadlines,
 connection limits, credentials and quotas remain enforced.
 
+--auth-failure-limit (default 32) bounds refused credentials per client address
+within --auth-failure-window-secs (default 60). Above it, every request with
+credentials from that address gets HTTP 429 with Retry-After, a correct token
+included, until the window has passed. Requests without credentials are never
+counted: Git sends its first request without them. The limit does not apply
+behind a trusted proxy, where all clients share one address.
+
 --combiner-window-mode defaults to static (also configurable via
 FGIT_COMBINER_WINDOW_MODE=static|adaptive). In static mode pushes use fixed
 single-commit bounds while still enforcing the hard concurrent-writer queue
@@ -1649,30 +1656,42 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         report_ready().map_err(|e| format!("cannot report HTTP readiness: {e}"))?;
         if let Some(control) = control {
             let should_stop = || control.should_stop();
+            let force_stop = || control.force_stop();
+            let stopped_by_signal = || control.stopped_by_signal();
+            let drain = fgit_node::smart_http::server::HttpDrainControls {
+                force_stop: &force_stop,
+                stopped_by_signal: &stopped_by_signal,
+                signal_drain_grace: fgit_node::smart_http::server::DEFAULT_SIGNAL_DRAIN_GRACE,
+            };
             // One continuous service, not repeated bounded windows: quotas and
             // accepted-child accounting remain live until the requested stop.
             return match &options.credentials {
-                CredentialInput::Static { principal, .. } => node.serve_smart_http_until_stopped(
-                    &listener,
-                    options.limits.max_in_flight(),
-                    credential.ok_or("static credential missing")?,
-                    *principal,
-                    options.services.receive(),
-                    &should_stop,
-                ),
-                CredentialInput::Reloadable(path) => node.serve_repository_http_until_stopped(
-                    &listener,
-                    options.limits.max_in_flight(),
-                    path,
-                    services,
-                    &should_stop,
-                ),
+                CredentialInput::Static { principal, .. } => node
+                    .serve_smart_http_until_stopped_with_drain(
+                        &listener,
+                        options.limits.max_in_flight(),
+                        credential.ok_or("static credential missing")?,
+                        *principal,
+                        options.services.receive(),
+                        &should_stop,
+                        drain,
+                    ),
+                CredentialInput::Reloadable(path) => node
+                    .serve_repository_http_until_stopped_with_drain(
+                        &listener,
+                        options.limits.max_in_flight(),
+                        path,
+                        services,
+                        &should_stop,
+                        drain,
+                    ),
                 CredentialInput::CanonicalOnly => node
-                    .serve_repository_http_with_canonical_credentials_until_stopped(
+                    .serve_repository_http_with_canonical_credentials_until_stopped_with_drain(
                         &listener,
                         options.limits.max_in_flight(),
                         services,
                         &should_stop,
+                        drain,
                     ),
                 CredentialInput::HeaderOnly => {
                     return Err("header-only operation cannot serve".into());

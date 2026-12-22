@@ -25,7 +25,7 @@ pub struct StopFile {
 impl StopFile {
     /// Refuse a pre-existing stop entry BEFORE repository open or listener bind.
     /// Reusing a previous stop request must never accidentally report readiness.
-    pub(crate) fn arm(path: &Path) -> io::Result<Self> {
+    pub fn arm(path: &Path) -> io::Result<Self> {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -77,7 +77,7 @@ impl StopFile {
         }
     }
 
-    pub(crate) fn should_stop(&self) -> io::Result<bool> {
+    pub fn should_stop(&self) -> io::Result<bool> {
         self.poll_at(Instant::now())
     }
 
@@ -103,18 +103,29 @@ impl StopFile {
 /// callback. Install this before readiness so a supervisor cannot signal a
 /// newly announced service before its handlers exist.
 pub struct StopControl<'a> {
-    file: &'a StopFile,
+    file: Option<&'a StopFile>,
     signals: Option<TerminationSignals>,
     announced: Cell<bool>,
 }
 
 impl<'a> StopControl<'a> {
-    pub(crate) fn new(file: &'a StopFile) -> Self {
+    pub fn new(file: &'a StopFile) -> Self {
+        Self::with_optional_file(Some(file))
+    }
+
+    pub fn with_optional_file(file: Option<&'a StopFile>) -> Self {
         let signals = TerminationSignals::install()
             .inspect_err(|error| {
                 eprintln!("fg: termination signals not installed ({error}); use the stop file");
             })
             .ok();
+        Self::from_installed_signals(file, signals)
+    }
+
+    pub fn from_installed_signals(
+        file: Option<&'a StopFile>,
+        signals: Option<TerminationSignals>,
+    ) -> Self {
         Self {
             file,
             signals,
@@ -122,7 +133,7 @@ impl<'a> StopControl<'a> {
         }
     }
 
-    pub(crate) fn should_stop(&self) -> io::Result<bool> {
+    pub fn should_stop(&self) -> io::Result<bool> {
         if self
             .signals
             .as_ref()
@@ -133,7 +144,26 @@ impl<'a> StopControl<'a> {
             }
             return Ok(true);
         }
-        self.file.should_stop()
+        match self.file {
+            Some(file) => file.should_stop(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns `true` when shutdown was requested via `SIGINT`/`SIGTERM`.
+    pub fn stopped_by_signal(&self) -> bool {
+        self.announced.get()
+            || self
+                .signals
+                .as_ref()
+                .is_some_and(TerminationSignals::requested)
+    }
+
+    /// Returns `true` when a second `SIGINT`/`SIGTERM` requests immediate stop.
+    pub fn force_stop(&self) -> bool {
+        self.signals
+            .as_ref()
+            .is_some_and(TerminationSignals::force_requested)
     }
 }
 
@@ -195,7 +225,7 @@ pub struct ReloadFile {
 
 impl ReloadFile {
     /// Refuse a pre-existing reload entry BEFORE opening repositories or binding.
-    pub(crate) fn arm(path: &Path) -> io::Result<Self> {
+    pub fn arm(path: &Path) -> io::Result<Self> {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -230,7 +260,7 @@ impl ReloadFile {
         Ok(control)
     }
 
-    pub(crate) fn canonical_path(&self) -> &Path {
+    pub fn canonical_path(&self) -> &Path {
         &self.path
     }
 
@@ -250,7 +280,7 @@ impl ReloadFile {
         }
     }
 
-    pub(crate) fn take_reload_request(&self) -> io::Result<bool> {
+    pub fn take_reload_request(&self) -> io::Result<bool> {
         self.poll_at(Instant::now())
     }
 
@@ -280,12 +310,12 @@ pub struct ReloadControl<'a> {
 }
 
 impl<'a> ReloadControl<'a> {
-    pub(crate) fn new(file: Option<&'a ReloadFile>) -> Self {
+    pub fn new(file: Option<&'a ReloadFile>) -> Self {
         let signals = ReloadSignals::install().ok();
         Self { file, signals }
     }
 
-    pub(crate) fn take_reload_request(&self) -> io::Result<bool> {
+    pub fn take_reload_request(&self) -> io::Result<bool> {
         let signal_requested = self
             .signals
             .as_ref()

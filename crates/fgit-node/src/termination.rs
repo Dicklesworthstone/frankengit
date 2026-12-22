@@ -85,18 +85,20 @@ impl ReloadSignals {
     }
 }
 
-/// Process-wide SIGTERM and SIGINT handlers, read as one latched stop request.
+/// Process-wide SIGTERM and SIGINT handlers, tracking both the initial
+/// graceful-drain request and a second signal for immediate shutdown.
 pub struct TerminationSignals {
     terminate: RefCell<Signal>,
     interrupt: RefCell<Signal>,
-    requested: Cell<bool>,
+    signal_count: Cell<u32>,
 }
 
 impl std::fmt::Debug for TerminationSignals {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TerminationSignals")
-            .field("requested", &self.requested.get())
+            .field("requested", &(self.signal_count.get() >= 1))
+            .field("force_requested", &(self.signal_count.get() >= 2))
             .finish_non_exhaustive()
     }
 }
@@ -112,18 +114,51 @@ impl TerminationSignals {
         Ok(Self {
             terminate: RefCell::new(sigterm()?),
             interrupt: RefCell::new(sigint()?),
-            requested: Cell::new(false),
+            signal_count: Cell::new(0),
         })
     }
 
-    /// Whether SIGTERM or SIGINT has arrived since installation. It never
-    /// blocks, and once true it stays true: a second signal during the drain
-    /// changes nothing.
-    pub fn requested(&self) -> bool {
-        if !self.requested.get() && (delivered(&self.terminate) || delivered(&self.interrupt)) {
-            self.requested.set(true);
+    fn poll_signal(&self) {
+        let mut newly_seen = 0_u32;
+        for _ in 0..8 {
+            let mut hit = false;
+            if delivered(&self.terminate) {
+                newly_seen = newly_seen.saturating_add(1);
+                hit = true;
+            }
+            if delivered(&self.interrupt) {
+                newly_seen = newly_seen.saturating_add(1);
+                hit = true;
+            }
+            if !hit {
+                break;
+            }
         }
-        self.requested.get()
+        if newly_seen > 0 {
+            self.signal_count
+                .set(self.signal_count.get().saturating_add(newly_seen));
+        }
+    }
+
+    /// Whether at least one SIGTERM or SIGINT has arrived since installation.
+    /// Never blocks, and once true it stays true.
+    pub fn requested(&self) -> bool {
+        self.poll_signal();
+        self.signal_count.get() >= 1
+    }
+
+    /// Whether a second SIGTERM or SIGINT has arrived since installation,
+    /// requesting immediate cancellation of in-flight work instead of waiting
+    /// for graceful drain (`frankengit-one-command-start-m19d3`). Never blocks.
+    pub fn force_requested(&self) -> bool {
+        self.poll_signal();
+        self.signal_count.get() >= 2
+    }
+
+    /// Number of SIGTERM/SIGINT deliveries observed since installation.
+    pub fn signal_count(&self) -> u32 {
+        self.poll_signal();
+        self.signal_count.get()
     }
 }
 

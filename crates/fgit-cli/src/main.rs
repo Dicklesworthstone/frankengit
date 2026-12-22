@@ -42,7 +42,7 @@ mod reflog;
 mod releases_attachments_command;
 mod review_commands;
 mod scrub;
-mod service_stop;
+use fgit_cli::service_stop;
 mod smart_http_server;
 mod source_browse;
 mod source_history;
@@ -803,11 +803,8 @@ fn cmd_doctor(arguments: &[String]) -> ExitCode {
         let as_json = cleaned_args[1..]
             .iter()
             .any(|argument| argument == "--json");
-        let (code, body, card) = fgit_cli::doctor_json::run_repo_doctor_coherence_cli(
-            &cleaned_args,
-            as_json,
-            explain,
-        );
+        let (code, body, card) =
+            fgit_cli::doctor_json::run_repo_doctor_coherence_cli(&cleaned_args, as_json, explain);
         if as_json {
             println!("{body}");
         } else {
@@ -1810,14 +1807,15 @@ fn cmd_diff(arguments: &[String]) -> ExitCode {
 
 fn cmd_pr(arguments: &[String]) -> ExitCode {
     match arguments.get(1).map(String::as_str) {
-        Some("review") => match review_commands::run(&arguments[2..], review_commands::Mode::Review)
-        {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln_cli_error(&error);
-                ExitCode::from(2)
+        Some("review") => {
+            match review_commands::run(&arguments[2..], review_commands::Mode::Review) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln_cli_error(&error);
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         Some("dismiss-review") => {
             match review_commands::run(&arguments[2..], review_commands::Mode::Dismiss) {
                 Ok(code) => ExitCode::from(code),
