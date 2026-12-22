@@ -1,6 +1,6 @@
 # FrankenGit reality check and bridge plan
 
-## December 21, 2026 — assessment from `736b09a8c` to `2685b0f9b`
+## December 21, 2026 — assessment from `736b09a8c` to `bdb749db8`
 
 **Do not release yet. FrankenGit works as a forge on one machine for people who already know it. It has no release to download, a newcomer cannot get started from the README, and its largest costs come from storing every version of every file whole.** Since December 18 the project closed 73 beads, created 84 and landed 272 commits. The number of release owners still open is the same as on December 14: 9 of 45.
 
@@ -13,6 +13,32 @@ This section replaces the December 18 decision, counts and work order. Older sec
 3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all 82 required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
 4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began and ten more turned up in the second pass. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
 5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The open beads cover 39 of them fully and 29 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19 and 22 in the bridge plan. Two goals work completely today, and 50 work in part.
+
+### What FrankenGit already does that is worth showing
+
+The first version of this assessment listed only faults. These five things ran live on December 22, on throwaway repositories, with the debug build described below. The README's opening mentions none of them.
+
+| Capability | What happened |
+| --- | --- |
+| **Read the past of the whole forge.** | `fg at … decision:3 issues` showed issue 1 open. `fg at … latest issues` showed it closed. The same works for branches, pull requests, reviews and teams. |
+| **Ask what became of a write.** | `fg outcome` with the write's key returned its exact decision. For a key it had never seen, it answered `key_not_observed` and said that this does not prove the write failed. |
+| **Retry without fear.** | Repeating a command returned the original decision and created nothing. The same key with other content was refused. |
+| **Check the server instead of trusting it.** | `fg verify-read` accepted a file only with a proof up to a head the client already knew. A made-up head was refused. This needs a repository created with a Merkle layout. |
+| **Start with one binary.** | No root and no database server. `fg setup init`, `fg setup claim` and `fg serve-http` took 0.3 s together. A first push and clone took 0.4 s more. |
+
+This is the project's best argument, and nobody can find it. Gap 13 makes it the front page and a test.
+
+### Four causes behind the gaps
+
+Fixing 26 gaps one by one would repeat the same repair several times. Most come from four causes.
+
+**A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The runner states its own isolation. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
+
+**B. Work counts as done before a user can reach it** (gaps 1, 5, 13, 14, 18, 19, 21). Library tests pass, a bead closes, and the server, the lane or the README never uses the result. The closing rule in `AGENTS.md` §16.2 stops new cases. `fg doctor --engines` and the quickstart suite find the old ones.
+
+**C. Versions of one file are stored as if they were unrelated** (gap 7 and part of 2). This is not special to one repository. In all ten measured below, 90% to 99% of the bytes repeat earlier versions of the same path.
+
+**D. Every writer publishes alone** (gap 8).
 
 ### What was checked
 
@@ -28,6 +54,9 @@ The checkout is shared and held other agents' uncommitted edits. No result here 
 | Live `fg` suites | First clone 19 of 19, HTTP smoke 4 of 4, push verdicts 23 of 23, one-node bring-up. The binary is a December 21 debug build, SHA-256 `5993dcbe…`, of unknown revision. |
 | New live tests with the same binary | Idle connections lock HTTP. A rename plus an edit gives a false conflict in all four merge profiles. A criss-cross history is refused by three of the four. JSON request bodies get 415. `fg verify-read` gets 409 on a default repository. `fg token create` without `--label` fails with `CanonicalFramingInvalid`. |
 | Random sample of closed beads | 29 of 630 closed features, bugs and tasks, seed 20261221. 20 hold, 9 partly delivered, 0 hollow, 0 regressed. The 95% range for "partly" is about 17% to 49%. |
+| First start as an ordinary user | Works with three `fg` commands, a push and a clone, 0.7 s in all. Not documented for a laptop. |
+| `--help` on about 73 commands | 62 good, 7 print help but exit non-zero, 4 print the general text. `fg --help` itself prints one line of 2,074 characters, names 15 commands and exits 2. |
+| Verified reads | A correct head passes. An old head, a made-up head and an unsupported layout all give the same "HTTP 409" message. |
 | Storage of the live forge that hosts this repository | 16.9 GB in 88,921 files. One file, the issue tracker export, accounts for 15.72 GB as 1,365 whole copies. |
 | README claims | About 70 checked: 46 true, 4 outdated, 10 overstated, 4 understated, 1 wrong, 5 sections marked as future |
 | Public site | Home page and Git are up and current. Generated pages are stuck at December 14 (frankengit) and December 9 (asupersync). |
@@ -151,6 +180,39 @@ The last three cut the open beads in front of the release exit test (`zy8q.19`) 
 
 Every gap has the same six parts. "Closed by existing beads" describes the tracker before this pass.
 
+**The numbers that must move.** Each gap has one, so progress does not depend on how many beads close.
+
+| Gap | Number | Today | Target | Change the plan if |
+| ---: | --- | --- | --- | --- |
+| 1 | Required suites passing at one commit | Unknown | 82 of 82 | More than 20 fail for product reasons |
+| 2 | Release owners open | 9, unchanged since December 14 | 0 | Unchanged for one more week |
+| 3 | Idle connections that stop HTTP | 4 | More than 64 | |
+| 4 | Commands from a clean commit to a signed file | Not possible | 1, plus the owner's signature | |
+| 5 | Age of the public pages | 1 to 2 weeks | Under 1 hour | CPU stays above 20% after the switch |
+| 6, 17 | Ways to approve your own work | 3 known | 0 | |
+| 7 | Stored bytes over packed bytes, this project and asupersync | 109x and 500x (December 9) | 2x | Path-based deltas stay above 2x in the prototype |
+| 8 | Pushes per publication when 16 wait | 1 | More than 8 | Shared publication raises p99 for a single writer |
+| 11 | Kinds of data missing from the daily backup | 3 | 0 | |
+| 12 | Clean merges that differ from stock Git | None seen; 2 of 2 tried cases refuse or conflict wrongly | 0, with refusals listed | |
+| 13 | Commands a newcomer must find for themselves | 3 | 0 | |
+| 14 | First-use commands without usable help | 5, `fg --help` included | 0 | |
+| 16 | Default repositories that can prove a read | None | All new ones | The Merkle layout fails the cost rule |
+| 21 | Engines without effect that look finished | At least 7 | 0 | |
+
+**The shortest road to a release.** The exit test `zy8q.19` has 26 open beads in front of it, and the longest chain is three. They split into five lanes that can run at the same time.
+
+| Lane | Work, in order | Who |
+| --- | --- | --- |
+| Verify what exists | `x2mv.1.1`, `x2mv.1.2`, `fg051b`, `fg088`, `fg083b`, `ivb5`, `x2mv.4.84` | A verifier. No code is expected. |
+| Know the distance | `olg41`, then `e7vsp`, then a bead for each failure | One implementer |
+| Safe to expose | `sd5kt`; `fg019c`; `fg046b`; `utb5q` (backup) | One implementer each |
+| Build and sign | `x2mv.4.81`, `0zjt`, `4x9ar`, `p8ei0`, then `fg035` | One implementer; the owner signs |
+| Green fast lane | `x2mv.4.12`, `x2mv.4.82`, `x2mv.4.26`, then `zy8q.8` | The batch orchestrator |
+
+The first lane is the cheapest: seven beads need reading and running, not writing. The last complete run of all package tests was on December 12, with 46 of 49 packages green.
+
+**Capacity.** Between December 7 and 21 the project created 289 beads and closed 194, so open work grew by 95. This assessment added 32 more. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
+
 **Order.** (a) What stops a release: 1 to 5. (b) What an outsider can exploit or lose: 6, 9, 11, 17, 20. (c) What a newcomer meets first: 12 to 16. (d) Proof: 18, 19, 25. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
 
 #### Critical
@@ -201,13 +263,28 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 
 **Gap 6. An agent can approve its own change** (outcomes 12, 37; DoD 11)
 - *Now:* `fg agent execute-ecc` accepts any signing key as an independent verifier. Autonomous merge takes its policy and check results from the caller.
-- *Target:* verifier keys come from canonical policy, and the merge reads checks from the repository.
-- *Steps:* a policy record that names verifier keys and their owners; refuse a verifier with the author's key, credential or sponsor; bind the attestation to the exact candidate.
+- *Target:* verifier keys come from canonical policy, and the merge reads checks from the repository, as required checks already do (cause A).
+- *Steps:* reuse the shape of `RequiredWorkflowCheck` for a policy record that names verifier keys and their owners; refuse a verifier with the author's key, credential or sponsor; bind the attestation to the exact candidate.
 - *Proof:* self-approval by the same key, a new key and a delegated key all fail through the real binary, next to a permitted independent approval.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* yes (`iwv2p`, `ckw6`, `p7sa`, `x2mv.4.24`).
 
 **Gap 7. Storage and clone cost** (outcomes 2, 32; DoD 17)
-- *Now:* every object is a whole file. The median is 31 times a packed Git repository and 190 times for agent-written ones. On this project's own forge, 93% of the bytes are 1,365 copies of one tracker file whose neighbouring versions differ by a median of 20 KB.
+- *Now:* every object is a whole file. The median is 31 times a packed Git repository and 190 times for agent-written ones. On this project's own forge, 93% of the bytes are 1,365 copies of one tracker file whose neighbouring versions differ by a median of 20 KB. Ten local repositories show the same shape:
+
+  | Repository | Whole objects | Git's pack | Ratio | Largest file's share | Bytes that repeat an earlier version of the same path |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | asupersync | 196.1 GB | 490 MB | 400x | 93% (tracker) | 96% |
+  | frankensqlite | 105.2 GB | 335 MB | 314x | 49% (tracker) | 99% |
+  | coding_agent_session_search | 21.6 GB | 458 MB | 47x | 57% (tracker) | 92% |
+  | franken_networkx | 21.3 GB | 227 MB | 94x | 51% (tracker) | 96% |
+  | frankensearch | 16.9 GB | 54 MB | 312x | 74% (tracker) | 97% |
+  | frankentui | 11.6 GB | 80 MB | 146x | 65% (tracker) | 98% |
+  | beads_rust | 4.5 GB | 129 MB | 35x | 58% (tracker) | 90% |
+  | ultimate_bug_scanner | 2.0 GB | 38 MB | 52x | 24% (program) | 94% |
+  | fastapi_rust | 393 MB | 6 MB | 71x | 50% (tracker) | 97% |
+  | mcp_agent_mail | 204 MB | 13 MB | 16x | 42% (program) | 91% |
+
+  All ten belong to one owner and were written with agents, so this says nothing about conventional repositories. It does show that the path of a file is the best hint for its delta base.
 - *Target:* object bytes at most 2x packed on frankengit and asupersync, and a clone that mostly copies stored deltas.
 - *Steps:* the encoder with a rebuild-cost bound; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
 - *Proof:* the acceptance on `zy8q.51` and exit test `zy8q.13`.
@@ -251,16 +328,16 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 - *Needs:* the Git oracle fix in `mey1`. *Size:* L. *Closed by existing beads:* **no.**
 
 **Gap 13. No way in for a newcomer** (outcomes 39, 44; DoD 20)
-- *Now:* the README has 28,113 words, no quickstart, and its first usable block is at line 375. Ten claims are overstated.
-- *Target:* the first screen says what works, what does not, and how to clone from a running forge in five minutes.
-- *Steps:* a new opening of about 150 lines; move the integration history to `docs/`; label each main idea "in use", "opt-in" or "planned"; correct the ten claims.
-- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`.
+- *Now:* the README has about 28,000 words, no quickstart, and its first usable block is at line 375. Ten claims are overstated. The path itself is short and works without root, but only the system-wide install guide describes `fg setup`, with about 30 `sudo` commands. `fg setup init` does not print what to run next.
+- *Target:* the first screen says what works and what does not. One command starts a forge in a directory, prints the clone address and the token, and says how to stop it. Within five minutes the reader has pushed, cloned, and used the first three capabilities in the table above.
+- *Steps:* `fg setup start <directory>`, which runs the three existing steps and serves until interrupted; a new opening of about 150 lines; move the integration history to `docs/`; label each main idea "in use", "opt-in" or "planned"; correct the ten claims.
+- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`. It includes one read of the past, one outcome lookup and one repeated write.
 - *Needs:* nothing for a source build; gap 4 for a download. *Size:* M. *Closed by existing beads:* **no.**
 
 **Gap 14. First errors do not help** (outcomes 29, 39)
-- *Now:* four observed cases. `fg token create` without its documented-optional label fails with `CanonicalFramingInvalid`. A wrong scope name makes a whole credentials file "invalid or exceeds its bounds", without line or name. `fg verify-read` prints only "HTTP 409". Merge prints object IDs as byte arrays.
+- *Now:* `fg --help` prints one 2,074-character line, leaves out about 58 commands and exits 2. `fg init`, `fg export`, `fg at` and `fg reflog` print that same line for `--help`. Five more cases. `fg token create` without its documented-optional label fails with `CanonicalFramingInvalid`. A wrong scope name, or right names in the wrong order, makes a whole credentials file "invalid or exceeds its bounds", without line or name. A token in the wrong format starts the server and then fails every request. `fg verify-read` prints the same "HTTP 409" for an old head, a wrong head and an unsupported layout. Merge prints object IDs as byte arrays.
 - *Target:* each error names the input at fault and the next step.
-- *Steps:* fix the four; add an error test for each first-use command.
+- *Steps:* a real `fg --help`, grouped by task, exit 0, generated from the command table so that it cannot omit a command; fix the five cases; add an error test for each first-use command.
 - *Proof:* one bad input per first-use command, checked for the field, the reason and the remedy, without leaking secrets.
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
@@ -281,7 +358,7 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 **Gap 17. Old outside evidence satisfies a new commit** (outcome 26)
 - *Now:* a branch rule names a signer, a claim and a minimum rank. It cannot name the commit, and the evaluation never compares one (`evaluate_satisfied_requirements`). The exporter chooses its own claim rank.
 - *Target:* evidence counts only for the commit it was made for, inside a stated age, at a rank the policy allows that signer.
-- *Steps:* carry the subject commit in the signed record; compare it with the merge candidate; cap rank per signer; add a maximum age.
+- *Steps:* carry the subject commit in the signed record; compare it with the merge candidate, as a required check does (cause A); cap rank per signer; add a maximum age.
 - *Proof:* evidence for the parent commit, expired evidence and an inflated rank are refused next to a valid case.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
 
@@ -407,6 +484,7 @@ flowchart LR
 - Performance figures are the project's own recorded measurements, from several commits and machines. The storage breakdown was measured on December 22 on the live forge.
 - The live tests used a debug build of unknown revision. The code paths are the same at `2685b0f9b`, except where another agent has uncommitted work.
 - The three edited recovery suites and the two new crash drills have not been run at a commit yet.
+- The storage table counts every object reachable from any ref in local clones on December 22. It estimates what whole-object storage would hold; only the first forge was measured on disk.
 - "No bead" means that searches of titles, descriptions and acceptance text found none.
 
 ---
