@@ -19,7 +19,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     eprintln!(
-        "usage: {} --release-gate-probe; target execution requires a caller-supplied matrix and fgit-runner obligation",
+        "usage: {} --release-gate-probe; for host target execution through fgit-runner obligations, invoke `fg release-attempt`",
         fgit_release::ATTEMPT_RUNNER_ENTRYPOINT
     );
     ExitCode::from(2)

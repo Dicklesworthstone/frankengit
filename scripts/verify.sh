@@ -240,15 +240,117 @@ run_release() {
   echo_step "Checking the D14 license gate"
   "$ROOT/scripts/license_gate.sh"
 
-  # The runner probe is intentionally narrower than a release attempt: target
-  # builds require a caller-supplied durable root, exact matrix, and bounded
-  # fgit-runner obligation. Calling the repository-owned entrypoint here keeps
-  # release behavior out of workflow YAML while the lane below remains a typed
-  # exit-3 refusal until the complete native matrix exists.
+  # The runner probe establishes that the L2 attempt-runner vocabulary is wired
+  # into repository-owned tooling. When FGIT_RELEASE_TARGETS is unset, the full
+  # multi-platform matrix remains a typed exit-3 refusal naming the missing
+  # cross-targets. When FGIT_RELEASE_TARGETS is supplied (for example the
+  # host-only matrix FGIT_RELEASE_TARGETS=x86_64-unknown-linux-gnu), this lane
+  # executes fg release-attempt through fgit-runner obligations, journals the
+  # receipt, emits and verifies the root-last signed ReleaseManifest (exit 0),
+  # or exits 3 naming any unsupported requested target with no manifest emitted.
   echo_step "Checking DSR release-attempt runner wiring"
   run_native_tool fgit-release fgit-release-attempt --release-gate-probe
 
-  refuse_dormant "No releasable FrankenGit binary or complete native target matrix exists yet"
+  local requested_targets="${FGIT_RELEASE_TARGETS:-}"
+  if [[ -z "${requested_targets}" ]]; then
+    refuse_dormant "Complete native target matrix unavailable on host (missing targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin); set FGIT_RELEASE_TARGETS=<host-triple> for host-only matrix execution"
+  fi
+
+  local -a target_flags=()
+  local raw_target=''
+  local IFS=','
+  for raw_target in ${requested_targets}; do
+    if [[ -n "${raw_target}" ]]; then
+      target_flags+=(--target "${raw_target}")
+    fi
+  done
+  unset IFS
+  if [[ "${#target_flags[@]}" -eq 0 ]]; then
+    printf 'verify: FGIT_RELEASE_TARGETS must name at least one target triple\n' >&2
+    return 2
+  fi
+
+  local fg_binary="${FG_BIN:-}"
+  if [[ -z "${fg_binary}" || ! -x "${fg_binary}" ]]; then
+    echo_step "Building fg for DSR release-attempt execution"
+    prepare_native_tools
+    build_native_tools -p fgit-cli --bin fg
+    fg_binary="$(native_binary_path fg)"
+    [[ -x "${fg_binary}" ]] || {
+      printf 'verify: no returned native executable at %s\n' "${fg_binary}" >&2
+      return 1
+    }
+  else
+    prepare_native_tools
+  fi
+
+  local release_repo="${FGIT_RELEASE_REPO_ROOT:-$ROOT}"
+  local release_commit="${FGIT_RELEASE_COMMIT:-}"
+  if [[ -z "${release_commit}" ]]; then
+    release_commit="$(git -C "${release_repo}" rev-parse --verify HEAD)" || {
+      printf 'verify: cannot resolve HEAD commit in %s\n' "${release_repo}" >&2
+      return 2
+    }
+  fi
+
+  local attempt_root="${FGIT_RELEASE_ATTEMPT_ROOT:-${VERIFY_TARGET_DIRECTORY}/release-attempt-$$}"
+  mkdir -p "${attempt_root}"
+  local release_cargo_target="${FGIT_RELEASE_CARGO_TARGET_DIR:-${VERIFY_TARGET_DIRECTORY}/release-cargo-target}"
+  local key_file="${FGIT_RELEASE_KEY_FILE:-}"
+  if [[ -z "${key_file}" ]]; then
+    key_file="${attempt_root}/ephemeral-test-release.key"
+    if [[ ! -f "${key_file}" ]]; then
+      (
+        umask 077
+        printf 'FGIT_RELEASE_KEY_V1\npurpose=package-release\nepoch=1\nroot-secret=%s\n' \
+          "$(printf '%s' "frankengit-verify-release-test-key:${release_commit}" | sha256_stdin)" \
+          >"${key_file}"
+      )
+      chmod 0600 "${key_file}"
+    fi
+  fi
+  local pubkey_file="${attempt_root}/release-verifying.pub"
+  local release_profile="${FGIT_RELEASE_PROFILE:-debug}"
+  local release_bin="${FGIT_RELEASE_BIN:-fg}"
+  local -a extra_flags=(--profile "${release_profile}" --bin "${release_bin}")
+  if [[ -n "${FGIT_RELEASE_PACKAGE:-}" ]]; then
+    extra_flags+=(--package "${FGIT_RELEASE_PACKAGE}")
+  elif [[ "${release_bin}" == "fg" ]]; then
+    extra_flags+=(--package fgit-cli)
+  fi
+  if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+    extra_flags+=(--jobs "${CARGO_BUILD_JOBS}")
+  fi
+
+  echo_step "Executing DSR release-attempt target matrix (${requested_targets})"
+  local run_rc=0
+  "${fg_binary}" release-attempt run \
+    --repo-root "${release_repo}" \
+    --attempt-root "${attempt_root}" \
+    --source-commit "${release_commit}" \
+    --key-file "${key_file}" \
+    --cargo-target-dir "${release_cargo_target}" \
+    --pubkey-output "${pubkey_file}" \
+    "${extra_flags[@]}" \
+    "${target_flags[@]}" || run_rc=$?
+  if [[ "${run_rc}" -ne 0 ]]; then
+    return "${run_rc}"
+  fi
+
+  echo_step "Verifying root-last signed ReleaseManifest and staged assets"
+  local -a verify_flags=(--profile "${release_profile}" --bin "${release_bin}")
+  if [[ -n "${FGIT_RELEASE_PACKAGE:-}" ]]; then
+    verify_flags+=(--package "${FGIT_RELEASE_PACKAGE}")
+  elif [[ "${release_bin}" == "fg" ]]; then
+    verify_flags+=(--package fgit-cli)
+  fi
+  "${fg_binary}" release-attempt verify \
+    --repo-root "${release_repo}" \
+    --attempt-root "${attempt_root}" \
+    --source-commit "${release_commit}" \
+    --pubkey-file "${pubkey_file}" \
+    "${verify_flags[@]}" \
+    "${target_flags[@]}"
 }
 
 run_lane() {

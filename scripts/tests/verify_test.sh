@@ -555,10 +555,44 @@ OPERATOR_DISPATCH
                 self.assertEqual(build["args"][1:6], ["--locked", "--target", HOST, "--jobs", "1"])
 
     def test_release_runs_probe_and_stays_dormant(self):
-        _, rows = self.invoke("release", 3)
+        result, rows = self.invoke("release", 3)
         native = next(r for r in rows if r["kind"] == "native")
         self.assertEqual(native["binary"], "fgit-release-attempt")
         self.assertEqual(native["args"], ["--release-gate-probe"])
+        self.assertIn("aarch64-apple-darwin", result.stderr)
+
+    def test_release_host_only_matrix_invokes_run_and_verify(self):
+        _, rows = self.invoke("release", 0, {
+            "FGIT_RELEASE_TARGETS": HOST,
+            "FGIT_RELEASE_COMMIT": "1111111111111111111111111111111111111111",
+        })
+        natives = [r for r in rows if r["kind"] == "native"]
+        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fg", "fg"])
+        self.assertEqual(natives[1]["args"][:2], ["release-attempt", "run"])
+        self.assertIn(HOST, natives[1]["args"])
+        self.assertEqual(natives[2]["args"][:2], ["release-attempt", "verify"])
+
+    def test_release_unsupported_target_preserves_exit_3(self):
+        body = '''
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+record = {"kind": "native", "binary": name, "args": sys.argv[1:],
+          "cwd": os.getcwd(), "build_target": os.environ.get("CARGO_BUILD_TARGET")}
+with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
+if name == "fg" and "aarch64-apple-darwin" in sys.argv[1:]:
+    print('{"type":"release_attempt_unavailable","missing_target":"aarch64-apple-darwin"}', file=sys.stderr)
+    sys.exit(3)
+print("caller tool executed")
+'''
+        result, rows = self.invoke("release", 3, {
+            "FGIT_RELEASE_TARGETS": HOST + ",aarch64-apple-darwin",
+            "FGIT_RELEASE_COMMIT": "1111111111111111111111111111111111111111",
+            "TEST_NATIVE_BODY": body,
+        })
+        natives = [r for r in rows if r["kind"] == "native"]
+        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fg"])
+        self.assertIn("aarch64-apple-darwin", result.stderr)
 
     def test_license_refusal_precedes_any_cargo(self):
         _, rows = self.invoke("release", 3, {"TEST_LICENSE_EXIT": "3"})

@@ -598,7 +598,7 @@ fn is_binary_asset_candidate(path: &str) -> bool {
             .any(|suffix| path.ends_with(suffix))
 }
 
-fn parse_commit_oid(raw: &str) -> Result<GitOid, String> {
+pub(crate) fn parse_commit_oid(raw: &str) -> Result<GitOid, String> {
     let alg = match raw.len() {
         40 => GitHashAlgorithm::Sha1,
         64 => GitHashAlgorithm::Sha256,

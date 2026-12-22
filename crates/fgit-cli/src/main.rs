@@ -111,6 +111,31 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     }
     if arguments
         .first()
+        .is_some_and(|argument| argument == "release-attempt")
+    {
+        return match fgit_cli::release_attempt::run_release_attempt(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "release")
+        && arguments.get(1).is_some_and(|sub| sub == "attempt")
+    {
+        return match fgit_cli::release_attempt::run_release_attempt(&arguments[2..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
         .is_some_and(|argument| argument == "release")
         && arguments.get(1).is_some_and(|sub| sub == "rc-manifest")
     {

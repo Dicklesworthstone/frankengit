@@ -6,7 +6,7 @@
 //! working-directory walk as source truth.  The working tree is compared only
 //! after the exact commit tree has been assembled.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
@@ -17,7 +17,7 @@ use fgit_git_object::{
     parse_commit, parse_tree,
 };
 use fgit_pack::{
-    IdxV2, NativeChecksumVerifier, PackLimits, ScalarResolver, read_verified_pack,
+    IdxV2, NativeChecksumVerifier, PackLimits, PackObject, ScalarResolver, read_verified_pack,
     verify_native_object,
 };
 use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
@@ -71,7 +71,7 @@ impl GitObjectTreeAssembler {
     /// local packs.  A missing named commit is a typed `UnknownCommit`; no
     /// ref, branch, current `HEAD`, or `git` subprocess is consulted.
     pub fn assemble(&self, commit: GitOid) -> Result<CommitDerivedSnapshot, SourceSnapshotRefusal> {
-        let store = ObjectStore::open(&self.checkout_root, commit.algorithm())?;
+        let mut store = ObjectStore::open(&self.checkout_root, commit.algorithm())?;
         let (object_type, body) = store.read_object(commit).map_err(|error| match error {
             SourceSnapshotRefusal::ObjectMissing { .. } => {
                 SourceSnapshotRefusal::UnknownCommit { commit }
@@ -282,11 +282,18 @@ const MAX_SOURCE_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 100_000;
 const MAX_PACK_FILES: usize = 128;
 
+struct CachedPack {
+    pack_path: PathBuf,
+    index: IdxV2,
+    objects: Option<Vec<PackObject>>,
+}
+
 struct ObjectStore {
     objects_dir: PathBuf,
     format: GitHashAlgorithm,
     parse_limits: ParseLimits,
     pack_limits: PackLimits,
+    packs: Option<Vec<CachedPack>>,
 }
 
 impl ObjectStore {
@@ -327,10 +334,11 @@ impl ObjectStore {
             format,
             parse_limits,
             pack_limits,
+            packs: None,
         })
     }
 
-    fn read_object(&self, oid: GitOid) -> Result<(ObjectType, Vec<u8>), SourceSnapshotRefusal> {
+    fn read_object(&mut self, oid: GitOid) -> Result<(ObjectType, Vec<u8>), SourceSnapshotRefusal> {
         let text = oid.to_string();
         let loose_path = self.objects_dir.join(&text[..2]).join(&text[2..]);
         match fs::symlink_metadata(&loose_path) {
@@ -367,33 +375,37 @@ impl ObjectStore {
         Ok((object.object_type, object.body))
     }
 
-    fn read_packed(
-        &self,
-        oid: GitOid,
-    ) -> Result<Option<(ObjectType, Vec<u8>)>, SourceSnapshotRefusal> {
+    fn ensure_pack_indexes(&mut self) -> Result<(), SourceSnapshotRefusal> {
+        if self.packs.is_some() {
+            return Ok(());
+        }
         let pack_dir = self.objects_dir.join("pack");
         let entries = match fs::read_dir(&pack_dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.packs = Some(Vec::new());
+                return Ok(());
+            }
             Err(error) => return Err(io_refusal("enumerate pack directory", pack_dir, error)),
         };
-        let mut indexes = Vec::new();
+        let mut index_paths = Vec::new();
         for entry in entries {
             let entry = entry
                 .map_err(|error| io_refusal("read pack directory", pack_dir.clone(), error))?;
             let path = entry.path();
             if path.extension().is_some_and(|extension| extension == "idx") {
-                indexes.push(path);
+                index_paths.push(path);
             }
         }
-        indexes.sort();
-        if indexes.len() > MAX_PACK_FILES {
+        index_paths.sort();
+        if index_paths.len() > MAX_PACK_FILES {
             return Err(SourceSnapshotRefusal::PackRejected { path: pack_dir });
         }
-        for index_path in indexes {
+        let mut cached = Vec::with_capacity(index_paths.len());
+        let mut deadline = || true;
+        for index_path in index_paths {
             let pack_path = index_path.with_extension("pack");
             let index_bytes = read_regular_bounded(&index_path, MAX_OBJECT_STORE_FILE_BYTES)?;
-            let mut deadline = || true;
             let index = IdxV2::parse_verified(
                 &index_bytes,
                 self.format,
@@ -404,56 +416,89 @@ impl ObjectStore {
             .map_err(|_| SourceSnapshotRefusal::PackRejected {
                 path: index_path.clone(),
             })?;
-            if index.lookup(&oid).is_none() {
+            cached.push(CachedPack {
+                pack_path,
+                index,
+                objects: None,
+            });
+        }
+        self.packs = Some(cached);
+        Ok(())
+    }
+
+    fn read_packed(
+        &mut self,
+        oid: GitOid,
+    ) -> Result<Option<(ObjectType, Vec<u8>)>, SourceSnapshotRefusal> {
+        self.ensure_pack_indexes()?;
+        let format = self.format;
+        let pack_limits = &self.pack_limits;
+        let parse_limits = &self.parse_limits;
+        let packs = self.packs.as_mut().expect("pack index cache initialized");
+        let mut deadline = || true;
+        for pack in packs.iter_mut() {
+            if pack.index.lookup(&oid).is_none() {
                 continue;
             }
-            let pack_bytes = read_regular_bounded(&pack_path, MAX_OBJECT_STORE_FILE_BYTES)?;
-            let trailer_length = self.format.digest_len();
-            let Some(trailer) = pack_bytes.get(pack_bytes.len().saturating_sub(trailer_length)..)
-            else {
-                return Err(SourceSnapshotRefusal::PackRejected { path: pack_path });
-            };
-            if trailer != index.pack_checksum().as_bytes() {
-                return Err(SourceSnapshotRefusal::PackRejected { path: pack_path });
-            }
-            let quarantined = read_verified_pack(
-                &pack_bytes,
-                self.format,
-                &self.pack_limits,
-                &mut deadline,
-                &NativeChecksumVerifier,
-            )
-            .map_err(|_| SourceSnapshotRefusal::PackRejected {
-                path: pack_path.clone(),
-            })?;
-            let objects = quarantined
-                .into_scalar_objects(|offset| {
-                    index
-                        .entries()
-                        .iter()
-                        .find(|entry| entry.pack_offset == offset)
-                        .map(|entry| entry.oid)
-                })
+            if pack.objects.is_none() {
+                let pack_bytes =
+                    read_regular_bounded(&pack.pack_path, MAX_OBJECT_STORE_FILE_BYTES)?;
+                let trailer_length = format.digest_len();
+                let Some(trailer) =
+                    pack_bytes.get(pack_bytes.len().saturating_sub(trailer_length)..)
+                else {
+                    return Err(SourceSnapshotRefusal::PackRejected {
+                        path: pack.pack_path.clone(),
+                    });
+                };
+                if trailer != pack.index.pack_checksum().as_bytes() {
+                    return Err(SourceSnapshotRefusal::PackRejected {
+                        path: pack.pack_path.clone(),
+                    });
+                }
+                let quarantined = read_verified_pack(
+                    &pack_bytes,
+                    format,
+                    pack_limits,
+                    &mut deadline,
+                    &NativeChecksumVerifier,
+                )
                 .map_err(|_| SourceSnapshotRefusal::PackRejected {
-                    path: pack_path.clone(),
+                    path: pack.pack_path.clone(),
                 })?;
-            let resolver = ScalarResolver::new(&objects, &(), &self.pack_limits, &mut deadline)
-                .map_err(|_| SourceSnapshotRefusal::PackRejected {
-                    path: pack_path.clone(),
+                let offset_to_oid: BTreeMap<u64, GitOid> = pack
+                    .index
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.pack_offset, entry.oid))
+                    .collect();
+                let objects = quarantined
+                    .into_scalar_objects(|offset| offset_to_oid.get(&offset).copied())
+                    .map_err(|_| SourceSnapshotRefusal::PackRejected {
+                        path: pack.pack_path.clone(),
+                    })?;
+                pack.objects = Some(objects);
+            }
+            let objects = pack.objects.as_deref().expect("cached pack objects");
+            let resolver =
+                ScalarResolver::new(objects, &(), pack_limits, &mut deadline).map_err(|_| {
+                    SourceSnapshotRefusal::PackRejected {
+                        path: pack.pack_path.clone(),
+                    }
                 })?;
             let (object_type, body) =
                 resolver
                     .resolve_id_typed(&oid, &mut deadline)
                     .map_err(|_| SourceSnapshotRefusal::PackRejected {
-                        path: pack_path.clone(),
+                        path: pack.pack_path.clone(),
                     })?;
             verify_native_object(
-                self.format,
+                format,
                 object_type,
                 &body,
                 &oid,
                 AcceptanceProfile::GitCompatibleImport,
-                &self.parse_limits,
+                parse_limits,
             )
             .map_err(|_| SourceSnapshotRefusal::ObjectRejected { oid })?;
             return Ok(Some((object_type, body)));
@@ -462,7 +507,7 @@ impl ObjectStore {
     }
 
     fn collect_tree(
-        &self,
+        &mut self,
         snapshot: &mut TreeSnapshot,
         ancestry: &mut BTreeSet<GitOid>,
         tree: GitOid,
