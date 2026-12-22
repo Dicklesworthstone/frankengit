@@ -35,6 +35,20 @@ request before starting another publication. Queue-prefix preparation IDs
 and watcher configurations bind their profile, even when the resulting Git
 tree is identical. Preserve that setting when resuming an existing run.
 
+To check a specific pair of executables, run the merge smoke suite from
+the checkout that matches the new executable.
+
+```bash
+FG_OLD_BIN=/path/to/old/fg FG_BIN=/path/to/new/fg \
+  scripts/e2e/suites/smokes/merge_preparation.sh
+```
+
+The old executable initializes a temporary node, imports a history without
+attributes and prepares a `path-v1` bundle. The new executable checks the
+candidate, applies the original bundle and repeats the same publication.
+The suite records the checkout revision and each binary digest in
+`merge-attributes.ndjson`. Without `FG_OLD_BIN`, it tests only one executable.
+
 ### Which operations allow an in-place downgrade vs. require a backup restore
 
 Each repository tracks post-baseline on-disk file formats in an authenticated

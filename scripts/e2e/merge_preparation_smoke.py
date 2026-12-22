@@ -315,14 +315,25 @@ def expected_attribute_result(algorithm, history, rule, edit, resolved):
     return root, oid(algorithm, "commit", commit(root, [history["target"], history["source"]], b"prepared merge\n"))
 
 
-def attribute_case(binary, algorithm, case, log, revision, digest):
+def executable(path):
+    binary = path.resolve(strict=True)
+    require(binary.is_file() and os.access(binary, os.X_OK), "fg must be an executable file")
+    sha = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return binary, sha.hexdigest()
+
+
+def attribute_case(current, algorithm, case, log, revision, previous=None):
     rule, edit, kind = case
     with tempfile.TemporaryDirectory(prefix="fg-attributes-") as tmp:
         root = Path(tmp)
         source, node = root / "source", root / "node"
         history = fixture(source, algorithm, case=(rule, edit))
 
-        def step(name, arguments, expected, *, succeeds=True):
+        def step(name, arguments, expected, *, succeeds=True, engine=current):
+            binary, digest = engine
             # Use only controlled labels and product outcome enums in the log.
             # Never include the command, raw output or repository coordinates.
             started = time.monotonic_ns()
@@ -349,8 +360,11 @@ def attribute_case(binary, algorithm, case, log, revision, digest):
                     actual=actual, exit_code=code, elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)) + "\n")
                 log.flush()
 
-        step("init", ["init", node, TENANT, REPOSITORY, algorithm], "exit_zero")
-        step("import", ["import", node, TENANT, REPOSITORY, PRINCIPAL, "attrs-import", source], "exit_zero")
+        # In the upgrade control the first binary owns the entire store until
+        # its bundle has been written. Never reopen an upgraded node with it.
+        initial = previous if previous and not rule else current
+        step("init", ["init", node, TENANT, REPOSITORY, algorithm], "exit_zero", engine=initial)
+        step("import", ["import", node, TENANT, REPOSITORY, PRINCIPAL, "attrs-import", source], "exit_zero", engine=initial)
         bundle = root / "default.bundle"
 
         def command(path, profile=None):
@@ -362,6 +376,11 @@ def attribute_case(binary, algorithm, case, log, revision, digest):
                 args[index + 1] = profile
             return args
 
+        if previous and not rule:
+            original = root / "pre-upgrade.bundle"
+            retained = step("prepare-before-upgrade", command(original, "path-v1"), "prepared", engine=previous)
+            require(retained["profile"] == "path-v1" and not retained["published_to_repository"], "legacy preparation")
+            retained_bytes = original.read_bytes()
         expected = "conflicted" if kind else "prepared"
         result = step("prepare-default", command(bundle), expected, succeeds=not kind)
         explicit = root / "explicit.bundle"
@@ -394,7 +413,12 @@ def attribute_case(binary, algorithm, case, log, revision, digest):
                 require(not legacy.exists() and old["conflicts"][0]["kind"] == "AttributesRequireDriver", "legacy drift")
             else:
                 require(legacy.read_bytes() == bundle.read_bytes(), "unattributed candidate changed")
-                bundle, result = legacy, old
+                if previous:
+                    require(retained_bytes == original.read_bytes() == legacy.read_bytes()
+                            and retained["candidate_commit"] == old["candidate_commit"], "legacy upgrade changed candidate")
+                    bundle, result = original, retained
+                else:
+                    bundle, result = legacy, old
         expected_tree, candidate = expected_attribute_result(algorithm, history, rule, edit, bool(kind))
         actual, objects = inspect_bundle(bundle.read_bytes(), algorithm, history["target"], history["source"])
         require(result["root_tree"] == expected_tree and result["candidate_commit"] == candidate == actual
@@ -431,6 +455,7 @@ def main():
     parser.add_argument("--fg", type=Path, help="path to a real, already-built fg executable")
     parser.add_argument("--self-test", action="store_true", help="test only the independent Python helpers")
     parser.add_argument("--attributes-log", type=Path, help="run the attribute matrix and retain one NDJSON row per fg call")
+    parser.add_argument("--previous-fg", type=Path, help="create the original path-v1 bundle with a historical fg")
     parser.add_argument("--revision", help="checkout SHA of the test harness, independent of fg provenance")
     args = parser.parse_args()
     if args.self_test:
@@ -438,20 +463,20 @@ def main():
         return
     if args.fg is None:
         parser.error("--fg is required; missing runtime evidence is not a skipped success")
-    binary = args.fg.resolve(strict=True)
-    require(binary.is_file() and os.access(binary, os.X_OK), "fg must be an executable file")
-    with binary.open("rb") as stream:
-        sha = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(chunk)
-        digest = sha.hexdigest()
+    current = executable(args.fg)
+    binary, digest = current
+    if args.previous_fg and not args.attributes_log:
+        parser.error("--previous-fg is only valid with --attributes-log")
     if args.attributes_log:
+        previous = executable(args.previous_fg) if args.previous_fg else None
+        if previous and previous[1] == digest:
+            parser.error("upgrade evidence requires two distinct fg binaries")
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", args.revision or ""):
             parser.error("--attributes-log requires the exact --revision")
         with args.attributes_log.open("x", encoding="utf-8") as log:
             for algorithm in ("sha1", "sha256"):
                 for case in ATTRIBUTE_CASES:
-                    attribute_case(binary, algorithm, case, log, args.revision, digest)
+                    attribute_case(current, algorithm, case, log, args.revision, previous)
         return
     print(json.dumps({"type": "binary_under_test", "path": str(binary), "sha256": digest}))
     for algorithm in ("sha1", "sha256"):

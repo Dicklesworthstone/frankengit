@@ -15,8 +15,15 @@ fge_smoke_campaign merge_preparation_smoke SMOKE-MERGE-PREPARATION 'merge_prepar
 fge_phase action
 fge_context attributes_bead frankengit-merge-gitattributes-default-jom8r
 steps=$(fge_artifact_path merge-attributes.ndjson)
+previous=()
+if [[ -n ${FG_OLD_BIN:-} ]]; then
+    previous=(--previous-fg "$FG_OLD_BIN")
+    fge_context merge_upgrade_control two_binaries
+else
+    fge_context merge_upgrade_control single_binary_only
+fi
 fge_run_timeout "${FGE_SMOKE_TIMEOUT:-1500}" attributes python3 "$E2E_ROOT/merge_preparation_smoke.py" \
-    --fg "$FG_BIN" --attributes-log "$steps" --revision "$(fge__git_revision "$FGE_REPO_ROOT")" || true
+    --fg "$FG_BIN" "${previous[@]}" --attributes-log "$steps" --revision "$(fge__git_revision "$FGE_REPO_ROOT")" || true
 result=$FGE_LAST_EXIT
 fge_phase assert
 if [[ -f $steps ]]; then fge_artifact "$steps" ndjson; fi
