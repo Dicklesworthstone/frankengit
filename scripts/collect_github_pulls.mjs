@@ -71,4 +71,6 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
     return result||error.collection_progress?.directory_created||error.collection_progress?.plan_verified?4:2;
   } finally {clearTimeout(timer);process.removeListener('SIGTERM',abort);process.removeListener('SIGINT',abort);}
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)process.exitCode=await main(process.argv.slice(2));
+// main closes the collection owner and awaits bounded diagnostics. Do not
+// let a timed-out write to a full inherited pipe keep the CLI running.
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)process.exit(await main(process.argv.slice(2)));

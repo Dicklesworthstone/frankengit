@@ -145,10 +145,23 @@ for(const signal of ['SIGTERM','SIGINT','SIGKILL'])test(`fresh process resumes a
   assert((await readFile(join(f.workdir,'captures','batch-000001.json'))).equals(bytes));
 });
 test('CLI deadline leaves the preceding checkpoint and no false completion',async t=>{
-  let block=false;const f=await fixture(t,{alter:s=>{if(block&&s.kind==='reviews'){s.res.writeHead(200,{'content-type':'application/json'});s.res.write('[');return false;}}});
-  result(await run(t,f,[...collect(f),'--max-batches','1']),3);block=true;
-  const stopped=await run(t,f,[...collect(f),'--timeout-ms','100']);assert.equal(stopped.code,4);assert.equal(stopped.stdout,'');
+  let block=false,stalls=0;
+  const f=await fixture(t,{alter:s=>{
+    if(block&&s.kind==='reviews'){
+      stalls++;s.res.writeHead(200,{'content-type':'application/json'});s.res.write('[');return false;
+    }
+  }});
+  const first=result(await run(t,f,[...collect(f),'--max-batches','1']),3);
+  const path=join(f.workdir,'captures','batch-000001.json'),original=await readFile(path);
+  block=true;
+  const stopped=await run(t,f,[...collect(f),'--timeout-ms','1500']);
+  assert.equal(stopped.code,4,stopped.stderr);assert.equal(stopped.stdout,'');assert.equal(stalls,1);
+  const progress=JSON.parse(stopped.stderr).collection_progress;
+  assert.equal(progress.plan_verified,true);assert.equal(progress.new_batches,0);
+  assert.equal(progress.checkpoint_sha256,first.checkpoint_sha256);
   const s=result(await run(t,f,args(f,'status')));assert.equal(s.checkpointed_batches,1);assert.equal(s.complete,false);
+  assert.equal(s.checkpoint_sha256,first.checkpoint_sha256);
+  assert.deepEqual(await readFile(path),original);
   assert(!(await readdir(f.workdir)).includes('complete.json'));
 });
 test('an existing collection cannot be overwritten by CLI preparation',async t=>{

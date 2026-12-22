@@ -90,8 +90,9 @@ async function bounded(promise, milliseconds, message) {
 
 const boundedExit = (run, milliseconds = 4000) => bounded(run.exited, milliseconds, 'CLI did not reap with blocked stdout');
 
-test('operator diagnostics exit after the ten-second write deadline', { concurrency: 3 }, async t => {
-  await Promise.all(['bootstrap_native_branches', 'archive_native_issues', 'fg_source_context'].map(cli =>
+test('operator diagnostics exit after the ten-second write deadline', { concurrency: 4 }, async t => {
+  const commands = ['bootstrap_native_branches', 'archive_native_issues', 'fg_source_context', 'collect_github_pulls'];
+  await Promise.all(commands.map(cli =>
     t.test(cli, { timeout: 20000 }, async t => {
       const args = ['--unknown-option'];
       const normal = launch(t, cli, args, true);
