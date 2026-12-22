@@ -141,7 +141,7 @@ namespaces; partly overlapping roots are refused.
 ### Use an artifact from an earlier run
 
 To build this selection from a saved run, use the
-[`artifact-bind` example](../README.md#feed-a-saved-build-into-a-later-packaging-job).
+[`artifact-bind` example](INTEGRATION_LOG.md#feed-a-saved-build-into-a-later-packaging-job).
 The command accepts a standalone watch or a bound supervisor lane as the
 producer. Use the exact file selector returned by [`artifact-list`](OPERATOR_WORKFLOW_LOG_CUSTODY.md#select-a-saved-run).
 Only files can become retained inputs. Step streams remain available for
