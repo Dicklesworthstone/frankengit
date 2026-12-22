@@ -192,9 +192,9 @@ use fgit_admission::{
     prepare_canonical_commit_for_layout_reusing_closure, ref_state_root, validate_source_import,
 };
 pub use fgit_pack::full_bundle::fetch::BundleRefMapping;
+mod adaptive_combiner;
 #[path = "smart_http/receive_session/bounded_intake.rs"]
 mod bounded_receive_intake;
-mod adaptive_combiner;
 pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
 mod capsule_history;
 pub use capsule_history::SnapshotHistory;
@@ -246,6 +246,11 @@ pub use treefs_workspace::{
     AgentWorkspacePatchInput, AgentWorkspacePatchRefusal, PatchPathReceipt,
     PreparedAgentPatchCandidate, WorkspacePatchCandidate,
 };
+pub use treefs_workspace::{
+    AutonomousLandingNodeError, AutonomousLandingRequest, PreparedQueueHeadBundle,
+    PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle, QueuePrefixEntry, QueueRead,
+    QueueReadRefusal,
+};
 #[cfg(target_os = "linux")]
 pub use treefs_workspace::{
     DEFAULT_ARTIFACT_BYTES, DEFAULT_ARTIFACT_INPUT_TOTAL_BYTES, DEFAULT_ARTIFACT_TOTAL_BYTES,
@@ -270,11 +275,6 @@ pub use treefs_workspace::{
 };
 pub use treefs_workspace::{
     PreparedPullRequestRebaseBundle, PreparedRebaseBundle, RebasePreparationRefusal,
-};
-pub use treefs_workspace::{
-    AutonomousLandingNodeError, AutonomousLandingRequest, PreparedQueueHeadBundle,
-    PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle, QueuePrefixEntry, QueueRead,
-    QueueReadRefusal,
 };
 pub use treefs_workspace::{
     PullRequestCheckEvidence, PullRequestChecksPage, PullRequestChecksReadRefusal,
@@ -1073,6 +1073,10 @@ pub struct DurableAdmissionMaterializer {
     /// Service children share only a verified closure prefix; their exact
     /// admission snapshots above remain independent.
     closure_cache: Option<Arc<closure_selection::AdmissionClosureCache>>,
+    /// Disposable exact-head cumulative-outcome cache shared across service
+    /// children; reused only on exact head match or verified 1-batch extension
+    /// via `CumulativeOutcomes::extend_after_publication_async`.
+    outcome_cache: Option<Arc<outcome_collection::OutcomeCollectionCache>>,
 }
 
 /// An [`AdmissionEvidence`] provider whose roots have been read from the
@@ -2072,9 +2076,11 @@ impl DurableAdmissionMaterializer {
             materialized: RwLock::new(None),
             cache_scope,
             closure_cache: None,
+            outcome_cache: None,
         }
     }
 
+    #[cfg(test)]
     const fn with_closure_cache(
         cache_scope: CacheScope,
         closure_cache: Arc<closure_selection::AdmissionClosureCache>,
@@ -2083,7 +2089,25 @@ impl DurableAdmissionMaterializer {
             materialized: RwLock::new(None),
             cache_scope,
             closure_cache: Some(closure_cache),
+            outcome_cache: None,
         }
+    }
+
+    const fn with_caches(
+        cache_scope: CacheScope,
+        closure_cache: Arc<closure_selection::AdmissionClosureCache>,
+        outcome_cache: Arc<outcome_collection::OutcomeCollectionCache>,
+    ) -> Self {
+        Self {
+            materialized: RwLock::new(None),
+            cache_scope,
+            closure_cache: Some(closure_cache),
+            outcome_cache: Some(outcome_cache),
+        }
+    }
+
+    pub(crate) fn outcome_cache(&self) -> Option<&outcome_collection::OutcomeCollectionCache> {
+        self.outcome_cache.as_deref()
     }
 
     /// Derives and stages every immutable body that an admitted committing
@@ -3742,14 +3766,26 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
         head_key: &'a fgit_authority::HeadKey,
         authenticated: &'a AuthenticatedHead,
     ) -> Result<fgit_authority::CumulativeOutcomes, fgit_authority::OutcomeFailure> {
-        outcome_collection::collect(
-            authority,
-            cx,
-            head_key,
-            authenticated,
-            self.outcome_checkpoint_fabric,
-        )
-        .await
+        if let Some(cache) = self.materializer.outcome_cache() {
+            outcome_collection::collect_cached(
+                cache,
+                authority,
+                cx,
+                head_key,
+                authenticated,
+                self.outcome_checkpoint_fabric,
+            )
+            .await
+        } else {
+            outcome_collection::collect(
+                authority,
+                cx,
+                head_key,
+                authenticated,
+                self.outcome_checkpoint_fabric,
+            )
+            .await
+        }
     }
 
     fn validation_authority(
@@ -9694,6 +9730,10 @@ pub struct NodeConfig {
     /// Verified historical closure prefix, shared across service children but
     /// revalidated against each request's exact authority basis before reuse.
     admission_closure_cache: Arc<closure_selection::AdmissionClosureCache>,
+    /// Disposable exact-head cumulative-outcome cache shared across service
+    /// children; every reuse verifies exact head identity or authenticates
+    /// a one-batch extension against the authority store.
+    outcome_collection_cache: Arc<outcome_collection::OutcomeCollectionCache>,
     /// Verified lexical manifests/catalogs/postings. Every request still
     /// authenticates current source authority and selects its own generation.
     lexical_read_cache: Arc<fgit_graph::lexical::LexicalReadCache>,
@@ -9862,6 +9902,7 @@ impl NodeConfig {
                 ),
             ),
             admission_closure_cache: Arc::new(closure_selection::AdmissionClosureCache::default()),
+            outcome_collection_cache: Arc::new(outcome_collection::OutcomeCollectionCache::new()),
             lexical_read_cache: Arc::new(fgit_graph::lexical::LexicalReadCache::new(
                 fgit_graph::lexical::DEFAULT_LEXICAL_CACHE_BYTES,
             )),
@@ -11041,6 +11082,7 @@ impl NodeConfig {
             ));
         self.admission_closure_cache =
             Arc::new(closure_selection::AdmissionClosureCache::default());
+        self.outcome_collection_cache = Arc::new(outcome_collection::OutcomeCollectionCache::new());
         self.lexical_read_cache = Arc::new(fgit_graph::lexical::LexicalReadCache::new(
             self.lexical_read_cache.max_bytes(),
         ));
@@ -11810,9 +11852,10 @@ impl OneNode {
             pipeline_budget,
             authority,
             pending_object_publication: Mutex::new(None),
-            admission_materializer: DurableAdmissionMaterializer::with_closure_cache(
+            admission_materializer: DurableAdmissionMaterializer::with_caches(
                 admission_cache_scope,
                 Arc::clone(&config.admission_closure_cache),
+                Arc::clone(&config.outcome_collection_cache),
             ),
             head_key,
             fabric,
@@ -15917,7 +15960,10 @@ impl OneNode {
             repository_incarnation_id,
             object_format,
         )?;
-        if self.namespace == namespace && attached_pool.is_none() && self.fabric.attached_dedup_pool().is_none() {
+        if self.namespace == namespace
+            && attached_pool.is_none()
+            && self.fabric.attached_dedup_pool().is_none()
+        {
             return Ok(());
         }
         let fabric = open_local_fabric_with_pool(
@@ -16286,7 +16332,13 @@ fn open_local_fabric(
     max_object_bytes: u64,
     segment_limits: SegmentLimits,
 ) -> Result<LocalFilesystemFabric, NodeRefusal> {
-    open_local_fabric_with_pool(storage_root, namespace, max_object_bytes, segment_limits, None)
+    open_local_fabric_with_pool(
+        storage_root,
+        namespace,
+        max_object_bytes,
+        segment_limits,
+        None,
+    )
 }
 
 fn open_local_fabric_with_pool(

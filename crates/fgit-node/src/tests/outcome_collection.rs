@@ -669,3 +669,279 @@ fn public_terminal_lookup_recovers_recent_decisions_when_older_history_is_missin
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn outcome_collection_cache_extends_incrementally_in_one_read_and_matches_full_collection() {
+    use crate::outcome_collection::{OutcomeCollectionCache, collect_cached};
+    use fgit_authority::{
+        AuthorityLimits, AuthorityVersionToken, CasOutcome, HeadInit, HeadKey, HeadRead,
+        HeadReadReceipt, ImmutableKey, ImmutableRead, PutOutcome, StoreInstanceId,
+    };
+    use fgit_authority_fsqlite::FsqliteAuthorityStore;
+    use fgit_types::HeadGeneration;
+    use std::sync::Mutex;
+
+    struct CountingAuthority<'a> {
+        inner: &'a FsqliteAuthorityStore,
+        immutable_reads: Mutex<usize>,
+    }
+
+    impl<'a> CountingAuthority<'a> {
+        const fn new(inner: &'a FsqliteAuthorityStore) -> Self {
+            Self {
+                inner,
+                immutable_reads: Mutex::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            *self.immutable_reads.lock().unwrap() = 0;
+        }
+
+        fn reads(&self) -> usize {
+            *self.immutable_reads.lock().unwrap()
+        }
+    }
+
+    impl AsyncAuthorityStore for CountingAuthority<'_> {
+        type Context = FsqliteCx;
+
+        fn instance_id(&self) -> StoreInstanceId {
+            AsyncAuthorityStore::instance_id(self.inner)
+        }
+
+        fn limits(&self) -> AuthorityLimits {
+            AsyncAuthorityStore::limits(self.inner)
+        }
+
+        async fn read_immutable(
+            &self,
+            cx: &FsqliteCx,
+            key: &ImmutableKey,
+        ) -> Result<ImmutableRead, AuthorityFailure> {
+            *self.immutable_reads.lock().unwrap() += 1;
+            AsyncAuthorityStore::read_immutable(self.inner, cx, key).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            cx: &FsqliteCx,
+            key: &ImmutableKey,
+            body: &[u8],
+        ) -> Result<PutOutcome, AuthorityFailure> {
+            AsyncAuthorityStore::put_if_absent(self.inner, cx, key, body).await
+        }
+
+        async fn initialize_head(
+            &self,
+            cx: &FsqliteCx,
+            key: &HeadKey,
+            generation: HeadGeneration,
+            body: &[u8],
+        ) -> Result<HeadInit, AuthorityFailure> {
+            AsyncAuthorityStore::initialize_head(self.inner, cx, key, generation, body).await
+        }
+
+        async fn read_head(
+            &self,
+            cx: &FsqliteCx,
+            key: &HeadKey,
+        ) -> Result<HeadRead, AuthorityFailure> {
+            AsyncAuthorityStore::read_head(self.inner, cx, key).await
+        }
+
+        async fn compare_exchange_head(
+            &self,
+            cx: &FsqliteCx,
+            key: &HeadKey,
+            expected: AuthorityVersionToken,
+            generation: HeadGeneration,
+            body: &[u8],
+        ) -> Result<CasOutcome, AuthorityFailure> {
+            AsyncAuthorityStore::compare_exchange_head(
+                self.inner, cx, key, expected, generation, body,
+            )
+            .await
+        }
+
+        async fn authenticate_head_receipt(
+            &self,
+            cx: &FsqliteCx,
+            receipt: &HeadReadReceipt,
+        ) -> Result<AuthenticatedHead, AuthorityFailure> {
+            AsyncAuthorityStore::authenticate_head_receipt(self.inner, cx, receipt).await
+        }
+    }
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = ScratchDirectory::new();
+        let (node, _) =
+            OneNode::init(test_config(scratch.path().to_path_buf()).with_object_format(format))
+                .unwrap();
+        let mut admitted = Vec::new();
+        for index in 0..8 {
+            admitted.push(add_outcome(&node, index));
+        }
+
+        let cache = OutcomeCollectionCache::new();
+        let counted = CountingAuthority::new(&node.authority);
+        let request = node.request_context();
+        let head_8 = authenticated(&node);
+
+        // Cold fill populates the cache and matches full uncached collection.
+        let cold = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_8,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        let oracle_8 = collected(&node, &head_8).unwrap();
+        assert_eq!(cold.observed(), oracle_8.observed());
+        assert_eq!(cold.len(), oracle_8.len());
+        assert!(counted.reads() >= 8);
+
+        // Exact-head hit performs zero immutable reads.
+        counted.reset();
+        let hit = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_8,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        assert_eq!(counted.reads(), 0);
+        assert_eq!(hit.observed(), oracle_8.observed());
+        assert_eq!(hit.len(), oracle_8.len());
+
+        // Single-step decision advances extend via `extend_after_publication_async`
+        // reading ONLY the 1 new decision batch (zero history walk!).
+        for index in 8..10 {
+            admitted.push(add_outcome(&node, index));
+            let next_head = authenticated(&node);
+            counted.reset();
+            let extended = node
+                .runtime()
+                .block_on(collect_cached(
+                    &cache,
+                    &counted,
+                    request.authority(),
+                    &node.head_key,
+                    &next_head,
+                    Some(&node.outcome_checkpoint_fabric),
+                ))
+                .unwrap();
+            assert_eq!(
+                counted.reads(),
+                1,
+                "single-step outcome extension must read only the 1 new decision batch"
+            );
+            let oracle = collected(&node, &next_head).unwrap();
+            assert_eq!(extended.observed(), oracle.observed());
+            assert_eq!(extended.len(), oracle.len());
+            for cmd in &admitted {
+                assert_eq!(
+                    extended.decision_for(cmd.tx_id),
+                    oracle.decision_for(cmd.tx_id)
+                );
+            }
+        }
+
+        // Checkpoint transition falls back safely, then resumes 1-read incremental
+        // extension on the subsequent decision without rereading the archive.
+        let _ = maintain_checkpoint(&node);
+        let head_ckpt = authenticated(&node);
+        counted.reset();
+        let at_ckpt = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_ckpt,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        assert_eq!(at_ckpt.len(), admitted.len());
+
+        admitted.push(add_outcome(&node, 10));
+        let head_11 = authenticated(&node);
+        counted.reset();
+        let post_ckpt = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_11,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        assert_eq!(
+            counted.reads(),
+            1,
+            "post-checkpoint single-step extension must read only 1 decision batch"
+        );
+        let oracle_11 = collected(&node, &head_11).unwrap();
+        assert_eq!(post_ckpt.observed(), oracle_11.observed());
+        assert_eq!(post_ckpt.len(), oracle_11.len());
+
+        // A late read of an older head must not displace the newer cached head.
+        let _ = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_8,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        counted.reset();
+        let still_current = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                request.authority(),
+                &node.head_key,
+                &head_11,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap();
+        assert_eq!(counted.reads(), 0);
+        assert_eq!(still_current.observed(), oracle_11.observed());
+
+        // Cancelled context propagates Cancelled without corrupting the cache.
+        let cancelled = node.request_context();
+        cancelled.authority().cancel();
+        let err = node
+            .runtime()
+            .block_on(collect_cached(
+                &cache,
+                &counted,
+                cancelled.authority(),
+                &node.head_key,
+                &head_11,
+                Some(&node.outcome_checkpoint_fabric),
+            ))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OutcomeFailure::from(AuthorityFailure::Ambiguous(AmbiguityReason::Cancelled))
+        );
+
+        node.shutdown().unwrap();
+    }
+}
