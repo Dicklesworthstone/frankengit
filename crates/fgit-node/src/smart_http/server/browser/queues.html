@@ -138,7 +138,7 @@
             <legend>Complete rebase series</legend>
             <label>Upstream boundary commit (excluded from the replayed source suffix)<input id="candidate-upstream" maxlength="71" autocomplete="off" spellcheck="false"></label>
             <label>When a replayed commit becomes empty<select id="candidate-empty"><option value="stop">Stop for an explicit decision</option><option value="drop">Drop empty commits</option><option value="keep">Keep empty commits</option></select></label>
-            <label>Rebase file matching<select id="candidate-rebase-profile"><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option></select></label>
+            <label>Rebase file matching<select id="candidate-rebase-profile"><option value="builtin-attributes-v1">Built-in attribute rules</option><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option></select></label>
             <p>The source suffix is replayed in order onto the exact target. Original authors and messages are retained; the committer and timestamp above apply to rewritten commits. Every rewritten commit and intermediate change is inspected.</p>
           </fieldset>
           <button id="candidate-prepare" type="button">Prepare and inspect complete candidate</button>

@@ -105,7 +105,7 @@ fn foreground_rebase_refuses_wrong_scope_format_and_incomplete_configuration() {
     for suffix in [
         vec!["--merge-author", "Author <author@example.test>"],
         vec!["--merge-message", "Override source messages"],
-        vec!["--merge-profile", "builtin-attributes-v1"],
+        vec!["--merge-profile", "builtin-attributes-v2"],
         vec!["--ordered-branch-updates"],
     ] {
         let input = [

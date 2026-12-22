@@ -51,7 +51,7 @@ pub(super) struct Input {
     pub request: RebaseRequest,
     pub committer: RebaseCommitter,
     pub limits: PreparationLimits,
-    pub merge_profile: Option<ReplayProfile>,
+    pub merge_profile: ReplayProfile,
     pub resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {

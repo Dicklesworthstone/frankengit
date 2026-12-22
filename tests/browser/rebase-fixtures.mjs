@@ -33,7 +33,7 @@ export async function fixture(algorithm = 'sha1', count = 2) {
     parent = commit; tree = newTree;
   }
   const bundle = utf8.encode('# explicit synthetic bundle for wire-contract tests, NOT native pack validation\n'), sha256 = await digest(bundle, crypto);
-  const prepared = { ...common, ...flags, type: 'rebase_preparation', profile: 'linear-v1', source_head: sourceHead, snapshot_token: head,
+  const prepared = { ...common, ...flags, type: 'rebase_preparation', profile: 'linear-v1', merge_profile: 'builtin-attributes-v1', source_head: sourceHead, snapshot_token: head,
     source_ref: selection.source.ref, source_ref_hex: hex(utf8.encode(selection.source.ref)), onto_ref: selection.onto.ref, onto_ref_hex: hex(utf8.encode(selection.onto.ref)),
     expected_source: source, upstream: parameters.upstream, onto, empty: input.empty, committer: input.committer, timestamp: input.timestamp,
     original_authors_preserved: true, original_messages_preserved: true, original_signatures_copied: false, author_identity_verified: false,

@@ -234,7 +234,7 @@ export function mountRebase(doc, options = {}) {
     c.source.value=selection.source.ref;c.onto.value=selection.onto.ref;c.format.value=selection.scope.format;
     for(const id of ['upstream','empty','committer','timestamp'])c[id].value=String(command[id]);
     c['max-commits'].value=String(command.max_commits);
-    c['merge-profile'].value=command.merge_profile === 'exact-renames-v1' ? 'exact-renames-v1' : '';paint();
+    c['merge-profile'].value=command.merge_profile;paint();
     status('Draft loaded locally; no repository request made. Resume explicitly to revalidate. It is not an original-publication recovery receipt.');
   }));
   c['resume-draft'].addEventListener('click',()=>perform(async()=>{

@@ -86,8 +86,9 @@ function context(input) {
   for (const key of ['tenant', 'repository', 'incarnation']) principal(input.scope[key]);
   integer(input.number, 'PR number', 1); snapshot(input.head); opaque(input.sourceHead);
   const raw = input.command, command = rebasePreparationCommand(subject(raw), {
-    upstream: raw.upstream, committer: raw.committer, timestamp: raw.timestamp, empty: raw.empty,
+    upstream: raw.upstream, committer: raw.committer, timestamp: raw.timestamp, empty: raw.empty, merge_profile: raw.merge_profile,
   });
+  if (!Object.hasOwn(raw, 'merge_profile')) delete command.merge_profile;
   candidateKeys(raw, Object.keys(command));
   if (raw.profile !== 'path-v1' || input.scope.format !== command.object_format) candidateFail('candidate_rebase_history_context');
   return { ...input, command };
@@ -119,7 +120,7 @@ function strictReceipts(report, recipes, algorithm) {
   }
 }
 function strictStop(report, recipes, algorithm) {
-  candidateKeys(report, [...STOP_FIELDS, ...(recipes.length ? REBASE_RECEIPT_FIELDS : [])]);
+  candidateKeys(report, [...STOP_FIELDS, ...(Object.hasOwn(report, 'merge_profile') ? ['merge_profile'] : []), ...(recipes.length ? REBASE_RECEIPT_FIELDS : [])]);
   if (!['conflicted', 'became_empty'].includes(report.state) || report.original_authors_preserved !== true ||
       report.original_messages_preserved !== true || report.original_signatures_copied !== false ||
       report.author_identity_verified !== false) candidateFail('candidate_rebase_original_stop_required');

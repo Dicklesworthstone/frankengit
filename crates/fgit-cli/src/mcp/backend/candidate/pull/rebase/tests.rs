@@ -28,7 +28,7 @@ fn exact_pr_rebase_parser_requires_explicit_policy_and_never_accepts_publication
         let valid = args(format);
         let parsed = parse(&valid, format).unwrap();
         assert_eq!(parsed.limits.max_commits, MAX_COMMITS);
-        assert_eq!(parsed.merge_profile, None);
+        assert_eq!(parsed.merge_profile, ReplayProfile::BuiltinAttributesV1);
         for field in valid.keys() {
             let mut bad = valid.clone();
             bad.remove(field);
@@ -74,15 +74,16 @@ fn explicit_replay_algorithm_is_closed_optional_and_absent_from_inspection() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for mut input in [args(format), resolution_args(format)] {
             for (name, expected) in [
+                ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
                 input.insert("merge_profile".into(), text(name));
-                assert_eq!(parse(&input, format).unwrap().merge_profile, Some(expected));
+                assert_eq!(parse(&input, format).unwrap().merge_profile, expected);
             }
             for invalid in [
                 text(""),
-                text("builtin-attributes-v1"),
+                text("builtin-attributes-v2"),
                 text("recursive-path-merge-v1"),
                 Value::Bool(true),
                 Value::Null,
@@ -99,7 +100,11 @@ fn explicit_replay_algorithm_is_closed_optional_and_absent_from_inspection() {
         let profile = properties["merge_profile"].object().unwrap();
         assert_eq!(
             profile["enum"],
-            Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")])
+            Value::Array(vec![
+                text("builtin-attributes-v1"),
+                text("path-merge-v1"),
+                text("exact-renames-v1")
+            ])
         );
         let Value::Array(required) = &fields["required"] else {
             panic!()

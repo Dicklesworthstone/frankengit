@@ -43,7 +43,7 @@ impl OneNode {
             committer,
             limits,
             empty_policy,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }

@@ -18,7 +18,7 @@ pub(super) struct Prepare {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub committer: RebaseCommitter,
     pub limits: PreparationLimits,
-    pub merge_profile: Option<ReplayProfile>,
+    pub merge_profile: ReplayProfile,
 }
 #[derive(Debug)]
 pub(super) struct Apply {
@@ -38,12 +38,8 @@ impl Prepare {
         format: GitHashAlgorithm,
     ) -> Result<Self, ApiError> {
         profile(&mut fields, format)?;
-        let merge_profile = match fields.remove("merge_profile").as_deref() {
-            None => None,
-            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
-            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
-            _ => return Err(ApiError::bad("unsupported_rebase_merge_profile")),
-        };
+        let merge_profile = ReplayProfile::from_wire(fields.remove("merge_profile").as_deref())
+            .ok_or_else(|| ApiError::bad("unsupported_rebase_merge_profile"))?;
         let source = reference(&mut fields, "source_ref", "source_ref_hex")?;
         let onto_ref = reference(&mut fields, "onto_ref", "onto_ref_hex")?;
         if source == onto_ref {
@@ -275,15 +271,16 @@ mod tests {
                 Prepare::parse(input.as_bytes(), format)
                     .unwrap()
                     .merge_profile,
-                None
+                ReplayProfile::BuiltinAttributesV1
             );
             for (name, profile) in [
+                ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
                 let explicit = format!("{input}&merge_profile={name}&max_tree_entries=16");
                 let parsed = Prepare::parse(explicit.as_bytes(), format).unwrap();
-                assert_eq!(parsed.merge_profile, Some(profile));
+                assert_eq!(parsed.merge_profile, profile);
                 assert_eq!(parsed.limits.max_tree_entries, 16);
             }
             for extra in [

@@ -15,7 +15,7 @@ pub(super) struct Command {
     pub(super) expected_head: Option<RepositoryAuthorityHeadId>,
     pub(super) metadata: MergeMetadata,
     pub(super) limits: PreparationLimits,
-    pub(super) merge_profile: Option<ReplayProfile>,
+    pub(super) merge_profile: ReplayProfile,
 }
 impl Command {
     pub(super) fn parse(
@@ -72,12 +72,8 @@ impl Command {
         if take(&mut fields, "profile")? != "path-v1" {
             return Err(ApiError::bad("unsupported_replay_profile"));
         }
-        let merge_profile = match fields.remove("merge_profile").as_deref() {
-            None => None,
-            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
-            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
-            _ => return Err(ApiError::bad("unsupported_replay_merge_profile")),
-        };
+        let merge_profile = ReplayProfile::from_wire(fields.remove("merge_profile").as_deref())
+            .ok_or_else(|| ApiError::bad("unsupported_replay_merge_profile"))?;
         if take(&mut fields, "object_format")? != format.as_str() {
             return Err(ApiError::bad("object_format_mismatch"));
         }
@@ -228,15 +224,16 @@ mod tests {
                     Command::parse(input.as_bytes(), format, direction)
                         .unwrap()
                         .merge_profile,
-                    None
+                    ReplayProfile::BuiltinAttributesV1
                 );
                 for (name, profile) in [
+                    ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                     ("path-merge-v1", ReplayProfile::PathMergeV1),
                     ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
                 ] {
                     let explicit = format!("{input}&merge_profile={name}&max_tree_entries=16");
                     let parsed = Command::parse(explicit.as_bytes(), format, direction).unwrap();
-                    assert_eq!(parsed.merge_profile, Some(profile));
+                    assert_eq!(parsed.merge_profile, profile);
                     assert_eq!(parsed.limits.max_tree_entries, 16);
                 }
                 for extra in [

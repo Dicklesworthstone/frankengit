@@ -52,7 +52,7 @@ impl OneNode {
             committer,
             limits,
             empty_policy,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }
@@ -117,7 +117,7 @@ impl OneNode {
             limits,
             empty_policy,
             resolutions,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }

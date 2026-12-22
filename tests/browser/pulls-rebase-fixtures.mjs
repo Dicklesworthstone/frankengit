@@ -5,7 +5,7 @@ import { fixture } from './pulls-candidate-fixtures.mjs';
 import { rebasePreparationCommand } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-rebase.mjs';
 
 export const metadata = { committer: 'Maintainer <maintainer@example.invalid>', timestamp: 7, empty: 'stop' };
-export function sample(algorithm = 'sha1', mergeProfile = undefined) {
+export function sample(algorithm = 'sha1', mergeProfile = 'builtin-attributes-v1') {
   const old = fixture(algorithm), width = algorithm === 'sha1' ? 40 : 64;
   const hash = (kind, bytes) => createHash(algorithm).update(`${kind} ${bytes.length}\0`).update(bytes).digest('hex');
   const firstTree = '8'.repeat(width), lastTree = '9'.repeat(width), initialTree = '7'.repeat(width);

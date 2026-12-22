@@ -18,6 +18,7 @@ fn complete_rebase_configuration_preserves_every_replay_parameter() {
         let upstream = "ab".repeat(format.digest_len());
         for (profile_name, expected_profile) in [
             ("path", ReplayProfile::PathMergeV1),
+            ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
             ("exact-renames", ReplayProfile::ExactRenamesV1),
         ] {
             for (empty_name, expected_empty) in [
@@ -80,7 +81,7 @@ fn rebase_requires_explicit_parameters_and_rejects_ignored_merge_inputs() {
         ("--merge-author", "Author <author@example.test>"),
         ("--merge-message", "Replacement message"),
         ("--merge-empty", "automatic"),
-        ("--merge-profile", "builtin-attributes-v1"),
+        ("--merge-profile", "builtin-attributes-v2"),
         ("--merge-profile", "recursive-path-merge-v1"),
         ("--merge-profile", "compact-path-merge-v1"),
         ("--merge-committer", "invalid"),

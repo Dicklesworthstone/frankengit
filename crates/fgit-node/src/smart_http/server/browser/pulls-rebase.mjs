@@ -2,7 +2,7 @@
 // cannot disclose intermediate changes or establish the reviewed candidate.
 import { keys, record, integer, text, oid, subject, SUBJECT_FIELDS, form, pinned, matchSubject,
   fail, unhex, hex, utf8 } from './pulls-core.mjs';
-import { preparationEnvelope, digest, checkedPath, comparisonEntries, joinBytes } from './pulls-candidate.mjs';
+import { replayProfile, preparationEnvelope, digest, checkedPath, comparisonEntries, joinBytes } from './pulls-candidate.mjs';
 
 export const REBASE_MAX_COMMITS = 256;
 const COMMIT_BYTES = 2 * 1024 * 1024;
@@ -22,10 +22,7 @@ export function rebasePreparationCommand(fields, metadata) {
   if (upstream === selected.source_tip || selected.source_tip === selected.target_tip) fail('Rebase requires a nonempty source suffix and distinct tips.');
   const result = { ...selected, profile: 'path-v1', upstream, committer,
     timestamp: integer(metadata.timestamp, 'commit timestamp'), empty: metadata.empty };
-  if (metadata.merge_profile !== undefined) {
-    if (!['path-merge-v1', 'exact-renames-v1'].includes(metadata.merge_profile)) fail('Choose a supported rebase file-matching profile.');
-    result.merge_profile = metadata.merge_profile;
-  }
+  result.merge_profile = replayProfile(metadata.merge_profile);
   form(result); return result;
 }
 

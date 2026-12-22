@@ -337,7 +337,7 @@ function draftKeys(value, names) {
 function draftInput(command) {
   return { upstream: command.upstream, empty: command.empty, committer: command.committer,
     timestamp: command.timestamp, max_commits: command.max_commits,
-    ...(command.merge_profile === undefined ? {} : { merge_profile: command.merge_profile }) };
+    merge_profile: command.merge_profile };
 }
 async function draftHash(draft, crypto) {
   return digest(utf8.encode(JSON.stringify([draft.schema, draft.origin, draft.route, draft.payload])), crypto);
@@ -380,7 +380,8 @@ async function readDraft(value, root, crypto, check) {
   const selection = draftSelection(data.selection);
   draftKeys(data.input, ['upstream', 'empty', 'committer', 'timestamp', 'max_commits',
     ...(Object.hasOwn(data.input, 'merge_profile') ? ['merge_profile'] : [])]);
-  const command = prepareCommand(selection, data.input);
+  // A draft saved before explicit selectors always used the direct path engine.
+  const command = prepareCommand(selection, { merge_profile: 'path-merge-v1', ...data.input });
   if (!Array.isArray(data.recipes) || data.recipes.length > command.max_commits) fail('Too many saved resolution commits.');
   let totalPaths = 0, totalBytes = 0;
   const originals = new Set();

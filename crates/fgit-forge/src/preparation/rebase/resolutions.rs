@@ -108,7 +108,7 @@ pub fn prepare_resolved_rebase<S: RebaseObjectSource>(
         committer,
         limits,
         resolutions,
-        ReplayProfile::PathMergeV1,
+        ReplayProfile::default(),
     )
 }
 

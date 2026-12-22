@@ -139,7 +139,7 @@ export function mountReplay(doc, options = {}) {
     const report = client.report; controls.report.textContent = report ? displayText(JSON.stringify({ direction: report.direction, state: report.state,
       target: report.expected_target, source: report.expected_source, selected_commit: report.selected_commit,
       selected_parent: report.selected_parent, mainline: report.selected_mainline,
-      merge_profile: report.merge_profile ?? 'path-merge-v1', snapshot: report.snapshot_token }, null, 2)) : '';
+      merge_profile: report.merge_profile, snapshot: report.snapshot_token }, null, 2)) : '';
     controls.conflicts.replaceChildren(); controls.candidate.replaceChildren(); rows = [];
     if (report?.state === 'conflicted') {
       const names = report.direction === 'revert' ? { base: 'Base: selected commit', theirs: 'Theirs: selected parent (undo side)' }

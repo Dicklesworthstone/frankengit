@@ -29,7 +29,7 @@ struct Command {
     upstream: GitOid,
     committer: RebaseCommitter,
     empty: EmptyCommitPolicy,
-    merge_profile: Option<ReplayProfile>,
+    merge_profile: ReplayProfile,
     expected_head: Option<RepositoryAuthorityHeadId>,
 }
 fn preparation_field(name: &str) -> bool {
@@ -109,12 +109,8 @@ impl Command {
         if take(&mut fields, "profile")? != "path-v1" {
             return Err(ApiError::bad("unsupported_rebase_profile"));
         }
-        let merge_profile = match fields.remove("merge_profile").as_deref() {
-            None => None,
-            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
-            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
-            Some(_) => return Err(ApiError::bad("unsupported_rebase_merge_profile")),
-        };
+        let merge_profile = ReplayProfile::from_wire(fields.remove("merge_profile").as_deref())
+            .ok_or_else(|| ApiError::bad("unsupported_rebase_merge_profile"))?;
         let version =
             AggregateVersion::try_new(parse_decimal(&take(&mut fields, "pull_request_version")?)?)
                 .ok_or_else(|| ApiError::bad("invalid_pull_request_version"))?;
@@ -207,7 +203,7 @@ pub(super) fn execute(
                 PreparationLimits::default(),
                 command.empty,
                 recipes,
-                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                command.merge_profile,
             ),
             live,
         )
@@ -223,7 +219,7 @@ pub(super) fn execute(
                 &command.committer,
                 PreparationLimits::default(),
                 command.empty,
-                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                command.merge_profile,
             ),
             live,
         )
@@ -271,7 +267,7 @@ pub(in crate::smart_http::server) fn execute_queue(
             &command.committer,
             PreparationLimits::default(),
             command.empty,
-            command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+            command.merge_profile,
         ),
         live,
     )
@@ -460,12 +456,13 @@ fn build(
             ),
         )?;
     }
-    if let Some(profile) = command.merge_profile {
-        append(
-            &mut body,
-            &format!("\"merge_profile\":{},", quote(profile.as_str())),
-        )?;
-    }
+    append(
+        &mut body,
+        &format!(
+            "\"merge_profile\":{},",
+            quote(command.merge_profile.as_str())
+        ),
+    )?;
     if let Some((recipes, receipts)) = resolutions {
         append_rebase_resolution_receipts(
             &mut body,
@@ -667,8 +664,9 @@ mod tests {
             let command =
                 Command::parse(PullRequestNumber::FIRST, valid.as_bytes(), format).unwrap();
             assert_eq!(command.empty, EmptyCommitPolicy::Stop);
-            assert_eq!(command.merge_profile, None);
+            assert_eq!(command.merge_profile, ReplayProfile::BuiltinAttributesV1);
             for (name, profile) in [
+                ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
@@ -677,7 +675,7 @@ mod tests {
                     Command::parse(PullRequestNumber::FIRST, selected.as_bytes(), format)
                         .unwrap()
                         .merge_profile,
-                    Some(profile)
+                    profile
                 );
             }
             for empty in ["stop", "drop", "keep"] {
@@ -697,7 +695,7 @@ mod tests {
                 valid.clone() + "&message=Replace",
                 valid.clone() + "&method=squash",
                 valid.clone() + "&merge_profile=",
-                valid.clone() + "&merge_profile=builtin-attributes-v1",
+                valid.clone() + "&merge_profile=builtin-attributes-v2",
                 valid.clone() + "&merge_profile=recursive-path-merge-v1",
                 valid.clone() + "&merge_profile=exact-renames-v1&merge_profile=path-merge-v1",
                 valid.clone() + "&upstream=0",
@@ -783,8 +781,9 @@ mod tests {
             assert_eq!(recipes.len(), 1);
             assert_eq!(recipes[0].original, command.subject.source_tip);
             assert_eq!(recipes[0].paths[0].path, b"\xff");
-            assert_eq!(command.merge_profile, None);
+            assert_eq!(command.merge_profile, ReplayProfile::BuiltinAttributesV1);
             for (name, profile) in [
+                ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
@@ -797,7 +796,7 @@ mod tests {
                     &mut || true,
                 )
                 .unwrap();
-                assert_eq!(command.merge_profile, Some(profile));
+                assert_eq!(command.merge_profile, profile);
             }
             for invalid in [
                 form(format) + &recipe,

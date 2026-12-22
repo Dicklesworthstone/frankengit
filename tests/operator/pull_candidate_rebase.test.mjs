@@ -235,9 +235,10 @@ for (const algorithm of ['sha1', 'sha256']) for (const method of ['merge-commit'
     const body = method === 'squash' ? Buffer.from(f.commitBody.toString().replace(`parent ${f.selected.source_tip}\n`, '')) : f.commitBody;
     const commit = createHash(algorithm).update(`commit ${body.length}\0`).update(body).digest('hex');
     const bundle = Buffer.from(`opaque ordinary custody fixture ${algorithm} ${method} ${commit}`);
+    delete capture.request.profile;
     capture.request.method = method; capture.request.metadata = { author: 'Test <test@example.invalid>',
       committer: 'Test <test@example.invalid>', timestamp: '1', message: 'Exact candidate\n' };
-    capture.preparation = { ...f.metadata, method, candidate: { ...f.metadata.candidate, commit }, bundle: { bytes: bundle.length, sha256: sha(bundle) } };
+    capture.preparation = { ...f.metadata, profile: 'path-merge-v1', method, candidate: { ...f.metadata.candidate, commit }, bundle: { bytes: bundle.length, sha256: sha(bundle) } };
     capture.inspection = { ...f.inspection, candidate_commit: commit, candidate_commit_body_hex: body.toString('hex'),
       parents: method === 'squash' ? [f.selected.target_tip] : [f.selected.target_tip, f.selected.source_tip],
       bundle: { ...f.inspection.bundle, bytes: bundle.length, sha256: sha(bundle), expanded_bytes: body.length },

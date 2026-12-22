@@ -132,6 +132,7 @@ impl PullRequestMergeWatchConfig {
             PreparationConfig::Merge { profile, .. } => *profile,
             PreparationConfig::Rebase(rebase) => match rebase.profile {
                 ReplayProfile::PathMergeV1 => MergeProfile::PathMergeV1,
+                ReplayProfile::BuiltinAttributesV1 => MergeProfile::BuiltinAttributesV1,
                 ReplayProfile::ExactRenamesV1 => MergeProfile::ExactRenamesV1,
             },
         }

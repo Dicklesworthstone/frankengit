@@ -42,11 +42,15 @@ fn exact_rename_pr_rebases_prepare_resolve_and_reopen_through_the_real_mcp_adapt
             let response = f.protocol_call(NAME, legacy.clone());
             let stopped = content(&response);
             assert_eq!(stopped["state"].text(), Some("conflicted"));
-            assert!(!stopped.contains_key("merge_profile"));
+            assert_eq!(
+                stopped["merge_profile"].text(),
+                Some("builtin-attributes-v1")
+            );
             let mut explicit = legacy.clone();
             explicit.insert("merge_profile".into(), text("path-merge-v1"));
             let mut same = f.call(NAME, &explicit).unwrap().object().unwrap().clone();
             assert_eq!(same.remove("merge_profile"), Some(text("path-merge-v1")));
+            same.insert("merge_profile".into(), text("builtin-attributes-v1"));
             assert_eq!(&same, stopped);
 
             let mut selected = legacy;

@@ -1,7 +1,7 @@
 // Native linear rebase contracts. An explained prefix is never a candidate.
 import { fail, record, keys, copy, integer, text, oid, branch, format, hex, unhex, utf8,
   pinned, binding, principal, opaque, form, json } from './pulls-core.mjs';
-import { digest, joinBytes, findBytes } from './pulls-candidate.mjs';
+import { replayProfile, digest, joinBytes, findBytes } from './pulls-candidate.mjs';
 import { sourceEnvelope, sourceUpload, objectHash } from './source-edit-protocol.mjs';
 import { sourcePath } from './source-edit-patch.mjs';
 export { sourceUpload, objectHash };
@@ -34,13 +34,12 @@ export function prepareCommand(selection, input) {
   const committer = text(input.committer, 1024, 'rebase committer', true);
   if (!/^[^<>]+ <[^<>]+>$/.test(committer)) fail('Committer must use Name <email> syntax.');
   if (!['stop', 'drop', 'keep'].includes(input.empty)) fail('Choose an explicit empty-commit policy.');
-  if (input.merge_profile !== undefined && !['path-merge-v1', 'exact-renames-v1'].includes(input.merge_profile)) fail('Choose a supported rebase merge profile.');
   return { object_format: scope.format, profile: 'linear-v1', source_ref: branch(source.ref), onto_ref: branch(onto.ref),
     expected_source: source.commit, upstream: exactOid(input.upstream, scope.format), expected_onto: onto.commit,
     expected_head: head, empty: input.empty, committer, timestamp: integer(input.timestamp, 'explicit timestamp'),
     max_commits: integer(input.max_commits ?? MAX_COMMITS, 'linear commit limit', 1, MAX_COMMITS), max_conflicts: MAX_CHOICES, max_text_bytes: FILE_BYTES,
     max_objects: 4096, max_output_bytes: BUNDLE_BYTES,
-    ...(input.merge_profile === undefined ? {} : { merge_profile: input.merge_profile }) };
+    merge_profile: replayProfile(input.merge_profile) };
 }
 function identity(value, algorithm) {
   if (value === null) return null;

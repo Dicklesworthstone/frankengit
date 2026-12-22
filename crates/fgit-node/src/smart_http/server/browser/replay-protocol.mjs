@@ -1,7 +1,7 @@
 // One-commit replay is preparation, not authorization or a history rewrite.
 // The existing source publisher admits the resulting single-parent candidate.
 import { fail, keys, record, copy, integer, oid, format, branch, pinned, reference, utf8, hex, unhex, form, json } from './pulls-core.mjs';
-import { digest, joinBytes, findBytes, comparisonEntries } from './pulls-candidate.mjs';
+import { replayProfile, digest, joinBytes, findBytes, comparisonEntries } from './pulls-candidate.mjs';
 import { commitMetadata, noEffects, sourceEnvelope, objectHash, matchReference, PREPARE_LIMIT, METADATA_LIMIT } from './source-edit-protocol.mjs';
 import { sourcePath, fileMode, FILE_LIMIT } from './source-edit-patch.mjs';
 export { PREPARE_LIMIT, FILE_LIMIT };
@@ -18,10 +18,7 @@ export function replayCommand(direction, selected, input) {
     ...commitMetadata({ author: input.author, committer: input.committer, timestamp: input.timestamp, message: input.message }),
     max_conflicts: CONFLICT_LIMIT, max_output_bytes: 8 * 1024 * 1024, max_text_bytes: FILE_LIMIT };
   if (input.mainline !== undefined && input.mainline !== null) command.mainline = integer(input.mainline, 'mainline parent', 1, 65535);
-  if (input.merge_profile !== undefined) {
-    if (!['path-merge-v1', 'exact-renames-v1'].includes(input.merge_profile)) fail('Choose a supported replay merge profile.');
-    command.merge_profile = input.merge_profile;
-  }
+  command.merge_profile = replayProfile(input.merge_profile);
   form(command); return command;
 }
 function side(value, algorithm) {

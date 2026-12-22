@@ -134,6 +134,81 @@ fn clean(source: &Source, request: ReplayRequest) -> PreparedReplay {
 }
 
 #[test]
+fn builtin_default_keeps_the_same_comparison_for_pick_revert_and_rebase() {
+    use super::super::rebase::{
+        EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest, prepare_rebase,
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut s = Source::new(format);
+        let attrs = s.file(b".gitattributes", b"* text=auto\n", 0o100644);
+        let mut tree = |contents: &[u8]| {
+            let file = s.file(b"file", contents, 0o100644);
+            s.store_tree(vec![attrs.clone(), file])
+        };
+        let original = tree(b"one\ntwo\nthree\nfour\nfive\n");
+        let picked = tree(b"one\ntwo\nthree\nfour\nFIVE\n");
+        let local = tree(b"ONE\ntwo\nthree\nfour\nfive\n");
+        let both = tree(b"ONE\ntwo\nthree\nfour\nFIVE\n");
+        let base = s.store_commit(original, &[], "base");
+        let selected = s.store_commit(picked, &[base], "picked");
+        let target = s.store_commit(local, &[base], "target");
+        let combined = s.store_commit(both, &[target], "both");
+        for (direction, onto, expected) in [
+            (ReplayDirection::CherryPick, target, both),
+            (ReplayDirection::Revert, combined, local),
+        ] {
+            let inputs = request(onto, selected, selected, direction);
+            assert_eq!(clean(&s, inputs).tree, expected);
+            let legacy = prepare_replay_with_profile(
+                &s,
+                format,
+                inputs,
+                &metadata(),
+                PreparationLimits::default(),
+                ReplayProfile::PathMergeV1,
+            )
+            .unwrap();
+            assert!(
+                matches!(legacy, ReplayPreparation::Conflicted { conflicts, .. } if conflicts[0].kind == ConflictKind::AttributesRequireDriver)
+            );
+        }
+        let request = RebaseRequest {
+            source_tip: selected,
+            upstream: base,
+            onto: target,
+            empty: EmptyCommitPolicy::Stop,
+        };
+        let committer = RebaseCommitter {
+            identity: "T <t@x>".into(),
+            timestamp: 3,
+        };
+        let outcome = prepare_rebase(
+            &s,
+            format,
+            request,
+            &committer,
+            PreparationLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, RebasePreparation::Clean(plan) if plan.tree == both));
+    }
+}
+
+impl super::super::rebase::RebaseObjectSource for Source {
+    fn rebase_metadata(
+        &self,
+        id: GitOid,
+    ) -> Result<super::super::rebase::RebaseCommitMetadata, MergeSourceError> {
+        self.commit(id)?;
+        Ok(super::super::rebase::RebaseCommitMetadata {
+            author: b"T <t@x> 1 +0000".to_vec(),
+            encoding: None,
+            message: b"picked\n".to_vec(),
+        })
+    }
+}
+
+#[test]
 fn historical_pick_preserves_target_changes_without_replaying_later_source_commits() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut s = Source::new(format);

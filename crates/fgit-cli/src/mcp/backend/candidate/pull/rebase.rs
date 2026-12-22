@@ -44,7 +44,7 @@ struct Input {
     request: RebaseRequest,
     committer: RebaseCommitter,
     limits: PreparationLimits,
-    merge_profile: Option<ReplayProfile>,
+    merge_profile: ReplayProfile,
     resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {
@@ -299,7 +299,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                         &input.committer,
                         input.limits,
                         input.request.empty,
-                        input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                        input.merge_profile,
                     ),
             )
             .map_err(|error| match error {
@@ -336,7 +336,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                     input.limits,
                     input.request.empty,
                     recipes,
-                    input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                    input.merge_profile,
                 ),
         )
     } else {
@@ -354,7 +354,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                         &input.committer,
                         input.limits,
                         input.request.empty,
-                        input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                        input.merge_profile,
                     ),
             )
             .map(|prepared| (prepared, Vec::new()))
@@ -465,9 +465,7 @@ fn render(
     let mut fields = backend.header(prepared.source_head);
     fields.extend(binding(backend));
     fields.extend(subject_fields(&prepared.subject));
-    if let Some(profile) = input.merge_profile {
-        fields.insert("merge_profile".into(), text(profile.as_str()));
-    }
+    fields.insert("merge_profile".into(), text(input.merge_profile.as_str()));
     let kind = if let Some((number, version)) = input.queue {
         fields.insert("queue_number".into(), text(number.get().to_string()));
         fields.insert(

@@ -65,7 +65,7 @@ export function candidateInput(value) {
   const number = String(decimal(value.number, 'candidate PR number', 1));
   if (!['merge-commit', 'squash', 'rebase'].includes(value.method)) candidateFail('invalid_candidate_metadata_or_method');
   const rebase = value.method === 'rebase';
-  if (Object.hasOwn(value, 'profile') && (rebase || !['path-merge-v1', 'builtin-attributes-v1'].includes(value.profile))) {
+  if (Object.hasOwn(value, 'profile') && !['path-merge-v1', 'builtin-attributes-v1'].includes(value.profile)) {
     candidateFail('invalid_candidate_profile');
   }
   candidateKeys(value.metadata, rebase ? ['upstream', 'committer', 'timestamp', 'empty'] : ['author', 'committer', 'timestamp', 'message']);
@@ -113,8 +113,13 @@ function discovery(request, pull, pages, complete = true) {
 }
 function metadataFor(request) { return { ...request.metadata, timestamp: Number(request.metadata.timestamp) }; }
 function nativePreparationCommand(request, fields) {
-  return request.method === 'rebase' ? rebasePreparationCommand(fields, metadataFor(request))
-    : { ...preparationCommand(fields, metadataFor(request), request.method, request.profile), method: request.method };
+  if (request.method === 'rebase') {
+    const command = rebasePreparationCommand(fields, { ...metadataFor(request), merge_profile: request.profile });
+    // Historical captures predate the explicit algorithm echo.
+    if (request.profile === undefined) delete command.merge_profile;
+    return command;
+  }
+  return { ...preparationCommand(fields, metadataFor(request), request.method, request.profile), method: request.method };
 }
 function nativePreparationReply(response, request, observed, resolved = false) {
   return request.method === 'rebase'
@@ -173,7 +178,7 @@ function checkPreparationShape(metadata, method = 'merge-commit', recipes = []) 
     'source_head', 'snapshot_token', 'profile', 'method', 'read_only', 'objects_staged', 'transaction_created', 'published',
     'merge_authorized', 'subject', 'state', 'bundle', 'conflicts'];
   if (method === 'rebase') {
-    candidateKeys(metadata, [...common, 'merge_base', 'committer', 'timestamp', 'empty_policy',
+    candidateKeys(metadata, [...common, ...(Object.hasOwn(metadata, 'merge_profile') ? ['merge_profile'] : []), 'merge_base', 'committer', 'timestamp', 'empty_policy',
       'original_authors_preserved', 'original_messages_preserved', 'original_signatures_copied', 'author_identity_verified',
       'series_complete', 'provisional_steps', 'candidate_commit', 'root_tree', 'stopped_commit', 'step_count', 'steps',
       ...(metadata.state === 'clean' ? ['generated_objects', 'pack_objects', 'borrowed_objects'] : []),
@@ -307,7 +312,7 @@ export async function capturePullCandidate(input, token, options = {}) {
     const request = candidateInput(input); candidateToken(token);
     // Old captures had no selector and always sent path-merge-v1. Pin every
     // new request before exchange so offline validation cannot reinterpret it.
-    if (request.method !== 'rebase') request.profile ??= DEFAULT_MERGE_PROFILE;
+    request.profile ??= DEFAULT_MERGE_PROFILE;
     candidateKeys(options, ['timeoutMs', 'signal', 'ca', 'maxWireBytes', 'maxReviewPages'], []);
     const timeout = integer(options.timeoutMs ?? 30000, 'candidate timeout', 1, 300000), signal = options.signal;
     if (signal !== undefined && !(signal instanceof AbortSignal)) candidateFail('invalid_candidate_signal');
@@ -458,6 +463,7 @@ export async function resolveRebaseCandidate(input, inputAction, token, options 
     if (request.method !== 'rebase' || ![CANDIDATE_CAPTURE_SCHEMA, REBASE_CONTINUATION_CAPTURE_SCHEMA].includes(original.schema) ||
         !['conflicted', 'became_empty'].includes(original.preparation.state)) candidateFail('candidate_rebase_original_stop_required');
     const observed = discovery(request, original.pull, original.review_pages);
+    if (request.profile === undefined) candidateFail('candidate_rebase_profile_changed');
     const selected = await extendRebaseHistory(original.history ?? null, original.preparation, action,
       rebaseContext(request, observed, original.pull), { check: checkpoint });
     // Count the retained prefix plus the surrounding snapshot before network I/O.

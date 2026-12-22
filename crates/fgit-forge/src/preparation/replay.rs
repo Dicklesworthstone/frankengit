@@ -14,14 +14,15 @@ use super::resolution::{
 };
 use super::{
     CommitInput, MergeConflict, MergeEntry, MergeMetadata, MergeObjectSource, MergeSourceError,
-    PlannedMergeObject, Planner, PreparationError, PreparationLimits, renames,
+    PlannedMergeObject, Planner, PreparationError, PreparationLimits, attributes, renames,
 };
 
 /// Explicit tree-construction semantics shared by commit replay and linear
-/// rebase. Existing entry points retain exact-path behavior. Other merge
-/// profiles are not implicitly available to these operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// rebase. The same attribute budget covers the complete series and resolutions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReplayProfile {
+    #[default]
+    BuiltinAttributesV1,
     PathMergeV1,
     ExactRenamesV1,
 }
@@ -30,8 +31,27 @@ impl ReplayProfile {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::BuiltinAttributesV1 => "builtin-attributes-v1",
             Self::PathMergeV1 => "path-merge-v1",
             Self::ExactRenamesV1 => "exact-renames-v1",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(value: Option<&str>) -> Option<Self> {
+        match value {
+            None => Some(Self::default()),
+            Some("builtin-attributes-v1") => Some(Self::BuiltinAttributesV1),
+            Some("path-merge-v1") => Some(Self::PathMergeV1),
+            Some("exact-renames-v1") => Some(Self::ExactRenamesV1),
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn attributes(self) -> attributes::Context {
+        match self {
+            Self::BuiltinAttributesV1 => attributes::Context::builtin(),
+            Self::PathMergeV1 | Self::ExactRenamesV1 => attributes::Context::legacy(false),
         }
     }
 
@@ -41,6 +61,7 @@ impl ReplayProfile {
         base: Option<GitOid>,
         target: GitOid,
         applied: GitOid,
+        attributes: &attributes::Context,
         retained: &BTreeSet<GitOid>,
     ) -> Result<ReplayTreeMerge, PreparationError> {
         if self == Self::ExactRenamesV1
@@ -55,11 +76,13 @@ impl ReplayProfile {
                 target,
                 applied,
                 aligned: merged.comparison.is_some(),
+                attributes: attributes.clone(),
             });
         }
         // A root cherry-pick has no original path correspondence to infer.
         Ok(ReplayTreeMerge {
-            tree: planner.directory(base, target, applied, &[], 0, false)?,
+            tree: planner.directory_context(base, target, applied, &[], 0, attributes)?,
+            attributes: attributes.clone(),
             base,
             target,
             applied,
@@ -76,6 +99,7 @@ pub(super) struct ReplayTreeMerge {
     target: GitOid,
     applied: GitOid,
     aligned: bool,
+    attributes: attributes::Context,
 }
 
 impl ReplayTreeMerge {
@@ -90,7 +114,7 @@ impl ReplayTreeMerge {
             self.base,
             self.target,
             self.applied,
-            &super::attributes::Context::legacy(false),
+            &self.attributes,
             choices,
         )?;
         if self.aligned {
@@ -198,8 +222,8 @@ impl From<MergeSourceError> for ReplayError {
 ///
 /// Merge commits require an explicit mainline. Conflicts carry actual base /
 /// target / applied-side entries and no partial commit. No-op trees create no
-/// empty commit. Attributes, binary conflicts and type conflicts retain the
-/// existing path-v1 planner's refusal/conflict semantics.
+/// empty commit. Stable in-tree attribute rules select the built-in driver.
+/// No filter or external program participates.
 pub fn prepare_replay<S: MergeObjectSource>(
     source: &S,
     format: GitHashAlgorithm,
@@ -213,11 +237,11 @@ pub fn prepare_replay<S: MergeObjectSource>(
         request,
         metadata,
         limits,
-        ReplayProfile::PathMergeV1,
+        ReplayProfile::default(),
     )
 }
 
-/// Replay with an explicit exact-path or exact-identity rename profile.
+/// Replay with an explicit tree construction profile.
 /// Unique regular-file moves carry opposite-side edits to their destinations.
 /// Ambiguity, divergent moves, rename/delete and attribute-dependent moves keep
 /// the existing rename planner's typed refusals; no similarity is inferred.
@@ -253,7 +277,7 @@ pub fn prepare_resolved_replay<S: MergeObjectSource>(
         resolutions,
         metadata,
         limits,
-        ReplayProfile::PathMergeV1,
+        ReplayProfile::default(),
     )
 }
 
@@ -331,26 +355,20 @@ fn prepare_replay_inner<S: MergeObjectSource>(
     };
     let empty = git_object_id(format, GitObjectKind::Tree, &[]);
     let source = EmptyTreeSource { source, empty };
-    let mut planner = Planner {
-        source: &source,
-        format,
-        limits,
-        content_diff_profile: fgit_diff::DiffProfile::MyersMinimal,
-        entries: 0,
-        content_merges: 0,
-        emitted_objects: 0,
-        output_bytes: 0,
-        objects: BTreeMap::new(),
-        trees: BTreeMap::new(),
-        conflicts: Vec::new(),
-        resolutions: BTreeMap::new(),
-    };
+    let mut planner = Planner::new(&source, format, limits);
     let (base, applied) = match request.direction {
         ReplayDirection::CherryPick => (parent_tree, selected.tree),
         ReplayDirection::Revert => (Some(selected.tree), parent_tree.unwrap_or(empty)),
     };
     let retained = BTreeSet::new();
-    let merged = profile.merge_trees(&mut planner, base, target_tree, applied, &retained)?;
+    let merged = profile.merge_trees(
+        &mut planner,
+        base,
+        target_tree,
+        applied,
+        &profile.attributes(),
+        &retained,
+    )?;
     source.checkpoint()?;
     let (tree, receipts) = if let Some(choices) = resolutions {
         merged.resolve(&mut planner, choices, &retained)?

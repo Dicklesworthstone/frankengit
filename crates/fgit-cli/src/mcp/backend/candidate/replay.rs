@@ -60,7 +60,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 choices,
                 &input.metadata,
                 input.limits,
-                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                input.merge_profile,
             ))
             .map(|resolved| (resolved.artifact, resolved.resolutions))
     } else {
@@ -76,7 +76,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 input.expected_head,
                 &input.metadata,
                 input.limits,
-                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                input.merge_profile,
             ))
             .map(|artifact| (artifact, Vec::new()))
     };

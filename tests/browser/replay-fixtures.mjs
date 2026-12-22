@@ -45,7 +45,7 @@ export async function fixture(algorithm = 'sha1') {
       const { fields, files } = upload(call), direction = pathName.split('/')[1], resolving = pathName.endsWith('/resolve');
       const state = resolving ? config.resolvedState : config.state;
       const selected = fields.get('commit'), parent = config.root ? null : selectedParent;
-      const r = { ...source.prepared, type: 'replay_preparation', profile: 'path-v1', direction,
+      const r = { ...source.prepared, type: 'replay_preparation', profile: 'path-v1', merge_profile: 'builtin-attributes-v1', direction,
         source_head: source.selection.source_head, snapshot_token: source.selection.snapshot_token,
         target_ref: fields.get('target_ref'), target_ref_hex: hex(fields.get('target_ref')),
         source_ref: fields.get('source_ref'), source_ref_hex: hex(fields.get('source_ref')),

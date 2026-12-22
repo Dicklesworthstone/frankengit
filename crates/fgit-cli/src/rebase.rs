@@ -18,7 +18,7 @@ use fgit_types::{RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: fg rebase prepare <storage-root> <tenant-id> <repository-id> <source-ref> <output-bundle>\n  --trusted-local --profile path-v1 --onto-ref <visible-branch>\n  --expected-source <tip> --expected-onto <tip> --upstream <exclusive-old-base>\n  --committer <name-and-email> --timestamp <unix-seconds>\n  [--empty stop|drop|keep] [--expected-head <snapshot-token>]\n  [--source-ref-hex] [--onto-ref-hex <bytes>]\n  [--merge-profile path-merge-v1|exact-renames-v1]\n  [--max-commits <n>] [--max-edges <n>] [--max-tree-entries <n>]\n  [--max-output-bytes <n>]
+const USAGE: &str = "usage: fg rebase prepare <storage-root> <tenant-id> <repository-id> <source-ref> <output-bundle>\n  --trusted-local --profile path-v1 --onto-ref <visible-branch>\n  --expected-source <tip> --expected-onto <tip> --upstream <exclusive-old-base>\n  --committer <name-and-email> --timestamp <unix-seconds>\n  [--empty stop|drop|keep] [--expected-head <snapshot-token>]\n  [--source-ref-hex] [--onto-ref-hex <bytes>]\n  [--merge-profile builtin-attributes-v1|path-merge-v1|exact-renames-v1]\n  [--max-commits <n>] [--max-edges <n>] [--max-tree-entries <n>]\n  [--max-output-bytes <n>]
   [--resolve <original-oid>:<path-hex>:base|ours|theirs|delete]...
   [--resolve-file <original-oid>:<path-hex>:100644|100755:<local-file>]...\n\nReplay the linear suffix (upstream, source] onto the exact target, oldest first.\nOriginal author/time/timezone, message bytes and encoding are preserved; old\nsignatures are not reused. Merge commits in the suffix refuse. A conflict or\nnewly-empty stop creates no partial bundle. Original empty commits are kept.
 Resolutions bind original commit IDs, not mutable step numbers. Ours is the
@@ -38,7 +38,7 @@ struct Options {
     head: Option<RepositoryAuthorityHeadId>,
     committer: RebaseCommitter,
     limits: PreparationLimits,
-    merge_profile: Option<ReplayProfile>,
+    merge_profile: ReplayProfile,
     resolutions: Vec<RebaseCommitResolution>,
 }
 
@@ -70,7 +70,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 &options.committer,
                 options.limits,
                 &options.resolutions,
-                options.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                options.merge_profile,
             ))
             .map_err(|e| e.to_string())
     })();
@@ -379,10 +379,11 @@ fn render(
         }
     }
     let resolution_details = resolutions::render(&options.resolutions, resolved_steps, outcome)?;
-    let detail = match options.merge_profile {
-        Some(profile) => format!("\"merge_profile\":{},{}", quote(profile.as_str()), detail),
-        None => detail,
-    };
+    let detail = format!(
+        "\"merge_profile\":{},{}",
+        quote(options.merge_profile.as_str()),
+        detail
+    );
     let receipt = format!(
         concat!(
             "{{\"type\":\"rebase_preparation\",\"schema_version\":1,\"profile\":\"path-v1\",",
@@ -473,7 +474,7 @@ mod tests {
     fn explicit_merge_profiles_are_closed_and_echoed_on_stops() {
         for width in [40, 64] {
             let mut options = parse(&args(width)).unwrap();
-            assert_eq!(options.merge_profile, None);
+            assert_eq!(options.merge_profile, ReplayProfile::BuiltinAttributesV1);
             let head = parse_head(&format!("alg:1:{}", "ab".repeat(32))).unwrap();
             let outcome = RebasePreparation::Stopped {
                 request: options.inputs,
@@ -482,8 +483,10 @@ mod tests {
                 reason: RebaseStop::BecameEmpty,
             };
             let (default, _) = render(&options, head, &outcome, None, 0, 0, &[]).unwrap();
-            assert!(!default.contains("merge_profile"));
+            assert!(default.contains("\"merge_profile\":\"builtin-attributes-v1\","));
+            let default = default.replace("\"merge_profile\":\"builtin-attributes-v1\",", "");
             for (name, profile) in [
+                ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
@@ -495,7 +498,7 @@ mod tests {
                     "16".into(),
                 ]);
                 let explicit = parse(&input).unwrap();
-                assert_eq!(explicit.merge_profile, Some(profile));
+                assert_eq!(explicit.merge_profile, profile);
                 assert_eq!(explicit.limits.max_tree_entries, 16);
                 options.merge_profile = explicit.merge_profile;
                 let (receipt, _) = render(&options, head, &outcome, None, 0, 0, &[]).unwrap();

@@ -156,7 +156,7 @@ impl OneNode {
             expected_head,
             metadata,
             limits,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }
@@ -216,7 +216,7 @@ impl OneNode {
             resolutions,
             metadata,
             limits,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }

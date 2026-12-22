@@ -496,12 +496,16 @@ fn protocol_rebase_follows_the_same_move_through_every_step_and_preserves_public
         let response = fixture.protocol_call(legacy.clone());
         let conflicted = content(&response);
         stopped(conflicted, "conflicted");
-        assert!(!conflicted.contains_key("merge_profile"));
+        assert_eq!(
+            conflicted["merge_profile"].text(),
+            Some("builtin-attributes-v1")
+        );
         let mut path = legacy.clone();
         path.insert("merge_profile".into(), text("path-merge-v1"));
         let path = fixture.call(&path).unwrap();
         let mut path = path.object().unwrap().clone();
         assert_eq!(path.remove("merge_profile"), Some(text("path-merge-v1")));
+        path.insert("merge_profile".into(), text("builtin-attributes-v1"));
         assert_eq!(&path, conflicted);
 
         let mut args = legacy;

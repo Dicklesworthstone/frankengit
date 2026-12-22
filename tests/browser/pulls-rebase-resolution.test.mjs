@@ -152,7 +152,7 @@ for (const algorithm of ['sha1', 'sha256']) for (const mergeProfile of [undefine
   assert.equal(firstRequest.form.get('expected_head'), value.first.snapshot_token);
   assert.deepEqual(firstRequest.form.getAll('resolution'), [`${value.first.stopped_commit}:${value.initialChoices[0].path_hex}:theirs`]);
   assert.equal(firstRequest.form.get('profile'), 'path-v1'); assert.equal(firstRequest.form.get('upstream'), value.fields.merge_base);
-  assert.equal(firstRequest.form.get('merge_profile'), mergeProfile ?? null);
+  assert.equal(firstRequest.form.get('merge_profile'), mergeProfile ?? 'builtin-attributes-v1');
   for (const forbidden of ['method', 'author', 'message', 'principal']) assert.equal(firstRequest.form.has(forbidden), false);
 
   const completing = client.resolveAndInspect(value.finalChoices);
@@ -161,7 +161,7 @@ for (const algorithm of ['sha1', 'sha256']) for (const mergeProfile of [undefine
   const request = await decoded(calls.filter(call => call.path.endsWith('/resolve-rebase')).at(-1));
   assert.equal(request.form.get('expected_head'), value.first.snapshot_token);
   assert.equal(request.form.get('pull_request_version'), '1'); assert.equal(request.form.get('source_tip'), value.fields.source_tip);
-  assert.equal(request.form.get('merge_profile'), mergeProfile ?? null);
+  assert.equal(request.form.get('merge_profile'), mergeProfile ?? 'builtin-attributes-v1');
   assert.deepEqual(request.form.getAll('resolution'), [
     `${value.first.stopped_commit}:${value.initialChoices[0].path_hex}:theirs`,
     `${value.fields.source_tip}:${hex('empty')}:file:100644:file_0`, `${value.fields.source_tip}:ff:file:100755:file_1`,
@@ -444,7 +444,7 @@ for (const algorithm of ['sha1', 'sha256']) for (const mergeProfile of [undefine
   assert.equal(h.calls.filter(call => call.path.endsWith('/resolve-rebase')).length, 2);
   assert.equal(h.calls.filter(call => call.path.endsWith('/inspect-rebase')).length, 1);
   for (const call of h.calls.filter(call => /\/(?:prepare|resolve)-rebase$/.test(call.path))) {
-    assert.equal((await decoded(call)).form.get('merge_profile'), mergeProfile ?? null);
+    assert.equal((await decoded(call)).form.get('merge_profile'), mergeProfile ?? 'builtin-attributes-v1');
   }
   assert.ok(h.calls.every(call => !call.headers['Idempotency-Key'])); h.disconnect();
 });

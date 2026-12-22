@@ -37,7 +37,7 @@ function echoRebase(f) {
 
 for (const algorithm of ['sha1', 'sha256']) {
   for (const direction of ['cherry-pick', 'revert']) {
-    for (const profile of ['path-merge-v1', 'exact-renames-v1']) {
+    for (const profile of ['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1']) {
       test(algorithm + ' ' + direction + ': ' + profile + ' survives preparation and resolution without entering publication fields', async () => {
         const { f, c } = await replay(algorithm); echoReplay(f);
         const input = { ...f.input(), merge_profile: profile };
@@ -65,7 +65,7 @@ for (const algorithm of ['sha1', 'sha256']) {
           [undefined, 'path-merge-v1'], ['exact-renames-v1', 'unknown'],
         ]) {
           const { f, c } = await replay(algorithm); f.config.state = state;
-          f.config.prepare = r => { if (received !== undefined) r.merge_profile = received; };
+          f.config.prepare = r => { if (received === undefined) delete r.merge_profile; else r.merge_profile = received; };
           await assert.rejects(c.prepare(direction, { ...f.input(), ...(requested === undefined ? {} : { merge_profile: requested }) }));
           assert.equal(c.candidate, null); assert.equal(c.report, null);
           assert(!f.calls.some(x => x.path === 'source/inspect' || x.path === 'source/apply'));
@@ -83,7 +83,7 @@ for (const algorithm of ['sha1', 'sha256']) {
       c.disconnect();
     });
   }
-  for (const profile of ['path-merge-v1', 'exact-renames-v1']) {
+  for (const profile of ['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1']) {
     test(algorithm + ' rebase: ' + profile + ' survives saved resolutions, resume, empty continuation and inspection', async () => {
       const { f, c } = await rebase(algorithm); echoRebase(f);
       f.config.sequence = [f.stopped(0)];
@@ -124,7 +124,7 @@ for (const algorithm of ['sha1', 'sha256']) {
       ]) {
         const { f, c } = await rebase(algorithm);
         if (state !== 'clean') f.config.sequence = [f.stopped(0, state)];
-        f.config.prepare = r => { if (received !== undefined) r.merge_profile = received; };
+        f.config.prepare = r => { if (received === undefined) delete r.merge_profile; else r.merge_profile = received; };
         await assert.rejects(c.prepare({ ...f.input, ...(requested === undefined ? {} : { merge_profile: requested }) }));
         assert.equal(c.candidate, null); assert.equal(c.report, null);
         assert(!f.calls.some(x => x.endpoint.endsWith('/inspect') || x.endpoint.endsWith('/apply')));
@@ -132,13 +132,13 @@ for (const algorithm of ['sha1', 'sha256']) {
       }
     }
   });
-  test(algorithm + ': omitted profiles preserve legacy request and draft shapes; unsupported choices refuse locally', async () => {
+  test(algorithm + ': omitted profiles pin built-in attributes in requests and drafts, unsupported choices refuse locally', async () => {
     const a = await replay(algorithm), b = await rebase(algorithm);
-    assert.equal(Object.hasOwn(replayCommand('cherry-pick', a.c.selection.fields, a.f.input()), 'merge_profile'), false);
-    assert.equal(Object.hasOwn(prepareCommand(b.c.selection, b.f.input), 'merge_profile'), false);
+    assert.equal(replayCommand('cherry-pick', a.c.selection.fields, a.f.input()).merge_profile, 'builtin-attributes-v1');
+    assert.equal(prepareCommand(b.c.selection, b.f.input).merge_profile, 'builtin-attributes-v1');
     await b.c.prepare(b.f.input);
     const draft = JSON.parse(JSON.parse(await b.c.exportDraft()).payload);
-    assert.equal(Object.hasOwn(draft.input, 'merge_profile'), false);
+    assert.equal(draft.input.merge_profile, 'builtin-attributes-v1');
     const replayCalls = a.f.calls.length, rebaseCalls = b.f.calls.length;
     for (const merge_profile of [null, '', false, {}, [], 1, 'path-v1', 'linear-v1', 'guess-renames-v1']) {
       await assert.rejects(a.c.prepare('cherry-pick', { ...a.f.input(), merge_profile }));

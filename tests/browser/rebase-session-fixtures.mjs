@@ -39,7 +39,7 @@ export async function fixture(algorithm = 'sha1') {
     const commit = await objectHash('commit', body, algorithm, crypto);
     commits.push({ index:i,commit,parent,tree:trees[i+1],body_hex:hex(body) }); parent=commit;
   }
-  const clean = { type:'rebase_preparation', ...common, source_head:sourceHead,snapshot_token:head,profile:'linear-v1',
+  const clean = { type:'rebase_preparation', merge_profile:'builtin-attributes-v1', ...common, source_head:sourceHead,snapshot_token:head,profile:'linear-v1',
     source_ref:command.source_ref,source_ref_hex:hex(utf8.encode(command.source_ref)),onto_ref:command.onto_ref,onto_ref_hex:hex(utf8.encode(command.onto_ref)),
     expected_source:command.expected_source,upstream,onto,empty:input.empty,committer:input.committer,timestamp:input.timestamp,...flags,
     original_authors_preserved:true,original_messages_preserved:true,original_signatures_copied:false,author_identity_verified:false,

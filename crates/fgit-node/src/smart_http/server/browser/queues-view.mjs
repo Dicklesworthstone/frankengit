@@ -56,7 +56,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   nodes['queue-action'].value ||= 'enqueue'; nodes['target-kind'].value ||= 'text'; nodes['source-kind'].value ||= 'text';
   nodes['page-limit'].value ||= '20'; nodes.priority.value ||= '0';
   nodes['candidate-message-kind'].value ||= 'text'; nodes['candidate-profile'].value ||= 'builtin-attributes-v1';
-  nodes['candidate-empty'].value ||= 'stop'; nodes['candidate-rebase-profile'].value ||= 'path-merge-v1';
+  nodes['candidate-empty'].value ||= 'stop'; nodes['candidate-rebase-profile'].value ||= 'builtin-attributes-v1';
   let prefix = null;
   let generation = 0, operation = null, selected = null, page = null;
   const dynamic = new Set();
@@ -436,7 +436,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     const original = draft(), metadata = action === 'land-rebase'
       ? { method: 'rebase', upstream: nodes['candidate-upstream'].value, committer: nodes['candidate-committer'].value,
         timestamp: number('candidate-timestamp'), empty: nodes['candidate-empty'].value,
-        ...(nodes['candidate-rebase-profile'].value === 'path-merge-v1' ? {} : { merge_profile: nodes['candidate-rebase-profile'].value }) }
+        merge_profile: nodes['candidate-rebase-profile'].value }
       : { author: nodes['candidate-author'].value, committer: nodes['candidate-committer'].value,
         timestamp: number('candidate-timestamp', 1), profile: nodes['candidate-profile'].value, method: candidateMethod(action),
         [nodes['candidate-message-kind'].value === 'hex' ? 'message_hex' : 'message']: nodes['candidate-message'].value };

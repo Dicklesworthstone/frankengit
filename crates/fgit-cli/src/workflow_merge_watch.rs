@@ -139,11 +139,20 @@ pub fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
         if upstream.is_zero() || upstream.to_string() != encoded {
             return Err("--merge-upstream requires a nonzero lowercase native object ID".into());
         }
-        let profile = match fields.get("--merge-profile").copied().unwrap_or("path") {
-            "path" => ReplayProfile::PathMergeV1,
-            "exact-renames" => ReplayProfile::ExactRenamesV1,
-            _ => return Err("rebase --merge-profile must be path or exact-renames".into()),
-        };
+        let profile =
+            match fields
+                .get("--merge-profile")
+                .copied()
+                .unwrap_or("builtin-attributes-v1")
+            {
+                "path" => ReplayProfile::PathMergeV1,
+                "builtin-attributes-v1" => ReplayProfile::BuiltinAttributesV1,
+                "exact-renames" => ReplayProfile::ExactRenamesV1,
+                _ => return Err(
+                    "rebase --merge-profile must be builtin-attributes-v1, path or exact-renames"
+                        .into(),
+                ),
+            };
         let empty_policy = match required("--merge-empty")? {
             "stop" => EmptyCommitPolicy::Stop,
             "drop" => EmptyCommitPolicy::Drop,
@@ -265,6 +274,10 @@ impl Options {
     pub(crate) const fn profile(&self) -> MergeProfile {
         match &self.preparation {
             Preparation::Merge { profile, .. } => *profile,
+            Preparation::Rebase {
+                profile: ReplayProfile::BuiltinAttributesV1,
+                ..
+            } => MergeProfile::BuiltinAttributesV1,
             Preparation::Rebase {
                 profile: ReplayProfile::PathMergeV1,
                 ..

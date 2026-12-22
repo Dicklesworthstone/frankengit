@@ -149,7 +149,7 @@ pub fn prepare_rebase<S: RebaseObjectSource>(
         request,
         committer,
         limits,
-        ReplayProfile::PathMergeV1,
+        ReplayProfile::default(),
     )
 }
 
@@ -237,6 +237,7 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
     let mut tree = history.read(request.onto)?.tree;
     let mut current = request.onto;
     let mut planner = Planner::new(source, format, limits);
+    let attributes = profile.attributes();
     let mut steps = Vec::new();
     steps
         .try_reserve_exact(suffix.len())
@@ -253,8 +254,14 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
                 retained.insert(*id);
             }
         }
-        let result =
-            profile.merge_trees(&mut planner, Some(parent_tree), tree, input.tree, &retained)?;
+        let result = profile.merge_trees(
+            &mut planner,
+            Some(parent_tree),
+            tree,
+            input.tree,
+            &attributes,
+            &retained,
+        )?;
         source.checkpoint()?;
         let merged = if planner.conflicts.is_empty() {
             if choices.remove(&original).is_some() {

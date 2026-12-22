@@ -31,7 +31,7 @@ function harness(f = queueRebaseFixture(), respond = () => null) {
 }
 
 test('queue rebase prepares and inspects every rewritten commit before an explicit guarded landing', async () => {
-  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) for (const profile of [undefined, 'exact-renames-v1']) {
+  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) for (const profile of [undefined, 'path-merge-v1', 'exact-renames-v1']) {
     const h = harness(queueRebaseFixture(algorithm, raw, profile)); await h.connect();
     const result = await h.prepare(), report = result.candidate.inspection;
     assert.equal(result.candidate.method, 'rebase'); assert.equal(report.commit_count, 2);
@@ -42,6 +42,7 @@ test('queue rebase prepares and inspects every rewritten commit before an explic
     assert.equal(h.client.pending, null); assert.deepEqual(h.client.exportCandidateBundle(), h.f.bundle);
     const [prepare, inspect] = h.calls.slice(1), command = new URLSearchParams(prepare.body);
     assert.match(prepare.path, /queues\/7\/prepare-rebase$/); assert.match(inspect.path, /pulls\/1\/inspect-rebase$/);
+    assert.equal(command.get('merge_profile'), profile ?? 'builtin-attributes-v1');
     assert.equal(command.get('upstream'), h.f.commitMetadata.upstream);
     assert.equal(command.get('source_ref_hex'), h.f.refs.source_ref_hex);
     assert.equal(command.get('pull_request_version'), '4'); assert.equal(command.get('policy_epoch'), '1');

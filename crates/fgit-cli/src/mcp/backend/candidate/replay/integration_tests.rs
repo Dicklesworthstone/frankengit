@@ -452,12 +452,16 @@ fn protocol_rename_replay_is_explicit_and_native_inspection_publication_remain_s
         let response = fixture.protocol_call(NAME, legacy.clone());
         let conflicted = content(&response);
         assert_eq!(conflicted["state"].text(), Some("conflicted"));
-        assert!(!conflicted.contains_key("merge_profile"));
+        assert_eq!(
+            conflicted["merge_profile"].text(),
+            Some("builtin-attributes-v1")
+        );
         let mut path = legacy.clone();
         path.insert("merge_profile".into(), text("path-merge-v1"));
         let path = fixture.call(NAME, &path).unwrap();
         let mut path = path.object().unwrap().clone();
         assert_eq!(path.remove("merge_profile"), Some(text("path-merge-v1")));
+        path.insert("merge_profile".into(), text("builtin-attributes-v1"));
         assert_eq!(&path, conflicted);
 
         let mut args = legacy;

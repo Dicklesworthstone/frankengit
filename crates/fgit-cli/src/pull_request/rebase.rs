@@ -34,7 +34,7 @@ usage: fg pr prepare-rebase <storage-root> <tenant-id> <repository-id> <number> 
   (--target-ref <branch> | --target-ref-hex <bytes>) --expected-target <oid>
   --policy-epoch <n> --upstream <exclusive-common-ancestor>
   --committer <name-and-email> --timestamp <unix-seconds> [--empty stop|drop|keep]
-  [--merge-profile path-merge-v1|exact-renames-v1]
+  [--merge-profile builtin-attributes-v1|path-merge-v1|exact-renames-v1]
   [--queue <number> --expected-queue-version <version> --expected-incarnation <id>]
   [--max-commits <1..256>] [--max-edges <n>] [--max-tree-entries <n>] [--max-output-bytes <n>]
 usage: fg pr resolve-rebase <storage-root> <tenant-id> <repository-id> <number> <new-bundle>
@@ -99,7 +99,7 @@ enum Operation {
         committer: RebaseCommitter,
         limits: PreparationLimits,
         empty: EmptyCommitPolicy,
-        merge_profile: Option<ReplayProfile>,
+        merge_profile: ReplayProfile,
         resolutions: Option<(RepositoryAuthorityHeadId, Vec<RebaseCommitResolution>)>,
     },
     Inspect {
@@ -143,7 +143,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                                 *limits,
                                 *empty,
                                 recipes,
-                                merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                                *merge_profile,
                             ),
                         )
                         .map_err(|error| error.to_string())
@@ -160,7 +160,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                             committer,
                             *limits,
                             *empty,
-                            merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                            *merge_profile,
                         ))
                         .map_err(|error| error.to_string())?;
                     if artifact.number != queue.number || artifact.expected_version != queue.version
@@ -185,7 +185,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                             committer,
                             *limits,
                             *empty,
-                            merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                            *merge_profile,
                         ))
                         .map(|prepared| (prepared, Vec::new()))
                         .map_err(|error| error.to_string())
@@ -429,14 +429,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if flags.get("--profile") != Some(&"path-v1") {
             return Err("explicit --profile path-v1 is required".into());
         }
-        let merge_profile = match flags.get("--merge-profile").copied() {
-            None => None,
-            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
-            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
-            Some(_) => {
-                return Err("--merge-profile must be path-merge-v1 or exact-renames-v1".into());
-            }
-        };
+        let merge_profile =
+            crate::commit_replay::parse_merge_profile(flags.get("--merge-profile").copied())?;
         let committer = RebaseCommitter {
             identity: required("--committer")?.to_owned(),
             timestamp: decimal(required("--timestamp")?)?,
@@ -740,10 +734,7 @@ fn render_preparation(
             .bundle
             .as_ref()
             .map_or_else(|| "null".into(), |_| quote(&options.path.to_string_lossy())),
-        merge_profile.map_or_else(String::new, |profile| format!(
-            "\"merge_profile\":{},",
-            quote(profile.as_str())
-        )),
+        format!("\"merge_profile\":{},", quote(merge_profile.as_str())),
         resolution_details,
         details,
     );
@@ -1159,11 +1150,12 @@ mod tests {
                 assert!(matches!(
                     parsed.operation,
                     Operation::Prepare {
-                        merge_profile: None,
+                        merge_profile: ReplayProfile::BuiltinAttributesV1,
                         ..
                     }
                 ));
                 for (name, expected) in [
+                    ("builtin-attributes-v1", ReplayProfile::BuiltinAttributesV1),
                     ("path-merge-v1", ReplayProfile::PathMergeV1),
                     ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
                 ] {
@@ -1175,7 +1167,7 @@ mod tests {
                         "9".into(),
                     ]);
                     assert!(
-                        matches!(parse(&selected).unwrap().operation, Operation::Prepare { merge_profile: Some(profile), limits, .. } if profile == expected && limits.max_tree_entries == 9)
+                        matches!(parse(&selected).unwrap().operation, Operation::Prepare { merge_profile: profile, limits, .. } if profile == expected && limits.max_tree_entries == 9)
                     );
                     selected.extend(["--merge-profile".into(), name.into()]);
                     assert!(parse(&selected).is_err());
@@ -1184,7 +1176,7 @@ mod tests {
                     "",
                     "automatic",
                     "recursive-path-merge-v1",
-                    "builtin-attributes-v1",
+                    "builtin-attributes-v2",
                 ] {
                     let mut selected = input.clone();
                     selected.extend(["--merge-profile".into(), invalid.into()]);
@@ -1281,8 +1273,9 @@ mod tests {
         assert!(receipt.contains("\"candidate_commit\":null"));
         assert!(receipt.contains("\"bundle_created\":false"));
         assert!(receipt.contains("\"published_to_repository\":false"));
-        assert!(!receipt.contains("merge_profile"));
-        for profile in ["path-merge-v1", "exact-renames-v1"] {
+        assert!(receipt.contains("\"merge_profile\":\"builtin-attributes-v1\","));
+        let receipt = receipt.replace("\"merge_profile\":\"builtin-attributes-v1\",", "");
+        for profile in ["builtin-attributes-v1", "path-merge-v1", "exact-renames-v1"] {
             let mut input = args(40, true);
             input.extend(["--merge-profile".into(), profile.into()]);
             let (selected, selected_code) =

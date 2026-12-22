@@ -20,7 +20,7 @@ export function localRebase(algorithm = 'sha1', state = 'clean') {
     version: 5, decision: 'request-changes' });
   const capture = { schema: 'frankengit-pull-candidate-capture-v1', request: { endpoint: 'https://forge.invalid/repo.git',
     scope, number: '1', metadata: { upstream: f.fields.merge_base, committer: metadata.committer,
-      timestamp: String(metadata.timestamp), empty: metadata.empty }, method: 'rebase', expected_head: null },
+      timestamp: String(metadata.timestamp), empty: metadata.empty }, method: 'rebase', expected_head: null, profile: 'builtin-attributes-v1' },
     pull: show({ object_format: algorithm, pull_request: row(1, { data: data({ object_format: algorithm,
       source_tip: f.fields.source_tip, target_tip: f.fields.target_tip }) }) }),
     review_pages: [reviews({ object_format: algorithm, limit: 50, reviews: [review] })],
@@ -90,7 +90,8 @@ export async function rebasePeer(t, { algorithm = 'sha1', state = 'clean', mutat
       } else if (url.pathname === '/repo.git/api/v1/pulls/1/prepare-rebase') {
         assert.equal(r.method, 'POST');
         const command = new URLSearchParams(r.body.toString()); checkRefs(command, capture);
-        assert.equal([...command].length, 12); assert.equal(command.get('profile'), 'path-v1');
+        assert.equal([...command].length, 13); assert.equal(command.get('profile'), 'path-v1');
+        assert.equal(command.get('merge_profile'), 'builtin-attributes-v1');
         for (const key of ['upstream', 'committer', 'timestamp', 'empty']) assert.equal(command.get(key), capture.request.metadata[key]);
         assert.equal(command.has('method'), false); assert.equal(command.has('author'), false); assert.equal(command.has('message'), false);
         if (capture.preparation.state === 'clean') {

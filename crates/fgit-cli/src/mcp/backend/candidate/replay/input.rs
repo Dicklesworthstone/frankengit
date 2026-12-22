@@ -47,7 +47,7 @@ pub(super) struct Input {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub metadata: MergeMetadata,
     pub limits: PreparationLimits,
-    pub merge_profile: Option<ReplayProfile>,
+    pub merge_profile: ReplayProfile,
     pub resolutions: Option<Vec<ConflictResolution>>,
 }
 impl Input {
@@ -259,30 +259,33 @@ pub(in super::super) fn resolutions(args: &Object) -> Result<Vec<ConflictResolut
     Ok(result)
 }
 
-pub(in super::super) fn parse_merge_profile(
-    args: &Object,
-) -> Result<Option<ReplayProfile>, ToolError> {
-    let Some(value) = args.get("merge_profile") else {
-        return Ok(None);
-    };
-    match value.text() {
-        Some("path-merge-v1") => Ok(Some(ReplayProfile::PathMergeV1)),
-        Some("exact-renames-v1") => Ok(Some(ReplayProfile::ExactRenamesV1)),
-        _ => Err(ToolError::invalid("unsupported_replay_merge_profile")),
-    }
+pub(in super::super) fn parse_merge_profile(args: &Object) -> Result<ReplayProfile, ToolError> {
+    let value = args
+        .get("merge_profile")
+        .map(|v| {
+            v.text()
+                .ok_or(ToolError::invalid("unsupported_replay_merge_profile"))
+        })
+        .transpose()?;
+    ReplayProfile::from_wire(value).ok_or(ToolError::invalid("unsupported_replay_merge_profile"))
 }
 
 pub(in super::super) fn merge_profile_schema() -> Value {
     object([
+        ("default", text(ReplayProfile::default().as_str())),
         ("type", text("string")),
         (
             "enum",
-            Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")]),
+            Value::Array(vec![
+                text("builtin-attributes-v1"),
+                text("path-merge-v1"),
+                text("exact-renames-v1"),
+            ]),
         ),
         (
             "description",
             text(
-                "Optional explicit replay merge algorithm. Omission preserves path-merge-v1 and the existing receipt. exact-renames-v1 follows unique equal-blob file moves under the same bounded work allowance; repeat the selection when resolving conflicts.",
+                "Optional explicit replay merge algorithm. The default is builtin-attributes-v1. exact-renames-v1 follows unique equal-blob file moves under the same bounded work allowance; repeat the selection when resolving conflicts.",
             ),
         ),
     ])

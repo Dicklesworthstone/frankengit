@@ -92,12 +92,13 @@ pub(super) fn build(
         quote(&command.committer.identity),
         command.committer.timestamp
     );
-    if let Some(profile) = command.merge_profile {
-        append(
-            &mut body,
-            &format!("\"merge_profile\":{},", quote(profile.as_str())),
-        )?;
-    }
+    append(
+        &mut body,
+        &format!(
+            "\"merge_profile\":{},",
+            quote(command.merge_profile.as_str())
+        ),
+    )?;
     let (status, bundle) = match outcome {
         RebasePreparation::Clean(plan) => {
             if !valid(node.object_format, plan.commit)
@@ -403,7 +404,7 @@ mod tests {
                 timestamp: 1,
             },
             limits: PreparationLimits::default(),
-            merge_profile: None,
+            merge_profile: Default::default(),
         }
     }
     #[test]

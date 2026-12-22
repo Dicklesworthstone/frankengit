@@ -45,6 +45,10 @@ export function mergeMethod(value) {
   return value;
 }
 export const DEFAULT_MERGE_PROFILE = 'builtin-attributes-v1';
+export function replayProfile(value = DEFAULT_MERGE_PROFILE) {
+  if (!['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1'].includes(value)) fail('Choose a supported replay merge profile.');
+  return value;
+}
 export function supportsResolution(profile) {
   return profile === DEFAULT_MERGE_PROFILE || profile === 'path-merge-v1';
 }

@@ -219,7 +219,7 @@ impl OneNode {
             expected_head,
             committer,
             limits,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }
@@ -284,7 +284,7 @@ impl OneNode {
             committer,
             limits,
             resolutions,
-            ReplayProfile::PathMergeV1,
+            ReplayProfile::default(),
         )
         .await
     }
