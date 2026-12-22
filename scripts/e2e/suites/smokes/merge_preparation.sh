@@ -43,7 +43,7 @@ fge_run_timeout "${FGE_SMOKE_TIMEOUT:-1500}" attributes-http python3 -B "$E2E_RO
 result=$FGE_LAST_EXIT
 fge_phase assert
 if [[ -f $http_steps ]]; then fge_artifact "$http_steps" ndjson; fi
-fge_assert_exit SMOKE-MERGE-HTTP 0 "$result" 'Native PR and queue preparation, exact review, protected landing and retry'
+fge_assert_exit SMOKE-MERGE-HTTP 0 "$result" 'MCP and HTTP candidate agreement, exact review, protected landing and retry'
 if [[ ${#browser[@]} == 0 ]]; then
     fge_skip SMOKE-MERGE-BROWSER 'Chrome and Node are required for the served PR resolution checks'
 fi

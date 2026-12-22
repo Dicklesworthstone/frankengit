@@ -188,6 +188,33 @@ Keep the bytes until you have the decision, since a first submission needs
 them. See [preparing the queue head](docs/NATIVE_HTTP_QUEUE_PREPARATION.md)
 and [recovering a landing](docs/NATIVE_HTTP_QUEUES.md).
 
+### Checking a candidate across clients
+
+An agent can prepare the queue head with `fg mcp` and a reviewer can open
+the same pull request in a browser. To compare their results, start with
+the same snapshot, PR version, target and source tips, policy epoch and
+commit metadata. A different timestamp alone can change the commit ID
+while leaving the tree unchanged.
+
+| Question | What to compare |
+| --- | --- |
+| Did both clients use the same rules? | Compare MCP `merge_profile` with HTTP `profile` in the preparation receipts. |
+| Did they compute the same files and modes? | Compare the root tree IDs within the same object format. |
+| Did they produce the same commit? | Compare the commit IDs. These also cover the ordered parents, author, committer and message. |
+| Did they hand off the same bundle? | Compare the SHA-256 digests of the bundle bytes, even for a SHA-1 repository. |
+
+If preparation stops at a conflict, compare the path bytes and conflict
+kind. If it reaches a [resource limit](docs/NATIVE_BUILTIN_ATTRIBUTES_MERGE.md),
+the planner stops before writing a bundle. A short pattern repeated across
+many directories can consume the matching budget even when each file is
+small. The planner caches identical attribute files by object ID and
+charges matching work for each path it evaluates.
+
+On disconnect the PR and queue pages clear draft choices, including the
+replay base and the option to drop empty commits. An unresolved request
+keeps its original bytes and key in memory. Save the recovery receipt
+before leaving the page.
+
 ## Where to go next
 
 | You want to | Read |
