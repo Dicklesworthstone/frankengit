@@ -126,6 +126,8 @@ fn replay_trace(
         if st.bytes_resident > peak_bytes {
             peak_bytes = st.bytes_resident;
         }
+        assert_eq!(st.peak_bytes_resident, peak_bytes, "{policy:?}, key {key}");
+        assert_eq!(st.max_cache_bytes, max_cache_bytes);
     }
 
     let stats = cache.stats();

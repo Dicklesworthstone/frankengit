@@ -414,6 +414,58 @@ fn route_residency_tracker_protects_hot_routes_and_rolls_back_to_lru_baseline() 
 }
 
 #[test]
+fn peak_measures_simultaneous_charges_across_shards_and_survives_clear() {
+    let key = |id: u64| {
+        CacheDomainKey::new(
+            TENANT_A,
+            REPO_A,
+            GitHashAlgorithm::Sha1,
+            CacheKeyKind::ObjectDecode,
+            id,
+        )
+    };
+    // Two shards select the low bit of the big-endian digest prefix.
+    let a = key(0);
+    let b = (1..128)
+        .map(key)
+        .find(|k| k.digest()[7] & 1 != a.digest()[7] & 1)
+        .expect("a key in the other shard");
+    for policy in [
+        EvictionPolicy::LruBaseline,
+        EvictionPolicy::S3FifoStatic,
+        EvictionPolicy::S3FifoAdaptive,
+    ] {
+        let cache = ShardedS3FifoCache::new(8_192, 32, policy, 2);
+        assert_eq!(cache.stats().peak_bytes_resident, 0);
+        cache.insert(a.clone(), 1, 80);
+        assert_eq!(cache.remove(&a), Some(1));
+        cache.insert(b.clone(), 2, 90);
+        assert_eq!(cache.stats().peak_bytes_resident, 90);
+        cache.insert(a.clone(), 3, 70);
+        cache.insert(a.clone(), 4, 30);
+        cache.insert(b.clone(), 5, 100);
+        assert_eq!(cache.stats().bytes_resident, 130);
+        assert_eq!(cache.stats().peak_bytes_resident, 160);
+        assert_eq!(
+            cache.insert(b.clone(), 6, 4097),
+            InsertOutcome::RejectedOversize
+        );
+        assert_eq!(cache.get_cloned(&b), Some(5));
+        cache.clear();
+        let drained = cache.stats();
+        assert_eq!(drained.bytes_resident, 0);
+        assert_eq!(drained.peak_bytes_resident, 160);
+        let json = drained.to_ndjson_json("object_decode");
+        assert!(json.contains("\"peak_bytes_resident\":160,"));
+        assert!(json.contains("\"max_cache_bytes\":8192,"));
+        cache.insert(a.clone(), 7, 100);
+        assert_eq!(cache.stats().peak_bytes_resident, 160);
+        cache.insert(b.clone(), 8, 100);
+        assert_eq!(cache.stats().peak_bytes_resident, 200);
+    }
+}
+
+#[test]
 fn sixteen_shard_concurrent_stress_enforces_byte_ceilings_domain_isolation_and_clean_drain() {
     let cache = Arc::new(ShardedS3FifoCache::<u64, Vec<u8>>::new(
         64 * 1024,
@@ -460,6 +512,7 @@ fn sixteen_shard_concurrent_stress_enforces_byte_ceilings_domain_isolation_and_c
         "concurrent sharded cache exceeded byte cap: {stats:?}"
     );
     assert!(stats.hits > 0 && stats.misses > 0);
+    assert!((stats.bytes_resident..=64 * 1024).contains(&stats.peak_bytes_resident));
 
     // Oversize entry > per-shard cap rejected cleanly without panicking.
     let huge_key = CacheDomainKey::new(
@@ -479,6 +532,7 @@ fn sixteen_shard_concurrent_stress_enforces_byte_ceilings_domain_isolation_and_c
     let drained = cache.stats();
     assert_eq!(drained.entries_resident, 0);
     assert_eq!(drained.bytes_resident, 0);
+    assert_eq!(drained.peak_bytes_resident, stats.peak_bytes_resident);
 
     // Verify A11 loss matrix exact asymmetric costs.
     let matrix = A11LossMatrix::default();

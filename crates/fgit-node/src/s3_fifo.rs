@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
@@ -377,6 +378,10 @@ pub struct S3FifoStats {
     pub a11_rejections: u64,
     pub entries_resident: usize,
     pub bytes_resident: usize,
+    /// Largest simultaneous charge since construction, including before clears.
+    pub peak_bytes_resident: usize,
+    /// Configured charge ceiling. Allocator and queue overhead are excluded.
+    pub max_cache_bytes: usize,
     pub small_entries: usize,
     pub small_bytes: usize,
     pub main_entries: usize,
@@ -391,7 +396,7 @@ impl S3FifoStats {
     #[must_use]
     pub fn to_ndjson_json(&self, cache_name: &str) -> String {
         format!(
-            "{{\"schema\":\"frankengit.e2e.v1\",\"kind\":\"cache_telemetry\",\"cache\":\"{}\",\"policy\":\"{}\",\"hits\":{},\"misses\":{},\"ghost_hits\":{},\"promotions\":{},\"evictions_small\":{},\"evictions_main\":{},\"evictions_lru\":{},\"oversize_bypasses\":{},\"a11_rejections\":{},\"entries_resident\":{},\"bytes_resident\":{},\"small_entries\":{},\"main_entries\":{},\"ghost_entries\":{},\"small_ratio_permille\":{},\"posterior_core\":{}}}",
+            "{{\"schema\":\"frankengit.e2e.v1\",\"kind\":\"cache_telemetry\",\"cache\":\"{}\",\"policy\":\"{}\",\"hits\":{},\"misses\":{},\"ghost_hits\":{},\"promotions\":{},\"evictions_small\":{},\"evictions_main\":{},\"evictions_lru\":{},\"oversize_bypasses\":{},\"a11_rejections\":{},\"entries_resident\":{},\"bytes_resident\":{},\"peak_bytes_resident\":{},\"max_cache_bytes\":{},\"small_entries\":{},\"main_entries\":{},\"ghost_entries\":{},\"small_ratio_permille\":{},\"posterior_core\":{}}}",
             cache_name,
             self.policy.as_str(),
             self.hits,
@@ -405,6 +410,8 @@ impl S3FifoStats {
             self.a11_rejections,
             self.entries_resident,
             self.bytes_resident,
+            self.peak_bytes_resident,
+            self.max_cache_bytes,
             self.small_entries,
             self.main_entries,
             self.ghost_entries,
@@ -436,7 +443,10 @@ struct QueueSlot<V> {
 struct GhostRing {
     capacity: usize,
     order: VecDeque<[u8; 32]>,
-    present: HashMap<[u8; 32], u32>,
+    // Only the latest position is live. A ghost hit removes the index entry
+    // in O(1), leaving a stale position that must never evict a later copy.
+    present: HashMap<[u8; 32], usize>,
+    front: usize,
 }
 
 impl GhostRing {
@@ -445,6 +455,7 @@ impl GhostRing {
             capacity,
             order: VecDeque::new(),
             present: HashMap::new(),
+            front: 0,
         }
     }
 
@@ -457,36 +468,32 @@ impl GhostRing {
         if self.capacity == 0 {
             return;
         }
-        if let Some(count) = self.present.get_mut(&digest) {
-            *count = count.saturating_add(1);
-        } else {
-            self.present.insert(digest, 1);
-        }
+        // Positions are relative to a bounded deque, so wrapping cannot
+        // alias two positions still in the deque.
+        self.present
+            .insert(digest, self.front.wrapping_add(self.order.len()));
         self.order.push_back(digest);
         while self.present.len() > self.capacity {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(count) = self.present.get_mut(&oldest) {
-                if *count <= 1 {
-                    self.present.remove(&oldest);
-                } else {
-                    *count -= 1;
-                }
+            if self.present.get(&oldest) == Some(&self.front) {
+                self.present.remove(&oldest);
             }
+            self.front = self.front.wrapping_add(1);
         }
-        // Keep order bounded even under duplicate pushes.
+        // Reindex live digests in FIFO order without a second ring or map.
         if self.order.len() > self.capacity.saturating_mul(2) {
-            let mut rebuilt = VecDeque::with_capacity(self.present.len());
-            let mut seen = HashMap::with_capacity(self.present.len());
-            for d in self.order.drain(..).rev() {
-                if self.present.contains_key(&d) && !seen.contains_key(&d) {
-                    seen.insert(d, 1_u32);
-                    rebuilt.push_front(d);
-                }
+            let mut position = self.front;
+            self.order.retain(|d| {
+                let live = self.present.get(d) == Some(&position);
+                position = position.wrapping_add(1);
+                live
+            });
+            self.front = 0;
+            for (index, d) in self.order.iter().enumerate() {
+                self.present.insert(*d, index);
             }
-            self.order = rebuilt;
-            self.present = seen;
         }
     }
 
@@ -497,6 +504,7 @@ impl GhostRing {
     fn clear(&mut self) {
         self.order.clear();
         self.present.clear();
+        self.front = 0;
     }
 
     fn len(&self) -> usize {
@@ -518,6 +526,7 @@ pub struct S3FifoCache<K, V> {
     /// Deterministic O(log N) LRU index used ONLY in `EvictionPolicy::LruBaseline`.
     lru_order: BTreeMap<u64, K>,
     lru_next_seq: u64,
+    peak_bytes_resident: usize,
     small_bytes: usize,
     small_entries: usize,
     main_bytes: usize,
@@ -567,6 +576,7 @@ where
             ghost: GhostRing::new(ghost_cap),
             lru_order: BTreeMap::new(),
             lru_next_seq: 1,
+            peak_bytes_resident: 0,
             small_bytes: 0,
             small_entries: 0,
             main_bytes: 0,
@@ -723,19 +733,11 @@ where
 
         // In-place update if already resident.
         if let Some(existing_weight) = self.slots.get(&key).map(|s| s.weight_bytes) {
-            let delta_up = weight_bytes.saturating_sub(existing_weight);
-            if delta_up > 0 {
-                // Temporarily ensure space for weight growth without evicting `key` itself.
-                if let Some(old_slot) = self.remove_slot(&key) {
-                    let outcome = self.insert_fresh(key, key_digest, value, weight_bytes);
-                    if matches!(
-                        outcome,
-                        InsertOutcome::RejectedOversize | InsertOutcome::RejectedByA11
-                    ) {
-                        drop(old_slot);
-                    }
-                    return outcome;
-                }
+            if weight_bytes > existing_weight {
+                // A larger replacement goes through normal admission and may
+                // be rejected. Retire both the old charge and FIFO position.
+                let _ = self.remove_slot(&key);
+                return self.insert_fresh(key, key_digest, value, weight_bytes);
             }
             if let Some(slot) = self.slots.get_mut(&key) {
                 let delta_down = existing_weight.saturating_sub(weight_bytes);
@@ -766,6 +768,15 @@ where
         self.insert_fresh(key, key_digest, value, weight_bytes)
     }
 
+    fn has_room_for(&self, incoming_bytes: usize) -> bool {
+        // A saturating sum hides overflow when the limit is usize::MAX.
+        self.slots.len() < self.config.max_entries
+            && self
+                .resident_bytes()
+                .checked_add(incoming_bytes)
+                .is_some_and(|total| total <= self.config.max_bytes)
+    }
+
     fn insert_fresh(
         &mut self,
         key: K,
@@ -775,9 +786,7 @@ where
     ) -> InsertOutcome {
         if self.config.policy == EvictionPolicy::LruBaseline {
             self.evict_lru_for(weight_bytes);
-            if self.resident_bytes().saturating_add(weight_bytes) > self.config.max_bytes
-                || self.slots.len() >= self.config.max_entries
-            {
+            if !self.has_room_for(weight_bytes) {
                 return InsertOutcome::RejectedOversize;
             }
             let seq = self.lru_next_seq;
@@ -796,6 +805,7 @@ where
             );
             self.main_bytes = self.main_bytes.saturating_add(weight_bytes);
             self.main_entries = self.main_entries.saturating_add(1);
+            self.peak_bytes_resident = self.peak_bytes_resident.max(self.resident_bytes());
             return InsertOutcome::InsertedMain;
         }
 
@@ -858,9 +868,7 @@ where
                 AdmissionAction::Reject => {
                     // Even under severe scan pressure, admit to Small only if
                     // capacity isn't full; otherwise reject & record digest in ghost.
-                    if self.resident_bytes().saturating_add(weight_bytes) <= self.config.max_bytes
-                        && self.slots.len() < self.config.max_entries
-                    {
+                    if self.has_room_for(weight_bytes) {
                         QueueKind::Small
                     } else {
                         self.ghost.insert(key_digest);
@@ -874,13 +882,11 @@ where
         };
 
         self.evict_s3_for(weight_bytes);
-        if self.resident_bytes().saturating_add(weight_bytes) > self.config.max_bytes
-            || self.slots.len() >= self.config.max_entries
-        {
+        if !self.has_room_for(weight_bytes) {
             return InsertOutcome::RejectedOversize;
         }
 
-        match target_queue {
+        let outcome = match target_queue {
             QueueKind::Small => {
                 self.small.push_back(key.clone());
                 self.slots.insert(
@@ -915,14 +921,13 @@ where
                 self.main_entries = self.main_entries.saturating_add(1);
                 InsertOutcome::InsertedMain
             }
-        }
+        };
+        self.peak_bytes_resident = self.peak_bytes_resident.max(self.resident_bytes());
+        outcome
     }
 
     fn evict_lru_for(&mut self, incoming_bytes: usize) {
-        while (self.resident_bytes().saturating_add(incoming_bytes) > self.config.max_bytes
-            || self.slots.len() >= self.config.max_entries)
-            && !self.lru_order.is_empty()
-        {
+        while !self.has_room_for(incoming_bytes) && !self.lru_order.is_empty() {
             let Some((&oldest_seq, _)) = self.lru_order.first_key_value() else {
                 break;
             };
@@ -938,11 +943,7 @@ where
 
     fn evict_s3_for(&mut self, incoming_bytes: usize) {
         let mut guard_steps = self.slots.len().saturating_mul(5).saturating_add(16);
-        while (self.resident_bytes().saturating_add(incoming_bytes) > self.config.max_bytes
-            || self.slots.len() >= self.config.max_entries)
-            && !self.slots.is_empty()
-            && guard_steps > 0
-        {
+        while !self.has_room_for(incoming_bytes) && !self.slots.is_empty() && guard_steps > 0 {
             guard_steps -= 1;
             let prefer_small = self.main_entries == 0
                 || self.small_bytes > self.small_cap_bytes()
@@ -1148,12 +1149,17 @@ where
 
     fn remove_slot(&mut self, key: &K) -> Option<QueueSlot<V>> {
         let removed = self.slots.remove(key)?;
+        // Explicit invalidation and growing replacements can be followed by
+        // immediate reinsertion. Unlink the old key here. Normal evictions
+        // already pop the front and never need to search the queue.
         match removed.queue {
             QueueKind::Small => {
+                self.small.retain(|queued| queued != key);
                 self.small_bytes = self.small_bytes.saturating_sub(removed.weight_bytes);
                 self.small_entries = self.small_entries.saturating_sub(1);
             }
             QueueKind::Main => {
+                self.main.retain(|queued| queued != key);
                 self.main_bytes = self.main_bytes.saturating_sub(removed.weight_bytes);
                 self.main_entries = self.main_entries.saturating_sub(1);
             }
@@ -1171,7 +1177,7 @@ where
         self.remove_slot(key).map(|slot| slot.value)
     }
 
-    /// Clears all resident entries and ghost digests cleanly (zero residual memory).
+    /// Releases entries and ghost digests, retaining capacity and lifetime counters.
     pub fn clear(&mut self) {
         self.slots.clear();
         self.small.clear();
@@ -1200,6 +1206,8 @@ where
             a11_rejections: self.a11_rejections,
             entries_resident: self.slots.len(),
             bytes_resident: self.resident_bytes(),
+            peak_bytes_resident: self.peak_bytes_resident,
+            max_cache_bytes: self.max_bytes(),
             small_entries: self.small_entries,
             small_bytes: self.small_bytes,
             main_entries: self.main_entries,
@@ -1223,6 +1231,8 @@ pub struct ShardedS3FifoCache<K, V> {
     shards: Box<[DomainShard<K, V>]>,
     shard_mask: usize,
     total_max_bytes: usize,
+    resident_bytes: AtomicUsize,
+    peak_bytes_resident: AtomicUsize,
     policy: EvictionPolicy,
 }
 
@@ -1269,6 +1279,8 @@ where
             shards: shards.into_boxed_slice(),
             shard_mask: count - 1,
             total_max_bytes,
+            resident_bytes: AtomicUsize::new(0),
+            peak_bytes_resident: AtomicUsize::new(0),
             policy,
         }
     }
@@ -1312,6 +1324,21 @@ where
         guard.get(key).cloned()
     }
 
+    // Apply one net charge per shard mutation before unlocking. The atomic
+    // total orders overlapping changes, even when shards peak at different
+    // times. The mutexes publish entries, so counters need no memory fences.
+    // Each shard is capped at total_max_bytes / shard_count.
+    fn record_charge(&self, before: usize, after: usize) {
+        if after > before {
+            let delta = after - before;
+            let total = self.resident_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+            self.peak_bytes_resident.fetch_max(total, Ordering::Relaxed);
+        } else if before > after {
+            self.resident_bytes
+                .fetch_sub(before - after, Ordering::Relaxed);
+        }
+    }
+
     /// Inserts a domain-tagged entry into its owning shard under strict byte
     /// and entry caps.
     pub fn insert(&self, key: CacheDomainKey<K>, value: V, weight_bytes: usize) -> InsertOutcome {
@@ -1323,7 +1350,10 @@ where
         let Ok(mut guard) = self.shards[idx].lock() else {
             return InsertOutcome::RejectedOversize;
         };
-        guard.insert(key, digest, value, weight_bytes)
+        let before = guard.resident_bytes();
+        let outcome = guard.insert(key, digest, value, weight_bytes);
+        self.record_charge(before, guard.resident_bytes());
+        outcome
     }
 
     /// Removes a domain-tagged key from its owning shard if present.
@@ -1331,14 +1361,19 @@ where
         let digest = key.digest();
         let idx = self.shard_index(&digest);
         let mut guard = self.shards[idx].lock().ok()?;
-        guard.remove(key)
+        let before = guard.resident_bytes();
+        let removed = guard.remove(key);
+        self.record_charge(before, guard.resident_bytes());
+        removed
     }
 
-    /// Drains all shards cleanly (zero residual memory, zero background tasks).
+    /// Clears each shard in turn, retaining lifetime counters and queue capacity.
     pub fn clear(&self) {
         for shard in &self.shards {
             if let Ok(mut guard) = shard.lock() {
+                let before = guard.resident_bytes();
                 guard.clear();
+                self.record_charge(before, 0);
             }
         }
     }
@@ -1346,6 +1381,14 @@ where
     /// Aggregates counters across all shards into one deterministic snapshot.
     #[must_use]
     pub fn stats(&self) -> S3FifoStats {
+        // Collect in fixed order and hold until the peak and queue sizes are
+        // sampled together. A rolling sum could combine mutually exclusive
+        // charges across shards. Request operations only lock one shard.
+        let guards: Vec<_> = self
+            .shards
+            .iter()
+            .filter_map(|shard| shard.lock().ok())
+            .collect();
         let mut agg = S3FifoStats {
             policy: self.policy,
             hits: 0,
@@ -1359,6 +1402,8 @@ where
             a11_rejections: 0,
             entries_resident: 0,
             bytes_resident: 0,
+            peak_bytes_resident: self.peak_bytes_resident.load(Ordering::Relaxed),
+            max_cache_bytes: self.total_max_bytes,
             small_entries: 0,
             small_bytes: 0,
             main_entries: 0,
@@ -1376,30 +1421,28 @@ where
         };
         let mut ratio_sum = 0_u64;
         let mut observed_shards = 0_u64;
-        for shard in &self.shards {
-            if let Ok(guard) = shard.lock() {
-                let s = guard.stats();
-                agg.hits = agg.hits.saturating_add(s.hits);
-                agg.misses = agg.misses.saturating_add(s.misses);
-                agg.ghost_hits = agg.ghost_hits.saturating_add(s.ghost_hits);
-                agg.promotions = agg.promotions.saturating_add(s.promotions);
-                agg.evictions_small = agg.evictions_small.saturating_add(s.evictions_small);
-                agg.evictions_main = agg.evictions_main.saturating_add(s.evictions_main);
-                agg.evictions_lru = agg.evictions_lru.saturating_add(s.evictions_lru);
-                agg.oversize_bypasses = agg.oversize_bypasses.saturating_add(s.oversize_bypasses);
-                agg.a11_rejections = agg.a11_rejections.saturating_add(s.a11_rejections);
-                agg.entries_resident = agg.entries_resident.saturating_add(s.entries_resident);
-                agg.bytes_resident = agg.bytes_resident.saturating_add(s.bytes_resident);
-                agg.small_entries = agg.small_entries.saturating_add(s.small_entries);
-                agg.small_bytes = agg.small_bytes.saturating_add(s.small_bytes);
-                agg.main_entries = agg.main_entries.saturating_add(s.main_entries);
-                agg.main_bytes = agg.main_bytes.saturating_add(s.main_bytes);
-                agg.ghost_entries = agg.ghost_entries.saturating_add(s.ghost_entries);
-                ratio_sum = ratio_sum.saturating_add(u64::from(s.small_ratio_permille));
-                observed_shards = observed_shards.saturating_add(1);
-                if observed_shards == 1 {
-                    agg.posterior_card = s.posterior_card;
-                }
+        for guard in guards {
+            let s = guard.stats();
+            agg.hits = agg.hits.saturating_add(s.hits);
+            agg.misses = agg.misses.saturating_add(s.misses);
+            agg.ghost_hits = agg.ghost_hits.saturating_add(s.ghost_hits);
+            agg.promotions = agg.promotions.saturating_add(s.promotions);
+            agg.evictions_small = agg.evictions_small.saturating_add(s.evictions_small);
+            agg.evictions_main = agg.evictions_main.saturating_add(s.evictions_main);
+            agg.evictions_lru = agg.evictions_lru.saturating_add(s.evictions_lru);
+            agg.oversize_bypasses = agg.oversize_bypasses.saturating_add(s.oversize_bypasses);
+            agg.a11_rejections = agg.a11_rejections.saturating_add(s.a11_rejections);
+            agg.entries_resident = agg.entries_resident.saturating_add(s.entries_resident);
+            agg.bytes_resident = agg.bytes_resident.saturating_add(s.bytes_resident);
+            agg.small_entries = agg.small_entries.saturating_add(s.small_entries);
+            agg.small_bytes = agg.small_bytes.saturating_add(s.small_bytes);
+            agg.main_entries = agg.main_entries.saturating_add(s.main_entries);
+            agg.main_bytes = agg.main_bytes.saturating_add(s.main_bytes);
+            agg.ghost_entries = agg.ghost_entries.saturating_add(s.ghost_entries);
+            ratio_sum = ratio_sum.saturating_add(u64::from(s.small_ratio_permille));
+            observed_shards = observed_shards.saturating_add(1);
+            if observed_shards == 1 {
+                agg.posterior_card = s.posterior_card;
             }
         }
         if let Some(avg) = ratio_sum.checked_div(observed_shards) {
@@ -1485,6 +1528,79 @@ mod tests {
         let mut h = Sha256Hasher::new();
         h.update(&v.to_be_bytes());
         h.finish()
+    }
+
+    #[test]
+    fn full_width_budget_distinguishes_exact_fit_from_one_byte_over() {
+        for policy in [
+            EvictionPolicy::LruBaseline,
+            EvictionPolicy::S3FifoStatic,
+            EvictionPolicy::S3FifoAdaptive,
+        ] {
+            let mut cache = S3FifoCache::new(S3FifoConfig::new(usize::MAX, 8, policy));
+            // Use declared weights only. An oversized probation candidate may
+            // need a second access via Ghost before it reaches Main.
+            let weight = usize::MAX - 1;
+            if cache.insert(1, digest_u64(1), (), weight) == InsertOutcome::RejectedByA11 {
+                cache.insert(1, digest_u64(1), (), weight);
+            }
+            assert_eq!(cache.resident_bytes(), weight);
+            cache.insert(2, digest_u64(2), (), 1);
+            assert_eq!(cache.len(), 2);
+            assert_eq!(cache.resident_bytes(), usize::MAX);
+            assert_eq!(cache.stats().peak_bytes_resident, usize::MAX);
+            cache.insert(3, digest_u64(3), (), 1);
+            let actual = cache
+                .slots
+                .values()
+                .map(|s| s.weight_bytes as u128)
+                .sum::<u128>();
+            assert_eq!(actual, cache.resident_bytes() as u128, "{policy:?}");
+            assert!(actual <= usize::MAX as u128);
+            assert_eq!(cache.peek(&3), Some(&()));
+        }
+    }
+
+    #[test]
+    fn invalidation_and_growth_do_not_leave_old_fifo_positions() {
+        let mut cache = S3FifoCache::new(S3FifoConfig::new(4_000, 2, EvictionPolicy::S3FifoStatic));
+        cache.insert(1, digest_u64(1), (), 10);
+        cache.insert(2, digest_u64(2), (), 10);
+        for weight in 11..=60 {
+            assert_eq!(cache.remove(&1), Some(()));
+            cache.insert(1, digest_u64(1), (), 10);
+            cache.insert(1, digest_u64(1), (), weight);
+            assert_eq!(cache.small.len(), 2);
+        }
+        cache.insert(3, digest_u64(3), (), 10);
+        assert_eq!(cache.peek(&1), Some(&()));
+        assert_eq!(cache.peek(&2), None);
+        cache.insert(2, digest_u64(2), (), 10);
+        assert_eq!(cache.main.len(), 1);
+        assert_eq!(cache.remove(&2), Some(()));
+        assert!(cache.main.is_empty());
+    }
+
+    #[test]
+    fn ghost_reinsertion_uses_the_latest_eviction_position_even_after_compaction() {
+        let mut ghost = GhostRing::new(2);
+        ghost.front = usize::MAX - 1; // Cross the position wrap on reinsertion.
+        let (a, b, c) = (digest_u64(1), digest_u64(2), digest_u64(3));
+        ghost.insert(a);
+        ghost.insert(b);
+        assert!(ghost.remove(&a));
+        ghost.insert(a);
+        ghost.insert(c);
+        assert!(ghost.contains(&a) && ghost.contains(&c));
+        assert!(!ghost.contains(&b));
+        for _ in 0..30 {
+            assert!(ghost.remove(&a));
+            ghost.insert(a);
+            assert!(ghost.order.len() <= 4);
+        }
+        ghost.insert(b);
+        assert!(ghost.contains(&a) && ghost.contains(&b));
+        assert!(!ghost.contains(&c));
     }
 
     #[test]
