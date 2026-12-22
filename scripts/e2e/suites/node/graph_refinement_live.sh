@@ -59,7 +59,8 @@ fge_assert_cmd REFINE-003 'celf_context.rs and local_semantic.rs forbid unsafe a
     "$REPO_ROOT/crates/fgit-graph/src/refinement/celf_context.rs" \
     "$REPO_ROOT/crates/fgit-graph/src/refinement/local_semantic.rs"
 
-fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
+FG_DIGEST="$(fge_digest_file "$FG_BIN")"
+fge_context fg_digest "$FG_DIGEST"
 
 WORK="$(fge_tempdir node-graph-refinement-live)"
 SUMMARY_REL="graph_refinement_live_summary.json"
@@ -71,7 +72,7 @@ fge_phase action
 fge_run_timeout 180 graph-refinement-live-driver \
   env PYTHONDONTWRITEBYTECODE=1 python3 -IB - \
     "$FG_BIN" "$GIT_ORACLE_BIN" "$WORK" "$SUMMARY_JSON" "$NDJSON_LOG" \
-    "$NODE" "$REPO_ROOT/scripts/fg_source_context.mjs" <<'PY' || true
+    "$NODE" "$REPO_ROOT/scripts/fg_source_context.mjs" "$FG_DIGEST" <<'PY' || true
 import hashlib
 import http.client
 import json
@@ -397,6 +398,53 @@ def tenant_context(server, obj_fmt, tenant, repo_hex):
     return doc
 
 
+def progressive_context(body):
+    initial, refined = [json.loads(line) for line in body.splitlines()]
+    assert (initial["phase"], refined["phase"]) == ("Initial", "Refined")
+    assert initial["answer"] == refined["answer"]["retrieval"]
+    return refined["answer"]
+
+
+def check_lexical_floor(server, store, obj_fmt, repo_hex, own, foreign):
+    # Both indexes are at the same ordinal. Change only the checkpoint token
+    # while holding the tenant, read grant, ref, query and index mode fixed.
+    assert own["index_number"] == foreign["index_number"]
+    assert own["index_token"] != foreign["index_token"]
+    port, route, grant = server
+    for current in (False, True):
+        query = dict(ref="refs/heads/main", term_hex=catalog_hex, context_selection="context-celf-v1",
+                     context_max_files=32, celf_token_budget=128, minimum_lexical_number=own["index_number"])
+        if current:
+            query["index_source"] = "current-native-v1"
+        for token, matches in ((own["index_token"], True), (foreign["index_token"], False)):
+            query["minimum_lexical_token"] = token
+            form = urlencode(dict(object_format=obj_fmt, **query))
+            for mode in ("context-initial", "search-progressive"):
+                response = http_post(port, f"{route}/api/v1/source/{mode}", form, grant)
+                if not matches:
+                    # Even the progressive route must refuse before emitting Initial.
+                    require_source_error(response, 409, "index_checkpoint_unavailable")
+                    continue
+                status, body = response
+                assert status == 200, (status, mode)
+                doc = progressive_context(body) if mode == "search-progressive" else json.loads(body)
+                assert doc["retrieval"]["generation_vector"]["lexical"] == own
+                assert doc["files"] and doc.get("index_source") == query.get("index_source")
+
+            result = run_cmd([
+                str(fg_bin), "search", "--progressive", str(store), TENANT, repo_hex,
+                "--trusted-local", "--object-format", obj_fmt, *(f"{k}={v}" for k, v in query.items()),
+            ], allow_fail=True)
+            if not matches:
+                assert result.returncode == 2 and not result.stdout, result.returncode
+                assert "index_checkpoint_unavailable" in result.stderr, result.stderr
+            else:
+                assert result.returncode == 3, (result.returncode, result.stderr)
+                doc = progressive_context(result.stdout)
+                assert doc["retrieval"]["generation_vector"]["lexical"] == own
+                assert doc["files"] and doc.get("index_source") == query.get("index_source")
+
+
 formats = (("sha1", "62" * 16), ("sha256", "63" * 16))
 sources = {}
 for obj_fmt, repo_hex in formats:
@@ -409,13 +457,16 @@ for obj_fmt, repo_hex in formats:
         other, other_inc = seed(work / obj_fmt / "other", obj_fmt, OTHER_TENANT, repo_hex, OUTSIDER)
         with source_server(other, OTHER_TENANT, repo_hex, other_inc, OUTSIDER, HTTP_TOKEN_B, "second") as b:
             second = tenant_context(b, obj_fmt, OTHER_TENANT, repo_hex)
+            check_lexical_floor(a, store, obj_fmt, repo_hex, before["retrieval"]["generation_vector"]["lexical"],
+                                second["retrieval"]["generation_vector"]["lexical"])
             after = tenant_context(a, obj_fmt, TENANT, repo_hex)
             first_paths = {file["path_hex"] for file in before["files"]}
             second_paths = {file["path_hex"] for file in second["files"]}
             assert len(first_paths) == 5 and len(second_paths) == 6
             assert second_paths - first_paths == {OTHER_PATH.encode().hex()}
             assert before == after, "the first tenant's context or witnesses changed"
-    print(f"{obj_fmt} two granted tenants: {len(first_paths)} and {len(second_paths)} paths, first response unchanged", flush=True)
+    print(f"{obj_fmt} two granted tenants: {len(first_paths)} and {len(second_paths)} paths, "
+          "foreign checkpoint refused at equal ordinal, first response unchanged", flush=True)
 
 
 for obj_fmt, repo_hex in formats:
@@ -514,10 +565,7 @@ for obj_fmt, repo_hex in formats:
         ], allow_fail=True)
         assert result.returncode == 3, (result.returncode, result.stderr)
         if progressive:
-            first, last = [json.loads(line) for line in result.stdout.splitlines()]
-            assert (first["phase"], last["phase"]) == ("Initial", "Refined")
-            assert first["answer"] == last["answer"]["retrieval"]
-            doc = last["answer"]
+            doc = progressive_context(result.stdout)
         else:
             doc = parse_json_output(result.stdout, f"packet context {obj_fmt}")
         assert (doc.get("index_source") == "current-native-v1") == current
@@ -630,10 +678,7 @@ for obj_fmt, repo_hex in formats:
         check_reads(json.loads(body), packet)
         status, body = http_post(port, f"{route}/api/v1/source/search-progressive", packet_form, auth_a)
         assert status == 200, (status, body)
-        first, last = [json.loads(line) for line in body.splitlines()]
-        assert (first["phase"], last["phase"]) == ("Initial", "Refined")
-        assert first["answer"] == last["answer"]["retrieval"]
-        check_reads(last["answer"], packet)
+        check_reads(progressive_context(body), packet)
         require_source_error(http_post(port, packet_route, packet_form, auth_b), 401, "unauthorized")
 
         scope = dict(tenant_id=TENANT, repository_id=repo_hex, repository_incarnation=incarnation,
@@ -846,11 +891,18 @@ for obj_fmt, repo_hex in formats:
         == mcp_ctx["refinement"]["celf_packet"]["certificate_digest"]
     ), "CLI, HTTP, and MCP must produce identical CELF certificate_digest!"
 
+# Check that the receipt still names the executable seen at setup. Debug
+# builds can approach a gigabyte, so keep only one chunk in memory.
+digest = hashlib.sha256()
+with fg_bin.open("rb") as binary:
+    while chunk := binary.read(1024 * 1024):
+        digest.update(chunk)
+assert digest.hexdigest() == sys.argv[8], "fg changed during the refinement run"
 summary = {
     "schema": "frankengit.graph_refinement_live_summary.v1",
     "bead": "frankengit-6f16",
     "status": "pass",
-    "fg_sha256": hashlib.sha256(fg_bin.read_bytes()).hexdigest(),
+    "fg_sha256": digest.hexdigest(),
     "formats": formats_summary,
     "orphans": [server.pid for server in servers if server.poll() is None],
 }
