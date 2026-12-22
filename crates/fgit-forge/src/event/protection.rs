@@ -1114,7 +1114,7 @@ pub fn validate_transition(
             old.validate().map_err(|_| RefusalCode::EvidenceInvalid)?;
             if previous.aggregate != next.aggregate
                 || !previous.version.is_immediate_predecessor_of(next.version)
-                || old.resulting_epoch()? != epoch
+                || old.resulting_epoch()? > epoch
             {
                 return Err(RefusalCode::EvidenceStale);
             }

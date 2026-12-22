@@ -330,7 +330,7 @@ impl From<PrincipalSnapshot> for PrincipalSnapshotRecord {
 }
 
 impl PrincipalSnapshotRecord {
-    pub(super) const fn from_context(
+    pub(crate) const fn from_context(
         context: &AdmissionContext,
         basis: &PublicationBasis,
         authentication: Option<AdmissionAuthentication>,

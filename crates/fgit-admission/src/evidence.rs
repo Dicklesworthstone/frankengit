@@ -110,6 +110,21 @@ pub struct PolicyDecisionEvidence {
 
 impl PolicyDecisionEvidence {
     #[must_use]
+    pub(crate) const fn new(
+        tx_id: TxId,
+        request_digest: Digest,
+        principal_snapshot_id: PrincipalSnapshotId,
+        policy_epoch: PolicyEpoch,
+    ) -> Self {
+        Self {
+            tx_id,
+            request_digest,
+            principal_snapshot_id,
+            policy_epoch,
+        }
+    }
+
+    #[must_use]
     pub const fn tx_id(&self) -> TxId {
         self.tx_id
     }

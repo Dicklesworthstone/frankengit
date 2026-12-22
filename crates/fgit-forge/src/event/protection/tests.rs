@@ -136,6 +136,40 @@ fn stale_policy_versions_and_epochs_never_refresh_themselves() {
     );
 }
 #[test]
+fn intervening_policy_epoch_advance_from_hidden_refs_or_revocation_permits_next_protection_update()
+{
+    let first = initial();
+    // `first` advanced policy_epoch 1 -> 2. Suppose an intervening hidden-ref
+    // policy or capability-revocation transition advanced policy_epoch 2 -> 3.
+    let epoch_after_hidden_refs = PolicyEpoch::try_new(3).unwrap();
+    let next_after_hidden_refs = ProtectionCommand {
+        expected_version: ExpectedVersion::Exactly(first.version),
+        expected_epoch: epoch_after_hidden_refs,
+        protection: policy(),
+    }
+    .proposed_event(actor(1))
+    .unwrap();
+    validate_transition(
+        Some(&first),
+        &next_after_hidden_refs,
+        epoch_after_hidden_refs,
+    )
+    .unwrap();
+    // A rollback where the head's epoch is OLDER than `first.resulting_epoch()`
+    // still fails closed even if `change.expected_epoch` matches the rolled-back head.
+    let rolled_back = ProtectionCommand {
+        expected_version: ExpectedVersion::Exactly(first.version),
+        expected_epoch: PolicyEpoch::FIRST,
+        protection: policy(),
+    }
+    .proposed_event(actor(1))
+    .unwrap();
+    assert_eq!(
+        validate_transition(Some(&first), &rolled_back, PolicyEpoch::FIRST),
+        Err(RefusalCode::EvidenceStale)
+    );
+}
+#[test]
 fn policy_order_duplicates_namespace_and_capacity_are_checked_before_use() {
     let mut p = policy();
     p.administrators.clear();

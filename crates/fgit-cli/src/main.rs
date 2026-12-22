@@ -20,6 +20,7 @@ mod evidence_commands;
 mod fsck;
 mod graph;
 mod guarded_git_server;
+mod hidden_refs;
 mod identity_commands;
 mod import_command;
 mod issues;
@@ -281,6 +282,12 @@ const COMMANDS: &[CommandSpec] = &[
         group: CommandGroup::ReviewAndMerge,
         summary: "Inspect or update branch protection policies",
         handler: cmd_protection,
+    },
+    CommandSpec {
+        name: "hidden-refs",
+        group: CommandGroup::ReviewAndMerge,
+        summary: "Inspect or update canonical hidden-ref visibility policies",
+        handler: cmd_hidden_refs,
     },
     CommandSpec {
         name: "discussion",
@@ -1630,6 +1637,16 @@ fn cmd_rebase(arguments: &[String]) -> ExitCode {
 
 fn cmd_protection(arguments: &[String]) -> ExitCode {
     match protection::run(&arguments[1..]) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln_cli_error(&error);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_hidden_refs(arguments: &[String]) -> ExitCode {
+    match hidden_refs::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln_cli_error(&error);

@@ -29,8 +29,14 @@ mod candidate_checks;
 pub use agent_branch::direct_branch_creation_decision_evidence_at;
 pub use agent_source::direct_source_decision_evidence_at;
 mod checks;
+mod hidden_refs;
 pub mod path_reviews;
 mod queue_gate;
+
+pub use hidden_refs::{
+    HiddenRefPolicyCommand, HiddenRefPolicyState, admit_hidden_ref_policy_async,
+    hidden_ref_policy_proposal, read_hidden_ref_policy_state_at,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtectionState {
@@ -190,7 +196,7 @@ where
             .validate()
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
         if event.version.get() != entry.successor_position()
-            || change.resulting_epoch().map_err(unavailable)? != basis.body().policy_epoch
+            || change.resulting_epoch().map_err(unavailable)? > basis.body().policy_epoch
         {
             return Err(unavailable(RefusalCode::EvidenceInvalid));
         }
@@ -2288,9 +2294,10 @@ where
         .map_err(|_| unavailable(RefusalCode::AuthorityReceiptInvalid))?;
     let prior_id = fgit_authority::authority_head_identity(&prior)?;
     let basis = PublicationBasis::new(prior_id, prior.clone());
-    if read_at(store, cx, &basis, &|| false).await?.event.is_some() {
-        return Err(unavailable(RefusalCode::ProtectedRefTransitionDenied));
-    }
+    // Branch protection and hidden-ref policies coexist because
+    // `resulting_forge_position_root` is preserved unchanged; production
+    // callers use `admit_hidden_ref_policy_async` for sealed principal/epoch
+    // enforcement.
     let existing_evidence =
         fgit_authority::read_repository_incarnation_configuration_evidence_async(
             store,
