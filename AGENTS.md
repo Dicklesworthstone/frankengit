@@ -308,7 +308,7 @@ The purpose of agent work here is working, deployable FrankenGit capability
 delivered accretively. Process serves that outcome and never becomes the
 product.
 
-### 16.1 Workspace layout and shared-worktree rules
+### 16.1 Workspace layout and shared-checkout rules
 
 - First-party crates live at `crates/fgit-<name>/` with package name
   `fgit-<name>`; the constitutional checker stays at `tools/registry-check/`.
