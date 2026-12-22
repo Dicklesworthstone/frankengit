@@ -43,7 +43,43 @@ def commit(root, parents, message):
     return (headers + f"author {IDENTITY} 1 +0000\ncommitter {IDENTITY} 1 +0000\n\n").encode() + message
 
 
-def fixture(path, algorithm, conflict=False, *, case=None):
+def limit_tree(store, layers, contents):
+    # Eight layers per branch reaches 129 distinct declarations in just
+    # 17 real content merges, below the independent depth and merge caps.
+    blob = store("blob", contents)
+    branches = []
+    for index in range(0, len(layers), 8):
+        entry = (b"f" * 127, 0o100644, blob)
+        for rules in layers[index:index + 8]:
+            subtree = tree([entry, (b".gitattributes", 0o100644, store("blob", rules))])
+            entry = (b"sub", 0o40000, store("tree", subtree))
+        branches.append((f"dir{index:03}".encode(), 0o40000, entry[2]))
+    return store("tree", tree(branches))
+
+
+def attribute_limits():
+    """Metric, refusal label, maximum, exact input and one-unit excess."""
+    full = [f"#{i:03}".encode().ljust(65536, b"x") for i in range(16)]
+    yield "file_bytes", "attribute file bytes", 65536, full[:1], [full[0] + b"x"]
+    yield "total_bytes", "attribute bytes", 1048576, full, full + [b"#"]
+    files = [f"#{i}".encode() for i in range(129)]
+    yield "files", "attribute files", 128, files[:-1], files
+    rule = b"x text\n"
+    yield "file_rules", "attribute rules", 1024, [rule * 1024], [rule * 1025]
+    rules = [f"#{i}\n".encode() + rule * 1024 for i in range(8)]
+    yield "total_rules", "attribute rules", 8192, rules, rules + [rule]
+    pattern = b"x" * 1024 + b" text\n"
+    yield "pattern_bytes", "attribute pattern bytes", 1024, [pattern], [b"x" + pattern]
+    assignments = b"*" + b" text" * 64
+    yield "assignments", "attribute assignments", 64, [assignments], [assignments + b" text"]
+    # Each visited pattern costs one step plus (basename length + 1)
+    # per pattern byte. 256 + 128 * (254 * 128 + 2 * 127) = 2**22.
+    # A directory-only rule adds just the single pattern visit.
+    work = (b"x" * 128 + b" text\n") * 254 + (b"x" * 127 + b" text\n") * 2
+    yield "match_steps", "attribute matching work", 4194304, [work], [work + b"x/ text\n"]
+
+
+def fixture(path, algorithm, conflict=False, *, case=None, layers=None):
     (path / "refs/heads").mkdir(parents=True)
     (path / "HEAD").write_text(f"ref: {TARGET}\n")
     (path / "config").write_text(
@@ -59,7 +95,11 @@ def fixture(path, algorithm, conflict=False, *, case=None):
         target.write_bytes(zlib.compress(f"{kind} {len(body)}\0".encode() + body))
         return identity
 
-    if case is None:
+    if layers is not None:
+        kept = None
+        roots = [limit_tree(store, layers, contents) for contents in
+                 (b"a\nb\nc\n", b"A\nb\nc\n", b"a\nb\nC\n")]
+    elif case is None:
         b = store("blob", b"one\ntwo\nthree\nfour\nfive\n")
         o = store("blob", b"ONE\ntwo\nthree\nfour\nfive\n")
         t = store("blob", b"THEIRS\ntwo\nthree\nfour\nfive\n" if conflict else b"one\ntwo\nthree\nfour\nFIVE\n")
@@ -184,11 +224,12 @@ def current_state(binary, node):
     return refs, summary, int(generations[0])
 
 
-def prep_args(node, path, algorithm, message=b"prepared merge\n"):
+def prep_args(node, path, algorithm, message=b"prepared merge\n", *, profile="path-v1"):
     # Since 7cffff1e `merge prepare` takes the repository's object format
     # explicitly (default sha1) and refuses a mismatch.
+    selection = [] if profile is None else ["--profile", profile]
     return ["merge", "prepare", node, TENANT, REPOSITORY, TARGET, path,
-            "--trusted-local", "--profile", "path-v1", "--source-ref", SOURCE,
+            "--trusted-local", *selection, "--source-ref", SOURCE,
             "--author", IDENTITY, "--timestamp", "1", "--message", message.decode(),
             "--object-format", algorithm]
 
@@ -338,40 +379,77 @@ def replay_args(operation, node, path, history, target):
                    "--author", IDENTITY, "--message", "source\n"]
 
 
+def attribute_steps(current, algorithm, log, revision, inputs):
+    def step(name, arguments, expected, *, budget=None, engine=current):
+        binary, digest = engine
+        # Use only controlled labels and product outcome enums in the log.
+        # Never include the command, raw output or repository coordinates.
+        started = time.monotonic_ns()
+        actual, code = "no_result", None
+        try:
+            completed = subprocess.run([str(binary), *map(str, arguments)], capture_output=True, timeout=180)
+            code = completed.returncode
+            if completed.stderr:
+                print(completed.stderr.decode(errors="replace").replace(REPOSITORY, "[repository]"),
+                      end="", file=__import__("sys").stderr)
+            if budget is not None:
+                diagnostic = f'MergePreparation(Budget("{budget}"))'.encode()
+                actual = f"budget: {budget}" if diagnostic in completed.stderr else "unexpected_diagnostic"
+                require(not completed.stdout, "budget refusal produced a receipt")
+                result = None
+            elif expected == "exit_zero":
+                actual = "exit_zero" if code == 0 else "exit_nonzero"
+                result = None
+            else:
+                require(bool(completed.stdout), f"{name} returned no receipt (exit {code})")
+                result = json.loads(completed.stdout)
+                value = result["outcome"]
+                actual = value if value in ("committed", "refused", "prepared", "conflicted") else "unknown"
+            expected_code = 2 if budget is not None or expected == "conflicted" else 0
+            require(code == expected_code and actual == expected, f"{name} unexpected exit or result")
+            return result
+        finally:
+            log.write(json.dumps(dict(sha=revision, fg_sha256=digest, object_format=algorithm,
+                step=name, input=inputs, expected=expected,
+                actual=actual, exit_code=code, elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)) + "\n")
+            log.flush()
+    return step
+
+
+def attribute_limit_cases(current, algorithm, log, revision):
+    for name, reason, maximum, exact, excess in attribute_limits():
+        for over, layers in enumerate((exact, excess)):
+            inputs = dict(limit=name, maximum=maximum, observed=maximum + over)
+            step = attribute_steps(current, algorithm, log, revision, inputs)
+            with tempfile.TemporaryDirectory(prefix="fg-attribute-limits-") as tmp:
+                root = Path(tmp)
+                source, node, bundle = root / "source", root / "node", root / "candidate.bundle"
+                history = fixture(source, algorithm, layers=layers)
+                step("init", ["init", node, TENANT, REPOSITORY, algorithm], "exit_zero")
+                step("import", ["import", node, TENANT, REPOSITORY, PRINCIPAL, "attrs-import", source], "exit_zero")
+                result = step("prepare-limit", prep_args(node, bundle, algorithm, profile=None),
+                              f"budget: {reason}" if over else "prepared", budget=reason if over else None)
+                if over:
+                    require(not bundle.exists(), f"{name} refusal left a bundle")
+                    continue
+                # Derive every expected tree from the merged bytes without
+                # placing any of those objects in the imported repository.
+                expected = limit_tree(lambda kind, body: oid(algorithm, kind, body), layers, b"A\nb\nC\n")
+                parents = [history["target"], history["source"]]
+                candidate = oid(algorithm, "commit", commit(expected, parents, b"prepared merge\n"))
+                actual, _ = inspect_bundle(bundle.read_bytes(), algorithm, *parents)
+                require(result["profile"] == BUILTIN and not result["published_to_repository"]
+                        and result["root_tree"] == expected and result["candidate_commit"] == candidate == actual,
+                        f"{name} changed the merge at the inclusive bound")
+
+
 def attribute_case(current, algorithm, case, log, revision, previous=None):
     rule, edit, kind = case
     with tempfile.TemporaryDirectory(prefix="fg-attributes-") as tmp:
         root = Path(tmp)
         source, node = root / "source", root / "node"
         history = fixture(source, algorithm, case=(rule, edit))
-
-        def step(name, arguments, expected, *, succeeds=True, engine=current):
-            binary, digest = engine
-            # Use only controlled labels and product outcome enums in the log.
-            # Never include the command, raw output or repository coordinates.
-            started = time.monotonic_ns()
-            actual, code = "no_result", None
-            try:
-                completed = subprocess.run([str(binary), *map(str, arguments)], capture_output=True, timeout=180)
-                code = completed.returncode
-                if completed.stderr:
-                    print(completed.stderr.decode(errors="replace").replace(REPOSITORY, "[repository]"),
-                          end="", file=__import__("sys").stderr)
-                if expected == "exit_zero":
-                    actual = "exit_zero" if code == 0 else "exit_nonzero"
-                    result = None
-                else:
-                    require(bool(completed.stdout), f"{name} returned no receipt (exit {code})")
-                    result = json.loads(completed.stdout)
-                    value = result["outcome"]
-                    actual = value if value in ("committed", "refused", "prepared", "conflicted") else "unknown"
-                require((code == 0) == succeeds and actual == expected, f"{name} unexpected exit or result")
-                return result
-            finally:
-                log.write(json.dumps(dict(sha=revision, fg_sha256=digest, object_format=algorithm,
-                    step=name, input={"attributes": rule, "edit": edit}, expected=expected,
-                    actual=actual, exit_code=code, elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)) + "\n")
-                log.flush()
+        step = attribute_steps(current, algorithm, log, revision, {"attributes": rule, "edit": edit})
 
         # In the upgrade control the first binary owns the entire store until
         # its bundle has been written. Never reopen an upgraded node with it.
@@ -381,13 +459,7 @@ def attribute_case(current, algorithm, case, log, revision, previous=None):
         bundle = root / "default.bundle"
 
         def command(path, profile=None):
-            args = prep_args(node, path, algorithm)
-            index = args.index("--profile")
-            if profile is None:
-                del args[index:index + 2]
-            else:
-                args[index + 1] = profile
-            return args
+            return prep_args(node, path, algorithm, profile=profile)
 
         if previous and not rule:
             original = root / "pre-upgrade.bundle"
@@ -395,9 +467,9 @@ def attribute_case(current, algorithm, case, log, revision, previous=None):
             require(retained["profile"] == "path-v1" and not retained["published_to_repository"], "legacy preparation")
             retained_bytes = original.read_bytes()
         expected = "conflicted" if kind else "prepared"
-        result = step("prepare-default", command(bundle), expected, succeeds=not kind)
+        result = step("prepare-default", command(bundle), expected)
         explicit = root / "explicit.bundle"
-        repeated = step("prepare-explicit", command(explicit, BUILTIN), expected, succeeds=not kind)
+        repeated = step("prepare-explicit", command(explicit, BUILTIN), expected)
         if not kind:
             require(result.pop("bundle_path") == str(bundle) and repeated.pop("bundle_path") == str(explicit),
                     "wrong bundle destination")
@@ -421,7 +493,7 @@ def attribute_case(current, algorithm, case, log, revision, previous=None):
         else:
             require(bundle.read_bytes() == explicit.read_bytes(), "profile changed bundle bytes")
             legacy = root / "legacy.bundle"
-            old = step("prepare-path", command(legacy, "path-v1"), "conflicted" if rule else "prepared", succeeds=not rule)
+            old = step("prepare-path", command(legacy, "path-v1"), "conflicted" if rule else "prepared")
             if rule:
                 require(not legacy.exists() and old["conflicts"][0]["kind"] == "AttributesRequireDriver", "legacy drift")
             else:
@@ -512,6 +584,10 @@ def main():
             for algorithm in ("sha1", "sha256"):
                 for case in ATTRIBUTE_CASES:
                     attribute_case(current, algorithm, case, log, args.revision, previous)
+                attribute_limit_cases(current, algorithm, log, args.revision)
+        require(current == executable(args.fg), "fg changed during attribute cases")
+        if previous:
+            require(previous == executable(args.previous_fg), "previous fg changed during attribute cases")
         return
     print(json.dumps({"type": "binary_under_test", "path": str(binary), "sha256": digest}))
     for algorithm in ("sha1", "sha256"):
