@@ -2412,6 +2412,68 @@ impl OneNode {
         })
     }
 
+    /// Point-in-time read-only O2 diagnostics snapshot of the shared joint
+    /// budget ledger that NEVER creates lock files, mutates `joint-budget.v1`,
+    /// or deletes pending settlement records (`frankengit-doctor-damaged-store-00ziy`).
+    #[must_use]
+    pub fn joint_budget_diagnostics_read_only(&self) -> JointBudgetSnapshot {
+        if self.joint_budget.local_active_permits.is_poisoned() {
+            return fail_closed_snapshot(&self.joint_budget.profile);
+        }
+        let maintenance_root = self.maintenance_root();
+        let now_ms = now_unix_ms();
+        if !maintenance_root.exists() {
+            let mut fresh = SharedLedgerState::new(
+                &self.service_config.joint_budget_profile,
+                self.joint_budget_is_custom(),
+                now_ms,
+            );
+            return fresh.snapshot(now_ms);
+        }
+        let state_path = maintenance_root.join(SHARED_LEDGER_FILE);
+        if ensure_not_symlink(&maintenance_root).is_err()
+            || ensure_not_symlink(&state_path).is_err()
+        {
+            return fail_closed_snapshot(&self.joint_budget.profile);
+        }
+        let file = match File::open(&state_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut fresh = SharedLedgerState::new(
+                    &self.service_config.joint_budget_profile,
+                    self.joint_budget_is_custom(),
+                    now_ms,
+                );
+                return fresh.snapshot(now_ms);
+            }
+            Err(_) => return fail_closed_snapshot(&self.joint_budget.profile),
+        };
+        let Ok(meta) = file.metadata() else {
+            return fail_closed_snapshot(&self.joint_budget.profile);
+        };
+        if !meta.is_file() || meta.len() > MAX_SHARED_LEDGER_BYTES {
+            return fail_closed_snapshot(&self.joint_budget.profile);
+        }
+        let mut text = String::new();
+        if file
+            .take(MAX_SHARED_LEDGER_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SHARED_LEDGER_BYTES
+        {
+            return fail_closed_snapshot(&self.joint_budget.profile);
+        }
+        match SharedLedgerState::decode(&text) {
+            Ok(mut state) => {
+                let pending = snapshot_pending_settlements(&maintenance_root);
+                let _ = state.apply_pending_settlements(&pending, now_ms);
+                let _ = state.reclaim_dead_processes(now_ms);
+                state.snapshot(now_ms)
+            }
+            Err(_) => fail_closed_snapshot(&self.joint_budget.profile),
+        }
+    }
+
     /// Returns a point-in-time O2 diagnostics snapshot of this repository's
     /// cross-process shared joint foreground/repair/checkpoint/outbox budget.
     #[must_use]

@@ -124,6 +124,9 @@ pub enum EngineError {
         /// Which statement expected it.
         statement: &'static str,
     },
+    /// Opening strictly read-only could not read the database because WAL-index
+    /// or journal recovery would mutate files on disk (`frankengit-doctor-damaged-store-00ziy`).
+    ReadOnlyRecoveryRequired,
 }
 
 // The contract's errors travel in `Result`s that clippy holds to 128 bytes.
@@ -151,6 +154,11 @@ impl core::fmt::Display for EngineError {
             Self::RowMissing { statement } => {
                 write!(f, "`{statement}` returned no row where one must exist")
             }
+            Self::ReadOnlyRecoveryRequired => write!(
+                f,
+                "read-only open refused: authority database has an unrecovered WAL/journal state \
+                 that cannot be read without modifying sidecar files"
+            ),
         }
     }
 }
@@ -309,6 +317,174 @@ impl FsqliteAuthorityStore {
             Ok(Self { instance, ..store })
         })
         .await
+    }
+
+    /// Open an existing store strictly read-only without running DDL, writes,
+    /// migration repairs, or close-time checkpoints
+    /// (`frankengit-doctor-damaged-store-00ziy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ReadOnlyRecoveryRequired`] if WAL-index/journal
+    /// recovery would need to mutate files on disk,
+    /// [`EngineError::SchemaVersionMismatch`] if the store's schema generation
+    /// differs, [`EngineError::RowMissing`] if the store identity row is absent,
+    /// or the classified engine failure.
+    pub async fn open_read_only<Caps>(
+        cx: &Cx<Caps>,
+        path: impl Into<String>,
+        instance: StoreInstanceId,
+        limits: AuthorityLimits,
+    ) -> Result<Self, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        Self::open_read_only_with_retry_controller(
+            cx,
+            path,
+            instance,
+            limits,
+            Arc::new(SharedAdaptiveRetryController::new()),
+        )
+        .await
+    }
+
+    /// Open an existing store strictly read-only attached to a caller-shared
+    /// [`SharedAdaptiveRetryController`].
+    ///
+    /// Never runs DDL, never creates the database or sidecars, never triggers
+    /// `fsqlite` open-time migration repairs, and never checkpoints on close.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ReadOnlyRecoveryRequired`] if reading would
+    /// require mutating WAL-index/journal sidecars, or the classified engine
+    /// failure.
+    pub async fn open_read_only_with_retry_controller<Caps>(
+        cx: &Cx<Caps>,
+        path: impl Into<String>,
+        instance: StoreInstanceId,
+        limits: AuthorityLimits,
+        contention_retry: Arc<SharedAdaptiveRetryController>,
+    ) -> Result<Self, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        let path = path.into();
+        Box::pin(async move {
+            if cx.checkpoint().is_err() {
+                return Err(EngineError::Engine(TransientClass::Cancelled));
+            }
+            let connection =
+                AsyncConnection::open_schema_only_sync(path).map_err(|error| match error {
+                    FrankenError::BusyRecovery | FrankenError::ReadOnly => {
+                        EngineError::ReadOnlyRecoveryRequired
+                    }
+                    other => EngineError::from(&other),
+                })?;
+
+            let mut store = Self {
+                connection,
+                operations: OperationGate::new(),
+                instance,
+                limits,
+                bodies: BodyCache::new(),
+                contention_retry,
+            };
+            match store.verify_existing_identity(cx).await {
+                Ok(recorded_instance) => Ok(Self {
+                    instance: recorded_instance,
+                    ..store
+                }),
+                Err(error) => {
+                    let _ = store.connection.close(cx).await;
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Read and verify the existing identity row without issuing any DDL or
+    /// write statements.
+    async fn verify_existing_identity<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+    ) -> Result<StoreInstanceId, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        let rows = self.query(cx, "identity.read", &[]).await?;
+        let row = rows.first().ok_or(EngineError::RowMissing {
+            statement: "identity.read",
+        })?;
+        let recorded = read_unsigned(row, 0)?;
+        let version = read_unsigned(row, 1)?;
+        let found = i64::try_from(version).unwrap_or(i64::MAX);
+        if found != SCHEMA_VERSION {
+            return Err(EngineError::SchemaVersionMismatch {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        Ok(StoreInstanceId::from_raw(recorded))
+    }
+
+    /// Run `PRAGMA quick_check(16)` through the closed statement set and return
+    /// any reported integrity failures (empty `Vec` means clean `"ok"`).
+    ///
+    /// Bounded to at most 16 reported errors by the fixed SQL statement
+    /// (`frankengit-doctor-damaged-store-00ziy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the classified engine error if the pragma statement itself could
+    /// not be executed (for example, severe corruption or cancellation).
+    pub async fn integrity_quick_check<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+    ) -> Result<Vec<String>, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        let _lease = self.operation(cx).await?;
+        let rows = self.query(cx, "integrity.quick_check", &[]).await?;
+        if rows.is_empty() {
+            return Ok(vec!["PRAGMA quick_check(16) returned no rows".to_owned()]);
+        }
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let text = match row.get(0) {
+                Some(SqliteValue::Text(value)) => value.to_string(),
+                Some(other) => format!("{other:?}"),
+                None => "PRAGMA quick_check(16) returned an empty row".to_owned(),
+            };
+            messages.push(text);
+        }
+        if messages
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("ok"))
+            && messages
+                .iter()
+                .skip(1)
+                .all(|line| line.starts_with("note: "))
+        {
+            return Ok(Vec::new());
+        }
+        let errors: Vec<String> = messages
+            .into_iter()
+            .filter(|line| !line.eq_ignore_ascii_case("ok") && !line.starts_with("note: "))
+            .take(16)
+            .collect();
+        if errors.is_empty() {
+            Ok(vec!["PRAGMA quick_check(16) did not return ok".to_owned()])
+        } else {
+            Ok(errors)
+        }
     }
 
     /// Apply the DDL and read or create the identity row.

@@ -1939,35 +1939,10 @@ fn render_cli_outcome(
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::Doctor(report)) => {
-            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
-            println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
-                report.authority_head().receipt().generation().get(),
-                report.repository_incarnation_id(),
-                report.object_format().as_str(),
-                report
-                    .sampled_object()
-                    .map_or_else(String::new, |identity| format!(
-                        "; verified object sample {identity}"
-                    )),
-                features_suffix,
-            );
-            ExitCode::SUCCESS
+            print_doctor_authority_report(&report, arguments.get(1))
         }
         Ok(fgit_cli::CliOutcome::DoctorWithJointBudget(report)) => {
-            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
-            println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
-                report.authority_head().receipt().generation().get(),
-                report.repository_incarnation_id(),
-                report.object_format().as_str(),
-                report
-                    .sampled_object()
-                    .map_or_else(String::new, |identity| format!(
-                        "; verified object sample {identity}"
-                    )),
-                features_suffix,
-            );
+            let authority_code = print_doctor_authority_report(&report, arguments.get(1));
             let jb = report.joint_budget();
             let total_refused: u64 = fgit_node::ServiceClass::ALL
                 .into_iter()
@@ -1995,23 +1970,12 @@ fn render_cli_outcome(
                 println!(
                     "joint_budget_recovery_hint: ledger is unreadable or closed; run `fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget` to quarantine and rebuild maintenance/joint-budget.v1"
                 );
+                return ExitCode::from(1);
             }
-            ExitCode::SUCCESS
+            authority_code
         }
         Ok(fgit_cli::CliOutcome::DoctorWithJointBudgetRecovery { report, recovery }) => {
-            let features_suffix = format_doctor_storage_features_suffix(arguments.get(1));
-            println!(
-                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
-                report.authority_head().receipt().generation().get(),
-                report.repository_incarnation_id(),
-                report.object_format().as_str(),
-                report
-                    .sampled_object()
-                    .map_or_else(String::new, |identity| format!(
-                        "; verified object sample {identity}"
-                    )),
-                features_suffix,
-            );
+            let authority_code = print_doctor_authority_report(&report, arguments.get(1));
             match &recovery {
                 fgit_node::JointBudgetLedgerRecovery::Healthy { .. } => {
                     println!("joint_budget_recovery: status=healthy");
@@ -2056,8 +2020,9 @@ fn render_cli_outcome(
                 println!(
                     "joint_budget_recovery_hint: ledger is unreadable or closed; run `fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget` to quarantine and rebuild maintenance/joint-budget.v1"
                 );
+                return ExitCode::from(1);
             }
-            ExitCode::SUCCESS
+            authority_code
         }
         Ok(fgit_cli::CliOutcome::Served {
             listen_address,
@@ -2399,6 +2364,100 @@ fn format_doctor_storage_features_suffix(storage_root_arg: Option<&String>) -> S
         "; storage_features={features}; oldest_supported_release={}",
         summary.oldest_release
     )
+}
+
+fn print_doctor_authority_report(
+    report: &fgit_node::DoctorReport,
+    storage_root_arg: Option<&String>,
+) -> ExitCode {
+    let features_suffix = format_doctor_storage_features_suffix(storage_root_arg);
+    println!(
+        "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}{}",
+        report.authority_head().receipt().generation().get(),
+        report.repository_incarnation_id(),
+        report.object_format().as_str(),
+        report
+            .sampled_object()
+            .map_or_else(String::new, |identity| format!(
+                "; verified object sample {identity}"
+            )),
+        features_suffix,
+    );
+    let checks = report.authority_checks();
+    let status = if checks.is_healthy() { "ok" } else { "damaged" };
+    let db_status = if checks.db_integrity_errors.is_empty() {
+        "ok"
+    } else {
+        "failed"
+    };
+    let config_status = if checks.configuration_verified {
+        "ok"
+    } else {
+        "failed"
+    };
+    let policy_status = if checks.hidden_ref_policy_verified {
+        "ok"
+    } else {
+        "failed"
+    };
+    let ref_status = if checks.ref_state_verified {
+        "ok"
+    } else {
+        "failed"
+    };
+    println!(
+        "authority_checks: status={status}; read_only={}; db_integrity={db_status} (bound={}); config={config_status}; hidden_ref_policy={policy_status}; ref_state={ref_status}; refs_verified={}/{} (bound={}, bound_hit={}); outcome_batches_verified={} (bound={}, bound_hit={}, reached_genesis={}); object_closures_verified={}; elapsed_ms={}",
+        checks.read_only_open,
+        checks.db_integrity_error_bound,
+        checks.refs_verified,
+        checks.refs_total,
+        checks.refs_bound,
+        checks.refs_bound_hit,
+        checks.outcome_batches_verified,
+        checks.outcome_batches_bound,
+        checks.outcome_batches_bound_hit,
+        checks.reached_genesis,
+        checks.object_closures_verified,
+        checks.elapsed_ms,
+    );
+    if checks.open_repaired_database {
+        let detail = checks
+            .open_repair_summary
+            .as_deref()
+            .unwrap_or("opening authority.fsqlite applied fsqlite migration repairs");
+        println!(
+            "open_repair_notice: {detail}; opening with --allow-open-repair mutated files on disk; inspect the preserved pre-migration backup and run a fresh read-only `fg doctor` before serving"
+        );
+    } else if checks.pre_migration_backup_present {
+        let backup = checks
+            .pre_migration_backup_path
+            .as_deref()
+            .unwrap_or("authority.fsqlite.pre-migration-bak");
+        println!(
+            "pre_migration_backup_notice: {backup} is present from an earlier fsqlite migration repair; verify repository state and archive or remove the backup once validated"
+        );
+    }
+    if checks.unclean_wal_detected {
+        println!(
+            "unclean_stop_caveat: authority.fsqlite-wal has {} uncheckpointed bytes from an unclean stop; doctor cannot prove from inside the store whether the last acknowledged pushes survived a power cut (verify against an external witness or client receipt)",
+            checks.unclean_wal_bytes
+        );
+    }
+    for damage in &checks.damages {
+        println!(
+            "damage [{}] kind={}: {}",
+            damage.stable_code(),
+            damage.kind.as_str(),
+            damage.detail
+        );
+        println!("  affects: {}", damage.affects());
+        println!("  next_step: {}", damage.next_step());
+    }
+    if checks.is_healthy() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 #[cfg(test)]

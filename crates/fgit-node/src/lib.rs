@@ -197,7 +197,13 @@ mod adaptive_combiner;
 mod bounded_receive_intake;
 pub use adaptive_combiner::{CombinerQueueGuard, CombinerWindowMode, SharedAdaptiveCombiner};
 mod capsule_history;
+mod doctor_authority;
 pub use capsule_history::SnapshotHistory;
+pub use doctor_authority::{
+    AuthorityOpenRepairSnapshot, DOCTOR_DB_INTEGRITY_MAX_ERRORS, DOCTOR_MAX_OUTCOME_BATCHES,
+    DOCTOR_MAX_VERIFIED_REFS, DoctorAuthorityChecks, DoctorAuthorityDamage,
+    DoctorAuthorityDamageKind, detect_open_repair_change, snapshot_authority_repair_markers,
+};
 mod closure_selection;
 mod evidence_staging;
 mod joint_budget;
@@ -6255,6 +6261,10 @@ pub enum NodeRefusal {
     AdmissionMaterialization(Box<AdmissionMaterializationRefusal>),
     /// A non-initializing open found no canonical authority head.
     AuthorityHeadAbsent,
+    /// Strictly read-only open refused because the authority database carries
+    /// an unrecovered WAL/journal state that cannot be inspected without
+    /// modifying sidecar files (`frankengit-doctor-damaged-store-00ziy`).
+    AuthorityReadOnlyRecoveryRequired,
     /// A supplied authority materialization names another repository.
     RepositoryMismatch,
     /// A caller's explicit format expectation disagrees with the authenticated
@@ -6349,6 +6359,11 @@ impl Display for NodeRefusal {
             Self::AuthorityHeadAbsent => {
                 formatter.write_str("node authority head is absent; run fg init before doctor")
             }
+            Self::AuthorityReadOnlyRecoveryRequired => formatter.write_str(
+                "read-only open refused: authority database has an unrecovered WAL/journal state \
+                 that cannot be read without modifying sidecar files; no files were changed on \
+                 disk (re-run with --allow-open-repair to permit open-time recovery)",
+            ),
             Self::RepositoryMismatch => formatter
                 .write_str("authority materialization does not belong to this node repository"),
             Self::ObjectFormatMismatch { stored, supplied } => write!(
@@ -6447,6 +6462,7 @@ impl Error for NodeRefusal {
             Self::EmptyStorageRoot
             | Self::InvalidWorkerCount
             | Self::AuthorityHeadAbsent
+            | Self::AuthorityReadOnlyRecoveryRequired
             | Self::RepositoryMismatch
             | Self::ObjectFormatMismatch { .. }
             | Self::RepositoryIncarnationMismatch { .. }
@@ -11414,6 +11430,7 @@ pub struct DoctorReport {
     joint_budget: JointBudgetSnapshot,
     derived_projection_health: DerivedProjectionHealth,
     outcome_checkpoint_health: OutcomeCheckpointHealthSnapshot,
+    authority_checks: DoctorAuthorityChecks,
 }
 
 /// Request-owned authority context for one node operation.
@@ -11503,6 +11520,31 @@ impl DoctorReport {
     pub const fn outcome_checkpoint_health(&self) -> &OutcomeCheckpointHealthSnapshot {
         &self.outcome_checkpoint_health
     }
+
+    /// Bounded authority-body and database-integrity checks following the
+    /// authenticated head (`frankengit-doctor-damaged-store-00ziy`).
+    #[must_use]
+    pub const fn authority_checks(&self) -> &DoctorAuthorityChecks {
+        &self.authority_checks
+    }
+
+    /// Returns `true` when every bounded authority check succeeded with zero
+    /// observed damages.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.authority_checks.is_healthy()
+    }
+
+    /// Records that opening the authority database during an opt-in repair run
+    /// applied `fsqlite` migration repairs.
+    pub fn mark_open_repaired_database(
+        &mut self,
+        backup_path: Option<String>,
+        summary: Option<String>,
+    ) {
+        self.authority_checks
+            .mark_open_repaired_database(backup_path, summary);
+    }
 }
 
 /// In-process authority/fabric bootstrap for the future one-node server assembly.
@@ -11521,6 +11563,9 @@ pub struct OneNode {
     /// semantics, where the honest recovery is unclear.
     readiness: CellReadiness,
     authority: FsqliteAuthorityStore,
+    /// True when opened via [`OneNode::open_existing_read_only`] so read-only
+    /// diagnostic paths (`doctor_in`) never mutate disk state.
+    read_only_open: bool,
     /// One shared lease covers every abandoned operation until the authority
     /// worker has drained; repeated abandonment cannot accumulate descriptors.
     pending_object_publication: Mutex<Option<object_publication::ObjectPublicationLease>>,
@@ -11995,6 +12040,197 @@ impl OneNode {
         }
     }
 
+    /// Opens an existing repository strictly read-only without running DDL,
+    /// creating directories, mutating sidecar ledgers, or triggering `fsqlite`
+    /// open-time migration repairs (`frankengit-doctor-damaged-store-00ziy`).
+    ///
+    /// Used by default `fg doctor` so read-only inspection changes nothing on
+    /// disk. If opening the authority database requires WAL-index or migration
+    /// recovery, returns [`NodeRefusal::AuthorityReadOnlyRecoveryRequired`]
+    /// without mutating any file.
+    pub fn open_existing_read_only(config: NodeConfig) -> Result<Self, NodeRefusal> {
+        if config.storage_root.as_os_str().is_empty() {
+            return Err(NodeRefusal::EmptyStorageRoot);
+        }
+        if config.worker_threads == 0 {
+            return Err(NodeRefusal::InvalidWorkerCount);
+        }
+        let authority_path = authority_database_path(&config.storage_root)?;
+        if !std::path::Path::new(&authority_path).exists() {
+            return Err(NodeRefusal::AuthorityHeadAbsent);
+        }
+        let supplied_object_format = config.object_format;
+        let expected_repository_incarnation_id = config
+            .resolution_input
+            .map(RepositoryResolutionInput::repository_incarnation_id);
+        let mut node = Self::open_components_read_only(config)?;
+        let configuration_cx = node.authority_context();
+        let opened = node.runtime().block_on(async {
+            let authenticated = node.authenticate_authority_head().await?;
+            let head = authenticated
+                .body()
+                .map_err(fgit_authority::OutcomeFailure::from)?;
+            let configuration = read_repository_incarnation_configuration_async(
+                &node.authority,
+                &configuration_cx,
+                &head.configuration_root,
+            )
+            .await?;
+            require_authenticated_head_layout(configuration.root_layout)?;
+            if let Some(supplied) = supplied_object_format
+                && supplied != configuration.object_format
+            {
+                return Err(NodeRefusal::ObjectFormatMismatch {
+                    stored: configuration.object_format,
+                    supplied,
+                });
+            }
+            if let Some(expected) = expected_repository_incarnation_id
+                && expected != configuration.repository_incarnation_id
+            {
+                return Err(NodeRefusal::RepositoryIncarnationMismatch {
+                    expected,
+                    observed: configuration.repository_incarnation_id,
+                });
+            }
+            Ok((
+                configuration.object_format,
+                configuration.repository_incarnation_id,
+            ))
+        });
+        match opened {
+            Ok((object_format, repository_incarnation_id)) => {
+                if let Err(rebind) =
+                    node.rebind_object_fabric_read_only(repository_incarnation_id, object_format)
+                {
+                    return Err(close_after_existing_open_failure(node, rebind));
+                }
+                node.object_format = object_format;
+                node.repository_incarnation_id = repository_incarnation_id;
+                node.pipeline_budget =
+                    Arc::new(pipeline_budget::NodePipelineBudgetTracker::for_format(
+                        object_format,
+                        u32::try_from(node.service_config.worker_threads.max(1)).unwrap_or(4),
+                    ));
+                Ok(node)
+            }
+            Err(opening) => Err(close_after_existing_open_failure(node, opening)),
+        }
+    }
+
+    fn open_components_read_only(mut config: NodeConfig) -> Result<Self, NodeRefusal> {
+        if config.storage_root.as_os_str().is_empty() {
+            return Err(NodeRefusal::EmptyStorageRoot);
+        }
+        if config.worker_threads == 0 {
+            return Err(NodeRefusal::InvalidWorkerCount);
+        }
+
+        let runtime = RuntimeProfile::production(config.worker_threads)
+            .with_budgets(config.runtime_budgets)
+            .build()
+            .map_err(NodeRefusal::from)?;
+        let authority_path = authority_database_path(&config.storage_root)?;
+        let namespace = object_namespace(
+            config.repository_id,
+            config.creation_repository_incarnation_id,
+        );
+        let fabric_inner = open_local_fabric_read_only_with_pool(
+            config.storage_root.clone(),
+            namespace.clone(),
+            config.fabric_stored_object_limit(),
+            config.segment_limits.clone(),
+            None,
+        )?;
+        let fabric = NodeObjectFabric::new(
+            fabric_inner,
+            config.tenant_id,
+            config.repository_id,
+            Arc::from(namespace.as_slice()),
+            Arc::clone(&config.object_decode_cache),
+        );
+        let outcome_checkpoint_fabric = open_local_fabric_read_only_with_pool(
+            config.storage_root.clone(),
+            fgit_chronicle::outcome_index_leaf_archive_namespace(config.repository_id),
+            config.fabric_stored_object_limit(),
+            config.segment_limits.clone(),
+            None,
+        )?;
+
+        let head_key = head_key(config.repository_id)?;
+        let admission_cache_scope = admission_cache_scope().map_err(NodeRefusal::from)?;
+        let opening_cx = authority_context_for(&runtime);
+        let authority = runtime
+            .block_on(FsqliteAuthorityStore::open_read_only_with_retry_controller(
+                &opening_cx,
+                authority_path,
+                config.store_instance,
+                config.authority_limits,
+                Arc::clone(&config.authority_retry_controller),
+            ))
+            .map_err(authority_engine_refusal)?;
+        let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
+        let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
+        let pipeline_budget = Arc::new(pipeline_budget::NodePipelineBudgetTracker::for_format(
+            config.object_format.unwrap_or(GitHashAlgorithm::Sha1),
+            u32::try_from(config.worker_threads.max(1)).unwrap_or(4),
+        ));
+        let joint_budget = joint_budget::NodeJointBudget::with_shared_governance(
+            &config.joint_budget_profile,
+            Arc::clone(&config.lyapunov_governance),
+        );
+        let adaptive_combiner = Arc::clone(&config.adaptive_combiner);
+        let service_config = config.clone();
+        Ok(Self {
+            readiness: CellReadiness::bootstrapping(),
+            runtime,
+            workspaces: treefs_workspace::NodeWorkspaceSessions::default(),
+            atp_transfer_cache: atp_transfer::NodeAtpTransferCache::default(),
+            index_pins,
+            pipeline_budget,
+            authority,
+            read_only_open: true,
+            pending_object_publication: Mutex::new(None),
+            admission_materializer: DurableAdmissionMaterializer::with_caches(
+                admission_cache_scope,
+                Arc::clone(&config.admission_closure_cache),
+                Arc::clone(&config.outcome_collection_cache),
+            ),
+            head_key,
+            fabric,
+            outcome_checkpoint_fabric,
+            git_daemon_repository_path: config.git_daemon_repository_path,
+            tenant_id: config.tenant_id,
+            repository_id: config.repository_id,
+            repository_incarnation_id: config.creation_repository_incarnation_id,
+            storage_root: config.storage_root,
+            lexical_read_cache_scope,
+            namespace,
+            object_format: config.object_format.unwrap_or(GitHashAlgorithm::Sha1),
+            max_object_bytes: config.max_object_bytes,
+            segment_limits: config.segment_limits,
+            selected_pack_limits: config.selected_pack_limits.clone(),
+            upload_keepalive: config.upload_keepalive,
+            git_daemon_session_timeout: config.git_daemon_session_timeout,
+            git_daemon_receive_processing_timeout: config.git_daemon_receive_processing_timeout,
+            git_daemon_session_work_scaling: config.git_daemon_session_work_scaling,
+            git_daemon_receive_limits: sealable_receive_limits(
+                receive_blob_ceiling::widened_receive_limits(
+                    config.git_daemon_receive_limits.clone(),
+                    config.receive_blob_limit,
+                ),
+            ),
+            git_daemon_receive_principal: config.git_daemon_receive_principal,
+            serving_cell: config.serving_cell,
+            service_config,
+            #[cfg(target_os = "linux")]
+            workflow_control: workflow_watch::WorkflowWatchControl::default(),
+            push_quota: PushQuota::default(),
+            joint_budget,
+            adaptive_combiner,
+        })
+    }
+
     fn open_components(mut config: NodeConfig) -> Result<Self, NodeRefusal> {
         if config.storage_root.as_os_str().is_empty() {
             return Err(NodeRefusal::EmptyStorageRoot);
@@ -12064,6 +12300,7 @@ impl OneNode {
             index_pins,
             pipeline_budget,
             authority,
+            read_only_open: false,
             pending_object_publication: Mutex::new(None),
             admission_materializer: DurableAdmissionMaterializer::with_caches(
                 admission_cache_scope,
@@ -16055,14 +16292,23 @@ impl OneNode {
             );
         }
         let outcome_checkpoint_health = self.inspect_outcome_checkpoint_health_in(request).await;
+        let authority_checks = self
+            .inspect_doctor_authority_in(request, &authority_head, &outcome_checkpoint_health)
+            .await;
+        let joint_budget = if self.read_only_open {
+            self.joint_budget_diagnostics_read_only()
+        } else {
+            self.joint_budget_diagnostics()
+        };
         Ok(DoctorReport {
             authority_head,
             repository_incarnation_id: self.repository_incarnation_id(),
             object_format: self.object_format(),
             sampled_object,
-            joint_budget: self.joint_budget_diagnostics(),
+            joint_budget,
             derived_projection_health,
             outcome_checkpoint_health,
+            authority_checks,
         })
     }
 
@@ -16170,6 +16416,37 @@ impl OneNode {
     /// reaching this point. Reopening the local fabric here therefore prevents
     /// an unlabelled open from resolving objects in a stale or random creation
     /// namespace.
+    fn rebind_object_fabric_read_only(
+        &mut self,
+        repository_incarnation_id: RepositoryIncarnationId,
+        object_format: GitHashAlgorithm,
+    ) -> Result<(), NodeRefusal> {
+        let namespace = object_namespace(self.repository_id, repository_incarnation_id);
+        let attached_pool = load_verified_dedup_pool(
+            &self.storage_root,
+            self.tenant_id,
+            self.repository_id,
+            repository_incarnation_id,
+            object_format,
+        )?;
+        if self.namespace == namespace
+            && attached_pool.is_none()
+            && self.fabric.attached_dedup_pool().is_none()
+        {
+            return Ok(());
+        }
+        let fabric = open_local_fabric_read_only_with_pool(
+            self.storage_root.clone(),
+            namespace.clone(),
+            self.service_config.fabric_stored_object_limit(),
+            self.segment_limits.clone(),
+            attached_pool,
+        )?;
+        self.fabric.rebind_unopened(fabric, &namespace);
+        self.namespace = namespace;
+        Ok(())
+    }
+
     fn rebind_object_fabric(
         &mut self,
         repository_incarnation_id: RepositoryIncarnationId,
@@ -16577,6 +16854,9 @@ fn authority_context_for(runtime: &NodeRuntime) -> FsqliteCx {
 }
 
 fn authority_engine_refusal(error: EngineError) -> NodeRefusal {
+    if matches!(error, EngineError::ReadOnlyRecoveryRequired) {
+        return NodeRefusal::AuthorityReadOnlyRecoveryRequired;
+    }
     let failure: fgit_authority::OutcomeFailure = error.into_failure().into();
     NodeRefusal::from(failure)
 }
@@ -16620,6 +16900,31 @@ fn open_local_fabric(
         segment_limits,
         None,
     )
+}
+
+fn open_local_fabric_read_only_with_pool(
+    storage_root: PathBuf,
+    namespace: Vec<u8>,
+    max_object_bytes: u64,
+    segment_limits: SegmentLimits,
+    dedup_pool: Option<Arc<fgit_object_fabric::AttachedDedupPool>>,
+) -> Result<LocalFilesystemFabric, NodeRefusal> {
+    let failure_domain =
+        fgit_resource::OpaqueHandle::new(b"node-local-filesystem").map_err(NodeRefusal::from)?;
+    let encryption_dependency =
+        fgit_resource::OpaqueHandle::new(b"node-local-key").map_err(NodeRefusal::from)?;
+    LocalFilesystemFabric::open_read_only(
+        LocalFilesystemConfig::new(
+            storage_root,
+            namespace,
+            failure_domain,
+            encryption_dependency,
+            max_object_bytes,
+            segment_limits,
+        )
+        .with_dedup_pool(dedup_pool),
+    )
+    .map_err(NodeRefusal::from)
 }
 
 fn open_local_fabric_with_pool(

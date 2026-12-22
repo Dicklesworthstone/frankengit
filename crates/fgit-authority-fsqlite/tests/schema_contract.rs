@@ -64,6 +64,7 @@ fn the_operation_set_is_closed_and_complete() {
         "portable.bodies",
         "portable.issuance",
         "portable.heads",
+        "integrity.quick_check",
     ];
     let mut observed: Vec<&str> = operation_statements()
         .iter()

@@ -133,6 +133,7 @@ suites-recovery-authority_companions	frankengit-root-doctrine-x2mv.4.42	single-n
 suites-recovery-auto_outcome_checkpoint	frankengit-sv9k	single-node	scripts/e2e/suites/recovery/auto_outcome_checkpoint.sh	linux	optional	mechanism	pass
 suites-recovery-bundle_verify_differential	frankengit-root-doctrine-x2mv.4.44	single-node	scripts/e2e/suites/recovery/bundle_verify_differential.sh	linux	optional	mechanism	pass
 suites-recovery-causal_scm_doctor_e2e	frankengit-gbvi9	single-node	scripts/e2e/suites/recovery/causal_scm_doctor_e2e.sh	linux	optional	mechanism	pass
+suites-recovery-doctor_damaged_store	frankengit-doctor-damaged-store-00ziy	single-node	scripts/e2e/suites/recovery/doctor_damaged_store.sh	linux	optional	fault	pass
 suites-recovery-doctor_evidence	frankengit-fg051b-doctor-evidence-hpw5	g6	scripts/e2e/suites/recovery/doctor_evidence.sh	linux	required	mechanism	pass
 suites-recovery-native_signed_bundle	frankengit-root-doctrine-x2mv.4.59	single-node	scripts/e2e/suites/recovery/native_signed_bundle.sh	linux	optional	mechanism	pass
 suites-recovery-recovery_incident_matrix	frankengit-fg033c-recovery-campaign-q7v	g3	scripts/e2e/suites/recovery/recovery_incident_matrix.sh	linux	required	fault	pass

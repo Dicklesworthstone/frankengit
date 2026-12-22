@@ -34,7 +34,8 @@ pub const REPO_DOCTOR_JSON_SCHEMA: &str = "frankengit.repo-doctor.v1";
 pub const REPO_DOCTOR_USAGE: &str = "\
 usage:
   fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-oid]
-            [--expected-incarnation <hex>] [--joint-budget] [--repair-joint-budget]
+            [--expected-incarnation <hex>] [--allow-open-repair]
+            [--joint-budget] [--repair-joint-budget]
             [--check-coherence]
             [--diagnose-latency [--causal-mode scm|associative]
                                 [--evidence-ledger <path>]
@@ -42,13 +43,18 @@ usage:
             [--explain] [--json]
   fg doctor --installation <config-dir> [--json]
 
-Inspects canonical repository authority head, optional sampled Git object integrity
-(SHA-1 or SHA-256), incarnation binding, joint-budget ledger conservation,
-(--check-coherence) finite cellular sheaf H^1 gluing across all eight subsystem covers,
-and (--diagnose-latency) integer-only SCM backdoor counterfactual latency diagnosis.
-Read-only by default (auto_repaired=false); `--repair-joint-budget` is explicit opt-in.";
+Inspects canonical repository authority head, bounded database integrity
+(`PRAGMA quick_check(16)`), configuration, hidden-ref policy, current ref state
+(up to 65536 refs), latest outcomes and object closures (up to 16 batches),
+optional sampled Git object integrity (SHA-1 or SHA-256), incarnation binding,
+joint-budget ledger conservation, (--check-coherence) finite cellular sheaf H^1
+gluing across all eight subsystem covers, and (--diagnose-latency) integer-only
+SCM backdoor counterfactual latency diagnosis.
+Read-only by default (changes nothing on disk; auto_repaired=false);
+`--allow-open-repair` and `--repair-joint-budget` are explicit opt-ins that may
+modify files on disk.";
 
-const REPO_DOCTOR_NON_CLAIM: &str = "Single-node local repository inspection against canonical authority and sampled local object custody; does not prove distributed consensus or uninspected object completeness.";
+const REPO_DOCTOR_NON_CLAIM: &str = "Single-node local repository inspection against canonical authority, bounded ref/outcome bodies, and sampled local object custody; does not prove distributed consensus, uninspected object completeness, or detect a push that vanished without a trace (which requires a witness outside the store).";
 
 /// Structured native finding entry emitted inside `frankengit.repo-doctor.v1`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -286,8 +292,11 @@ fn render_repo_doctor_outcome_json_with_root(
     match outcome {
         CliOutcome::Doctor(report) => {
             let repo_finding = healthy_repo_finding(report);
-            let mut findings = vec![repo_finding.clone()];
-            let (degradation, mut top_basis) = match report.derived_projection_health() {
+            let mut findings = Vec::new();
+            let authority_summary =
+                append_authority_check_findings(report, &repo_finding, &mut findings);
+            let mut top_basis = authority_summary.basis;
+            let degradation = match report.derived_projection_health() {
                 DerivedProjectionHealth::MissingOrWiped {
                     live_index_heads,
                     present_payload_files,
@@ -315,18 +324,17 @@ fn render_repo_doctor_outcome_json_with_root(
                         non_claim: REPO_DOCTOR_NON_CLAIM,
                         passed: false,
                     };
-                    let combined = format!(
-                        "{}; {}",
-                        repo_finding.observed_basis, derived_finding.observed_basis
-                    );
+                    top_basis = format!("{top_basis}; {}", derived_finding.observed_basis);
                     findings.push(derived_finding);
-                    (Some(receipt), combined)
+                    Some(receipt)
                 }
-                DerivedProjectionHealth::Healthy { .. } | DerivedProjectionHealth::Unbuilt => {
-                    (None, repo_finding.observed_basis.clone())
-                }
+                DerivedProjectionHealth::Healthy { .. } | DerivedProjectionHealth::Unbuilt => None,
             };
-            if let Some(ckpt_finding) = outcome_checkpoint_finding(report) {
+            if let Some(ckpt_finding) = outcome_checkpoint_finding(report)
+                && !findings
+                    .iter()
+                    .any(|existing| existing.code == ckpt_finding.code)
+            {
                 top_basis = format!("{top_basis}; {}", ckpt_finding.observed_basis);
                 findings.push(ckpt_finding);
             }
@@ -341,12 +349,12 @@ fn render_repo_doctor_outcome_json_with_root(
                 findings.push(feat_finding.clone());
             }
             let json = render_envelope(&EnvelopeParams {
-                overall_status: "ok",
-                code: repo_finding.code,
-                severity: repo_finding.severity,
+                overall_status: authority_summary.overall_status,
+                code: authority_summary.code,
+                severity: authority_summary.severity,
                 observed_basis: &top_basis,
-                auto_repaired: false,
-                remediation: repo_finding.remediation,
+                auto_repaired: authority_summary.auto_repaired,
+                remediation: authority_summary.remediation,
                 report: Some(report),
                 storage_features: storage_summary,
                 include_joint_budget: false,
@@ -354,10 +362,13 @@ fn render_repo_doctor_outcome_json_with_root(
                 degradation,
                 findings: &findings,
             });
-            (0, json)
+            (authority_summary.exit_code, json)
         }
         CliOutcome::DoctorWithJointBudget(report) => {
             let repo_finding = healthy_repo_finding(report);
+            let mut findings = Vec::new();
+            let authority_summary =
+                append_authority_check_findings(report, &repo_finding, &mut findings);
             let jb = report.joint_budget();
             let jb_ok = jb.pool_conserved && !jb.closed;
             let jb_finding = RepoDoctorFinding {
@@ -387,7 +398,15 @@ fn render_repo_doctor_outcome_json_with_root(
                 non_claim: REPO_DOCTOR_NON_CLAIM,
                 passed: jb_ok,
             };
-            let (exit_code, overall, top_code, top_sev, top_rem) = if jb_ok {
+            let (exit_code, overall, top_code, top_sev, top_rem) = if !report.is_healthy() {
+                (
+                    1_u8,
+                    "failed",
+                    authority_summary.code,
+                    authority_summary.severity,
+                    authority_summary.remediation,
+                )
+            } else if jb_ok {
                 (
                     0_u8,
                     "ok",
@@ -404,11 +423,8 @@ fn render_repo_doctor_outcome_json_with_root(
                     jb_finding.remediation,
                 )
             };
-            let top_basis = format!(
-                "{}; {}",
-                repo_finding.observed_basis, jb_finding.observed_basis
-            );
-            let mut findings = vec![repo_finding, jb_finding];
+            let top_basis = format!("{}; {}", authority_summary.basis, jb_finding.observed_basis);
+            findings.push(jb_finding);
             if let Some((_, feat_finding)) = &storage_features_info {
                 findings.push(feat_finding.clone());
             }
@@ -417,7 +433,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 code: top_code,
                 severity: top_sev,
                 observed_basis: &top_basis,
-                auto_repaired: false,
+                auto_repaired: authority_summary.auto_repaired,
                 remediation: top_rem,
                 report: Some(report),
                 storage_features: storage_summary,
@@ -430,7 +446,10 @@ fn render_repo_doctor_outcome_json_with_root(
         }
         CliOutcome::DoctorWithJointBudgetRecovery { report, recovery } => {
             let repo_finding = healthy_repo_finding(report);
-            let (recovery_status, auto_repaired, detail) = match recovery {
+            let mut findings = Vec::new();
+            let authority_summary =
+                append_authority_check_findings(report, &repo_finding, &mut findings);
+            let (recovery_status, jb_repaired, detail) = match recovery {
                 JointBudgetLedgerRecovery::Healthy { .. } => (
                     "healthy",
                     false,
@@ -453,7 +472,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 ),
             };
             let rec_finding = RepoDoctorFinding {
-                code: if auto_repaired {
+                code: if jb_repaired {
                     "FG_DOCTOR_JOINT_BUDGET_REPAIRED"
                 } else {
                     "FG_DOCTOR_JOINT_BUDGET_HEALTHY"
@@ -462,26 +481,40 @@ fn render_repo_doctor_outcome_json_with_root(
                 severity: "info",
                 claim_class: "CLAIM-006",
                 observed_basis: detail,
-                auto_repaired,
+                auto_repaired: jb_repaired,
                 remediation: "Inspect quarantined file if present and verify steady-state conservation with `--joint-budget`.",
                 non_claim: REPO_DOCTOR_NON_CLAIM,
                 passed: true,
             };
+            let any_repaired = jb_repaired || authority_summary.auto_repaired;
             let top_basis = format!(
                 "{}; {}",
-                repo_finding.observed_basis, rec_finding.observed_basis
+                authority_summary.basis, rec_finding.observed_basis
             );
-            let mut findings = vec![repo_finding, rec_finding];
+            let rec_code = rec_finding.code;
+            let rec_rem = rec_finding.remediation;
+            findings.push(rec_finding);
             if let Some((_, feat_finding)) = &storage_features_info {
                 findings.push(feat_finding.clone());
             }
+            let (exit_code, overall, top_code, top_sev, top_rem) = if !report.is_healthy() {
+                (
+                    1_u8,
+                    "failed",
+                    authority_summary.code,
+                    authority_summary.severity,
+                    authority_summary.remediation,
+                )
+            } else {
+                (0_u8, "ok", rec_code, "info", rec_rem)
+            };
             let json = render_envelope(&EnvelopeParams {
-                overall_status: "ok",
-                code: findings[1].code,
-                severity: "info",
+                overall_status: overall,
+                code: top_code,
+                severity: top_sev,
                 observed_basis: &top_basis,
-                auto_repaired,
-                remediation: findings[1].remediation,
+                auto_repaired: any_repaired,
+                remediation: top_rem,
                 report: Some(report),
                 storage_features: storage_summary,
                 include_joint_budget: true,
@@ -489,7 +522,7 @@ fn render_repo_doctor_outcome_json_with_root(
                 degradation: None,
                 findings: &findings,
             });
-            (0, json)
+            (exit_code, json)
         }
         CliOutcome::DoctorCoherence(report) => {
             let exit_code = u8::from(!report.h1_trivial);
@@ -608,6 +641,150 @@ pub fn evaluate_embedded_refusal_degradation(
     )
 }
 
+struct AuthorityFindingsSummary {
+    exit_code: u8,
+    overall_status: &'static str,
+    code: &'static str,
+    severity: &'static str,
+    remediation: &'static str,
+    auto_repaired: bool,
+    basis: String,
+}
+
+fn append_authority_check_findings(
+    report: &DoctorReport,
+    repo_finding: &RepoDoctorFinding,
+    findings: &mut Vec<RepoDoctorFinding>,
+) -> AuthorityFindingsSummary {
+    let checks = report.authority_checks();
+    let checks_basis = format!(
+        "read_only={}; db_integrity={} (bound={}); refs_verified={}/{} (bound={}, bound_hit={}); outcome_batches_verified={} (bound={}, bound_hit={}, reached_genesis={}); object_closures_verified={}; elapsed_ms={}",
+        checks.read_only_open,
+        if checks.db_integrity_errors.is_empty() {
+            "ok"
+        } else {
+            "failed"
+        },
+        checks.db_integrity_error_bound,
+        checks.refs_verified,
+        checks.refs_total,
+        checks.refs_bound,
+        checks.refs_bound_hit,
+        checks.outcome_batches_verified,
+        checks.outcome_batches_bound,
+        checks.outcome_batches_bound_hit,
+        checks.reached_genesis,
+        checks.object_closures_verified,
+        checks.elapsed_ms,
+    );
+    let mut top_basis = format!("{}; {checks_basis}", repo_finding.observed_basis);
+
+    if checks.is_healthy() {
+        findings.push(repo_finding.clone());
+    } else {
+        for damage in &checks.damages {
+            let finding = RepoDoctorFinding {
+                code: damage.stable_code(),
+                domain: damage.kind.as_str(),
+                severity: "critical",
+                claim_class: "CLAIM-006",
+                observed_basis: format!(
+                    "kind={}; detail={}; affects={}",
+                    damage.kind.as_str(),
+                    damage.detail,
+                    damage.affects()
+                ),
+                auto_repaired: false,
+                remediation: damage.next_step(),
+                non_claim: REPO_DOCTOR_NON_CLAIM,
+                passed: false,
+            };
+            top_basis = format!("{top_basis}; {}", finding.observed_basis);
+            findings.push(finding);
+        }
+    }
+
+    if checks.open_repaired_database {
+        let detail = checks.open_repair_summary.clone().unwrap_or_else(|| {
+            "opening authority.fsqlite applied fsqlite migration repairs".to_owned()
+        });
+        let repair_finding = RepoDoctorFinding {
+            code: "FG_DOCTOR_OPEN_MIGRATION_REPAIRED",
+            domain: "canonical_authority",
+            severity: "warn",
+            claim_class: "CLAIM-006",
+            observed_basis: detail,
+            auto_repaired: true,
+            remediation: "Inspect the preserved `authority.fsqlite.pre-migration-bak` backup and run a fresh read-only `fg doctor` check before serving.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: true,
+        };
+        top_basis = format!("{top_basis}; {}", repair_finding.observed_basis);
+        findings.push(repair_finding);
+    } else if checks.pre_migration_backup_present {
+        let backup_desc = checks
+            .pre_migration_backup_path
+            .as_deref()
+            .unwrap_or("authority.fsqlite.pre-migration-bak");
+        let backup_finding = RepoDoctorFinding {
+            code: "FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT",
+            domain: "canonical_authority",
+            severity: "warn",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "pre-migration backup present at {backup_desc} from an earlier fsqlite migration repair"
+            ),
+            auto_repaired: false,
+            remediation: "Verify repository state and archive or remove the pre-migration backup once validated.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: true,
+        };
+        top_basis = format!("{top_basis}; {}", backup_finding.observed_basis);
+        findings.push(backup_finding);
+    }
+
+    if checks.unclean_wal_detected {
+        let wal_finding = RepoDoctorFinding {
+            code: "FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL",
+            domain: "authority_durability",
+            severity: "warn",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "authority.fsqlite-wal has {} uncheckpointed bytes from an unclean stop; doctor cannot prove from inside the store whether the last acknowledged pushes survived a power cut",
+                checks.unclean_wal_bytes
+            ),
+            auto_repaired: false,
+            remediation: "Cross-check the last acknowledged push refs against an external witness or client receipt; doctor cannot detect a push that vanished without a trace.",
+            non_claim: REPO_DOCTOR_NON_CLAIM,
+            passed: true,
+        };
+        top_basis = format!("{top_basis}; {}", wal_finding.observed_basis);
+        findings.push(wal_finding);
+    }
+
+    if let Some(first_damage) = checks.damages.first() {
+        AuthorityFindingsSummary {
+            exit_code: 1,
+            overall_status: "failed",
+            code: first_damage.stable_code(),
+            severity: "critical",
+            remediation: first_damage.next_step(),
+            auto_repaired: checks.open_repaired_database,
+            basis: top_basis,
+        }
+    } else {
+        AuthorityFindingsSummary {
+            exit_code: 0,
+            overall_status: "ok",
+            code: repo_finding.code,
+            severity: repo_finding.severity,
+            remediation: repo_finding.remediation,
+            auto_repaired: checks.open_repaired_database,
+            basis: top_basis,
+        }
+    }
+}
+
 fn healthy_repo_finding(report: &DoctorReport) -> RepoDoctorFinding {
     let generation = report.authority_head().receipt().generation().get();
     let sample_part = report
@@ -689,6 +866,12 @@ fn classify_refusal(
             "critical",
             "Inspect maintenance directory permissions and quarantine files before retrying `--repair-joint-budget`.",
         ),
+        CliRefusal::Node(fgit_node::NodeRefusal::AuthorityReadOnlyRecoveryRequired) => (
+            "FG_DOCTOR_READ_ONLY_WAL_RECOVERY_REQUIRED",
+            "canonical_authority",
+            "high",
+            "No files were modified on disk. Opening this authority store requires WAL-index or database recovery; back up the directory first, then re-run with `--allow-open-repair` to permit open-time recovery.",
+        ),
         CliRefusal::CausalDiagnosis(_) => (
             "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED",
             "causal_scm_diagnosis",
@@ -740,6 +923,14 @@ fn classify_refusal(
                     "object_integrity",
                     "critical",
                     "Quarantine damaged object custody and recover exact verified bytes via RaptorQ repair or signed backup.",
+                )
+            } else if lower.contains("configuration") || lower.contains("configurationunresolvable")
+            {
+                (
+                    "FG_DOCTOR_CONFIG_UNREADABLE",
+                    "configuration",
+                    "critical",
+                    "Restore `authority.fsqlite` and its companions from the latest verified backup; the canonical repository configuration body named by the head cannot be read.",
                 )
             } else if lower.contains("authority")
                 || lower.contains("sqlite")
@@ -933,8 +1124,36 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             ckpt.cas_conflicts_yielded,
             ckpt.priority_escalated(),
         );
+        let checks = rep.authority_checks();
+        let _ = write!(
+            out,
+            ",\"authority_checks\":{{\"healthy\":{},\"read_only_open\":{},\"open_repaired_database\":{},\"pre_migration_backup_present\":{},\"unclean_wal_detected\":{},\"unclean_wal_bytes\":{},\"db_integrity_checked\":{},\"db_integrity_error_bound\":{},\"db_integrity_error_count\":{},\"configuration_verified\":{},\"hidden_ref_policy_verified\":{},\"ref_state_verified\":{},\"refs_total\":{},\"refs_verified\":{},\"refs_bound\":{},\"refs_bound_hit\":{},\"outcome_batches_verified\":{},\"outcome_batches_bound\":{},\"outcome_batches_bound_hit\":{},\"object_closures_verified\":{},\"reached_genesis\":{},\"elapsed_ms\":{},\"damage_count\":{}}}",
+            checks.is_healthy(),
+            checks.read_only_open,
+            checks.open_repaired_database,
+            checks.pre_migration_backup_present,
+            checks.unclean_wal_detected,
+            checks.unclean_wal_bytes,
+            checks.db_integrity_checked,
+            checks.db_integrity_error_bound,
+            checks.db_integrity_errors.len(),
+            checks.configuration_verified,
+            checks.hidden_ref_policy_verified,
+            checks.ref_state_verified,
+            checks.refs_total,
+            checks.refs_verified,
+            checks.refs_bound,
+            checks.refs_bound_hit,
+            checks.outcome_batches_verified,
+            checks.outcome_batches_bound,
+            checks.outcome_batches_bound_hit,
+            checks.object_closures_verified,
+            checks.reached_genesis,
+            checks.elapsed_ms,
+            checks.damages.len(),
+        );
     } else {
-        out.push_str(",\"derived_projection_status\":null,\"outcome_checkpoint\":null");
+        out.push_str(",\"derived_projection_status\":null,\"outcome_checkpoint\":null,\"authority_checks\":null");
     }
     match params.degradation {
         Some(receipt) => {
@@ -1644,5 +1863,116 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn repo_doctor_json_checks_authority_bodies_preserves_disk_and_flags_damage_dual_hash() {
+        let tenant = "11111111111111111111111111111111";
+        let repo = "22222222222222222222222222222222";
+        for fmt in ["sha1", "sha256"] {
+            let base = std::env::temp_dir().join(format!(
+                "fg-cli-doctor-00ziy-{fmt}-{}-{}",
+                std::process::id(),
+                COHERENCE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&base).expect("create temp dir");
+            let root_str = base.to_string_lossy().into_owned();
+            let init_args = vec![
+                "init".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                fmt.to_owned(),
+            ];
+            run(&init_args).expect("init repo");
+
+            let db_path = base.join("authority.fsqlite");
+            let before = fs::read(&db_path).expect("read db before");
+            let args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--json".to_owned(),
+            ];
+            let (code, body) = run_repo_doctor_json(&args);
+            let after = fs::read(&db_path).expect("read db after");
+            assert_eq!(code, 0, "healthy empty repo must pass ({fmt}): {body}");
+            assert_eq!(before, after, "read-only doctor must not mutate db ({fmt})");
+            assert!(body.contains("\"overall_status\":\"ok\""));
+            assert!(body.contains("\"auto_repaired\":false"));
+            assert!(
+                body.contains("\"authority_checks\":{\"healthy\":true,\"read_only_open\":true")
+            );
+            assert!(body.contains("\"ref_state_verified\":true"));
+
+            // Duplicate --allow-open-repair is refused with exit 2.
+            let dup_args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--allow-open-repair".to_owned(),
+                "--allow-open-repair".to_owned(),
+                "--json".to_owned(),
+            ];
+            let (dup_code, _) = run_repo_doctor_json(&dup_args);
+            assert_eq!(dup_code, 2);
+
+            // Explicit single --allow-open-repair is accepted on healthy repo.
+            let opt_in_args = vec![
+                "doctor".to_owned(),
+                root_str.clone(),
+                tenant.to_owned(),
+                repo.to_owned(),
+                "--allow-open-repair".to_owned(),
+                "--json".to_owned(),
+            ];
+            let (opt_code, opt_body) = run_repo_doctor_json(&opt_in_args);
+            assert_eq!(
+                opt_code, 0,
+                "opt-in repair open on healthy repo ({fmt}): {opt_body}"
+            );
+            assert!(opt_body.contains("\"read_only_open\":false"));
+
+            // Plant an unreadable canonical ref-state body behind the readable head.
+            let genesis_refs = fgit_admission::CanonicalRefState::new_with_head_target(
+                BTreeMap::new(),
+                fgit_types::RefName::try_new(b"refs/heads/main").expect("valid ref"),
+            )
+            .expect("genesis ref state");
+            let encoded = fgit_codec::encode_body(&genesis_refs).expect("encode ref state");
+            let mut tampered = fs::read(&db_path).expect("read db");
+            let offset = tampered
+                .windows(encoded.len())
+                .position(|w| w == encoded.as_slice())
+                .expect("genesis ref state body present");
+            tampered[offset + encoded.len() - 1] ^= 0xff;
+            fs::write(&db_path, &tampered).expect("write tampered db");
+
+            let (dmg_code, dmg_body) = run_repo_doctor_json(&args);
+            assert_eq!(
+                dmg_code, 1,
+                "damaged ref_root must exit 1 ({fmt}): {dmg_body}"
+            );
+            assert!(dmg_body.contains("\"overall_status\":\"failed\""));
+            assert!(dmg_body.contains("\"code\":\"FG_DOCTOR_REF_STATE_UNREADABLE\""));
+            assert!(dmg_body.contains("\"ref_state_verified\":false"));
+            assert!(dmg_body.contains("\"auto_repaired\":false"));
+            assert!(dmg_body.contains(&format!("\"object_format\":\"{fmt}\"")));
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn read_only_recovery_refusal_emits_stable_code_and_opt_in_hint() {
+        let json = render_repo_doctor_refusal_json(&CliRefusal::Node(
+            fgit_node::NodeRefusal::AuthorityReadOnlyRecoveryRequired,
+        ));
+        assert!(json.contains("\"overall_status\":\"failed\""));
+        assert!(json.contains("\"code\":\"FG_DOCTOR_READ_ONLY_WAL_RECOVERY_REQUIRED\""));
+        assert!(json.contains("--allow-open-repair"));
+        assert!(json.contains("\"auto_repaired\":false"));
     }
 }

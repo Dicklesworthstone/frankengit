@@ -930,6 +930,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             let mut resolution_input: Option<RepositoryResolutionInput> = None;
             let mut show_joint_budget = false;
             let mut repair_joint_budget = false;
+            let mut allow_open_repair = false;
             let mut check_coherence = false;
             let mut diagnose_latency = false;
             let mut causal_mode: Option<fgit_statistics::CausalMode> = None;
@@ -951,6 +952,13 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                             return Err(CliRefusal::Usage);
                         }
                         repair_joint_budget = true;
+                        i += 1;
+                    }
+                    "--allow-open-repair" => {
+                        if allow_open_repair {
+                            return Err(CliRefusal::Usage);
+                        }
+                        allow_open_repair = true;
                         i += 1;
                     }
                     "--check-coherence" => {
@@ -1018,7 +1026,12 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 }
             }
             if diagnose_latency {
-                if check_coherence || show_joint_budget || repair_joint_budget || sample.is_some() {
+                if check_coherence
+                    || show_joint_budget
+                    || repair_joint_budget
+                    || allow_open_repair
+                    || sample.is_some()
+                {
                     return Err(CliRefusal::Usage);
                 }
                 return run_doctor_diagnose_latency(
@@ -1035,7 +1048,8 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 return Err(CliRefusal::Usage);
             }
             if check_coherence {
-                if show_joint_budget || repair_joint_budget || sample.is_some() {
+                if show_joint_budget || repair_joint_budget || allow_open_repair || sample.is_some()
+                {
                     return Err(CliRefusal::Usage);
                 }
                 return run_doctor_coherence(storage_root, tenant, repository, resolution_input);
@@ -1048,6 +1062,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 resolution_input,
                 show_joint_budget,
                 repair_joint_budget,
+                allow_open_repair,
             )
         }
         [command, storage_root, tenant, repository, destination] if command == "export" => {
@@ -2459,15 +2474,19 @@ fn run_doctor(
     resolution_input: Option<RepositoryResolutionInput>,
     show_joint_budget: bool,
     repair_joint_budget: bool,
+    allow_open_repair: bool,
 ) -> Result<CliOutcome, CliRefusal> {
-    let node = OneNode::open_existing(node_config(
-        storage_root,
-        tenant,
-        repository,
-        None,
-        resolution_input,
-    )?)
-    .map_err(CliRefusal::Node)?;
+    let config = node_config(storage_root, tenant, repository, None, resolution_input)?;
+    let (node, open_repair) = if allow_open_repair || repair_joint_budget {
+        let before_repair = fgit_node::snapshot_authority_repair_markers(Path::new(storage_root));
+        let opened = OneNode::open_existing(config).map_err(CliRefusal::Node)?;
+        let detected =
+            fgit_node::detect_open_repair_change(&before_repair, Path::new(storage_root));
+        (opened, detected)
+    } else {
+        let opened = OneNode::open_existing_read_only(config).map_err(CliRefusal::Node)?;
+        (opened, None)
+    };
     if let Some(sample) = sampled_object
         && sample.algorithm() != node.object_format()
     {
@@ -2497,7 +2516,10 @@ fn run_doctor(
     let inspection = node.runtime().block_on(node.doctor(sampled_object));
     let cleanup = node.shutdown();
     match (inspection, cleanup) {
-        (Ok(report), Ok(())) => {
+        (Ok(mut report), Ok(())) => {
+            if let Some((backup_path, detail)) = open_repair {
+                report.mark_open_repaired_database(backup_path, Some(detail));
+            }
             if let Some(recovery) = recovery {
                 Ok(CliOutcome::DoctorWithJointBudgetRecovery { report, recovery })
             } else if show_joint_budget {

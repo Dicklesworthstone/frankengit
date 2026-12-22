@@ -253,6 +253,14 @@ pub const fn operation_statements() -> &'static [SchemaStatement] {
             sql: "SELECT head_key, token, generation, body_bytes FROM fgit_head_slot ORDER BY head_key",
             parameters: 0,
         },
+        // Bounded structural + row-constraint verification for `fg doctor`
+        // (`frankengit-doctor-damaged-store-00ziy`). Capped at 16 findings so
+        // corrupt stores stay bounded in both time and diagnostic output.
+        SchemaStatement {
+            name: "integrity.quick_check",
+            sql: "PRAGMA quick_check(16)",
+            parameters: 0,
+        },
     ]
 }
 
