@@ -109,6 +109,15 @@ for desc in targets:
     if not ("--all-targets" in args or name in args or (kind == "lib" and "--lib" in args)):
         continue
     relative = Path(host) / "debug/deps" / (name + "-ab1234")
+    if mode.startswith("slot") and (kind == "lib" or mode == "slot_test"):
+        slot = "40af54a5e1497404"
+        package_name = "other" if mode == "slot_package" else "fgit-identity"
+        if mode == "slot_short":
+            slot = slot[:-1]
+        suffix = "0123456789abcdef" if mode == "slot_mismatch" else slot
+        component = "wrong" if mode == "slot_output" else "out"
+        triple = "other" if mode == "slot_foreign" else host
+        relative = Path(triple) / "debug/build" / package_name / slot / component / (name + "-" + suffix)
     executable = target / relative
     if mode.startswith("repeat"):
         assert not executable.exists(), "must reuse the validated executable"
@@ -116,14 +125,21 @@ for desc in targets:
     if mode != "missing" and not (mode == "missing_last" and name == "auth_adversarial_recovery"):
         executable.write_text(Path(os.environ["TEST_CHILD"]).read_text())
         executable.chmod(0o700)
-        if mode == "stale":
+        if mode == "stale" or (mode == "slot_stale" and kind == "lib"):
             os.utime(executable, (1, 1))
     reported = str(executable if local else Path("/worker/target") / relative)
+    local_slot = kind == "lib" and mode in ("slot_local", "slot_binding")
+    if local_slot:
+        reported = str(executable)
+    if mode == "slot_parent" and kind == "lib":
+        reported = reported.replace("/target/", "/target/other/../")
     if mode == "foreign":
         reported = "/worker/target/other/debug/deps/" + executable.name
     record = dict(reason="compiler-artifact", target=desc, manifest_path=manifest,
                   filenames=[reported], profile=dict(test=True), executable=reported)
-    if not local:
+    if mode == "slot_binding" and kind == "lib":
+        record["rch"] = {}
+    if not local and not local_slot:
         remote = Path("/worker/source/crates/fgit-identity")
         record["manifest_path"] = str(remote / "Cargo.toml")
         desc["src_path"] = str(remote / Path(desc["src_path"]).relative_to(package))
@@ -271,6 +287,19 @@ class CargoHarness(unittest.TestCase):
                 self.assertEqual(self.run_case("stdout", *args)[2], (count, 0, 0))
         status, _, counts, log, _ = self.run_case("missing_last", *both, expected=2)
         self.assertEqual((status, counts, log.read_bytes()), ("environment", (0, 0, 0), b""))
+
+    def test_raw_worker_library_slot_and_standard_test_may_share_a_build(self):
+        for mode in ("stdout", "slot"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_case(mode, "--lib", "--test", "account_security")[:3],
+                                 ("ok", "remote", (2, 0, 0)))
+
+    def test_bad_worker_slots_never_start_even_the_valid_sibling(self):
+        for mode in ("slot_package", "slot_short", "slot_mismatch", "slot_output",
+                     "slot_foreign", "slot_test", "slot_stale", "slot_local", "slot_binding", "slot_parent"):
+            with self.subTest(mode=mode):
+                status, _, counts, log, _ = self.run_case(mode, "--all-targets", expected=2)
+                self.assertEqual((status, counts, log.read_bytes()), ("environment", (0, 0, 0), b""))
 
     def test_restart_uses_the_same_build_and_refuses_changed_bytes(self):
         self.assertEqual(self.run_case("repeat")[:3], ("ok", "remote", (1, 0, 0)))

@@ -60,8 +60,8 @@ def read_receipt(paths):
     return records
 
 
-def project_worker_path(row, directory, native, target):
-    """Map a raw worker record by the host/debug/deps suffix, never by glob.
+def project_worker_path(row, directory, native, target, package):
+    """Map a raw worker record by its exact native output suffix, never by glob.
 
     Already projected RCH records have a stronger delivery binding. They go
     directly through the shared validator, without changing a single field.
@@ -72,7 +72,15 @@ def project_worker_path(row, directory, native, target):
     if path.is_relative_to(target):
         return False
     host.require(str(path) in row["filenames"], "worker executable absent from artifact")
-    host.require(path.parts[-4:-1] == (native, "debug", "deps"), "foreign worker target")
+    host.require(".." not in path.parts, "invalid worker executable path")
+    if path.parts[-4:-1] == (native, "debug", "deps"):
+        suffix = path.parts[-4:]
+    else:
+        desc = row["target"]
+        host.require(desc["kind"] == ["lib"] and path.parts[-7:-5] == (native, "debug")
+                     and host.build_slot(path.parts[-5:], package, desc["name"]),
+                     "foreign worker target")
+        suffix = path.parts[-7:]
     manifest = host.absolute_path(row["manifest_path"])
     source = host.absolute_path(row["target"]["src_path"])
     relative = directory.relative_to(host.ROOT) / "Cargo.toml"
@@ -80,7 +88,7 @@ def project_worker_path(row, directory, native, target):
     host.require(".." not in source.parts and ".." not in manifest.parts, "invalid worker path")
     row["target"]["src_path"] = str(directory / source.relative_to(manifest.parent))
     row["manifest_path"] = str(directory / "Cargo.toml")
-    row["executable"] = str(target.joinpath(*path.parts[-4:]))
+    row["executable"] = str(target.joinpath(*suffix))
     row["filenames"] = [row["executable"]]
     return True
 
@@ -189,16 +197,21 @@ def build(args, dest, scratch):
     start = capture_build(command, dest, env)
     records = read_receipt([dest / "build.stdout", dest / "build.stderr"])
     remote = False
+    projected_library = None
     for row in records:
         desc = row.get("target", {})
         if (row.get("reason") == "compiler-artifact" and row.get("profile", {}).get("test") is True
                 and (desc.get("kind", [""])[0], desc.get("name")) in wanted):
-            remote |= project_worker_path(row, directory, native, target)
+            if project_worker_path(row, directory, native, target, args.package):
+                remote = True
+                if desc["kind"] == ["lib"] and "rch" not in row:
+                    projected_library = Path(row["executable"])
 
     # Validate *every* requested executable before starting the first test.
     programs = []
     for kind, name in wanted:
-        path = host.select_executable(metadata, records, args.package, name, native, target, kind=kind)
+        path = host.select_executable(metadata, records, args.package, name, native, target, kind=kind,
+                                      projected_library=projected_library if kind == "lib" else None)
         host.require(re.fullmatch(re.escape(name.replace("-", "_")) + r"-[a-f0-9]+", path.name),
                      "unexpected test executable name")
         host.require(path.stat().st_mtime_ns >= start, "stale test executable, use a fresh private target")

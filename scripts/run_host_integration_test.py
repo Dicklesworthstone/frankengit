@@ -103,7 +103,16 @@ def delivered_output_root(artifact, target_root):
     return caller
 
 
-def select_executable(metadata, records, package, target, host, private_target, *, kind="test"):
+def build_slot(parts, package, target):
+    """Exact rustc wrapper suffix below the native debug directory."""
+    return (len(parts) == 5 and parts[:2] == ("build", package)
+            and re.fullmatch(r"[0-9a-f]{16}", parts[2]) is not None
+            and parts[3] == "out"
+            and parts[4] == target.replace("-", "_") + "-" + parts[2])
+
+
+def select_executable(metadata, records, package, target, host, private_target, *, kind="test",
+                      projected_library=None):
     target_root = absolute_path(metadata["target_directory"]).resolve()
     require(target_root == private_target.resolve(), "Cargo changed the private target directory")
     members = metadata["workspace_members"]
@@ -138,24 +147,23 @@ def select_executable(metadata, records, package, target, host, private_target, 
     executable = executable.resolve(strict=True)
     native = delivered_output_root(artifact, target_root) / host / "debug"
     standard = executable.parent == native / "deps"
-    # The approved RCH rustc wrapper isolates each executable in a build slot.
-    # Accept that exact layout only with its delivered Cargo/RCH binding.
-    relative = executable.relative_to(native)
-    parts = relative.parts
+    slot = build_slot(executable.relative_to(native).parts, package, target)
     binding = artifact.get("rch")
-    wrapped = (len(parts) == 5 and parts[:2] == ("build", package)
-               and re.fullmatch(r"[0-9a-f]{16}", parts[2]) is not None
-               and parts[3] == "out"
-               and parts[4] == target.replace("-", "_") + "-" + parts[2]
-               and isinstance(binding, dict)
-               and isinstance(binding.get("receipt"), dict)
-               and bool(binding["receipt"])
-               and isinstance(binding.get("worker_record"), dict)
-               and binding["worker_record"].get("target", {}).get("name") == target
-               and binding["worker_record"]["target"].get("kind") == [kind]
-               and isinstance(binding.get("executable_blake3"), str)
-               and re.fullmatch(r"[0-9a-f]{64}", binding["executable_blake3"]) is not None)
-    require(standard or wrapped, "test executable is outside the private native host output")
+    delivered = (isinstance(binding, dict)
+                 and isinstance(binding.get("receipt"), dict)
+                 and bool(binding["receipt"])
+                 and isinstance(binding.get("worker_record"), dict)
+                 and binding["worker_record"].get("target", {}).get("name") == target
+                 and binding["worker_record"]["target"].get("kind") == [kind]
+                 and isinstance(binding.get("executable_blake3"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", binding["executable_blake3"]) is not None)
+    # Only the suite runner can supply a library path mapped from a raw worker
+    # receipt. A projected RCH record must always retain its delivery binding.
+    if projected_library is not None:
+        require(kind == "lib" and "rch" not in artifact and projected_library == executable
+                and str(executable) == artifact["executable"], "library projection changed")
+    require(standard or (slot and (delivered or projected_library is not None)),
+            "test executable is outside the private native host output")
     require(stat.S_ISREG(executable.stat().st_mode) and os.access(executable, os.X_OK),
             "returned test executable is missing or not executable")
     return executable
