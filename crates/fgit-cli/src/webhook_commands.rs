@@ -37,6 +37,9 @@ usage: fg webhook outbox <storage-root> <tenant-id> <repository-id> --trusted-lo
 usage: fg webhook inspect <storage-root> <tenant-id> <repository-id> --trusted-local
          --delivery-id <delivery-id> --destination <canonical-destination>
          [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+usage: fg webhook progress <storage-root> <tenant-id> <repository-id> --trusted-local
+         --delivery-id <delivery-id> --destination <canonical-destination>
+         [--object-format sha1|sha256] [--expected-head <snapshot-token>]
 usage: fg webhook receipt <storage-root> <tenant-id> <repository-id> --trusted-local
          --delivery-id <delivery-id> --destination <canonical-destination>
          [--object-format sha1|sha256] [--expected-head <snapshot-token>]
@@ -48,6 +51,8 @@ usage: fg webhook dispatch --help
 usage: fg webhook dispatch-migrate --help
 usage: fg webhook dispatch-status --help
 
+Progress reads canonical routes for an active or retired delivery without sending.
+An in-flight marker or an indeterminate outcome cannot authorize another send.
 Compact moves terminal entries with canonical receipts into history.
 --settle-projection also reconciles forge entries when no local webhook is active.
 An active webhook keeps retained forge entries. Legacy dispatch cannot release
@@ -73,7 +78,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "list" => run_list(&args[1..]),
         "rotate" => run_rotate(&args[1..]),
         "dead-letter" => run_dead_letter(&args[1..]),
-        "outbox" | "inspect" | "receipt" | "deliver" | "compact" => {
+        "outbox" | "inspect" | "progress" | "receipt" | "deliver" | "compact" => {
             delivery::run(args[0].as_str(), &args[1..])
         }
         _ => Err(format!("unknown webhook subcommand: {}", args[0])),

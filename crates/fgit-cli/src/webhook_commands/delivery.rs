@@ -35,6 +35,7 @@ pub(super) fn run(action: &str, args: &[String]) -> Result<u8, String> {
     let (exit_code, output) = match action {
         "outbox" => (0, list(&options)?),
         "inspect" => (0, inspect(&options)?),
+        "progress" => (0, progress(&options)?),
         "receipt" => (0, receipt(&options)?),
         "compact" => (0, compact(&options)?),
         "deliver" | "replay" => {
@@ -170,6 +171,51 @@ fn inspect(options: &Options) -> Result<String, String> {
     reserve_inspection(&mut output, suffix.len())?;
     output.push_str(suffix);
     Ok(output)
+}
+
+fn progress(options: &Options) -> Result<String, String> {
+    use fgit_node::webhook::ReconcileState;
+
+    let key = options.key.ok_or("missing --delivery-id")?;
+    let destination = options.destination.ok_or("missing --destination")?;
+    let (head, plan) = with_node(options, |node| {
+        let request = fgit_cli::command_request_context(node);
+        node.runtime()
+            .block_on(node.read_forge_dispatch_plan_snapshot_in(&request, key, destination, None))
+            .map_err(|error| error.to_string())
+    })?;
+    check_head(options, head)?;
+    let plan =
+        plan.ok_or("no authenticated canonical dispatch plan for this delivery and destination")?;
+    let root = plan.root().map_err(|error| error.to_string())?;
+    // The verified profile bounds this to 32 routes. Keep full-width IDs
+    // and millisecond values exact for consumers using JSON numbers as f64.
+    let routes = plan.routes().iter().map(|member| {
+        let state = match member.state {
+            ReconcileState::Pending { .. } if member.in_flight => "in_flight",
+            ReconcileState::Pending { .. } => "pending",
+            ReconcileState::Probing { .. } => "probing",
+            ReconcileState::Delivered { .. } => "delivered",
+            ReconcileState::Undeliverable { .. } => "undeliverable",
+            ReconcileState::Indeterminate { .. } => "indeterminate",
+        };
+        format!(
+            "{{\"route_id\":\"{}\",\"state\":{},\"attempt_ordinal\":{},\"attempt_limit\":{},\"not_before_millis\":\"{}\"}}",
+            member.route.id, quote(state), member.attempt, member.route.max_attempts, member.not_before_millis,
+        )
+    }).collect::<Vec<_>>().join(",");
+    Ok(format!(
+        "{{\"type\":\"forge_delivery_progress\",\"schema_version\":1,\"tenant_id\":{},\"repository_id\":{},\"source_head\":{},\"snapshot_token\":{},\"delivery_id\":{},\"destination\":{},\"progress_root\":{},\"finished\":{},\"routes\":[{}],\"node_closed\":true,\"sent\":false}}",
+        quote(&options.tenant.to_string()),
+        quote(&options.repository.to_string()),
+        quote(&head.to_string()),
+        quote(&head_token(head)),
+        quote(plan.delivery_key().as_str()),
+        quote(plan.destination().as_str()),
+        quote(&root.to_string()),
+        plan.finished_effect_root().is_some(),
+        routes,
+    ))
 }
 
 fn receipt(options: &Options) -> Result<String, String> {
@@ -336,7 +382,7 @@ fn check_head(options: &Options, head: RepositoryAuthorityHeadId) -> Result<(), 
 fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     if !matches!(
         action,
-        "outbox" | "inspect" | "receipt" | "deliver" | "replay" | "compact"
+        "outbox" | "inspect" | "progress" | "receipt" | "deliver" | "replay" | "compact"
     ) || args.len() > 30
         || args.iter().any(|value| value.len() > 8192)
         || args.iter().map(String::len).sum::<usize>() > 32768
@@ -360,8 +406,10 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
                     flag,
                     "--principal" | "--max-entries" | "--settle-projection"
                 ))
-            || (matches!(action, "inspect" | "receipt" | "deliver" | "replay")
-                && matches!(flag, "--delivery-id" | "--destination"))
+            || (matches!(
+                action,
+                "inspect" | "progress" | "receipt" | "deliver" | "replay"
+            ) && matches!(flag, "--delivery-id" | "--destination"))
             || (matches!(action, "deliver" | "replay")
                 && matches!(
                     flag,
@@ -583,6 +631,31 @@ mod tests {
         assert_eq!(options.destination.unwrap().as_str(), "forge-projection");
         assert_eq!(options.format, GitHashAlgorithm::Sha256);
         assert!(parse("outbox", &args(&["--delivery-id", "delivery-1"])).is_err());
+    }
+
+    #[test]
+    fn progress_requires_an_exact_delivery_and_only_accepts_read_options() {
+        let selection = ["--delivery-id", "abc", "--destination", "forge-projection"];
+        assert!(parse("progress", &args(&selection[..2])).is_err());
+        assert!(parse("progress", &args(&selection[2..])).is_err());
+        let mut input = args(&selection);
+        input.extend(["--expected-head".to_owned(), "alg:1:abc".to_owned()]);
+        let parsed = parse("progress", &input).unwrap();
+        assert_eq!(parsed.expected_head.as_deref(), Some("alg:1:abc"));
+        for extra in [
+            &["--at-least-once"][..],
+            &["--settle-projection"],
+            &["--permissive-for-tests"],
+            &["--attempt", "1"],
+            &["--id", "1"],
+            &["--expected-head", "second"],
+            &["--destination", "other"],
+            &["--delivery-id", "other"],
+        ] {
+            let mut invalid = input.clone();
+            invalid.extend(extra.iter().map(|flag| flag.to_string()));
+            assert!(parse("progress", &invalid).is_err(), "{extra:?}");
+        }
     }
 
     #[test]

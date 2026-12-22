@@ -157,6 +157,30 @@ class Campaign:
             selection = ["--delivery-id", entry["delivery_id"], "--destination", entry["destination"]]
             inspected = read("inspect", *selection)
 
+            def progress(snapshot):
+                result = read("progress", *selection, "--expected-head", snapshot["snapshot_token"])
+                assert result["source_head"] == snapshot["source_head"]
+                assert result["snapshot_token"] == snapshot["snapshot_token"]
+                assert result["delivery_id"] == entry["delivery_id"]
+                assert result["destination"] == entry["destination"]
+                assert result["node_closed"] and not result["sent"]
+                assert [r["route_id"] for r in result["routes"]] == ["7", "9"]
+                assert all(set(r) == {"route_id", "state", "attempt_ordinal", "attempt_limit",
+                                      "not_before_millis"} for r in result["routes"])
+                encoded = json.dumps(result)
+                assert all(r.url not in encoded for r in receivers.values())
+                assert all(value not in encoded for value in (
+                    SECRET.hex(), "Private fixture text", "payload_root", "binding",
+                    inspected["events"][0]["canonical_frame_hex"]))
+                return result
+
+            def refuse_read(step, args):
+                assert not self.run(f"{label}-{step}", [
+                    "webhook", "progress", *scope, *args, *fmt_args], 2)
+
+            refuse_read("unclaimed", selection)
+            assert "no authenticated canonical dispatch plan" in self.last_stderr
+
             def sweep(step, expected, ids=(9, 8, 7), principal=PRINCIPAL):
                 cmd = ["webhook", "dispatch", "fanout", *scope, "--at-least-once",
                        "--canonical-principal", principal, "--max-total-deliveries", "1",
@@ -173,6 +197,13 @@ class Campaign:
             original_body = receivers[7].check(0, SECRET, inspected, 1)
             partial = read("outbox")
             assert len(partial["entries"]) == 1
+            paused = progress(partial)
+            assert paused["progress_root"] == row["progress_root"] and not paused["finished"]
+            assert [(r["state"], r["attempt_ordinal"]) for r in paused["routes"]] == [
+                ("delivered", 1), ("pending", 1)]
+            refuse_read("wrong-destination", [*selection[:-1], "other-destination"])
+            refuse_read("send-flag", [*selection, "--at-least-once"])
+            assert read("outbox") == partial and counts() == [1, 0, 0]
 
             def refuse(step, **options):
                 assert not sweep(step, 2, **options)
@@ -185,6 +216,7 @@ class Campaign:
             refuse("narrowed")
             subscribe(7, "discussion")
             refuse("empty")
+            assert progress(partial) == paused
             subscribe(7, "issue")
             subscribe(9, "all")
             subscribe(8, "issue")
@@ -201,6 +233,13 @@ class Campaign:
             assert not retired["entries"]
             receipt = read("receipt", *selection)
             assert receipt["retired"] and receipt["disposition"] == "acknowledged"
+            refuse_read("stale-token", [*selection, "--expected-head", partial["snapshot_token"]])
+            assert "SnapshotMoved" in self.last_stderr
+            finished = progress(retired)
+            assert finished["finished"] and finished["progress_root"] == row["progress_root"]
+            assert [r["state"] for r in finished["routes"]] == ["delivered", "delivered"]
+            assert finished["routes"][0] == paused["routes"][0]
+            assert finished["routes"][1]["attempt_ordinal"] == 1
             final, = sweep("reopen", 0)
             assert final["attempts"] == 0 and read("outbox") == retired
             assert counts() == [1, 0, 1]
@@ -213,6 +252,7 @@ class Campaign:
                         "state": "accepted" if receiver.records else "filtered",
                     }) + "\n")
         self.facts[f"{fmt}_canonical_filtered_resume"] = True
+        self.facts[f"{fmt}_canonical_progress_read"] = True
 
     def exercise_projection_only(self, fmt):
         """Keep the unregistered control independent of the delivery-loss fixtures."""
@@ -726,6 +766,10 @@ class Campaign:
             assert receipt6["retired"] is True and receipt6["canonical_settled"] is True
             assert receipt6["disposition"] == "terminally_refused"
             assert receipt6["payload_root"] == entry6["payload_root"]
+            exhausted = command("progress-6", ["progress"], sel6)
+            failed, = exhausted["routes"]
+            assert exhausted["finished"] and failed["state"] == "undeliverable"
+            assert failed["attempt_ordinal"] == failed["attempt_limit"] == total_attempts
             dl6 = command("dl-down-after", ["dead-letter", "list"], formatted=False)
             assert any(
                 row["webhook_id"] == 16
@@ -759,6 +803,10 @@ class Campaign:
             after5_esc = command("outbox-5-esc", ["outbox"])
             assert after5_esc["source_head"] != before5["source_head"]
             assert len(after5_esc["entries"]) == 1
+            uncertain = command("progress-5", ["progress"], sel5)
+            unknown, = uncertain["routes"]
+            assert uncertain["finished"] and unknown["state"] == "indeterminate"
+            assert uncertain["progress_root"] == esc_lines[0]["progress_root"]
             assert len(receiver.records) == 6
             # Re-running dispatcher never automatically resends an escalated delivery.
             esc_again = dispatch_lines("dispatch-drop-again", 13, entry5["destination"], permissive=True, expected=3)

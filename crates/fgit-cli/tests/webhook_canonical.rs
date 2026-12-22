@@ -665,6 +665,37 @@ fn interrupted_filtered_fanout_recovers_only_the_selected_routes_without_resendi
         ));
         assert!(routes[1].in_flight);
 
+        let inspect = || {
+            let head = fixture.head();
+            let read = Command::new(env!("CARGO_BIN_EXE_fg"))
+                .args(["webhook", "progress"])
+                .arg(fixture.root.join("node"))
+                .args([
+                    TENANT,
+                    REPOSITORY,
+                    "--trusted-local",
+                    "--object-format",
+                    format.as_str(),
+                    "--delivery-id",
+                    fixture.key.as_str(),
+                    "--destination",
+                    fixture.destination.as_str(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                read.status.success(),
+                "{}",
+                String::from_utf8_lossy(&read.stderr)
+            );
+            assert_eq!(fixture.head(), head);
+            String::from_utf8(read.stdout).unwrap()
+        };
+        let marked = inspect();
+        assert!(marked.contains("\"state\":\"in_flight\""), "{marked}");
+        assert!(marked.contains("\"finished\":false"), "{marked}");
+        assert_eq!(progress(), before);
+
         let recovered = command.output().unwrap();
         assert_eq!(
             recovered.status.code(),
@@ -682,6 +713,13 @@ fn interrupted_filtered_fanout_recovers_only_the_selected_routes_without_resendi
             after.routes()[1].state,
             fgit_resource::ReconcileState::Indeterminate { .. }
         ));
+        let terminal = inspect();
+        assert!(
+            terminal.contains("\"state\":\"indeterminate\""),
+            "{terminal}"
+        );
+        assert!(terminal.contains("\"finished\":true"), "{terminal}");
+        assert!(!terminal.contains("\"in_flight\""));
         assert!(excluded.finish().is_empty());
         for requests in [accepted.finish(), interrupted.finish()] {
             assert_eq!(requests.len(), 1);

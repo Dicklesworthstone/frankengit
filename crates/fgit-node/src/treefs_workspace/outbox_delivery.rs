@@ -5,7 +5,7 @@ mod selection;
 pub use receipt::RetiredForgeDeliveryReceipt;
 
 use fgit_admission::merge::native::dispatch::{
-    DispatchResult, DispatchTransport, dispatch_outbox_async,
+    CanonicalDispatchProgress, DispatchResult, DispatchTransport, dispatch_outbox_async,
 };
 use fgit_admission::merge::native::settlement::{
     CompactionCrashBoundary, CompactionReport, OutboxDestination, compact_settled_outbox_async,
@@ -15,7 +15,7 @@ use fgit_admission::{AdmissionContext, AdmissionLimits};
 use fgit_codec::CanonicalOutboxEffectState;
 use fgit_resource::ReconcilePolicy;
 use fgit_runtime::BudgetClass;
-use fgit_types::{AsciiSlug, RefusalCode};
+use fgit_types::{AsciiSlug, RefusalCode, RepositoryAuthorityHeadId};
 use fsqlite_types::cx::Cx;
 
 use crate::webhook::{ProjectionCompactionRefusal, WebhookStore};
@@ -375,9 +375,23 @@ impl OneNode {
         request: &NodeRequestContext,
         key: AsciiSlug,
         destination: AsciiSlug,
-        expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+    ) -> Result<Option<CanonicalDispatchProgress>, selection::ForgeDeliveryReadRefusal> {
+        self.read_forge_dispatch_plan_snapshot_in(request, key, destination, expected_head)
+            .await
+            .map(|(_, plan)| plan)
+    }
+
+    /// Return the exact head that authenticated this active or retired plan.
+    /// A missing plan proves neither delivery nor permission to send.
+    pub async fn read_forge_dispatch_plan_snapshot_in(
+        &self,
+        request: &NodeRequestContext,
+        key: AsciiSlug,
+        destination: AsciiSlug,
+        expected_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<
-        Option<fgit_admission::merge::native::dispatch::CanonicalDispatchProgress>,
+        (RepositoryAuthorityHeadId, Option<CanonicalDispatchProgress>),
         selection::ForgeDeliveryReadRefusal,
     > {
         use selection::{ForgeDeliveryReadRefusal as R, checkpoint};
@@ -402,7 +416,7 @@ impl OneNode {
         .await
         .map_err(|e| R::Admission(Box::new(e)))?;
         checkpoint(request)?;
-        Ok(plan)
+        Ok((selected.basis().id(), plan))
     }
 
     /// Compacts already-terminal (`Acknowledged` or `TerminallyFailed`) active
