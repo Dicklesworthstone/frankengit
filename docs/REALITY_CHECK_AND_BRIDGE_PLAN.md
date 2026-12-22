@@ -34,11 +34,23 @@ Fixing 26 gaps one by one would repeat the same repair several times. Most come 
 
 **A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The runner states its own isolation. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
 
+  | Fact | Who supplies it today | Who should |
+  | --- | --- | --- |
+  | Which key may verify an agent's change | The verifier, inside its own envelope | Canonical policy (`iwv2p`) |
+  | That the agent's checks passed | A receipt the caller wrote | The repository's own check record (`iwv2p`, `ckw6`) |
+  | Who must review a merge | The merge request | Branch protection (`wupkt`) |
+  | Which commit outside evidence is about | Free text that nothing reads | A typed field compared with the candidate (`8d3np`) |
+  | How strong outside evidence is | Its exporter | A limit per signer in policy (`8d3np`) |
+  | What contained a CI job | The runner's own receipt | What the substrate observed (`doa10`) |
+  | Which objects are under a hold | A flag on one GC command† | Canonical hold records (`wdf0n`) |
+
+  The test is the same each time: change only the caller's input, and the decision must not become more permissive.
+
 **B. Work counts as done before a user can reach it** (gaps 1, 5, 13, 14, 18, 19, 21). Library tests pass, a bead closes, and the server, the lane or the README never uses the result. The closing rule in `AGENTS.md` §16.2 stops new cases. `fg doctor --engines` and the quickstart suite find the old ones.
 
 **C. Versions of one file are stored as if they were unrelated** (gap 7 and part of 2). This is not special to one repository. In all ten measured below, 90% to 99% of the bytes repeat earlier versions of the same path.
 
-**D. Every writer publishes alone** (gap 8).
+**D. Every writer publishes alone** (gap 8). One publication can already carry many decisions if they come from one push (`crates/fgit-admission/src/microbatch.rs`). The repair is to let waiting pushes share that path.
 
 ### What was checked
 
@@ -291,10 +303,21 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* nothing. Its four prerequisites are closed. *Size:* XL. *Closed by existing beads:* **partly.** `zy8q.51` has no child beads.
 
 **Gap 8. One writer and a 16,384 ceiling** (outcomes 7, 16, 17; DoD 5)
-- *Now:* each push publishes alone, at about one every 0.22 s. Issues and pull requests together stop at 16,384.
-- *Target:* waiting sessions share one publication, and forge state has no fixed ceiling.
-- *Steps:* `x2mv.4.9` (shared publication), `x3lm`, `x2mv.4.7` (tree-structured forge state), `uxo2`, `cr3p`.
-- *Proof:* concurrent pushes keep one decision each under crash and retry, with a before and after throughput curve; 20,000 issues and pull requests with bounded read cost.
+- *Now:* each push publishes alone. In the load test of December 10, with 16 agents, throughput stopped growing at 262 to 281 pushes a minute, p99 reached 7.67 s, and the server refused nothing while the queue grew (`docs/PUSH_THROUGHPUT.md`). Issues and pull requests together stop at 16,384.
+- *Target:* waiting pushes share one publication, and forge state has no fixed ceiling.
+- *Approach, revised:* when a publication ends, the next one takes everything that is waiting. There is no timer and nothing to tune. A push waits for at most the publication in progress plus its own. A model of the same load, with 0.19 s for a publication and an assumed 4 ms for each extra push:
+
+  | Offered per minute | Measured: accepted, p50 / p99 | Model, one push each | Model, take what waits | Pushes per publication |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 120 | 120, 0.20 / 0.30 s | 120, 0.26 / 0.67 s | 120, 0.23 / 0.43 s | 1.1 |
+  | 240 | 232 to 239, 0.21 / 2.15 s | 240, 0.36 / 0.99 s | 240, 0.25 / 0.44 s | 1.3 |
+  | 480 | 262 to 281, 1.22 / 7.04 s | 302, 3.19 / 3.45 s | 480, 0.28 / 0.46 s | 1.9 |
+  | 720 | 223 to 233, 1.67 / 7.67 s | 302, 3.19 / 3.45 s | 720, 0.32 / 0.47 s | 2.6 |
+  | 1,440 | Not measured | 302, 3.19 / 3.45 s | 1,440, 0.33 / 0.48 s | 5.2 |
+
+  The measured columns give the worse of two runs. The model reproduces the ceiling, not the shape of the tail, because it leaves out retries after a rejected push. Its use is the comparison. Waiting 50 ms to collect more pushes was slower at every load up to 1,440 a minute, so the adaptive controller (`x3lm`) waits until a measurement shows a need for it.
+- *Steps:* extend the batch path that one push already uses to several sessions (`x2mv.4.9`); refuse early when the queue passes a stated bound; then `x2mv.4.7` (tree-structured forge state), `uxo2`, `cr3p`. Tune with `x3lm` only if the measured curve calls for it.
+- *Proof:* the December 10 load, rerun: concurrent pushes keep one decision each under crash and retry, and a single quiet writer is not slower. 20,000 issues and pull requests with bounded read cost.
 - *Needs:* nothing. *Size:* XL. *Closed by existing beads:* yes.
 
 **Gap 9. Untrusted CI has no isolation, and receipts say otherwise** (outcome 11)
@@ -316,13 +339,13 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 11. The daily backup is incomplete and does not say so** (outcomes 13, 44; DoD 4)
 - *Now:* `ops/packaging/single-node/frankengit-backup.sh` runs `fg backup export` with default options. That leaves out LFS files, release assets and attachments, and stops at 1 GiB. The receipt lists what it covers but not what it omits, and `/metrics` then reports a healthy backup.
 - *Target:* the shipped job saves everything the installation serves, or fails and names what is missing.
-- *Steps:* pass the LFS root; archive the artifact and attachment roots with digests; derive size limits from the store; add an `omitted` list to the receipt; let doctor and `/metrics` treat a non-empty list as unhealthy.
+- *Steps:* pass the LFS root; archive the artifact and attachment roots with digests; derive size limits from the store; add an `omitted` list to the receipt; let doctor and `/metrics` treat a non-empty list as unhealthy. Each run also restores one archive into a scratch directory, in rotation, and records the date of the last proven restore. A backup nobody has restored is only a hope.
 - *Proof:* a drill with an LFS file, a release asset and an attachment restores all three on another path. A backup with a removed root fails and names it.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
 
 **Gap 12. Merge reports conflicts that stock Git does not** (outcome 6)
 - *Now:* only identical files count as renamed (`crates/fgit-diff/src/lib.rs`, `exact_object_renames`), so a branch that renames and edits a file conflicts with any edit on the other side. The default profile refuses histories with two merge bases and prints a raw debug value.
-- *Target:* the default merge agrees with pinned Git on a declared corpus, and every difference is listed.
+- *Target:* the default merge agrees with pinned Git on a declared corpus, and every difference is listed. The two kinds of error are not equal: an unnecessary conflict costs minutes, a wrong clean merge costs trust. The second must be zero at every step.
 - *Steps:* a bounded similarity index in pure Rust; a default profile with rename detection and recursive bases; directory renames refused with a clear message; readable errors.
 - *Proof:* a differential corpus against pinned Git 2.54.0 covers rename plus edit on either side, rename/rename, rename/delete, criss-cross and directory renames, in both hash formats.
 - *Needs:* the Git oracle fix in `mey1`. *Size:* L. *Closed by existing beads:* **no.**
@@ -331,7 +354,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Now:* the README has about 28,000 words, no quickstart, and its first usable block is at line 375. Ten claims are overstated. The path itself is short and works without root, but only the system-wide install guide describes `fg setup`, with about 30 `sudo` commands. `fg setup init` does not print what to run next.
 - *Target:* the first screen says what works and what does not. One command starts a forge in a directory, prints the clone address and the token, and says how to stop it. Within five minutes the reader has pushed, cloned, and used the first three capabilities in the table above.
 - *Steps:* `fg setup start <directory>`, which runs the three existing steps and serves until interrupted; a new opening of about 150 lines; move the integration history to `docs/`; label each main idea "in use", "opt-in" or "planned"; correct the ten claims.
-- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`. It includes one read of the past, one outcome lookup and one repeated write.
+- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`. It includes one read of the past, one outcome lookup and one repeated write. The website shows the recorded output of that suite as its demonstration, so the demonstration cannot show something that does not work.
 - *Needs:* nothing for a source build; gap 4 for a download. *Size:* M. *Closed by existing beads:* **no.**
 
 **Gap 14. First errors do not help** (outcomes 29, 39)
@@ -376,6 +399,14 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Proof:* the lane fails with an empty target directory and with a planted native link.
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
+**Gap 27. Evidence expires when nothing relevant changed** (DoD 21; gap 2)
+- *Now:* a result counts only at the commit where it was observed. Since December 7 the project made 1,425 commits. Only 511 (36%) changed anything that goes into the binary. 583 changed documents, the tracker or the website, and 312 changed tests or suites. In one stretch, 42 commits in a row left the binary's inputs untouched. Verifiers therefore repeat work, or a bead waits.
+- *Target:* a result stays valid while everything it depends on is identical, and a machine decides that.
+- *Steps:* one repository command prints a digest of the tracked product inputs (first-party sources, manifests, lock file, toolchain) and of one suite with its helpers. A verification records both digests beside the commit. The batch gate accepts it at a later commit if both digests match.
+- *Limits:* the release itself is still tested at one clean commit with one binary. A change to a shared test helper expires every suite that loads it. An unknown input expires the result.
+- *Proof:* a documentation commit keeps a receipt valid; a one-byte change to a source file, the lock file or a helper expires it.
+- *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.** Found in the second ambition round.
+
 **Gap 20. Collision screening misses some import paths** (outcomes 2, 18)
 - *Target:* every path that admits a SHA-1 object screens it. *Proof:* the known colliding pair is refused on each path, next to a permitted object. *Size:* M. *Closed by existing beads:* yes (`k9a94`).
 
@@ -410,6 +441,17 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Now:* `fg036` (regions), `fg100` (packages), `fg101` (enterprise), `fg102` (runners) and `fg104` (billing) are open umbrellas without open children.
 - *Target:* each has children or a published "not in 1.0". Packages now have the second.
 - *Size:* XL. *Closed by existing beads:* no, because the umbrellas hold no work.
+
+#### How this plan could fail
+
+| What goes wrong | Early sign | Response |
+| --- | --- | --- |
+| The first full run shows far more failures than expected | More than 20 product failures in `e7vsp` | Stop everything but those failures and the lockout. Publish the count. |
+| Nobody verifies | The number of open release owners does not move for a week | Implementers of finished owners become verifiers of each other's work until it moves |
+| The storage format is fixed too early | A format bead starts before the 8.97x on asupersync is explained | Hold the format. The prototype costs days; a wrong durable format costs a migration. |
+| New features return under other names | More beads filed than verified in a week | Defer them. The freeze has no exception for good ideas, this plan's included. |
+| The live switch loses data or time | Any difference in refs, issues or decisions on the rehearsal copy | Do not switch. The old binaries and units stay in place until the new ones have run for a week. |
+| The plan becomes the product | This document grows and the numbers above do not move | Update only the numbers |
 
 #### Dependency graph
 
