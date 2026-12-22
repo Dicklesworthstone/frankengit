@@ -91,7 +91,7 @@ fn default_attributes_cover_pull_and_queue_preparation_and_reviewed_landing() {
             // Derive the expected tree from the exact merged bytes, independently
             // of both preparation endpoints and the planner's candidate.
             use fgit_crypto::{GitObjectKind, git_object_id};
-            let blob = |bytes| git_object_id(format, GitObjectKind::Blob, bytes);
+            let blob = |bytes: &[u8]| git_object_id(format, GitObjectKind::Blob, bytes);
             let mut tree = Vec::new();
             if let Some(bytes) = attributes {
                 tree.extend_from_slice(b"100644 .gitattributes\0");
