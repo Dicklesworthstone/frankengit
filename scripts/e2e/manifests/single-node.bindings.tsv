@@ -46,6 +46,7 @@ suites-license-license_consistency	frankengit-fg062-license-decision-cr5e	g6	any
 suites-node-first_clone	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
 suites-node-first_push	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
 suites-node-incremental_fetch	frankengit-fg028b-e2e-campaign-ld7	g2	linux	differential	e2e-binary	-	direct_script_unannotated	-	-
+suites-node-readme_quickstart	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
 suites-node-sha256_repo_roundtrip	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
 suites-node-source_tree_archive	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	frankengit-fg028b-e2e-campaign-ld7	direct	-	-
 suites-node-stock_http_receive	frankengit-fg019c-receivepack-adversarial-sht	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
