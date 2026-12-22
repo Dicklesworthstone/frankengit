@@ -35,7 +35,7 @@ fn original_queue_and_pull_guards_and_deterministic_metadata_survive_both_hash_d
         assert_eq!(command.metadata.committer, "Bot <b@example.invalid>");
         assert_eq!(command.metadata.timestamp, 17);
         assert_eq!(command.metadata.message, "Exact 🦀\n%2f".as_bytes());
-        assert_eq!(command.profile, MergeProfile::PathMergeV1);
+        assert_eq!(command.profile, MergeProfile::BuiltinAttributesV1);
         assert_eq!(command.style, MergeCommitStyle::TwoParent);
         assert_eq!(
             parse(bytes.as_bytes(), format, incarnation()).unwrap(),
@@ -57,6 +57,7 @@ fn original_queue_and_pull_guards_and_deterministic_metadata_survive_both_hash_d
 fn opt_in_profiles_keep_exact_queue_and_pull_coordinates() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for (name, profile) in [
+            ("path-merge-v1", MergeProfile::PathMergeV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
             (
                 "recursive-path-merge-v1",

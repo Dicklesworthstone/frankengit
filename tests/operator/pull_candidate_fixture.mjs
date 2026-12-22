@@ -74,7 +74,7 @@ export function reports(f, state = 'clean', reviewCount = 1) {
     decision: 'request-changes', reason: 'Inspect the exact candidate.', freshness: 'current', reviewer_is_opener: false }));
   const conflict = { path_hex: f.path.toString('hex'), kind: 'content', base: { mode: 0o100644, oid: q(f, f.oldBlob) },
     ours: { mode: 0o100644, oid: q(f, f.oldBlob) }, theirs: { mode: 0o100644, oid: q(f, f.newBlob) } };
-  const preparation = { type: 'merge_preparation', ...header(f), profile: 'path-merge-v1', method: f.method, ...noEffects,
+  const preparation = { type: 'merge_preparation', ...header(f), profile: 'builtin-attributes-v1', method: f.method, ...noEffects,
     subject: s, state, ...(state === 'conflicted' ? { merge_base: q(f, f.base) } : {}),
     candidate: state === 'clean' ? { merge_base: q(f, f.base), commit: q(f, f.candidate), tree: q(f, f.newTree), new_object_count: f.pack_objects } : null,
     bundle: state === 'clean' ? { bytes: f.bundle.length, sha256: createHash('sha256').update(f.bundle).digest('hex') } : null,
@@ -134,7 +134,7 @@ export async function candidatePeer(t, { algorithm = 'sha1', method = 'merge-com
         assert.equal(r.method, 'POST');
         const command = new URLSearchParams(r.body.toString('utf8'));
         assertCommandRefs(command, p.pull.pull_request.data);
-        assert.equal([...command].length, 13); assert.equal(command.get('profile'), 'path-merge-v1');
+        assert.equal([...command].length, 13); assert.equal(command.get('profile'), 'builtin-attributes-v1');
         assert.equal(command.get('source_tip'), f.source); assert.equal(command.get('target_tip'), f.target);
         assert.equal(command.get('method'), method); assert.equal(command.get('timestamp'), META.timestamp);
         assert.equal(command.get('author'), META.author); assert.equal(command.get('message'), META.message);

@@ -35,7 +35,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         .block_on(
             backend
                 .node
-                .prepare_resolved_pull_request_bundle_with_style_in(
+                .prepare_resolved_pull_request_bundle_with_options_in(
                     &request,
                     &input.selection.subject,
                     input.base,
@@ -43,6 +43,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                     &input.resolutions,
                     &input.metadata,
                     input.limits,
+                    input.profile,
                     input.style,
                 ),
         )
@@ -101,9 +102,10 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     };
     result.insert("type".into(), text("pull_merge_resolution"));
     result.insert("operation".into(), text(RESOLVE));
+    result.insert("merge_profile".into(), text(input.profile.as_str()));
     result.insert(
         "resolution_profile".into(),
-        text("path-merge-v1/exact-conflicts"),
+        text(&format!("{}/exact-conflicts", input.profile.as_str())),
     );
     result.insert(
         "resolution_count".into(),

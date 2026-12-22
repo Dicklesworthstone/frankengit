@@ -82,14 +82,8 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
 /// Operation-specific callers first close their own field set and check grants.
 /// The shared metadata and finite native work envelope have one parser.
 pub(super) fn configuration(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
-    let profile = match string(args, "merge_profile")?.unwrap_or("path-merge-v1") {
-        "path-merge-v1" => MergeProfile::PathMergeV1,
-        "exact-renames-v1" => MergeProfile::ExactRenamesV1,
-        "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
-        "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
-        "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
-        _ => return Err(ToolError::invalid("invalid_merge_profile")),
-    };
+    let profile = MergeProfile::from_wire(string(args, "merge_profile")?)
+        .ok_or(ToolError::invalid("invalid_merge_profile"))?;
     let style = match string(args, "method")?.unwrap_or("merge-commit") {
         "merge-commit" => MergeCommitStyle::TwoParent,
         "squash" => MergeCommitStyle::Squash,
@@ -126,7 +120,7 @@ pub(super) fn properties(operation: &str) -> Object {
         "merge_profile".into(),
         object([
             ("type", text("string")),
-            ("default", text("path-merge-v1")),
+            ("default", text(MergeProfile::default().as_str())),
             (
                 "enum",
                 Value::Array(vec![
@@ -205,16 +199,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
             "snapshot_token".into(),
             text(head_token(prepared.source_head)),
         ),
-        (
-            "merge_profile".into(),
-            text(match input.profile {
-                MergeProfile::PathMergeV1 => "path-merge-v1",
-                MergeProfile::ExactRenamesV1 => "exact-renames-v1",
-                MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
-                MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
-                MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
-            }),
-        ),
+        ("merge_profile".into(), text(input.profile.as_str())),
         ("method".into(), text(merge_method_name(input.style))),
         ("complete".into(), Value::Bool(true)),
     ]);

@@ -38,6 +38,7 @@ pub(super) struct ResolutionCommand {
     pub subject: ReviewSubject,
     pub metadata: MergeMetadata,
     pub style: MergeCommitStyle,
+    pub profile: MergeProfile,
     pub base: GitOid,
     pub choices: Vec<ConflictResolution>,
 }
@@ -128,14 +129,8 @@ impl<'a> Request<'a> {
             return Err(ApiError::bad("resolution_choices_required"));
         }
         let (mut fields, _) = self.fields(bytes)?;
-        let profile = match fields.remove("profile").as_deref() {
-            None | Some("path-merge-v1") => MergeProfile::PathMergeV1,
-            Some("exact-renames-v1") => MergeProfile::ExactRenamesV1,
-            Some("builtin-attributes-v1") => MergeProfile::BuiltinAttributesV1,
-            Some("recursive-path-merge-v1") => MergeProfile::RecursivePathMergeV1,
-            Some("compact-path-merge-v1") => MergeProfile::CompactPathMergeV1,
-            Some(_) => return Err(ApiError::bad("unsupported_merge_profile")),
-        };
+        let profile = MergeProfile::from_wire(fields.remove("profile").as_deref())
+            .ok_or_else(|| ApiError::bad("unsupported_merge_profile"))?;
         let style = match fields.remove("method").as_deref() {
             None | Some("merge-commit") => MergeCommitStyle::TwoParent,
             Some("squash") => MergeCommitStyle::Squash,
@@ -160,6 +155,9 @@ impl<'a> Request<'a> {
             return Err(ApiError::bad("not_a_resolution_request"));
         }
         let (mut fields, descriptors) = self.fields(bytes)?;
+        let profile = MergeProfile::from_wire(fields.remove("profile").as_deref())
+            .filter(|profile| profile.supports_resolution())
+            .ok_or_else(|| ApiError::bad("unsupported_merge_profile"))?;
         let style = match fields.remove("method").as_deref() {
             None | Some("merge-commit") => MergeCommitStyle::TwoParent,
             Some("squash") => MergeCommitStyle::Squash,
@@ -244,6 +242,7 @@ impl<'a> Request<'a> {
             subject,
             metadata,
             style,
+            profile,
             base,
             choices,
         })
@@ -253,7 +252,7 @@ impl<'a> Request<'a> {
         let mut fields = BTreeMap::new();
         let mut resolutions = Vec::new();
         let maximum = if self.resolution {
-            13 + resolution_upload::MAX_FILES
+            14 + resolution_upload::MAX_FILES
         } else {
             13
         };
@@ -281,8 +280,8 @@ impl<'a> Request<'a> {
                     | "timestamp"
                     | "message"
                     | "method"
+                    | "profile"
             ) && !(name == "merge_base" && self.resolution)
-                && !(name == "profile" && !self.resolution)
             {
                 return Err(ApiError::bad("unknown_preparation_field"));
             }
@@ -411,7 +410,7 @@ mod tests {
             assert_eq!(command.subject.source_tip.algorithm(), format);
             assert_eq!(command.metadata.author, "Alice <a@example.invalid>");
             assert_eq!(command.metadata.message, "Exact 🦀\n%2f".as_bytes());
-            assert_eq!(command.profile, MergeProfile::PathMergeV1);
+            assert_eq!(command.profile, MergeProfile::BuiltinAttributesV1);
             assert_eq!(command.style, MergeCommitStyle::TwoParent);
             assert_eq!(request.command(input.as_bytes(), format).unwrap(), command);
         }
@@ -652,7 +651,10 @@ mod tests {
             let base = form(format);
             let default = request(false).command(base.as_bytes(), format).unwrap();
             let explicit = request(false)
-                .command((base.clone() + "&profile=path-merge-v1").as_bytes(), format)
+                .command(
+                    (base.clone() + "&profile=builtin-attributes-v1").as_bytes(),
+                    format,
+                )
                 .unwrap();
             assert_eq!(default, explicit);
             let exact = request(false)
@@ -727,8 +729,27 @@ mod tests {
                 "duplicate_field"
             );
         }
+        for (suffix, expected) in [
+            ("", MergeProfile::BuiltinAttributesV1),
+            (
+                "&profile=builtin-attributes-v1",
+                MergeProfile::BuiltinAttributesV1,
+            ),
+            ("&profile=path-merge-v1", MergeProfile::PathMergeV1),
+        ] {
+            let bytes = format!(
+                "{}&method=squash&merge_base={}&resolution=61:ours{suffix}",
+                form(format),
+                "c".repeat(40)
+            );
+            let resolved = request(true)
+                .resolved_command(bytes.as_bytes(), BTreeMap::new(), format)
+                .unwrap();
+            assert_eq!(resolved.profile, expected);
+            assert_eq!(resolved.style, MergeCommitStyle::Squash);
+        }
         for profile in [
-            "path-merge-v1",
+            "",
             "exact-renames-v1",
             "recursive-path-merge-v1",
             "compact-path-merge-v1",
@@ -741,7 +762,7 @@ mod tests {
             let error = request(true)
                 .resolved_command(bytes.as_bytes(), BTreeMap::new(), format)
                 .unwrap_err();
-            assert_eq!(error.code, "unknown_preparation_field");
+            assert_eq!(error.code, "unsupported_merge_profile");
             assert!(!error.outcome_unknown);
         }
     }

@@ -1,7 +1,7 @@
 // Exact queue preparation, native full inspection and retained landing bytes.
 // Queue selection is a guard; only the native coupled decision grants landing.
 import { FORM_LIMIT, SUBJECT_FIELDS, commandReference, copy, fail, form, integer, keys, oid, pinned, record, subject as pullSubject, text, unhex, utf8 } from './pulls-core.mjs';
-import { checkedBundle, checkedPath, digest, inspectionReply, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
+import { checkedBundle, checkedPath, digest, inspectionReply, DEFAULT_MERGE_PROFILE, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
 import { fromBase64 } from './pulls-actions.mjs';
 import { rebasePreparationCommand, rebasePreparationReply, rebaseInspectionReply } from './pulls-rebase.mjs';
 import { CANDIDATE_RECEIPT_LIMIT, COMMAND_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
@@ -44,7 +44,7 @@ function commitParameters(metadata) {
     command.message = text(metadata.message, 64 * 1024, 'commit message');
     if (!command.message.length) fail('An explicit nonempty commit message is required.');
   }
-  command.profile = mergeProfile(metadata.profile ?? 'path-merge-v1');
+  command.profile = mergeProfile(metadata.profile === undefined ? DEFAULT_MERGE_PROFILE : metadata.profile);
   if (method === 'squash') command.method = method;
   return command;
 }

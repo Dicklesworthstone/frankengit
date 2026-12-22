@@ -15,6 +15,8 @@ for (const algorithm of ['sha1', 'sha256']) for (const method of ['merge-commit'
     const p = await candidatePeer(t, { algorithm, method }), saved = structuredClone(p.input);
     const result = await capturePullCandidate(p.input, TOKEN);
     t.diagnostic(`Independent fixture oracle: ${p.fixture.version}; HTTP peer is not Rust fg.`);
+    assert.equal(result.capture.request.profile, 'builtin-attributes-v1');
+    assert.equal(result.capture.preparation.profile, result.capture.request.profile);
     assert.deepEqual(p.input, saved); assert.equal(result.capture.preparation.state, 'clean');
     assert.equal(result.capture.inspection.candidate_commit, `${algorithm}:${p.fixture.candidate}`);
     assert.deepEqual(result.bundle, p.fixture.bundle); assert.equal(result.usage.requests, 4);
@@ -64,6 +66,10 @@ test('byte-named up-to-date captures bind both exact refs during offline validat
     state: 'already_up_to_date', candidate: null, bundle: null, conflicts: [] };
   const capture = { schema: 'frankengit-pull-candidate-capture-v1', request, pull, review_pages: [page],
     preparation_status: 200, preparation, inspection: null };
+  assert.equal((await validateCandidateCapture(capture)).artifact, null);
+  preparation.profile = 'builtin-attributes-v1';
+  await assert.rejects(validateCandidateCapture(capture), CandidateError);
+  request.profile = 'builtin-attributes-v1';
   assert.equal((await validateCandidateCapture(capture)).artifact, null);
   preparation.subject.source_ref_hex = prefix + 'fd';
   await assert.rejects(validateCandidateCapture(capture), CandidateError);

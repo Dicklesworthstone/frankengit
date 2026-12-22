@@ -6,7 +6,7 @@ use super::{
     selection, string, subject_properties, text, text_schema, unhex,
 };
 use fgit_forge::preparation::resolution::validate_resolutions;
-use fgit_forge::preparation::{MergeMetadata, PreparationLimits};
+use fgit_forge::preparation::{MergeMetadata, MergeProfile, PreparationLimits};
 
 const MAX_RESOLUTIONS: usize = 64;
 const LIMITS: &[(&str, usize, usize, usize)] = &[
@@ -25,6 +25,7 @@ pub(super) struct Input {
     pub resolutions: Vec<ConflictResolution>,
     pub metadata: MergeMetadata,
     pub style: MergeCommitStyle,
+    pub profile: MergeProfile,
     pub limits: PreparationLimits,
     review: Object,
 }
@@ -171,12 +172,16 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
         "timestamp",
         "message_hex",
         "method",
+        "merge_profile",
     ]);
     allowed.extend(LIMITS.iter().map(|limit| limit.0));
     require_fields(args, &allowed)?;
     if required(args, "operation")? != RESOLVE {
         return Err(ToolError::invalid("unsupported_candidate_operation"));
     }
+    let profile = MergeProfile::from_wire(string(args, "merge_profile")?)
+        .filter(|profile| profile.supports_resolution())
+        .ok_or(ToolError::invalid("invalid_merge_profile"))?;
     let style = match string(args, "method")?.unwrap_or("merge-commit") {
         "merge-commit" => MergeCommitStyle::TwoParent,
         "squash" => MergeCommitStyle::Squash,
@@ -208,6 +213,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
         resolutions,
         metadata: super::super::super::prepare::metadata(args)?,
         style,
+        profile,
         limits,
         review,
     })
@@ -216,11 +222,26 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
 pub(super) fn schema() -> Value {
     let mut properties = subject_properties(RESOLVE);
     properties.insert("merge_base".into(), oid_schema());
+    properties.insert(
+        "merge_profile".into(),
+        object([
+            ("type", text("string")),
+            (
+                "enum",
+                Value::Array(vec![text("builtin-attributes-v1"), text("path-merge-v1")]),
+            ),
+            ("default", text(MergeProfile::default().as_str())),
+            (
+                "description",
+                text("Repeat the merge_profile returned by prepare_pull_merge."),
+            ),
+        ]),
+    );
     properties.insert("method".into(), object([
         ("type", text("string")),
         ("enum", Value::Array(vec![text("merge-commit"), text("squash")])),
         ("default", text("merge-commit")),
-        ("description", text("Commit parent shape for the exact PathMergeV1 conflict choices. Squash keeps only the selected target parent; this does not select a different tree merge profile.")),
+        ("description", text("Commit parent shape for the exact conflict choices. Squash keeps only the selected target parent; this does not select a different tree merge profile.")),
     ]));
     for name in ["author", "committer"] {
         properties.insert(name.into(), text_schema(1024));
@@ -298,7 +319,7 @@ pub(super) fn schema() -> Value {
     properties.insert("resolutions".into(), object([
         ("type", text("array")), ("minItems", json::number(1)), ("maxItems", json::number(MAX_RESOLUTIONS as u64)),
         ("items", object([("oneOf", Value::Array(vec![simple, file]))])),
-        ("description", text("Every and only actual PathMergeV1 conflict. At most 24 KiB decoded paths plus file bytes in total. Explicit file [] means empty; a missing side is never deletion.")),
+        ("description", text("Resolve exactly the conflicts under the selected merge profile. At most 24 KiB decoded paths plus file bytes in total. Explicit file [] means empty; a missing side is never deletion.")),
     ]));
     for &(name, default, minimum, maximum) in LIMITS {
         properties.insert(

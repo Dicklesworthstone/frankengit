@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const USAGE: &str = "\
 usage: fg merge resolve <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle>
-  --trusted-local --profile path-v1 --source-ref <branch>
+  --trusted-local [--profile builtin-attributes-v1|path-v1] --source-ref <branch>
   [--method merge-commit|squash]
   --expected-target <oid> --expected-source <oid> --merge-base <oid>
   --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message>
@@ -62,7 +62,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()
-            .block_on(node.prepare_resolved_merge_bundle_with_style_in(
+            .block_on(node.prepare_resolved_merge_bundle_with_options_in(
                 &request,
                 &options.target,
                 &options.incoming,
@@ -72,6 +72,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
                 &input.resolutions,
                 &options.metadata,
                 PreparationLimits::default(),
+                options.profile,
                 style,
             ))
             .map_err(|error| error.to_string())
@@ -228,8 +229,10 @@ fn parse_input(arguments: &[String]) -> Result<Input, String> {
     validate_resolutions(&resolutions, PreparationLimits::default())
         .map_err(|error| error.to_string())?;
     let options = parse(&normal)?;
-    if options.profile != fgit_forge::preparation::MergeProfile::PathMergeV1 {
-        return Err("merge resolve requires --profile path-v1; other preparation profiles do not select its conflict set".into());
+    if !options.profile.supports_resolution() {
+        return Err(
+            "unsupported resolution profile, select builtin-attributes-v1 or path-v1".into(),
+        );
     }
     Ok(Input {
         options,
@@ -366,13 +369,14 @@ fn render(
     }
     let out = format!(
         concat!(
-            "{{\"type\":\"merge_resolution\",\"schema_version\":1,\"profile\":\"path-resolved-v1\",\"method\":{},",
+            "{{\"type\":\"merge_resolution\",\"schema_version\":1,\"profile\":\"path-resolved-v1\",\"merge_profile\":{},\"method\":{},",
             "\"outcome\":\"prepared\",\"published_to_repository\":false,\"node_closed\":true,\"bundle_created\":true,",
             "\"repository_id\":{},\"source_head\":{},\"object_format\":{},\"target_reference_hex\":{},\"source_reference_hex\":{},",
             "\"expected_target\":{},\"expected_source\":{},\"merge_base\":{},\"candidate_commit\":{},\"root_tree\":{},",
             "\"object_count\":{},\"bundle_bytes\":{},\"bundle_sha256\":{},\"bundle_path\":{},",
             "\"resolution_count\":{},\"resolutions\":[{}]}}"
         ),
+        quote(super::profile_name(input.options.profile)),
         quote(super::super::method_name(input.options.method)),
         quote(&input.options.repository.to_string()),
         quote(&head.to_string()),
@@ -441,7 +445,6 @@ mod tests {
             "--expected-target",
             "--expected-source",
             "--merge-base",
-            "--profile",
             "--ours",
             "--author",
         ] {
@@ -453,7 +456,20 @@ mod tests {
         let mut invalid = valid.clone();
         invalid.retain(|arg| arg != "--trusted-local");
         assert!(parse_input(&invalid).is_err());
-        for profile in ["exact-renames-v1", "builtin-attributes-v1"] {
+        let mut defaults = valid.clone();
+        let at = defaults.iter().position(|arg| arg == "--profile").unwrap();
+        defaults.drain(at..at + 2);
+        assert_eq!(
+            parse_input(&defaults).unwrap().options.profile,
+            fgit_forge::preparation::MergeProfile::BuiltinAttributesV1
+        );
+        defaults.extend(["--profile".into(), "builtin-attributes-v1".into()]);
+        assert!(parse_input(&defaults).is_ok());
+        for profile in [
+            "exact-renames-v1",
+            "recursive-path-merge-v1",
+            "compact-path-merge-v1",
+        ] {
             let mut invalid = valid.clone();
             let at = invalid.iter().position(|arg| arg == "--profile").unwrap();
             invalid[at + 1] = profile.into();
@@ -461,7 +477,7 @@ mod tests {
                 parse_input(&invalid)
                     .err()
                     .unwrap()
-                    .contains("requires --profile path-v1"),
+                    .contains("unsupported resolution profile"),
                 "resolution must not silently use another profile's conflict set"
             );
         }

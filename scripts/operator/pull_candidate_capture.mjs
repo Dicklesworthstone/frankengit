@@ -5,7 +5,7 @@ import { createHash, webcrypto } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { decimal, integer, principal, format, text, snapshot, showReply, reviewsReply, subject, subjectReferences, matchSubject, pinned,
   form, oid, utf8 } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
-import { preparationCommand, preparationReply, inspectionReply, multipart, makeBoundary, findBytes,
+import { DEFAULT_MERGE_PROFILE, preparationCommand, preparationReply, inspectionReply, multipart, makeBoundary, findBytes,
   METADATA_LIMIT, PREPARATION_LIMIT, BUNDLE_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-candidate.mjs';
 import { CandidateError, candidateFail, candidateKeys, candidateEndpoint, candidateToken, candidateJson,
   candidateRequest, CANDIDATE_IO_LIMITS } from './pull_candidate_io.mjs';
@@ -59,12 +59,15 @@ function scope(value) {
 }
 const sharedScope = value => ({ tenant: value.tenant_id, repository: value.repository_id, incarnation: value.repository_incarnation, format: value.object_format });
 export function candidateInput(value) {
-  candidateKeys(value, ['endpoint', 'scope', 'number', 'metadata', 'method', 'expected_head'],
+  candidateKeys(value, ['endpoint', 'scope', 'number', 'metadata', 'method', 'expected_head', 'profile'],
     ['endpoint', 'scope', 'number', 'metadata', 'method']);
   const endpoint = candidateEndpoint(value.endpoint), selected = scope(value.scope);
   const number = String(decimal(value.number, 'candidate PR number', 1));
   if (!['merge-commit', 'squash', 'rebase'].includes(value.method)) candidateFail('invalid_candidate_metadata_or_method');
   const rebase = value.method === 'rebase';
+  if (Object.hasOwn(value, 'profile') && (rebase || !['path-merge-v1', 'builtin-attributes-v1'].includes(value.profile))) {
+    candidateFail('invalid_candidate_profile');
+  }
   candidateKeys(value.metadata, rebase ? ['upstream', 'committer', 'timestamp', 'empty'] : ['author', 'committer', 'timestamp', 'message']);
   const metadata = {};
   if (rebase) metadata.upstream = oid(value.metadata.upstream, selected.object_format);
@@ -82,7 +85,7 @@ export function candidateInput(value) {
     if (!metadata.message.trim()) candidateFail('invalid_candidate_metadata_or_method');
   }
   const expected_head = value.expected_head == null ? null : snapshot(value.expected_head);
-  return { endpoint, scope: selected, number, metadata, method: value.method, expected_head };
+  return { endpoint, scope: selected, number, metadata, method: value.method, expected_head, ...(value.profile ? { profile: value.profile } : {}) };
 }
 function discovery(request, pull, pages, complete = true) {
   const number = Number(request.number), binding = sharedScope(request.scope);
@@ -111,13 +114,13 @@ function discovery(request, pull, pages, complete = true) {
 function metadataFor(request) { return { ...request.metadata, timestamp: Number(request.metadata.timestamp) }; }
 function nativePreparationCommand(request, fields) {
   return request.method === 'rebase' ? rebasePreparationCommand(fields, metadataFor(request))
-    : { ...preparationCommand(fields, metadataFor(request), request.method), method: request.method, profile: 'path-merge-v1' };
+    : { ...preparationCommand(fields, metadataFor(request), request.method, request.profile), method: request.method };
 }
 function nativePreparationReply(response, request, observed, resolved = false) {
   return request.method === 'rebase'
     ? rebasePreparationReply(response, Number(request.number), nativePreparationCommand(request, observed.fields),
       observed.binding, webcrypto, observed.head)
-    : preparationReply(response, Number(request.number), observed.fields, observed.binding, webcrypto, resolved, request.method);
+    : preparationReply(response, Number(request.number), observed.fields, observed.binding, webcrypto, resolved, request.method, request.profile ?? 'path-merge-v1');
 }
 function rebaseContext(request, observed, pull) {
   return { number: Number(request.number), command: nativePreparationCommand(request, observed.fields),
@@ -302,6 +305,9 @@ export async function capturePullCandidate(input, token, options = {}) {
   let phase = 'validation';
   try {
     const request = candidateInput(input); candidateToken(token);
+    // Old captures had no selector and always sent path-merge-v1. Pin every
+    // new request before exchange so offline validation cannot reinterpret it.
+    if (request.method !== 'rebase') request.profile ??= DEFAULT_MERGE_PROFILE;
     candidateKeys(options, ['timeoutMs', 'signal', 'ca', 'maxWireBytes', 'maxReviewPages'], []);
     const timeout = integer(options.timeoutMs ?? 30000, 'candidate timeout', 1, 300000), signal = options.signal;
     if (signal !== undefined && !(signal instanceof AbortSignal)) candidateFail('invalid_candidate_signal');
@@ -405,7 +411,7 @@ export async function resolvePullCandidate(input, inputChoices, token, options =
     phase = 'resolution';
     const response = await exchange({ kind: 'resolve', number: Number(request.number), body: selected.bytes, type: selected.contentType });
     const metadata = strictPreparation(response); checkPreparationShape(metadata);
-    const prepared = await preparationReply(response, Number(request.number), observed.fields, observed.binding, webcrypto, true, request.method);
+    const prepared = await preparationReply(response, Number(request.number), observed.fields, observed.binding, webcrypto, true, request.method, original.preparation.profile);
     checkpoint(); sameHead(metadata, original.pull, request); verifyResolutionResult(metadata, selected.expected);
     phase = 'inspection';
     const command = form(prepared.artifact.fields);

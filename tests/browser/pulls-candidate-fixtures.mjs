@@ -13,7 +13,7 @@ export function fixture(algorithm = 'sha1', method = 'merge-commit') {
   const observedSubject = { ...rawSubject(), ...refFields, ...selected, pull_request: 1 }; delete observedSubject.number; delete observedSubject.object_format;
   const identity = { ...ids, object_format: algorithm, source_head: 'head-id', snapshot_token: head };
   const flags = { read_only: true, objects_staged: false, transaction_created: false, published: false, merge_authorized: false };
-  const metadata = { ...identity, ...flags, type: 'merge_preparation', profile: 'path-merge-v1', ...(method === 'squash' ? { method } : {}), subject: observedSubject, state: 'clean',
+  const metadata = { ...identity, ...flags, type: 'merge_preparation', profile: 'builtin-attributes-v1', ...(method === 'squash' ? { method } : {}), subject: observedSubject, state: 'clean',
     candidate: { merge_base: fields.merge_base, commit, tree: 'f'.repeat(length), new_object_count: 1 }, bundle: { bytes: bundle.length, sha256: sha(bundle) }, conflicts: [] };
   const inspection = { ...identity, ...flags, type: 'candidate_inspection', all_changed_paths: true, binary_bodies_included: false,
     comparison_profile: 'full-tree-direct-path-myers-v1', context_lines: 3, subject: observedSubject, merge_base: fields.merge_base, candidate_commit: commit,

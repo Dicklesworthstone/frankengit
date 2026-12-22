@@ -35,7 +35,7 @@ fn ordered_original_subjects_keep_one_common_target_policy_and_explicit_metadata
         let bytes = form(format, 2);
         let command = parse(bytes.as_bytes(), format, incarnation()).unwrap();
         assert_eq!(command.expected_version.get(), 7);
-        assert_eq!(command.profile, MergeProfile::PathMergeV1);
+        assert_eq!(command.profile, MergeProfile::BuiltinAttributesV1);
         assert_eq!(command.entries.len(), 2);
         for (index, entry) in command.entries.iter().enumerate() {
             assert_eq!(entry.subject.pull_request.get(), index as u64 + 1);
@@ -81,6 +81,7 @@ fn ordered_original_subjects_keep_one_common_target_policy_and_explicit_metadata
 fn opt_in_profiles_apply_to_the_exact_ordered_prefix() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for (name, profile) in [
+            ("path-merge-v1", MergeProfile::PathMergeV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
             (
                 "recursive-path-merge-v1",

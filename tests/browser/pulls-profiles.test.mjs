@@ -35,13 +35,12 @@ async function connected(f, prepare) {
   await client.connect(token); await client.list(); return { client, calls };
 }
 
-test('profile selection is closed and independent of method without changing the legacy command', () => {
-  const f = fixture(), legacy = preparationCommand(f.selected, commitMetadata);
-  assert.equal(Object.hasOwn(legacy, 'profile'), false);
-  assert.deepEqual(preparationCommand(f.selected, commitMetadata, 'merge-commit', 'path-merge-v1'), legacy);
+test('every request pins its algorithm independently of method', () => {
+  const f = fixture(), { profile: defaultProfile, ...legacy } = preparationCommand(f.selected, commitMetadata);
+  assert.equal(defaultProfile, 'builtin-attributes-v1');
   for (const method of ['merge-commit', 'squash']) for (const profile of profiles) {
     const command = preparationCommand(f.selected, commitMetadata, method, profile);
-    assert.equal(command.profile ?? 'path-merge-v1', profile);
+    assert.equal(command.profile, profile);
     assert.equal(command.method ?? 'merge-commit', method);
     const original = { ...command }; delete original.profile; delete original.method;
     assert.deepEqual(original, legacy);
@@ -66,7 +65,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: selected profile
     } else assert.equal(Object.hasOwn(client.candidate, 'preparation'), false);
     assert.ok(client.candidate); assert.equal(client.pending, null); assert.equal(client.conflict, null);
     const command = new URLSearchParams(calls.find(call => call.path.endsWith('/prepare')).body);
-    assert.equal(command.get('profile') ?? 'path-merge-v1', profile);
+    assert.equal(command.get('profile'), profile);
     assert.equal(calls.filter(call => call.path.endsWith('/inspect')).length, 1);
     assert.ok(calls.every(call => call.headers['Idempotency-Key'] === undefined));
     for (const other of profiles.filter(value => value !== profile)) {
@@ -146,7 +145,7 @@ test('a native recursive-base conflict is an explicit preparation stop without c
 test('a substituted profile cannot install either a candidate or a resolver or trigger inspection', async () => {
   const f = fixture();
   for (const conflicted of [false, true]) {
-    const metadata = conflicted ? conflictReport(f, 'path-merge-v1') : f.metadata;
+    const metadata = conflicted ? conflictReport(f, 'path-merge-v1') : preparationMetadata(f, 'path-merge-v1');
     const { client, calls } = await connected(f, () => conflicted ? json(metadata, 409)
       : new Response(f.mixed(metadata), { headers: { 'Content-Type': f.type } }));
     await assert.rejects(client.prepareAndInspect(1, f.selected, commitMetadata, 'merge-commit', 'builtin-attributes-v1'), /profile changed/);
@@ -156,7 +155,7 @@ test('a substituted profile cannot install either a candidate or a resolver or t
 });
 
 test('non-path conflicts stay diagnostic and cannot enter direct-path resolution', async () => {
-  for (const profile of profiles.slice(1)) {
+  for (const profile of profiles.filter(name => !['path-merge-v1', 'builtin-attributes-v1'].includes(name))) {
     const f = fixture(), report = conflictReport(f, profile);
     const { client, calls } = await connected(f, () => json(report, 409));
     const result = await client.prepareAndInspect(1, f.selected, commitMetadata, 'merge-commit', profile);
@@ -166,7 +165,7 @@ test('non-path conflicts stay diagnostic and cannot enter direct-path resolution
     await assert.rejects(client.resolveAndInspect([{ path_hex: '61', choice: 'ours' }]));
     await assert.rejects(resolutionUpload(report, f.selected, commitMetadata, [{ path_hex: '61', choice: 'ours' }], webcrypto));
     await assert.rejects(preparationReply(response(f, { ...f.metadata, profile, state: 'resolved' }), 1, f.selected,
-      f.artifact.scope, webcrypto, true, 'merge-commit', profile), /direct path/);
+      f.artifact.scope, webcrypto, true, 'merge-commit', profile), /resolution/);
     assert.equal(calls.length, count); client.disconnect();
   }
 });
@@ -177,7 +176,7 @@ async function mounted({ conflicted = false, inspection = null } = {}) {
     const call = { path: url.pathname, ...init }; calls.push(call);
     if (call.path.endsWith('/pulls/1')) return json(observed);
     if (call.path.endsWith('/prepare')) {
-      const profile = new URLSearchParams(call.body).get('profile') ?? 'path-merge-v1';
+      const profile = new URLSearchParams(call.body).get('profile');
       return conflicted ? json(conflictReport(f, profile), 409)
         : new Response(f.mixed(preparationMetadata(f, profile)), { headers: { 'Content-Type': f.type } });
     }
@@ -215,7 +214,7 @@ test('recursive profile is selectable in both served pages and retains preparati
 
 test('mounted selector sends the chosen profile and changing it invalidates inspected work', async () => {
   for (const profile of ['builtin-attributes-v1', 'compact-path-merge-v1']) {
-    const h = await mounted(); assert.equal(h.node('candidate-profile').value, 'path-merge-v1');
+    const h = await mounted(); assert.equal(h.node('candidate-profile').value, 'builtin-attributes-v1');
     h.select(profile); h.submit();
     await until(() => h.ui.client.candidate && !h.node('prepare-candidate').disabled);
     assert.equal(new URLSearchParams(h.calls.find(call => call.path.endsWith('/prepare')).body).get('profile'), profile);
@@ -227,13 +226,13 @@ test('mounted selector sends the chosen profile and changing it invalidates insp
 });
 
 test('mounted non-path conflicts hide resolution until a new direct-path preparation is requested', async () => {
-  for (const profile of ['builtin-attributes-v1', 'compact-path-merge-v1']) {
+  for (const profile of ['exact-renames-v1', 'compact-path-merge-v1']) {
     const h = await mounted({ conflicted: true }); h.select(profile); h.submit();
     await until(() => h.node('candidate').textContent.includes('Preparation: conflicted') && !h.node('prepare-candidate').disabled);
     assert.equal(h.ui.client.conflict, null); assert.equal(h.node('resolution').hidden, true);
     assert.equal(h.node('resolve-candidate').disabled, true); assert.equal(h.node('resolution-paths').textContent, '');
     assert.match(h.node('status').textContent, /resolution is unavailable/);
-    h.select('path-merge-v1'); assert.equal(h.ui.client.conflict, null); h.submit();
+    h.select('builtin-attributes-v1'); assert.equal(h.ui.client.conflict, null); h.submit();
     await until(() => h.ui.client.conflict && !h.node('prepare-candidate').disabled);
     assert.equal(h.node('resolution').hidden, false); assert.equal(h.node('resolve-candidate').disabled, false);
     assert.equal(h.calls.filter(call => call.path.endsWith('/prepare')).length, 2);

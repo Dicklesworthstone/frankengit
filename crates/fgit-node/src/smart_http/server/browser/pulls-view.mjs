@@ -203,7 +203,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   const nodes = Object.fromEntries(IDS.map(id => { const el = doc.getElementById(id); if (!el) fail(`Missing UI element: ${id}`); return [id, el]; }));
   const client = new PullClient({ href, fetchImpl, cryptoImpl }), download = downloadImpl ?? downloader(doc);
   nodes['candidate-method'].value ||= 'merge-commit';
-  nodes['candidate-profile'].value ||= 'path-merge-v1';
+  nodes['candidate-profile'].value ||= 'builtin-attributes-v1';
   nodes['rebase-empty'].value ||= 'stop';
   nodes['rebase-merge-profile'].value ||= 'path-merge-v1';
   function resetMetadataEncodings() {
@@ -354,7 +354,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     for (const id of ['select-number', 'pr-number', 'expected-version', 'source-ref', 'target-ref', 'source-tip', 'target-tip', 'title', 'body',
       'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'review-version', 'reason', 'required-reviewers', 'label-filter-values']) nodes[id].value = '';
     nodes['candidate-method'].value = 'merge-commit';
-    nodes['candidate-profile'].value = 'path-merge-v1';
+    nodes['candidate-profile'].value = 'builtin-attributes-v1';
     nodes['rebase-merge-profile'].value = 'path-merge-v1';
     nodes.confirm.checked = false;
   }

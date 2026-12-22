@@ -283,6 +283,7 @@ pub(super) fn build_resolved(
     subject: &ReviewSubject,
     resolved: ResolvedMerge,
     bundle: Vec<u8>,
+    profile: MergeProfile,
     style: MergeCommitStyle,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
@@ -296,7 +297,7 @@ pub(super) fn build_resolved(
         Some(bundle),
         Some(&resolutions),
         None,
-        MergeProfile::PathMergeV1,
+        profile,
         style,
         maximum,
         live,
@@ -324,7 +325,7 @@ fn build_inner(
         return Err(ApiError::too_large());
     }
     if resolutions.is_some()
-        && (profile != MergeProfile::PathMergeV1 || !matches!(outcome, MergePreparation::Clean(_)))
+        && (!profile.supports_resolution() || !matches!(outcome, MergePreparation::Clean(_)))
     {
         return Err(ApiError::unavailable());
     }
@@ -359,13 +360,7 @@ fn build_inner(
         quote(node.object_format.as_str()),
         quote(&head.to_string()),
         quote(&token),
-        quote(match profile {
-            MergeProfile::PathMergeV1 => "path-merge-v1",
-            MergeProfile::ExactRenamesV1 => "exact-renames-v1",
-            MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
-            MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
-            MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
-        }),
+        quote(profile.as_str()),
         quote(match style {
             MergeCommitStyle::TwoParent => "merge-commit",
             MergeCommitStyle::Squash => "squash",

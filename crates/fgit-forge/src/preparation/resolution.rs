@@ -4,9 +4,9 @@
 
 use super::{
     BTreeMap, GitHashAlgorithm, GitObjectKind, GitOid, MergeBaseLimits, MergeBaseResult,
-    MergeCommitStyle, MergeConflict, MergeEntry, MergeMetadata, MergeObjectSource,
-    MergeSourceError, Planner, PreparationError, PreparationLimits, PreparedMerge, finish_merge,
-    finish_merge_with_style, git_object_id, source_merge_bases,
+    MergeCommitStyle, MergeConflict, MergeEntry, MergeMetadata, MergeObjectSource, MergeProfile,
+    MergeSourceError, Planner, PreparationError, PreparationLimits, PreparedMerge, attributes,
+    finish_merge, finish_merge_with_style, git_object_id, source_merge_bases,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,7 +186,7 @@ pub fn validate_resolutions(
     Ok(())
 }
 
-/// Resolve every and only actual PathMergeV1 conflicts at exact input commits.
+/// Resolve exactly the conflicts from the default profile at the pinned commits.
 ///
 /// Graph discovery occurs once. The SAME planner, resource counters, generated
 /// object map and caller-owned source are used for discovery and reconstruction.
@@ -225,6 +225,35 @@ pub fn prepare_resolved_merge_with_style<S: MergeObjectSource>(
     limits: PreparationLimits,
     style: MergeCommitStyle,
 ) -> Result<ResolvedMerge, ResolutionError> {
+    prepare_resolved_merge_with_options(
+        source,
+        format,
+        inputs,
+        resolutions,
+        metadata,
+        limits,
+        MergeProfile::default(),
+        style,
+    )
+}
+
+/// Reproduce the selected comparison on both passes. Shared attribute state
+/// keeps matching work within one budget even when reconstruction revisits a path.
+pub fn prepare_resolved_merge_with_options<S: MergeObjectSource>(
+    source: &S,
+    format: GitHashAlgorithm,
+    inputs: ResolutionInputs,
+    resolutions: &[ConflictResolution],
+    metadata: &MergeMetadata,
+    limits: PreparationLimits,
+    profile: MergeProfile,
+    style: MergeCommitStyle,
+) -> Result<ResolvedMerge, ResolutionError> {
+    let attributes = match profile {
+        MergeProfile::BuiltinAttributesV1 => attributes::Context::builtin(),
+        MergeProfile::PathMergeV1 => attributes::Context::legacy(false),
+        _ => return Err(ResolutionError::InvalidInputs),
+    };
     inputs.validate(format)?;
     validate_resolutions(resolutions, limits)?;
     metadata.validate()?;
@@ -260,27 +289,22 @@ pub fn prepare_resolved_merge_with_style<S: MergeObjectSource>(
     let base_tree = source.commit(base)?.tree;
     let target_tree = source.commit(inputs.target)?.tree;
     let source_tree = source.commit(inputs.source)?.tree;
-    let mut planner = Planner {
-        source,
-        format,
-        limits,
-        content_diff_profile: fgit_diff::DiffProfile::MyersMinimal,
-        entries: 0,
-        content_merges: 0,
-        emitted_objects: 0,
-        output_bytes: 0,
-        objects: BTreeMap::new(),
-        trees: BTreeMap::new(),
-        conflicts: Vec::new(),
-        resolutions: BTreeMap::new(),
-    };
-    planner.directory(Some(base_tree), target_tree, source_tree, &[], 0, false)?;
+    let mut planner = Planner::with_profile(source, format, limits, profile);
+    planner.directory_context(
+        Some(base_tree),
+        target_tree,
+        source_tree,
+        &[],
+        0,
+        &attributes,
+    )?;
     source.checkpoint()?;
     let (tree, receipts) = resolve_discovered_conflicts(
         &mut planner,
         Some(base_tree),
         target_tree,
         source_tree,
+        &attributes,
         resolutions,
     )?;
     let plan = match style {
@@ -312,6 +336,7 @@ pub(super) fn resolve_discovered_conflicts<S: MergeObjectSource>(
     base_tree: Option<GitOid>,
     target_tree: GitOid,
     source_tree: GitOid,
+    attributes: &attributes::Context,
     resolutions: &[ConflictResolution],
 ) -> Result<(GitOid, Vec<ResolvedPath>), ResolutionError> {
     if planner.conflicts.is_empty() {
@@ -393,7 +418,8 @@ pub(super) fn resolve_discovered_conflicts<S: MergeObjectSource>(
             result,
         });
     }
-    let tree = planner.directory(base_tree, target_tree, source_tree, &[], 0, false)?;
+    let tree =
+        planner.directory_context(base_tree, target_tree, source_tree, &[], 0, attributes)?;
     planner.source.checkpoint()?;
     if !planner.conflicts.is_empty() || !planner.resolutions.is_empty() {
         return Err(ResolutionError::ReconstructionMismatch);

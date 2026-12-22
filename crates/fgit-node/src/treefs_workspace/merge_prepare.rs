@@ -79,7 +79,7 @@ pub struct PreparedMergeBundle {
 }
 
 impl OneNode {
-    /// Construct a reviewable two-parent candidate using explicit PathMergeV1.
+    /// Construct a reviewable two-parent candidate using the default built-in attributes profile.
     /// Both branch tips come from the SAME authenticated head. Caller policy
     /// can hide more refs, never expose an authority-hidden one. Every original
     /// object is checked against that head's admitted closure. Commit metadata
@@ -110,7 +110,7 @@ impl OneNode {
             visibility,
             metadata,
             limits,
-            MergeProfile::PathMergeV1,
+            MergeProfile::default(),
         )
         .await
     }

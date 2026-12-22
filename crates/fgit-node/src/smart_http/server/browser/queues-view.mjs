@@ -55,7 +55,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   const client = new QueueClient({ href, fetchImpl, cryptoImpl }), download = downloadImpl ?? downloader(doc);
   nodes['queue-action'].value ||= 'enqueue'; nodes['target-kind'].value ||= 'text'; nodes['source-kind'].value ||= 'text';
   nodes['page-limit'].value ||= '20'; nodes.priority.value ||= '0';
-  nodes['candidate-message-kind'].value ||= 'text'; nodes['candidate-profile'].value ||= 'path-merge-v1';
+  nodes['candidate-message-kind'].value ||= 'text'; nodes['candidate-profile'].value ||= 'builtin-attributes-v1';
   nodes['candidate-empty'].value ||= 'stop'; nodes['candidate-rebase-profile'].value ||= 'path-merge-v1';
   let prefix = null;
   let generation = 0, operation = null, selected = null, page = null;

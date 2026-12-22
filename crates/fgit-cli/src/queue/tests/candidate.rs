@@ -52,6 +52,12 @@ fn preparation_keeps_queue_and_review_subject_guards_without_write_authority() {
     assert_eq!(preparation.subject.source_tip.to_string(), "aa".repeat(20));
     assert_eq!(preparation.subject.target_tip.to_string(), "bb".repeat(20));
     assert_eq!(preparation.profile, MergeProfile::PathMergeV1);
+    let mut defaults = candidate_args("prepare");
+    remove(&mut defaults, "--profile");
+    let Operation::Prepare(selected) = options::parse(&defaults).unwrap().operation else {
+        panic!()
+    };
+    assert_eq!(selected.profile, MergeProfile::BuiltinAttributesV1);
     assert_eq!(preparation.style, MergeCommitStyle::TwoParent);
     assert_eq!(preparation.metadata.author, preparation.metadata.committer);
     assert_eq!(preparation.metadata.timestamp, 1_700_000_000);
@@ -66,7 +72,6 @@ fn preparation_keeps_queue_and_review_subject_guards_without_write_authority() {
         "--target-ref",
         "--expected-source-tip",
         "--expected-target-tip",
-        "--profile",
         "--author",
         "--timestamp",
         "--message",

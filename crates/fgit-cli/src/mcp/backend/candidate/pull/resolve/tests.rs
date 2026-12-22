@@ -116,6 +116,20 @@ fn closed_shapes_reject_authority_overrides_missing_fields_and_unsafe_or_partial
         bad.remove(field);
         assert!(input::parse(&bad, format).is_err(), "missing {field}");
     }
+    for (name, expected) in [
+        ("path-merge-v1", "path-merge-v1"),
+        ("builtin-attributes-v1", "builtin-attributes-v1"),
+    ] {
+        let mut selected = original.clone();
+        selected.insert("merge_profile".into(), text(name));
+        assert_eq!(
+            input::parse(&selected, format).unwrap().profile.as_str(),
+            expected
+        );
+    }
+    let mut bad = original.clone();
+    bad.insert("merge_profile".into(), text("exact-renames-v1"));
+    assert!(input::parse(&bad, format).is_err());
     for field in [
         "principal",
         "force",
@@ -127,7 +141,6 @@ fn closed_shapes_reject_authority_overrides_missing_fields_and_unsafe_or_partial
         "required_reviewers",
         "paths_hex",
         "comparison",
-        "merge_profile",
         "bundle_path",
         "expected_base",
     ] {
@@ -280,15 +293,13 @@ fn discovery_advertises_exact_conflicts_and_explicit_empty_regular_files() {
     ] {
         assert!(required.contains(&text(name)));
     }
-    for name in [
-        "idempotency_key",
-        "decision",
-        "principal",
-        "force",
-        "merge_profile",
-    ] {
+    for name in ["idempotency_key", "decision", "principal", "force"] {
         assert!(!properties.contains_key(name));
     }
+    assert_eq!(
+        properties["merge_profile"].object().unwrap()["default"].text(),
+        Some("builtin-attributes-v1")
+    );
     let resolutions = properties["resolutions"].object().unwrap();
     assert_eq!(resolutions["maxItems"].unsigned(), Some(64));
     let Value::Array(choices) = &resolutions["items"].object().unwrap()["oneOf"] else {

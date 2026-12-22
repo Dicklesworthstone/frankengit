@@ -3,7 +3,7 @@
 // and returned identities before passing the actual bundle to native inspection.
 import { keys, record, integer, oid, form, utf8, hex, unhex, fail, copy, SUBJECT_FIELDS, subject, matchSubject } from './pulls-core.mjs';
 import { FORM_LIMIT } from './pulls-core.mjs';
-import { preparationCommand, mergeMethod, joinBytes, findBytes, checkedPath } from './pulls-candidate.mjs';
+import { supportsResolution, preparationCommand, mergeMethod, joinBytes, findBytes, checkedPath } from './pulls-candidate.mjs';
 export const RESOLUTION_FILE_LIMIT = 1024 * 1024;
 export const RESOLUTION_CONTENT_LIMIT = 16 * 1024 * 1024;
 export const RESOLUTION_UPLOAD_LIMIT = RESOLUTION_CONTENT_LIMIT + FORM_LIMIT + 64 * 1024;
@@ -31,7 +31,7 @@ function resolutionPath(value) {
 export { identity as resolutionIdentity, resolutionPath };
 function conflictRows(report, fields) {
   record(report);
-  if (report.state !== 'conflicted' || report.type !== 'merge_preparation' || report.profile !== 'path-merge-v1' ||
+  if (report.state !== 'conflicted' || report.type !== 'merge_preparation' || !supportsResolution(report.profile) ||
       report.read_only !== true || report.objects_staged !== false || report.transaction_created !== false ||
       report.published !== false || report.merge_authorized !== false || report.candidate !== null || report.bundle !== null ||
       !Array.isArray(report.conflicts) || !report.conflicts.length || report.conflicts.length > 128) fail('A complete read-only conflict report is required.');
@@ -59,7 +59,7 @@ export async function resolutionUpload(report, fields, metadata, choices, crypto
   keys(fields, SUBJECT_FIELDS);
   const selected = subject(fields), rows = conflictRows(report, selected);
   if (mergeMethod(report.method === undefined ? 'merge-commit' : report.method) !== mergeMethod(method)) fail('Conflict preparation method changed.');
-  const command = preparationCommand(selected, metadata, method);
+  const command = preparationCommand(selected, metadata, method, report.profile);
   command.merge_base = oid(report.merge_base, selected.object_format);
   if (!Array.isArray(choices) || choices.length !== rows.length) fail('Choose one resolution for every conflicted path.');
   const byPath = new Map();
@@ -117,9 +117,10 @@ export async function resolutionUpload(report, fields, metadata, choices, crypto
     bytes = joinBytes(...parts); contentType = `multipart/form-data; boundary=${boundary}`;
   }
   for (const file of files) expected[file.index].result.oid = await blobId(file.bytes, selected.object_format, crypto);
-  return { bytes, contentType, expected: { fields: selected, number: report.subject.pull_request, method, merge_base: command.merge_base, rows: expected } };
+  return { bytes, contentType, expected: { profile: command.profile, fields: selected, number: report.subject.pull_request, method, merge_base: command.merge_base, rows: expected } };
 }
 export function verifyResolutionResult(metadata, expected) {
+  if (metadata.profile !== expected.profile) fail('Resolution profile changed.');
   if (mergeMethod(metadata.method === undefined ? 'merge-commit' : metadata.method) !== mergeMethod(expected.method)) fail('Resolution method changed.');
   if (metadata.state !== 'resolved' || metadata.resolution_profile !== 'exact-path-resolutions-v1' ||
       !Array.isArray(metadata.resolutions) || metadata.resolutions.length !== expected.rows.length ||

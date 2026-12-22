@@ -169,7 +169,11 @@ pub fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
         metadata
             .validate()
             .map_err(|_| "invalid explicit merge author, committer, timestamp or message")?;
-        let profile = match fields.get("--merge-profile").copied().unwrap_or("path") {
+        let profile = match fields
+            .get("--merge-profile")
+            .copied()
+            .unwrap_or("builtin-attributes-v1")
+        {
             "path" => MergeProfile::PathMergeV1,
             "exact-renames" => MergeProfile::ExactRenamesV1,
             "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
@@ -366,7 +370,7 @@ mod tests {
             b"Test the exact candidate\n"
         );
         assert_eq!(parsed.metadata().unwrap().timestamp, 1_700_000_000);
-        assert_eq!(parsed.profile(), MergeProfile::PathMergeV1);
+        assert_eq!(parsed.profile(), MergeProfile::BuiltinAttributesV1);
         assert_eq!(parsed.style().unwrap(), MergeCommitStyle::TwoParent);
         let mut selected = fields();
         selected.insert("--merge-profile", "exact-renames");

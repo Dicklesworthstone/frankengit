@@ -6,9 +6,10 @@ use super::{
     NodeWorkspaceRefusal, OneNode, ParseLimits, PreparationLimits, RefName, RefVisibility,
     RepositoryAuthorityHeadId, SelectedSource, VerifiedFabricPackSource, bundle_for_plan,
 };
+use fgit_forge::preparation::MergeProfile;
 use fgit_forge::preparation::resolution::{
     ConflictResolution, ResolutionError, ResolutionInputs, ResolvedMerge,
-    prepare_resolved_merge_with_style, validate_resolutions,
+    prepare_resolved_merge_with_options, validate_resolutions,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 
@@ -111,6 +112,33 @@ impl OneNode {
         limits: PreparationLimits,
         style: MergeCommitStyle,
     ) -> Result<ResolvedMergeBundle, NodeResolutionRefusal> {
+        self.prepare_resolved_pull_request_bundle_with_options_in(
+            request,
+            subject,
+            merge_base,
+            visibility,
+            resolutions,
+            metadata,
+            limits,
+            MergeProfile::default(),
+            style,
+        )
+        .await
+    }
+
+    /// Resolve only the exact conflicts of the selected tree profile and parent style.
+    pub async fn prepare_resolved_pull_request_bundle_with_options_in(
+        &self,
+        request: &NodeRequestContext,
+        subject: &fgit_forge::event::review::ReviewSubject,
+        merge_base: fgit_types::GitOid,
+        visibility: &RefVisibility,
+        resolutions: &[ConflictResolution],
+        metadata: &MergeMetadata,
+        limits: PreparationLimits,
+        profile: MergeProfile,
+        style: MergeCommitStyle,
+    ) -> Result<ResolvedMergeBundle, NodeResolutionRefusal> {
         let inputs = ResolutionInputs {
             base: merge_base,
             target: subject.target_tip,
@@ -122,7 +150,7 @@ impl OneNode {
         let head = self
             .validate_pull_request_preparation_in(request, subject, visibility)
             .await?;
-        self.prepare_resolved_merge_bundle_with_style_in(
+        self.prepare_resolved_merge_bundle_with_options_in(
             request,
             &subject.target_ref,
             &subject.source_ref,
@@ -132,6 +160,7 @@ impl OneNode {
             resolutions,
             metadata,
             limits,
+            profile,
             style,
         )
         .await
@@ -187,6 +216,37 @@ impl OneNode {
         resolutions: &[ConflictResolution],
         metadata: &MergeMetadata,
         limits: PreparationLimits,
+        style: MergeCommitStyle,
+    ) -> Result<ResolvedMergeBundle, NodeResolutionRefusal> {
+        self.prepare_resolved_merge_bundle_with_options_in(
+            request,
+            target,
+            incoming,
+            visibility,
+            expected_head,
+            inputs,
+            resolutions,
+            metadata,
+            limits,
+            MergeProfile::default(),
+            style,
+        )
+        .await
+    }
+
+    /// Resolve only the exact conflicts of the selected tree profile and parent style.
+    pub async fn prepare_resolved_merge_bundle_with_options_in(
+        &self,
+        request: &NodeRequestContext,
+        target: &RefName,
+        incoming: &RefName,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        inputs: ResolutionInputs,
+        resolutions: &[ConflictResolution],
+        metadata: &MergeMetadata,
+        limits: PreparationLimits,
+        profile: MergeProfile,
         style: MergeCommitStyle,
     ) -> Result<ResolvedMergeBundle, NodeResolutionRefusal> {
         inputs.validate(self.object_format)?;
@@ -261,13 +321,14 @@ impl OneNode {
             read_bytes: Cell::new(0),
             budget_failed: Cell::new(false),
         };
-        let resolved = prepare_resolved_merge_with_style(
+        let resolved = prepare_resolved_merge_with_options(
             &source,
             self.object_format,
             inputs,
             resolutions,
             metadata,
             limits,
+            profile,
             style,
         )?;
         let bundle = bundle_for_plan(

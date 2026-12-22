@@ -83,7 +83,7 @@ fn preparation_requires_every_subject_coordinate_and_independent_commit_metadata
 fn opt_in_selection_is_advertised_and_preserves_pinned_input() {
     let properties = properties(PREPARE);
     let profile = properties["merge_profile"].object().unwrap();
-    assert_eq!(profile["default"].text(), Some("path-merge-v1"));
+    assert_eq!(profile["default"].text(), Some("builtin-attributes-v1"));
     let Value::Array(choices) = &profile["enum"] else {
         panic!("merge profile schema must enumerate supported versions")
     };

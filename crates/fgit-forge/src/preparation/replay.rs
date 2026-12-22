@@ -85,8 +85,14 @@ impl ReplayTreeMerge {
         choices: &[ConflictResolution],
         retained: &BTreeSet<GitOid>,
     ) -> Result<(GitOid, Vec<ResolvedPath>), ResolutionError> {
-        let result =
-            resolve_discovered_conflicts(planner, self.base, self.target, self.applied, choices)?;
+        let result = resolve_discovered_conflicts(
+            planner,
+            self.base,
+            self.target,
+            self.applied,
+            &super::attributes::Context::legacy(false),
+            choices,
+        )?;
         if self.aligned {
             renames::retain_candidate_objects(planner, result.0, retained)?;
         }

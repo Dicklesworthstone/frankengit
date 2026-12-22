@@ -139,14 +139,8 @@ pub(in crate::smart_http::server::queues) fn metadata(
 pub(in crate::smart_http::server::queues) fn profile(
     fields: &mut BTreeMap<String, String>,
 ) -> Result<MergeProfile, ApiError> {
-    let profile = match fields.remove("profile").as_deref() {
-        None | Some("path-merge-v1") => MergeProfile::PathMergeV1,
-        Some("exact-renames-v1") => MergeProfile::ExactRenamesV1,
-        Some("builtin-attributes-v1") => MergeProfile::BuiltinAttributesV1,
-        Some("recursive-path-merge-v1") => MergeProfile::RecursivePathMergeV1,
-        Some("compact-path-merge-v1") => MergeProfile::CompactPathMergeV1,
-        Some(_) => return Err(ApiError::bad("unsupported_merge_profile")),
-    };
+    let profile = MergeProfile::from_wire(fields.remove("profile").as_deref())
+        .ok_or_else(|| ApiError::bad("unsupported_merge_profile"))?;
     match fields.remove("method").as_deref() {
         None | Some("merge-commit") => {}
         Some(_) => return Err(ApiError::bad("unsupported_merge_method")),

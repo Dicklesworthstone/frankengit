@@ -18,7 +18,7 @@ use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 
 use super::super::publication_support::{quote, set_once};
 
-pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local --profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1 --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
+pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local [--profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1] --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct Options {
@@ -40,7 +40,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     }
     if arguments == ["prepare", "--help"] {
         println!(
-            "{USAGE}\n\nSelect path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, or builtin-attributes-v1 for path merging with stable, bounded built-in .gitattributes rules. Applicable external drivers and unsupported attribute syntax refuse. Select recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses; conflicting ancestor merges refuse. Select compact-path-merge-v1 for exact-path merging with bounded compact Myers line alignment. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
+            "{USAGE}\n\nThe default is builtin-attributes-v1. Select path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, or builtin-attributes-v1 for path merging with stable, bounded built-in .gitattributes rules. Applicable external drivers and unsupported attribute syntax refuse. Select recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses; conflicting ancestor merges refuse. Select compact-path-merge-v1 for exact-path merging with bounded compact Myers line alignment. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
         );
         return Ok(());
     }
@@ -336,9 +336,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 .to_owned(),
         );
     }
-    let profile = profile.ok_or(
-        "--profile is required; select path-v1, exact-renames-v1, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1 explicitly",
-    )?;
+    let profile = profile.unwrap_or_default();
     let incoming = incoming.ok_or("--source-ref is required")?;
     if target == incoming
         || !target.as_bytes().starts_with(b"refs/heads/")
@@ -488,7 +486,7 @@ mod tests {
         .collect()
     }
     #[test]
-    fn parsing_requires_explicit_profile_time_identity_and_trust() {
+    fn parsing_defaults_profile_and_requires_time_identity_and_trust() {
         let parsed = parse(&args()).unwrap();
         assert_eq!(parsed.metadata.author, parsed.metadata.committer);
         assert_eq!(parsed.profile, MergeProfile::PathMergeV1);
@@ -502,7 +500,14 @@ mod tests {
             let mut invalid = args();
             let at = invalid.iter().position(|arg| arg == flag).unwrap();
             invalid.drain(at..at + 2);
-            assert!(parse(&invalid).is_err(), "missing {flag}");
+            if flag == "--profile" {
+                assert_eq!(
+                    parse(&invalid).unwrap().profile,
+                    MergeProfile::BuiltinAttributesV1
+                );
+            } else {
+                assert!(parse(&invalid).is_err(), "missing {flag}");
+            }
             let mut duplicate = args();
             let at = duplicate.iter().position(|arg| arg == flag).unwrap();
             duplicate.extend([flag.to_owned(), duplicate[at + 1].clone()]);

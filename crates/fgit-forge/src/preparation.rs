@@ -29,16 +29,16 @@ mod source;
 mod tree_entries;
 pub use source::{CommitInput, MergeEntry, MergeObjectSource, MergeSourceError};
 
-/// Explicit preparation semantics; the legacy entry point remains PathMergeV1.
+/// Tree construction semantics. Pin a profile when retrying earlier work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MergeProfile {
-    #[default]
     PathMergeV1,
     /// Unique content-identical regular-file moves, including cross-directory
     /// moves. No similarity scores, copy detection or directory-rename inference.
     ExactRenamesV1,
     /// Exact-path merges using stable, repository-owned attribute rules and
     /// built-in text/binary decisions. Never runs filters or external drivers.
+    #[default]
     BuiltinAttributesV1,
     /// Exact-path merging with deterministic, conflict-free recursive synthesis
     /// of multiple best common ancestors. The other profiles keep their unique
@@ -48,6 +48,39 @@ pub enum MergeProfile {
     /// the same trace tie-break as PathMergeV1, but its trace budget selects a
     /// different refinement boundary, so callers must opt into this profile.
     CompactPathMergeV1,
+}
+
+impl MergeProfile {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PathMergeV1 => "path-merge-v1",
+            Self::BuiltinAttributesV1 => "builtin-attributes-v1",
+            Self::ExactRenamesV1 => "exact-renames-v1",
+            Self::RecursivePathMergeV1 => "recursive-path-merge-v1",
+            Self::CompactPathMergeV1 => "compact-path-merge-v1",
+        }
+    }
+
+    /// Only profiles whose exact comparison can be repeated by the resolver.
+    #[must_use]
+    pub const fn supports_resolution(self) -> bool {
+        matches!(self, Self::PathMergeV1 | Self::BuiltinAttributesV1)
+    }
+
+    /// Canonical wire names. Omission selects the default, empty text refuses.
+    #[must_use]
+    pub fn from_wire(value: Option<&str>) -> Option<Self> {
+        match value {
+            None => Some(Self::default()),
+            Some("path-merge-v1") => Some(Self::PathMergeV1),
+            Some("builtin-attributes-v1") => Some(Self::BuiltinAttributesV1),
+            Some("exact-renames-v1") => Some(Self::ExactRenamesV1),
+            Some("recursive-path-merge-v1") => Some(Self::RecursivePathMergeV1),
+            Some("compact-path-merge-v1") => Some(Self::CompactPathMergeV1),
+            Some(_) => None,
+        }
+    }
 }
 
 /// Parent shape is independent of the tree merge profile. Squash retains the
@@ -444,12 +477,12 @@ pub fn prepare_merge<S: MergeObjectSource>(
         incoming,
         metadata,
         limits,
-        MergeProfile::PathMergeV1,
+        MergeProfile::default(),
     )
 }
 
 /// Select merge semantics explicitly without changing authority, base selection,
-/// commit parent order or the existing PathMergeV1 entry point. Rename analysis
+/// commit parent order or explicit PathMergeV1 semantics. Rename analysis
 /// shares the tree/content planner and all of its aggregate construction limits.
 pub fn prepare_merge_with_profile<S: MergeObjectSource>(
     source: &S,

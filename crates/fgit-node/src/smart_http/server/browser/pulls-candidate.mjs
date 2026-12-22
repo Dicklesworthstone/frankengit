@@ -44,6 +44,10 @@ export function mergeMethod(value) {
   if (!['merge-commit', 'squash', 'rebase'].includes(value)) fail('Choose merge-commit, squash or rebase explicitly.');
   return value;
 }
+export const DEFAULT_MERGE_PROFILE = 'builtin-attributes-v1';
+export function supportsResolution(profile) {
+  return profile === DEFAULT_MERGE_PROFILE || profile === 'path-merge-v1';
+}
 export function mergeProfile(value) {
   if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
   return value;
@@ -102,7 +106,7 @@ export function makeBoundary(command, bundle, crypto) {
   }
   fail('Could not allocate a collision-free upload boundary.');
 }
-export function preparationCommand(fields, metadata, method = 'merge-commit', profile = 'path-merge-v1') {
+export function preparationCommand(fields, metadata, method = 'merge-commit', profile = DEFAULT_MERGE_PROFILE) {
   if (mergeMethod(method) === 'rebase') fail('Rebase requires its explicit upstream and whole-series preparation.');
   keys(fields, SUBJECT_FIELDS); keys(metadata, ['author', 'committer', 'timestamp', 'message']);
   const result = subject(fields);
@@ -114,7 +118,7 @@ export function preparationCommand(fields, metadata, method = 'merge-commit', pr
   result.message = text(metadata.message, 64 * 1024, 'commit message');
   if (!result.message.trim()) fail('A nonempty explicit commit message is required.');
   if (mergeMethod(method) === 'squash') result.method = method;
-  if (mergeProfile(profile) !== 'path-merge-v1') result.profile = profile;
+  result.profile = mergeProfile(profile);
   form(result); return result;
 }
 function noEffects(reply) {
@@ -158,14 +162,14 @@ export function preparationEnvelope(response) {
   }
   return { metadata, bundle };
 }
-export async function preparationReply(response, number, expected, scope, crypto, expectResolved = false, method = 'merge-commit', profile = 'path-merge-v1') {
+export async function preparationReply(response, number, expected, scope, crypto, expectResolved = false, method = 'merge-commit', profile = DEFAULT_MERGE_PROFILE) {
   if (mergeMethod(method) === 'rebase') fail('Rebase requires a complete series preparation response.');
   const { metadata, bundle } = preparationEnvelope(response);
   recursivePreparationFailure(response, metadata, profile, 'pull_request_error');
   const selected = pinned(metadata, scope); noEffects(metadata);
   if (metadata.type !== 'merge_preparation' || !Array.isArray(metadata.conflicts)) fail('Unsupported merge preparation.');
   if (metadata.profile !== mergeProfile(profile)) fail('Preparation profile changed.');
-  if (expectResolved && profile !== 'path-merge-v1') fail('Explicit conflict resolution requires the direct path merge profile.');
+  if (expectResolved && !supportsResolution(profile)) fail('This merge profile does not support explicit resolution.');
   if (mergeMethod(metadata.method === undefined ? 'merge-commit' : metadata.method) !== mergeMethod(method)) fail('Preparation method changed.');
   matchSubject(metadata.subject, expected, number, selected.binding.format, 'pull_request');
   if ((metadata.state === 'resolved') !== expectResolved) fail('Preparation and explicit resolution cannot substitute for one another.');

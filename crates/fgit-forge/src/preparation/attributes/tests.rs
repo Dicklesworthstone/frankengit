@@ -233,6 +233,104 @@ fn conflict(
 }
 
 #[test]
+fn default_profile_merges_metadata_and_resolves_only_the_actual_conflicts() {
+    use crate::preparation::MergeCommitStyle;
+    use crate::preparation::resolution::{
+        ConflictResolution, ResolutionChoice, ResolutionError, ResolutionInputs,
+        prepare_resolved_merge_with_options,
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_eq!(MergeProfile::default(), MergeProfile::BuiltinAttributesV1);
+        for rule in [
+            "* text=auto",
+            "* text=auto eol=lf",
+            "*.sh text eol=lf",
+            "*.png binary",
+            "*.lock linguist-generated=true",
+            "docs export-ignore",
+            "*.rs diff=rust",
+            "*.psd filter=lfs diff=lfs merge=lfs -text",
+        ] {
+            let (s, pair) = changed(format, &[(b".gitattributes", rule.as_bytes())], b"f.txt");
+            let expected = clean(&s, pair);
+            assert!(expected.objects.iter().any(|o| o.body == MERGED), "{rule}");
+            assert_eq!(
+                prepare_merge(
+                    &s,
+                    format,
+                    pair[0],
+                    pair[1],
+                    &metadata(),
+                    PreparationLimits::default()
+                )
+                .unwrap(),
+                MergePreparation::Clean(expected),
+                "{rule}"
+            );
+        }
+        let (s, pair) = changed(format, &[], b"f.txt");
+        assert_eq!(
+            prepare(&s, pair, MergeProfile::default()).unwrap(),
+            prepare(&s, pair, MergeProfile::PathMergeV1).unwrap()
+        );
+
+        // A second, clean two-sided edit must survive both passes. Restarting
+        // with the old profile would demand an extra choice for clean.txt.
+        let mut s = Source::new(format);
+        let attr: FileInput<'_> = (b".gitattributes", b"* text=auto\nfile binary\n");
+        let [target, source] = s.pair(
+            &[attr, (b"clean.txt", BASE), (b"file", BASE)],
+            &[attr, (b"clean.txt", OURS), (b"file", OURS)],
+            &[attr, (b"clean.txt", THEIRS), (b"file", THEIRS)],
+        );
+        let inputs = ResolutionInputs {
+            base: s.commits[&target].parents[0],
+            target,
+            source,
+        };
+        let choices = [
+            ConflictResolution {
+                path: b"clean.txt".to_vec(),
+                choice: ResolutionChoice::Ours,
+            },
+            ConflictResolution {
+                path: b"file".to_vec(),
+                choice: ResolutionChoice::Theirs,
+            },
+        ];
+        for style in [MergeCommitStyle::TwoParent, MergeCommitStyle::Squash] {
+            let resolve = |profile, choices: &[ConflictResolution]| {
+                prepare_resolved_merge_with_options(
+                    &s,
+                    format,
+                    inputs,
+                    choices,
+                    &metadata(),
+                    PreparationLimits::default(),
+                    profile,
+                    style,
+                )
+            };
+            let resolved = resolve(MergeProfile::default(), &choices[1..]).unwrap();
+            assert_eq!(resolved.plan.style, style);
+            assert_eq!(resolved.resolutions[0].conflict.kind, ConflictKind::Binary);
+            assert!(resolved.plan.objects.iter().any(|o| o.body == MERGED));
+            assert!(
+                matches!(resolve(MergeProfile::default(), &choices), Err(ResolutionError::NonConflictPath(path)) if path == b"clean.txt")
+            );
+            assert!(matches!(
+                resolve(MergeProfile::PathMergeV1, &choices[1..]),
+                Err(ResolutionError::Unresolved(_))
+            ));
+            assert!(matches!(
+                resolve(MergeProfile::ExactRenamesV1, &choices[1..]),
+                Err(ResolutionError::InvalidInputs)
+            ));
+        }
+    }
+}
+
+#[test]
 fn unrelated_lfs_rules_admit_native_text_merges_and_legacy_profiles_remain_unchanged() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let attributes = [(
@@ -269,7 +367,7 @@ fn unrelated_lfs_rules_admit_native_text_merges_and_legacy_profiles_remain_uncha
                 PreparationLimits::default()
             )
             .unwrap(),
-            prepare(&source, pair, MergeProfile::PathMergeV1).unwrap()
+            prepare(&source, pair, MergeProfile::BuiltinAttributesV1).unwrap()
         );
         let (bare, bare_pair) = changed(format, &[], b"src/main.rs");
         assert_eq!(

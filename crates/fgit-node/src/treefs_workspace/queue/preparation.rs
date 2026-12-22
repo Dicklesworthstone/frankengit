@@ -52,7 +52,7 @@ impl OneNode {
             visibility,
             metadata,
             limits,
-            MergeProfile::PathMergeV1,
+            MergeProfile::default(),
         )
         .await
     }

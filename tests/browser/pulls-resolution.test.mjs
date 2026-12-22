@@ -38,6 +38,8 @@ for (const method of ['merge-commit', 'squash']) for (const algorithm of ['sha1'
   const upload = await resolutionUpload(report, f.selected, meta, choices, webcrypto, method);
   assert.equal(upload.contentType, 'application/x-www-form-urlencoded');
   const form = new URLSearchParams(new TextDecoder().decode(upload.bytes));
+  assert.equal(form.get('profile'), 'builtin-attributes-v1');
+  assert.throws(() => verifyResolutionResult({ ...resultFor(f, upload), profile: 'path-merge-v1' }, upload.expected), /profile changed/);
   assert.deepEqual(form.getAll('resolution'), ['61:base', '62:ours', '63:theirs', '64:delete']);
   assert.equal(form.get('merge_base'), report.merge_base); assert.equal(form.get('timestamp'), '1');
   assert.equal(form.get('source_tip'), f.selected.source_tip); assert.equal(form.get('policy_epoch'), '1');
@@ -66,6 +68,14 @@ for (const method of ['merge-commit', 'squash']) for (const algorithm of ['sha1'
     assert.equal(upload.expected.rows[index].result.oid, expected);
   }
   verifyResolutionResult(resultFor(f, upload), upload.expected);
+});
+test('an explicit legacy preparation stays legacy through resolution', async () => {
+  const { f, report } = conflicts();
+  report.profile = 'path-merge-v1';
+  const upload = await resolutionUpload(report, f.selected, meta, sides(report), webcrypto);
+  assert.equal(new URLSearchParams(new TextDecoder().decode(upload.bytes)).get('profile'), report.profile);
+  verifyResolutionResult({ ...resultFor(f, upload), profile: report.profile }, upload.expected);
+  assert.throws(() => verifyResolutionResult(resultFor(f, upload), upload.expected), /profile changed/);
 });
 test('resolution freezes the selected method and rejects conflicting report and result methods', async () => {
   const { f, report } = conflicts('sha256', ['a']), choices = [{ path_hex: '61', choice: 'ours' }];

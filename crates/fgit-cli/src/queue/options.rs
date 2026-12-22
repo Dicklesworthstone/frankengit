@@ -598,7 +598,11 @@ fn preparation(
     flags: &BTreeMap<&str, &str>,
     guard: QueueLandingCommand,
 ) -> Result<Preparation, String> {
-    let profile = match required(flags, "--profile")? {
+    let profile = match flags
+        .get("--profile")
+        .copied()
+        .unwrap_or("builtin-attributes-v1")
+    {
         "path-v1" => MergeProfile::PathMergeV1,
         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
