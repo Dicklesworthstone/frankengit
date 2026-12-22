@@ -452,6 +452,59 @@ pub struct DelegationLimits {
     pub max_context_duplication_bytes: u64,
 }
 
+impl DelegationLimits {
+    /// Returns whether `self` (child limits) is equal to or strictly narrower
+    /// than `parent` across every delegation bound.
+    #[must_use]
+    pub const fn is_attenuation_of(self, parent: Self) -> bool {
+        self.max_depth <= parent.max_depth
+            && self.max_fan_out <= parent.max_fan_out
+            && self.max_context_duplication_bytes <= parent.max_context_duplication_bytes
+    }
+
+    /// Returns the component-wise minimum (greatest lower bound) of `self` and
+    /// `other`, guaranteeing neither bound can widen.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            max_depth: if self.max_depth < other.max_depth {
+                self.max_depth
+            } else {
+                other.max_depth
+            },
+            max_fan_out: if self.max_fan_out < other.max_fan_out {
+                self.max_fan_out
+            } else {
+                other.max_fan_out
+            },
+            max_context_duplication_bytes: if self.max_context_duplication_bytes
+                < other.max_context_duplication_bytes
+            {
+                self.max_context_duplication_bytes
+            } else {
+                other.max_context_duplication_bytes
+            },
+        }
+    }
+
+    /// Validates that `requested` does not widen any bound of `self` and
+    /// returns their intersection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubIntentRefusal::LimitsAmplified`] if any bound in `requested`
+    /// exceeds the corresponding bound in `self`.
+    pub const fn narrow_to(self, requested: Self) -> Result<Self, SubIntentRefusal> {
+        if !requested.is_attenuation_of(self) {
+            return Err(SubIntentRefusal::LimitsAmplified {
+                requested,
+                parent: self,
+            });
+        }
+        Ok(self.intersect(requested))
+    }
+}
+
 impl Default for DelegationLimits {
     fn default() -> Self {
         Self {
@@ -582,6 +635,12 @@ impl SubIntentFanOutTracker {
         parent_run: &IntentRun,
         issuer_key: &[u8],
     ) -> Result<(), SubIntentRefusal> {
+        if parent_run.run_id() != self.parent_run_id {
+            return Err(SubIntentRefusal::ParentRunMismatch {
+                expected: self.parent_run_id,
+                observed: parent_run.run_id(),
+            });
+        }
         if sub_intent.parent_run_id != parent_run.run_id() {
             return Err(SubIntentRefusal::ParentRunMismatch {
                 expected: parent_run.run_id(),
@@ -805,22 +864,34 @@ impl SubIntentFanOutTracker {
 
     /// Spawns a descendant tracker for an active child sub-intent, establishing
     /// the next hierarchical delegation tier with incremented depth.
+    ///
+    /// Requested `limits` MUST narrow (or match) `self.limits`; any attempt to
+    /// widen `max_depth`, `max_fan_out`, or `max_context_duplication_bytes` is
+    /// refused with [`SubIntentRefusal::LimitsAmplified`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubIntentRefusal::LimitsAmplified`] if `limits` widens any
+    /// parent bound, [`SubIntentRefusal::RecursionDepthExceeded`] if the child
+    /// tier would exceed `effective_limits.max_depth`, or
+    /// [`SubIntentRefusal::ChildRunNotFound`] if `child_run_id` is not active.
     pub fn spawn_child_tracker(
         &self,
         child_run_id: RunId,
         limits: DelegationLimits,
     ) -> Result<Self, SubIntentRefusal> {
+        let effective_limits = self.limits.narrow_to(limits)?;
         let child_depth =
             self.depth
                 .checked_add(1)
                 .ok_or(SubIntentRefusal::RecursionDepthExceeded {
                     observed: u16::MAX,
-                    limit: limits.max_depth,
+                    limit: effective_limits.max_depth,
                 })?;
-        if child_depth > limits.max_depth {
+        if child_depth > effective_limits.max_depth {
             return Err(SubIntentRefusal::RecursionDepthExceeded {
                 observed: child_depth,
-                limit: limits.max_depth,
+                limit: effective_limits.max_depth,
             });
         }
 
@@ -844,7 +915,7 @@ impl SubIntentFanOutTracker {
             active_children: BTreeMap::new(),
             cumulative_context_bytes: 0,
             depth: child_depth,
-            limits,
+            limits: effective_limits,
             parent_caveats: child_caveats,
             parent_selectors: child_selectors,
             parent_disclosure_policy: child.disclosure_policy(),
@@ -1022,6 +1093,13 @@ pub enum SubIntentRefusal {
         /// Parent disclosure policy.
         parent: DisclosurePolicy,
     },
+    /// Child delegation limits attempted to widen parent recursion, fan-out, or context bounds.
+    LimitsAmplified {
+        /// Requested child delegation limits.
+        requested: DelegationLimits,
+        /// Parent delegation limits that must not be widened.
+        parent: DelegationLimits,
+    },
     /// Child dropped a caveat required by its parent.
     CaveatDropped {
         /// Dropped caveat.
@@ -1064,6 +1142,7 @@ impl SubIntentRefusal {
                 | Self::QuotaAmplified { .. }
                 | Self::OperationsAmplified { .. }
                 | Self::DisclosurePolicyAmplified { .. }
+                | Self::LimitsAmplified { .. }
                 | Self::ChainRefused(
                     ChainRefused::OperationsAmplified { .. }
                         | ChainRefused::QuotaAmplified { .. }
@@ -1167,6 +1246,10 @@ impl fmt::Display for SubIntentRefusal {
             Self::DisclosurePolicyAmplified { requested, parent } => write!(
                 formatter,
                 "disclosure policy amplified: requested {requested:?} is broader than parent {parent:?}"
+            ),
+            Self::LimitsAmplified { requested, parent } => write!(
+                formatter,
+                "delegation limits amplified: requested {requested:?} widens parent {parent:?}"
             ),
             Self::CaveatDropped { required_caveat } => write!(
                 formatter,

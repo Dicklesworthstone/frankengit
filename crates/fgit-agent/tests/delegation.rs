@@ -669,135 +669,134 @@ fn swapped_unrelated_root_is_refused() {
 
 #[test]
 fn aggregate_budget_conservation_property_test() {
-    // Proves that N sub-agents can NEVER collectively exceed the parent's budget.
-    // At every step: allocated + unallocated == initial holds identically.
-    let initial_bytes = 100_000;
-    let initial_cpu = 50_000;
-    let initial_budget = quota(initial_bytes, initial_cpu);
+    // Proves across 64 distinct deterministic seeds (6,400 randomized admit/release
+    // transitions) that N sub-agents can NEVER collectively exceed the parent's
+    // budget: allocated + unallocated == initial holds identically at every step.
+    for seed_idx in 0_u64..64 {
+        let initial_bytes = 40_000 + seed_idx * 4_000;
+        let initial_cpu = 20_000 + seed_idx * 2_000;
+        let initial_budget = quota(initial_bytes, initial_cpu);
 
-    let p_run = parent_run(500, 100, initial_budget);
-    let root_cap = Capability::issue(
-        CapabilityId::new(50),
-        ClassSet::from_classes(&[
-            OperationClass::ReadCanonicalObject,
-            OperationClass::DelegateSubIntent,
-            OperationClass::ConsumeBudget,
-        ]),
-        initial_budget,
-        t(1),
-        t(200),
-    )
-    .expect("root cap");
-    let sealed_root = root_cap.seal(KEY, None).expect("seal root");
+        let p_run = parent_run(500 + u128::from(seed_idx), 100, initial_budget);
+        let root_cap = Capability::issue(
+            CapabilityId::new(50 + u128::from(seed_idx)),
+            ClassSet::from_classes(&[
+                OperationClass::ReadCanonicalObject,
+                OperationClass::DelegateSubIntent,
+                OperationClass::ConsumeBudget,
+            ]),
+            initial_budget,
+            t(1),
+            t(200),
+        )
+        .expect("root cap");
+        let sealed_root = root_cap.seal(KEY, None).expect("seal root");
 
-    let mut tracker = SubIntentFanOutTracker::new(
-        p_run.run_id(),
-        initial_budget,
-        0,
-        DelegationLimits {
-            max_depth: 4,
-            max_fan_out: 64, // allow high fan-out for property test
-            max_context_duplication_bytes: 1_000_000,
-        },
-        vec![],
-        vec![],
-        DisclosurePolicy::ConfidentialParentOnly,
-    );
+        let mut tracker = SubIntentFanOutTracker::new(
+            p_run.run_id(),
+            initial_budget,
+            0,
+            DelegationLimits {
+                max_depth: 4,
+                max_fan_out: 64,
+                max_context_duplication_bytes: 1_000_000,
+            },
+            vec![],
+            vec![],
+            DisclosurePolicy::ConfidentialParentOnly,
+        );
 
-    // Pseudo-random deterministic sequence of operations
-    let mut state: u64 = 0xdeadbeef_cafebabe;
-    let mut next_rand = |max: u64| -> u64 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        state % max
-    };
+        let mut state: u64 =
+            0xdeadbeef_cafebabe_u64.wrapping_add(seed_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut next_rand = |max: u64| -> u64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state % max
+        };
 
-    let mut active_sub_ids = Vec::new();
+        let mut active_sub_ids = Vec::new();
 
-    for step in 1..=100 {
-        let op = next_rand(3);
-        if op < 2 || active_sub_ids.is_empty() {
-            // Attempt to admit a new child
-            let child_id = 1000 + step as u128;
-            let req_bytes = next_rand(25_000) + 1_000;
-            let req_cpu = next_rand(12_000) + 500;
-            let child_budget = quota(req_bytes, req_cpu);
+        for step in 1_u64..=100 {
+            let op = next_rand(3);
+            if op < 2 || active_sub_ids.is_empty() {
+                let child_id = 10_000 * u128::from(seed_idx + 1) + u128::from(step);
+                let req_bytes = next_rand(initial_bytes / 2 + 1) + 1_000;
+                let req_cpu = next_rand(initial_cpu / 2 + 1) + 500;
+                let child_budget = quota(req_bytes, req_cpu);
 
-            // Construct child capability
-            let child_req = AttenuationRequest {
-                id: CapabilityId::new(child_id * 10),
-                operations: ClassSet::from_classes(&[OperationClass::ReadCanonicalObject]),
-                quota: child_budget,
-                not_before: t(10),
-                expires_at: t(90),
-            };
-            let child_cap = match root_cap.attenuate(&child_req) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let sealed_child = child_cap
-                .seal(KEY, Some(sealed_root.tag()))
-                .expect("seal child");
-            let chain = vec![sealed_root.clone(), sealed_child];
-            let delegated = DelegatedCapability::new(root_cap.id(), chain, vec![]);
+                let child_req = AttenuationRequest {
+                    id: CapabilityId::new(child_id * 10),
+                    operations: ClassSet::from_classes(&[OperationClass::ReadCanonicalObject]),
+                    quota: child_budget,
+                    not_before: t(10),
+                    expires_at: t(90),
+                };
+                let Ok(child_cap) = root_cap.attenuate(&child_req) else {
+                    continue;
+                };
+                let sealed_child = child_cap
+                    .seal(KEY, Some(sealed_root.tag()))
+                    .expect("seal child");
+                let chain = vec![sealed_root.clone(), sealed_child];
+                let delegated = DelegatedCapability::new(root_cap.id(), chain, vec![]);
 
-            let sub = SubIntent::build(SubIntentParams {
-                child_run_id: RunId::new(child_id),
-                parent_run_id: p_run.run_id(),
-                objective_digest: [1u8; 32],
-                input_commitments: vec![],
-                output_schema_id: [2u8; 32],
-                attenuated_capabilities: vec![delegated],
-                budget: child_budget,
-                deadline: t(80),
-                required_evidence: vec![],
-                disclosure_policy: DisclosurePolicy::ConfidentialParentOnly,
-                additional_identities: vec![],
-                caveats: vec![],
-                depth: 1,
-                context_bytes: 512,
-            })
-            .expect("valid sub");
+                let sub = SubIntent::build(SubIntentParams {
+                    child_run_id: RunId::new(child_id),
+                    parent_run_id: p_run.run_id(),
+                    objective_digest: [1u8; 32],
+                    input_commitments: vec![],
+                    output_schema_id: [2u8; 32],
+                    attenuated_capabilities: vec![delegated],
+                    budget: child_budget,
+                    deadline: t(80),
+                    required_evidence: vec![],
+                    disclosure_policy: DisclosurePolicy::ConfidentialParentOnly,
+                    additional_identities: vec![],
+                    caveats: vec![],
+                    depth: 1,
+                    context_bytes: 512,
+                })
+                .expect("valid sub");
 
-            match tracker.admit_sub_intent(&sub, &p_run, KEY) {
-                Ok(()) => active_sub_ids.push((child_id, child_budget)),
-                // If refused, it must be AggregateBudgetExceeded
-                Err(refusal) => assert!(matches!(
-                    refusal,
-                    SubIntentRefusal::AggregateBudgetExceeded { .. }
-                )),
+                match tracker.admit_sub_intent(&sub, &p_run, KEY) {
+                    Ok(()) => active_sub_ids.push((child_id, child_budget)),
+                    Err(refusal) => assert!(matches!(
+                        refusal,
+                        SubIntentRefusal::AggregateBudgetExceeded { .. }
+                            | SubIntentRefusal::FanOutLimitExceeded { .. }
+                    )),
+                }
+            } else {
+                let idx = usize::try_from(next_rand(active_sub_ids.len() as u64)).unwrap_or(0);
+                let (cid, alloc_budget) = active_sub_ids.swap_remove(idx);
+
+                let unspent_bytes = next_rand(alloc_budget.get(Grade::Bytes) + 1);
+                let unspent_cpu = next_rand(alloc_budget.get(Grade::CpuMicros) + 1);
+                let unspent = quota(unspent_bytes, unspent_cpu);
+
+                tracker
+                    .release_sub_intent(RunId::new(cid), unspent)
+                    .expect("release succeeds");
             }
-        } else {
-            // Release an active child
-            let idx = next_rand(active_sub_ids.len() as u64) as usize;
-            let (cid, alloc_budget) = active_sub_ids.swap_remove(idx);
 
-            // Child returns unspent budget between 0 and alloc_budget
-            let unspent_bytes = next_rand(alloc_budget.get(Grade::Bytes) + 1);
-            let unspent_cpu = next_rand(alloc_budget.get(Grade::CpuMicros) + 1);
-            let unspent = quota(unspent_bytes, unspent_cpu);
-
-            tracker
-                .release_sub_intent(RunId::new(cid), unspent)
-                .expect("release succeeds");
+            assert!(
+                tracker.assert_budget_conservation(),
+                "conservation failed at seed {seed_idx} step {step}"
+            );
+            let combined = tracker
+                .allocated_budget()
+                .combine(&tracker.unallocated_budget())
+                .expect("combine must succeed");
+            assert_eq!(
+                combined, initial_budget,
+                "allocated + unallocated != initial at seed {seed_idx} step {step}"
+            );
+            assert!(
+                initial_budget.dominates(&tracker.allocated_budget()),
+                "allocated exceeds initial at seed {seed_idx} step {step}"
+            );
         }
-
-        // Conservation invariant check at EVERY single iteration
-        assert!(
-            tracker.assert_budget_conservation(),
-            "conservation failed at step {step}"
-        );
-        let combined = tracker
-            .allocated_budget()
-            .combine(&tracker.unallocated_budget())
-            .expect("combine must succeed");
-        assert_eq!(
-            combined, initial_budget,
-            "allocated + unallocated != initial at step {step}"
-        );
-        assert!(
-            initial_budget.dominates(&tracker.allocated_budget()),
-            "allocated exceeds initial at step {step}"
-        );
     }
 }
 
@@ -929,6 +928,163 @@ fn recursion_depth_bound_enforced_hierarchically() {
         .expect_err("depth 3 must exceed max_depth 2");
     assert!(matches!(
         spawn_err,
+        SubIntentRefusal::RecursionDepthExceeded {
+            observed: 3,
+            limit: 2
+        }
+    ));
+}
+
+#[test]
+fn spawn_child_tracker_refuses_widened_limits_and_permits_narrowed_twin() {
+    let fixture = setup_fixture();
+    let parent_limits = DelegationLimits {
+        max_depth: 3,
+        max_fan_out: 4,
+        max_context_duplication_bytes: 16_384,
+    };
+    let mut tracker_root = SubIntentFanOutTracker::new(
+        fixture.parent_run.run_id(),
+        fixture.parent_run.resource_budget(),
+        0,
+        parent_limits,
+        vec![],
+        vec![],
+        DisclosurePolicy::ConfidentialParentOnly,
+    );
+
+    let child_sub = make_valid_sub_intent(&fixture, 801, quota(30_000, 15_000), 90, vec![], 1);
+    tracker_root
+        .admit_sub_intent(&child_sub, &fixture.parent_run, KEY)
+        .expect("admit child");
+
+    // Refused widening on each of the three bounds (including u16::MAX / usize::MAX / u64::MAX).
+    for widened in [
+        DelegationLimits {
+            max_depth: 4,
+            ..parent_limits
+        },
+        DelegationLimits {
+            max_depth: u16::MAX,
+            ..parent_limits
+        },
+        DelegationLimits {
+            max_fan_out: 5,
+            ..parent_limits
+        },
+        DelegationLimits {
+            max_fan_out: usize::MAX,
+            ..parent_limits
+        },
+        DelegationLimits {
+            max_context_duplication_bytes: 16_385,
+            ..parent_limits
+        },
+        DelegationLimits {
+            max_context_duplication_bytes: u64::MAX,
+            ..parent_limits
+        },
+    ] {
+        let err = tracker_root
+            .spawn_child_tracker(RunId::new(801), widened)
+            .expect_err("widening any delegation limit must be refused");
+        assert!(err.is_amplification());
+        assert_eq!(
+            err,
+            SubIntentRefusal::LimitsAmplified {
+                requested: widened,
+                parent: parent_limits,
+            }
+        );
+    }
+
+    // Permitted narrowing twin: strictly narrower limits succeed and become the new ceiling.
+    let narrowed_limits = DelegationLimits {
+        max_depth: 2,
+        max_fan_out: 1,
+        max_context_duplication_bytes: 4_096,
+    };
+    let mut tracker_child = tracker_root
+        .spawn_child_tracker(RunId::new(801), narrowed_limits)
+        .expect("narrowing child limits must succeed");
+    assert_eq!(tracker_child.limits(), narrowed_limits);
+
+    let child_run = parent_run(801, 90, quota(30_000, 15_000));
+    let gc1_cap = make_child_delegated_cap(&fixture, 8020, quota(5_000, 2_000), 80, vec![]);
+    let gc1 = SubIntent::build(SubIntentParams {
+        child_run_id: RunId::new(802),
+        parent_run_id: child_run.run_id(),
+        objective_digest: [1u8; 32],
+        input_commitments: vec![],
+        output_schema_id: [2u8; 32],
+        attenuated_capabilities: vec![gc1_cap],
+        budget: quota(5_000, 2_000),
+        deadline: t(80),
+        required_evidence: vec![],
+        disclosure_policy: DisclosurePolicy::ConfidentialParentOnly,
+        additional_identities: vec![],
+        caveats: vec![Caveat::ScopedSelector(Selector::PathPrefix(
+            "crates/fgit-agent".into(),
+        ))],
+        depth: 2,
+        context_bytes: 512,
+    })
+    .expect("valid gc1");
+    tracker_child
+        .admit_sub_intent(&gc1, &child_run, KEY)
+        .expect("first grandchild within narrowed fan_out=1");
+
+    // Second concurrent grandchild must be refused under narrowed max_fan_out=1 (even though root allowed 4!).
+    let gc2_cap = make_child_delegated_cap(&fixture, 8030, quota(5_000, 2_000), 80, vec![]);
+    let gc2 = SubIntent::build(SubIntentParams {
+        child_run_id: RunId::new(803),
+        parent_run_id: child_run.run_id(),
+        objective_digest: [2u8; 32],
+        input_commitments: vec![],
+        output_schema_id: [2u8; 32],
+        attenuated_capabilities: vec![gc2_cap],
+        budget: quota(5_000, 2_000),
+        deadline: t(80),
+        required_evidence: vec![],
+        disclosure_policy: DisclosurePolicy::ConfidentialParentOnly,
+        additional_identities: vec![],
+        caveats: vec![Caveat::ScopedSelector(Selector::PathPrefix(
+            "crates/fgit-agent".into(),
+        ))],
+        depth: 2,
+        context_bytes: 512,
+    })
+    .expect("valid gc2");
+    assert!(matches!(
+        tracker_child
+            .admit_sub_intent(&gc2, &child_run, KEY)
+            .expect_err("narrowed fan_out=1 must refuse 2nd grandchild"),
+        SubIntentRefusal::FanOutLimitExceeded {
+            observed: 2,
+            limit: 1
+        }
+    ));
+
+    // Grandchild tracker cannot re-widen back to root's parent_limits!
+    let re_widen_err = tracker_child
+        .spawn_child_tracker(RunId::new(802), parent_limits)
+        .expect_err("cannot widen back to grandparent limits");
+    assert_eq!(
+        re_widen_err,
+        SubIntentRefusal::LimitsAmplified {
+            requested: parent_limits,
+            parent: narrowed_limits,
+        }
+    );
+
+    // And a grandchild at depth 2 trying to spawn depth 3 with narrowed_limits is refused at max_depth=2!
+    let tracker_gc = tracker_child
+        .spawn_child_tracker(RunId::new(802), narrowed_limits)
+        .expect("spawn grandchild tracker at depth 2");
+    assert!(matches!(
+        tracker_gc
+            .spawn_child_tracker(RunId::new(802), narrowed_limits)
+            .expect_err("depth 3 exceeds narrowed max_depth 2"),
         SubIntentRefusal::RecursionDepthExceeded {
             observed: 3,
             limit: 2
