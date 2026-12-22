@@ -49,9 +49,19 @@ class Receiver:
                           "body": body, "status": owner.status}
                 owner.records.append(record)
                 if transcript is not None:
+                    # Compare the original bytes in check(). The durable trace
+                    # needs only equality, order and the receiver outcome.
+                    attempt = self.headers.get("X-FrankenGit-Attempt", "")
+                    observation = {
+                        "sequence": len(owner.records),
+                        "attempt": int(attempt) if attempt.isascii() and attempt.isdecimal()
+                                   and len(attempt) <= 10 else None,
+                        "status": record["status"],
+                        "body_bytes": len(body),
+                        "body_sha256": hashlib.sha256(body).hexdigest(),
+                    }
                     with transcript.open("a", encoding="utf-8") as output:
-                        output.write(json.dumps({**record, "body_hex": body.hex(),
-                                                 "body": None}) + "\n")
+                        output.write(json.dumps(observation) + "\n")
                 if owner.status is None:
                     self.close_connection = True
                     return
@@ -105,22 +115,24 @@ class Campaign:
         self.counter += 1
         stem = f"{self.counter:03d}-{label}"
         argv = [self.fg, "--timeout-secs", "120", *map(str, args)]
-        result = subprocess.run(argv, capture_output=True, timeout=180, check=False)
-        (self.root / f"{stem}.out").write_bytes(result.stdout)
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=180, check=False)
+        except subprocess.TimeoutExpired:
+            # TimeoutExpired would render the original argv, including secrets.
+            raise RuntimeError(f"{stem} exceeded the 180 second deadline") from None
         (self.root / f"{stem}.err").write_bytes(result.stderr)
         self.last_stderr = result.stderr.decode("utf-8", errors="replace")
         redacted = [arg if i == 0 or argv[i - 1] not in ("--secret", "--new-secret", "--body", "--title")
                     else "[redacted]" for i, arg in enumerate(argv)]
         with (self.root / "commands.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps({"step": stem, "argv": redacted,
+                                      "stdout_bytes": len(result.stdout),
+                                      "stdout_sha256": hashlib.sha256(result.stdout).hexdigest(),
                                       "exit_code": result.returncode}) + "\n")
         if result.stderr:
             sys.stderr.buffer.write(result.stderr)
             sys.stderr.buffer.flush()
-        assert result.returncode in expected_codes, (
-            label, result.returncode, expected_codes,
-            result.stdout.decode(errors="replace"),
-        )
+        assert result.returncode in expected_codes, (stem, result.returncode, expected_codes)
         return result.returncode, result.stdout
 
     def run(self, label, args, expected=0):

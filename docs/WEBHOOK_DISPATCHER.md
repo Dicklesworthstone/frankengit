@@ -399,8 +399,12 @@ outbox inspection, independently checks HMAC before and after rotation, exercise
 connection refusal and HTTP rejection, replays a retained dead letter, and
 resumes bounded two-route fan-out in new processes. It checks that accepted
 observations suppress local resends while the canonical outbox stays unchanged.
-Missing `FG_BIN` is an error. Command transcripts and actual HTTP requests are
-retained; a partial campaign cannot supply successful acceptance facts.
+Missing `FG_BIN` is an error. The receiver checks complete bodies and signatures
+in memory. Its trace retains the arrival order, attempt, response status, byte
+count and SHA-256 digest. Equal digests let an operator compare retries without
+copying event frames and signature headers into the trace. The command journal
+redacts secrets and issue text and records the length and digest of stdout.
+A partial campaign cannot supply successful acceptance facts.
 
 This campaign does not replace the Rust dispatcher test gate above. The older
 `FG-046-E2E-*` assertions that matched Cargo test transcripts were not product
