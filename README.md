@@ -253,7 +253,7 @@ Connection loss and cancellation are never reported as proof of non-commit. The 
 
 ### 3. Per-core preparation and group publication
 
-**Status: partly in use.** The ref changes of one push can share a publication (`crates/fgit-admission/src/microbatch.rs`). Pushes from different connections are published one after another. The per-core lanes and the flat combiner are tested libraries in `fgit-txn`, and no server path calls them yet.
+**Status: partly in use.** The ref changes of one push can share a publication (`crates/fgit-admission/src/microbatch.rs`). Pushes from different connections are published one after another. The per-core lanes and the flat combiner are tested libraries in `fgit-txn`, and no server path calls them yet. A controller does run on every push. It calculates a batch size that nothing uses yet, and it can refuse pushes when it sees an overload. On slow storage it refuses too many (`frankengit-lone-push-refused-as-overload-ui81z`); `fg serve-http --combiner-window-mode static` turns that off.
 
 In the target design, object validation, policy-independent analysis, graph/search work, tests, semantic effect construction, and witness generation run in parallel. Per-core append-only lanes avoid central hot locks and allocator traffic. A flat combiner:
 
