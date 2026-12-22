@@ -298,7 +298,26 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 
   All ten belong to one owner and were written with agents, so this says nothing about conventional repositories. It does show that the path of a file is the best hint for its delta base.
 - *Target:* object bytes at most 2x packed on frankengit and asupersync, and a clone that mostly copies stored deltas.
-- *Steps:* the encoder with a rebuild-cost bound; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
+- *Two findings that change the design* (measured December 22; ADR-0004 Amendment 1 chose the format):
+  1. **The cap of 64 dependents per full copy cannot meet the 2x target.** The ruling accepted the cap and noted that nobody had measured it. On tracker files it forces far more full copies than Git keeps:
+
+     | Repository | Versions of the tracker | Full copies in Git's pack | Full copies under the cap | Their size against the whole packed repository |
+     | --- | ---: | ---: | ---: | ---: |
+     | asupersync | 6,828 | 8 | 106 | 823 MB, 1.68x |
+     | frankensearch | 1,753 | 3 | 27 | 59 MB, 1.09x |
+     | frankensqlite | 3,960 | 13 | 61 | 315 MB, 0.94x |
+
+     The size is estimated from 41 to 60 sampled versions each, with zlib. The cap exists so that losing one full copy costs at most 64 objects. Extra repair symbols for the few full copies would give the same protection for much less.
+  2. **Slow reads come from copying, not from decoding.** The prototype applied 50 deltas one after another, and each step wrote the whole file again. That explains its 3.2 s worst case on asupersync. Combining the deltas first and copying once gave identical bytes:
+
+     | Tracker file, 50 deltas | One after another | Combined, then one copy | Bytes copied before |
+     | --- | ---: | ---: | ---: |
+     | asupersync, 49 MB | 3,175 ms | 160 ms | 2,397 MB |
+     | frankensqlite, 31 MB | 985 ms | 7 ms | 1,526 MB |
+     | frankengit, 16 MB | 235 ms | 10 ms | 784 MB |
+
+     This was a Python test with line-based deltas on real versions, without decompression or hashing. The Rust figure must be measured.
+- *Steps:* first repeat the prototype offline with the cap, without it, and with combined deltas, then amend ADR-0004; the encoder, with the same path in the parent commit as first choice of base and the dense index the ADR requires; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
 - *Proof:* the acceptance on `zy8q.51` and exit test `zy8q.13`.
 - *Needs:* nothing. Its four prerequisites are closed. *Size:* XL. *Closed by existing beads:* **partly.** `zy8q.51` has no child beads.
 
@@ -346,7 +365,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 12. Merge reports conflicts that stock Git does not** (outcome 6)
 - *Now:* only identical files count as renamed (`crates/fgit-diff/src/lib.rs`, `exact_object_renames`), so a branch that renames and edits a file conflicts with any edit on the other side. The default profile refuses histories with two merge bases and prints a raw debug value.
 - *Target:* the default merge agrees with pinned Git on a declared corpus, and every difference is listed. The two kinds of error are not equal: an unnecessary conflict costs minutes, a wrong clean merge costs trust. The second must be zero at every step.
-- *Steps:* a bounded similarity index in pure Rust; a default profile with rename detection and recursive bases; directory renames refused with a clear message; readable errors.
+- *Steps:* an exact similarity search in pure Rust (idea 3 below); a default profile with rename detection and recursive bases; directory renames refused with a clear message; readable errors.
 - *Proof:* a differential corpus against pinned Git 2.54.0 covers rename plus edit on either side, rename/rename, rename/delete, criss-cross and directory renames, in both hash formats.
 - *Needs:* the Git oracle fix in `mey1`. *Size:* L. *Closed by existing beads:* **no.**
 
@@ -374,7 +393,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 16. Verified reads are off by default** (outcome 23; DoD 12)
 - *Now:* `fg init` picks the `legacy` layout, which cannot prove a read (`extract_init_root_layout`). There is no migration. The guard against an older head is called only from tests, and nothing can prove that a path is absent.
 - *Target:* new repositories support verified reads, and existing ones can move.
-- *Steps:* measure the cost of the Merkle layout; make it the default for new repositories if it holds; an explicit, resumable migration; use the head-floor guard in `fg verify-read`.
+- *Steps:* prove that a path is absent with the tree objects that already exist (idea 4 below); measure the cost of the Merkle layout; make it the default for new repositories if it holds; an explicit, resumable migration; use the head-floor guard in `fg verify-read`.
 - *Proof:* `fg init`, push and `fg verify-read` succeed with no extra flag; an older head and a changed byte are refused; migration keeps every object and decision.
 - *Needs:* nothing. *Size:* L. *Closed by existing beads:* **no.**
 
@@ -442,13 +461,38 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Target:* each has children or a published "not in 1.0". Packages now have the second.
 - *Size:* XL. *Closed by existing beads:* no, because the umbrellas hold no work.
 
+#### Ideas that are worth more than their cost
+
+Each one names the known result it uses, what was measured, what must stay true, and what happens if it fails. Ideas that nothing here needs were left out.
+
+| # | Idea | Gap | Known result | Evidence so far |
+| ---: | --- | ---: | --- | --- |
+| 1 | Combine deltas, then copy once | 7 | Copy and insert programs compose, and composition is associative. Applying the combined program equals applying each in turn. | 20 to 140 times faster on three real files |
+| 2 | Limit rebuild cost in bytes, not steps | 7 | The storage and recreation trade-off (Bhattacherjee et al., 2015); light trees with short paths (Khuller, Raghavachari and Young, 1995) | Git keeps 8 full copies of 6,828 versions |
+| 3 | Find renamed files exactly without comparing every pair | 12 | Prefix filtering for similarity joins (Chaudhuri et al., 2006; Bayardo et al., 2007) | 892 comparisons instead of 2,560,000, none of 710 true pairs missed |
+| 4 | Prove that a file does not exist | 16 | A Git tree object lists every entry and is named by its hash, so the tree is itself the proof | By inspection; not built |
+| 5 | Stop sampling when the answer is clear | 21, closures | Sequential testing (Wald, 1945) | 12 good beads in a row are enough |
+| 6 | Take whatever is waiting | 8 | Batch service without a timer | Model in gap 8 |
+
+**1. Combine, then copy.** *Must hold:* the final object is still checked against its native Git ID and its stored digest, exactly as ADR-0004 A1.3 demands, so a mistake in the combination cannot return wrong bytes. *Tests:* equality with step-by-step application over random programs, real chains and hostile programs, inside the existing work limits. *If it fails:* step-by-step application stays as the reference and the fallback.
+
+**2. Bytes, not steps.** For a file whose versions form a line, allowing a rebuild to touch `b` times the file's own size costs about `b / (b - 1)` times the bytes of the deltas alone: twice at `b = 2`, three times at 1.5, five times at 1.25. This gives the format one number to choose instead of three. The published guarantee assumes that a delta costs the same in both directions, which is not true here, so the encoder must check the limit for each object. *If it fails:* the depth limit of 50 remains.
+
+**3. Exact rename search.** Order each file's chunks from rare to common. Two files that share at least half of the larger one must share a chunk in the first half of each list, counted in bytes, so only files that meet there are compared. Unlike sketches, this cannot miss a pair. It is deterministic and needs no random seed. On 1,600 deleted and 1,600 added files from frankengit it made 892 comparisons and took 2.4 s instead of 38.8 s in Python; on asupersync it made 674 comparisons and also missed none. *If it fails:* a file made of common chunks only could produce many candidates; the existing pair limit then reports that it was reached.
+
+**4. Proof of absence.** To show that `src/x` exists, a server already sends the tree objects along the path. The same trees show that it does not exist, because each is complete and its hash is fixed by the commit. No new format is needed for the core of the proof. Only a reader who may see the directory may receive it.
+
+**5. When to stop sampling.** Take one closed bead at random. Add 0.27 if it holds up and subtract 1.13 if it is only partly delivered. Stop at +2.94 ("about 10% or fewer are partial") or at -2.94 ("still about 31%"). Each conclusion is wrong at most about 5% of the time at those two rates, however often one looks. The typical sample is 17 beads if things are good and 15 if they are not. If the true rate lies in between, the test can take 70 and does not decide well. *Consumer:* the batch verifier, who tightens or relaxes the closing rule on the result.
+
+**Left out on purpose.** The adaptive batch controller, more statistical controllers, graph-based bead ranking and content-defined chunks. The first two answer questions nobody has measured, the third has no consumer, and `NEG-054` already rejected the fourth.
+
 #### How this plan could fail
 
 | What goes wrong | Early sign | Response |
 | --- | --- | --- |
 | The first full run shows far more failures than expected | More than 20 product failures in `e7vsp` | Stop everything but those failures and the lockout. Publish the count. |
 | Nobody verifies | The number of open release owners does not move for a week | Implementers of finished owners become verifiers of each other's work until it moves |
-| The storage format is fixed too early | A format bead starts before the 8.97x on asupersync is explained | Hold the format. The prototype costs days; a wrong durable format costs a migration. |
+| The storage format is fixed too early | A format bead starts before the 64-dependent cap has been measured offline | Hold the format. The prototype costs days; a wrong durable format costs a migration. |
 | New features return under other names | More beads filed than verified in a week | Defer them. The freeze has no exception for good ideas, this plan's included. |
 | The live switch loses data or time | Any difference in refs, issues or decisions on the rehearsal copy | Do not switch. The old binaries and units stay in place until the new ones have run for a week. |
 | The plan becomes the product | This document grows and the numbers above do not move | Update only the numbers |
@@ -500,7 +544,17 @@ flowchart LR
 | Weekly until release | Rerun the failing suites from gap 1 at one commit and publish the count | Batch verifier |
 | Before release | All 82 suites at one clean commit and one binary | Release owner |
 | After release | A stranger installs, clones, pushes, backs up and restores from the README alone | Outside operator |
-| Closures | A fresh random sample of 29. Compare with 9 of 29 partly delivered today. | Batch verifier |
+| Closures | Sample newly closed beads at random, one at a time, with the stopping rule in idea 5 | Batch verifier |
+
+### How the plan changed
+
+Three rounds revised it in place. Each is one commit.
+
+| Round | What changed | What it corrected |
+| --- | --- | --- |
+| 1, `f31a13070` | Live proof of five strong features, four causes behind the gaps, one number for each gap, five release lanes, storage measured on ten repositories, a full walk as a new user | The plan listed only faults, and progress could only be counted in beads |
+| 2, `1596b9a4f` | Where each trusted fact comes from, batching without a tuned window, results that expire only when an input changes, backups that prove a restore, ways the plan could fail | The plan relied on a controller that nothing had shown to be necessary |
+| 3 | Combined deltas, a limit in bytes, exact rename search, proof of absence, a stopping rule for samples | The plan and an earlier comment on `zy8q.51` asked for an explanation that `docs/DELTA_STORAGE_PROTOTYPE.md` §4 already gives. The accepted storage profile contains a cap that misses its own target. |
 
 ### The December 18 defects G1–G14
 
