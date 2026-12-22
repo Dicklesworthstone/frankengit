@@ -1,6 +1,6 @@
 # FrankenGit reality check and bridge plan
 
-## December 21, 2026 — assessment from `736b09a8c` to `253d3fb27`
+## December 21, 2026 — assessment from `736b09a8c` to `354b2a989`
 
 **Do not release yet. FrankenGit works as a forge on one machine for people who already know it. It has no release to download, nobody outside the project has tried it, and its largest costs come from storing every version of every file whole.** Since December 18 the project closed 73 beads, created 84 and landed 272 commits. The number of release owners still open is the same as on December 14: 9 of 45.
 
@@ -11,8 +11,8 @@ This section replaces the December 18 decision, counts and work order. Older sec
 1. **What works?** Over HTTP and SSH, stock Git can clone, fetch and push in both hash formats. Pull requests, issues, reviews, protected branches, HTTP webhooks, search, single-repository backup and restore, basic Git LFS and local repair exist and have real tests. A random sample of closed beads mostly holds up: 20 of 29 fully delivered, 9 partly, none empty.
 2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. An agent on the same machine can act as its own independent verifier.
 3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
-4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, and five while the live server was being moved and the required suites were run. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
-5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 34 in the bridge plan. Two goals work completely today, and 52 work in part.
+4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, five while the live server was being moved and the required suites were run, and one in the final code scan. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
+5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 35 in the bridge plan. Two goals work completely today, and 52 work in part.
 
 ### What FrankenGit already does that is worth showing
 
@@ -30,7 +30,7 @@ This is the project's best argument, and nobody could find it. It is now the REA
 
 ### Four causes behind the gaps
 
-Fixing 34 gaps one by one would repeat the same repair several times. Most come from four causes.
+Fixing 35 gaps one by one would repeat the same repair several times. Most come from four causes.
 
 **A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The receipt states an isolation that nobody measured. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
 
@@ -71,6 +71,9 @@ The checkout is shared and held other agents' uncommitted edits. No result here 
 | Verified reads | A correct head passes. An old head, a made-up head and an unsupported layout all give the same "HTTP 409" message. |
 | Storage of the live forge that hosts this repository | 16.9 GB in 88,921 files. One file, the issue tracker export, accounts for 15.72 GB as 1,365 whole copies. |
 | README claims | About 70 checked: 46 true, 4 outdated, 10 overstated, 4 understated, 1 wrong, 5 sections marked as future |
+| Every HTTP route | 48 route prefixes called on a throwaway server with the release build of `0aa6090db`. None is a stub: 16 answered 200, 18 asked for a specific missing field, 14 refused for login or scope reasons. |
+| Agent access and its withdrawal | `agent/agent_principals.sh` 9 of 9 with the same build. A withdrawn credential got 401 over HTTP and a refusal over MCP. |
+| Code scan at `354b2a989` | 50 crates. No `todo!` and no placeholder on a production path was found. Four crates are in no shipped forge program: two are measuring tools, two have no user (`leoo5`). Of 692 discarded results, 32 matter (gap 35). The rest were sorted by kind, and only the kinds that change stored state were read. |
 | Public site before the switch | Home page and Git up and current. Generated pages stuck at December 14 (frankengit) and December 9 (asupersync). |
 
 Six read-only reviews covered separate areas. I repeated the findings that led to new beads, either live or in the code. Findings marked † come from a review and were not repeated.
@@ -162,6 +165,7 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | Reachability bitmaps (`yjtl`, `1okr`, `zewke`) | Nothing. No code builds or reads a bitmap while serving. | `czma3` |
 | Smaller packs (`6tv6`) | Nothing by default. The better delta search needs a second flag that the bead does not name. | `jf3rs` |
 | Clustered authority (`rs36`) | A separate daemon. No `fg serve` command can use it. | `leoo5`, `fg036` |
+| Break-glass, the emergency override (`fg043b`) | Nothing. Only its own tests call it, and a required suite with that name tests the library. An operator uses a trusted local protection change instead. | `leoo5` |
 | Certified policy evaluation (`po3tr`) | A report. Push and merge checks do not use it. | `leoo5` |
 | Degradation policy (`blik`) | It shapes HTTP error replies. On six serving paths the result is discarded, and the refusals come from other checks. | `leoo5` |
 | Adaptive batch window (`x3lm`, landed but still open) | It calculates a batch size that only tests read. Its one effect on a server is to refuse pushes. | `ui81z` |
@@ -210,7 +214,7 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 | 13 | Commands a newcomer must find for themselves | 3 before December 22, 0 with the new README | 0 | |
 | 14 | First-use commands without usable help | 5, `fg --help` included | 0 | |
 | 16 | Default repositories that can prove a read | None | All new ones | The Merkle layout fails the cost rule |
-| 21 | Engines without effect that look finished | At least 7 | 0 | |
+| 21 | Finished parts without effect | At least 12, and two crates | 0 | |
 
 **The shortest road to a release.** The exit test `zy8q.19` has 31 open beads in front of it. Some were added so that a release can be installed and started from its README, and three are defects found on December 22 (`015yy`, `ui81z`, `0tih0`). They split into six lanes that can run at the same time.
 
@@ -225,9 +229,9 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 
 The first lane is the cheapest: seven beads need reading and running, not writing. The last complete run of all package tests was on December 12, with 46 of 49 packages green.
 
-**Capacity.** Between December 7 and 22 the project created 308 beads and closed 194, so open work grew by 114. This assessment added 51 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
+**Capacity.** Between December 7 and 22 the project created 309 beads and closed 194, so open work grew by 115. This assessment added 52 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
 
-**Order.** (a) What stops a release: 1 to 5, 34. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
+**Order.** (a) What stops a release: 1 to 5, 34. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31, 35. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
 
 #### Critical
 
@@ -486,6 +490,12 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Steps:* the report first (`rsrlf`), because it proves the others; then `jf3rs`, `czma3`, `31f2g` (after gap 29), `fkbd4`, `leoo5`.
 - *Proof:* a non-zero counter on a default server after normal use. *Size:* L. *Closed by existing beads:* yes.
 
+**Gap 35. Errors that users rely on are dropped** (outcomes 5, 22; DoD 9)
+- *Now:* after renaming a file into place, 65 places check that the folder was synced and 22 ignore a failure and report success. They include repair keys, release files and account records. Four places drop a failure to publish a check result, so a merge can wait for a check that never comes. After a refused reload, three places ignore a failure to restore the old repository table.
+- *Target:* the operation reports the failure and can be retried. Data that can be rebuilt may go on, with a count.
+- *Proof:* a folder sync that fails on demand, a crash between rename and sync, and a static test against new ignored syncs (`petfr`). Found by reading; no loss was seen.
+- *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
+
 **Gap 22. Deleted history cannot be removed** (outcome 21; DoD 8)
 - *Now:* collection keeps everything that was ever admitted, so a pushed secret stays readable to an operator for good. A hold lasts for one command.
 - *Target:* an authorised, recorded purge removes named objects from storage, derived data and repair symbols, and holds are durable.
@@ -629,7 +639,7 @@ Three rounds revised it in place. Each is one commit.
 
 ### How the beads were reviewed
 
-The first set had 13 beads. The set has 51 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times.
+The first set had 13 beads. The set has 52 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times.
 
 | Round | How | What it changed |
 | --- | --- | --- |
@@ -639,7 +649,9 @@ The first set had 13 beads. The set has 51 now, all with the label `reality-chec
 | 4 | An independent reviewer tried to refute 14 beads | One was wrong as titled, several were corrected, two new defects filed (`7e4pl`, `n0x85`) |
 | 5 | Everything reread. The upgrade rehearsal, the README trial, the live switch and the first required suites were run | Six new defects filed (`015yy`, `wu1kh`, `ui81z`, `vdsvz`, `07dbk`, `0tih0`) |
 
-A final pass of the scripts found nothing to change except line numbers that moved because fixes landed. The dependency graph has no cycle, and `bv` ranks the set without a warning. The seven delta-storage beads and four others are deferred until the first release passes.
+Before that scan, a pass of the checking scripts found nothing to change except line numbers that moved because fixes landed. The dependency graph has no cycle, and `bv` ranks the set without a warning. The seven delta-storage beads and four others are deferred until the first release passes.
+
+After the fifth round, a scan of the code for unused parts and dropped errors led to one more bead (`petfr`) and a longer list in `leoo5`. A helper process was to do that scan. It stopped answering after a minute, and I noticed only hours later.
 
 **What this shows about the method.** Reading found wrong details. Running the program found the defects: all six of the last round came from doing what a user or an operator does. The next check should start there.
 
@@ -657,7 +669,9 @@ A final pass of the scripts found nothing to change except line numbers that mov
 - The closure sample was judged by reviewers against the code. I did not repeat all 29 judgements.
 - Performance figures are the project's own recorded measurements, from several commits and machines. The storage breakdown was measured on December 22 on the live forge.
 - Most live tests used debug builds. The first had an unknown revision; the faults that led to beads were repeated with a build of `0aa6090db`.
-- The three edited recovery suites and the two new crash drills have not been run at a commit yet.
+- The two new crash drills passed at `86395967d`. None of the three edited suites has a passing run yet: two failed because of gap 34, and the third was stopped when the shared temporary disk was full.
+- The scan for unused parts compares names in the text of the code. It can miss an unused part whose name is common, and I searched by hand only the ones listed.
+- MCP tools were not called one by one.
 - The storage table counts every object reachable from any ref in local clones on December 22. It estimates what whole-object storage would hold; only the first forge was measured on disk.
 - "No bead" means that searches of titles, descriptions and acceptance text found none.
 
