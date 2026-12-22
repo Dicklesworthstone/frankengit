@@ -1006,6 +1006,34 @@ def verify_compatibility_ledger_coverage(
     return claimed_producers
 
 
+DEFAULT_ORACLE_PIN = "git-2.54.0"
+# Exceeds every required single-node suite's cumulative internal fge_run_timeout
+# ceiling (notably transport/stock_transport_capabilities.sh at 2x3600s = 7200s
+# and tier-a/git_daemon_differential.sh at 5400s), plus 300s setup/verify margin.
+DEFAULT_SUITE_TIMEOUT = 7500
+
+
+def resolve_oracle_root(env: dict[str, str] | None = None) -> Path:
+    """Resolve the pinned Git oracle root identically to scripts/e2e/oracle/oracle.sh."""
+    source = os.environ if env is None else env
+    configured = source.get("FGIT_ORACLE_ROOT", "").strip()
+    if configured:
+        return Path(configured)
+    xdg_cache = source.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return Path(xdg_cache) / "frankengit" / "git-oracle"
+    home = source.get("HOME", "").strip()
+    base = Path(home) if home else Path.home()
+    return base / ".cache" / "frankengit" / "git-oracle"
+
+
+def resolve_oracle_receipt(env: dict[str, str] | None = None) -> Path:
+    """Return the pinned oracle receipt path under resolve_oracle_root()."""
+    source = os.environ if env is None else env
+    oracle_pin = source.get("FGIT_ORACLE_PIN", "").strip() or DEFAULT_ORACLE_PIN
+    return resolve_oracle_root(source) / "installs" / oracle_pin / "receipt.tsv"
+
+
 def evaluate_compatibility_ledger_gate(
     repo_root: Path,
     compat_registry_path: Path,
@@ -1030,13 +1058,7 @@ def evaluate_compatibility_ledger_gate(
     if has_tier_a:
         tier_registry = repo_root / "registries" / "compatibility_tiers.tsv"
         tier_helper = repo_root / "scripts" / "e2e" / "helpers" / "tier_a_receipt.py"
-        oracle_root = os.environ.get("FGIT_ORACLE_ROOT", "")
-        oracle_pin = os.environ.get("FGIT_ORACLE_PIN", "git-2.54.0")
-        oracle_receipt = (
-            Path(oracle_root) / "installs" / oracle_pin / "receipt.tsv"
-            if oracle_root
-            else Path("/nonexistent-oracle-receipt")
-        )
+        oracle_receipt = resolve_oracle_receipt()
         if not oracle_receipt.is_file():
             campaign["compat_ledger"] = {
                 "status": "refused",
@@ -1727,42 +1749,57 @@ def run_lane(args: argparse.Namespace) -> int:
                     if proc.returncode or sorted(selected) != sorted(r.suite_id for r in required_rows):
                         cause = "manifest_discovery"
                     else:
-                        execute(
-                            repo_root,
-                            run_all_path,
-                            args,
-                            manifest_rows,
-                            sha,
-                            campaign,
-                            bindings=bindings,
-                            allowed_kinds_by_proof=ALLOWED_EVIDENCE_KINDS_BY_PROOF,
-                            target_check=target_check,
-                            cancel_ctrl=cancel_ctrl,
-                            max_log=args.max_log_bytes,
+                        has_tier_a = any(
+                            r.script_path.startswith("scripts/e2e/suites/tier-a/")
+                            for r in required_rows
                         )
-                        if not manifest_path.is_file() or sha256_file(manifest_path) != manifest_digest:
-                            cause = "manifest_changed"
-                        elif not bindings_path.is_file() or sha256_file(bindings_path) != bindings_digest:
-                            cause = "bindings_changed"
-                        else:
-                            suites_passed = suites_required
-                            if compat_registry_path.is_file() and (
-                                mode == "release" or campaign.get("fg_binary")
-                            ):
-                                fg_bin_raw = campaign.get("fg_binary")
-                                if not fg_bin_raw:
-                                    cause = "compat_ledger_refused"
-                                else:
-                                    cause = evaluate_compatibility_ledger_gate(
-                                        repo_root,
-                                        compat_registry_path,
-                                        profile,
-                                        sha,
-                                        Path(campaign["receipt"]),
-                                        Path(fg_bin_raw),
-                                        required_rows,
-                                        campaign,
-                                    )
+                        if has_tier_a and compat_registry_path.is_file():
+                            oracle_receipt = resolve_oracle_receipt()
+                            if not oracle_receipt.is_file():
+                                campaign["compat_ledger"] = {
+                                    "status": "refused",
+                                    "reason": "tier_a_oracle_receipt_missing",
+                                    "oracle_receipt": str(oracle_receipt),
+                                    "stage": "pre_execution",
+                                }
+                                cause = "compat_ledger_tier_a_failed"
+                        if not cause:
+                            execute(
+                                repo_root,
+                                run_all_path,
+                                args,
+                                manifest_rows,
+                                sha,
+                                campaign,
+                                bindings=bindings,
+                                allowed_kinds_by_proof=ALLOWED_EVIDENCE_KINDS_BY_PROOF,
+                                target_check=target_check,
+                                cancel_ctrl=cancel_ctrl,
+                                max_log=args.max_log_bytes,
+                            )
+                            if not manifest_path.is_file() or sha256_file(manifest_path) != manifest_digest:
+                                cause = "manifest_changed"
+                            elif not bindings_path.is_file() or sha256_file(bindings_path) != bindings_digest:
+                                cause = "bindings_changed"
+                            else:
+                                suites_passed = suites_required
+                                if compat_registry_path.is_file() and (
+                                    mode == "release" or campaign.get("fg_binary")
+                                ):
+                                    fg_bin_raw = campaign.get("fg_binary")
+                                    if not fg_bin_raw:
+                                        cause = "compat_ledger_refused"
+                                    else:
+                                        cause = evaluate_compatibility_ledger_gate(
+                                            repo_root,
+                                            compat_registry_path,
+                                            profile,
+                                            sha,
+                                            Path(campaign["receipt"]),
+                                            Path(fg_bin_raw),
+                                            required_rows,
+                                            campaign,
+                                        )
         except CampaignError as exc:
             cause = str(exc)
             if cause == "run_all_failed" and "receipt_sha256" in campaign:
@@ -1919,7 +1956,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Simulated executing host target for controlled diagnostic/unit tests (refused in release mode).",
     )
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=DEFAULT_SUITE_TIMEOUT)
     parser.add_argument(
         "--max-log-bytes",
         type=int,

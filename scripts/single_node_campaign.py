@@ -418,6 +418,14 @@ def execute(
     env = os.environ.copy()
     for key in ("FG_BIN", "FG_NATIVE_BIN", "FG_MCP_BIN", "FGE_LIB", "FGE_RUN_DIR", "FGE_TARGET"):
         env.pop(key, None)
+    if not env.get("FGIT_ORACLE_ROOT", "").strip():
+        xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
+        if xdg_cache:
+            env["FGIT_ORACLE_ROOT"] = str(Path(xdg_cache) / "frankengit" / "git-oracle")
+        else:
+            home = env.get("HOME", "").strip()
+            base_home = Path(home) if home else Path.home()
+            env["FGIT_ORACLE_ROOT"] = str(base_home / ".cache" / "frankengit" / "git-oracle")
     binary = None
     declared_target = target_check.declared_target if target_check is not None else None
     if args.skip_prereqs:

@@ -31,6 +31,7 @@ from single_node_campaign import NATIVE_SUITES
 from verify_release_single_node import (
     BINDINGS_COLUMNS,
     BINDINGS_HEADER,
+    DEFAULT_SUITE_TIMEOUT,
     FG091_BEAD_ID,
     ProfileValidationError,
     _scan_script_metadata,
@@ -40,6 +41,8 @@ from verify_release_single_node import (
     parse_manifest,
     parse_release_profiles,
     parse_suite_bindings,
+    resolve_oracle_receipt,
+    resolve_oracle_root,
     sha256_file,
     verify_owner_graph,
     verify_suite_bindings,
@@ -2026,6 +2029,116 @@ fge_phase teardown
                 else:
                     self.assertEqual(cl["status"], "admissible")
                     self.assertEqual(cl["blocking_rows"], [])
+
+    def test_oracle_root_default_matches_oracle_sh_and_preflight_refuses_missing_receipt(self):
+        # Default oracle root matches scripts/e2e/oracle/oracle.sh (~/.cache/frankengit/git-oracle
+        # or $XDG_CACHE_HOME/frankengit/git-oracle) and respects explicit FGIT_ORACLE_ROOT.
+        self.assertEqual(
+            resolve_oracle_root({"HOME": "/tmp/fakehome"}),
+            Path("/tmp/fakehome/.cache/frankengit/git-oracle"),
+        )
+        self.assertEqual(
+            resolve_oracle_root({"HOME": "/tmp/fakehome", "XDG_CACHE_HOME": "/tmp/xdg"}),
+            Path("/tmp/xdg/frankengit/git-oracle"),
+        )
+        self.assertEqual(
+            resolve_oracle_root({"HOME": "/tmp/fakehome", "FGIT_ORACLE_ROOT": "/opt/pin"}),
+            Path("/opt/pin"),
+        )
+        self.assertEqual(
+            resolve_oracle_receipt({"HOME": "/tmp/fakehome", "FGIT_ORACLE_PIN": "git-2.54.0"}),
+            Path("/tmp/fakehome/.cache/frankengit/git-oracle/installs/git-2.54.0/receipt.tsv"),
+        )
+
+        # Missing Tier-A oracle receipt must refuse fail-fast BEFORE launching run_all.sh.
+        with tempfile.TemporaryDirectory(prefix="fg-olg41-oracle-preflight-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            marker = root / "suite-ran.marker"
+            tier_a_suite = root / "scripts" / "e2e" / "suites" / "tier-a" / "check_tier_a.sh"
+            make_passing_suite(
+                tier_a_suite,
+                "TIER-A-PREFLIGHT-001",
+                kind="pinned-oracle",
+                bead="frankengit-owner-a",
+                extra_setup=f'touch "{marker}"',
+            )
+            manifest_path = paths["manifest"]
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8")
+                + "suites-tier-a-check_tier_a\tfrankengit-owner-a\tg0\tscripts/e2e/suites/tier-a/check_tier_a.sh\tany\trequired\tmechanism\tpass\n",
+                encoding="utf-8",
+            )
+            bindings_path = paths["bindings"]
+            bindings_path.write_text(
+                bindings_path.read_text(encoding="utf-8")
+                + "suites-tier-a-check_tier_a\tfrankengit-owner-a\tg0\tany\tmechanism\tpinned-oracle\tfrankengit-owner-a\tdirect\t-\t-\n",
+                encoding="utf-8",
+            )
+            compat = root / "registries" / "compatibility_ledger.tsv"
+            compat.write_text(
+                "# franken-registry-v1\n"
+                "id\tsection\tsurface\ttarget_status\tcohort\trelease_profiles\tproducer_suites\ttier_a_binding\taccepted_divergences\towning_bead\tstatus\n"
+                "GCM-001\tgit_semantics\tTier A Check\trequired-v1\tupload\tsingle-node,v1-full\tscripts/e2e/suites/tier-a/check_tier_a.sh\te2e_ndjson\tnone\tfrankengit-owner-a\tactive\n",
+                encoding="utf-8",
+            )
+            absent_oracle = root / "absent-oracle"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "verify_release_single_node.py"),
+                    "--repo-root",
+                    str(root),
+                    "--skip-prereqs",
+                    "--compat-registry",
+                    str(compat),
+                ],
+                cwd=root,
+                env={**os.environ, "FGIT_ORACLE_ROOT": str(absent_oracle)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            rec = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(rec["refusal_cause"], "compat_ledger_tier_a_failed")
+            self.assertEqual(rec["campaign"]["compat_ledger"]["stage"], "pre_execution")
+            self.assertEqual(rec["campaign"]["compat_ledger"]["reason"], "tier_a_oracle_receipt_missing")
+            self.assertFalse(
+                marker.exists(),
+                "Tier-A preflight must fail before executing any suite in run_all.sh",
+            )
+
+    def test_default_suite_timeout_exceeds_every_required_suite_inner_budget(self):
+        # Every required single-node suite's cumulative internal fge_run_timeout
+        # budget must fit strictly within DEFAULT_SUITE_TIMEOUT so the driver's
+        # outer wall watchdog cannot prematurely kill a valid slow suite.
+        manifest_path = REPO_ROOT / "scripts" / "e2e" / "manifests" / "single-node.tsv"
+        required = [r for r in parse_manifest(manifest_path) if r.classification == "required"]
+        self.assertGreater(len(required), 0)
+        for row in required:
+            script = REPO_ROOT / row.script_path
+            text = script.read_text(encoding="utf-8")
+            # Sum literal integer budgets inside fge_run_timeout invocations.
+            literal_budgets = [
+                int(m.group(1))
+                for m in re.finditer(r"^\s*fge_run_timeout\s+(\d+)\b", text, re.M)
+            ]
+            if not literal_budgets:
+                continue
+            # stock_transport_capabilities.sh invokes campaign() twice with 3600s each.
+            calls = (
+                len(re.findall(r"^\s*campaign\s+(?:host|pinned)\b", text, re.M))
+                if "campaign()" in text
+                else 1
+            )
+            worst_case = sum(literal_budgets) * max(1, calls)
+            self.assertGreater(
+                DEFAULT_SUITE_TIMEOUT,
+                worst_case,
+                f"{row.script_path} worst-case inner timeout ({worst_case}s) "
+                f"exceeds DEFAULT_SUITE_TIMEOUT ({DEFAULT_SUITE_TIMEOUT}s)",
+            )
 
 
 if __name__ == "__main__":
