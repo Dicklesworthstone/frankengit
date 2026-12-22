@@ -260,12 +260,20 @@ fn rate_limited_refusal_names_busy_reason_no_mutation_and_retry_after() {
     let response = std::str::from_utf8(&response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
-    assert!(headers.contains("Retry-After: 2\r\n"), "{headers}");
+    assert!(
+        headers.lines().any(|line| line == "Retry-After: 2"),
+        "{headers}"
+    );
     assert_eq!(
         body,
         "server is busy (combiner_overload_shed); this push changed nothing; retry after 2s\n"
     );
-    assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line == format!("Content-Length: {}", body.len())),
+        "{headers}"
+    );
 
     let mut default_response = Vec::new();
     write_error(
@@ -278,7 +286,10 @@ fn rate_limited_refusal_names_busy_reason_no_mutation_and_retry_after() {
     let default_response = std::str::from_utf8(&default_response).unwrap();
     let (headers, body) = default_response.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
-    assert!(headers.contains("Retry-After: 60\r\n"), "{headers}");
+    assert!(
+        headers.lines().any(|line| line == "Retry-After: 60"),
+        "{headers}"
+    );
     assert_eq!(
         body,
         "server is busy (too many requests); nothing was changed; retry after 60s\n"
