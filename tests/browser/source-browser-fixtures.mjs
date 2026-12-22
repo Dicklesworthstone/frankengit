@@ -56,9 +56,15 @@ export function dom() {
   return { document, get, urls, revoked, urlApi, buttons: id => get(id).all().filter(n => n.tagName === 'BUTTON') };
 }
 export const location = new URL('http://127.0.0.1/repo.git/ui/');
+// Keep observation bounded even when a test freezes or advances the
+// controller's performance.now() across two asynchronous reads.
+const observationNow = performance.now.bind(performance);
 export async function waitFor(check) {
-  const until = performance.now() + 2000;
-  while (!check()) { if (performance.now() > until) throw new Error('Test observation timed out'); await new Promise(r => setTimeout(r, 2)); }
+  const until = observationNow() + 2000;
+  while (!check()) {
+    if (observationNow() > until) throw new Error('Test observation timed out');
+    await new Promise(r => setTimeout(r, 2));
+  }
 }
 export function queuedFetch(items, calls = []) {
   return async (url, init) => {

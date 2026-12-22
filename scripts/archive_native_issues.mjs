@@ -24,8 +24,10 @@ Inspect is offline, read-only and needs no token or source server. Neither
 operation creates a native mutation, restore grant or canonical repository backup.
 Partial exports are never resumed, overwritten or reported complete.
 
-Exit 0: complete selected read/inspection; 2: invalid input or inspection failure;
-3: incomplete/uncertain local export; 4: result known but output failed.
+Exit 0: complete selected read or inspection
+     2: invalid input, inspection failure or export failure before directory creation
+     3: incomplete or uncertain local export after directory creation
+     4: result known but output failed
 See docs/NATIVE_ISSUE_ARCHIVE.md.`;
 
 export function writeArchiveOutput(stream, value, timeoutMs = 10000) {

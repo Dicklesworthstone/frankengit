@@ -121,10 +121,32 @@ test('closed real stdout returns output failure while preserving the complete ar
   assert.equal(retained.complete, true); assert.equal(f.calls(), 3);
   assert.equal((await inspectIssueArchive({ workdir: f.workdir, confirm: retained.archive_sha256 })).complete, true);
 });
-test('expired CLI deadline is not a successful partial export', async t => {
+test('export refusal before directory creation reports exit 2 and has no local or network effects', async t => {
+  const f = await peer(t);
+  await writeFile(f.tokenFile, 'malformed');
+  const result = await run(f.args);
+  assert.equal(result.code, 2, result.stderr); assert.equal(result.stdout, '');
+  const { message, archive_progress: progress } = JSON.parse(result.stderr);
+  assert.equal(message, 'issue_archive_token');
+  assert.equal(progress.directory_created, false); assert.equal(progress.root_publication_attempted, false);
+  assert.equal(progress.complete, false); assert.equal(progress.requests, 0); assert.equal(f.calls(), 0);
+  await assert.rejects(readdir(f.workdir), { code: 'ENOENT' });
+  const help = await run(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(JSON.parse(help.stdout).usage, /2: .*before directory creation/);
+});
+test('expired CLI deadline during the first GET is not a successful partial export', async t => {
   const f = await peer(t, async (_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.write('{'); return true; });
-  const result = await run([...f.args, '--timeout-ms', '100']);
+  // The deadline includes private file checks and directory sync. Give
+  // those time to finish and prove the request actually reached the peer.
+  const result = await run([...f.args, '--timeout-ms', '1500']);
   assert.equal(result.code, 3, result.stderr); assert.equal(result.stdout, '');
+  const { archive_progress: progress } = JSON.parse(result.stderr);
+  assert.equal(f.calls(), 1); assert.equal(progress.requests, 1);
+  assert.equal(progress.read_bytes, 1);
+  assert.equal(progress.directory_created, true); assert.equal(progress.root_publication_attempted, false);
+  assert.equal(progress.complete, false); assert.equal(progress.expected_archive_sha256, null);
+  assert.deepEqual(await readdir(f.workdir), []);
 });
 test('bounded output waits for completion, escapes terminal controls and leaves no listener on success', async () => {
   let text = '', finished = false;

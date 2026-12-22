@@ -248,7 +248,8 @@ test('directory proof and complete-file fetch share one operation deadline', asy
   const d = await opened(f, [(_url, init) => { now += 30_000; return response(f.page(Object.fromEntries(new URLSearchParams(init.body)))); },
     () => { now += 30_000; return response(f.blob()); }], { timeoutMs: 45_000 });
   d.verify();
-  for (let turn = 0; turn < 100 && !/timed out/.test(d.get('status').textContent); turn++) await new Promise(setImmediate);
+  await waitFor(() => d.get('cancel-read').disabled);
   assert.match(d.get('status').textContent, /timed out/); assert.equal(d.calls.length, 4);
   assert.equal(d.get('content').textContent, ''); assert.equal(d.urls.size, 0);
+  assert.deepEqual(d.document.downloads, []);
 });
