@@ -26,7 +26,10 @@ use std::time::Instant;
 
 use fgit_identity::entitlement::json_quote;
 use fgit_node::HttpTrustedProxyProfile;
-use fgit_schema::json as bounded_json;
+use fgit_node::source_retrieval::backup::installation_receipt::{
+    BackupCompleteness, DEFAULT_MAX_UNPROVEN_SECS, classify_repository_restore_drills,
+    parse_installation_backup_receipt,
+};
 
 use crate::bounded_file::{read_private_regular_bytes, read_regular_bytes};
 use crate::http_catalog::{HttpCatalogRecord, MAX_HTTP_CATALOG_BYTES, parse_http_catalog};
@@ -57,6 +60,7 @@ pub struct InstallationConfig {
     pub trusted_proxy_profile: Option<PathBuf>,
     pub backup_receipt_file: Option<PathBuf>,
     pub max_backup_age_secs: u64,
+    pub max_restore_drill_age_secs: u64,
     pub min_free_bytes: u64,
     pub expected_uid: Option<u32>,
     pub setup_token_file: Option<PathBuf>,
@@ -105,6 +109,8 @@ pub struct OperationalDoctorCheck {
     pub detail: String,
     pub artifact_sha256: Option<String>,
     pub backup_age_secs: Option<u64>,
+    pub backup_completeness: Option<&'static str>,
+    pub last_complete_age_secs: Option<u64>,
     pub available_free_bytes: Option<u64>,
     pub total_volume_bytes: Option<u64>,
     pub binary_version: Option<String>,
@@ -134,6 +140,16 @@ impl OperationalDoctorCheck {
         if let Some(age) = self.backup_age_secs {
             let _ =
                 std::fmt::Write::write_fmt(&mut out, format_args!(",\"backup_age_secs\":{age}"));
+        }
+        if let Some(completeness) = self.backup_completeness {
+            out.push_str(",\"backup_completeness\":");
+            out.push_str(&json_quote(completeness));
+        }
+        if let Some(complete_age) = self.last_complete_age_secs {
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(",\"last_complete_age_secs\":{complete_age}"),
+            );
         }
         if let Some(avail) = self.available_free_bytes {
             let _ = std::fmt::Write::write_fmt(
@@ -204,6 +220,7 @@ pub fn parse_installation_conf(
     let mut seen = BTreeMap::<String, usize>::new();
     let mut cfg = InstallationConfig {
         max_backup_age_secs: DEFAULT_MAX_BACKUP_AGE_SECS,
+        max_restore_drill_age_secs: DEFAULT_MAX_UNPROVEN_SECS,
         min_free_bytes: DEFAULT_MIN_FREE_BYTES,
         ..InstallationConfig::default()
     };
@@ -270,6 +287,14 @@ pub fn parse_installation_conf(
                 cfg.max_backup_age_secs = value.parse::<u64>().map_err(|_| {
                     format!(
                         "installation.conf line {line_no}: invalid max_backup_age_secs {value:?}"
+                    )
+                })?;
+            }
+            "max_restore_drill_age_secs" => {
+                cfg.has_operational_keys = true;
+                cfg.max_restore_drill_age_secs = value.parse::<u64>().map_err(|_| {
+                    format!(
+                        "installation.conf line {line_no}: invalid max_restore_drill_age_secs {value:?}"
                     )
                 })?;
             }
@@ -349,6 +374,8 @@ pub fn evaluate_operational_checks(
             detail: "installation.conf has no operational single-node keys configured".to_owned(),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
@@ -387,6 +414,8 @@ fn check_binary_manifest(cfg: &InstallationConfig) -> OperationalDoctorCheck {
             detail: "artifact_manifest_file is not set in installation.conf".to_owned(),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: Some(version),
@@ -401,6 +430,8 @@ fn check_binary_manifest(cfg: &InstallationConfig) -> OperationalDoctorCheck {
             detail: "artifact_manifest_pubkey is not set in installation.conf".to_owned(),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: Some(version),
@@ -419,6 +450,8 @@ fn check_binary_manifest(cfg: &InstallationConfig) -> OperationalDoctorCheck {
                     detail: format!("cannot resolve current fg executable path: {error}"),
                     artifact_sha256: None,
                     backup_age_secs: None,
+                    backup_completeness: None,
+                    last_complete_age_secs: None,
                     available_free_bytes: None,
                     total_volume_bytes: None,
                     binary_version: Some(version),
@@ -447,6 +480,8 @@ fn check_binary_manifest(cfg: &InstallationConfig) -> OperationalDoctorCheck {
             ),
             artifact_sha256: Some(verified.binary_sha256),
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: Some(version),
@@ -459,6 +494,8 @@ fn check_binary_manifest(cfg: &InstallationConfig) -> OperationalDoctorCheck {
             detail: refusal.detail,
             artifact_sha256: refusal.observed_sha256,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: Some(version),
@@ -546,6 +583,8 @@ fn check_storage_root_permissions(cfg: &InstallationConfig) -> OperationalDoctor
             ),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
@@ -652,6 +691,8 @@ fn check_catalog_validity(
             ),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
@@ -759,6 +800,8 @@ fn check_credential_file_modes(
         ),
         artifact_sha256: None,
         backup_age_secs: None,
+        backup_completeness: None,
+        last_complete_age_secs: None,
         available_free_bytes: None,
         total_volume_bytes: None,
         binary_version: None,
@@ -866,6 +909,8 @@ fn check_listener_bind_profile(
             ),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
@@ -881,6 +926,8 @@ fn check_listener_bind_profile(
             detail: format!("loopback-only listener bind {addr}"),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
@@ -970,6 +1017,8 @@ fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCh
                 ),
                 artifact_sha256: None,
                 backup_age_secs: None,
+                backup_completeness: None,
+                last_complete_age_secs: None,
                 available_free_bytes: Some(avail),
                 total_volume_bytes: Some(total),
                 binary_version: None,
@@ -987,6 +1036,8 @@ fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCh
             ),
             artifact_sha256: None,
             backup_age_secs: None,
+            backup_completeness: None,
+            last_complete_age_secs: None,
             available_free_bytes: Some(avail),
             total_volume_bytes: Some(total),
             binary_version: None,
@@ -1027,20 +1078,21 @@ fn check_latest_backup_receipt_age(
             return fail_check("latest_backup_receipt_age", cause, detail, started);
         }
     };
-    let ts = match parse_backup_receipt_timestamp(&bytes) {
-        Ok(ts) => ts,
+    let parsed = match parse_installation_backup_receipt(&bytes) {
+        Ok(parsed) => parsed,
         Err(reason) => {
             return fail_check(
                 "latest_backup_receipt_age",
                 "backup_receipt_malformed",
                 format!(
-                    "backup receipt {} failed strict JSON timestamp validation ({reason})",
+                    "backup receipt {} failed strict JSON validation ({reason})",
                     receipt_path.display()
                 ),
                 started,
             );
         }
     };
+    let ts = parsed.created_at_unix;
     if ts > now_unix_secs.saturating_add(MAX_BACKUP_FUTURE_SKEW_SECS) {
         return fail_check(
             "latest_backup_receipt_age",
@@ -1053,6 +1105,11 @@ fn check_latest_backup_receipt_age(
         );
     }
     let age_secs = now_unix_secs.saturating_sub(ts);
+    let last_complete_age_secs = parsed
+        .last_complete_created_at_unix
+        .map(|complete_ts| now_unix_secs.saturating_sub(complete_ts));
+    let completeness_label = parsed.completeness.as_label();
+
     if age_secs > cfg.max_backup_age_secs {
         return OperationalDoctorCheck {
             id: "latest_backup_receipt_age",
@@ -1060,47 +1117,169 @@ fn check_latest_backup_receipt_age(
             refusal_cause: Some("backup_receipt_stale"),
             elapsed_ms: elapsed_ms(started),
             detail: format!(
-                "latest backup receipt {} is {age_secs}s old (exceeds max_backup_age_secs={})",
+                "latest backup receipt {} is {age_secs}s old (exceeds max_backup_age_secs={}; completeness={completeness_label})",
                 receipt_path.display(),
                 cfg.max_backup_age_secs
             ),
             artifact_sha256: None,
             backup_age_secs: Some(age_secs),
+            backup_completeness: Some(completeness_label),
+            last_complete_age_secs,
             available_free_bytes: None,
             total_volume_bytes: None,
             binary_version: None,
         };
     }
+
+    match parsed.completeness {
+        BackupCompleteness::Unknown | BackupCompleteness::Missing => {
+            return OperationalDoctorCheck {
+                id: "latest_backup_receipt_age",
+                status: DoctorCheckStatus::Fail,
+                refusal_cause: Some("backup_completeness_unknown"),
+                elapsed_ms: elapsed_ms(started),
+                detail: format!(
+                    "latest backup receipt {} has completeness unknown (legacy schema_version={} lacks boolean 'complete' field; never treated as complete)",
+                    receipt_path.display(),
+                    parsed.schema_version
+                ),
+                artifact_sha256: None,
+                backup_age_secs: Some(age_secs),
+                backup_completeness: Some("unknown"),
+                last_complete_age_secs: None,
+                available_free_bytes: None,
+                total_volume_bytes: None,
+                binary_version: None,
+            };
+        }
+        BackupCompleteness::Incomplete => {
+            let reasons: Vec<String> = parsed
+                .omitted
+                .iter()
+                .map(|o| format!("{}:{}: {}", o.scope, o.item, o.reason))
+                .collect();
+            let reason_summary = if reasons.is_empty() {
+                "complete=false".to_owned()
+            } else {
+                reasons.join("; ")
+            };
+            let prev_note = match last_complete_age_secs {
+                Some(prev_age) => format!("last complete backup age={prev_age}s"),
+                None => "no previous complete backup recorded".to_owned(),
+            };
+            return OperationalDoctorCheck {
+                id: "latest_backup_receipt_age",
+                status: DoctorCheckStatus::Fail,
+                refusal_cause: Some("backup_incomplete"),
+                elapsed_ms: elapsed_ms(started),
+                detail: format!(
+                    "latest backup receipt {} is incomplete ({prev_note}): {reason_summary}",
+                    receipt_path.display()
+                ),
+                artifact_sha256: None,
+                backup_age_secs: Some(age_secs),
+                backup_completeness: Some("incomplete"),
+                last_complete_age_secs,
+                available_free_bytes: None,
+                total_volume_bytes: None,
+                binary_version: None,
+            };
+        }
+        BackupCompleteness::Complete => {}
+    }
+
+    if let Some(complete_age) = last_complete_age_secs
+        && complete_age > cfg.max_backup_age_secs
+    {
+        return OperationalDoctorCheck {
+            id: "latest_backup_receipt_age",
+            status: DoctorCheckStatus::Fail,
+            refusal_cause: Some("backup_receipt_stale"),
+            elapsed_ms: elapsed_ms(started),
+            detail: format!(
+                "newest complete backup in {} is {complete_age}s old (exceeds max_backup_age_secs={})",
+                receipt_path.display(),
+                cfg.max_backup_age_secs
+            ),
+            artifact_sha256: None,
+            backup_age_secs: Some(age_secs),
+            backup_completeness: Some("complete"),
+            last_complete_age_secs: Some(complete_age),
+            available_free_bytes: None,
+            total_volume_bytes: None,
+            binary_version: None,
+        };
+    }
+
+    let max_unproven_secs = if cfg.max_restore_drill_age_secs > 0 {
+        cfg.max_restore_drill_age_secs
+    } else {
+        parsed.max_unproven_days.saturating_mul(86_400)
+    };
+    let drill = classify_repository_restore_drills(&parsed, now_unix_secs, max_unproven_secs);
+    if !drill.failed_routes.is_empty() {
+        let summary: Vec<String> = drill
+            .failed_routes
+            .iter()
+            .map(|(route, detail)| format!("{route} ({detail})"))
+            .collect();
+        return OperationalDoctorCheck {
+            id: "latest_backup_receipt_age",
+            status: DoctorCheckStatus::Fail,
+            refusal_cause: Some("backup_restore_drill_failed"),
+            elapsed_ms: elapsed_ms(started),
+            detail: format!(
+                "backup restore drill detected damaged archive(s): {}",
+                summary.join("; ")
+            ),
+            artifact_sha256: None,
+            backup_age_secs: Some(age_secs),
+            backup_completeness: Some("complete"),
+            last_complete_age_secs,
+            available_free_bytes: None,
+            total_volume_bytes: None,
+            binary_version: None,
+        };
+    }
+    if !drill.unproven_routes.is_empty() {
+        return OperationalDoctorCheck {
+            id: "latest_backup_receipt_age",
+            status: DoctorCheckStatus::Fail,
+            refusal_cause: Some("backup_restore_drill_unproven"),
+            elapsed_ms: elapsed_ms(started),
+            detail: format!(
+                "backup restore drill unproven beyond {max_unproven_secs}s for repository(ies): {}",
+                drill.unproven_routes.join(", ")
+            ),
+            artifact_sha256: None,
+            backup_age_secs: Some(age_secs),
+            backup_completeness: Some("complete"),
+            last_complete_age_secs,
+            available_free_bytes: None,
+            total_volume_bytes: None,
+            binary_version: None,
+        };
+    }
+
     OperationalDoctorCheck {
         id: "latest_backup_receipt_age",
         status: DoctorCheckStatus::Pass,
         refusal_cause: None,
         elapsed_ms: elapsed_ms(started),
         detail: format!(
-            "latest backup receipt {} age is {age_secs}s (max_backup_age_secs={})",
+            "latest complete backup receipt {} age is {age_secs}s (max_backup_age_secs={}, restore_drill={})",
             receipt_path.display(),
-            cfg.max_backup_age_secs
+            cfg.max_backup_age_secs,
+            parsed.restore_drill_status.as_label()
         ),
         artifact_sha256: None,
         backup_age_secs: Some(age_secs),
+        backup_completeness: Some("complete"),
+        last_complete_age_secs,
         available_free_bytes: None,
         total_volume_bytes: None,
         binary_version: None,
     }
-}
-
-fn parse_backup_receipt_timestamp(bytes: &[u8]) -> Result<u64, &'static str> {
-    let limits = bounded_json::Limits {
-        input: MAX_BACKUP_RECEIPT_BYTES,
-        ..bounded_json::REQUEST_LIMITS
-    };
-    let value = bounded_json::parse_with(bytes, limits)?;
-    let obj = value.object().ok_or("expected_json_object")?;
-    let field = obj
-        .get("created_at_unix")
-        .or_else(|| obj.get("timestamp_unix"))
-        .ok_or("missing_timestamp_field")?;
-    field.unsigned().ok_or("invalid_timestamp_integer")
 }
 
 fn fail_check(
@@ -1117,6 +1296,8 @@ fn fail_check(
         detail,
         artifact_sha256: None,
         backup_age_secs: None,
+        backup_completeness: None,
+        last_complete_age_secs: None,
         available_free_bytes: None,
         total_volume_bytes: None,
         binary_version: None,

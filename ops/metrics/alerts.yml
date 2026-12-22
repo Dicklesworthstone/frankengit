@@ -56,15 +56,37 @@ groups:
 
       - alert: FrankenGitBackupStale
         expr: |
-          (frankengit_backup_receipt_present == 1 and frankengit_backup_latest_age_seconds > 93600)
-          or frankengit_backup_receipt_present == 0
+          (frankengit_backup_complete_present == 1 and frankengit_backup_latest_complete_age_seconds > 93600)
+          or frankengit_backup_complete_present == 0
         for: 5m
         labels:
           severity: critical
           component: backup
         annotations:
-          summary: "FrankenGit backup receipt is missing or older than 26 hours"
-          description: "Latest backup receipt age exceeded 93600 seconds (26 hours) or no valid backup receipt was observed."
+          summary: "FrankenGit newest complete backup is missing, unknown, or older than 26 hours"
+          description: "No verified complete backup receipt was observed within 93600 seconds (26 hours); incomplete or legacy completeness-unknown receipts do not clear this alert."
+
+      - alert: FrankenGitBackupRestoreDrillFailed
+        expr: |
+          frankengit_backup_restore_drill_failed_repositories > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: backup
+        annotations:
+          summary: "FrankenGit backup restore drill detected a damaged repository archive"
+          description: "One or more repository backup archives failed restore verification in the scheduled restore drill."
+
+      - alert: FrankenGitBackupRestoreDrillUnproven
+        expr: |
+          frankengit_backup_restore_drill_unproven_repositories > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: "FrankenGit repository backup archive has not been proven restored within threshold"
+          description: "One or more repositories have no verified restore drill within the configured proof window."
 
       - alert: FrankenGitListenerDown
         expr: |

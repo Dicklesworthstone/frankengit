@@ -17,6 +17,8 @@ listen_address = 127.0.0.1:8080
 # Latest backup receipt written by frankengit-backup.service on the second volume
 backup_receipt_file = /var/backups/frankengit/latest-receipt.json
 max_backup_age_secs = 90000
+# Maximum age in seconds before an unproven repository archive fails doctor (default: 604800 = 7 days)
+# max_restore_drill_age_secs = 604800
 
 # Minimum required free bytes on the data volume (1 GiB default)
 min_free_bytes = 1073741824

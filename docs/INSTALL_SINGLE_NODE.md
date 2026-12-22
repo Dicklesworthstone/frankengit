@@ -302,27 +302,72 @@ sudo -u frankengit /usr/local/bin/fg token rotate \
 ## 7. Whole-Installation Backup and Restore Runbook
 
 Single-repository `fg backup export` captures one repository's complete
-canonical authority state and admitted Git object closure, and explicitly
-excludes external host keys, routing tables, credentials, and configuration
+canonical authority state and admitted Git object closure (plus optional paired
+LFS custody via `--lfs-root`/`--lfs-output`), and explicitly excludes external
+host keys, routing tables, credentials, forge custody payloads (`forge-custody`),
+workflow artifact custody, and installation configuration
 (`crates/fgit-node/src/source_retrieval/backup/repository/mod.rs:104-108`).
 
-### Daily Automated Backup
+### What a Whole-Installation Backup Contains
 
 `frankengit-backup.timer` invokes `frankengit-backup.service`
-(`/usr/local/bin/frankengit-backup.sh`) daily. Each run writes to the separate
-backup volume (`/var/backups/frankengit/runs/<UTC-timestamp>/`):
+(`/usr/local/bin/frankengit-backup.sh`) daily. Every run stages into a private
+temporary directory on the dedicated backup volume
+(`/var/backups/frankengit/runs/.staging-<UTC-timestamp>.<pid>/`) before
+promoting to `/var/backups/frankengit/runs/<UTC-timestamp>/`, so interrupting
+a run at any stage leaves the previous `latest-receipt.json` and earlier run
+archives intact.
 
-1. One verified `.fgsrc` archive per catalog repository via
-   `fg backup export --trusted-local`, with its SHA-256 recorded.
-2. `installation-metadata.tar.gz` (mode `0600`) containing `/etc/frankengit`
-   (`installation.conf`, `frankengit.env`, `repositories.table`, `credentials/`,
-   `setup-token.json`, `release/`), any configured canonical account-state
-   directory (`FG_ACCOUNT_STATE_DIR`), and any SSH host keys
-   (`FG_SSH_HOST_KEY_DIR`).
-3. Atomically updates `/var/backups/frankengit/latest-receipt.json` with
-   `created_at_unix` and every archive's SHA-256.
+For every repository declared in `/etc/frankengit/repositories.table`, the
+script captures in strict order (repository archive first, custody payloads
+second, verified against the captured authority head):
 
-Verify backup freshness at any time with:
+1. **Read-only store inventory and derived limits** via
+   `fg backup inventory <root> <tenant> <repo> --trusted-local`, detecting the
+   repository's native object format (`sha1` or `sha256`) and computing
+   `--max-archive-bytes`, `--max-blob-bytes`, and `--max-objects` from the
+   store's own inventory plus margin up to the documented ceilings (so
+   repositories above 1 GiB or blobs above 32 MiB back up without editing the
+   script).
+2. **Repository source archive (`.fgsrc`) and LFS custody companion (`.fglf`)**
+   via `fg backup export --trusted-local` using the derived limits and, whenever
+   the catalog row configures an `lfs_root` (not `-`), paired
+   `--lfs-root`/`--lfs-output`. Both SHA-256 checksums and payload counts/bytes
+   are recorded.
+3. **Release assets, issue/PR attachments, and configured workflow artifacts**
+   via `fg backup export-custody <root> <archive.fgsrc> <custody-dir> --trusted-local --expected-archive-sha256 <archive_sha256>`
+   (adding `--workflow-artifact-root <dir>` when `FG_WORKFLOW_ARTIFACT_ROOT` is
+   configured). It enumerates ONLY the payloads referenced by the captured
+   `.fgsrc` authority head from `<storage-root>/forge-custody` (and the
+   workflow artifact root when configured), verifies every SHA-256 digest while
+   copying, refuses on unreadable/missing/modified payloads, and records
+   payload count, total bytes, and `custody_manifest_sha256`. Payloads uploaded
+   after the `.fgsrc` capture are allowed as unreferenced extras; a payload
+   referenced by the captured head that is missing or altered fails closed.
+4. **Whole-installation metadata bundle** (`installation-metadata.tar.gz`, mode
+   `0600`) containing `/etc/frankengit` (`installation.conf`, `frankengit.env`,
+   `repositories.table`, `credentials/`, `setup-token.json`, `release/`), plus
+   optional `account-state.tar.gz` (`FG_ACCOUNT_STATE_DIR`) and
+   `ssh-host-keys.tar.gz` (`FG_SSH_HOST_KEY_DIR`) when those directories exist.
+5. **Rotation restore drill**: each run selects one repository archive in
+   rotation (preferring never-proven or oldest-proven repositories; verifying
+   the previously written retained archive when still present on disk so
+   post-write corruption is caught), checks available scratch space first
+   (recording `skipped_scratch_space` without failing the backup when space is
+   insufficient), restores into a private scratch directory, verifies the
+   restored authority head generation, Git object count, LFS companion, and
+   custody payloads, and removes only that scratch directory.
+6. **Atomic completeness receipt** (`/var/backups/frankengit/latest-receipt.json`,
+   `schema_version: 2`): always published atomically with `"complete": true|false`,
+   an `"omitted"` list naming every omitted item and exact reason,
+   `"last_complete_created_at_unix"` (preserving the previous complete backup's
+   timestamp when a run is incomplete), and per-repository
+   `"last_proven_restore_unix"` / `"last_restore_drill_status"`. When
+   `"complete"` is `false`, the script publishes the receipt and exits non-zero.
+   Legacy v1 receipts lacking `"complete"` are reported as `"completeness unknown"`
+   and never treated as complete.
+
+Verify backup completeness, freshness, and restore-drill status at any time with:
 
 ```bash
 sudo -u frankengit /usr/local/bin/fg doctor --installation /etc/frankengit --json
@@ -331,11 +376,13 @@ sudo -u frankengit /usr/local/bin/fg doctor --installation /etc/frankengit --jso
 ### Destroy-and-Restore Procedure
 
 To restore an entire single-node installation onto a replacement VM from a
-backup run directory `/var/backups/frankengit/runs/<RUN_ID>`:
+complete backup run directory `/var/backups/frankengit/runs/<RUN_ID>`:
 
 1. Install the verified `fg` binary and system user (Sections 1–2).
-2. Verify checksums from `latest-receipt.json` (`archive_sha256` for every
-   `.fgsrc` repository archive and `metadata_sha256` for
+2. Confirm `"complete": true` in `latest-receipt.json` and verify every
+   recorded SHA-256 (`archive_sha256` for each `.fgsrc`, `lfs_archive_sha256`
+   for each `.fglf` companion, `custody_manifest_sha256` for each
+   `custody-manifest.json`, and `metadata_sha256` for
    `installation-metadata.tar.gz`).
 3. Restore `/etc/frankengit` from `installation-metadata.tar.gz` preserving mode
    `0600` on every private file (and, if configured, extract optional
@@ -344,8 +391,9 @@ backup run directory `/var/backups/frankengit/runs/<RUN_ID>`:
    sudo tar -xzpf /var/backups/frankengit/runs/<RUN_ID>/installation-metadata.tar.gz -C /etc
    ```
 4. For each repository entry in `latest-receipt.json`, restore its verified
-   canonical state into an empty new root `/var/lib/frankengit/<tenant>-<repo>`
-   using `fg backup restore` (preserving the exact tenant, repository, and
+   canonical state (and optional LFS companion) into an empty new root
+   `/var/lib/frankengit/<tenant>-<repo>` using `fg backup restore` with the
+   receipt's `derived_limits` (preserving the exact tenant, repository, and
    incarnation identities pinned in `/etc/frankengit/repositories.table`, and
    choosing a `--destination-instance` distinct from the source node's instance
    ID, e.g. `2` when restoring an initial instance-`1` installation):
@@ -354,9 +402,34 @@ backup run directory `/var/backups/frankengit/runs/<RUN_ID>`:
      /var/backups/frankengit/runs/<RUN_ID>/repo-<tenant>-<repo>.fgsrc \
      /var/lib/frankengit/<tenant>-<repo> \
      --expected-sha256 <archive_sha256> \
-     --destination-instance 2 --trusted-local
+     --destination-instance 2 \
+     --max-archive-bytes <derived_max_archive_bytes> \
+     --max-blob-bytes <derived_max_blob_bytes> \
+     --max-objects <derived_max_objects> \
+     --trusted-local
    ```
-5. Confirm `fg doctor --installation /etc/frankengit --json` reports all seven
+   When the repository has an LFS companion (`lfs_archive_path`), pass
+   `--lfs-archive <lfs_archive_path> --expected-lfs-sha256 <lfs_archive_sha256>`
+   to the same `fg backup restore` command (which installs verified LFS custody
+   under `<storage-root>/lfs`; if the catalog row names a separate `lfs_root`,
+   point the catalog row at `<storage-root>/lfs` or copy the verified custody
+   directory into `lfs_root` with mode `0700`).
+5. Restore release assets, issue/PR attachments, and (if configured) workflow
+   artifacts into the restored storage root using the payload-only custody
+   restore command (verified against the restored canonical authority head,
+   without replaying canonical events):
+   ```bash
+   sudo -u frankengit /usr/local/bin/fg backup restore-custody \
+     /var/lib/frankengit/<tenant>-<repo> \
+     /var/backups/frankengit/runs/<RUN_ID>/custody-<tenant>-<repo> \
+     <tenant> <repo> \
+     --expected-manifest-sha256 <custody_manifest_sha256> \
+     --object-format <sha1|sha256> \
+     --trusted-local
+   ```
+   Add `--workflow-artifact-root <restored-workflow-artifact-root>` when
+   `workflow_artifacts_configured` is `true`.
+6. Confirm `fg doctor --installation /etc/frankengit --json` reports all seven
    operational checks passing (`exit 0`).
-6. Start `frankengit-http.service` and verify stock `git clone` against every
-   restored route.
+7. Start `frankengit-http.service` and verify stock `git clone`, LFS download,
+   release asset download, and attachment download against every restored route.

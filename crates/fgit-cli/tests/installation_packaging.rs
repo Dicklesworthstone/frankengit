@@ -120,7 +120,8 @@ fn build_healthy_installation(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf, 
     })
     .unwrap();
     let receipt_json = format!(
-        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{},\"repositories\":1}}\n",
+        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,\"created_at_unix\":{},\"complete\":true,\"last_complete_created_at_unix\":{},\"omitted\":[],\"repositories\":[]}}\n",
+        BASE_NOW - 60,
         BASE_NOW - 60
     );
     scratch.write_file(
@@ -373,12 +374,12 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
             .is_some_and(|free| free >= 1024)
     );
     // CLI exit code is 0 when healthy.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let healthy_now_receipt = format!(
-        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{}}}\n",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
+        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,\"created_at_unix\":{now_secs},\"complete\":true,\"last_complete_created_at_unix\":{now_secs},\"omitted\":[],\"repositories\":[]}}\n"
     );
     fs::write(&backup_receipt, healthy_now_receipt).unwrap();
     assert_eq!(
@@ -662,10 +663,73 @@ fn doctor_and_setup_reject_malformed_json_special_mode_bits_symlinks_and_conf_in
     assert_eq!(spoofed_check.refusal_cause, Some("backup_receipt_stale"));
     assert_eq!(spoofed_check.backup_age_secs, Some(100_000));
 
-    // Permitted twin: valid RFC 8259 JSON with timestamp_unix passes.
+    // Permitted twin: valid RFC 8259 JSON with timestamp_unix + complete=true passes;
+    // legacy receipt without `complete` is reported as "completeness unknown" and never complete.
     fs::write(
         &backup_receipt,
         format!("{{\"timestamp_unix\":{}}}\n", BASE_NOW - 30),
+    )
+    .unwrap();
+    let unknown_receipt = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let unknown_check = unknown_receipt
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(unknown_check.status, DoctorCheckStatus::Fail);
+    assert_eq!(
+        unknown_check.refusal_cause,
+        Some("backup_completeness_unknown")
+    );
+    assert!(
+        unknown_check.detail.contains("completeness unknown"),
+        "{}",
+        unknown_check.detail
+    );
+    assert_eq!(unknown_check.backup_completeness, Some("unknown"));
+
+    // Incomplete receipt fails and preserves last_complete_age_secs.
+    fs::write(
+        &backup_receipt,
+        format!(
+            "{{\"schema_version\":2,\"created_at_unix\":{},\"complete\":false,\"last_complete_created_at_unix\":{},\"omitted\":[{{\"scope\":\"/acme/primary.git\",\"item\":\"custody_payloads\",\"reason\":\"forge-custody unreadable\"}}]}}\n",
+            BASE_NOW - 30,
+            BASE_NOW - 5000,
+        ),
+    )
+    .unwrap();
+    let inc_receipt = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let inc_check = inc_receipt
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(inc_check.status, DoctorCheckStatus::Fail);
+    assert_eq!(inc_check.refusal_cause, Some("backup_incomplete"));
+    assert_eq!(inc_check.last_complete_age_secs, Some(5000));
+    assert!(inc_check.detail.contains("forge-custody unreadable"));
+
+    // Damaged archive detected in restore drill fails and names the repository route.
+    fs::write(
+        &backup_receipt,
+        format!(
+            "{{\"schema_version\":2,\"created_at_unix\":{},\"complete\":true,\"last_complete_created_at_unix\":{},\"omitted\":[],\"restore_drill\":{{\"status\":\"failed\",\"selected_route\":\"/acme/primary.git\",\"detail\":\"checksum mismatch\"}},\"repositories\":[{{\"route\":\"/acme/primary.git\",\"complete\":true,\"last_proven_restore_unix\":{},\"last_restore_drill_status\":\"failed\",\"last_restore_drill_detail\":\"checksum mismatch\"}}]}}\n",
+            BASE_NOW - 30,
+            BASE_NOW - 30,
+            BASE_NOW - 30,
+        ),
+    )
+    .unwrap();
+    let dmg_receipt = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
+    let dmg_check = dmg_receipt
+        .operational_check("latest_backup_receipt_age")
+        .unwrap();
+    assert_eq!(dmg_check.status, DoctorCheckStatus::Fail);
+    assert_eq!(dmg_check.refusal_cause, Some("backup_restore_drill_failed"));
+    assert!(dmg_check.detail.contains("/acme/primary.git"));
+
+    fs::write(
+        &backup_receipt,
+        format!(
+            "{{\"timestamp_unix\":{},\"complete\":true,\"omitted\":[]}}\n",
+            BASE_NOW - 30
+        ),
     )
     .unwrap();
     let ok_receipt = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
@@ -674,6 +738,7 @@ fn doctor_and_setup_reject_malformed_json_special_mode_bits_symlinks_and_conf_in
         .unwrap();
     assert_eq!(ok_check.status, DoctorCheckStatus::Pass);
     assert_eq!(ok_check.backup_age_secs, Some(30));
+    assert_eq!(ok_check.backup_completeness, Some("complete"));
 
     // 3. Special permission bits (sticky 0o1600 / 0o1700) must refuse on credential files and data_dir.
     #[cfg(unix)]

@@ -73,14 +73,27 @@ request handling.
 | `frankengit_imports_total` | gauge | `outcome` (`ok`, `failed`) | Count of observed `fg import` receipts in `--import-receipts-dir` by outcome. |
 | `frankengit_backup_latest_age_seconds` | gauge | *(none)* | Age in whole seconds of the latest valid backup receipt observed at `--backup-receipt-file`. |
 | `frankengit_backup_receipt_present` | gauge | *(none)* | `1` when a valid backup receipt is present and readable, `0` otherwise. |
+| `frankengit_backup_complete` | gauge | *(none)* | `1` when the latest backup receipt explicitly reports `"complete": true`, `0` when incomplete, legacy/unknown, missing, or malformed. |
+| `frankengit_backup_completeness_state` | gauge | `state` (`complete`, `incomplete`, `unknown`, `missing`) | One-hot completeness classification of the latest backup receipt (`unknown` for legacy v1 receipts lacking `"complete"`). |
+| `frankengit_backup_complete_present` | gauge | *(none)* | `1` when a verified complete backup timestamp is present (current complete receipt or preserved `last_complete_created_at_unix`), `0` otherwise. |
+| `frankengit_backup_latest_complete_age_seconds` | gauge | *(none)* | Age in whole seconds since the newest **complete** backup; does not reset when an incomplete backup publishes a fresh receipt. |
+| `frankengit_backup_restore_drill_status` | gauge | `status` (`passed`, `failed`, `skipped_scratch_space`, `unknown`) | One-hot status of the latest scheduled restore drill recorded in the receipt. |
+| `frankengit_backup_restore_drill_failed_repositories` | gauge | *(none)* | Count of repositories whose latest restore drill detected a damaged or unrestorable archive. |
+| `frankengit_backup_restore_drill_unproven_repositories` | gauge | *(none)* | Count of repositories whose archive has not been proven restored within the configured proof window. |
+| `frankengit_backup_restore_drill_repository_status` | gauge | `route`, `status` (`failed`, `unproven`) | Emitted **only** for repositories with a failed or unproven restore drill (all affected routes on the loopback operator listener; strictly caller-authorized routes on the authenticated main listener so no cross-tenant existence oracle is created). |
 | `frankengit_metrics_samples_total` | counter | *(none)* | Completed off-path background sampler passes. |
 | `frankengit_metrics_sample_errors_total` | counter | *(none)* | Background sampler passes that encountered a filesystem or receipt read error. |
 
 ### Explicit non-disclosure boundary
 
-Per-repository, per-tenant, per-account, and per-principal metrics are
-intentionally **out of scope** on shared listeners because any label naming a
-route, repository, tenant, or principal would become an existence oracle.
+Per-repository, per-tenant, per-account, and per-principal traffic/storage
+metrics remain **out of scope** on shared listeners because any label naming a
+route, repository, tenant, or principal would become an existence oracle. The
+sole exception is `frankengit_backup_restore_drill_repository_status`, which is
+emitted only when a repository's backup archive has failed or gone unproven in
+the restore drill, is restricted to the caller's authorized routes on the main
+listener (and loopback-only on `--metrics-address`), and never emits raw
+tenant/repository IDs, tokens, or filesystem paths.
 
 ## Repository outcome-checkpoint headroom & auto-scheduler (`fg doctor --json`, `frankengit-sv9k`)
 
@@ -127,7 +140,9 @@ unauthenticated HTTP `/metrics`):
 | `FrankenGitDataVolumeCriticalSpace` | `critical` | `free / total < 10%` | `2m` |
 | `FrankenGitHighRefusalRate` | `warning` | `sum by (cause) (rate(frankengit_http_refusals_total[5m])) > 0.5` | `5m` |
 | `FrankenGitImportFailed` | `critical` | `frankengit_imports_total{outcome="failed"} > 0` or `increase(...[15m]) > 0` | `0m` |
-| `FrankenGitBackupStale` | `critical` | `frankengit_backup_latest_age_seconds > 93600` (26 h) or `frankengit_backup_receipt_present == 0` | `5m` |
+| `FrankenGitBackupStale` | `critical` | `frankengit_backup_complete_present == 0` or `frankengit_backup_latest_complete_age_seconds > 93600` (26 h) | `5m` |
+| `FrankenGitBackupRestoreDrillFailed` | `critical` | `frankengit_backup_restore_drill_failed_repositories > 0` | `0m` |
+| `FrankenGitBackupRestoreDrillUnproven` | `warning` | `frankengit_backup_restore_drill_unproven_repositories > 0` | `5m` |
 | `FrankenGitListenerDown` | `critical` | `up{job="frankengit"} == 0` | `1m` |
 
 Validate and unit-test alert rules locally with Prometheus `promtool`:

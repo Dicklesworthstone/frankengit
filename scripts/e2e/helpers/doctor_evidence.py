@@ -969,9 +969,12 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
     fresh_receipt = json.dumps(
         {
             "type": "single_node_backup_receipt",
-            "schema_version": 1,
+            "schema_version": 2,
             "created_at_unix": now_unix - 30,
-            "repositories": 1,
+            "complete": True,
+            "last_complete_created_at_unix": now_unix - 30,
+            "omitted": [],
+            "repositories": [],
         }
     ) + "\n"
     backup_receipt.write_text(fresh_receipt, encoding="utf-8")

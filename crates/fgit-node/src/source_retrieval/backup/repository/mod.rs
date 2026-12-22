@@ -5,8 +5,11 @@ mod archive;
 mod attest;
 mod blob_io;
 mod checkpoint;
+mod custody;
 mod donor;
 mod input;
+mod installation;
+mod inventory;
 mod lfs;
 mod payload;
 mod profile;
@@ -604,6 +607,9 @@ pub(super) fn run_with_timeout(
 ) -> Result<(), String> {
     if args == ["--help"] {
         emit(output, USAGE)?;
+        emit(output, inventory::USAGE)?;
+        emit(output, custody::EXPORT_USAGE)?;
+        emit(output, custody::RESTORE_USAGE)?;
         emit(output, restore::USAGE)?;
         emit(output, restore::verify::USAGE)?;
         emit(output, attest::USAGE)?;
@@ -611,6 +617,33 @@ pub(super) fn run_with_timeout(
         emit(output, selection::USAGE)?;
         emit(output, replication::USAGE)?;
         return emit(output, approval::witness::USAGE);
+    }
+    if args.first().is_some_and(|arg| arg == "inventory") {
+        return inventory::run(args, output, timeout);
+    }
+    if args.first().is_some_and(|arg| arg == "export-custody") {
+        return custody::run_export(args, output, timeout);
+    }
+    if args.first().is_some_and(|arg| arg == "restore-custody") {
+        return custody::run_restore(args, output, timeout);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "installation-read-fields")
+    {
+        return installation::run_read_fields(args, output);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "installation-plan-drill")
+    {
+        return installation::run_plan_drill(args, output);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "installation-emit-receipt")
+    {
+        return installation::run_emit_receipt(args, output);
     }
     if args.first().is_some_and(|arg| arg == "replicate") {
         return replication::run(args, output, timeout);

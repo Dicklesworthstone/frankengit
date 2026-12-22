@@ -629,3 +629,131 @@ fn sampler_refuses_symlink_storage_roots_and_parses_receipt_json_strictly() {
         assert_eq!(sym_sample.volume_total_bytes, 0);
     }
 }
+
+#[test]
+fn backup_completeness_and_restore_drill_metrics_enforce_v1_unknown_v2_incomplete_and_route_scoping()
+ {
+    let scratch = Scratch::new();
+    let now = 1_800_100_000_u64;
+    let receipt_path = scratch.0.join("latest-receipt.json");
+    let cfg = HttpMetricsConfig {
+        listen_address: None,
+        import_receipts_dir: None,
+        backup_receipt_path: Some(receipt_path.clone()),
+        sample_interval: Duration::from_secs(30),
+        bound_address: None,
+    };
+
+    // 1. Legacy v1 receipt without `complete` -> completeness unknown, complete_present=0.
+    fs::write(
+        &receipt_path,
+        format!(
+            "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{}}}\n",
+            now - 120
+        ),
+    )
+    .unwrap();
+    let s_v1 = collect_storage_sample(&[], &cfg, now);
+    assert!(s_v1.backup_present);
+    assert!(!s_v1.backup_complete);
+    assert_eq!(s_v1.backup_completeness, BackupCompleteness::Unknown);
+    assert!(!s_v1.backup_complete_present);
+    let m_v1 = MetricsRegistry::new();
+    m_v1.apply_sample(&s_v1);
+    let txt_v1 = m_v1.render_prometheus(0, 0);
+    assert!(
+        txt_v1.contains("frankengit_backup_complete 0\n"),
+        "{txt_v1}"
+    );
+    assert!(
+        txt_v1.contains("frankengit_backup_completeness_state{state=\"unknown\"} 1\n"),
+        "{txt_v1}"
+    );
+    assert!(
+        txt_v1.contains("frankengit_backup_complete_present 0\n"),
+        "{txt_v1}"
+    );
+
+    // 2. Incomplete v2 receipt preserves older complete timestamp & exposes failed/unproven routes.
+    fs::write(
+        &receipt_path,
+        format!(
+            concat!(
+                "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,",
+                "\"created_at_unix\":{},\"complete\":false,\"last_complete_created_at_unix\":{},",
+                "\"omitted\":[{{\"scope\":\"/org/alpha.git\",\"item\":\"custody_payloads\",\"reason\":\"missing\"}}],",
+                "\"restore_drill\":{{\"status\":\"failed\",\"selected_route\":\"/org/alpha.git\",\"max_unproven_days\":7,\"detail\":\"bad sha\"}},",
+                "\"repositories\":[",
+                "{{\"route\":\"/org/alpha.git\",\"complete\":false,\"last_proven_restore_unix\":{},\"last_restore_drill_status\":\"failed\",\"last_restore_drill_detail\":\"bad sha\"}},",
+                "{{\"route\":\"/org/beta.git\",\"complete\":true,\"last_proven_restore_unix\":{},\"last_restore_drill_status\":\"passed\"}}",
+                "]}}\n"
+            ),
+            now - 60,
+            now - 100_000,
+            now - 100_000,
+            now - 700_000,
+        ),
+    )
+    .unwrap();
+    let s_inc = collect_storage_sample(&[], &cfg, now);
+    assert!(s_inc.backup_present);
+    assert!(!s_inc.backup_complete);
+    assert_eq!(s_inc.backup_completeness, BackupCompleteness::Incomplete);
+    assert!(s_inc.backup_complete_present);
+    assert_eq!(s_inc.backup_latest_age_secs, 60);
+    assert_eq!(s_inc.backup_latest_complete_age_secs, 100_000);
+    assert_eq!(s_inc.backup_restore_drill_failed_repos, 1);
+    assert_eq!(s_inc.backup_restore_drill_unproven_repos, 1);
+
+    let m_inc = MetricsRegistry::new();
+    m_inc.apply_sample(&s_inc);
+    // Loopback operator sees both affected routes.
+    let txt_lb = m_inc.render_prometheus_with_joint_budget(0, 0, None, None);
+    assert!(txt_lb.contains("frankengit_backup_latest_complete_age_seconds 100000\n"));
+    assert!(txt_lb.contains("frankengit_backup_restore_drill_failed_repositories 1\n"));
+    assert!(txt_lb.contains("frankengit_backup_restore_drill_unproven_repositories 1\n"));
+    assert!(txt_lb.contains(
+        "frankengit_backup_restore_drill_repository_status{route=\"/org/alpha.git\",status=\"failed\"} 1\n"
+    ));
+    assert!(txt_lb.contains(
+        "frankengit_backup_restore_drill_repository_status{route=\"/org/beta.git\",status=\"unproven\"} 1\n"
+    ));
+
+    // Main-listener caller authorized ONLY for /org/alpha.git never learns /org/beta.git exists.
+    let alpha_only = BTreeSet::from(["/org/alpha.git".to_owned()]);
+    let txt_alpha = m_inc.render_prometheus_with_joint_budget(0, 0, None, Some(&alpha_only));
+    assert!(txt_alpha.contains(
+        "frankengit_backup_restore_drill_repository_status{route=\"/org/alpha.git\",status=\"failed\"} 1\n"
+    ));
+    assert!(!txt_alpha.contains("/org/beta.git"));
+
+    // 3. Healthy complete v2 receipt resets complete age and emits zero per-route series.
+    fs::write(
+        &receipt_path,
+        format!(
+            concat!(
+                "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,",
+                "\"created_at_unix\":{},\"complete\":true,\"last_complete_created_at_unix\":{},",
+                "\"omitted\":[],",
+                "\"restore_drill\":{{\"status\":\"passed\",\"selected_route\":\"/org/alpha.git\",\"max_unproven_days\":7,\"detail\":\"ok\"}},",
+                "\"repositories\":[",
+                "{{\"route\":\"/org/alpha.git\",\"complete\":true,\"last_proven_restore_unix\":{},\"last_restore_drill_status\":\"passed\"}}",
+                "]}}\n"
+            ),
+            now - 30,
+            now - 30,
+            now - 30,
+        ),
+    )
+    .unwrap();
+    let s_ok = collect_storage_sample(&[], &cfg, now);
+    assert!(s_ok.backup_complete);
+    assert_eq!(s_ok.backup_latest_complete_age_secs, 30);
+    assert_eq!(s_ok.backup_restore_drill_failed_repos, 0);
+    assert_eq!(s_ok.backup_restore_drill_unproven_repos, 0);
+    let m_ok = MetricsRegistry::new();
+    m_ok.apply_sample(&s_ok);
+    let txt_ok = m_ok.render_prometheus(0, 0);
+    assert!(txt_ok.contains("frankengit_backup_complete 1\n"));
+    assert!(!txt_ok.contains("frankengit_backup_restore_drill_repository_status"));
+}

@@ -12554,6 +12554,10 @@ impl OneNode {
         &self.storage_root
     }
 
+    pub(crate) const fn authority_store(&self) -> &FsqliteAuthorityStore {
+        &self.authority
+    }
+
     /// The write-side cell policy for a receive whose intake already happened.
     ///
     /// Shared by the two entry points that take an already-validated receive.

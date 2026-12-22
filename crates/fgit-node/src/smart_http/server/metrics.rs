@@ -28,6 +28,10 @@ use fgit_wire::smart_http::{BodyFraming, HttpLimits, HttpVersion, head};
 use super::discovery;
 use super::routing::Profiles;
 use super::{Profile, Status, issues};
+use crate::source_retrieval::backup::installation_receipt::{
+    BackupCompleteness, DEFAULT_MAX_UNPROVEN_SECS, RestoreDrillStatus,
+    classify_repository_restore_drills, parse_installation_backup_receipt, sanitize_route_label,
+};
 use crate::{
     DeadlineTcpStream, GitDaemonSessionDeadline, GitDaemonSessionTimeout,
     GitDaemonSessionWorkScaling, HttpMetricsConfig, WRITER_WAIT_BUCKET_LABELS,
@@ -355,6 +359,14 @@ fn push_escaped_label_value(out: &mut String, value: &str) {
     }
 }
 
+/// Snapshot of repository-specific restore-drill alerts populated off-path
+/// from `latest-receipt.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct BackupDrillProblemRoutes {
+    pub(super) failed_routes: Vec<String>,
+    pub(super) unproven_routes: Vec<String>,
+}
+
 /// Lock-free atomic snapshot populated off-path by [`MetricsSampler`].
 struct SampledAtomics {
     authority_bytes: AtomicU64,
@@ -367,6 +379,14 @@ struct SampledAtomics {
     imports_failed: AtomicU64,
     backup_latest_age_secs: AtomicU64,
     backup_present: AtomicU64,
+    backup_complete: AtomicU64,
+    backup_completeness_state: AtomicU64,
+    backup_complete_present: AtomicU64,
+    backup_latest_complete_age_secs: AtomicU64,
+    backup_restore_drill_status: AtomicU64,
+    backup_restore_drill_failed_repos: AtomicU64,
+    backup_restore_drill_unproven_repos: AtomicU64,
+    backup_drill_routes: RwLock<BackupDrillProblemRoutes>,
     samples_total: AtomicU64,
     sample_errors_total: AtomicU64,
 }
@@ -384,9 +404,39 @@ impl Default for SampledAtomics {
             imports_failed: AtomicU64::new(0),
             backup_latest_age_secs: AtomicU64::new(0),
             backup_present: AtomicU64::new(0),
+            backup_complete: AtomicU64::new(0),
+            backup_completeness_state: AtomicU64::new(completeness_code(
+                BackupCompleteness::Missing,
+            )),
+            backup_complete_present: AtomicU64::new(0),
+            backup_latest_complete_age_secs: AtomicU64::new(0),
+            backup_restore_drill_status: AtomicU64::new(drill_status_code(
+                RestoreDrillStatus::Unknown,
+            )),
+            backup_restore_drill_failed_repos: AtomicU64::new(0),
+            backup_restore_drill_unproven_repos: AtomicU64::new(0),
+            backup_drill_routes: RwLock::new(BackupDrillProblemRoutes::default()),
             samples_total: AtomicU64::new(0),
             sample_errors_total: AtomicU64::new(0),
         }
+    }
+}
+
+const fn completeness_code(state: BackupCompleteness) -> u64 {
+    match state {
+        BackupCompleteness::Complete => 0,
+        BackupCompleteness::Incomplete => 1,
+        BackupCompleteness::Unknown => 2,
+        BackupCompleteness::Missing => 3,
+    }
+}
+
+const fn drill_status_code(status: RestoreDrillStatus) -> u64 {
+    match status {
+        RestoreDrillStatus::Passed => 0,
+        RestoreDrillStatus::Failed => 1,
+        RestoreDrillStatus::SkippedScratchSpace => 2,
+        RestoreDrillStatus::Unknown => 3,
     }
 }
 
@@ -523,6 +573,36 @@ impl MetricsRegistry {
         self.sampled
             .backup_present
             .store(u64::from(sample.backup_present), Ordering::Relaxed);
+        self.sampled
+            .backup_complete
+            .store(u64::from(sample.backup_complete), Ordering::Relaxed);
+        self.sampled.backup_completeness_state.store(
+            completeness_code(sample.backup_completeness),
+            Ordering::Relaxed,
+        );
+        self.sampled
+            .backup_complete_present
+            .store(u64::from(sample.backup_complete_present), Ordering::Relaxed);
+        self.sampled
+            .backup_latest_complete_age_secs
+            .store(sample.backup_latest_complete_age_secs, Ordering::Relaxed);
+        self.sampled.backup_restore_drill_status.store(
+            drill_status_code(sample.backup_restore_drill_status),
+            Ordering::Relaxed,
+        );
+        self.sampled
+            .backup_restore_drill_failed_repos
+            .store(sample.backup_restore_drill_failed_repos, Ordering::Relaxed);
+        self.sampled.backup_restore_drill_unproven_repos.store(
+            sample.backup_restore_drill_unproven_repos,
+            Ordering::Relaxed,
+        );
+        if let Ok(mut guard) = self.sampled.backup_drill_routes.write() {
+            guard.failed_routes.clone_from(&sample.backup_failed_routes);
+            guard
+                .unproven_routes
+                .clone_from(&sample.backup_unproven_routes);
+        }
         self.sampled.samples_total.fetch_add(1, Ordering::Relaxed);
         if sample.had_error {
             self.sampled
@@ -535,17 +615,23 @@ impl MetricsRegistry {
     #[cfg(test)]
     #[must_use]
     pub(super) fn render_prometheus(&self, pack_hits: u64, pack_misses: u64) -> String {
-        self.render_prometheus_with_joint_budget(pack_hits, pack_misses, None)
+        self.render_prometheus_with_joint_budget(pack_hits, pack_misses, None, None)
     }
 
     /// Renders all listener metrics plus live cross-process joint budget
     /// diagnostics (`frankengit-6cyf`, Plan A4/O2) in Prometheus text format (`0.0.4`).
+    ///
+    /// `authorized_routes`: `None` on the dedicated loopback operator listener
+    /// (all failed/unproven restore-drill repository routes visible), or
+    /// `Some(routes)` on the main listener (restricted strictly to routes the
+    /// authenticated caller can already read).
     #[must_use]
     pub(super) fn render_prometheus_with_joint_budget(
         &self,
         pack_hits: u64,
         pack_misses: u64,
         joint_budget: Option<&AggregateJointBudgetMetrics>,
+        authorized_routes: Option<&BTreeSet<String>>,
     ) -> String {
         let mut enc = PrometheusEncoder::new();
 
@@ -824,6 +910,143 @@ impl MetricsRegistry {
         );
 
         enc.help(
+            "frankengit_backup_complete",
+            "Whether the latest backup receipt explicitly reports complete=true (1) or not (0).",
+        );
+        enc.metric_type("frankengit_backup_complete", "gauge");
+        enc.sample_u64(
+            "frankengit_backup_complete",
+            &[],
+            self.sampled.backup_complete.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_backup_completeness_state",
+            "One-hot completeness classification of the latest backup receipt.",
+        );
+        enc.metric_type("frankengit_backup_completeness_state", "gauge");
+        let active_state = self
+            .sampled
+            .backup_completeness_state
+            .load(Ordering::Relaxed);
+        for state in BackupCompleteness::ALL {
+            enc.sample_u64(
+                "frankengit_backup_completeness_state",
+                &[("state", state.as_label())],
+                u64::from(completeness_code(state) == active_state),
+            );
+        }
+
+        enc.help(
+            "frankengit_backup_complete_present",
+            "Whether a verified complete backup timestamp is present (1) or absent/unknown (0).",
+        );
+        enc.metric_type("frankengit_backup_complete_present", "gauge");
+        enc.sample_u64(
+            "frankengit_backup_complete_present",
+            &[],
+            self.sampled.backup_complete_present.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_backup_latest_complete_age_seconds",
+            "Age in seconds of the newest complete backup (does not reset on incomplete runs).",
+        );
+        enc.metric_type("frankengit_backup_latest_complete_age_seconds", "gauge");
+        enc.sample_u64(
+            "frankengit_backup_latest_complete_age_seconds",
+            &[],
+            self.sampled
+                .backup_latest_complete_age_secs
+                .load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_backup_restore_drill_status",
+            "One-hot status of the latest scheduled rotation restore drill.",
+        );
+        enc.metric_type("frankengit_backup_restore_drill_status", "gauge");
+        let active_drill = self
+            .sampled
+            .backup_restore_drill_status
+            .load(Ordering::Relaxed);
+        for status in RestoreDrillStatus::ALL {
+            enc.sample_u64(
+                "frankengit_backup_restore_drill_status",
+                &[("status", status.as_label())],
+                u64::from(drill_status_code(status) == active_drill),
+            );
+        }
+
+        enc.help(
+            "frankengit_backup_restore_drill_failed_repositories",
+            "Count of repositories whose latest restore drill detected a damaged archive.",
+        );
+        enc.metric_type(
+            "frankengit_backup_restore_drill_failed_repositories",
+            "gauge",
+        );
+        enc.sample_u64(
+            "frankengit_backup_restore_drill_failed_repositories",
+            &[],
+            self.sampled
+                .backup_restore_drill_failed_repos
+                .load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_backup_restore_drill_unproven_repositories",
+            "Count of repositories whose archive has not been proven restored within threshold.",
+        );
+        enc.metric_type(
+            "frankengit_backup_restore_drill_unproven_repositories",
+            "gauge",
+        );
+        enc.sample_u64(
+            "frankengit_backup_restore_drill_unproven_repositories",
+            &[],
+            self.sampled
+                .backup_restore_drill_unproven_repos
+                .load(Ordering::Relaxed),
+        );
+
+        if let Ok(guard) = self.sampled.backup_drill_routes.read() {
+            let visible_failed: Vec<&str> = guard
+                .failed_routes
+                .iter()
+                .filter(|r| authorized_routes.is_none_or(|allowed| allowed.contains(*r)))
+                .map(String::as_str)
+                .collect();
+            let visible_unproven: Vec<&str> = guard
+                .unproven_routes
+                .iter()
+                .filter(|r| authorized_routes.is_none_or(|allowed| allowed.contains(*r)))
+                .map(String::as_str)
+                .collect();
+            if !visible_failed.is_empty() || !visible_unproven.is_empty() {
+                enc.help(
+                    "frankengit_backup_restore_drill_repository_status",
+                    "Per-repository backup restore-drill failure or unproven status (emitted only for affected authorized routes).",
+                );
+                enc.metric_type("frankengit_backup_restore_drill_repository_status", "gauge");
+                for route in visible_failed {
+                    enc.sample_u64(
+                        "frankengit_backup_restore_drill_repository_status",
+                        &[("route", route), ("status", "failed")],
+                        1,
+                    );
+                }
+                for route in visible_unproven {
+                    enc.sample_u64(
+                        "frankengit_backup_restore_drill_repository_status",
+                        &[("route", route), ("status", "unproven")],
+                        1,
+                    );
+                }
+            }
+        }
+
+        enc.help(
             "frankengit_metrics_samples_total",
             "Completed off-path background storage and receipt sampling passes.",
         );
@@ -985,7 +1208,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Result of one off-path storage, data-volume, import, and backup sample pass.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StorageSample {
     pub(super) authority_bytes: u64,
     pub(super) objects_bytes: u64,
@@ -997,7 +1220,43 @@ pub(super) struct StorageSample {
     pub(super) imports_failed: u64,
     pub(super) backup_latest_age_secs: u64,
     pub(super) backup_present: bool,
+    pub(super) backup_complete: bool,
+    pub(super) backup_completeness: BackupCompleteness,
+    pub(super) backup_complete_present: bool,
+    pub(super) backup_latest_complete_age_secs: u64,
+    pub(super) backup_restore_drill_status: RestoreDrillStatus,
+    pub(super) backup_restore_drill_failed_repos: u64,
+    pub(super) backup_restore_drill_unproven_repos: u64,
+    pub(super) backup_failed_routes: Vec<String>,
+    pub(super) backup_unproven_routes: Vec<String>,
     pub(super) had_error: bool,
+}
+
+impl Default for StorageSample {
+    fn default() -> Self {
+        Self {
+            authority_bytes: 0,
+            objects_bytes: 0,
+            indexes_bytes: 0,
+            other_bytes: 0,
+            volume_free_bytes: 0,
+            volume_total_bytes: 0,
+            imports_ok: 0,
+            imports_failed: 0,
+            backup_latest_age_secs: 0,
+            backup_present: false,
+            backup_complete: false,
+            backup_completeness: BackupCompleteness::Missing,
+            backup_complete_present: false,
+            backup_latest_complete_age_secs: 0,
+            backup_restore_drill_status: RestoreDrillStatus::Unknown,
+            backup_restore_drill_failed_repos: 0,
+            backup_restore_drill_unproven_repos: 0,
+            backup_failed_routes: Vec::new(),
+            backup_unproven_routes: Vec::new(),
+            had_error: false,
+        }
+    }
 }
 
 /// Background sampler thread that periodically inspects storage roots, volume
@@ -1125,18 +1384,36 @@ pub(super) fn collect_storage_sample(
         }
     }
     if let Some(path) = &config.backup_receipt_path {
-        match sample_backup_receipt_age(path, now_unix) {
-            Ok(Some(age)) => {
+        match sample_backup_receipt_details(path, now_unix) {
+            Ok(Some(details)) => {
                 sample.backup_present = true;
-                sample.backup_latest_age_secs = age;
+                sample.backup_latest_age_secs = details.latest_age_secs;
+                sample.backup_complete = details.completeness == BackupCompleteness::Complete;
+                sample.backup_completeness = details.completeness;
+                sample.backup_complete_present = details.latest_complete_age_secs.is_some();
+                sample.backup_latest_complete_age_secs =
+                    details.latest_complete_age_secs.unwrap_or(0);
+                sample.backup_restore_drill_status = details.restore_drill_status;
+                sample.backup_restore_drill_failed_repos = details.failed_routes.len() as u64;
+                sample.backup_restore_drill_unproven_repos = details.unproven_routes.len() as u64;
+                sample.backup_failed_routes = details.failed_routes;
+                sample.backup_unproven_routes = details.unproven_routes;
             }
             Ok(None) => {
                 sample.backup_present = false;
                 sample.backup_latest_age_secs = 0;
+                sample.backup_complete = false;
+                sample.backup_completeness = BackupCompleteness::Missing;
+                sample.backup_complete_present = false;
+                sample.backup_latest_complete_age_secs = 0;
             }
             Err(()) => {
                 sample.backup_present = false;
                 sample.backup_latest_age_secs = 0;
+                sample.backup_complete = false;
+                sample.backup_completeness = BackupCompleteness::Missing;
+                sample.backup_complete_present = false;
+                sample.backup_latest_complete_age_secs = 0;
                 sample.had_error = true;
             }
         }
@@ -1314,7 +1591,19 @@ pub(super) fn classify_import_receipt_text(text: &str) -> ImportOutcome {
     ImportOutcome::Failed
 }
 
-fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, ()> {
+struct BackupReceiptSample {
+    latest_age_secs: u64,
+    completeness: BackupCompleteness,
+    latest_complete_age_secs: Option<u64>,
+    restore_drill_status: RestoreDrillStatus,
+    failed_routes: Vec<String>,
+    unproven_routes: Vec<String>,
+}
+
+fn sample_backup_receipt_details(
+    path: &Path,
+    now_unix: u64,
+) -> Result<Option<BackupReceiptSample>, ()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1324,14 +1613,13 @@ fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, 
         return Err(());
     }
     if meta.is_file() {
-        let ts = extract_backup_receipt_timestamp(path, &meta)?;
-        return Ok(Some(now_unix.saturating_sub(ts)));
+        return parse_backup_receipt_file(path, &meta, now_unix).map(Some);
     }
     if !meta.is_dir() {
         return Err(());
     }
     let entries = fs::read_dir(path).map_err(|_| ())?;
-    let mut newest: Option<u64> = None;
+    let mut newest: Option<(u64, BackupReceiptSample)> = None;
     for (count, entry_res) in entries.enumerate() {
         if count >= MAX_IMPORT_RECEIPT_FILES {
             break;
@@ -1346,38 +1634,71 @@ fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, 
         if child_meta.file_type().is_symlink() || !child_meta.is_file() {
             continue;
         }
-        if let Ok(ts) = extract_backup_receipt_timestamp(&child, &child_meta) {
-            newest = Some(newest.map_or(ts, |current| current.max(ts)));
+        if let Ok(parsed) = parse_backup_receipt_file(&child, &child_meta, now_unix) {
+            let ts = now_unix.saturating_sub(parsed.latest_age_secs);
+            if newest.as_ref().is_none_or(|(best_ts, _)| ts >= *best_ts) {
+                newest = Some((ts, parsed));
+            }
         }
     }
-    Ok(newest.map(|ts| now_unix.saturating_sub(ts)))
+    Ok(newest.map(|(_, sample)| sample))
 }
 
-fn extract_backup_receipt_timestamp(path: &Path, meta: &fs::Metadata) -> Result<u64, ()> {
+fn parse_backup_receipt_file(
+    path: &Path,
+    meta: &fs::Metadata,
+    now_unix: u64,
+) -> Result<BackupReceiptSample, ()> {
     if let Ok(bytes) =
         crate::bounded_file::read_regular_bytes(path, MAX_RECEIPT_BYTES, "backup receipt")
-        && let Some(ts) = parse_backup_receipt_timestamp(&bytes)
+        && let Ok(parsed) = parse_installation_backup_receipt(&bytes)
     {
-        return Ok(ts);
+        let max_unproven_secs = parsed.max_unproven_days.saturating_mul(86_400).max(1);
+        let drill = classify_repository_restore_drills(
+            &parsed,
+            now_unix,
+            if parsed.max_unproven_days == 0 {
+                DEFAULT_MAX_UNPROVEN_SECS
+            } else {
+                max_unproven_secs
+            },
+        );
+        let failed_routes: Vec<String> = drill
+            .failed_routes
+            .iter()
+            .filter_map(|(route, _)| sanitize_route_label(route))
+            .collect();
+        let unproven_routes: Vec<String> = drill
+            .unproven_routes
+            .iter()
+            .filter_map(|route| sanitize_route_label(route))
+            .collect();
+        return Ok(BackupReceiptSample {
+            latest_age_secs: now_unix.saturating_sub(parsed.created_at_unix),
+            completeness: parsed.completeness,
+            latest_complete_age_secs: parsed
+                .last_complete_created_at_unix
+                .map(|ts| now_unix.saturating_sub(ts)),
+            restore_drill_status: parsed.restore_drill_status,
+            failed_routes,
+            unproven_routes,
+        });
     }
+    // Fallback for damaged/unreadable non-JSON files: report completeness as Unknown
+    // and never treat as complete.
     let modified = meta.modified().map_err(|_| ())?;
     let secs = modified
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ())?
         .as_secs();
-    Ok(secs)
-}
-
-fn parse_backup_receipt_timestamp(bytes: &[u8]) -> Option<u64> {
-    let limits = bounded_json::Limits {
-        input: MAX_RECEIPT_BYTES,
-        ..bounded_json::REQUEST_LIMITS
-    };
-    let value = bounded_json::parse_with(bytes, limits).ok()?;
-    let obj = value.object()?;
-    obj.get("created_at_unix")
-        .or_else(|| obj.get("timestamp_unix"))
-        .and_then(bounded_json::Value::unsigned)
+    Ok(BackupReceiptSample {
+        latest_age_secs: now_unix.saturating_sub(secs),
+        completeness: BackupCompleteness::Unknown,
+        latest_complete_age_secs: None,
+        restore_drill_status: RestoreDrillStatus::Unknown,
+        failed_routes: Vec::new(),
+        unproven_routes: Vec::new(),
+    })
 }
 
 pub(super) fn is_route(target: &str) -> bool {
@@ -1425,7 +1746,7 @@ pub(super) fn serve_metrics_request(
         }
         let loopback_allowed =
             ctx.allow_loopback_unauth && ctx.peer_ip.is_some_and(|ip| ip.is_loopback());
-        if !loopback_allowed {
+        let authorized_routes = if !loopback_allowed {
             let visible = discovery::authenticate_routes(
                 ctx.ingress,
                 ctx.routes,
@@ -1433,7 +1754,8 @@ pub(super) fn serve_metrics_request(
                 raw_head,
                 &mut || !deadline.expired(),
             )?;
-            for (_, profile, principal) in &visible {
+            let mut routes_set = BTreeSet::new();
+            for (route, profile, principal) in &visible {
                 if deadline.expired() {
                     return Err(Status::Timeout);
                 }
@@ -1441,14 +1763,19 @@ pub(super) fn serve_metrics_request(
                     .source_quota
                     .evaluate(principal)
                     .map_err(|_| Status::RateLimited)?;
+                routes_set.insert((*route).to_owned());
             }
-        }
+            Some(routes_set)
+        } else {
+            None
+        };
         let (pack_hits, pack_misses) = aggregate_pack_cache_stats(ctx.ingress, ctx.routes);
         let joint_budget = aggregate_joint_budget_metrics(ctx.ingress, ctx.routes);
         Ok(ctx.metrics.render_prometheus_with_joint_budget(
             pack_hits,
             pack_misses,
             Some(&joint_budget),
+            authorized_routes.as_ref(),
         ))
     })();
 

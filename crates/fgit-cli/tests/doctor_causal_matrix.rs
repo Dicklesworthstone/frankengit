@@ -983,7 +983,8 @@ fn installation_doctor_all_seven_causal_faults_recovery_and_secret_nondisclosure
     assert!(claimed.operator_token.starts_with("fg_pat_"));
 
     let fresh_receipt = format!(
-        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{},\"repositories\":1}}\n",
+        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,\"created_at_unix\":{},\"complete\":true,\"last_complete_created_at_unix\":{},\"omitted\":[],\"repositories\":[]}}\n",
+        BASE_NOW - 60,
         BASE_NOW - 60
     );
     scratch.write_file(
@@ -1111,15 +1112,23 @@ fn installation_doctor_all_seven_causal_faults_recovery_and_secret_nondisclosure
     fs::write(&conf_path, &clean_conf).expect("restore conf");
     assert_all_pass("after-free-space-restore");
 
-    // Fault 7: latest_backup_receipt_age -> stale receipt & future skew fail, restore fresh -> pass.
+    // Fault 7: latest_backup_receipt_age -> stale receipt, legacy v1 completeness-unknown,
+    // incomplete v2, & future skew fail; restore fresh complete v2 -> pass.
     let stale_receipt = format!(
-        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{},\"repositories\":1}}\n",
+        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,\"created_at_unix\":{},\"complete\":true,\"last_complete_created_at_unix\":{},\"omitted\":[],\"repositories\":[]}}\n",
+        BASE_NOW - 200_000,
         BASE_NOW - 200_000
     );
     fs::write(&backup_receipt, stale_receipt.as_bytes()).expect("write stale receipt");
     assert_only_check_fails("latest_backup_receipt_age", &[]);
-    let future_receipt = format!(
+    let legacy_v1_receipt = format!(
         "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{},\"repositories\":1}}\n",
+        BASE_NOW - 60
+    );
+    fs::write(&backup_receipt, legacy_v1_receipt.as_bytes()).expect("write legacy v1 receipt");
+    assert_only_check_fails("latest_backup_receipt_age", &[]);
+    let future_receipt = format!(
+        "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":2,\"created_at_unix\":{},\"complete\":true,\"omitted\":[]}}\n",
         BASE_NOW + 10_000
     );
     fs::write(&backup_receipt, future_receipt.as_bytes()).expect("write future receipt");

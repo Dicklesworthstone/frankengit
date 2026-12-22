@@ -118,12 +118,19 @@ tests:
         alertname: FrankenGitImportFailed
         exp_alerts: []
 
-  # 4. Stale backup (>26h = 93600s) + missing backup vs paired fresh backup (<26h)
+  # 4. Stale/incomplete/unknown backup vs paired fresh complete backup (<26h)
+  # 4a. Fresh incomplete receipt (latest_age=60) with stale newest complete backup (>26h) MUST fire.
   - interval: 1m
     input_series:
       - series: 'frankengit_backup_receipt_present'
         values: '1+0x10'
       - series: 'frankengit_backup_latest_age_seconds'
+        values: '60+60x10'
+      - series: 'frankengit_backup_complete'
+        values: '0+0x10'
+      - series: 'frankengit_backup_complete_present'
+        values: '1+0x10'
+      - series: 'frankengit_backup_latest_complete_age_seconds'
         values: '97200+60x10'
     alert_rule_test:
       - eval_time: 7m
@@ -133,18 +140,104 @@ tests:
               severity: critical
               component: backup
             exp_annotations:
-              summary: "FrankenGit backup receipt is missing or older than 26 hours"
-              description: "Latest backup receipt age exceeded 93600 seconds (26 hours) or no valid backup receipt was observed."
+              summary: "FrankenGit newest complete backup is missing, unknown, or older than 26 hours"
+              description: "No verified complete backup receipt was observed within 93600 seconds (26 hours); incomplete or legacy completeness-unknown receipts do not clear this alert."
 
+  # 4b. Legacy receipt with completeness unknown (complete_present=0) MUST fire even when recent.
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_receipt_present'
+        values: '1+0x10'
+      - series: 'frankengit_backup_latest_age_seconds'
+        values: '300+60x10'
+      - series: 'frankengit_backup_complete'
+        values: '0+0x10'
+      - series: 'frankengit_backup_complete_present'
+        values: '0+0x10'
+      - series: 'frankengit_backup_latest_complete_age_seconds'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FrankenGitBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: backup
+            exp_annotations:
+              summary: "FrankenGit newest complete backup is missing, unknown, or older than 26 hours"
+              description: "No verified complete backup receipt was observed within 93600 seconds (26 hours); incomplete or legacy completeness-unknown receipts do not clear this alert."
+
+  # 4c. Paired healthy fresh complete backup (<26h) MUST NOT fire.
   - interval: 1m
     input_series:
       - series: 'frankengit_backup_receipt_present'
         values: '1+0x10'
       - series: 'frankengit_backup_latest_age_seconds'
         values: '1800+60x10'
+      - series: 'frankengit_backup_complete'
+        values: '1+0x10'
+      - series: 'frankengit_backup_complete_present'
+        values: '1+0x10'
+      - series: 'frankengit_backup_latest_complete_age_seconds'
+        values: '1800+60x10'
     alert_rule_test:
       - eval_time: 7m
         alertname: FrankenGitBackupStale
+        exp_alerts: []
+
+  # 4d. Restore drill failed (damaged archive) vs paired healthy restore drill
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_restore_drill_failed_repositories'
+        values: '1+0x5'
+      - series: 'frankengit_backup_restore_drill_unproven_repositories'
+        values: '0+0x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FrankenGitBackupRestoreDrillFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: backup
+            exp_annotations:
+              summary: "FrankenGit backup restore drill detected a damaged repository archive"
+              description: "One or more repository backup archives failed restore verification in the scheduled restore drill."
+      - eval_time: 2m
+        alertname: FrankenGitBackupRestoreDrillUnproven
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_restore_drill_failed_repositories'
+        values: '0+0x10'
+      - series: 'frankengit_backup_restore_drill_unproven_repositories'
+        values: '1+0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FrankenGitBackupRestoreDrillFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FrankenGitBackupRestoreDrillUnproven
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: backup
+            exp_annotations:
+              summary: "FrankenGit repository backup archive has not been proven restored within threshold"
+              description: "One or more repositories have no verified restore drill within the configured proof window."
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_restore_drill_failed_repositories'
+        values: '0+0x10'
+      - series: 'frankengit_backup_restore_drill_unproven_repositories'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FrankenGitBackupRestoreDrillFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FrankenGitBackupRestoreDrillUnproven
         exp_alerts: []
 
   # 5. Listener down (up==0) vs paired healthy listener (up==1)
