@@ -98,7 +98,8 @@ fge_capture FG-076-MATRIX-005-run \
   cargo test --locked -p fgit-runner --test sparse_workspace process_death_ -- --nocapture || true
 host_exit=$FGE_LAST_EXIT
 host_passed=no
-grep -q '^test result: ok\. 2 passed; 0 failed' "$FGE_LAST_STDOUT_FILE" && host_passed=yes
+# A remote build host sends the test program's output to stderr, a local build to stdout.
+grep -qh '^test result: ok\. 2 passed; 0 failed' "$FGE_LAST_STDOUT_FILE" "$FGE_LAST_STDERR_FILE" && host_passed=yes
 
 fge_phase assert
 fge_assert_exit FG-076-MATRIX-005 0 "$host_exit" \
