@@ -44,7 +44,7 @@ pub const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy
   [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>]
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
-  [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--trusted-origin <origin>] [--entitlement-file <path>] [--serving-cell <32-hex-cell-id>]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
 
 The private table begins with frankengit-http-repositories-v1 and has eight fields:
@@ -167,6 +167,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--trusted-origin"
                     | "--trusted-proxy-profile"
                     | "--entitlement-file"
+                    | "--serving-cell"
                     | "--metrics-address"
                     | "--import-receipts-dir"
                     | "--backup-receipt-file"
@@ -447,6 +448,9 @@ fn configuration(
         config = config.with_support_entitlement_file(
             crate::guarded_git_server::validate_entitlement_file_path(path)?,
         );
+    }
+    if let Some(serving_cell) = crate::guarded_git_server::parse_http_serving_cell(flags)? {
+        config = config.with_serving_cell(serving_cell);
     }
     if let Some(metrics_cfg) = crate::guarded_git_server::parse_http_metrics_config(flags)? {
         config = config.with_http_metrics(metrics_cfg);

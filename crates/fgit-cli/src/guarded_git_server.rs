@@ -398,6 +398,27 @@ pub fn parse_http_trusted_proxy_profile(
     Ok(Some(profile))
 }
 
+/// Parses optional `--serving-cell <32-lowercase-hex>` shared by single-repository
+/// and catalog `fg serve-http` modes (`frankengit-api-errors-say-hosted-cktaw`).
+///
+/// The cell identity is a deployment claim (`Hint<CellId>`) that labels answers
+/// as `DeploymentProfile::Hosted`; it grants no authority or privileges.
+pub fn parse_http_serving_cell(
+    flags: &BTreeMap<&str, &str>,
+) -> Result<Option<fgit_types::ServingCell>, String> {
+    let Some(raw) = flags.get("--serving-cell") else {
+        return Ok(None);
+    };
+    let cell_id = fgit_types::CellId::from_hex(raw)
+        .map_err(|_| "--serving-cell requires 32 lowercase hexadecimal characters".to_owned())?;
+    if cell_id.as_bytes().iter().all(|byte| *byte == 0) {
+        return Err("--serving-cell must not be all zeroes".into());
+    }
+    Ok(Some(fgit_types::ServingCell::identified(
+        fgit_types::Hint::new(cell_id, fgit_types::HintSource::LocalProjection),
+    )))
+}
+
 /// Apply [`SESSION_AND_ENVELOPE_FLAGS`] to a node configuration.
 pub fn apply_session_and_envelope_flags(
     mut configuration: NodeConfig,

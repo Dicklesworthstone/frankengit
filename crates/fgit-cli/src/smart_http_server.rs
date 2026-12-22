@@ -56,7 +56,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--combiner-window-mode static|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
-  [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--trusted-origin <origin>] [--entitlement-file <path>] [--serving-cell <32-hex-cell-id>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]
     [--plane-credential-key-file <private-file>]]
@@ -680,6 +680,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--capacity-account"
                     | "--max-asset-bytes"
                     | "--entitlement-file"
+                    | "--serving-cell"
                     | "--metrics-address"
                     | "--import-receipts-dir"
                     | "--backup-receipt-file"
@@ -1266,6 +1267,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         config = config.with_support_entitlement_file(
             crate::guarded_git_server::validate_entitlement_file_path(path)?,
         );
+    }
+    if let Some(serving_cell) = crate::guarded_git_server::parse_http_serving_cell(&flags)? {
+        config = config.with_serving_cell(serving_cell);
     }
     if let Some(metrics_cfg) = crate::guarded_git_server::parse_http_metrics_config(&flags)? {
         config = config.with_http_metrics(metrics_cfg);
@@ -2765,6 +2769,29 @@ mod tests {
         let mut public_ip = arguments();
         public_ip.extend(["--metrics-address".into(), "10.0.0.5:9100".into()]);
         assert!(parse(&public_ip).is_err());
+    }
+
+    #[test]
+    fn serving_cell_option_switches_deployment_profile_and_rejects_invalid_hex() {
+        use fgit_node::degradation_runtime::DeploymentProfile;
+
+        assert_eq!(
+            parse(&arguments()).unwrap().config.deployment_profile(),
+            DeploymentProfile::Embedded
+        );
+
+        let mut hosted = arguments();
+        hosted.extend(["--serving-cell".into(), "11".repeat(16)]);
+        assert_eq!(
+            parse(&hosted).unwrap().config.deployment_profile(),
+            DeploymentProfile::Hosted
+        );
+
+        for bad in ["00".repeat(16), "11".repeat(15), "GG".repeat(16)] {
+            let mut invalid = arguments();
+            invalid.extend(["--serving-cell".into(), bad]);
+            assert!(parse(&invalid).is_err());
+        }
     }
     #[test]
     fn duplicate_flags_cannot_change_the_security_profile() {

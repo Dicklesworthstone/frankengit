@@ -2375,6 +2375,7 @@ fn serve_connection_with_ingress(
     let mut queue_api = false;
     let mut source_api = false;
     let mut api_error = None;
+    let mut error_context: Option<issues::HttpErrorContext> = None;
     let mut recovery = false;
     let mut recovery_error = None;
     let mut upload_unavailable = None;
@@ -2566,6 +2567,7 @@ fn serve_connection_with_ingress(
             Some(routes) => routes.select(envelope.target).ok_or(Status::Unauthorized)?,
             None => ingress,
         };
+        error_context = Some(issues::HttpErrorContext::from_profile(base_profile));
         let profile = base_profile;
         // The catalog's header parser admits the largest configured body
         // envelope only for routing. The selected repository's own tighter
@@ -3403,21 +3405,56 @@ fn serve_connection_with_ingress(
                 let error = api_error
                     .unwrap_or_else(|| issues::ApiError::from_status(status, native_mutation));
                 if default_branch_api {
-                    let _ = error.send_named(&mut writer, version, "default_branch_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "default_branch_error",
+                        error_context,
+                    );
                 } else if protection_api {
-                    let _ = error.send_named(&mut writer, version, "protection_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "protection_error",
+                        error_context,
+                    );
                 } else if queue_api {
-                    let _ = error.send_named(&mut writer, version, "merge_queue_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "merge_queue_error",
+                        error_context,
+                    );
                 } else if source_api {
-                    let _ = error.send_named(&mut writer, version, "source_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "source_error",
+                        error_context,
+                    );
                 } else if pull_api {
-                    let _ = error.send_named(&mut writer, version, "pull_request_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "pull_request_error",
+                        error_context,
+                    );
                 } else if milestone_api {
-                    let _ = error.send_named(&mut writer, version, "milestone_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "milestone_error",
+                        error_context,
+                    );
                 } else if discussion_api {
-                    let _ = error.send_named(&mut writer, version, "discussion_error");
+                    let _ = error.send_named_for_context(
+                        &mut writer,
+                        version,
+                        "discussion_error",
+                        error_context,
+                    );
                 } else {
-                    let _ = error.send(&mut writer, version);
+                    let _ = error.send_for_context(&mut writer, version, error_context);
                 }
             } else {
                 let _ = write_error_with_notice(

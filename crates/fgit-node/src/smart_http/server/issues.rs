@@ -200,7 +200,35 @@ pub struct ApiError {
     pub(super) detail: Option<String>,
 }
 
-pub(in super::super) fn evaluate_hosted_degradation_receipt(
+/// Answering node context used to evaluate HTTP degradation receipts.
+///
+/// When `None`, no answering node is known (for example pre-route refusals or
+/// unit helpers outside a listener), so degradation metadata is omitted rather
+/// than inventing a deployment profile (`frankengit-api-errors-say-hosted-cktaw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct HttpErrorContext {
+    pub(in super::super) deployment_profile: crate::degradation_runtime::DeploymentProfile,
+    pub(in super::super) allow_writes: bool,
+}
+
+impl HttpErrorContext {
+    pub(in super::super) const fn from_profile(profile: &Profile) -> Self {
+        Self {
+            deployment_profile: profile.config.deployment_profile(),
+            allow_writes: profile.allow_receive()
+                || profile.allow_issues()
+                || profile.allow_pulls()
+                || profile.config.http_discussions_enabled()
+                || profile.config.http_protection_admin_enabled()
+                || profile.config.http_default_branch_admin_enabled()
+                || profile.config.http_queue_management_enabled()
+                || profile.config.http_queue_landings_enabled(),
+        }
+    }
+}
+
+pub(in super::super) fn evaluate_http_degradation_receipt(
+    context: HttpErrorContext,
     failure_class: crate::degradation_runtime::FailureClass,
     refused: bool,
 ) -> crate::degradation_runtime::DegradationDecisionReceipt {
@@ -212,13 +240,34 @@ pub(in super::super) fn evaluate_hosted_degradation_receipt(
     } else {
         crate::degradation_runtime::ServiceAction::Allowed(failure_class.required_allowed_mode())
     };
-    match policy.evaluate_decision(
-        failure_class,
-        crate::degradation_runtime::DeploymentProfile::Hosted,
-        action,
-    ) {
-        Ok(receipt) | Err(receipt) => receipt,
-    }
+    let mut receipt =
+        match policy.evaluate_decision(failure_class, context.deployment_profile, action) {
+            Ok(receipt) | Err(receipt) => receipt,
+        };
+    // List only operations that this HTTP listener can actually perform in
+    // this degraded state (`frankengit-api-errors-say-hosted-cktaw`).
+    receipt.allowed_operations = match failure_class {
+        // Every HTTP endpoint opens and authenticates canonical authority;
+        // neither verified snapshot reads nor bounded stale reads are offered
+        // over HTTP while authority is unavailable.
+        crate::degradation_runtime::FailureClass::AuthorityUnavailable => &[],
+        crate::degradation_runtime::FailureClass::CasLoss => {
+            &["same_seal_revalidation", "deterministic_retry"]
+        }
+        crate::degradation_runtime::FailureClass::ProjectionGenerationLost => {
+            if context.allow_writes {
+                &[
+                    "canonical_authority_read",
+                    "canonical_authority_write",
+                    "derived_index_rebuild",
+                ]
+            } else {
+                &["canonical_authority_read", "derived_index_rebuild"]
+            }
+        }
+        _ => receipt.allowed_operations,
+    };
+    receipt
 }
 
 impl ApiError {
@@ -314,18 +363,38 @@ impl ApiError {
             detail: None,
         }
     }
+    #[cfg(test)]
     pub(super) fn send(self, writer: &mut impl Write, version: HttpVersion) -> io::Result<()> {
-        self.send_named(writer, version, "issue_error")
+        self.send_named_for_context(writer, version, "issue_error", None)
     }
+    pub(super) fn send_for_context(
+        self,
+        writer: &mut impl Write,
+        version: HttpVersion,
+        context: Option<HttpErrorContext>,
+    ) -> io::Result<()> {
+        self.send_named_for_context(writer, version, "issue_error", context)
+    }
+    #[cfg(test)]
     pub(super) fn send_named(
         self,
         writer: &mut impl Write,
         version: HttpVersion,
         family: &'static str,
     ) -> io::Result<()> {
-        let evaluated = self
-            .degradation
-            .map(|(class, refused)| evaluate_hosted_degradation_receipt(class, refused));
+        self.send_named_for_context(writer, version, family, None)
+    }
+    pub(super) fn send_named_for_context(
+        self,
+        writer: &mut impl Write,
+        version: HttpVersion,
+        family: &'static str,
+        context: Option<HttpErrorContext>,
+    ) -> io::Result<()> {
+        let evaluated = context.and_then(|ctx| {
+            self.degradation
+                .map(|(class, refused)| evaluate_http_degradation_receipt(ctx, class, refused))
+        });
         let format_detail = if let Some(detail) = &self.detail {
             format!(",\"detail\":{}", output::quote(detail))
         } else if matches!(self.status, Status::UnauthorizedMalformedToken) {
@@ -915,5 +984,180 @@ mod tests {
         assert!(head.contains(&format!("Content-Length: {}", body.len())));
         assert!(body.contains("\"outcome_unknown\":true"));
         assert!(!body.contains("\"outcome\":\"refused\""));
+        assert!(!head.contains("X-FrankenGit-Degradation-Mode"));
+        assert_eq!(
+            body,
+            "{\"type\":\"issue_error\",\"schema_version\":1,\"code\":\"outcome_unknown\",\"outcome_unknown\":true}"
+        );
+    }
+
+    #[test]
+    fn degradation_fields_follow_answering_node_profile_and_omit_when_no_node_is_known() {
+        use crate::degradation_runtime::{DeploymentProfile, FailureClass};
+
+        // Without an answering node, degradation fields and header are omitted.
+        let mut unknown_node = Vec::new();
+        ApiError::unavailable()
+            .send_named_for_context(&mut unknown_node, HttpVersion::Http11, "issue_error", None)
+            .unwrap();
+        let unknown_text = String::from_utf8(unknown_node).unwrap();
+        let (unknown_head, unknown_body) = unknown_text.split_once("\r\n\r\n").unwrap();
+        assert!(unknown_head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(!unknown_head.contains("X-FrankenGit-Degradation-Mode:"));
+        assert_eq!(
+            unknown_body,
+            "{\"type\":\"issue_error\",\"schema_version\":1,\"code\":\"repository_unavailable\",\"outcome_unknown\":false}"
+        );
+
+        // Embedded vs Hosted MUST produce distinct deployment_profile labels
+        // (fails immediately if the error path hardcodes a constant profile).
+        let embedded_ctx = HttpErrorContext {
+            deployment_profile: DeploymentProfile::Embedded,
+            allow_writes: false,
+        };
+        let hosted_ctx = HttpErrorContext {
+            deployment_profile: DeploymentProfile::Hosted,
+            allow_writes: false,
+        };
+
+        let render = |error: ApiError, family: &'static str, ctx: HttpErrorContext| {
+            let mut out = Vec::new();
+            error
+                .send_named_for_context(&mut out, HttpVersion::Http11, family, Some(ctx))
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let emb_raw = render(ApiError::unavailable(), "issue_error", embedded_ctx);
+        let host_raw = render(ApiError::unavailable(), "issue_error", hosted_ctx);
+        let (emb_head, emb_body) = emb_raw.split_once("\r\n\r\n").unwrap();
+        let (host_head, host_body) = host_raw.split_once("\r\n\r\n").unwrap();
+        assert_ne!(
+            emb_body, host_body,
+            "embedded and hosted profiles must not share a constant label"
+        );
+        assert!(emb_head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(host_head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert_eq!(
+            emb_body,
+            concat!(
+                "{\"type\":\"issue_error\",\"schema_version\":1,\"code\":\"repository_unavailable\",",
+                "\"outcome_unknown\":false,\"failure_class\":\"authority_unavailable\",",
+                "\"deployment_profile\":\"embedded\",",
+                "\"degradation_mode\":\"verified_snapshot_or_bounded_stale_reads\",",
+                "\"allowed_operations\":[],\"refused_operation\":null,",
+                "\"forbidden_behavior\":\"canonical_mutation\",\"admitted\":true}"
+            )
+        );
+        assert_eq!(
+            host_body,
+            concat!(
+                "{\"type\":\"issue_error\",\"schema_version\":1,\"code\":\"repository_unavailable\",",
+                "\"outcome_unknown\":false,\"failure_class\":\"authority_unavailable\",",
+                "\"deployment_profile\":\"hosted\",",
+                "\"degradation_mode\":\"verified_snapshot_or_bounded_stale_reads\",",
+                "\"allowed_operations\":[],\"refused_operation\":null,",
+                "\"forbidden_behavior\":\"canonical_mutation\",\"admitted\":true}"
+            )
+        );
+
+        // ProjectionGenerationLost omits canonical_authority_write on read-only
+        // listeners and includes it when writes are enabled.
+        let proj_ro = render(
+            ApiError::new(Status::Conflict, "source_index_uninitialized")
+                .with_degradation(FailureClass::ProjectionGenerationLost, true),
+            "source_error",
+            embedded_ctx,
+        );
+        let proj_rw = render(
+            ApiError::new(Status::Conflict, "source_index_uninitialized")
+                .with_degradation(FailureClass::ProjectionGenerationLost, true),
+            "source_error",
+            HttpErrorContext {
+                deployment_profile: DeploymentProfile::Embedded,
+                allow_writes: true,
+            },
+        );
+        assert!(
+            proj_ro.contains(
+                "\"allowed_operations\":[\"canonical_authority_read\",\"derived_index_rebuild\"]"
+            ),
+            "read-only listener must not advertise canonical_authority_write: {proj_ro}"
+        );
+        assert!(
+            proj_rw.contains(
+                "\"allowed_operations\":[\"canonical_authority_read\",\"canonical_authority_write\",\"derived_index_rebuild\"]"
+            ),
+            "write-enabled listener should advertise canonical_authority_write: {proj_rw}"
+        );
+
+        // CasLoss lists only operations supported over HTTP in that state.
+        let cas = render(ApiError::snapshot_moved(), "issue_error", embedded_ctx);
+        assert!(
+            cas.contains("\"deployment_profile\":\"embedded\"")
+                && cas.contains(
+                    "\"allowed_operations\":[\"same_seal_revalidation\",\"deterministic_retry\"]"
+                ),
+            "{cas}"
+        );
+
+        // Existing non-degradation errors preserve status, code, and outcome_unknown unchanged.
+        for (error, expected_status, expected_code) in [
+            (
+                ApiError::bad("invalid_query"),
+                "400 Bad Request",
+                "invalid_query",
+            ),
+            (
+                ApiError::from_status(Status::Unauthorized, false),
+                "401 Unauthorized",
+                "unauthorized",
+            ),
+            (
+                ApiError::from_status(Status::Forbidden, false),
+                "403 Forbidden",
+                "forbidden",
+            ),
+            (ApiError::not_found(), "404 Not Found", "not_found"),
+            (
+                ApiError::method(),
+                "405 Method Not Allowed",
+                "method_not_allowed",
+            ),
+            (
+                ApiError::from_status(Status::Timeout, false),
+                "408 Request Timeout",
+                "request_timeout",
+            ),
+            (
+                ApiError::too_large(),
+                "413 Content Too Large",
+                "resource_limit",
+            ),
+            (
+                ApiError::media(),
+                "415 Unsupported Media Type",
+                "unsupported_media_type",
+            ),
+            (
+                ApiError::from_status(Status::RateLimited, false),
+                "429 Too Many Requests",
+                "rate_limited",
+            ),
+        ] {
+            let raw = render(error, "issue_error", embedded_ctx);
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with(&format!("HTTP/1.1 {expected_status}\r\n")),
+                "{head}"
+            );
+            assert!(!head.contains("X-FrankenGit-Degradation-Mode:"), "{head}");
+            assert_eq!(
+                body,
+                format!(
+                    "{{\"type\":\"issue_error\",\"schema_version\":1,\"code\":\"{expected_code}\",\"outcome_unknown\":false}}"
+                )
+            );
+        }
     }
 }

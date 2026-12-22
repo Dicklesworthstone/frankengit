@@ -10436,6 +10436,17 @@ impl NodeConfig {
         self
     }
 
+    /// Active deployment profile implied by this node configuration (`Hosted`
+    /// when configured with an explicit serving cell identity, `Embedded`
+    /// otherwise).
+    #[must_use]
+    pub const fn deployment_profile(&self) -> crate::degradation_runtime::DeploymentProfile {
+        match self.serving_cell {
+            ServingCell::Identified(_) => crate::degradation_runtime::DeploymentProfile::Hosted,
+            ServingCell::Unidentified => crate::degradation_runtime::DeploymentProfile::Embedded,
+        }
+    }
+
     /// Accepts browser state changes from `origin` as well as from the HTTP
     /// listener's own origins: the public origin of an authenticated external
     /// TLS terminator in front of the loopback listener. Every other origin a

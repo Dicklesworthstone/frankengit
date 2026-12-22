@@ -1613,14 +1613,38 @@ fn b6_live_runtime_degradation_policy_wiring_and_planted_bypass_mutation_control
         }
     }
 
-    // 3. Hosted Smart HTTP refusal surface emits structured degradation_mode + header.
-    {
+    // 3. Smart HTTP refusal surface emits the answering node's real deployment
+    //    profile (`embedded` vs `hosted`) and narrows `allowed_operations` to
+    //    operations the listener actually offers (`frankengit-api-errors-say-hosted-cktaw`).
+    for (profile, cell_idx, allow_issues, expected_profile, expected_ops) in [
+        (
+            DeploymentProfile::Hosted,
+            9_u8,
+            true,
+            "hosted",
+            "\"allowed_operations\":[\"canonical_authority_read\",\"canonical_authority_write\",\"derived_index_rebuild\"]",
+        ),
+        (
+            DeploymentProfile::Hosted,
+            10_u8,
+            false,
+            "hosted",
+            "\"allowed_operations\":[\"canonical_authority_read\",\"derived_index_rebuild\"]",
+        ),
+        (
+            DeploymentProfile::Embedded,
+            11_u8,
+            false,
+            "embedded",
+            "\"allowed_operations\":[\"canonical_authority_read\",\"derived_index_rebuild\"]",
+        ),
+    ] {
         let scratch = Scratch::new();
-        let cfg = make_profile_config(&scratch, DeploymentProfile::Hosted, 9);
+        let cfg = make_profile_config(&scratch, profile, cell_idx);
         let (node, _base) = fixture_with_config(&scratch, GitHashAlgorithm::Sha1, cfg);
         let creds_path = scratch.0.join("creds.txt");
         let _ = support::credentials(&node, &creds_path);
-        let server = support::Server::start(node, &creds_path, 1, true, false);
+        let server = support::Server::start(node, &creds_path, 1, true, allow_issues);
         let form = b"object_format=sha1&ref=refs/heads/main&term_hex=4e4545444c45";
         let headers = format!(
             "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -1645,32 +1669,89 @@ fn b6_live_runtime_degradation_policy_wiring_and_planted_bypass_mutation_control
             reply.raw.contains(
                 "X-FrankenGit-Degradation-Mode: rebuild_from_canonical_with_degraded_freshness\r\n"
             ),
-            "hosted HTTP response must include X-FrankenGit-Degradation-Mode header:\n{}",
+            "HTTP response must include X-FrankenGit-Degradation-Mode header:\n{}",
             reply.raw
         );
         assert!(
             reply.body.contains(
                 "\"degradation_mode\":\"rebuild_from_canonical_with_degraded_freshness\""
             ),
-            "hosted HTTP JSON must emit degradation_mode:\n{}",
+            "HTTP JSON must emit degradation_mode:\n{}",
             reply.body
         );
         assert!(
-            reply.body.contains("\"deployment_profile\":\"hosted\""),
-            "hosted HTTP JSON must emit deployment_profile=hosted:\n{}",
+            reply
+                .body
+                .contains(&format!("\"deployment_profile\":\"{expected_profile}\"")),
+            "HTTP JSON must emit deployment_profile={expected_profile}:\n{}",
             reply.body
         );
         assert!(
-            reply.body.contains("\"allowed_operations\":[\"canonical_authority_read\",\"canonical_authority_write\",\"derived_index_rebuild\"]"),
-            "hosted HTTP JSON must emit allowed_operations:\n{}",
+            reply.body.contains(expected_ops),
+            "HTTP JSON must emit exact allowed_operations {expected_ops}:\n{}",
             reply.body
         );
         assert!(
             reply
                 .body
                 .contains("\"refused_operation\":\"claim_fresh_generation_or_promote_projection\""),
-            "hosted HTTP JSON must emit refused_operation:\n{}",
+            "HTTP JSON must emit refused_operation:\n{}",
             reply.body
+        );
+    }
+
+    // 4. Smart HTTP `repository_unavailable` (AuthorityUnavailable) reports the
+    //    answering node's deployment profile and `allowed_operations: []`.
+    for (profile, cell_idx, expected_profile) in [
+        (DeploymentProfile::Embedded, 12_u8, "embedded"),
+        (DeploymentProfile::Hosted, 13_u8, "hosted"),
+    ] {
+        let scratch = Scratch::new();
+        let cfg = make_profile_config(&scratch, profile, cell_idx);
+        let (node, _base) = fixture_with_config(&scratch, GitHashAlgorithm::Sha1, cfg);
+        let creds_path = scratch.0.join("creds.txt");
+        let _ = support::credentials(&node, &creds_path);
+        let server = support::Server::start(node, &creds_path, 1, true, true);
+        // Remove the authority DB after startup so lazy lane open hits
+        // AuthorityUnavailable (`503 repository_unavailable`).
+        for suffix in [
+            "authority.fsqlite",
+            "authority.fsqlite-wal",
+            "authority.fsqlite-shm",
+        ] {
+            let path = scratch.0.join("node").join(suffix);
+            if path.exists() {
+                fs::remove_file(&path).expect("remove authority file");
+            }
+        }
+        let req = format!(
+            "GET {}/api/v1/issues HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            server.client.route,
+            "b".repeat(64)
+        );
+        let reply = support::exchange(&server.client, req.as_bytes(), false);
+        let receipt = server.finish();
+        assert_eq!(receipt.accepted_sessions(), 1);
+        assert_eq!(
+            reply.status, 503,
+            "expected 503 repository_unavailable, got:\n{}",
+            reply.raw
+        );
+        assert_eq!(
+            reply.body,
+            format!(
+                concat!(
+                    "{{\"type\":\"issue_error\",\"schema_version\":1,",
+                    "\"code\":\"repository_unavailable\",\"outcome_unknown\":false,",
+                    "\"failure_class\":\"authority_unavailable\",",
+                    "\"deployment_profile\":\"{expected_profile}\",",
+                    "\"degradation_mode\":\"verified_snapshot_or_bounded_stale_reads\",",
+                    "\"allowed_operations\":[],\"refused_operation\":null,",
+                    "\"forbidden_behavior\":\"canonical_mutation\",\"admitted\":true}}"
+                ),
+                expected_profile = expected_profile
+            ),
+            "full repository_unavailable body must match exact profile and empty allowed_operations"
         );
     }
 }
