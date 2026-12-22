@@ -20,7 +20,7 @@ It speaks ordinary Git over HTTP and SSH. The server is written in Rust without 
 
 ## Try it in five minutes
 
-You need Linux on x86-64, stock Git and [rustup](https://rustup.rs). No root, no database server. There is no download yet, so build the program first. The repository names its exact compiler, and `rustup` fetches it. The lock file lists 285 packages, so give the first build time. After that, the trial itself takes less than a minute of machine time.
+You need Linux on x86-64, stock Git and [rustup](https://rustup.rs). No root, no database server. There is no download yet, so build the program first. The repository names its exact compiler, and `rustup` fetches it. The lock file lists 285 packages, so give the first build time. After that, the trial itself takes less than a minute of machine time. Its commands also use `cat`, `cut`, `grep`, `head`, `sleep` and `touch`.
 
 ```bash
 git clone https://github.com/Dicklesworthstone/frankengit

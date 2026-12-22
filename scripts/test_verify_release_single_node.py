@@ -1628,7 +1628,7 @@ fge_phase teardown
         manifest = parse_manifest(e2e / "manifests/single-node.tsv")
         required = [r for r in manifest if r.classification == "required"]
         optional = [r for r in manifest if r.classification == "optional"]
-        self.assertEqual(len(required), 82)
+        self.assertEqual(len(required), 83)
         self.assertEqual(len({r.owning_bead for r in required}), 45)
 
         proc = subprocess.run(
