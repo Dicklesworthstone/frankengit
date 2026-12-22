@@ -373,7 +373,7 @@ A useful v1 MUST include:
 
 - packages and container registry;
 - advanced semantic and graph search;
-- merge queue and stacked changes;
+- stacked changes (the merge queue is part of 1.0; see §4.2.1);
 - organization-wide provenance and dependency analysis;
 - offline/local-first issue/review replication;
 - federation and mirrors;
@@ -384,23 +384,23 @@ A useful v1 MUST include:
 - enterprise identity and compliance;
 - migration at very large scale.
 
-### 4.2.1 Unresolved 1.0 scope contradiction
+### 4.2.1 Merge queue and packages in 1.0
 
-Sections 4.2 and 49 are not yet reconciled: §4.2 places merge queue and
-packages in subsequent scope, while §49.10 includes them in the 1.0 completion
-criteria. The Git compatibility matrix separately marks merge queue
-`required-v1` and package registry `planned`. The owner must choose between:
+Sections 4.2 and 49.10 used to disagree about both. Ruling of 2026-12-21, made
+under the owner's delegation and recorded on
+`frankengit-audit-contract-reconcile-fjsz`; the owner may reverse it:
 
-- retaining both in 1.0 and treating “subsequent” as implementation order
-  after the core, with the compatibility matrix updated accordingly; or
-- deferring one or both beyond 1.0 and explicitly amending the affected
-  completion criteria and compatibility rows.
+- **The merge queue is part of 1.0.** It is implemented, FG-083 owns its last
+  evidence, and the Git compatibility matrix already marks it `required-v1`.
+  Stacked changes remain subsequent scope.
+- **Package and container registry protocols are not part of 1.0.** No npm,
+  Cargo, OCI or other registry protocol exists in the code. They remain
+  subsequent scope under FG-100, and the matrix keeps them `planned`.
+- In §49.10, "packages" means the immutable, content-addressed release assets
+  and workflow artifacts that exist today.
 
-`frankengit-audit-contract-reconcile-fjsz` tracks this decision; FG-083
-(protection/merge queue) and FG-100 (package phases) are affected. Until the
-owner resolves it, do not remove their work, declare 1.0 scope complete, or
-change their acceptance on the strength of either conflicting paragraph.
-The alternatives here grant no scope reduction or gate exemption.
+This ruling chooses scope. It is not evidence that either feature is finished,
+and it changes no acceptance line of FG-083 or FG-100.
 
 ### 4.3 Non-goals
 
@@ -3881,7 +3881,7 @@ FrankenGit reaches **1.0** only when:
 7. ATP-Git acceleration is optional, bounded, replayable, and semantically identical to standard transfer;
 8. GC/retention/legal-hold/deletion have formal/property/fault/restore evidence;
 9. at least one registered RaptorQ durability class and repair-through-authority path passes loss/malicious-symbol/drill evidence;
-10. issues/PRs/reviews/protection/merge queue/CI/artifacts/packages satisfy declared product scope without ref/forge split;
+10. issues/PRs/reviews/protection/merge queue/CI/artifacts/packages (release assets, not registry protocols; see §4.2.1) satisfy declared product scope without ref/forge split;
 11. agent identity/capabilities/context/workspace/effects/evidence/verifier/cancellation work end to end;
 12. search/graph generations are position-bound, anti-rollback, authorization-safe, and decision-witnessed;
 13. security threat-model release gates and an independent assessment close production-v1 risks;

@@ -790,7 +790,7 @@ contract update is not a new execution of that differential lane.
 | Branch protection | required-v1 | Pinned policy input, bypass evidence, target-movement and merge-race handling |
 | Merge queue | required-v1 | Synthetic refs, batch identity, stale-result invalidation, one publication decision |
 | Releases and assets | required-v1 | Immutable assets, mutable metadata events, local signed root-last release manifest |
-| Package registry | planned | OCI first; provenance, quotas, retention, malware-review hooks |
+| Package registry | planned | Not part of 1.0 (plan §4.2.1, ruling of 2026-12-21). OCI first; provenance, quotas, retention, malware-review hooks |
 | Pages / arbitrary site hosting | explicitly-out-of-scope-v1 | Separate product and security boundary |
 | Codespaces-like hosted IDE | explicitly-out-of-scope-v1 | TreeFS workspaces are narrower and capability-scoped |
 | Federation | experimental-later | No V1 canonical multi-master claim |
