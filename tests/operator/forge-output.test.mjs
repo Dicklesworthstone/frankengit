@@ -9,6 +9,9 @@ import { mkdtemp, writeFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { listenForFetch } from '../fetch-peer.mjs';
+import { fixture as contextFixture, TOKEN } from './source_context_continue_fixtures.mjs';
+import { createSession, inspectSession } from '../../scripts/operator/source_context_session.mjs';
+import { inspectBundle } from '../../scripts/operator/source_context_export.mjs';
 
 const tenant = '11'.repeat(16), repository = '22'.repeat(16), principal = '33'.repeat(16);
 const token = 'ab'.repeat(32), head = 'alg:2:' + '12'.repeat(32), count = 1000;
@@ -51,26 +54,27 @@ async function fixture(t, cli) {
   return { root, args, pages: () => pages };
 }
 
-function launch(t, cli, args, drained, { fillError = false, drainError = true } = {}) {
+function launch(t, cli, args, drained, { fillError = false, fillOutput = false, drainError = true } = {}) {
   // Declared host-IO control: fill the actual inherited descriptor until EAGAIN.
   // It creates no response, native outcome or replacement command behavior.
-  const loader = `import {writeSync} from 'node:fs'; void process.stderr;
+  const prefill = fillError || fillOutput;
+  const loader = `import {writeSync} from 'node:fs'; const fd=process.${fillOutput ? 'stdout' : 'stderr'}.fd;
     let blocked=false; const bytes=Buffer.alloc(4096,32);
-    const fill=()=>{blocked=false;for(let i=0;i<2048;i++){try{writeSync(2,bytes);}catch(e){
+    const fill=()=>{blocked=false;for(let i=0;i<2048;i++){try{writeSync(fd,bytes);}catch(e){
       if(!['EAGAIN','EWOULDBLOCK'].includes(e.code))throw e;blocked=true;break;}}};
     fill(); await new Promise(resolve=>setTimeout(resolve,20)); fill();
     writeSync(3,blocked?'B':'N');`;
-  const prefix = fillError ? ['--import', 'data:text/javascript,' + encodeURIComponent(loader)] : [];
+  const prefix = prefill ? ['--import', 'data:text/javascript,' + encodeURIComponent(loader)] : [];
   const child = spawn(process.execPath, [...prefix, resolve(`scripts/${cli}.mjs`), ...args],
-    { stdio: ['ignore', 'pipe', 'pipe', ...(fillError ? ['pipe'] : [])] });
+    { stdio: ['ignore', 'pipe', 'pipe', ...(prefill ? ['pipe'] : [])] });
   const output = [], errors = [], control = [];
   if (drained) child.stdout.on('data', value => output.push(value));
   if (drainError) child.stderr.on('data', value => errors.push(value));
-  if (fillError) child.stdio[3].on('data', value => control.push(value));
+  if (prefill) child.stdio[3].on('data', value => control.push(value));
   const exited = once(child, 'exit').then(([code, signal]) => ({ code, signal }));
   const outputStarted = drained ? Promise.resolve() : once(child.stdout, 'readable');
   const closed = once(child, 'close'), errorsClosed = once(child.stderr, 'close');
-  const controlClosed = fillError ? once(child.stdio[3], 'close') : Promise.resolve();
+  const controlClosed = prefill ? once(child.stdio[3], 'close') : Promise.resolve();
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited; }
     child.stdout.destroy(); child.stderr.destroy(); child.stdio[3]?.destroy();
@@ -91,7 +95,10 @@ async function bounded(promise, milliseconds, message) {
 const boundedExit = (run, milliseconds = 4000) => bounded(run.exited, milliseconds, 'CLI did not reap with blocked stdout');
 
 test('operator diagnostics exit after the ten-second write deadline', { concurrency: 4 }, async t => {
-  const commands = ['bootstrap_native_branches', 'archive_native_issues', 'fg_source_context', 'collect_github_pulls'];
+  const commands = ['bootstrap_native_branches', 'archive_native_issues', 'fg_source_context', 'collect_github_pulls',
+    'fg_context_session', 'fg_context_proof', 'fg_source_archive', 'fg_source_assembly',
+    'fg_source_changes', 'fg_source_edit', 'fg_source_package', 'fg_source_patch',
+    'fg_source_refactor', 'fg_source_replay', 'fg_source_workspace', 'fg_source_workspace_scan'];
   await Promise.all(commands.map(cli =>
     t.test(cli, { timeout: 20000 }, async t => {
       const args = ['--unknown-option'];
@@ -109,6 +116,37 @@ test('operator diagnostics exit after the ten-second write deadline', { concurre
       assert.equal(blocked.output().length, 0);
     })));
 });
+
+test('blocked session stdout leaves one settled step and a usable recovery pin on stderr',
+  { timeout: 20000 }, async t => {
+    const f = await contextFixture(t);
+    const session = join(f.root, 'session'), followup = join(f.root, 'followup.json'), tokenFile = join(f.root, 'token');
+    const start = await createSession(session, f.bundle, f.receipt.manifest_sha256, {
+      queries: 1, work: 16777216, payload_bytes: 33554432, source_bytes: 67108864, excerpt_bytes: 1048576,
+    });
+    await writeFile(followup, '{"terms":["recover"]}', { mode: 0o600 });
+    await writeFile(tokenFile, TOKEN, { mode: 0o600 });
+    const run = launch(t, 'fg_context_session', ['step', '--session', session, '--session-sha256', start.session_sha256,
+      '--tip-sha256', start.tip_sha256, '--followup-file', followup, '--token-file', tokenFile], false, { fillOutput: true });
+    assert.deepEqual(await boundedExit(run, 15000), { code: 4, signal: null });
+    await Promise.all([run.controlClosed, run.errorsClosed]);
+    assert.equal(run.control(), 'B');
+    assert.equal(run.errors().includes(TOKEN), false);
+    const error = JSON.parse(run.errors());
+    assert.equal(error.acquisition_retried, false);
+    const result = error.retained_result;
+    assert.notEqual(result.tip_sha256, start.tip_sha256);
+    const state = await inspectSession(session, start.session_sha256, result.tip_sha256);
+    assert.equal(state.tip_sha256, result.tip_sha256);
+    assert.equal(state.pending, null);
+    assert.equal(state.reserved.queries, 1);
+    assert.equal(state.history.length, 1);
+    assert.equal(state.history[0].state, 'captured');
+    const saved = await inspectBundle(state.latest_bundle, state.latest_manifest_sha256);
+    assert.equal(saved.complete, true);
+    assert.equal(f.p.calls.length, 1);
+    assert.deepEqual(await f.readParent(), f.originalBytes);
+  });
 
 for (const cli of ['forge_inbox', 'forge_issues']) {
   test(`${cli}: drained large output is the permitted twin`, { timeout: 10000 }, async t => {
