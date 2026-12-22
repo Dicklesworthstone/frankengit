@@ -1653,6 +1653,54 @@ The [storage amplification result in NEG-058](docs/NEGATIVE_EVIDENCE_LEDGER.md)
 is an example of why correct readback and acceptable cost need separate
 verdicts.
 
+### What stays hot during a full clone
+
+Consider a reviewer opening the same few files while a build machine clones
+the repository. Each cold object that enters a full LRU cache can displace
+something the reviewer will need again. The [decoded-object cache](crates/fgit-node/src/s3_fifo.rs)
+uses S3-FIFO to give frequently read objects a second chance.
+
+* **Small** holds probationary entries. A hit increments a bounded frequency
+  counter. When eviction reaches a reused entry, the cache promotes it to
+  **Main**. A single-use entry can leave behind just its digest in **Ghost**.
+* **Ghost** remembers recent evictions. If a digest returns, the cache can
+  admit the freshly read object directly into Main. An invalidated key that
+  comes back gets a new queue position. Its previous position cannot evict
+  the replacement.
+* **Main** gives a referenced entry another turn by decrementing its counter
+  and moving it to the back. The adaptive policy uses observed promotions and
+  ghost hits to adjust Small's share. A large object can bypass Small, and
+  an object larger than its shard's budget bypasses storage altogether.
+
+The [read path](crates/fgit-node/src/lib.rs) scopes a key by tenant, repository,
+hash algorithm, cache purpose and object ID. It checks the cached
+namespace and backing file stamp before reuse. A miss goes through the
+bounded object reader. Eviction changes how much work the next request does.
+It cannot publish a ref or establish permission to read it.
+
+The [mixed workload](scripts/e2e/suites/benchmark/s3_fifo_cache_e2e.sh) uses
+a prebuilt server and the pinned Git oracle. With both available, run
+
+```bash
+FG_BIN=/path/to/fg bash scripts/e2e/suites/benchmark/s3_fifo_cache_e2e.sh
+```
+
+Read the `object_decode` record even when the cache ends empty.
+`bytes_resident` is the final charge. `peak_bytes_resident` tracks the
+largest simultaneous charge across shards since the cache was created.
+For example, if one shard holds 80 bytes and releases them before a second
+shard takes 90, the peak is 90. If they overlap, the peak is 170. Clearing
+an existing cache preserves that history. The driver checks the server's
+`max_cache_bytes` against the requested budget on each listener. Older
+listeners that omit the peak cannot establish compliance.
+
+Charges include the payload length and a fixed allowance per entry. Process
+memory also includes queue storage, allocator overhead and objects still
+held by readers. For latency, compare the raw clone and source-read samples
+separately. [NEG-062](docs/NEGATIVE_EVIDENCE_LEDGER.md#neg-062--more-cache-hits-alone-did-not-establish-lower-tail-latency)
+records a workload where the hit rate improved while several tail latencies
+got worse.
+
 ### Single-node release profile (`single-node`)
 
 Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv).

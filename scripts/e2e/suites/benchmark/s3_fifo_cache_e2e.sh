@@ -67,27 +67,32 @@ main() {
   fge_phase assert
   for fmt in sha1 sha256; do
     local summary
-    summary="$(python3 - "$report" "$fmt" <<'PY'
+    summary="$(python3 -IB - "$report" "$fmt" "$REPOSITORY_ROOT/scripts/e2e/helpers" <<'PY'
 import json, sys
+sys.path.insert(0, sys.argv[3])
+from s3_fifo_cache_e2e import valid_byte_accounting
 rep = json.load(open(sys.argv[1]))
 f = rep["formats"][sys.argv[2]]
 lru = f["lru_baseline"]
 s3 = f["s3_fifo_adaptive"]
+trials = [lru, s3, f["s3_fifo_adaptive_aa"], f["sigterm"]]
 print(
     int(s3["golden_api_sha256"] == lru["golden_api_sha256"]),
     int(s3["oversized_api_sha256"] == lru["oversized_api_sha256"]),
     int(s3["clone_tree_sha256"] == lru["clone_tree_sha256"]),
-    int(s3["hit_ppm"] > lru["hit_ppm"]),
-    int(s3["bytes_resident"] <= s3["max_cache_bytes"] and lru["bytes_resident"] <= lru["max_cache_bytes"]),
+    int(type(s3.get("hit_ppm")) is int and type(lru.get("hit_ppm")) is int and s3["hit_ppm"] > lru["hit_ppm"]),
+    int(all(valid_byte_accounting(t) for t in trials)),
     int(f["sigterm_drain_clean"]),
-    lru["hit_ppm"],
-    s3["hit_ppm"],
+    lru.get("hit_ppm"),
+    s3.get("hit_ppm"),
     lru["p99_us"],
     s3["p99_us"],
+    ",".join(str(t.get("peak_bytes_resident")) for t in trials),
 )
 PY
 )"
-    read -r api_eq ov_eq clone_eq beats_lru cap_ok sig_ok lru_ppm s3_ppm lru_p99 s3_p99 <<<"$summary"
+    read -r api_eq ov_eq clone_eq beats_lru cap_ok sig_ok lru_ppm s3_ppm lru_p99 s3_p99 peaks <<<"$summary"
+    fge_note "peak-bytes-${fmt}" "lru,s3,repeat,sigterm=${peaks}"
     fge_note "metrics-${fmt}" "lru_hit_ppm=${lru_ppm} s3_hit_ppm=${s3_ppm} lru_p99_us=${lru_p99} s3_p99_us=${s3_p99}"
     fge_assert_eq "QI3S-${fmt^^}-API-ISO" "1" "$api_eq" \
       "100% golden API JSON checksum equality between S3-FIFO and LRU (${fmt})"
@@ -98,14 +103,14 @@ PY
     fge_assert_eq "QI3S-${fmt^^}-SCAN-IMMUNITY" "1" "$beats_lru" \
       "S3-FIFO achieves strictly higher hit_ppm (${s3_ppm}) than LRU (${lru_ppm}) under scan pollution (${fmt})"
     fge_assert_eq "QI3S-${fmt^^}-BYTE-CAP" "1" "$cap_ok" \
-      "reported resident bytes at shutdown are within both cache budgets (${fmt})"
+      "all four listeners report peak resident charges within the requested budget (${fmt})"
     fge_assert_eq "QI3S-${fmt^^}-SIGTERM-DRAIN" "1" "$sig_ok" \
       "mid-burst SIGTERM drains cleanly (${fmt})"
   done
 
   fge_phase teardown
   if [[ "$drv_rc" -eq 0 ]]; then
-    fge_note summary 'Compared all three cache trials and checked listener drain receipts for both formats. Resident bytes are sampled at shutdown.'
+    fge_note summary 'Compared all three cache trials and checked peak charges and listener drain receipts for both formats.'
   fi
 }
 

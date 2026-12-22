@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only live mixed-workload E2E driver for frankengit-qi3s
 (S3-FIFO vs LRU scan-pollution immunity, golden response isomorphism,
-resident bytes at shutdown, oversized bypass, unknown credential refusal,
+peak and final resident charges, oversized bypass, unknown credential refusal,
 and graceful drain in SHA-1 & SHA-256).
 
 Uses ONLY the pinned Git oracle (`GIT_ORACLE_BIN`), real prebuilt `fg`, and
@@ -34,12 +34,8 @@ REPO = "22222222222222222222222222222222"
 PRINCIPAL = "33333333333333333333333333333333"
 TOKEN_RAW = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 REVOKED_TOKEN_RAW = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
-# 16 shards -> 16 KiB/shard -> small_cap = 1638 B -> oversize_small_threshold = 409 B.
-# Hot blobs (180 B + 128 B overhead = 308 B <= 409 B): 48 * 308 B = 14.8 KiB fits easily
-# in Main (230 KiB) and warms cleanly in Small -> promotes to Main.
-# Cold blobs (240 B + 128 B overhead = 368 B <= 409 B): each cold branch holds
-# 900 * 368 B = 331 KiB > 256 KiB, flushing the full LRU cache on every cold clone
-# while bouncing cleanly off S3-FIFO Small without evicting Main!
+# Each cold branch alone charges more than the total budget. Per-shard
+# routing and adaptive admission determine which hot objects survive.
 CACHE_KIB = 256
 CACHE_BYTES = CACHE_KIB * 1024
 HOT_COUNT = 48
@@ -342,6 +338,37 @@ def clone_pack_digest(dest: pathlib.Path) -> str:
     return hashlib.sha256(packs[0].read_bytes()).hexdigest()
 
 
+def cache_metrics(stderr_text: str) -> dict:
+    """Keep the server's observations, including absent fields on older binaries."""
+    records = []
+    for line in stderr_text.splitlines():
+        if not line.lstrip().startswith("{") or "object_decode" not in line:
+            continue
+        event = json.loads(line)
+        if event.get("cache") == "object_decode":
+            records.append(event)
+    if (len(records) != 1 or records[0].get("schema") != "frankengit.e2e.v1"
+            or records[0].get("kind") != "cache_telemetry"):
+        raise RuntimeError("expected exactly one object_decode cache_telemetry record")
+    fields = ("policy", "hits", "misses", "ghost_hits", "promotions", "oversize_bypasses",
+              "bytes_resident", "peak_bytes_resident", "max_cache_bytes")
+    metrics = {key: records[0].get(key) for key in fields}
+    hits, misses = metrics["hits"], metrics["misses"]
+    if type(hits) is int and type(misses) is int and hits + misses > 0:
+        metrics["hit_ppm"] = hits * 1_000_000 // (hits + misses)
+    return metrics
+
+
+def valid_byte_accounting(trial: dict) -> bool:
+    # Each listener warms nonempty objects before the timed or interrupted
+    # clone. The cache may be empty at drain, but its peak must be positive.
+    final = trial.get("bytes_resident")
+    peak = trial.get("peak_bytes_resident")
+    limit = trial.get("max_cache_bytes")
+    return (all(type(n) is int for n in (final, peak, limit))
+            and 0 <= final <= peak and 0 < peak <= limit == CACHE_BYTES)
+
+
 def run_policy_trial(
     fg_bin: str,
     git_bin: str,
@@ -486,11 +513,12 @@ def run_policy_trial(
                     if client.poll() is None:
                         client.kill()
                         client.communicate()
+            diagnostics = stderr_log.read_text(encoding="utf-8", errors="replace")
             return {
-                "policy": policy_flag,
+                **cache_metrics(diagnostics),
                 "exit_code": proc.returncode,
                 "drain": receipt,
-                "signal_observed": "termination signal received" in stderr_log.read_text(errors="replace"),
+                "signal_observed": "termination signal received" in diagnostics,
                 "clone_in_progress": in_progress,
                 "clone_exit": client.returncode,
                 "clone_stderr_sha256": hashlib.sha256(client_error).hexdigest(),
@@ -569,32 +597,10 @@ def run_policy_trial(
         stderr_fh.close()
 
     stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace")
-    cache_telemetry = None
-    for line in stderr_text.splitlines():
-        line = line.strip()
-        if line.startswith("{") and '"cache":"object_decode"' in line:
-            cache_telemetry = json.loads(line)
-    if cache_telemetry is None:
-        raise RuntimeError(f"missing object_decode cache telemetry in server stderr:\n{stderr_text[-800:]}")
-
-    hits = int(cache_telemetry["hits"])
-    misses = int(cache_telemetry["misses"])
-    total = max(1, hits + misses)
-    hit_ppm = (hits * 1_000_000) // total
-    bytes_resident = int(cache_telemetry["bytes_resident"])
-
     return {
-        "policy": cache_telemetry["policy"],
+        **cache_metrics(stderr_text),
         "exit_code": proc.returncode,
         "drain": receipt,
-        "hits": hits,
-        "misses": misses,
-        "ghost_hits": cache_telemetry["ghost_hits"],
-        "promotions": cache_telemetry["promotions"],
-        "oversize_bypasses": cache_telemetry["oversize_bypasses"],
-        "hit_ppm": hit_ppm,
-        "bytes_resident": bytes_resident,
-        "max_cache_bytes": CACHE_BYTES,
         "p50_us": percentile_us(hot_fetch_latencies_us, 50),
         "p95_us": percentile_us(hot_fetch_latencies_us, 95),
         "p99_us": percentile_us(hot_fetch_latencies_us, 99),
@@ -641,7 +647,7 @@ def validate_benchmark_report(report: dict) -> list[str]:
         if not isinstance(group, dict):
             errors.append(f"missing format coverage: {fmt}")
             continue
-        trials = ("lru_baseline", "s3_fifo_adaptive", "s3_fifo_adaptive_aa")
+        trials = ("lru_baseline", "s3_fifo_adaptive", "s3_fifo_adaptive_aa", "sigterm")
         if not all(isinstance(group.get(k), dict) and group[k] for k in trials):
             errors.append(f"{fmt}: missing required trial(s)")
             continue
@@ -652,6 +658,12 @@ def validate_benchmark_report(report: dict) -> list[str]:
             expected = "lru-baseline" if label == "lru_baseline" else "s3-fifo-adaptive"
             if trial.get("policy") != expected:
                 errors.append(f"{at}: wrong observed policy")
+            if not valid_byte_accounting(trial):
+                errors.append(f"{at}: bytes_resident exceeded the budget or invalid final/peak/limit "
+                              f"({trial.get('bytes_resident')}/{trial.get('peak_bytes_resident')}/"
+                              f"{trial.get('max_cache_bytes')}, expected limit {CACHE_BYTES})")
+            if label == "sigterm":
+                continue
             for key, name in checksums.items():
                 if not valid_digest(trial.get(key)) or trial[key] != lru.get(key):
                     errors.append(f"{at}: {name} checksum mismatch")
@@ -663,17 +675,13 @@ def validate_benchmark_report(report: dict) -> list[str]:
                 errors.append(f"{at}: inconsistent clone trees")
             if not clean_drain(trial) or trial.get("revoked_auth_refused") is not True:
                 errors.append(f"{at}: missing drain or credential refusal")
-            resident = trial.get("bytes_resident")
-            if (type(resident) is not int or not 0 <= resident <= CACHE_BYTES
-                    or trial.get("max_cache_bytes") != CACHE_BYTES):
-                errors.append(f"{at}: bytes_resident exceeded the budget or missing byte accounting")
             counts = [trial.get(k) for k in ("hits", "misses", "ghost_hits", "oversize_bypasses")]
             if (not all(type(n) is int and n >= 0 for n in counts)
                     or counts[0] + counts[1] == 0 or counts[3] == 0):
                 errors.append(f"{at}: missing cache activity or oversized bypass")
             else:
                 ppm = counts[0] * 1_000_000 // (counts[0] + counts[1])
-                if trial.get("hit_ppm") != ppm:
+                if type(trial.get("hit_ppm")) is not int or trial["hit_ppm"] != ppm:
                     errors.append(f"{at}: hit rate disagrees with counters")
                 if label != "lru_baseline" and type(lru.get("hit_ppm")) is int and ppm <= lru["hit_ppm"]:
                     errors.append(f"{at}: scan-immunity failure: {ppm} <= {lru['hit_ppm']}")
@@ -692,9 +700,8 @@ def validate_benchmark_report(report: dict) -> list[str]:
                     if (pct >= 95 and label != "lru_baseline" and type(lru.get(key)) is int
                             and measured >= lru[key]):
                         errors.append(f"{at}: {key} {measured} did not improve on LRU {lru[key]}")
-        signal_trial = group.get("sigterm")
-        if (not isinstance(signal_trial, dict) or not clean_signal(signal_trial)
-                or group.get("sigterm_drain_clean") is not True):
+        signal_trial = group["sigterm"]
+        if not clean_signal(signal_trial) or group.get("sigterm_drain_clean") is not True:
             errors.append(f"{fmt}: SIGTERM graceful drain check failed")
         else:
             old, new = signal_trial.get("previous_tip"), signal_trial.get("observed_tip")
