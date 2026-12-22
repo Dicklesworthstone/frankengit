@@ -25,7 +25,7 @@ use fgit_codec::{
     SettledOutboxEntryInput,
 };
 use fgit_resource::{LifecycleEvent, ObligationState};
-use fgit_types::{AsciiSlug, Digest, RefusalCode};
+use fgit_types::{AsciiSlug, Digest, RefusalCode, RepositoryAuthorityHeadId};
 
 use super::super::{delivery, history, storage, unavailable};
 use super::{
@@ -130,6 +130,10 @@ where
 /// An existing deferral belongs to the delivery protocol that published it.
 /// Even a matching destination and a current projection watermark cannot
 /// settle that obligation. Unresolved `Escalated`/`Leaked` entries also stay active.
+///
+/// The caller must ensure coverage of the initial authority read. A caller
+/// that synchronized a separate read model first must supply its exact head
+/// to [`settle_and_compact_projection_outbox_at_async`] instead.
 pub async fn settle_and_compact_projection_outbox_async<S, P, C>(
     store: &S,
     cx: &S::Context,
@@ -146,11 +150,6 @@ where
     P: AsyncAdmissionProjection<S> + ?Sized,
     C: Fn() -> Result<(), RefusalCode> + Sync,
 {
-    if projection_receipt_evidence.is_empty()
-        || projection_receipt_evidence.len() > MAX_OUTBOX_DELIVERY_RECEIPT_EVIDENCE_BYTES
-    {
-        return Err(unavailable(RefusalCode::EvidenceInvalid));
-    }
     run_compaction_async(
         store,
         cx,
@@ -158,7 +157,48 @@ where
         CompactionRunConfig {
             context,
             limits,
-            mode: CompactionMode::SettleForgeProjection(projection_receipt_evidence),
+            mode: CompactionMode::SettleForgeProjection {
+                head: None,
+                evidence: projection_receipt_evidence,
+            },
+            max_entries,
+            crash_boundary,
+        },
+        checkpoint,
+    )
+    .await
+}
+
+/// Applies a projection receipt only at the authority head it covers.
+/// On `AuthorityReceiptStale`, synchronize and obtain fresh evidence before retrying.
+pub async fn settle_and_compact_projection_outbox_at_async<S, P, C>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    projection: &P,
+    limits: AdmissionLimits,
+    projection_head: RepositoryAuthorityHeadId,
+    projection_receipt_evidence: &[u8],
+    max_entries: usize,
+    crash_boundary: CompactionCrashBoundary,
+    checkpoint: &C,
+) -> Result<Option<CompactionReport>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: AsyncAdmissionProjection<S> + ?Sized,
+    C: Fn() -> Result<(), RefusalCode> + Sync,
+{
+    run_compaction_async(
+        store,
+        cx,
+        projection,
+        CompactionRunConfig {
+            context,
+            limits,
+            mode: CompactionMode::SettleForgeProjection {
+                head: Some(projection_head),
+                evidence: projection_receipt_evidence,
+            },
             max_entries,
             crash_boundary,
         },
@@ -169,7 +209,10 @@ where
 
 enum CompactionMode<'a> {
     AlreadyTerminalOnly,
-    SettleForgeProjection(&'a [u8]),
+    SettleForgeProjection {
+        head: Option<RepositoryAuthorityHeadId>,
+        evidence: &'a [u8],
+    },
 }
 
 struct CompactionRunConfig<'a> {
@@ -195,10 +238,15 @@ where
     let CompactionRunConfig {
         context,
         limits,
-        mode,
+        mut mode,
         max_entries,
         crash_boundary,
     } = config;
+    if let CompactionMode::SettleForgeProjection { evidence, .. } = &mode
+        && (evidence.is_empty() || evidence.len() > MAX_OUTBOX_DELIVERY_RECEIPT_EVIDENCE_BYTES)
+    {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
     limits.validate()?;
     if max_entries == 0 {
         return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
@@ -209,6 +257,13 @@ where
         checkpoint().map_err(unavailable)?;
         let (basis, head_receipt, authenticated) =
             crate::read_basis_async(store, cx, &context.head_key).await?;
+        // Check inside the CAS loop. A new head may introduce an event
+        // that the projection never saw, even on a retry of the same call.
+        if let CompactionMode::SettleForgeProjection { head, .. } = &mut mode
+            && *head.get_or_insert(basis.id()) != basis.id()
+        {
+            return Err(unavailable(RefusalCode::AuthorityReceiptStale));
+        }
         let state = delivery::read_in(store, cx, &basis, &|| checkpoint().is_err()).await?;
         let Some(prepared_compaction) =
             prepare_compaction(store, cx, context, &state.outbox, &mode, cap, checkpoint).await?
@@ -567,9 +622,11 @@ where
                     .map_err(codec_error)?,
                 );
             }
-            (CompactionMode::SettleForgeProjection(evidence), ObligationState::Committed)
-                if entry.effect_class() == forge_event_class
-                    && entry.destination() == forge_projection_dest =>
+            (
+                CompactionMode::SettleForgeProjection { evidence, .. },
+                ObligationState::Committed,
+            ) if entry.effect_class() == forge_event_class
+                && entry.destination() == forge_projection_dest =>
             {
                 let deferred = effect
                     .transition(LifecycleEvent::Defer, None)

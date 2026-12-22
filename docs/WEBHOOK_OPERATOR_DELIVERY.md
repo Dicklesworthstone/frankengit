@@ -86,6 +86,12 @@ retry or in-flight marker. If nothing else can be compacted, the command
 reports `"compacted":false` and leaves the authority head unchanged.
 Restore the original routing configuration before resuming that delivery.
 
+The projection receipt covers one authority head. If another write wins
+between synchronization and checkpoint publication, the command can report
+`AuthorityReceiptStale`. Run the command again to synchronize the new head.
+This check keeps a receipt for an older projection from acknowledging new
+events that the projection has yet to read.
+
 For new deliveries, choose the complete intended route set **before the
 first send** and use [canonical dispatch or fanout](WEBHOOK_DISPATCHER.md#canonical-dispatch-with-an-explicit-route-intent).
 If a canonical sweep pauses with an outstanding route, resume with the same

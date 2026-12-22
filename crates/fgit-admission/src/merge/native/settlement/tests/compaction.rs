@@ -2,6 +2,54 @@
 //! (exactly-once delivery across compaction) tests.
 
 use super::*;
+use crate::merge::native::settlement::compaction::settle_and_compact_projection_outbox_at_async;
+
+#[test]
+fn projection_receipt_cannot_cover_an_event_published_after_its_watermark() {
+    let fixture = Fixture::new();
+    let selected = fixture.basis();
+    let mut empty = genesis_head();
+    empty.repository_id = fixture.context.repository_id;
+    let prior = fgit_authority::authority_head_identity(&empty).unwrap();
+    assert_ne!(prior, selected.id());
+    let settle = |head| {
+        run(settle_and_compact_projection_outbox_at_async(
+            &fixture.store,
+            &(),
+            &fixture.context,
+            &fixture.projection(MaterializationFault::None),
+            AdmissionLimits::default(),
+            head,
+            b"watermark:verified",
+            64,
+            CompactionCrashBoundary::None,
+            &|| Ok(()),
+        ))
+    };
+
+    assert!(matches!(
+        settle(prior),
+        Err(AdmissionError::AsyncProjectionUnavailable(
+            RefusalCode::AuthorityReceiptStale
+        ))
+    ));
+    assert_eq!(fixture.basis(), selected);
+    assert_eq!(fixture.effect().state(), ObligationState::Committed);
+    let report = settle(selected.id()).unwrap().unwrap();
+    assert_eq!(report.compacted_entries, 1);
+    assert_eq!(report.remaining_active_entries, 0);
+
+    let after = fixture.basis();
+    assert_ne!(selected.id(), after.id());
+    assert!(matches!(
+        settle(selected.id()),
+        Err(AdmissionError::AsyncProjectionUnavailable(
+            RefusalCode::AuthorityReceiptStale
+        ))
+    ));
+    assert!(settle(after.id()).unwrap().is_none());
+    assert_eq!(fixture.basis(), after);
+}
 
 #[test]
 fn every_compaction_crash_boundary_converges_without_duplicate_delivery() {

@@ -9,7 +9,7 @@ use fgit_admission::merge::native::dispatch::{
 };
 use fgit_admission::merge::native::settlement::{
     CompactionCrashBoundary, CompactionReport, OutboxDestination, compact_settled_outbox_async,
-    deliver_outbox_async, settle_and_compact_projection_outbox_async,
+    compaction::settle_and_compact_projection_outbox_at_async, deliver_outbox_async,
 };
 use fgit_admission::{AdmissionContext, AdmissionLimits};
 use fgit_codec::CanonicalOutboxEffectState;
@@ -638,12 +638,13 @@ impl OneNode {
         let projection = self
             .durable_admission_projection(&context)
             .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
-        let report = Box::pin(settle_and_compact_projection_outbox_async(
+        let report = Box::pin(settle_and_compact_projection_outbox_at_async(
             &self.authority,
             request.authority(),
             &context,
             &projection,
             limits,
+            sync.watermark.authority_head,
             evidence.as_bytes(),
             max_entries,
             crash_boundary,
