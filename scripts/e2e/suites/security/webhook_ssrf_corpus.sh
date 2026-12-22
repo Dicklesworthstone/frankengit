@@ -181,27 +181,44 @@ main() {
     "unsupported webhook scheme: gopher" \
     FG-046B-E2E-023 "CLI refuses gopher:// scheme"
 
-  # Probe 15: Valid Public Target (Accepted)
+  run_typed_ssrf_probe "SSRF-DEC-META" "decimal_ipv4_encoding" 115 \
+    "http://2852039166/latest/meta-data" \
+    "numeric decimal IP address representation is forbidden" \
+    FG-046B-E2E-023B "CLI refuses decimal-encoded IPv4 metadata target 2852039166"
+
+  run_typed_ssrf_probe "SSRF-HEX-META" "hex_ipv4_encoding" 116 \
+    "http://0xa9fea9fe/latest/meta-data" \
+    "hexadecimal IP address representation is forbidden" \
+    FG-046B-E2E-023C "CLI refuses hex-encoded IPv4 metadata target 0xa9fea9fe"
+
+  run_typed_ssrf_probe "SSRF-OCT-META" "octal_ipv4_encoding" 117 \
+    "http://0251.0376.0251.0376/latest/meta-data" \
+    "octal IP address notation is forbidden" \
+    FG-046B-E2E-023D "CLI refuses octal-encoded IPv4 metadata target 0251.0376.0251.0376"
+
+  # Probe 18: Valid Public Target (Accepted)
   local public_exit=0
   local public_out=''
   public_out="$("$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
     --id 200 --url "https://api.github.com/webhook" --secret "$secret_v1" 2>&1)" || public_exit=$?
-  if [ "$public_exit" -eq 0 ]; then
+  if [ "$public_exit" -eq 0 ] && [[ "$public_out" == *'"type":"webhook_registered"'* ]]; then
     record_verdict "SSRF-VALID-PUB" "public_target" "https://api.github.com/webhook" "accepted" "accepted" "pass"
   else
     record_verdict "SSRF-VALID-PUB" "public_target" "https://api.github.com/webhook" "accepted" "refused" "fail"
   fi
 
-  # Probe 16: Permissive Local Target for Receiver-Down and Rotation Drills
+  # Probe 19: Permissive Local Target for Receiver-Down and Rotation Drills (never silence stderr)
   local drill_reg_exit=0
-  "$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 1 --url "http://127.0.0.1:19876/hook" --secret "$secret_v1" --permissive-for-tests >/dev/null 2>&1 || drill_reg_exit=$?
+  local drill_reg_out=''
+  drill_reg_out="$("$fg_bin" webhook register "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
+    --id 1 --url "http://127.0.0.1:19876/hook" --secret "$secret_v1" --permissive-for-tests 2>&1)" || drill_reg_exit=$?
 
-  # Probe 17: Secret Rotation Window (Dual-Secret Grace Period)
+  # Probe 20: Secret Rotation Window (Dual-Secret Grace Period — never silence stderr)
   local rotate_exit=0
-  "$fg_bin" webhook rotate "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
-    --id 1 --new-secret "$secret_v2" --window-secs 3600 >/dev/null 2>&1 || rotate_exit=$?
-  if [ "$rotate_exit" -eq 0 ]; then
+  local rotate_out=''
+  rotate_out="$("$fg_bin" webhook rotate "$repo_dir" "$tenant_id" "$repo_id" --trusted-local \
+    --id 1 --new-secret "$secret_v2" --window-secs 3600 2>&1)" || rotate_exit=$?
+  if [ "$rotate_exit" -eq 0 ] && [[ "$rotate_out" == *'"type":"webhook_secret_rotated"'* ]]; then
     record_verdict "SEC-ROT-001" "secret_rotation" "http://127.0.0.1:19876/hook" "rotated_window" "rotated_window" "pass"
   else
     record_verdict "SEC-ROT-001" "secret_rotation" "http://127.0.0.1:19876/hook" "rotated_window" "rotation_failed" "fail"
@@ -261,6 +278,16 @@ main() {
     record_verdict "DEAD-LETTER-001" "dead_letter_persistence" "http://127.0.0.1:19876/hook" "recorded" "missing" "fail"
   fi
 
+  # Probe 21: Canonical commit remains intact and readable after receiver-down dead-lettering
+  local issues_after_exit=0
+  local issues_after_out=''
+  issues_after_out="$("$fg_bin" issue list "$repo_dir" "$tenant_id" "$repo_id" --trusted-local 2>&1)" || issues_after_exit=$?
+  if [ "$issues_after_exit" -eq 0 ] && [[ "$issues_after_out" == *'Dead-letter drill issue'* ]]; then
+    record_verdict "REC-DOWN-COMMIT-001" "canonical_commit_unaffected" "http://127.0.0.1:19876/hook" "commit_intact" "commit_intact" "pass"
+  else
+    record_verdict "REC-DOWN-COMMIT-001" "canonical_commit_unaffected" "http://127.0.0.1:19876/hook" "commit_intact" "missing" "fail"
+  fi
+
   fge_artifact "$verdict_ndjson" webhook-ssrf-verdicts
 
   fge_phase assert
@@ -298,12 +325,20 @@ main() {
 
   fge_assert_exit FG-046B-E2E-024 0 "$public_exit" \
     "CLI accepts valid public HTTPS target https://api.github.com/webhook (out=${public_out})"
+  fge_assert_contains FG-046B-E2E-024A "$public_out" '"type":"webhook_registered"' \
+    'CLI emits structured webhook_registered JSON for accepted public HTTPS target'
   fge_assert_exit FG-046B-E2E-024B 0 "$drill_reg_exit" \
-    'CLI registers permissive loopback webhook target for rotation and receiver-down drills'
+    "CLI registers permissive loopback webhook target for rotation and receiver-down drills (out=${drill_reg_out})"
+  fge_assert_contains FG-046B-E2E-024C "$drill_reg_out" '"type":"webhook_registered"' \
+    'CLI emits structured webhook_registered JSON for permissive drill target'
 
   # Rotation window, Retry non-fabrication, DNS rebinding, Receiver-down assertions
   fge_assert_exit FG-046B-E2E-025 0 "$rotate_exit" \
-    'CLI successfully initiates dual-secret rotation window'
+    "CLI successfully initiates dual-secret rotation window (out=${rotate_out})"
+  fge_assert_contains FG-046B-E2E-025B "$rotate_out" '"type":"webhook_secret_rotated"' \
+    'CLI emits structured webhook_secret_rotated JSON receipt'
+  fge_assert_contains FG-046B-E2E-025C "$rotate_out" '"window_secs":3600' \
+    'CLI rotation receipt records exact 3600s dual-secret grace window'
   fge_assert_exit FG-046B-E2E-026 0 "$node_test_exit" \
     'fgit-node webhook delivery, SSRF, and DNS-rebinding unit tests pass'
   fge_assert_cmd FG-046B-E2E-026B \
@@ -332,13 +367,18 @@ main() {
   fge_assert_contains FG-046B-E2E-029 "$dl_output" \
     "$outbox_delivery_id" \
     'exhausted canonical outbox delivery is permanently recorded in dead-letter queue'
+  fge_assert_exit FG-046B-E2E-029B 0 "$issues_after_exit" \
+    'canonical issue read succeeds after receiver-down dead-letter exhaustion'
+  fge_assert_contains FG-046B-E2E-029C "$issues_after_out" \
+    'Dead-letter drill issue' \
+    'canonical commit remains intact and readable after webhook receiver failure'
 
   # Verdict bundle artifact assertions
   fge_assert_file FG-046B-E2E-030 "$verdict_ndjson" \
     'per-probe NDJSON verdicts artifact file is created'
   fge_assert_cmd FG-046B-E2E-031 \
-    'verdict bundle contains at least 15 tested probes' \
-    test "$(wc -l <"$verdict_ndjson")" -ge 15
+    'verdict bundle contains at least 22 tested probes' \
+    test "$(wc -l <"$verdict_ndjson")" -ge 22
   fge_assert_cmd FG-046B-E2E-032 \
     'verdict bundle contains zero fail verdicts' \
     test "$(grep -c '"verdict":"fail"' "$verdict_ndjson" || true)" -eq 0
