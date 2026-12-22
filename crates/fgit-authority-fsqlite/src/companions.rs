@@ -15,13 +15,14 @@ pub const SHM: &str = "authority.fsqlite-shm";
 pub const WAL_SET: [&str; 2] = [WAL, "authority.fsqlite-wal-fec"];
 /// Namespace, locking and certificate records bound to the staging path.
 /// Keep them there until the final image has been independently reopened and closed.
-pub const LOCAL_STATE: [&str; 10] = [
+pub const LOCAL_STATE: [&str; 11] = [
     "authority.fsqlite-fsqlite-ns-gate",
     "authority.fsqlite-fsqlite-ns-use",
     "authority.fsqlite.fsqlite-migration-state",
     "authority.fsqlite-lock-shared",
     "authority.fsqlite-lock-reserved",
     "authority.fsqlite-lock-pending",
+    "authority.fsqlite-shm-guard.lock",
     "authority.fsqlite-wal-cert",
     "authority.fsqlite-wal-cert-head",
     "authority.fsqlite-wal-fec.lock",

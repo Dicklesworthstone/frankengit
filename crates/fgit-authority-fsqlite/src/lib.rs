@@ -181,6 +181,7 @@ mod marshal;
 mod portable;
 mod retry;
 mod schema;
+mod shm_guard;
 mod token;
 
 pub use crate::adaptive_retry::{

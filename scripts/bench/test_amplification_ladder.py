@@ -37,6 +37,7 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             "authority.fsqlite-lock-shared": "authority_db",
             "authority.fsqlite-lock-reserved": "authority_db",
             "authority.fsqlite-lock-pending": "authority_db",
+            "authority.fsqlite-shm-guard.lock": "authority_db",
             "authority.fsqlite.fsqlite-shm": "authority_db",
             "authority.fsqlite-fsqlite-ns-gate": "authority_db",
             "authority.fsqlite-fsqlite-ns-use": "authority_db",
@@ -62,7 +63,7 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             for name in al.AUTHORITY_EXACT_ROOT_FILES:
                 (root / name).write_bytes(b"data")
             authority = al.measure_storage_root(root)["authority_db"]
-            self.assertEqual((authority.file_count, authority.apparent_bytes), (15, 60))
+            self.assertEqual((authority.file_count, authority.apparent_bytes), (16, 64))
             (root / "authority.fsqlite-wal-fec.tmp").touch()
             with self.assertRaises(al.UnknownStoragePathError):
                 al.measure_storage_root(root)

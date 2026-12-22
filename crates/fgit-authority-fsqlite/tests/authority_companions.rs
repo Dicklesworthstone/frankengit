@@ -105,6 +105,7 @@ fn native_wal_checkpoint_and_fec_files_belong_to_the_closed_authority_image() {
             "authority.fsqlite-fsqlite-ns-gate",
             "authority.fsqlite-fsqlite-ns-use",
             "authority.fsqlite-shm",
+            "authority.fsqlite-shm-guard.lock",
             "authority.fsqlite-wal",
             "authority.fsqlite-wal-cert",
             "authority.fsqlite-wal-cert-head",

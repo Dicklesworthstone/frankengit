@@ -69,6 +69,7 @@ use crate::retry::{
     decide_after_failure,
 };
 use crate::schema::{SCHEMA_VERSION, ddl_statements, operation_statement};
+use crate::shm_guard::{ShmOpenGuard, read_only_has_stale_shm};
 use crate::token::{TokenMintError, mint_token, next_issuance_after};
 
 #[path = "operation.rs"]
@@ -241,6 +242,10 @@ pub struct FsqliteAuthorityStore {
     /// Adaptive authority-CAS retry controller (`frankengit-root-doctrine-x2mv.4.37`),
     /// optionally shared across a serving node's pooled `NodeLanes` children.
     contention_retry: Arc<SharedAdaptiveRetryController>,
+    /// Shared opener lock keeping first-opener `-shm` cleanup mutually exclusive
+    /// with every live `AsyncConnection` (`frankengit-stale-wal-index-owayu`).
+    /// Declared after `connection` so Rust drop order closes the connection first.
+    shm_guard: ShmOpenGuard,
 }
 
 impl FsqliteAuthorityStore {
@@ -301,20 +306,51 @@ impl FsqliteAuthorityStore {
     {
         let path = path.into();
         Box::pin(async move {
-            let connection = AsyncConnection::open(cx, path)
-                .await
-                .map_err(|error| EngineError::from(&error))?;
+            let shm_guard = ShmOpenGuard::acquire_writable(cx, &path, false).await?;
+            let mut attempt: u32 = 0;
+            loop {
+                if cx.is_cancel_requested() || cx.checkpoint().is_err() {
+                    return Err(EngineError::Engine(TransientClass::Cancelled));
+                }
+                let connection = match AsyncConnection::open(cx, path.clone()).await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let mapped = EngineError::from(&error);
+                        if mapped.transient_class().is_retryable() && attempt < 64 {
+                            attempt += 1;
+                            sleep_open_retry_backoff(cx, attempt).await?;
+                            continue;
+                        }
+                        return Err(mapped);
+                    }
+                };
 
-            let store = Self {
-                connection,
-                operations: OperationGate::new(),
-                instance,
-                limits,
-                bodies: BodyCache::new(),
-                contention_retry,
-            };
-            let instance = store.establish(cx, instance).await?;
-            Ok(Self { instance, ..store })
+                let mut store = Self {
+                    connection,
+                    operations: OperationGate::new(),
+                    instance,
+                    limits,
+                    bodies: BodyCache::new(),
+                    contention_retry: Arc::clone(&contention_retry),
+                    shm_guard: ShmOpenGuard::noop(),
+                };
+                match store.establish(cx, instance).await {
+                    Ok(recorded) => {
+                        store.instance = recorded;
+                        store.shm_guard = shm_guard;
+                        return Ok(store);
+                    }
+                    Err(error) => {
+                        let _ = store.connection.close(cx).await;
+                        if error.transient_class().is_retryable() && attempt < 64 {
+                            attempt += 1;
+                            sleep_open_retry_backoff(cx, attempt).await?;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
         })
         .await
     }
@@ -374,8 +410,11 @@ impl FsqliteAuthorityStore {
     {
         let path = path.into();
         Box::pin(async move {
-            if cx.checkpoint().is_err() {
+            if cx.is_cancel_requested() || cx.checkpoint().is_err() {
                 return Err(EngineError::Engine(TransientClass::Cancelled));
+            }
+            if read_only_stale_shm_confirmed(cx, &path).await? {
+                return Err(EngineError::ReadOnlyRecoveryRequired);
             }
             let connection =
                 AsyncConnection::open_schema_only_sync(path).map_err(|error| match error {
@@ -392,6 +431,7 @@ impl FsqliteAuthorityStore {
                 limits,
                 bodies: BodyCache::new(),
                 contention_retry,
+                shm_guard: ShmOpenGuard::noop(),
             };
             match store.verify_existing_identity(cx).await {
                 Ok(recorded_instance) => Ok(Self {
@@ -550,10 +590,15 @@ impl FsqliteAuthorityStore {
         // Delegate directly: the engine must still replay a terminal close
         // result even when a subsequent caller's context is already cancelled.
         self.bodies.clear();
-        self.connection
+        let result = self
+            .connection
             .close(cx)
             .await
-            .map_err(|error| EngineError::from(&*error))
+            .map_err(|error| EngineError::from(&*error));
+        if result.is_ok() {
+            self.shm_guard.release();
+        }
+        result
     }
 
     /// This store's identity.
@@ -1634,8 +1679,63 @@ static OPERATION_RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The current task's runtime timer, when it has one. Time belongs to the
 /// runtime (§3.3): without a runtime clock the operation is not retried.
-fn runtime_timer() -> Option<asupersync::time::TimerDriverHandle> {
+pub(crate) fn runtime_timer() -> Option<asupersync::time::TimerDriverHandle> {
     asupersync::Cx::current().and_then(|cx| cx.timer_driver())
+}
+
+/// Bounded backoff for concurrent post-crash open retries (e.g., two openers
+/// racing `fsqlite`'s WAL-to-SHM recovery scan after first-opener `-shm`
+/// cleanup).
+pub(crate) async fn sleep_open_retry_backoff<Caps>(
+    cx: &Cx<Caps>,
+    attempt: u32,
+) -> Result<(), EngineError>
+where
+    Caps: cap::SubsetOf<cap::All>,
+    cap::None: cap::SubsetOf<Caps>,
+{
+    if cx.is_cancel_requested() || cx.checkpoint().is_err() {
+        return Err(EngineError::Engine(TransientClass::Cancelled));
+    }
+    let delay_ms = (2_u64 << attempt.saturating_sub(1).min(4)).min(25);
+    if let Some(timer) = runtime_timer() {
+        asupersync::time::sleep(timer.now(), Duration::from_millis(delay_ms)).await;
+    } else {
+        std::thread::yield_now();
+    }
+    if cx.is_cancel_requested() || cx.checkpoint().is_err() {
+        return Err(EngineError::Engine(TransientClass::Cancelled));
+    }
+    Ok(())
+}
+
+/// Confirm strictly read-only stale `-shm` across brief rechecks so a live
+/// writer mid-publish is never misclassified as a crashed store.
+async fn read_only_stale_shm_confirmed<Caps>(cx: &Cx<Caps>, path: &str) -> Result<bool, EngineError>
+where
+    Caps: cap::SubsetOf<cap::All>,
+    cap::None: cap::SubsetOf<Caps>,
+{
+    for check in 0..8_u32 {
+        if cx.is_cancel_requested() || cx.checkpoint().is_err() {
+            return Err(EngineError::Engine(TransientClass::Cancelled));
+        }
+        match read_only_has_stale_shm(path) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {
+                if check == 7 {
+                    return Ok(true);
+                }
+                if let Some(timer) = runtime_timer() {
+                    asupersync::time::sleep(timer.now(), Duration::from_millis(15)).await;
+                } else {
+                    return Ok(true);
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// The caller's remaining deadline in milliseconds, read against the clock

@@ -7,9 +7,10 @@
 //! own instance, so portable bytes do not transplant source CAS capabilities.
 
 use super::operation::{OperationGate, OperationLease};
-use super::{EngineError, FsqliteAuthorityStore};
+use super::{EngineError, FsqliteAuthorityStore, sleep_open_retry_backoff};
 use crate::marshal::{blob, read_blob, read_unsigned, unsigned};
 use crate::schema::SCHEMA_VERSION;
+use crate::shm_guard::ShmOpenGuard;
 use crate::{
     BundleRefusal, ExportBundle, ExportedBody, ExportedHead, ExportedIssuance, IssuanceSequence,
     MAX_EXPORT_BODIES, MAX_EXPORT_ISSUANCE, mint_token,
@@ -253,52 +254,94 @@ impl FsqliteAuthorityStore {
         cap::None: cap::SubsetOf<Caps>,
     {
         live(cx)?;
-        let connection = fsqlite::AsyncConnection::open(cx, path)
-            .await
-            .map_err(|error| EngineError::from(&error))?;
-        let mut store = Self {
-            connection,
-            operations: OperationGate::new(),
-            instance: StoreInstanceId::from_raw(0),
-            limits,
-            bodies: crate::body_cache::BodyCache::new(),
-            contention_retry: std::sync::Arc::new(
-                crate::adaptive_retry::SharedAdaptiveRetryController::new(),
-            ),
-        };
-        let identity = async {
+        let path = path.into();
+        let shm_guard = ShmOpenGuard::acquire_writable(cx, &path, true).await?;
+        let mut attempt: u32 = 0;
+        let store = loop {
             live(cx)?;
-            let rows = store.query(cx, "identity.read", &[]).await?;
-            if rows.len() != 1 {
-                return Err(PortableStoreError::InvalidLineage);
-            }
-            let recorded = read_unsigned(&rows[0], 0).map_err(EngineError::from)?;
-            let version = read_unsigned(&rows[0], 1).map_err(EngineError::from)?;
-            let found = i64::try_from(version).unwrap_or(i64::MAX);
-            if found != SCHEMA_VERSION {
-                return Err(EngineError::SchemaVersionMismatch {
-                    found,
-                    expected: SCHEMA_VERSION,
+            let connection = match fsqlite::AsyncConnection::open(cx, path.clone()).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let mapped = EngineError::from(&error);
+                    if mapped.transient_class().is_retryable() && attempt < 64 {
+                        attempt += 1;
+                        sleep_open_retry_backoff(cx, attempt).await?;
+                        continue;
+                    }
+                    return Err(mapped.into());
                 }
-                .into());
+            };
+            let mut candidate = Self {
+                connection,
+                operations: OperationGate::new(),
+                instance: StoreInstanceId::from_raw(0),
+                limits,
+                bodies: crate::body_cache::BodyCache::new(),
+                contention_retry: std::sync::Arc::new(
+                    crate::adaptive_retry::SharedAdaptiveRetryController::new(),
+                ),
+                shm_guard: ShmOpenGuard::noop(),
+            };
+            match candidate.query(cx, "identity.read", &[]).await {
+                Ok(rows) => {
+                    if rows.len() != 1 {
+                        return match candidate.close(cx).await {
+                            Ok(()) => Err(PortableStoreError::InvalidLineage),
+                            Err(cleanup) => Err(PortableStoreError::Cleanup {
+                                cause: Box::new(PortableStoreError::InvalidLineage),
+                                cleanup,
+                            }),
+                        };
+                    }
+                    let identity = (|| -> Result<StoreInstanceId, PortableStoreError> {
+                        let recorded = read_unsigned(&rows[0], 0).map_err(EngineError::from)?;
+                        let version = read_unsigned(&rows[0], 1).map_err(EngineError::from)?;
+                        let found = i64::try_from(version).unwrap_or(i64::MAX);
+                        if found != SCHEMA_VERSION {
+                            return Err(EngineError::SchemaVersionMismatch {
+                                found,
+                                expected: SCHEMA_VERSION,
+                            }
+                            .into());
+                        }
+                        live(cx)?;
+                        Ok(StoreInstanceId::from_raw(recorded))
+                    })();
+                    match identity {
+                        Ok(instance) => {
+                            candidate.instance = instance;
+                            candidate.shm_guard = shm_guard;
+                            break candidate;
+                        }
+                        Err(cause) => {
+                            return match candidate.close(cx).await {
+                                Ok(()) => Err(cause),
+                                Err(cleanup) => Err(PortableStoreError::Cleanup {
+                                    cause: Box::new(cause),
+                                    cleanup,
+                                }),
+                            };
+                        }
+                    }
+                }
+                Err(error) => {
+                    let close_result = candidate.close(cx).await;
+                    if error.transient_class().is_retryable() && attempt < 64 {
+                        attempt += 1;
+                        sleep_open_retry_backoff(cx, attempt).await?;
+                        continue;
+                    }
+                    return match close_result {
+                        Ok(()) => Err(error.into()),
+                        Err(cleanup) => Err(PortableStoreError::Cleanup {
+                            cause: Box::new(error.into()),
+                            cleanup,
+                        }),
+                    };
+                }
             }
-            live(cx)?;
-            Ok(StoreInstanceId::from_raw(recorded))
-        }
-        .await;
-        match identity {
-            Ok(instance) => {
-                store.instance = instance;
-                Ok(store)
-            }
-            Err(cause) => match store.close(cx).await {
-                Ok(()) => Err(cause),
-                Err(cleanup) => Err(PortableStoreError::Cleanup {
-                    cause: Box::new(cause),
-                    cleanup,
-                }),
-            },
-        }
+        };
+        Ok(store)
     }
 
     /// Capture every immutable body, the one published head and its full

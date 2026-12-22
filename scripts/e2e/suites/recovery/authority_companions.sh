@@ -78,7 +78,7 @@ assert (issue["title"], issue["body"]) == ("Companion restore", "Preserve this i
     # destination database decides what the later export contains.
     mkdir "$quarantine"
     ln "$root/dest/authority.fsqlite" "$quarantine/authority.fsqlite"
-    for suffix in -journal -shm -wal -wal-fec -wal-fec.lock .fsqlite-shm \
+    for suffix in -journal -shm -shm-guard.lock -wal -wal-fec -wal-fec.lock .fsqlite-shm \
         -fsqlite-ns-gate -fsqlite-ns-use .fsqlite-migration-state \
         -lock-shared -lock-reserved -lock-pending -wal-cert -wal-cert-head; do
         : > "$quarantine/authority.fsqlite$suffix"
