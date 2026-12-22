@@ -48,13 +48,14 @@ The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 82 required ca
 
 The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 
-### Unclaimed Areas (38) and Reasons
+### Unclaimed Areas (39) and Reasons
 
 | Area(s) | Reason Not Claimed by `single-node` |
 | --- | --- |
 | `git-lfs` | Excluded by owner ruling (`frankengit-fg053-lfs-i3h` non-claim). |
 | `compaction` | The separate protocol suite is optional. The required persisted-node campaign lives in `repair`. |
 | `raptorq` | The separate microsegment and drill suites are optional. The required failure-domain hardening campaign lives in `repair`. |
+| `ecosystem` | The joint campaign covers clustered authority, cross-repository deduplication, the TypeScript client and autonomous merge, all outside the single-node profile. |
 | `federation`, `hosted` | Multi-node federation and hosted control-plane topologies are outside the single-node profile. |
 | `benchmark`, `statistics` | Performance and statistical benchmark campaigns run on dedicated benchmark hardware/lanes rather than the functional single-node gate. |
 | `browser`, `ftui`, `mcp`, `operator`, `packages`, `porcelain`, `product`, `workspace` | UI, operator, TUI, MCP, porcelain CLI, and product suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
