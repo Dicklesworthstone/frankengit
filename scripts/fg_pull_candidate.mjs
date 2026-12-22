@@ -32,6 +32,8 @@ Capture input: endpoint, scope {tenant_id, repository_id, repository_incarnation
 object_format}, number (decimal string), method, metadata, optional expected_head.
 For merge-commit or squash: metadata {author, committer, timestamp, message}.
 For rebase: metadata {upstream, committer, timestamp, empty (stop, drop or keep)}.
+Optional rebase profile at the top level selects builtin-attributes-v1 (default),
+path-merge-v1 or exact-renames-v1. The saved request pins that choice.
 Timestamp is a decimal string; upstream is the explicit exclusive original base.
 No identity, timestamp, merge method or branch is inferred from ambient state.
 

@@ -64,8 +64,10 @@ function checkRefs(command, capture) {
     assert.equal(command.get(encoded), data[name] === null ? data[encoded] : null);
   }
 }
-export async function rebasePeer(t, { algorithm = 'sha1', state = 'clean', mutate, handle, reviewCount = 1 } = {}) {
+export async function rebasePeer(t, { algorithm = 'sha1', state = 'clean', profile = 'builtin-attributes-v1', mutate, handle, reviewCount = 1 } = {}) {
   const p = { ...localRebase(algorithm, state), requests: [], errors: [] };
+  p.capture.request.profile = profile;
+  p.capture.preparation.merge_profile = profile;
   if (mutate) mutate(p);
   p.reviews = Array.from({ length: reviewCount }, (_, i) => ({ ...structuredClone(p.capture.review_pages[0].reviews[0]),
     reviewer: reviewCount === 1 ? reviewer : (i + 1).toString(16).padStart(32, '0') }));
@@ -91,7 +93,7 @@ export async function rebasePeer(t, { algorithm = 'sha1', state = 'clean', mutat
         assert.equal(r.method, 'POST');
         const command = new URLSearchParams(r.body.toString()); checkRefs(command, capture);
         assert.equal([...command].length, 13); assert.equal(command.get('profile'), 'path-v1');
-        assert.equal(command.get('merge_profile'), 'builtin-attributes-v1');
+        assert.deepEqual(command.getAll('merge_profile'), [profile]);
         for (const key of ['upstream', 'committer', 'timestamp', 'empty']) assert.equal(command.get(key), capture.request.metadata[key]);
         assert.equal(command.has('method'), false); assert.equal(command.has('author'), false); assert.equal(command.has('message'), false);
         if (capture.preparation.state === 'clean') {

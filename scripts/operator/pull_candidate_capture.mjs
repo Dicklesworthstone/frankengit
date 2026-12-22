@@ -5,7 +5,8 @@ import { createHash, webcrypto } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { decimal, integer, principal, format, text, snapshot, showReply, reviewsReply, subject, subjectReferences, matchSubject, pinned,
   form, oid, utf8 } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
-import { DEFAULT_MERGE_PROFILE, preparationCommand, preparationReply, inspectionReply, multipart, makeBoundary, findBytes,
+import { DEFAULT_MERGE_PROFILE, DEFAULT_REPLAY_PROFILE, supportsReplay,
+  preparationCommand, preparationReply, inspectionReply, multipart, makeBoundary, findBytes,
   METADATA_LIMIT, PREPARATION_LIMIT, BUNDLE_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-candidate.mjs';
 import { CandidateError, candidateFail, candidateKeys, candidateEndpoint, candidateToken, candidateJson,
   candidateRequest, CANDIDATE_IO_LIMITS } from './pull_candidate_io.mjs';
@@ -65,7 +66,8 @@ export function candidateInput(value) {
   const number = String(decimal(value.number, 'candidate PR number', 1));
   if (!['merge-commit', 'squash', 'rebase'].includes(value.method)) candidateFail('invalid_candidate_metadata_or_method');
   const rebase = value.method === 'rebase';
-  if (Object.hasOwn(value, 'profile') && !['path-merge-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2'].includes(value.profile)) {
+  if (Object.hasOwn(value, 'profile') && !(rebase ? supportsReplay(value.profile)
+    : ['path-merge-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2'].includes(value.profile))) {
     candidateFail('invalid_candidate_profile');
   }
   candidateKeys(value.metadata, rebase ? ['upstream', 'committer', 'timestamp', 'empty'] : ['author', 'committer', 'timestamp', 'message']);
@@ -312,7 +314,7 @@ export async function capturePullCandidate(input, token, options = {}) {
     const request = candidateInput(input); candidateToken(token);
     // Old captures had no selector and always sent path-merge-v1. Pin every
     // new request before exchange so offline validation cannot reinterpret it.
-    request.profile ??= DEFAULT_MERGE_PROFILE;
+    request.profile ??= request.method === 'rebase' ? DEFAULT_REPLAY_PROFILE : DEFAULT_MERGE_PROFILE;
     candidateKeys(options, ['timeoutMs', 'signal', 'ca', 'maxWireBytes', 'maxReviewPages'], []);
     const timeout = integer(options.timeoutMs ?? 30000, 'candidate timeout', 1, 300000), signal = options.signal;
     if (signal !== undefined && !(signal instanceof AbortSignal)) candidateFail('invalid_candidate_signal');

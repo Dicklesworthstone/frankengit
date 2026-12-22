@@ -50,6 +50,14 @@ native object ID. Rebase preserves original authors and messages; replacement
 author/message fields are refused. Its explicit upstream, committer, timestamp,
 and empty policy are retained in the same capture schema as the other methods.
 
+To follow an unambiguous move of an unchanged file during a rebase, add
+`profile: 'exact-renames-v1'` alongside `method`. Omit `profile` for
+`builtin-attributes-v1` or use `path-merge-v1` for the legacy comparison.
+The operator records the selected algorithm in the request and sends it
+as `merge_profile` to the native rebase endpoint. The separate wire field
+`profile=path-v1` names the replay command format. Offline validation checks
+the algorithm against the saved preparation before accepting a package.
+
 Identity, commit metadata, and method must be explicitly supplied. No ambient
 Git configuration, current time, author identity, branch selector or token is
 guessed. The same bearer needs the native Git-read and PR-read grants. A read

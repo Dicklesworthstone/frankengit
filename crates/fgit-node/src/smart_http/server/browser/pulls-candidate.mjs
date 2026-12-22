@@ -55,8 +55,11 @@ export function attributeMessage(row) {
 }
 export const DEFAULT_MERGE_PROFILE = 'builtin-attributes-v1';
 export const DEFAULT_REPLAY_PROFILE = 'builtin-attributes-v1';
+export function supportsReplay(profile) {
+  return ['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1'].includes(profile);
+}
 export function replayProfile(value = DEFAULT_REPLAY_PROFILE) {
-  if (!['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1'].includes(value)) fail('Choose a supported replay merge profile.');
+  if (!supportsReplay(value)) fail('Choose a supported replay merge profile.');
   return value;
 }
 export function supportsResolution(profile) {

@@ -35,7 +35,32 @@ async function cli(t, args) {
   child.stderr.on('data', b => { err += b; if (err.length > 1024 * 1024) child.kill('SIGKILL'); });
   const [code, signal] = await once(child, 'close'); clearTimeout(timer); return { code, signal, out, err };
 }
+test('merge-only profiles refuse rebase capture before discovery', async t => {
+  const p = await rebasePeer(t);
+  for (const profile of ['builtin-attributes-compact-v2', 'compact-path-merge-v1', 'recursive-path-merge-v1', '', null, undefined]) {
+    const input = { ...p.input, profile };
+    assert.throws(() => candidateInput(input), { code: 'invalid_candidate_profile' });
+    await assert.rejects(capturePullCandidate(input, token), { code: 'invalid_candidate_profile', phase: 'validation' });
+  }
+  assert.equal(p.requests.length, 0);
+});
+
 for (const algorithm of ['sha1', 'sha256']) {
+  for (const profile of ['exact-renames-v1', 'path-merge-v1', 'builtin-attributes-v1']) {
+    test(`${algorithm}: pin ${profile} throughout rebase capture and offline inspection`, async t => {
+      const p = await rebasePeer(t, { algorithm, profile });
+      const request = { ...p.input };
+      if (profile === 'builtin-attributes-v1') delete request.profile;
+      const { capture, bundle } = await capturePullCandidate(request, token);
+      assert.equal(capture.request.profile, profile);
+      assert.equal(capture.preparation.merge_profile, profile);
+      assert.equal((await validateCandidateCapture(capture, bundle)).artifact.method, 'rebase');
+      const wrong = structuredClone(capture);
+      wrong.request.profile = profile === 'path-merge-v1' ? 'builtin-attributes-v1' : 'path-merge-v1';
+      await assert.rejects(validateCandidateCapture(wrong, bundle));
+      assert.equal(p.requests.length, 4);
+    });
+  }
   test(`${algorithm}: acquire exact native rebase series and transient protected paths`, async t => {
     const p = await rebasePeer(t, { algorithm }), value = await capturePullCandidate(p.input, token);
     assert.equal(value.capture.schema, 'frankengit-pull-candidate-capture-v1');
