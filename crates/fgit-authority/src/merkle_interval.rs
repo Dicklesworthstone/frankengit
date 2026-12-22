@@ -1439,7 +1439,7 @@ mod tests {
             GitHashAlgorithm::Sha1,
             KeyspaceKind::Refs,
             HeadGeneration::try_new(1).unwrap(),
-            e1.clone(),
+            e1,
         )
         .unwrap();
         let sha256 = MerkleIntervalTree::build(

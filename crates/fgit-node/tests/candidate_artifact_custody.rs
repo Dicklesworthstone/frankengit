@@ -114,7 +114,10 @@ fn assert_provenance(report: &TrustedWorkflowRun, manifest: &str) {
         "\"job_success_asserted\":false".into(),
         format!(
             "\"build_input_capsule_id\":\"{}\"",
-            hex(report.artifacts[0].build_input_capsule_id.bytes().as_bytes())
+            hex(report.artifacts[0]
+                .build_input_capsule_id
+                .bytes()
+                .as_bytes())
         ),
         format!(
             "\"check_receipt_id\":\"{}\"",

@@ -15,7 +15,9 @@ use fgit_object_fabric::fabric::{
     ImmutableObjectFabric, PlacementAdmission, StoreRefusal, VerifiedObject,
 };
 use fgit_object_fabric::local::{LocalFilesystemConfig, LocalFilesystemFabric};
-use fgit_object_fabric::{CryptoDigest, DigestAlgorithm, ObjectEnvelope, ObjectKind, SegmentLimits};
+use fgit_object_fabric::{
+    CryptoDigest, DigestAlgorithm, ObjectEnvelope, ObjectKind, SegmentLimits,
+};
 use fgit_resource::{
     Grade, LeakDisposition, ObligationLedger, OpaqueHandle, RegionId, ResourceVector,
 };
@@ -50,15 +52,15 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn tenant(byte: u8) -> TenantId {
+const fn tenant(byte: u8) -> TenantId {
     TenantId::from_bytes([byte; 16])
 }
 
-fn repo(byte: u8) -> RepositoryId {
+const fn repo(byte: u8) -> RepositoryId {
     RepositoryId::from_bytes([byte; 16])
 }
 
-fn incarnation(byte: u8) -> RepositoryIncarnationId {
+const fn incarnation(byte: u8) -> RepositoryIncarnationId {
     RepositoryIncarnationId::from_bytes([byte; 16])
 }
 
@@ -295,8 +297,10 @@ fn tenant_scoped_dedup_saves_over_40_percent_disk_and_isolates_foreign_tenants_d
 
         let repo_a_root = tmp.path().join("repo-a");
         let repo_b_root = tmp.path().join("repo-b");
-        let fabric_a = open_repo_fabric(repo_a_root.clone(), b"repo-a-ns".to_vec(), Some(attached_a));
-        let fabric_b = open_repo_fabric(repo_b_root.clone(), b"repo-b-ns".to_vec(), Some(attached_b));
+        let fabric_a =
+            open_repo_fabric(repo_a_root.clone(), b"repo-a-ns".to_vec(), Some(attached_a));
+        let fabric_b =
+            open_repo_fabric(repo_b_root.clone(), b"repo-b-ns".to_vec(), Some(attached_b));
 
         // Seed 24 identical 8 KiB blobs into both Repo A and Repo B locally first.
         let mut oids = Vec::new();
@@ -316,10 +320,22 @@ fn tenant_scoped_dedup_saves_over_40_percent_disk_and_isolates_foreign_tenants_d
         // Migrate both repos to the shared tenant pool and remove redundant local loose copies.
         for (oid, payload) in &oids {
             let r_a = pool
-                .admit_object_quarantined(&member_a, ObjectKind::Blob, payload, *oid, 32 * 1024 * 1024)
+                .admit_object_quarantined(
+                    &member_a,
+                    ObjectKind::Blob,
+                    payload,
+                    *oid,
+                    32 * 1024 * 1024,
+                )
                 .expect("admit A");
             let r_b = pool
-                .admit_object_quarantined(&member_b, ObjectKind::Blob, payload, *oid, 32 * 1024 * 1024)
+                .admit_object_quarantined(
+                    &member_b,
+                    ObjectKind::Blob,
+                    payload,
+                    *oid,
+                    32 * 1024 * 1024,
+                )
                 .expect("admit B");
             assert_eq!(r_a, r_b, "admission receipts must be indistinguishable");
             let reclaimed_a = fabric_a
@@ -519,7 +535,11 @@ fn fail_closed_refusals_hash_mismatch_encryption_mismatch_and_corruption() {
         let attached = Arc::new(
             fgit_object_fabric::AttachedDedupPool::open_from_binding(&binding).expect("attached"),
         );
-        let fabric = open_repo_fabric(tmp.path().join("repo-1"), b"repo-1-ns".to_vec(), Some(attached));
+        let fabric = open_repo_fabric(
+            tmp.path().join("repo-1"),
+            b"repo-1-ns".to_vec(),
+            Some(attached),
+        );
         let read_err = fabric
             .read_whole_bounded(oid, 1024 * 1024)
             .expect_err("corrupt pool object must fail closed on read");
@@ -701,9 +721,7 @@ fn multi_repo_retention_gc_ordering_and_mid_gc_cancellation() {
             pool.verify_object_in_pool(*oid, None)
                 .expect("shared object intact after mid-GC cancel");
         }
-        let staging_leftover = fs::read_dir(pool_root.join("staging"))
-            .unwrap()
-            .count();
+        let staging_leftover = fs::read_dir(pool_root.join("staging")).unwrap().count();
         assert_eq!(staging_leftover, 0, "zero leaked staging files on cancel");
 
         // 3. Complete GC with Repo B active -> deletes ONLY Repo A's exclusive objects, preserves all 6 shared!

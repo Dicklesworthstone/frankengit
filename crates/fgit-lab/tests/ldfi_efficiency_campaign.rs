@@ -166,7 +166,7 @@ impl PlantedBugHarness {
         }
     }
 
-    fn baseline_steps(&self) -> Vec<LdfiProtocolStep> {
+    fn baseline_steps() -> Vec<LdfiProtocolStep> {
         vec![
             LdfiProtocolStep {
                 concrete_index: 0,
@@ -227,8 +227,8 @@ impl PlantedBugHarness {
         ]
     }
 
-    fn violating_steps(&self, bug: PlantedBugClass) -> Vec<LdfiProtocolStep> {
-        let mut steps = self.baseline_steps();
+    fn violating_steps(bug: PlantedBugClass) -> Vec<LdfiProtocolStep> {
+        let mut steps = Self::baseline_steps();
         let next_idx = u32::try_from(steps.len()).unwrap_or(u32::MAX);
         match bug {
             PlantedBugClass::LostResponseDuplicateDecision => {
@@ -341,7 +341,7 @@ impl PlantedBugHarness {
         steps
     }
 
-    fn required_step_labels(bug: PlantedBugClass) -> &'static [&'static str] {
+    const fn required_step_labels(bug: PlantedBugClass) -> &'static [&'static str] {
         match bug {
             PlantedBugClass::LostResponseDuplicateDecision => {
                 &["seal-tx0", "publish-tx0", "violating-duplicate-decision"]
@@ -426,7 +426,7 @@ impl LdfiSubject for PlantedBugHarness {
             genesis_generation: 1,
             lineage,
             formula: Some(formula),
-            steps: self.baseline_steps(),
+            steps: Self::baseline_steps(),
         })
     }
 
@@ -437,21 +437,22 @@ impl LdfiSubject for PlantedBugHarness {
     ) -> Result<FaultRunOutcome, String> {
         let has_primary = faults.contains(&self.primary);
         let has_backup = faults.contains(&self.backup);
-        if let Some(bug) = self.bug {
-            if has_primary && has_backup {
-                return Ok(FaultRunOutcome::Violated(LdfiViolation {
-                    invariant: bug.invariant(),
-                    detail: format!(
-                        "planted {} violated {} under {} (seed={seed})",
-                        bug.name(),
-                        bug.invariant().as_str(),
-                        self.domain.as_str()
-                    ),
-                    trace_name: format!("planted_{}_{}", bug.name(), self.domain.as_str()),
-                    genesis_generation: 1,
-                    steps: self.violating_steps(bug),
-                }));
-            }
+        if let Some(bug) = self.bug
+            && has_primary
+            && has_backup
+        {
+            return Ok(FaultRunOutcome::Violated(LdfiViolation {
+                invariant: bug.invariant(),
+                detail: format!(
+                    "planted {} violated {} under {} (seed={seed})",
+                    bug.name(),
+                    bug.invariant().as_str(),
+                    self.domain.as_str()
+                ),
+                trace_name: format!("planted_{}_{}", bug.name(), self.domain.as_str()),
+                genesis_generation: 1,
+                steps: Self::violating_steps(bug),
+            }));
         }
         // When primary was cut alone, the redundant recovery path (`backup`)
         // absorbed the fault; emit its dynamic support clause for LDFI feedback.
@@ -462,7 +463,7 @@ impl LdfiSubject for PlantedBugHarness {
         };
         Ok(FaultRunOutcome::InvariantHeld {
             recovered_support_clause: recovered,
-            steps: self.baseline_steps(),
+            steps: Self::baseline_steps(),
         })
     }
 
@@ -730,7 +731,7 @@ fn hierarchical_ddmin_shrinks_superset_fault_cut_and_proves_strict_1_minimality(
             // Feed a 3-fault cut `{p, b, distraction}` with extra unrelated steps directly
             // through LDFI's shrinker by injecting a 3-clause formula requiring all three!
             let orig_faults = vec![p.clone(), b.clone(), distraction.clone()];
-            let orig_steps = subj.violating_steps(bug);
+            let orig_steps = PlantedBugHarness::violating_steps(bug);
             let reduced = fgit_lab::minimize::minimize_hierarchical_pair(
                 &orig_faults,
                 &orig_steps,

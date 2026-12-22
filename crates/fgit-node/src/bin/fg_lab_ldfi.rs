@@ -111,10 +111,8 @@ struct ScratchDir {
 impl ScratchDir {
     fn new(label: &str) -> Result<Self, String> {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "fg-lab-ldfi-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("fg-lab-ldfi-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)
             .map_err(|e| format!("create scratch dir {}: {e}", path.display()))?;
@@ -621,8 +619,9 @@ impl<'a> OneNodeLdfiSubject<'a> {
                 let _ = node.shutdown();
                 return Ok(FaultRunOutcome::Violated(LdfiViolation {
                     invariant: InvariantId::Inv005AntiRollbackHigherRoot,
-                    detail: "planted mutant: policy epoch rolled back after withholding higher root"
-                        .into(),
+                    detail:
+                        "planted mutant: policy epoch rolled back after withholding higher root"
+                            .into(),
                     trace_name: format!("planted_rollback_{}", self.format.as_str()),
                     genesis_generation: 1,
                     steps,
@@ -671,14 +670,14 @@ impl<'a> OneNodeLdfiSubject<'a> {
                     None
                 },
             };
-            let check_res = node
-                .runtime()
-                .block_on(node.verify_attenuated_capability_submission_in(
-                    &make_req(&node),
-                    Some(&submission),
-                    CapabilityGrantPolicyMode::RequireAsymmetricChain,
-                    &exp_live,
-                ));
+            let check_res =
+                node.runtime()
+                    .block_on(node.verify_attenuated_capability_submission_in(
+                        &make_req(&node),
+                        Some(&submission),
+                        CapabilityGrantPolicyMode::RequireAsymmetricChain,
+                        &exp_live,
+                    ));
             if check_res.is_ok() {
                 let _ = node.shutdown();
                 return Ok(FaultRunOutcome::Violated(LdfiViolation {
@@ -698,18 +697,19 @@ impl<'a> OneNodeLdfiSubject<'a> {
 
         // Fault: CorruptObject on checkpoint manifest -> verify fail-closed without silent rollback (INV-005)!
         if has_corrupt_obj {
-            let ckpt = node
-                .runtime()
-                .block_on(
-                    node.checkpoint_outcomes_in(&make_req(&node), OutcomeCheckpointLimits::default()),
-                )
-                .map_err(|e| format!("checkpoint_outcomes_in: {e}"))?;
+            let ckpt =
+                node.runtime()
+                    .block_on(node.checkpoint_outcomes_in(
+                        &make_req(&node),
+                        OutcomeCheckpointLimits::default(),
+                    ))
+                    .map_err(|e| format!("checkpoint_outcomes_in: {e}"))?;
             let gen_after_ckpt = ckpt.generation.get();
             // Corrupt every manifest file under storage_root/manifests to test fail-closed!
             let manifests_dir = storage_root.join("manifests");
             if manifests_dir.is_dir() {
-                for entry in fs::read_dir(&manifests_dir)
-                    .map_err(|e| format!("read manifests dir: {e}"))?
+                for entry in
+                    fs::read_dir(&manifests_dir).map_err(|e| format!("read manifests dir: {e}"))?
                 {
                     let path = entry.map_err(|e| format!("dir entry: {e}"))?.path();
                     if path.is_file() {
@@ -736,9 +736,8 @@ impl<'a> OneNodeLdfiSubject<'a> {
             }
         } else {
             // Also verify a live secondary branch update (exact predecessor CAS -> INV-001).
-            let update_key =
-                IdempotencyKey::new(format!("ldfi-branch-update-{seed}").into_bytes())
-                    .map_err(|e| format!("update key: {e:?}"))?;
+            let update_key = IdempotencyKey::new(format!("ldfi-branch-update-{seed}").into_bytes())
+                .map_err(|e| format!("update key: {e:?}"))?;
             let sess_upd = LoopbackReceiveSession::authenticated(OWNER, update_key);
             let update = RefCommand {
                 name: agent_ref,
@@ -895,13 +894,34 @@ impl LdfiSubject for OneNodeLdfiSubject<'_> {
             )
             .map_err(|e| e.to_string())?;
         lineage
-            .record_edge(n0, n1, 1, "admit_initial_patch", 2, Some(self.hook_lose_resp.clone()))
+            .record_edge(
+                n0,
+                n1,
+                1,
+                "admit_initial_patch",
+                2,
+                Some(self.hook_lose_resp.clone()),
+            )
             .map_err(|e| e.to_string())?;
         lineage
-            .record_edge(n1, n2, 2, "publish_revocations", 3, Some(self.hook_revoke_mid.clone()))
+            .record_edge(
+                n1,
+                n2,
+                2,
+                "publish_revocations",
+                3,
+                Some(self.hook_revoke_mid.clone()),
+            )
             .map_err(|e| e.to_string())?;
         lineage
-            .record_edge(n2, n3, 3, "admit_branch_update", 4, Some(self.hook_delay_reply.clone()))
+            .record_edge(
+                n2,
+                n3,
+                3,
+                "admit_branch_update",
+                4,
+                Some(self.hook_delay_reply.clone()),
+            )
             .map_err(|e| e.to_string())?;
 
         // Initial conjunctive support formula over primary critical hooks (LDFI discovers
@@ -952,7 +972,9 @@ impl LdfiSubject for OneNodeLdfiSubject<'_> {
             PlantedMutant::DuplicateDecision => {
                 steps.iter().any(|s| s.label == "seal-seed")
                     && steps.iter().any(|s| s.label == "publish-seed")
-                    && steps.iter().any(|s| s.label == "planted-duplicate-decision")
+                    && steps
+                        .iter()
+                        .any(|s| s.label == "planted-duplicate-decision")
             }
             PlantedMutant::SplitRefForge => {
                 steps.iter().any(|s| s.label == "seal-seed")
@@ -961,7 +983,9 @@ impl LdfiSubject for OneNodeLdfiSubject<'_> {
             PlantedMutant::StalePredecessor => {
                 steps.iter().any(|s| s.label == "seal-seed")
                     && steps.iter().any(|s| s.label == "publish-seed")
-                    && steps.iter().any(|s| s.label == "planted-stale-predecessor-cas")
+                    && steps
+                        .iter()
+                        .any(|s| s.label == "planted-stale-predecessor-cas")
             }
             PlantedMutant::RollbackHigherRoot => {
                 steps.iter().any(|s| s.label == "seal-seed")
@@ -975,7 +999,9 @@ impl LdfiSubject for OneNodeLdfiSubject<'_> {
                     && steps.iter().any(|s| s.label == "publish-seed")
                     && steps.iter().any(|s| s.label == "seal-revoke-hop1")
                     && steps.iter().any(|s| s.label == "publish-revoke-hop1")
-                    && steps.iter().any(|s| s.label == "planted-post-revocation-admit")
+                    && steps
+                        .iter()
+                        .any(|s| s.label == "planted-post-revocation-admit")
             }
             PlantedMutant::None => !steps.is_empty(),
         }
@@ -1327,8 +1353,16 @@ mod tests {
         let ce = &report.violations[0];
         assert_eq!(ce.invariant, InvariantId::Inv002AtMostOnceTerminal);
         assert_eq!(ce.minimal_faults.len(), 2);
-        assert!(ce.minimal_faults.iter().any(|f| f.kind == FaultKind::LoseResponse));
-        assert!(ce.minimal_faults.iter().any(|f| f.kind == FaultKind::CrashAfterCommit));
+        assert!(
+            ce.minimal_faults
+                .iter()
+                .any(|f| f.kind == FaultKind::LoseResponse)
+        );
+        assert!(
+            ce.minimal_faults
+                .iter()
+                .any(|f| f.kind == FaultKind::CrashAfterCommit)
+        );
         assert_eq!(ce.minimal_steps.len(), 3);
         let lean = render_ldfi_lean_vectors(&[project_ldfi_counterexample(ce)]);
         assert!(lean.contains(".publish 2 3"));

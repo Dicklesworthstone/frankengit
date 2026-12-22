@@ -28,7 +28,7 @@ fn slo_tail_budget_gate_preserves_arrival_order_and_fails_closed_on_one_percent_
             &arrival_ns,
             cfg,
             PosteriorRadiusSpec::fixed(500),
-            pop.clone(),
+            pop,
             format!("fgit-slo-{domain}"),
         )
         .expect("tail budget evaluation");
@@ -57,7 +57,7 @@ fn slo_tail_budget_gate_preserves_arrival_order_and_fails_closed_on_one_percent_
             &healthy_ns,
             cfg,
             PosteriorRadiusSpec::fixed(500),
-            pop.clone(),
+            pop,
             format!("fgit-slo-{domain}"),
         )
         .expect("clean tail eval");

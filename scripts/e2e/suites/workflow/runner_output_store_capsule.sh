@@ -59,7 +59,8 @@ main() {
     local node="$work/${fmt}-node"
     local runs="$work/${fmt}-runs"
     local store="$work/${fmt}-store"
-    mkdir -m 700 -p "$runs" "$store"
+    mkdir -p "$runs" "$store"
+    chmod 700 "$runs" "$store"
 
     python3 - "$src" "$fmt" <<'PY'
 import hashlib, pathlib, sys, zlib

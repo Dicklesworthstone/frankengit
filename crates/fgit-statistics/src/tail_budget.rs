@@ -385,7 +385,7 @@ pub struct TailEvidenceIdentity {
 impl TailEvidenceIdentity {
     /// Convenience constructor for standard benchmark / SLO traces.
     #[must_use]
-    pub fn new(population: AsciiSlug, selection: AsciiSlug, fingerprint_tag: String) -> Self {
+    pub const fn new(population: AsciiSlug, selection: AsciiSlug, fingerprint_tag: String) -> Self {
         Self {
             population,
             selection,
@@ -421,7 +421,7 @@ pub fn exact_cvar_us(samples_us: &[u64], alpha_ppm: u32) -> Result<u64, TailBudg
     if samples_us.is_empty() {
         return Err(TailBudgetRefusal::EmptySamples);
     }
-    if alpha_ppm == 0 || alpha_ppm as u64 >= TAIL_PPM_SCALE {
+    if alpha_ppm == 0 || u64::from(alpha_ppm) >= TAIL_PPM_SCALE {
         return Err(TailBudgetRefusal::InvalidAlphaPpm(alpha_ppm));
     }
     let mut sorted = samples_us.to_vec();
@@ -478,7 +478,7 @@ pub fn wasserstein_dro_penalty_us(
     epsilon_us: u64,
     alpha_ppm: u32,
 ) -> Result<u64, TailBudgetRefusal> {
-    if alpha_ppm == 0 || alpha_ppm as u64 >= TAIL_PPM_SCALE {
+    if alpha_ppm == 0 || u64::from(alpha_ppm) >= TAIL_PPM_SCALE {
         return Err(TailBudgetRefusal::InvalidAlphaPpm(alpha_ppm));
     }
     if epsilon_us == 0 {
@@ -721,8 +721,8 @@ pub fn evaluate_tail_budget(
     let fingerprint = Digest::new(alg, fp_bytes);
 
     let evidence = StatisticalEvidenceBody {
-        population: identity.population.clone(),
-        selection: identity.selection.clone(),
+        population: identity.population,
+        selection: identity.selection,
         window,
         regime,
         policy: selection,

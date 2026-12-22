@@ -671,7 +671,7 @@ fn decode_hex_exact(
         )));
     }
     let mut out = Vec::with_capacity(expected_bytes);
-    for pair in raw.as_bytes().chunks_exact(2) {
+    for pair in raw.as_bytes().as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or_else(|| {
             VerifierAttestationRefusal::MalformedJson(format!("invalid hex in '{field}'"))
         })?;

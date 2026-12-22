@@ -93,11 +93,21 @@ impl Fixture {
             "blob",
             workflow.as_bytes(),
         );
-        let input_oid = loose(&source, format, GitObjectKind::Blob, "blob", b"seed-input\n");
+        let input_oid = loose(
+            &source,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            b"seed-input\n",
+        );
         let mut tree = Vec::new();
         for (mode, name, oid) in [
             (b"100644".as_slice(), b"input.txt".as_slice(), input_oid),
-            (b"100644".as_slice(), b"workflow.yml".as_slice(), workflow_oid),
+            (
+                b"100644".as_slice(),
+                b"workflow.yml".as_slice(),
+                workflow_oid,
+            ),
         ] {
             tree.extend_from_slice(mode);
             tree.push(b' ');
@@ -172,8 +182,9 @@ impl Fixture {
         run_id_byte: u8,
         limits: WorkflowLimits,
     ) -> Result<TrustedWorkflowRun, fgit_node::TrustedWorkflowFailure> {
-        self.node().runtime().block_on(
-            self.node().run_trusted_workflow_with_artifacts_in(
+        self.node()
+            .runtime()
+            .block_on(self.node().run_trusted_workflow_with_artifacts_in(
                 &self.node().request_context(),
                 &RefName::try_new(b"refs/heads/main").expect("main ref"),
                 b"workflow.yml",
@@ -183,8 +194,7 @@ impl Fixture {
                 (None, Some(self.tip)),
                 limits,
                 Some(contract),
-            ),
-        )
+            ))
     }
 }
 
@@ -260,7 +270,10 @@ jobs:
         let store_root = fixture.private_dir("artifacts");
         let contract = TrustedWorkflowArtifactConfig::new_with_logs(
             store_root.clone(),
-            vec![TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"out.bin").unwrap()],
+            vec![
+                TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"out.bin")
+                    .unwrap(),
+            ],
             4096,
             16_384,
         )
@@ -294,8 +307,7 @@ jobs:
         assert!(!art_manifest.contains("\"build_input_capsule_id\":null"));
         assert!(!art_manifest.contains("\"check_receipt_id\":null"));
 
-        let log_manifest =
-            fs::read_to_string(run.run_directory.join("job-000-logs.json")).unwrap();
+        let log_manifest = fs::read_to_string(run.run_directory.join("job-000-logs.json")).unwrap();
         assert!(log_manifest.contains(&format!("\"build_input_capsule_id\":\"{capsule_hex}\"")));
         assert!(log_manifest.contains(&format!("\"check_receipt_id\":\"{log_receipt_hex}\"")));
         assert!(log_manifest.contains("\"cache_reuse_authorized\":false"));
@@ -317,7 +329,10 @@ jobs:
         let inspected = local_store
             .inspect(&art.outputs[0].artifact_id, &op)
             .unwrap();
-        assert_eq!(inspected.build_capsule_id(), Some(&art.build_input_capsule_id));
+        assert_eq!(
+            inspected.build_capsule_id(),
+            Some(&art.build_input_capsule_id)
+        );
         assert_eq!(inspected.check_receipt_id(), Some(&art.check_receipt_id));
 
         // Verify durable fgit_runner::output_store::FileOutputStore custody & pin!
@@ -422,7 +437,10 @@ jobs:
             Some(saved_pin),
             &live,
         );
-        assert!(matches!(rollback, Err(OutputStoreRefusal::CheckpointMismatch)));
+        assert!(matches!(
+            rollback,
+            Err(OutputStoreRefusal::CheckpointMismatch)
+        ));
         fs::write(&journal_path, &original_journal).unwrap();
     }
 }
@@ -443,7 +461,10 @@ jobs:
 
     let fork_cfg = TrustedWorkflowArtifactConfig::new(
         store_root.clone(),
-        vec![TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"artifact.txt").unwrap()],
+        vec![
+            TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"artifact.txt")
+                .unwrap(),
+        ],
         4096,
         16_384,
     )
@@ -597,7 +618,10 @@ jobs:
     let op = ArtifactOperation::new(1024 * 1024, Duration::from_secs(30), &live).unwrap();
 
     // 1. Bit-flipped stored output blob MUST fail closed on read/export!
-    let scope_dir = store_root.join(format!("scope-{}", hex(scope.commitment().bytes().as_bytes())));
+    let scope_dir = store_root.join(format!(
+        "scope-{}",
+        hex(scope.commitment().bytes().as_bytes())
+    ));
     let blob_path = scope_dir.join(hex(produced.outputs[0].artifact_id.bytes().as_bytes()));
     let original = fs::read(&blob_path).unwrap();
     let mut tampered = original.clone();
@@ -705,13 +729,22 @@ jobs:
         .expect("cancelled workflow settles cleanly");
     assert!(!cancelled.succeeded());
     assert!(cancelled.artifacts.is_empty());
-    assert!(!cancelled.run_directory.join("job-000-artifacts.json").exists());
-    assert!(!fs::read_dir(&cancelled.run_directory).unwrap().any(|entry| {
-        entry
+    assert!(
+        !cancelled
+            .run_directory
+            .join("job-000-artifacts.json")
+            .exists()
+    );
+    assert!(
+        !fs::read_dir(&cancelled.run_directory)
             .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".pending")
-    }));
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".pending")
+            })
+    );
     assert_eq!(fs::read_dir(&cancel_root).unwrap().count(), 0);
 }

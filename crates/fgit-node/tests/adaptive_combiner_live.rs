@@ -16,8 +16,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn temp_storage(label: &str) -> PathBuf {
     let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("fgit-x3lm-{label}-{}-{seq}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("fgit-x3lm-{label}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create temp storage");
     root
@@ -74,10 +73,18 @@ fn one_node_adaptive_combiner_calibrates_sheds_recovers_and_persists_telemetry_d
             drop(guard);
         }
         assert_eq!(node.adaptive_combiner().regime(), CombinerRegime::Steady);
-        assert_eq!(node.adaptive_combiner().active_batch_bounds().max_decisions(), 32);
+        assert_eq!(
+            node.adaptive_combiner()
+                .active_batch_bounds()
+                .max_decisions(),
+            32
+        );
 
         let telemetry_path = root.join("maintenance").join("adaptive-combiner.json");
-        assert!(telemetry_path.is_file(), "derived telemetry JSON must be persisted ({tag})");
+        assert!(
+            telemetry_path.is_file(),
+            "derived telemetry JSON must be persisted ({tag})"
+        );
         let telemetry = std::fs::read_to_string(&telemetry_path).expect("read telemetry");
         assert!(telemetry.contains("\"schema\":\"frankengit.adaptive-combiner-telemetry.v1\""));
         assert!(telemetry.contains("\"regime\":\"steady\""));
@@ -97,7 +104,10 @@ fn one_node_adaptive_combiner_calibrates_sheds_recovers_and_persists_telemetry_d
         assert_eq!(node.adaptive_combiner().shed_count(), 1);
         drop((g1, g2, g3));
         // After RAII drop, slot 1 enters cleanly again!
-        let g_after = node.adaptive_combiner().try_enter().expect("recovered slot");
+        let g_after = node
+            .adaptive_combiner()
+            .try_enter()
+            .expect("recovered slot");
         assert_eq!(g_after.entered_depth(), 1);
         drop(g_after);
 
@@ -107,7 +117,16 @@ fn one_node_adaptive_combiner_calibrates_sheds_recovers_and_persists_telemetry_d
         for _ in 0..12 {
             let rec = node
                 .adaptive_combiner()
-                .record_commit_with_interarrival(&root, fmt, 8_192, 4, 2, 420_000, 20_000, sha_for(fmt))
+                .record_commit_with_interarrival(
+                    &root,
+                    fmt,
+                    8_192,
+                    4,
+                    2,
+                    420_000,
+                    20_000,
+                    sha_for(fmt),
+                )
                 .expect("stall receipt");
             if let Some(card) = rec.regime_transition_card {
                 card.verify_digest().expect("transition card valid");
@@ -119,10 +138,16 @@ fn one_node_adaptive_combiner_calibrates_sheds_recovers_and_persists_telemetry_d
             node.adaptive_combiner().regime(),
             CombinerRegime::ConservativeFallback
         );
-        assert_eq!(node.adaptive_combiner().active_batch_bounds().max_decisions(), 1);
+        assert_eq!(
+            node.adaptive_combiner()
+                .active_batch_bounds()
+                .max_decisions(),
+            1
+        );
 
         // 4. Instant static rollback toggle works without node restart.
-        node.adaptive_combiner().set_mode(CombinerWindowMode::Static);
+        node.adaptive_combiner()
+            .set_mode(CombinerWindowMode::Static);
         assert_eq!(
             node.adaptive_combiner().regime(),
             CombinerRegime::StaticRollback

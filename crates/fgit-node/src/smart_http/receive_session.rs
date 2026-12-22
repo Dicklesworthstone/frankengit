@@ -172,7 +172,8 @@ impl OneNode {
         let elapsed_us = u64::try_from(combiner_started.elapsed().as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
-        let batch_size = u32::try_from(validated.request().commands.len().max(1)).unwrap_or(u32::MAX);
+        let batch_size =
+            u32::try_from(validated.request().commands.len().max(1)).unwrap_or(u32::MAX);
         let payload_bytes: u64 = validated
             .request()
             .commands

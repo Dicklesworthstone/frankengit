@@ -239,7 +239,10 @@ fn merkle_interval_100k_bandwidth_and_anti_rollback_dual_hash() {
         ));
     }
 
-    write_optional_artifact("merkle_100k.json", &format!("{{{}}}", format_jsons.join(",")));
+    write_optional_artifact(
+        "merkle_100k.json",
+        &format!("{{{}}}", format_jsons.join(",")),
+    );
 }
 
 /// 2. 3-Cell Partitioned Burst + Real OS SIGKILL Mid-Escrow-Debit Conservation +
@@ -300,7 +303,10 @@ fn escrow_partition_3cell_conservation_real_sigkill_recovery_and_heal() {
         }
         line.clear();
     }
-    assert!(ready, "cell1 child never reached READY_AFTER_25 before SIGKILL");
+    assert!(
+        ready,
+        "cell1 child never reached READY_AFTER_25 before SIGKILL"
+    );
 
     // Deliver REAL OS SIGKILL to partitioned Cell 1 right after debiting 25/30!
     child.kill().expect("SIGKILL cell1");
@@ -444,9 +450,10 @@ fn escrow_partition_3cell_conservation_real_sigkill_recovery_and_heal() {
             assert!(part_total <= 100);
 
             // Heal partition: transfer remaining unallocated=10 into Cell 1 cleanly!
-            let topup = replenish_cell_from_authority_durable(&mut ledger, &mut c1, &s1, cx, 10, true)
-                .await
-                .expect("post-heal lease topup");
+            let topup =
+                replenish_cell_from_authority_durable(&mut ledger, &mut c1, &s1, cx, 10, true)
+                    .await
+                    .expect("post-heal lease topup");
             assert_eq!(topup.amount, 10);
             assert_eq!(ledger.unallocated(), 0);
             ledger.verify_quiescence().unwrap();
@@ -528,13 +535,9 @@ fn escrow_fallback_toggle_and_planted_oversubscription_mutant_control() {
     )
     .expect("fallback ledger");
 
-    let mut fallback_cell = LocalCellEscrow::new_unhydrated(
-        TENANT,
-        1,
-        EscrowMode::DirectAuthorityFallback,
-        2_000,
-    )
-    .unwrap();
+    let mut fallback_cell =
+        LocalCellEscrow::new_unhydrated(TENANT, 1, EscrowMode::DirectAuthorityFallback, 2_000)
+            .unwrap();
     fallback_cell.hydrate_from_durable(0, 0, 0).unwrap();
 
     // Local escrow debit MUST refuse with DirectAuthorityRequired when escrow_enabled=false.
@@ -578,7 +581,8 @@ fn escrow_fallback_toggle_and_planted_oversubscription_mutant_control() {
     let post_crash_buggy_reset_c1 = 30_u64;
     let c2_used = 30_u64;
     let c3_used = 30_u64;
-    let mutant_true_global_used = pre_crash_committed_c1 + post_crash_buggy_reset_c1 + c2_used + c3_used;
+    let mutant_true_global_used =
+        pre_crash_committed_c1 + post_crash_buggy_reset_c1 + c2_used + c3_used;
     let mutant_caught = mutant_true_global_used > mutant_ledger.global_quota();
     assert!(
         mutant_caught,
@@ -617,7 +621,13 @@ fn mid_reconciliation_and_mid_lease_cancellation_plus_sigterm_containment() {
 
     // (a) Mid-reconciliation cooperative cancellation.
     let base: Vec<IntervalEntry> = (0..1_000)
-        .map(|i| IntervalEntry::new(format!("refs/heads/k-{i:04}").into_bytes(), digest_for(i, 1)).unwrap())
+        .map(|i| {
+            IntervalEntry::new(
+                format!("refs/heads/k-{i:04}").into_bytes(),
+                digest_for(i, 1),
+            )
+            .unwrap()
+        })
         .collect();
     let mut mutated = base.clone();
     mutated[500].value_digest = digest_for(500, 999);
@@ -760,7 +770,9 @@ fn saguw_child_entrypoint() {
         return;
     };
     let db_path = PathBuf::from(std::env::var("FGIT_SAGUW_CHILD_DB").expect("CHILD_DB"));
-    let rt = RuntimeProfile::verification().build().expect("child runtime");
+    let rt = RuntimeProfile::verification()
+        .build()
+        .expect("child runtime");
     let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
     let cx = auth_cx.fsqlite();
 

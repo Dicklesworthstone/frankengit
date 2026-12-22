@@ -52,10 +52,8 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(label: &str) -> Self {
         let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fgit-8259-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("fgit-8259-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -315,8 +313,9 @@ fn live_node_multi_hop_offline_verify_cascade_revocation_and_anti_rollback_sha1_
         );
 
         // 5. Revoke third-party verifier key on a fresh token -> IMMEDIATELY refused!
-        let verifier_cap_id =
-            revocation_id_to_capability_id(derive_capability_verifier_key_id(&pubkey(&VERIFIER_SEED)));
+        let verifier_cap_id = revocation_id_to_capability_id(derive_capability_verifier_key_id(
+            &pubkey(&VERIFIER_SEED),
+        ));
         node.runtime()
             .block_on(node.publish_capability_revocations_durable_in(
                 &req(&node),
@@ -332,7 +331,9 @@ fn live_node_multi_hop_offline_verify_cascade_revocation_and_anti_rollback_sha1_
         assert_eq!(root_epoch3.revocation_root_epoch, 3);
         assert_eq!(root_epoch3.leaf_count, 2);
         assert!(tree_epoch3.is_revoked(&hop1_id));
-        assert!(tree_epoch3.is_revoked(&derive_capability_verifier_key_id(&pubkey(&VERIFIER_SEED))));
+        assert!(
+            tree_epoch3.is_revoked(&derive_capability_verifier_key_id(&pubkey(&VERIFIER_SEED)))
+        );
 
         node.shutdown().expect("shutdown cleanly");
     }
@@ -348,7 +349,10 @@ fn live_node_refuses_downgrade_suffix_truncation_cross_domain_and_cancellation()
     let wide_ref = RefName::try_new(b"refs/heads/main").expect("wide ref");
     let publish_ops = ClassSet::from_classes(&[OperationClass::PublishRefTransaction]);
 
-    fn base_exp<'a>(r: &'a RefName, publish_ops: ClassSet) -> NodeCapabilityAdmissionExpectation<'a> {
+    fn base_exp<'a>(
+        r: &'a RefName,
+        publish_ops: ClassSet,
+    ) -> NodeCapabilityAdmissionExpectation<'a> {
         NodeCapabilityAdmissionExpectation {
             trusted_issuer_pubkey: pubkey(&ISSUER_SEED),
             producer_pubkey: Some(pubkey(&PRODUCER_SEED)),

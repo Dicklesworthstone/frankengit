@@ -529,7 +529,7 @@ impl LocalFilesystemFabric {
 
     /// Returns the attached opt-in cross-repository dedup pool backing, if any.
     #[must_use]
-    pub fn attached_dedup_pool(&self) -> Option<&Arc<crate::dedup_pool::AttachedDedupPool>> {
+    pub const fn attached_dedup_pool(&self) -> Option<&Arc<crate::dedup_pool::AttachedDedupPool>> {
         self.dedup_pool.as_ref()
     }
 
@@ -1306,24 +1306,24 @@ impl LocalFilesystemFabric {
         }
         match self.read_loose_header_bounded(identity, maximum_payload_bytes) {
             Ok(header) => Ok(header),
-            Err(StoreRefusal::ObjectAbsent) => match self
-                .read_batch_segment_header_bounded(identity, maximum_payload_bytes)
-            {
-                Ok(header) => Ok(header),
-                Err(StoreRefusal::ObjectAbsent) => {
-                    if let Some(pool) = &self.dedup_pool {
-                        pool.read_header_bounded(
-                            identity,
-                            maximum_payload_bytes,
-                            self.max_stored_object_bytes,
-                            &self.envelope_limits,
-                        )
-                    } else {
-                        Err(StoreRefusal::ObjectAbsent)
+            Err(StoreRefusal::ObjectAbsent) => {
+                match self.read_batch_segment_header_bounded(identity, maximum_payload_bytes) {
+                    Ok(header) => Ok(header),
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        if let Some(pool) = &self.dedup_pool {
+                            pool.read_header_bounded(
+                                identity,
+                                maximum_payload_bytes,
+                                self.max_stored_object_bytes,
+                                &self.envelope_limits,
+                            )
+                        } else {
+                            Err(StoreRefusal::ObjectAbsent)
+                        }
                     }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            },
+            }
             Err(error) => Err(error),
         }
     }

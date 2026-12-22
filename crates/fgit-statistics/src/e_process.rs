@@ -598,8 +598,5 @@ impl BoundedRatioEProcess {
 /// preserves the lower-bound soundness `W'_mix <= W_mix`.
 #[must_use]
 pub const fn mix_e_wealth_ppm(wealth_a_ppm: u128, wealth_b_ppm: u128) -> u128 {
-    let half_a = wealth_a_ppm / 2;
-    let half_b = wealth_b_ppm / 2;
-    let rem_carry = ((wealth_a_ppm & 1) + (wealth_b_ppm & 1)) / 2;
-    half_a + half_b + rem_carry
+    u128::midpoint(wealth_a_ppm, wealth_b_ppm)
 }

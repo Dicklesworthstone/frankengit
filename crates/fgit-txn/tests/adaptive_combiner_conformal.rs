@@ -125,9 +125,8 @@ fn make_obs(
 #[test]
 fn mondrian_crc_stratum_isolation_merge_fallback_and_galaxy_brain_cards_dual_hash() {
     for alg in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let mut ctrl =
-            AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
-                .expect("default config validates");
+        let mut ctrl = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("default config validates");
 
         // 1. Calibrate small PR single/small commits (<= 64 KiB, ~12-18 ms steady latency).
         let mut last_small = None;
@@ -147,21 +146,30 @@ fn mondrian_crc_stratum_isolation_merge_fallback_and_galaxy_brain_cards_dual_has
         assert_eq!(small_calibrated.batch_bounds.max_decisions(), 32);
         assert!(small_calibrated.conformal_upper_us <= 25_000);
         assert!(small_calibrated.empirical_coverage_ppm >= 900_000);
-        assert!(!small_calibrated.merged_to_coarse);
-        assert!(!small_calibrated.merged_to_global);
+        assert!(!small_calibrated.stratum_merge_level.merged_to_coarse());
+        assert!(!small_calibrated.stratum_merge_level.merged_to_global());
 
         // 2. Bucket-starvation deterministic merge fallback: brand-new fine bucket
         //    (SmallPr, LargeBatch) with 1 observation merges cleanly to coarse (SmallPr)
         //    instead of starving or falling back to global!
         let cold_fine_obs = make_obs(alg, 4_096, 32, 14_000, 40_000, 1, 100);
-        assert_eq!(cold_fine_obs.stratum.payload_bucket, PayloadSizeBucket::SmallPr);
-        assert_eq!(cold_fine_obs.stratum.batch_bucket, BatchSizeBucket::LargeBatch);
+        assert_eq!(
+            cold_fine_obs.stratum.payload_bucket,
+            PayloadSizeBucket::SmallPr
+        );
+        assert_eq!(
+            cold_fine_obs.stratum.batch_bucket,
+            BatchSizeBucket::LargeBatch
+        );
         let merged_rec = ctrl
             .observe_and_select(&cold_fine_obs)
             .expect("cold fine stratum merges cleanly");
-        assert!(merged_rec.merged_to_coarse, "must merge to coarse stratum");
         assert!(
-            !merged_rec.merged_to_global,
+            merged_rec.stratum_merge_level.merged_to_coarse(),
+            "must merge to coarse stratum"
+        );
+        assert!(
+            !merged_rec.stratum_merge_level.merged_to_global(),
             "coarse SmallPr stratum already has 32 samples, must not collapse to global"
         );
         assert!(merged_rec.conformal_upper_us <= 25_000);
@@ -170,7 +178,10 @@ fn mondrian_crc_stratum_isolation_merge_fallback_and_galaxy_brain_cards_dual_has
         //    and verify SmallPr's conformal interval remains strictly uncontaminated!
         for step in 0..16_usize {
             let big_obs = make_obs(alg, 49 * 1024 * 1024, 2, 180_000, 250_000, 1, 200 + step);
-            assert_eq!(big_obs.stratum.payload_bucket, PayloadSizeBucket::LargeJsonl);
+            assert_eq!(
+                big_obs.stratum.payload_bucket,
+                PayloadSizeBucket::LargeJsonl
+            );
             let _ = ctrl.observe_and_select(&big_obs).expect("large jsonl obs");
         }
         let small_after_big = ctrl
@@ -184,12 +195,10 @@ fn mondrian_crc_stratum_isolation_merge_fallback_and_galaxy_brain_cards_dual_has
 
         // 4. Galaxy-Brain card determinism: exact same observation sequence on a
         //    twin controller produces bit-identical card SHA-256 and JSON.
-        let mut twin_a =
-            AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
-                .expect("twin a");
-        let mut twin_b =
-            AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
-                .expect("twin b");
+        let mut twin_a = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("twin a");
+        let mut twin_b = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("twin b");
         let probe = make_obs(alg, 8_192, 4, 13_000, 40_000, 1, 999);
         let rec_a = twin_a.observe_and_select(&probe).expect("rec a");
         let rec_b = twin_b.observe_and_select(&probe).expect("rec b");
@@ -201,16 +210,19 @@ fn mondrian_crc_stratum_isolation_merge_fallback_and_galaxy_brain_cards_dual_has
             rec_a.conformal_budget_card.to_canonical_json(),
             rec_b.conformal_budget_card.to_canonical_json()
         );
-        assert!(twin_a.snapshot_json().contains("frankengit.adaptive-combiner-telemetry.v1"));
+        assert!(
+            twin_a
+                .snapshot_json()
+                .contains("frankengit.adaptive-combiner-telemetry.v1")
+        );
     }
 }
 
 #[test]
 fn ramdas_e_process_bridged_cusum_fsync_spike_shedding_and_recovery() {
     for alg in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let mut ctrl =
-            AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
-                .expect("default config");
+        let mut ctrl = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("default config");
 
         // 1. Optional-stopping safety under 120 steady in-regime draws (zero false alarms).
         for step in 0..120_usize {
@@ -241,8 +253,14 @@ fn ramdas_e_process_bridged_cusum_fsync_spike_shedding_and_recovery() {
                 saw_transition_card = true;
             }
         }
-        assert!(saw_cusum_or_e_alarm, "CUSUM or Ramdas e-process MUST trigger on 10x fsync spike");
-        assert!(saw_transition_card, "regime_transition Galaxy-Brain card MUST be emitted");
+        assert!(
+            saw_cusum_or_e_alarm,
+            "CUSUM or Ramdas e-process MUST trigger on 10x fsync spike"
+        );
+        assert!(
+            saw_transition_card,
+            "regime_transition Galaxy-Brain card MUST be emitted"
+        );
         assert_eq!(ctrl.regime(), CombinerRegime::ConservativeFallback);
         assert_eq!(ctrl.select_batch_bounds().max_decisions(), 1);
         assert_eq!(ctrl.active_window_us(), 0);
@@ -252,7 +270,10 @@ fn ramdas_e_process_bridged_cusum_fsync_spike_shedding_and_recovery() {
         let shed_hard = ctrl
             .check_admission(ctrl.config().hard_queue_ceiling)
             .expect_err("hard queue ceiling MUST shed");
-        assert_eq!(shed_hard.reason, OverloadShedReason::HardQueueCeilingExceeded);
+        assert_eq!(
+            shed_hard.reason,
+            OverloadShedReason::HardQueueCeilingExceeded
+        );
         assert!(shed_hard.retry_after_ms >= 250);
 
         let shed_stall = ctrl
@@ -299,9 +320,8 @@ fn timescale_separation_refusal_and_retry_backoff_zero_oscillation_microbench() 
 
     // 2. Composition / interference microbench with `RetryBackoffController` across 120 rounds.
     for alg in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let mut combiner =
-            AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
-                .expect("valid combiner");
+        let mut combiner = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("valid combiner");
         assert!(
             combiner.timescale_certificate().min_observed_ratio_milli >= 10_000,
             "certified timescale separation must be >= 10x (10_000 milli)"
@@ -354,7 +374,10 @@ fn timescale_separation_refusal_and_retry_backoff_zero_oscillation_microbench() 
                 prev_regime = rec.regime;
             }
         }
-        assert!(retry_completions >= 100, "monotonic retry completion required");
+        assert!(
+            retry_completions >= 100,
+            "monotonic retry completion required"
+        );
         assert!(
             regime_changes <= 4,
             "zero limit-cycle oscillation: expected <= 4 regime transitions over 120 rounds, observed {regime_changes}"

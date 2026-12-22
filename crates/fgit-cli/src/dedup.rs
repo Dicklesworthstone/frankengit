@@ -23,13 +23,12 @@ use fgit_object_fabric::{
     SegmentLimits,
 };
 use fgit_schema::json::{Value, number, object, text};
-use fgit_types::{
-    GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId,
-};
+use fgit_types::{GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId};
 
 use super::publication_support::{parse_oid, set_once};
 
-const USAGE: &str = "usage: fg dedup <attach|detach|sync|gc|status|verify|admit-probe> <pool-root> [options]";
+const USAGE: &str =
+    "usage: fg dedup <attach|detach|sync|gc|status|verify|admit-probe> <pool-root> [options]";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -129,7 +128,11 @@ fn run_attach(args: &[String]) -> Result<u8, String> {
         i += 1;
         match flag {
             "--storage-root" => {
-                set_once(&mut storage_root, PathBuf::from(next_arg(args, &mut i, flag)?), flag)?;
+                set_once(
+                    &mut storage_root,
+                    PathBuf::from(next_arg(args, &mut i, flag)?),
+                    flag,
+                )?;
             }
             "--tenant" => {
                 let id = TenantId::from_hex(next_arg(args, &mut i, flag)?)
@@ -147,11 +150,15 @@ fn run_attach(args: &[String]) -> Result<u8, String> {
                 set_once(&mut repository, id, flag)?;
             }
             "--policy" => {
-                set_once(&mut policy_kind, next_arg(args, &mut i, flag)?.to_owned(), flag)?;
+                set_once(
+                    &mut policy_kind,
+                    next_arg(args, &mut i, flag)?.to_owned(),
+                    flag,
+                )?;
             }
             "--pool-id" => {
-                let parsed = PoolId::parse(next_arg(args, &mut i, flag)?)
-                    .map_err(|err| err.to_string())?;
+                let parsed =
+                    PoolId::parse(next_arg(args, &mut i, flag)?).map_err(|err| err.to_string())?;
                 set_once(&mut pool_id, parsed, flag)?;
             }
             "--allowed-tenant" => {
@@ -165,7 +172,11 @@ fn run_attach(args: &[String]) -> Result<u8, String> {
                 set_once(&mut encryption_domain, parsed, flag)?;
             }
             "--object-format" => {
-                set_once(&mut format, parse_format(next_arg(args, &mut i, flag)?)?, flag)?;
+                set_once(
+                    &mut format,
+                    parse_format(next_arg(args, &mut i, flag)?)?,
+                    flag,
+                )?;
             }
             "--json" => {}
             other => return Err(format!("unknown flag for fg dedup attach: {other}")),
@@ -203,12 +214,18 @@ fn run_attach(args: &[String]) -> Result<u8, String> {
     emit_json(object([
         ("type", text("dedup_attach")),
         ("schema_version", number(1)),
-        ("pool_root", text(report.pool_root.to_string_lossy().as_ref())),
+        (
+            "pool_root",
+            text(report.pool_root.to_string_lossy().as_ref()),
+        ),
         ("policy_kind", text(report.policy_kind)),
         ("object_format", text(format_name(report.hash_algorithm))),
         ("encryption_domain", text(report.encryption_domain.as_str())),
         ("tenant_id", text(report.member.tenant_id.to_string())),
-        ("repository_id", text(report.member.repository_id.to_string())),
+        (
+            "repository_id",
+            text(report.member.repository_id.to_string()),
+        ),
         (
             "repository_incarnation_id",
             text(report.member.repository_incarnation_id.to_string()),
@@ -234,7 +251,11 @@ fn run_detach(args: &[String]) -> Result<u8, String> {
         i += 1;
         match flag {
             "--storage-root" => {
-                set_once(&mut storage_root, PathBuf::from(next_arg(args, &mut i, flag)?), flag)?;
+                set_once(
+                    &mut storage_root,
+                    PathBuf::from(next_arg(args, &mut i, flag)?),
+                    flag,
+                )?;
             }
             "--tenant" => {
                 let id = TenantId::from_hex(next_arg(args, &mut i, flag)?)
@@ -252,7 +273,11 @@ fn run_detach(args: &[String]) -> Result<u8, String> {
                 set_once(&mut incarnation, id, flag)?;
             }
             "--object-format" => {
-                set_once(&mut format, parse_format(next_arg(args, &mut i, flag)?)?, flag)?;
+                set_once(
+                    &mut format,
+                    parse_format(next_arg(args, &mut i, flag)?)?,
+                    flag,
+                )?;
             }
             "--json" => {}
             other => return Err(format!("unknown flag for fg dedup detach: {other}")),
@@ -314,7 +339,11 @@ fn run_sync(args: &[String]) -> Result<u8, String> {
         i += 1;
         match flag {
             "--storage-root" => {
-                set_once(&mut storage_root, PathBuf::from(next_arg(args, &mut i, flag)?), flag)?;
+                set_once(
+                    &mut storage_root,
+                    PathBuf::from(next_arg(args, &mut i, flag)?),
+                    flag,
+                )?;
             }
             "--tenant" => {
                 let id = TenantId::from_hex(next_arg(args, &mut i, flag)?)
@@ -327,7 +356,11 @@ fn run_sync(args: &[String]) -> Result<u8, String> {
                 set_once(&mut repository, id, flag)?;
             }
             "--object-format" => {
-                set_once(&mut format, parse_format(next_arg(args, &mut i, flag)?)?, flag)?;
+                set_once(
+                    &mut format,
+                    parse_format(next_arg(args, &mut i, flag)?)?,
+                    flag,
+                )?;
             }
             "--json" => {}
             other => return Err(format!("unknown flag for fg dedup sync: {other}")),
@@ -364,7 +397,10 @@ fn run_sync(args: &[String]) -> Result<u8, String> {
             "removed_batch_segments",
             number(report.removed_batch_segments as u64),
         ),
-        ("reclaimed_local_bytes", number(report.reclaimed_local_bytes)),
+        (
+            "reclaimed_local_bytes",
+            number(report.reclaimed_local_bytes),
+        ),
         (
             "pool_physical_objects",
             number(report.pool_physical_objects as u64),
@@ -477,7 +513,10 @@ fn run_status(args: &[String]) -> Result<u8, String> {
         ("object_format", text(format_name(snap.hash_algorithm))),
         ("encryption_domain", text(snap.encryption_domain.as_str())),
         ("pool_namespace_hex", text(snap.pool_namespace_hex)),
-        ("active_member_count", number(snap.active_members.len() as u64)),
+        (
+            "active_member_count",
+            number(snap.active_members.len() as u64),
+        ),
         ("active_members", Value::Array(members_json)),
         ("physical_objects", number(snap.physical_objects as u64)),
         ("physical_bytes", number(snap.physical_bytes)),
@@ -521,7 +560,11 @@ fn run_admit_probe(args: &[String]) -> Result<u8, String> {
         i += 1;
         match flag {
             "--storage-root" => {
-                set_once(&mut storage_root, PathBuf::from(next_arg(args, &mut i, flag)?), flag)?;
+                set_once(
+                    &mut storage_root,
+                    PathBuf::from(next_arg(args, &mut i, flag)?),
+                    flag,
+                )?;
             }
             "--tenant" => {
                 let id = TenantId::from_hex(next_arg(args, &mut i, flag)?)
@@ -534,16 +577,32 @@ fn run_admit_probe(args: &[String]) -> Result<u8, String> {
                 set_once(&mut repository, id, flag)?;
             }
             "--kind" => {
-                set_once(&mut kind_str, next_arg(args, &mut i, flag)?.to_owned(), flag)?;
+                set_once(
+                    &mut kind_str,
+                    next_arg(args, &mut i, flag)?.to_owned(),
+                    flag,
+                )?;
             }
             "--payload-file" => {
-                set_once(&mut payload_file, PathBuf::from(next_arg(args, &mut i, flag)?), flag)?;
+                set_once(
+                    &mut payload_file,
+                    PathBuf::from(next_arg(args, &mut i, flag)?),
+                    flag,
+                )?;
             }
             "--declared-oid" => {
-                set_once(&mut declared_oid, parse_oid(next_arg(args, &mut i, flag)?)?, flag)?;
+                set_once(
+                    &mut declared_oid,
+                    parse_oid(next_arg(args, &mut i, flag)?)?,
+                    flag,
+                )?;
             }
             "--object-format" => {
-                set_once(&mut format, parse_format(next_arg(args, &mut i, flag)?)?, flag)?;
+                set_once(
+                    &mut format,
+                    parse_format(next_arg(args, &mut i, flag)?)?,
+                    flag,
+                )?;
             }
             "--json" => {}
             other => return Err(format!("unknown flag for fg dedup admit-probe: {other}")),
@@ -562,7 +621,8 @@ fn run_admit_probe(args: &[String]) -> Result<u8, String> {
         "tag" => ObjectKind::Tag,
         other => return Err(format!("unsupported --kind: {other}")),
     };
-    let payload = fs::read(&payload_file).map_err(|err| format!("read payload file failed: {err}"))?;
+    let payload =
+        fs::read(&payload_file).map_err(|err| format!("read payload file failed: {err}"))?;
 
     let node = open_node(storage_root, tenant_id, repository_id, format)?;
     let res = node.admit_object_to_dedup_pool_quarantined(pool_root, kind, &payload, declared_oid);

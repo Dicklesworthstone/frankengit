@@ -16,9 +16,7 @@ use fgit_node::storage_maintenance::{
     verify_dedup_pool,
 };
 use fgit_node::{NodeConfig, OneNode};
-use fgit_object_fabric::{
-    DedupPoolPolicy, DedupPoolRefusal, EncryptionDomainId, ObjectKind,
-};
+use fgit_object_fabric::{DedupPoolPolicy, DedupPoolRefusal, EncryptionDomainId, ObjectKind};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RepositoryId, TenantId};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -333,7 +331,11 @@ fn one_node_cross_repo_dedup_savings_isolation_gc_and_cancellation_dual_hash() {
             encryption_domain: enc_domain.clone(),
         };
         let err_c = node_c
-            .attach_to_dedup_pool(pool_root.clone(), foreign_policy_attempt, enc_domain.clone())
+            .attach_to_dedup_pool(
+                pool_root.clone(),
+                foreign_policy_attempt,
+                enc_domain.clone(),
+            )
             .expect_err("foreign tenant attach to tenant1 pool must refuse");
         assert!(matches!(
             err_c,

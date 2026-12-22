@@ -1791,17 +1791,18 @@ impl LyapunovBudgetGovernance {
         }
 
         let stratum = u16::try_from(class.index()).unwrap_or(0);
-        let mondrian_rec = self.mondrian.observe(stratum, residual_us);
-        let mut ece_drifted = false;
-        let mut ep_alarmed = false;
-        let mut shift_alarmed = false;
-        if let Ok(rec) = mondrian_rec {
-            self.ece_ppm = rec.ece_ppm;
-            self.regime_epoch = rec.regime_epoch;
-            ece_drifted = rec.ece_ppm > self.mondrian.config().max_ece_ppm;
-            ep_alarmed = rec.e_process_alarmed;
-            shift_alarmed = rec.changepoint_triggered;
-        }
+        let (ece_drifted, ep_alarmed, shift_alarmed) =
+            if let Ok(rec) = self.mondrian.observe(stratum, residual_us) {
+                self.ece_ppm = rec.ece_ppm;
+                self.regime_epoch = rec.regime_epoch;
+                (
+                    rec.ece_ppm > self.mondrian.config().max_ece_ppm,
+                    rec.e_process_alarmed,
+                    rec.changepoint_triggered,
+                )
+            } else {
+                (false, false, false)
+            };
 
         if self.mode == BudgetControllerMode::Static {
             self.fallback_active = true;

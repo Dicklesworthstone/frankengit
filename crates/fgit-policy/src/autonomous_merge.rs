@@ -223,7 +223,9 @@ impl fmt::Display for AutonomousMergeRefusal {
                 f,
                 "branch `{observed_branch}` does not match autonomous merge pattern `{expected_pattern}`"
             ),
-            Self::InvalidPolicy { reason } => write!(f, "invalid autonomous merge policy: {reason}"),
+            Self::InvalidPolicy { reason } => {
+                write!(f, "invalid autonomous merge policy: {reason}")
+            }
             Self::InvalidChangedPath { path_lossy } => {
                 write!(f, "malformed or unsafe changed path `{path_lossy}`")
             }
@@ -272,7 +274,10 @@ impl fmt::Display for AutonomousMergeRefusal {
                 "autonomous merge refused: policy requires at least one deterministic exact-candidate check"
             ),
             Self::SponsorRevoked { sponsor } => {
-                write!(f, "autonomous merge refused: sponsor `{sponsor}` is revoked")
+                write!(
+                    f,
+                    "autonomous merge refused: sponsor `{sponsor}` is revoked"
+                )
             }
             Self::AgentRevoked { agent } => {
                 write!(f, "autonomous merge refused: agent `{agent}` is revoked")
@@ -338,6 +343,26 @@ impl fmt::Display for AutonomousMergeRefusal {
 
 impl std::error::Error for AutonomousMergeRefusal {}
 
+/// Mandatory safety guard switches enforced by [`AutonomousMergePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AutonomousMergeSafetyGuards {
+    /// Mandatory non-revoked sponsor & agent capability verification.
+    pub require_non_revoked_sponsor_and_agent: bool,
+    /// Mandatory rollback-ready RCR attribution.
+    pub require_rollback_attribution: bool,
+    /// Mandatory zero unresolved security/compliance findings.
+    pub block_unresolved_findings: bool,
+}
+
+impl AutonomousMergeSafetyGuards {
+    /// All mandatory fail-closed safety guards enabled.
+    pub const ALL_ENABLED: Self = Self {
+        require_non_revoked_sponsor_and_agent: true,
+        require_rollback_attribution: true,
+        block_unresolved_findings: true,
+    };
+}
+
 /// Versioned, backward-compatible branch-protection autonomous-merge clause
 /// (Plan §25.9). Disabled by default!
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -370,12 +395,8 @@ pub struct AutonomousMergePolicy {
     pub max_changed_lines: u32,
     /// Maximum autonomy budget units permitted for one landing.
     pub max_autonomy_budget: u64,
-    /// Mandatory non-revoked sponsor & agent capability verification.
-    pub require_non_revoked_sponsor_and_agent: bool,
-    /// Mandatory rollback-ready RCR attribution.
-    pub require_rollback_attribution: bool,
-    /// Mandatory zero unresolved security/compliance findings.
-    pub block_unresolved_findings: bool,
+    /// Mandatory fail-closed safety guard switches.
+    pub safety_guards: AutonomousMergeSafetyGuards,
 }
 
 impl AutonomousMergePolicy {
@@ -433,9 +454,7 @@ impl AutonomousMergePolicy {
             max_changed_files: 32,
             max_changed_lines: 1_500,
             max_autonomy_budget: 1_000,
-            require_non_revoked_sponsor_and_agent: true,
-            require_rollback_attribution: true,
-            block_unresolved_findings: true,
+            safety_guards: AutonomousMergeSafetyGuards::ALL_ENABLED,
         })
     }
 
@@ -512,12 +531,12 @@ impl AutonomousMergePolicy {
                     reason: "max_changed_files and max_changed_lines must be positive".to_owned(),
                 });
             }
-            if !self.require_non_revoked_sponsor_and_agent {
+            if !self.safety_guards.require_non_revoked_sponsor_and_agent {
                 return Err(AutonomousMergeRefusal::InvalidPolicy {
                     reason: "non-revoked sponsor & agent check is mandatory when autonomous merge is enabled".to_owned(),
                 });
             }
-            if !self.require_rollback_attribution {
+            if !self.safety_guards.require_rollback_attribution {
                 return Err(AutonomousMergeRefusal::InvalidPolicy {
                     reason: "rollback-ready RCR attribution is mandatory when autonomous merge is enabled".to_owned(),
                 });
@@ -574,9 +593,9 @@ impl AutonomousMergePolicy {
         enc.write_scalar(self.max_changed_files);
         enc.write_scalar(self.max_changed_lines);
         enc.write_scalar(self.max_autonomy_budget);
-        enc.write_bool(self.require_non_revoked_sponsor_and_agent);
-        enc.write_bool(self.require_rollback_attribution);
-        enc.write_bool(self.block_unresolved_findings);
+        enc.write_bool(self.safety_guards.require_non_revoked_sponsor_and_agent);
+        enc.write_bool(self.safety_guards.require_rollback_attribution);
+        enc.write_bool(self.safety_guards.block_unresolved_findings);
         let bytes = enc.into_bytes();
         if bytes.len() > MAX_AUTONOMOUS_POLICY_FRAME_BYTES {
             return Err(CodecRefusal::LengthBoundExceeded {
@@ -617,17 +636,15 @@ impl AutonomousMergePolicy {
         let enabled = dec.read_bool("autonomous_merge_policy.enabled")?;
         let branch_offset = dec.offset();
         let branch_str = dec.read_text("autonomous_merge_policy.branch_pattern")?;
-        let branch_pattern = RefPattern::compile(branch_str).map_err(|_| {
-            CodecRefusal::VariantUnknown {
+        let branch_pattern =
+            RefPattern::compile(branch_str).map_err(|_| CodecRefusal::VariantUnknown {
                 field: "autonomous_merge_policy.branch_pattern",
                 observed: 0,
                 offset: branch_offset,
-            }
-        })?;
+            })?;
 
-        let allowed_paths = dec.read_canonical_set(
-            "autonomous_merge_policy.allowed_paths",
-            |input| {
+        let allowed_paths =
+            dec.read_canonical_set("autonomous_merge_policy.allowed_paths", |input| {
                 let off = input.offset();
                 let s = input.read_text("allowed_path")?;
                 RefPattern::compile(s).map_err(|_| CodecRefusal::VariantUnknown {
@@ -635,8 +652,7 @@ impl AutonomousMergePolicy {
                     observed: 0,
                     offset: off,
                 })
-            },
-        )?;
+            })?;
         if allowed_paths.len() > MAX_AUTONOMOUS_PATH_PATTERNS {
             return Err(CodecRefusal::CountBoundExceeded {
                 field: "autonomous_merge_policy.allowed_paths",
@@ -733,9 +749,11 @@ impl AutonomousMergePolicy {
             max_changed_files,
             max_changed_lines,
             max_autonomy_budget,
-            require_non_revoked_sponsor_and_agent,
-            require_rollback_attribution,
-            block_unresolved_findings,
+            safety_guards: AutonomousMergeSafetyGuards {
+                require_non_revoked_sponsor_and_agent,
+                require_rollback_attribution,
+                block_unresolved_findings,
+            },
         })
     }
 
@@ -750,6 +768,15 @@ impl AutonomousMergePolicy {
 pub struct CandidateCheckObservation {
     pub commit: GitOid,
     pub conclusion: StatusCheckConclusion,
+}
+
+/// Principal revocation and capability-epoch status observed at the exact
+/// landing authority basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutonomousPrincipalCredentials {
+    pub sponsor_revoked: bool,
+    pub agent_revoked: bool,
+    pub capability_epoch_valid: bool,
 }
 
 /// Structured, machine-verified facts evaluated against an
@@ -776,9 +803,8 @@ pub struct AutonomousMergeCandidateFacts {
     pub autonomy_budget_used: u64,
     pub sponsor_principal: PrincipalId,
     pub agent_principal: PrincipalId,
-    pub sponsor_revoked: bool,
-    pub agent_revoked: bool,
-    pub capability_epoch_valid: bool,
+    /// Live sponsor/agent revocation and capability-epoch state.
+    pub credentials: AutonomousPrincipalCredentials,
     /// Cryptographic digest of the verified `EvidenceCarryingChange` / external
     /// verifier attestation envelope.
     pub ecc_commitment_digest: [u8; 32],
@@ -825,8 +851,10 @@ fn validate_and_extract_basename(raw_path: &[u8]) -> Result<(&str, &str), Autono
     if raw_path.is_empty() || raw_path.len() > MAX_AUTONOMOUS_PATH_BYTES || raw_path.contains(&0) {
         return Err(AutonomousMergeRefusal::InvalidChangedPath { path_lossy: lossy });
     }
-    let path_str = core::str::from_utf8(raw_path)
-        .map_err(|_| AutonomousMergeRefusal::InvalidChangedPath { path_lossy: lossy.clone() })?;
+    let path_str =
+        core::str::from_utf8(raw_path).map_err(|_| AutonomousMergeRefusal::InvalidChangedPath {
+            path_lossy: lossy.clone(),
+        })?;
     if path_str.starts_with('/') || path_str.ends_with('/') {
         return Err(AutonomousMergeRefusal::InvalidChangedPath { path_lossy: lossy });
     }
@@ -858,7 +886,10 @@ pub fn evaluate_autonomous_merge(
     }
     policy.validate()?;
 
-    if !policy.branch_pattern.matches(facts.target_branch.as_bytes()) {
+    if !policy
+        .branch_pattern
+        .matches(facts.target_branch.as_bytes())
+    {
         return Err(AutonomousMergeRefusal::BranchNotMatched {
             expected_pattern: policy.branch_pattern.as_str().to_owned(),
             observed_branch: facts.target_branch.clone(),
@@ -885,18 +916,18 @@ pub fn evaluate_autonomous_merge(
             principal: facts.agent_principal,
         });
     }
-    if policy.require_non_revoked_sponsor_and_agent {
-        if facts.sponsor_revoked {
+    if policy.safety_guards.require_non_revoked_sponsor_and_agent {
+        if facts.credentials.sponsor_revoked {
             return Err(AutonomousMergeRefusal::SponsorRevoked {
                 sponsor: facts.sponsor_principal,
             });
         }
-        if facts.agent_revoked {
+        if facts.credentials.agent_revoked {
             return Err(AutonomousMergeRefusal::AgentRevoked {
                 agent: facts.agent_principal,
             });
         }
-        if !facts.capability_epoch_valid {
+        if !facts.credentials.capability_epoch_valid {
             return Err(AutonomousMergeRefusal::CapabilityEpochInvalid);
         }
     }
@@ -1004,12 +1035,12 @@ pub fn evaluate_autonomous_merge(
     }
 
     // 8. Unresolved security findings & rollback attribution.
-    if policy.block_unresolved_findings && facts.unresolved_security_findings > 0 {
+    if policy.safety_guards.block_unresolved_findings && facts.unresolved_security_findings > 0 {
         return Err(AutonomousMergeRefusal::UnresolvedSecurityFindings {
             count: facts.unresolved_security_findings,
         });
     }
-    if policy.require_rollback_attribution && !facts.rollback_rcr_attribution_ready {
+    if policy.safety_guards.require_rollback_attribution && !facts.rollback_rcr_attribution_ready {
         return Err(AutonomousMergeRefusal::RollbackAttributionMissing);
     }
 

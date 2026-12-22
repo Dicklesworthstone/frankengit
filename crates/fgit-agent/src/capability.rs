@@ -1051,7 +1051,8 @@ mod tests {
                     ChainCaveat::MaxBytes(8_192),
                     ChainCaveat::AllowedOperationsMask(u64::from(worker_ops.bits())),
                     ChainCaveat::ThirdPartyDischarge(
-                        ThirdPartyCaveatSpec::new(verifier_pk, Some(ecc_commit), Some(400)).unwrap(),
+                        ThirdPartyCaveatSpec::new(verifier_pk, Some(ecc_commit), Some(400))
+                            .unwrap(),
                     ),
                 ],
             )
@@ -1122,7 +1123,10 @@ mod tests {
         )
         .unwrap()
         .expect("verified asymmetric capability");
-        assert_eq!(effective_scope_class_set(&verified.effective_scope).unwrap(), worker_ops);
+        assert_eq!(
+            effective_scope_class_set(&verified.effective_scope).unwrap(),
+            worker_ops
+        );
         assert_eq!(
             delegation_chain_capability_ids(&verified),
             vec![root_cap_id, CapabilityId::new(u128::from_be_bytes(hop1_id))]

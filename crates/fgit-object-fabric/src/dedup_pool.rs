@@ -592,7 +592,10 @@ pub fn derive_pool_namespace(
         } => {
             DigestHasher::update(&mut hasher, &[1]);
             DigestHasher::update(&mut hasher, tenant_id.as_bytes());
-            DigestHasher::update(&mut hasher, &(encryption_domain.as_str().len() as u16).to_be_bytes());
+            DigestHasher::update(
+                &mut hasher,
+                &(encryption_domain.as_str().len() as u16).to_be_bytes(),
+            );
             DigestHasher::update(&mut hasher, encryption_domain.as_str().as_bytes());
         }
         DedupPoolPolicy::ExplicitSharedPool {
@@ -606,7 +609,10 @@ pub fn derive_pool_namespace(
             DigestHasher::update(&mut hasher, &[2]);
             DigestHasher::update(&mut hasher, &(pool_id.as_str().len() as u16).to_be_bytes());
             DigestHasher::update(&mut hasher, pool_id.as_str().as_bytes());
-            DigestHasher::update(&mut hasher, &(encryption_domain.as_str().len() as u16).to_be_bytes());
+            DigestHasher::update(
+                &mut hasher,
+                &(encryption_domain.as_str().len() as u16).to_be_bytes(),
+            );
             DigestHasher::update(&mut hasher, encryption_domain.as_str().as_bytes());
             // Note: allowed_tenants is enforced at attach/open time and stored
             // canonically in pool.meta; pool_id + encryption_domain + hash_algorithm
@@ -1005,10 +1011,7 @@ impl CrossRepoDedupPool {
             }
             if existing.policy != policy {
                 if let (
-                    DedupPoolPolicy::TenantScoped {
-                        tenant_id: _,
-                        ..
-                    },
+                    DedupPoolPolicy::TenantScoped { .. },
                     DedupPoolPolicy::TenantScoped {
                         tenant_id: incoming,
                         ..
@@ -1118,7 +1121,9 @@ impl CrossRepoDedupPool {
                 observed: member.encryption_domain,
             });
         }
-        self.meta.policy.check_tenant_allowed(member.key.tenant_id)?;
+        self.meta
+            .policy
+            .check_tenant_allowed(member.key.tenant_id)?;
 
         // Reload fresh metadata before mutating so concurrent attachments are preserved.
         let mut fresh = load_pool_meta(&self.root)?;
@@ -1131,7 +1136,11 @@ impl CrossRepoDedupPool {
         fresh.members.insert(member.key, member.clone());
         let encoded = fresh.encode()?;
         create_dir_synced(&self.root.join("staging"))?;
-        write_atomic_file(&self.root.join("staging"), &pool_meta_path(&self.root), &encoded)?;
+        write_atomic_file(
+            &self.root.join("staging"),
+            &pool_meta_path(&self.root),
+            &encoded,
+        )?;
         self.meta = fresh;
         Ok(DedupPoolBinding {
             pool_root: self.root.clone(),
@@ -1150,14 +1159,21 @@ impl CrossRepoDedupPool {
         if existed {
             let encoded = fresh.encode()?;
             create_dir_synced(&self.root.join("staging"))?;
-            write_atomic_file(&self.root.join("staging"), &pool_meta_path(&self.root), &encoded)?;
+            write_atomic_file(
+                &self.root.join("staging"),
+                &pool_meta_path(&self.root),
+                &encoded,
+            )?;
         }
         self.meta = fresh;
         Ok(existed)
     }
 
     /// Returns a read-only [`AttachedDedupPool`] handle for an active member.
-    pub fn attached_handle(&self, member: PoolMemberKey) -> Result<AttachedDedupPool, DedupPoolRefusal> {
+    pub fn attached_handle(
+        &self,
+        member: PoolMemberKey,
+    ) -> Result<AttachedDedupPool, DedupPoolRefusal> {
         if !self.meta.members.contains_key(&member) {
             return Err(DedupPoolRefusal::MemberNotRegistered { member });
         }
@@ -1258,7 +1274,9 @@ impl CrossRepoDedupPool {
         let final_path = self.object_path(declared_oid);
         let parent = final_path
             .parent()
-            .ok_or(DedupPoolRefusal::CorruptPoolMetadata("missing object parent"))?;
+            .ok_or(DedupPoolRefusal::CorruptPoolMetadata(
+                "missing object parent",
+            ))?;
         create_dir_synced(parent)?;
         let stage_dir = self.root.join("staging");
         create_dir_synced(&stage_dir)?;
@@ -1337,12 +1355,11 @@ impl CrossRepoDedupPool {
             reason: "malformed pool FGOB envelope or namespace mismatch",
         })?;
         let kind = envelope.object_kind();
-        let crypto_kind = to_crypto_object_kind(kind).map_err(|_| {
-            DedupPoolRefusal::CorruptPoolObject {
+        let crypto_kind =
+            to_crypto_object_kind(kind).map_err(|_| DedupPoolRefusal::CorruptPoolObject {
                 identity,
                 reason: "invalid object kind",
-            }
-        })?;
+            })?;
         let computed = screened_git_object_id(
             to_crypto_format(self.meta.hash_algorithm),
             crypto_kind,
@@ -1509,9 +1526,8 @@ impl CrossRepoDedupPool {
 
         let mut deleted_objects = 0_usize;
         let mut freed_bytes = 0_u64;
-        let mut swept_staging_files = 0_usize;
 
-        if apply {
+        let swept_staging_files = if apply {
             if !live() {
                 return Err(DedupPoolRefusal::Cancelled);
             }
@@ -1564,12 +1580,13 @@ impl CrossRepoDedupPool {
                     kind: std::io::ErrorKind::Other,
                 })?;
             }
-            swept_staging_files = sweep_abandoned_pool_staging(&self.root.join("staging"), live)?;
+            sweep_abandoned_pool_staging(&self.root.join("staging"), live)?
         } else {
             remaining_bytes = entries
                 .iter()
                 .fold(0_u64, |acc, (_, len)| acc.saturating_add(*len));
-        }
+            0_usize
+        };
 
         self.meta = fresh;
         let remaining_objects = if apply {
@@ -1637,10 +1654,11 @@ impl CrossRepoDedupPool {
             let Ok(oid) = GitOid::from_hex(self.meta.hash_algorithm, &name) else {
                 continue;
             };
-            let child_meta = fs::symlink_metadata(entry.path()).map_err(|err| DedupPoolRefusal::Io {
-                operation: "stat_pool_object_entry",
-                kind: err.kind(),
-            })?;
+            let child_meta =
+                fs::symlink_metadata(entry.path()).map_err(|err| DedupPoolRefusal::Io {
+                    operation: "stat_pool_object_entry",
+                    kind: err.kind(),
+                })?;
             if child_meta.file_type().is_file() {
                 out.push((oid, child_meta.len()));
             }
@@ -1765,7 +1783,7 @@ impl PoolStageFile {
                         file: Some(file),
                     });
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => {
                     return Err(DedupPoolRefusal::Io {
                         operation: "create_stage_file",
@@ -1872,7 +1890,11 @@ fn sweep_abandoned_pool_staging(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.starts_with("dedup-") || !name.ends_with(".tmp") {
+        if !name.starts_with("dedup-")
+            || !Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        {
             continue;
         }
         let meta = fs::symlink_metadata(entry.path()).map_err(|err| DedupPoolRefusal::Io {
@@ -1911,7 +1933,10 @@ fn compute_pool_retention_digest(
         DigestHasher::update(&mut hasher, member.tenant_id.as_bytes());
         DigestHasher::update(&mut hasher, member.repository_id.as_bytes());
         DigestHasher::update(&mut hasher, member.repository_incarnation_id.as_bytes());
-        DigestHasher::update(&mut hasher, head.as_internal_object_id().digest().as_bytes());
+        DigestHasher::update(
+            &mut hasher,
+            head.as_internal_object_id().digest().as_bytes(),
+        );
         DigestHasher::update(&mut hasher, &generation.to_be_bytes());
     }
     DigestHasher::update(&mut hasher, &(retained_objects.len() as u64).to_be_bytes());
@@ -2037,7 +2062,9 @@ fn decode_policy(cursor: &mut BinaryCursor<'_>) -> Result<DedupPoolPolicy, Dedup
     }
 }
 
-fn decode_hash_algorithm(cursor: &mut BinaryCursor<'_>) -> Result<GitHashAlgorithm, DedupPoolRefusal> {
+fn decode_hash_algorithm(
+    cursor: &mut BinaryCursor<'_>,
+) -> Result<GitHashAlgorithm, DedupPoolRefusal> {
     let code = cursor.read_u16()?;
     GitHashAlgorithm::from_code_point(code)
         .map_err(|_| DedupPoolRefusal::CorruptPoolMetadata("unknown git hash algorithm"))

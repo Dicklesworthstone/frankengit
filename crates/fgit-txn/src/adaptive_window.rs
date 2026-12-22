@@ -613,6 +613,31 @@ pub struct OverloadShedReceipt {
     pub card_sha256: Option<String>,
 }
 
+/// Calibration stratum fallback level selected for a Mondrian decision step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StratumMergeLevel {
+    /// Fine `(hash_algorithm, payload_bucket, batch_bucket)` stratum had sufficient samples.
+    Fine,
+    /// Merged to coarse `(hash_algorithm, payload_bucket)` stratum.
+    Coarse,
+    /// Merged all the way to the global fallback stratum.
+    Global,
+}
+
+impl StratumMergeLevel {
+    /// Returns whether calibration merged beyond the fine stratum (`Coarse` or `Global`).
+    #[must_use]
+    pub const fn merged_to_coarse(self) -> bool {
+        matches!(self, Self::Coarse | Self::Global)
+    }
+
+    /// Returns whether calibration merged all the way to the global fallback stratum.
+    #[must_use]
+    pub const fn merged_to_global(self) -> bool {
+        matches!(self, Self::Global)
+    }
+}
+
 /// Complete deterministic decision receipt emitted for every adaptive window update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdaptiveDecisionReceipt {
@@ -634,10 +659,8 @@ pub struct AdaptiveDecisionReceipt {
     pub stratum: CombinerStratumKey,
     /// Effective stratum ID selected after deterministic merge fallback (`0..24`, `100..106`, or `200`).
     pub effective_stratum_id: u16,
-    /// Whether the fine stratum merged to coarse `(hash_algorithm, payload_bucket)`.
-    pub merged_to_coarse: bool,
-    /// Whether calibration merged all the way to global fallback stratum.
-    pub merged_to_global: bool,
+    /// Calibration stratum fallback level selected for this step.
+    pub stratum_merge_level: StratumMergeLevel,
     /// Post-shift sample count backing the selected stratum.
     pub calibration_samples: usize,
     /// Empirical coverage in ppm (`0..=1_000_000`).
@@ -736,8 +759,7 @@ impl StratumEProcessBridge {
             Err(_) => (DEFAULT_EPROCESS_THRESHOLD_PPM, true),
         };
         let mixed_w = mix_e_wealth_ppm(bern_w, ratio_w);
-        let alarmed =
-            bern_alarm || ratio_alarm || mixed_w >= DEFAULT_EPROCESS_THRESHOLD_PPM;
+        let alarmed = bern_alarm || ratio_alarm || mixed_w >= DEFAULT_EPROCESS_THRESHOLD_PPM;
         self.last_bern_wealth_ppm = bern_w;
         self.last_ratio_wealth_ppm = ratio_w;
         self.last_mixed_wealth_ppm = mixed_w;
@@ -817,7 +839,8 @@ impl AdaptiveCombinerController {
             GitHashAlgorithm::Sha1 => HashDomainTag::Sha1,
             GitHashAlgorithm::Sha256 => HashDomainTag::Sha256,
         };
-        let witness_monitor = QueueSaturationMonitor::new(QueueMonitorConfig::for_push(hash_domain));
+        let witness_monitor =
+            QueueSaturationMonitor::new(QueueMonitorConfig::for_push(hash_domain));
         let witness_curve = beta_push_default(hash_domain);
 
         let (initial_regime, initial_bounds, initial_window_us) = match config.mode {
@@ -870,7 +893,7 @@ impl AdaptiveCombinerController {
 
     /// Returns the verified Tier 1 / Tier 2 `>= 10x` timescale certificate.
     #[must_use]
-    pub fn timescale_certificate(&self) -> &TimescaleCertificate {
+    pub const fn timescale_certificate(&self) -> &TimescaleCertificate {
         &self.timescale_cert
     }
 
@@ -959,7 +982,10 @@ impl AdaptiveCombinerController {
                 card_sha256: self.last_conformal_card_sha256.clone(),
             });
         }
-        if matches!(self.config.mode, AdaptiveCombinerMode::StaticRollback { .. }) {
+        if matches!(
+            self.config.mode,
+            AdaptiveCombinerMode::StaticRollback { .. }
+        ) {
             return Ok(());
         }
         if self.last_witness_shed && queue_depth >= 1 {
@@ -1028,14 +1054,16 @@ impl AdaptiveCombinerController {
             .map_err(AdaptiveWindowRefusal::Conformal)?;
 
         // Deterministic stratum merge hierarchy: fine -> coarse -> global.
-        let (selected_rec, merged_to_coarse, merged_to_global) =
+        let (selected_rec, stratum_merge_level) =
             if fine_rec.post_shift_samples >= self.config.min_stratum_samples {
-                (fine_rec, false, false)
+                (fine_rec, StratumMergeLevel::Fine)
             } else if coarse_rec.post_shift_samples >= self.config.min_stratum_samples {
-                (coarse_rec, true, false)
+                (coarse_rec, StratumMergeLevel::Coarse)
             } else {
-                (global_rec, true, true)
+                (global_rec, StratumMergeLevel::Global)
             };
+        let merged_to_coarse = stratum_merge_level.merged_to_coarse();
+        let merged_to_global = stratum_merge_level.merged_to_global();
 
         let conformal_upper_us = u64::try_from(selected_rec.active_bound.max(1)).unwrap_or(1);
 
@@ -1052,7 +1080,8 @@ impl AdaptiveCombinerController {
         let baseline_us = u64::try_from(self.config.cusum_target_us.max(1))
             .unwrap_or(1)
             .max(conformal_upper_us.min(self.config.slo_p99_us));
-        let exceeded = !selected_rec.observed_covered || obs.observed_commit_us > self.config.slo_p99_us;
+        let exceeded =
+            !selected_rec.observed_covered || obs.observed_commit_us > self.config.slo_p99_us;
         let (bern_w, ratio_w, mixed_w, bridge_alarmed) =
             bridge.observe(exceeded, obs.observed_commit_us, baseline_us);
 
@@ -1311,17 +1340,31 @@ impl AdaptiveCombinerController {
         self.last_conformal_card_json = Some(conformal_budget_card.to_canonical_json());
 
         // 6. Emit `regime_transition` Galaxy-Brain Card whenever regime transitions OR alarms fire.
-        let regime_transition_card = if next_regime != prev_regime || cusum_alarmed || e_process_alarmed
+        let regime_transition_card = if next_regime != prev_regime
+            || cusum_alarmed
+            || e_process_alarmed
         {
             if next_regime != prev_regime {
                 self.regime_transitions = self.regime_transitions.saturating_add(1);
             }
             let mut rt_values = BTreeMap::new();
-            rt_values.insert("from_regime".into(), CardScalar::Text(prev_regime.as_str().into()));
-            rt_values.insert("to_regime".into(), CardScalar::Text(next_regime.as_str().into()));
+            rt_values.insert(
+                "from_regime".into(),
+                CardScalar::Text(prev_regime.as_str().into()),
+            );
+            rt_values.insert(
+                "to_regime".into(),
+                CardScalar::Text(next_regime.as_str().into()),
+            );
             rt_values.insert("cusum_alarmed".into(), CardScalar::Bool(cusum_alarmed));
-            rt_values.insert("e_process_alarmed".into(), CardScalar::Bool(e_process_alarmed));
-            rt_values.insert("bernoulli_e_wealth_ppm".into(), CardScalar::Unsigned(bern_w));
+            rt_values.insert(
+                "e_process_alarmed".into(),
+                CardScalar::Bool(e_process_alarmed),
+            );
+            rt_values.insert(
+                "bernoulli_e_wealth_ppm".into(),
+                CardScalar::Unsigned(bern_w),
+            );
             rt_values.insert("ratio_e_wealth_ppm".into(), CardScalar::Unsigned(ratio_w));
             rt_values.insert("mixed_e_wealth_ppm".into(), CardScalar::Unsigned(mixed_w));
             rt_values.insert(
@@ -1403,8 +1446,7 @@ impl AdaptiveCombinerController {
             conformal_upper_us,
             stratum: obs.stratum,
             effective_stratum_id: selected_rec.stratum,
-            merged_to_coarse,
-            merged_to_global,
+            stratum_merge_level,
             calibration_samples: selected_rec.post_shift_samples,
             empirical_coverage_ppm: selected_rec.empirical_coverage_ppm,
             empirical_miscoverage_ppm: selected_rec.empirical_miscoverage_ppm,

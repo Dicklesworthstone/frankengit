@@ -154,7 +154,7 @@ pub struct ModelHarnessProvenance {
 impl ModelHarnessProvenance {
     /// Constructs bounded provenance metadata.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         model_id: Option<String>,
         harness_id: Option<String>,
         toolchain_fingerprint: String,
@@ -297,7 +297,7 @@ impl ExecutedCheckEvidence {
         let report_json = run.to_json();
         let report_sha256 = sha256_digest(report_json.as_bytes());
         let succeeded = run.succeeded();
-        let exit_code = if succeeded { 0 } else { 1 };
+        let exit_code = i32::from(!succeeded);
         let processes_reaped = u64::try_from(run.execution.jobs.len()).unwrap_or(u64::MAX);
         Self {
             subject_id,
@@ -2023,7 +2023,7 @@ impl OneNode {
             capability: &mut tree_cap,
             patch_bytes: &input.patch_bytes,
             metadata: &input.metadata,
-            limits: input.patch_limits.clone(),
+            limits: input.patch_limits,
         };
         let candidate = match &input.target {
             AgentTargetBranch::UpdateExisting { .. } => Box::pin(
@@ -2474,9 +2474,7 @@ impl OneNode {
                     ))
                 })?;
                 let terminal = match resp {
-                    RefTransactionResolution::Decided(settled) => {
-                        settled.observation().terminal().clone()
-                    }
+                    RefTransactionResolution::Decided(settled) => *settled.observation().terminal(),
                     RefTransactionResolution::Pending(_) => {
                         return Err(AgentExecutionRefusal::Authority(
                             "publication transaction remains pending reconciliation".to_owned(),
@@ -2485,11 +2483,9 @@ impl OneNode {
                 };
                 (admission_res, terminal)
             }
-            NativeAgentPublicationResult::Recovered(observed) => {
-                (None, observed.terminal().clone())
-            }
+            NativeAgentPublicationResult::Recovered(observed) => (None, *observed.terminal()),
             NativeAgentPublicationResult::Reconciled(settled) => {
-                (None, settled.observation().terminal().clone())
+                (None, *settled.observation().terminal())
             }
         };
 
@@ -2711,8 +2707,7 @@ impl OneNode {
             },
             None => "undecided".to_owned(),
         };
-        let obligations_outstanding =
-            u64::try_from(reconciliation.counts().unsettled()).unwrap_or(u64::MAX);
+        let obligations_outstanding = u64::from(reconciliation.counts().unsettled());
         let log = AgentExecutionLog {
             profile: AGENT_EXECUTION_PROFILE,
             action: "recover",

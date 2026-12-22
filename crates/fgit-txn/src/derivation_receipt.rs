@@ -341,10 +341,8 @@ impl NormalFormDerivationReceipt {
         if let Some(code) = self.abort_code {
             h.update(&[1]);
             h.update(code.as_str().as_bytes());
-            h.update(&[0]);
-        } else {
-            h.update(&[0]);
         }
+        h.update(&[0]);
         if let Some(at) = self.abort_at {
             h.update(&[1]);
             h.update(&(at.statement.0 as u64).to_be_bytes());

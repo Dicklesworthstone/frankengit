@@ -413,14 +413,14 @@ impl GalaxyBrainCard {
         }
         for (k, v) in &spec.values {
             validate_id_token("values.key", k)?;
-            if let CardScalar::Text(text) = v {
-                if text.len() > MAX_CARD_FIELD_BYTES {
-                    return Err(GalaxyBrainRefusal::BudgetExceeded {
-                        field: "values.text",
-                        limit: MAX_CARD_FIELD_BYTES,
-                        observed: text.len(),
-                    });
-                }
+            if let CardScalar::Text(text) = v
+                && text.len() > MAX_CARD_FIELD_BYTES
+            {
+                return Err(GalaxyBrainRefusal::BudgetExceeded {
+                    field: "values.text",
+                    limit: MAX_CARD_FIELD_BYTES,
+                    observed: text.len(),
+                });
             }
         }
 

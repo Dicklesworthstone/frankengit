@@ -197,7 +197,12 @@ fn cold_index_skipped_paths_finding(storage_root: &Path) -> Option<RepoDoctorFin
     let mut manifest_names: Vec<String> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with("cold_manifest_") && name.ends_with(".json"))
+        .filter(|name| {
+            name.starts_with("cold_manifest_")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
         .collect();
     manifest_names.sort();
     for name in manifest_names.into_iter().take(MAX_MANIFESTS) {
@@ -437,9 +442,7 @@ fn render_repo_doctor_outcome_json_with_root(
             let exit_code = u8::from(!report.h1_trivial);
             (exit_code, report.to_json())
         }
-        CliOutcome::DoctorLatencyDiagnosis(report) => {
-            (0, render_latency_diagnosis_json(report))
-        }
+        CliOutcome::DoctorLatencyDiagnosis(report) => (0, render_latency_diagnosis_json(report)),
         other => {
             let finding = RepoDoctorFinding {
                 code: "FG_DOCTOR_UNEXPECTED_OUTCOME",
@@ -1427,11 +1430,19 @@ mod tests {
             let (fb_code, fb_body, fb_card) =
                 run_repo_doctor_diagnose_latency_cli(&no_ledger_args, true, true);
             assert_eq!(fb_code, 0, "fallback should exit 0: {fb_body}");
-            assert!(fb_body.contains("\"causal_identifiability\":\"insufficient_overlap_associative_only\""));
+            assert!(
+                fb_body.contains(
+                    "\"causal_identifiability\":\"insufficient_overlap_associative_only\""
+                )
+            );
             assert!(fb_body.contains("\"fallback_triggered\":true"));
             assert!(fb_body.contains("\"auto_repaired\":false"));
             assert!(fb_body.contains(&format!("\"object_format\":\"{fmt}\"")));
-            assert!(fb_card.expect("explain card").contains("\"card_kind\":\"voi\""));
+            assert!(
+                fb_card
+                    .expect("explain card")
+                    .contains("\"card_kind\":\"voi\"")
+            );
 
             // 2. Confounded ledger: ArrivalRate confounds CacheMisses & PushP99 while IndexMaintLoad is true root cause.
             let ledger_path = base.join("confounded_ledger.ndjson");
@@ -1487,7 +1498,11 @@ mod tests {
             assert!(scm_body.contains("\"galaxy_brain_card\":{\"assumptions\":["));
             assert!(scm_body.contains("\"card_kind\":\"voi\""));
             assert!(scm_body.contains("\"schema_version\":1"));
-            assert!(scm_card.expect("scm explain card").contains("\"card_kind\":\"voi\""));
+            assert!(
+                scm_card
+                    .expect("scm explain card")
+                    .contains("\"card_kind\":\"voi\"")
+            );
 
             // 3. Explicit --causal-mode associative rollback mis-ranks CacheMisses #1.
             let assoc_args = vec![
@@ -1505,7 +1520,10 @@ mod tests {
             let (assoc_code, assoc_body, _) =
                 run_repo_doctor_diagnose_latency_cli(&assoc_args, true, false);
             assert_eq!(assoc_code, 0);
-            assert!(assoc_body.contains("\"causal_identifiability\":\"associative_rollback_requested\""));
+            assert!(
+                assoc_body
+                    .contains("\"causal_identifiability\":\"associative_rollback_requested\"")
+            );
             assert!(assoc_body.contains("\"top_intervention\":\"do(switch_s3_fifo)\""));
 
             // 4. Unknown --causal-mode fails closed with exit 2.

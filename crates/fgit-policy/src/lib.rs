@@ -149,8 +149,9 @@ pub mod syntax;
 pub use autonomous_merge::{
     AUTONOMOUS_MERGE_POLICY_SCHEMA_VERSION, AutonomousMergeCandidateFacts,
     AutonomousMergeDecisionReceipt, AutonomousMergePolicy, AutonomousMergeRefusal,
-    AutonomousVerifierDimension, CandidateCheckObservation, MAX_AUTONOMOUS_CHANGED_PATHS,
-    MAX_AUTONOMOUS_PATH_BYTES, MAX_AUTONOMOUS_PATH_PATTERNS, MAX_AUTONOMOUS_POLICY_FRAME_BYTES,
+    AutonomousMergeSafetyGuards, AutonomousPrincipalCredentials, AutonomousVerifierDimension,
+    CandidateCheckObservation, MAX_AUTONOMOUS_CHANGED_PATHS, MAX_AUTONOMOUS_PATH_BYTES,
+    MAX_AUTONOMOUS_PATH_PATTERNS, MAX_AUTONOMOUS_POLICY_FRAME_BYTES,
     MAX_AUTONOMOUS_REQUIRED_CHECKS, MAX_AUTONOMOUS_SENSITIVE_BASENAMES, evaluate_autonomous_merge,
 };
 pub use basis::{

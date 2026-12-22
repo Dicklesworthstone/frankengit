@@ -135,13 +135,13 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "--issuer-key-file" => {
-                issuer_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                issuer_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--ephemeral-key-out" => {
-                eph_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                eph_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--ephemeral-seed-file" => {
-                eph_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                eph_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--token-out" => token_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--root-token-id" => root_id_raw = Some(next_arg(args, &mut i, flag)?),
@@ -149,7 +149,7 @@ pub fn run_mint_capability(args: &[String]) -> Result<u8, String> {
             "--repository" => repo_raw = Some(next_arg(args, &mut i, flag)?),
             "--object-format" => format_raw = Some(next_arg(args, &mut i, flag)?),
             "--not-before-epoch" => {
-                not_before = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+                not_before = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?);
             }
             "--expires-epoch" => expires = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
             "--max-bytes" => max_bytes = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?),
@@ -269,11 +269,11 @@ pub fn run_attenuate_capability(args: &[String]) -> Result<u8, String> {
             }
             "--token-in" => token_in = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--holder-key-file" => {
-                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--next-key-out" => next_key_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--next-seed-file" => {
-                next_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                next_seed_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--token-out" => token_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--ref-prefix" => {
@@ -409,10 +409,10 @@ pub fn run_issue_discharge(args: &[String]) -> Result<u8, String> {
             "--repository" => repo_raw = Some(next_arg(args, &mut i, flag)?),
             "--object-format" => format_raw = Some(next_arg(args, &mut i, flag)?),
             "--issued-at-epoch" => {
-                issued_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+                issued_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?);
             }
             "--expires-epoch" => {
-                expires_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?)
+                expires_at = Some(parse_u64(&next_arg(args, &mut i, flag)?, flag)?);
             }
             other => {
                 return Err(format!(
@@ -508,12 +508,12 @@ pub fn run_seal_capability(args: &[String]) -> Result<u8, String> {
             }
             "--token-in" => token_in = Some(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--holder-key-file" => {
-                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                holder_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--request-binding" => request_binding_raw = Some(next_arg(args, &mut i, flag)?),
             "--discharge" => discharge_paths.push(PathBuf::from(next_arg(args, &mut i, flag)?)),
             "--submission-out" => {
-                submission_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                submission_out = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             other => {
                 return Err(format!(
@@ -769,7 +769,7 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
             "--request-binding" => req_binding_raw = Some(next_arg(args, &mut i, flag)?),
             "--ecc-commitment" => ecc_raw = Some(next_arg(args, &mut i, flag)?),
             "--revocation-root" => {
-                rev_root_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?))
+                rev_root_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--revocation-proof" => {
                 rev_proof_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
@@ -1164,7 +1164,7 @@ fn decode_hex(raw: &str, expected_bytes: usize, label: &str) -> Result<Vec<u8>, 
     }
     let mut out = Vec::with_capacity(expected_bytes);
     let bytes = raw.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or_else(|| format!("{label} contains non-hex byte"))?;
         let lo = hex_nibble(pair[1]).ok_or_else(|| format!("{label} contains non-hex byte"))?;
         out.push((hi << 4) | lo);
@@ -1378,7 +1378,7 @@ mod tests {
         assert_eq!(run_verify_discharge(&ver_args).unwrap(), 0);
 
         // Widening target ref to refs/heads/main MUST fail!
-        let mut bad_ref_args = ver_args.clone();
+        let mut bad_ref_args = ver_args;
         for slot in &mut bad_ref_args {
             if slot == "refs/heads/agent/task-1" {
                 *slot = "refs/heads/main".to_owned();

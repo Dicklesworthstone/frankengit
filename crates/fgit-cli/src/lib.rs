@@ -937,11 +937,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 }
             }
             if diagnose_latency {
-                if check_coherence
-                    || show_joint_budget
-                    || repair_joint_budget
-                    || sample.is_some()
-                {
+                if check_coherence || show_joint_budget || repair_joint_budget || sample.is_some() {
                     return Err(CliRefusal::Usage);
                 }
                 return run_doctor_diagnose_latency(

@@ -4,8 +4,9 @@
 
 use fgit_statistics::causal_scm::{
     CAUSAL_DIAGNOSIS_SCHEMA, CausalIdentifiability, CausalIntervention, CausalMode, CausalNode,
-    CausalObservation, CausalOutcome, CausalScmConfig, CausalScmRefusal, InterventionStatus,
-    SubsystemCausalDag, diagnose_causal_latency, parse_causal_observations_ndjson,
+    CausalNodeSignals, CausalObservation, CausalOutcome, CausalScmConfig, CausalScmRefusal,
+    InterventionStatus, SubsystemCausalDag, diagnose_causal_latency,
+    parse_causal_observations_ndjson,
 };
 use fgit_statistics::off_policy::{OffPolicyConfig, OpeAssumptionFailure};
 
@@ -19,7 +20,7 @@ impl SplitMix64 {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -28,7 +29,7 @@ impl SplitMix64 {
     }
 
     /// Returns true with probability `ppm / 1_000_000`.
-    fn bernoulli_ppm(&mut self, ppm: u64) -> bool {
+    const fn bernoulli_ppm(&mut self, ppm: u64) -> bool {
         (self.next_u64() % 1_000_000) < ppm
     }
 
@@ -135,15 +136,16 @@ fn generate_confounded_index_maint_trace(seed: u64, n: usize) -> Vec<CausalObser
 
         rows.push(CausalObservation {
             seq: seq as u64,
-            arrival_rate_high,
-            repo_size_large,
-            pack_work_high,
-            combiner_window_high,
-            index_maint_active,
-            repair_active,
-            cpu_pressure_high,
-            fsync_queue_high,
-            cache_misses_high,
+            active_nodes: CausalNodeSignals::EMPTY
+                .with(CausalNode::ArrivalRate, arrival_rate_high)
+                .with(CausalNode::RepoSize, repo_size_large)
+                .with(CausalNode::PackWork, pack_work_high)
+                .with(CausalNode::CombinerBatch, combiner_window_high)
+                .with(CausalNode::IndexMaintLoad, index_maint_active)
+                .with(CausalNode::RepairLoad, repair_active)
+                .with(CausalNode::CpuPressure, cpu_pressure_high)
+                .with(CausalNode::FsyncQueue, fsync_queue_high)
+                .with(CausalNode::CacheMisses, cache_misses_high),
             push_p99_us,
             clone_duration_us,
             sheaf_obstruction_rank: 0,
@@ -236,10 +238,8 @@ fn confounded_hundred_seed_scm_ranks_true_root_cause_above_spurious_cache_correl
     const SEEDS: usize = 100;
 
     for seed in 1..=(SEEDS as u64) {
-        let trace = generate_confounded_index_maint_trace(
-            seed.wrapping_mul(0x517c_c1b7_2722_0a95),
-            360,
-        );
+        let trace =
+            generate_confounded_index_maint_trace(seed.wrapping_mul(0x517c_c1b7_2722_0a95), 360);
 
         let scm_report =
             diagnose_causal_latency(&trace, scm_cfg).expect("SCM diagnosis must succeed");
@@ -308,15 +308,12 @@ fn insufficient_overlap_missing_positivity_and_low_samples_trigger_deterministic
     let no_control: Vec<CausalObservation> = (0..40)
         .map(|seq| CausalObservation {
             seq,
-            arrival_rate_high: seq % 2 == 0,
-            repo_size_large: false,
-            pack_work_high: seq % 2 == 0,
-            combiner_window_high: false,
-            index_maint_active: true,
-            repair_active: false,
-            cpu_pressure_high: true,
-            fsync_queue_high: true,
-            cache_misses_high: false,
+            active_nodes: CausalNodeSignals::EMPTY
+                .with(CausalNode::ArrivalRate, seq % 2 == 0)
+                .with(CausalNode::PackWork, seq % 2 == 0)
+                .with(CausalNode::IndexMaintLoad, true)
+                .with(CausalNode::CpuPressure, true)
+                .with(CausalNode::FsyncQueue, true),
             push_p99_us: 25_000,
             clone_duration_us: 10_000,
             sheaf_obstruction_rank: 0,
@@ -358,15 +355,13 @@ fn insufficient_overlap_missing_positivity_and_low_samples_trigger_deterministic
             let burst = seq % 2 == 0;
             CausalObservation {
                 seq,
-                arrival_rate_high: burst,
-                repo_size_large: false,
-                pack_work_high: burst,
-                combiner_window_high: false,
-                index_maint_active: burst, // collinear with ArrivalRate -> zero overlap!
-                repair_active: false,
-                cpu_pressure_high: burst,
-                fsync_queue_high: burst,
-                cache_misses_high: burst,
+                active_nodes: CausalNodeSignals::EMPTY
+                    .with(CausalNode::ArrivalRate, burst)
+                    .with(CausalNode::PackWork, burst)
+                    .with(CausalNode::IndexMaintLoad, burst) // collinear with ArrivalRate -> zero overlap!
+                    .with(CausalNode::CpuPressure, burst)
+                    .with(CausalNode::FsyncQueue, burst)
+                    .with(CausalNode::CacheMisses, burst),
                 push_p99_us: if burst { 30_000 } else { 3_000 },
                 clone_duration_us: 12_000,
                 sheaf_obstruction_rank: 0,

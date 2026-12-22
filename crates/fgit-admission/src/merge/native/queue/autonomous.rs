@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use fgit_authority::{AsyncAuthorityStore, OutcomeLookup, TerminalOutcome};
 use fgit_policy::{
     AutonomousMergeCandidateFacts, AutonomousMergeDecisionReceipt, AutonomousMergePolicy,
-    AutonomousMergeRefusal, AutonomousVerifierDimension, CandidateCheckObservation,
-    evaluate_autonomous_merge,
+    AutonomousMergeRefusal, AutonomousPrincipalCredentials, AutonomousVerifierDimension,
+    CandidateCheckObservation, evaluate_autonomous_merge,
 };
 use fgit_types::{AsciiSlug, GitOid, PolicyEpoch, PrincipalId};
 
@@ -89,9 +89,11 @@ impl AutonomousQueueLandingCommand {
             autonomy_budget_used: self.evidence.autonomy_budget_used,
             sponsor_principal: self.evidence.sponsor_principal,
             agent_principal: self.evidence.agent_principal,
-            sponsor_revoked: live.sponsor_revoked,
-            agent_revoked: live.agent_revoked,
-            capability_epoch_valid: live.capability_epoch_valid,
+            credentials: AutonomousPrincipalCredentials {
+                sponsor_revoked: live.sponsor_revoked,
+                agent_revoked: live.agent_revoked,
+                capability_epoch_valid: live.capability_epoch_valid,
+            },
             ecc_commitment_digest: self.evidence.ecc_commitment_digest,
             ecc_commitments_intact: self.evidence.ecc_commitments_intact,
             ecc_subject_commit: self.evidence.ecc_subject_commit,
@@ -185,11 +187,9 @@ where
     //    exact idempotency key already reached an immutable terminal decision
     //    (lost-response retry recovery without double-landing).
     let (_, attempt) = landing_proposal(context, &command.queue)?;
-    let (tx_id, _) = attempt
-        .derive()
-        .map_err(|_| {
-            AdmissionError::AsyncProjectionUnavailable(fgit_types::RefusalCode::EvidenceInvalid)
-        })?;
+    let (tx_id, _) = attempt.derive().map_err(|_| {
+        AdmissionError::AsyncProjectionUnavailable(fgit_types::RefusalCode::EvidenceInvalid)
+    })?;
     if let OutcomeLookup::Decided(terminal) = fgit_authority::resolve_outcome_async(
         store,
         cx,

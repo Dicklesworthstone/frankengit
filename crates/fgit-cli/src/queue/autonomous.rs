@@ -88,7 +88,10 @@ fn map_dimension(dim: IndependenceDimension) -> AutonomousVerifierDimension {
     }
 }
 
-fn parse_policy_json(raw: &[u8], default_branch: &RefName) -> Result<AutonomousMergePolicy, String> {
+fn parse_policy_json(
+    raw: &[u8],
+    default_branch: &RefName,
+) -> Result<AutonomousMergePolicy, String> {
     if raw.len() > MAX_AUTONOMOUS_POLICY_FRAME_BYTES {
         return Err("autonomous merge policy JSON exceeds 64 KiB ceiling".into());
     }
@@ -260,7 +263,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let queue_num_raw: u64 = args[3]
         .parse()
         .map_err(|_| "queue number must be a positive integer")?;
-    let queue_number = QueueNumber::try_new(queue_num_raw).ok_or("queue number must be positive")?;
+    let queue_number =
+        QueueNumber::try_new(queue_num_raw).ok_or("queue number must be positive")?;
 
     let mut trusted = false;
     let mut principal_str: Option<String> = None;
@@ -399,27 +403,20 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             .ok_or("--expected-incarnation is required")?,
     )
     .map_err(|_| "invalid --expected-incarnation")?;
-    let key = IdempotencyKey::new(
-        key_str
-            .ok_or("--idempotency-key is required")?
-            .into_bytes(),
-    )
-    .map_err(|_| "invalid --idempotency-key")?;
-    let expected_version = AggregateVersion::try_new(
-        expected_version_raw.ok_or("--expected-version is required")?,
-    )
-    .ok_or("--expected-version must be positive")?;
+    let key = IdempotencyKey::new(key_str.ok_or("--idempotency-key is required")?.into_bytes())
+        .map_err(|_| "invalid --idempotency-key")?;
+    let expected_version =
+        AggregateVersion::try_new(expected_version_raw.ok_or("--expected-version is required")?)
+            .ok_or("--expected-version must be positive")?;
     let expected_policy_epoch = PolicyEpoch::try_new(
         expected_policy_epoch_raw.ok_or("--expected-policy-epoch is required")?,
     )
     .map_err(|_| "--expected-policy-epoch must be positive")?;
-    let pull_request =
-        PullRequestNumber::try_new(pr_raw.ok_or("--pull-request is required")?)
-            .ok_or("--pull-request must be positive")?;
-    let expected_pull_request_version = AggregateVersion::try_new(
-        pr_ver_raw.ok_or("--expected-pull-version is required")?,
-    )
-    .ok_or("--expected-pull-version must be positive")?;
+    let pull_request = PullRequestNumber::try_new(pr_raw.ok_or("--pull-request is required")?)
+        .ok_or("--pull-request must be positive")?;
+    let expected_pull_request_version =
+        AggregateVersion::try_new(pr_ver_raw.ok_or("--expected-pull-version is required")?)
+            .ok_or("--expected-pull-version must be positive")?;
     let source_ref = RefName::try_new(
         source_ref_str
             .as_deref()
@@ -455,13 +452,21 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let policy = parse_policy_json(&policy_raw, &target_ref)?;
 
     let att_path = attestation_path.ok_or("--verifier-attestation is required")?;
-    let att_meta = fs::metadata(&att_path)
-        .map_err(|err| format!("cannot stat --verifier-attestation {}: {err}", att_path.display()))?;
+    let att_meta = fs::metadata(&att_path).map_err(|err| {
+        format!(
+            "cannot stat --verifier-attestation {}: {err}",
+            att_path.display()
+        )
+    })?;
     if usize::try_from(att_meta.len()).unwrap_or(usize::MAX) > MAX_VERIFIER_ATTESTATION_BYTES {
         return Err("verifier attestation exceeds 64 KiB pre-allocation limit".into());
     }
-    let att_raw = fs::read(&att_path)
-        .map_err(|err| format!("cannot read --verifier-attestation {}: {err}", att_path.display()))?;
+    let att_raw = fs::read(&att_path).map_err(|err| {
+        format!(
+            "cannot read --verifier-attestation {}: {err}",
+            att_path.display()
+        )
+    })?;
     let envelope = VerifierAttestationEnvelope::from_json_bounded(&att_raw)
         .map_err(|err| format!("invalid verifier attestation: {err}"))?;
 
@@ -479,8 +484,10 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     // Verify cryptographic Ed25519 signature, domain separation, tenant/repo/
     // hash-domain binding, exact ECC subject/base commitments, and verdict.
     let expected_ecc_id = domain_oid_digest(b"frankengit/autonomous-merge-ecc/v1\0", head_tip);
-    let expected_base_id =
-        domain_oid_digest(b"frankengit/autonomous-merge-base/v1\0", expected_target_tip);
+    let expected_base_id = domain_oid_digest(
+        b"frankengit/autonomous-merge-base/v1\0",
+        expected_target_tip,
+    );
     let expectation = VerifierAttestationExpectation {
         tenant_id: *tenant.as_bytes(),
         repository_id: *repository.as_bytes(),
@@ -496,25 +503,34 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         current_epoch: current_attestation_epoch,
     };
 
-    let (ecc_commitments_intact, ecc_commitment_digest, verifier_key_id, verifier_independent_dimensions) =
-        match envelope.verify(&expectation) {
-            Ok(verified_att) => {
-                let classification = classify_independence(&producer_facts, &verified_att);
-                let mut dims = BTreeSet::new();
-                for dim in IndependenceDimension::ALL {
-                    if !classification.shared.contains(&dim)
-                        && !classification.unreported.contains(&dim)
-                    {
-                        dims.insert(map_dimension(*dim));
-                    }
+    let (
+        ecc_commitments_intact,
+        ecc_commitment_digest,
+        verifier_key_id,
+        verifier_independent_dimensions,
+    ) = match envelope.verify(&expectation) {
+        Ok(verified_att) => {
+            let classification = classify_independence(&producer_facts, &verified_att);
+            let mut dims = BTreeSet::new();
+            for dim in IndependenceDimension::ALL {
+                if !classification.shared.contains(&dim)
+                    && !classification.unreported.contains(&dim)
+                {
+                    dims.insert(map_dimension(*dim));
                 }
-                let digest = envelope
-                    .attestation_sha256()
-                    .map_err(|err| format!("attestation digest error: {err}"))?;
-                (true, digest, Some(envelope.payload.verifier_key_id), dims)
             }
-            Err(_) => (false, [0_u8; 32], Some(envelope.payload.verifier_key_id), BTreeSet::new()),
-        };
+            let digest = envelope
+                .attestation_sha256()
+                .map_err(|err| format!("attestation digest error: {err}"))?;
+            (true, digest, Some(envelope.payload.verifier_key_id), dims)
+        }
+        Err(_) => (
+            false,
+            [0_u8; 32],
+            Some(envelope.payload.verifier_key_id),
+            BTreeSet::new(),
+        ),
+    };
 
     let mut exact_candidate_checks = BTreeMap::new();
     for raw_chk in &raw_check_results {
@@ -566,9 +582,14 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let request = fgit_cli::command_request_context(&node);
     let session = LoopbackReceiveSession::authenticated(agent_principal, key);
 
-    let outcome = node.runtime().block_on(
-        node.land_queue_head_autonomous_durable_in(&request, &session, &auto_req, Default::default()),
-    );
+    let outcome = node
+        .runtime()
+        .block_on(node.land_queue_head_autonomous_durable_in(
+            &request,
+            &session,
+            &auto_req,
+            Default::default(),
+        ));
     let shutdown_res = node.shutdown();
 
     match (outcome, shutdown_res) {
@@ -588,13 +609,22 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                 .collect();
             let doc = object([
                 ("schema", text("frankengit.queue_autonomous_landing.v1")),
-                ("status", text(if committed { "committed" } else { "refused" })),
+                (
+                    "status",
+                    text(if committed { "committed" } else { "refused" }),
+                ),
                 ("recovered_existing", Value::Bool(landed.recovered_existing)),
                 ("repository_incarnation", text(live_incarnation.to_string())),
                 ("object_format", text(format.as_str())),
                 ("tx_id", text(tx_id.to_string())),
-                ("policy_digest", text(encode_hex(&landed.receipt.policy_digest))),
-                ("receipt_digest", text(encode_hex(&landed.receipt.receipt_digest))),
+                (
+                    "policy_digest",
+                    text(encode_hex(&landed.receipt.policy_digest)),
+                ),
+                (
+                    "receipt_digest",
+                    text(encode_hex(&landed.receipt.receipt_digest)),
+                ),
                 (
                     "ecc_commitment_digest",
                     text(encode_hex(&landed.receipt.ecc_commitment_digest)),
@@ -618,9 +648,18 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                 ),
                 ("verified_dimensions", Value::Array(dims_arr)),
                 ("verified_checks", Value::Array(checks_arr)),
-                ("changed_files", number(u64::from(landed.receipt.changed_files))),
-                ("changed_lines", number(u64::from(landed.receipt.changed_lines))),
-                ("autonomy_budget_used", number(landed.receipt.autonomy_budget_used)),
+                (
+                    "changed_files",
+                    number(u64::from(landed.receipt.changed_files)),
+                ),
+                (
+                    "changed_lines",
+                    number(u64::from(landed.receipt.changed_lines)),
+                ),
+                (
+                    "autonomy_budget_used",
+                    number(landed.receipt.autonomy_budget_used),
+                ),
             ]);
             let rendered = doc
                 .encode(64 * 1024)
@@ -646,7 +685,10 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             let doc = object([
                 ("schema", text("frankengit.queue_autonomous_landing.v1")),
                 ("status", text("cancelled")),
-                ("refusal", text("autonomous queue landing cancelled cleanly")),
+                (
+                    "refusal",
+                    text("autonomous queue landing cancelled cleanly"),
+                ),
             ]);
             let rendered = doc
                 .encode(16 * 1024)

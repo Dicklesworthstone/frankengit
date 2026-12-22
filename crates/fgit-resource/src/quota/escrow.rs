@@ -202,7 +202,7 @@ impl EscrowPolicy {
     /// # Errors
     ///
     /// Returns [`EscrowRefusal::InvalidQuotaConfig`] if `soft_watermark_bps > 10_000`.
-    pub fn validate(&self) -> Result<(), EscrowRefusal> {
+    pub const fn validate(&self) -> Result<(), EscrowRefusal> {
         if self.soft_watermark_bps > 10_000 {
             return Err(EscrowRefusal::InvalidQuotaConfig {
                 reason: "soft_watermark_bps must be <= 10000",
@@ -274,7 +274,7 @@ impl LocalCellEscrow {
     /// # Errors
     ///
     /// Returns [`EscrowRefusal::InvalidQuotaConfig`] if `soft_watermark_bps > 10_000`.
-    pub fn new_unhydrated(
+    pub const fn new_unhydrated(
         tenant: TenantId,
         cell_id: CellId,
         mode: EscrowMode,
@@ -410,7 +410,7 @@ impl LocalCellEscrow {
     }
 
     /// Marks a replenishment transfer as in-flight on this cell.
-    pub fn mark_transfer_in_flight(&mut self, transfer_id: u64) {
+    pub const fn mark_transfer_in_flight(&mut self, transfer_id: u64) {
         self.inflight_transfer_id = Some(transfer_id);
     }
 
@@ -496,7 +496,7 @@ impl LocalCellEscrow {
     ///
     /// Returns [`EscrowRefusal::CrashRecoveryHydrationRequired`] or
     /// [`EscrowRefusal::InsufficientEscrowForTransfer`].
-    pub fn surrender_surplus(&mut self, amount: u64) -> Result<u64, EscrowRefusal> {
+    pub const fn surrender_surplus(&mut self, amount: u64) -> Result<u64, EscrowRefusal> {
         if !self.hydrated {
             return Err(EscrowRefusal::CrashRecoveryHydrationRequired {
                 cell_id: self.cell_id,
@@ -832,7 +832,7 @@ impl AuthorityEscrowLedger {
         Ok(())
     }
 
-    fn allocate_transfer_id(&mut self) -> u64 {
+    const fn allocate_transfer_id(&mut self) -> u64 {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
         id

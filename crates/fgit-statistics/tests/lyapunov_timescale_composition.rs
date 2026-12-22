@@ -17,7 +17,7 @@ use fgit_statistics::fallback::{FallbackTrigger, PolicySelection};
 use fgit_statistics::lyapunov::{LyapunovConfig, LyapunovGovernor, ProgressVerdict};
 use fgit_statistics::regime::CusumConfig;
 
-fn test_mondrian_config() -> MondrianConformalConfig {
+const fn test_mondrian_config() -> MondrianConformalConfig {
     MondrianConformalConfig {
         alpha_parts_per_million: 100_000, // 90% coverage -> needs n >= 10
         window_size: 40,
@@ -41,7 +41,7 @@ fn test_mondrian_config() -> MondrianConformalConfig {
 
 #[test]
 fn timescale_guard_certifies_canonical_six_tiers_and_refuses_under_10x_overlap() {
-    assert!(CANONICAL_SIX_TIER_SEPARATION_PROVEN);
+    const { assert!(CANONICAL_SIX_TIER_SEPARATION_PROVEN) };
     let guard = TimescaleSeparationGuard::default();
     assert_eq!(
         guard.min_separation_factor(),

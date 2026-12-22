@@ -15,9 +15,7 @@ use fgit_object_fabric::dedup_pool::{
     EncryptionDomainId, PoolMemberKey, PoolMemberRecord, QuarantinedAdmissionReceipt,
 };
 use fgit_object_fabric::{ObjectKind, SegmentLimits};
-use fgit_types::{
-    GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId,
-};
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId};
 
 use super::StorageMaintenanceRefusal;
 use crate::{NodeConfig, NodeRequestContext, OneNode};
@@ -213,8 +211,7 @@ impl OneNode {
             .map_err(|err| StorageMaintenanceRefusal::Authority(Box::new(err)))?;
         let expected_head = initial.basis().id();
         let generation = initial.basis().generation().get();
-        let closure_oids: BTreeSet<GitOid> =
-            initial.selected_closure().closure().objects().clone();
+        let closure_oids: BTreeSet<GitOid> = initial.selected_closure().closure().objects().clone();
 
         // Phase 1: Durably admit & verify every object in the authenticated
         // closure BEFORE deleting any repository-local placement.
@@ -271,9 +268,10 @@ impl OneNode {
         let mut removed_batch_segments = 0_usize;
         let mut reclaimed_local_bytes = 0_u64;
 
-        let loose_candidates = self
-            .fabric
-            .list_untrusted_physical_object_candidates(self.object_format, MAX_MIGRATION_LOOSE_SCAN)?;
+        let loose_candidates = self.fabric.list_untrusted_physical_object_candidates(
+            self.object_format,
+            MAX_MIGRATION_LOOSE_SCAN,
+        )?;
         for (oid, _) in loose_candidates {
             if !live() || !request.is_live() {
                 drop(lease);
@@ -297,9 +295,7 @@ impl OneNode {
                 drop(lease);
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            if seg_oids.is_empty()
-                || !seg_oids.iter().all(|oid| verified_in_pool.contains(oid))
-            {
+            if seg_oids.is_empty() || !seg_oids.iter().all(|oid| verified_in_pool.contains(oid)) {
                 continue;
             }
             let freed = self
@@ -370,7 +366,8 @@ pub fn run_dedup_pool_gc(
         }
         let root_res = node.runtime().block_on(async {
             let req = node.request_context();
-            node.collect_authenticated_dedup_retention_root_in(&req).await
+            node.collect_authenticated_dedup_retention_root_in(&req)
+                .await
         });
         let shutdown_res = node.shutdown();
         let root = root_res?;

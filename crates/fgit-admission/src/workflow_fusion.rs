@@ -539,8 +539,7 @@ fn apply_sound_fusion_op(
                     cause,
                 },
             )?;
-            step.guard_expr = new_guard.clone();
-            Ok(())
+            step.guard_expr.clone_from(new_guard);
         }
         FusionProofOp::EliminateDeadStep { step_id } => {
             let step = dag.steps.get(step_id).ok_or_else(|| {
@@ -575,7 +574,6 @@ fn apply_sound_fusion_op(
                 });
             }
             dag.steps.remove(step_id);
-            Ok(())
         }
         FusionProofOp::FuseDuplicateCapsule { keeper, victim } => {
             if keeper == victim {
@@ -655,13 +653,13 @@ fn apply_sound_fusion_op(
             // Path-compress any prior redirects pointing to `victim` -> `keeper`.
             for target in redirect_map.values_mut() {
                 if target == victim {
-                    *target = keeper.clone();
+                    target.clone_from(keeper);
                 }
             }
             redirect_map.insert(victim.clone(), keeper.clone());
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Independent `O(|proof|)` certificate verifier trusting NOTHING from the

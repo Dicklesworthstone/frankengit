@@ -653,29 +653,56 @@ impl BackdoorCertificate {
     }
 }
 
+/// Compact bitset of active (`= 1`) binary non-outcome DAG nodes for one
+/// [`CausalObservation`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CausalNodeSignals(u16);
+
+impl CausalNodeSignals {
+    /// Empty signal set (all non-outcome nodes inactive).
+    pub const EMPTY: Self = Self(0);
+
+    /// Returns the raw bitmask keyed by [`CausalNode::bit`].
+    #[must_use]
+    pub const fn mask(self) -> u16 {
+        self.0
+    }
+
+    /// Returns whether `node` is active (`= 1`) in this signal set.
+    #[must_use]
+    pub const fn contains(self, node: CausalNode) -> bool {
+        (self.0 & node.bit()) != 0
+    }
+
+    /// Returns a copy of `self` with `node` set to `active`.
+    #[must_use]
+    pub const fn with(self, node: CausalNode, active: bool) -> Self {
+        if active {
+            Self(self.0 | node.bit())
+        } else {
+            Self(self.0 & !node.bit())
+        }
+    }
+
+    /// Mutates the bit for `node` to `active`.
+    pub const fn set(&mut self, node: CausalNode, active: bool) {
+        if active {
+            self.0 |= node.bit();
+        } else {
+            self.0 &= !node.bit();
+        }
+    }
+}
+
 /// One integer telemetry observation row fed to the causal SCM engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CausalObservation {
     /// Monotonic sequence number in the evidence ledger.
     pub seq: u64,
-    /// High foreground arrival burst active (`ArrivalRate = 1`).
-    pub arrival_rate_high: bool,
-    /// Large repository size bucket (`RepoSize = 1`).
-    pub repo_size_large: bool,
-    /// Heavy pack work active (`PackWork = 1`).
-    pub pack_work_high: bool,
-    /// High combiner hold window / batch delay active (`CombinerBatch = 1`).
-    pub combiner_window_high: bool,
-    /// Background index maintenance load active (`IndexMaintLoad = 1`).
-    pub index_maint_active: bool,
-    /// Background LRC / RaptorQ repair load active (`RepairLoad = 1`).
-    pub repair_active: bool,
-    /// High CPU pressure observed (`CpuPressure = 1`).
-    pub cpu_pressure_high: bool,
-    /// High durable fsync queue depth observed (`FsyncQueue = 1`).
-    pub fsync_queue_high: bool,
-    /// High object-decode cache miss pressure observed (`CacheMisses = 1`).
-    pub cache_misses_high: bool,
+    /// Active (`= 1`) binary states of non-outcome DAG nodes (`ArrivalRate`,
+    /// `RepoSize`, `PackWork`, `CombinerBatch`, `IndexMaintLoad`, `RepairLoad`,
+    /// `CpuPressure`, `FsyncQueue`, `CacheMisses`).
+    pub active_nodes: CausalNodeSignals,
     /// Observed foreground push p99 latency in microseconds.
     pub push_p99_us: i64,
     /// Observed foreground clone duration in microseconds.
@@ -689,21 +716,13 @@ pub struct CausalObservation {
 }
 
 impl CausalObservation {
-    /// Returns the binary state (`false = 0`, `true = 1`) of any non-outcome DAG node.
+    /// Returns the binary state (`false = 0`, `true = 1`) of any DAG node.
     #[must_use]
     pub const fn node_active(self, node: CausalNode) -> bool {
         match node {
-            CausalNode::ArrivalRate => self.arrival_rate_high,
-            CausalNode::RepoSize => self.repo_size_large,
-            CausalNode::PackWork => self.pack_work_high,
-            CausalNode::CombinerBatch => self.combiner_window_high,
-            CausalNode::IndexMaintLoad => self.index_maint_active,
-            CausalNode::RepairLoad => self.repair_active,
-            CausalNode::CpuPressure => self.cpu_pressure_high,
-            CausalNode::FsyncQueue => self.fsync_queue_high,
-            CausalNode::CacheMisses => self.cache_misses_high,
             CausalNode::PushP99 => self.push_p99_us > 0,
             CausalNode::CloneDuration => self.clone_duration_us > 0,
+            other => self.active_nodes.contains(other),
         }
     }
 
@@ -1161,8 +1180,7 @@ pub fn diagnose_causal_latency(
 
         let (associative_delta_us, associative_contrast_us) =
             if active_count > 0 && inactive_count > 0 {
-                let mean_active =
-                    i64::try_from(sum_active / i128::from(active_count)).unwrap_or(0);
+                let mean_active = i64::try_from(sum_active / i128::from(active_count)).unwrap_or(0);
                 let mean_inactive =
                     i64::try_from(sum_inactive / i128::from(inactive_count)).unwrap_or(0);
                 (
@@ -1486,15 +1504,7 @@ fn parse_flat_observation_line(
 
     let mut obs = CausalObservation {
         seq: u64::try_from(line_no).unwrap_or(0),
-        arrival_rate_high: false,
-        repo_size_large: false,
-        pack_work_high: false,
-        combiner_window_high: false,
-        index_maint_active: false,
-        repair_active: false,
-        cpu_pressure_high: false,
-        fsync_queue_high: false,
-        cache_misses_high: false,
+        active_nodes: CausalNodeSignals::EMPTY,
         push_p99_us: 0,
         clone_duration_us: 0,
         sheaf_obstruction_rank: 0,
@@ -1521,15 +1531,42 @@ fn parse_flat_observation_line(
         let val = raw_val.trim();
         match key {
             "seq" => obs.seq = parse_u64_field(val, line_no)?,
-            "arrival_rate_high" => obs.arrival_rate_high = parse_bool_field(val, line_no)?,
-            "repo_size_large" => obs.repo_size_large = parse_bool_field(val, line_no)?,
-            "pack_work_high" => obs.pack_work_high = parse_bool_field(val, line_no)?,
-            "combiner_window_high" => obs.combiner_window_high = parse_bool_field(val, line_no)?,
-            "index_maint_active" => obs.index_maint_active = parse_bool_field(val, line_no)?,
-            "repair_active" => obs.repair_active = parse_bool_field(val, line_no)?,
-            "cpu_pressure_high" => obs.cpu_pressure_high = parse_bool_field(val, line_no)?,
-            "fsync_queue_high" => obs.fsync_queue_high = parse_bool_field(val, line_no)?,
-            "cache_misses_high" => obs.cache_misses_high = parse_bool_field(val, line_no)?,
+            "arrival_rate_high" => {
+                obs.active_nodes
+                    .set(CausalNode::ArrivalRate, parse_bool_field(val, line_no)?);
+            }
+            "repo_size_large" => {
+                obs.active_nodes
+                    .set(CausalNode::RepoSize, parse_bool_field(val, line_no)?);
+            }
+            "pack_work_high" => {
+                obs.active_nodes
+                    .set(CausalNode::PackWork, parse_bool_field(val, line_no)?);
+            }
+            "combiner_window_high" => {
+                obs.active_nodes
+                    .set(CausalNode::CombinerBatch, parse_bool_field(val, line_no)?);
+            }
+            "index_maint_active" => {
+                obs.active_nodes
+                    .set(CausalNode::IndexMaintLoad, parse_bool_field(val, line_no)?);
+            }
+            "repair_active" => {
+                obs.active_nodes
+                    .set(CausalNode::RepairLoad, parse_bool_field(val, line_no)?);
+            }
+            "cpu_pressure_high" => {
+                obs.active_nodes
+                    .set(CausalNode::CpuPressure, parse_bool_field(val, line_no)?);
+            }
+            "fsync_queue_high" => {
+                obs.active_nodes
+                    .set(CausalNode::FsyncQueue, parse_bool_field(val, line_no)?);
+            }
+            "cache_misses_high" => {
+                obs.active_nodes
+                    .set(CausalNode::CacheMisses, parse_bool_field(val, line_no)?);
+            }
             "push_p99_us" => {
                 obs.push_p99_us = parse_i64_field(val, line_no)?;
                 saw_push_p99 = true;

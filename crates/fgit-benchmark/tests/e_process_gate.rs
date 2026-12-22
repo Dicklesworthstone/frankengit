@@ -2,6 +2,7 @@
 //! Integration tests for `fgit-benchmark::e_process_gate` and the
 //! `fgit-benchmark e-process-gate` CLI subcommand (`frankengit-15zs`).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
@@ -227,7 +228,7 @@ fn cli_e_process_gate_subcommand_enforces_exit_codes_and_emits_canonical_json() 
         } else {
             (10_050, 10_000)
         };
-        aa_buf.push_str(&format!("{b}\t{c}\n"));
+        let _ = writeln!(aa_buf, "{b}\t{c}");
     }
     fs::write(&aa_tsv, aa_buf).unwrap();
 

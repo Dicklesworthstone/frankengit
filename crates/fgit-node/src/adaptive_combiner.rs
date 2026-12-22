@@ -113,19 +113,17 @@ impl SharedAdaptiveCombiner {
             .unwrap_or(mode);
         cfg.mode = effective_mode.into_adaptive_mode(cfg.byte_ceiling);
 
-        if let Ok(raw) = std::env::var("FGIT_COMBINER_HARD_QUEUE_CEILING") {
-            if let Ok(parsed) = raw.trim().parse::<u32>() {
-                if parsed >= 1 {
-                    cfg.hard_queue_ceiling = parsed;
-                }
-            }
+        if let Ok(raw) = std::env::var("FGIT_COMBINER_HARD_QUEUE_CEILING")
+            && let Ok(parsed) = raw.trim().parse::<u32>()
+            && parsed >= 1
+        {
+            cfg.hard_queue_ceiling = parsed;
         }
-        if let Ok(raw) = std::env::var("FGIT_COMBINER_SLO_P99_US") {
-            if let Ok(parsed) = raw.trim().parse::<u64>() {
-                if parsed >= 1_000 {
-                    cfg.slo_p99_us = parsed;
-                }
-            }
+        if let Ok(raw) = std::env::var("FGIT_COMBINER_SLO_P99_US")
+            && let Ok(parsed) = raw.trim().parse::<u64>()
+            && parsed >= 1_000
+        {
+            cfg.slo_p99_us = parsed;
         }
 
         let controller = AdaptiveCombinerController::new(cfg).unwrap_or_else(|_| {
@@ -143,7 +141,7 @@ impl SharedAdaptiveCombiner {
 
     /// Constructs a shared coordinator from an explicit validated [`AdaptiveWindowConfig`].
     #[must_use]
-    pub fn from_controller(controller: AdaptiveCombinerController) -> Self {
+    pub const fn from_controller(controller: AdaptiveCombinerController) -> Self {
         Self {
             controller: Mutex::new(controller),
             in_flight: AtomicU32::new(0),

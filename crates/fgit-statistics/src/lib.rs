@@ -157,7 +157,7 @@ pub use beta_bernoulli::{
 pub use causal_scm::{
     BackdoorCertificate, CAUSAL_DIAGNOSIS_SCHEMA, CAUSAL_NODE_COUNT, CAUSAL_PPM_SCALE,
     CausalDiagnosisReport, CausalIdentifiability, CausalIntervention, CausalMode, CausalNode,
-    CausalObservation, CausalOutcome, CausalScmConfig, CausalScmRefusal,
+    CausalNodeSignals, CausalObservation, CausalOutcome, CausalScmConfig, CausalScmRefusal,
     DEFAULT_CAUSAL_MAX_BEHAVIOR_PPM, DEFAULT_CAUSAL_MIN_BEHAVIOR_PPM, DEFAULT_CAUSAL_MIN_ESS,
     DEFAULT_CAUSAL_MIN_SAMPLES, InterventionEstimate, InterventionStatus, MAX_CAUSAL_LEDGER_BYTES,
     MAX_CAUSAL_OBSERVATIONS, SUBSYSTEM_DAG_EDGES, SubsystemCausalDag, diagnose_causal_latency,

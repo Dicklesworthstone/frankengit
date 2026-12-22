@@ -196,13 +196,12 @@ impl OneNode {
                 ))
             })?;
             for entry in entries {
-                let child_oid = parse_oid_raw(self.object_format, &entry.object_id).ok_or_else(
-                    || {
+                let child_oid =
+                    parse_oid_raw(self.object_format, &entry.object_id).ok_or_else(|| {
                         AutonomousLandingNodeError::DiffInspection(
                             "malformed tree entry OID".to_owned(),
                         )
-                    },
-                )?;
+                    })?;
                 let mut full_path = if prefix.is_empty() {
                     Vec::with_capacity(entry.name.len())
                 } else {
@@ -420,7 +419,9 @@ impl OneNode {
 
         match outcome {
             Ok(landed) => {
-                if !landed.recovered_existing {
+                if landed.recovered_existing {
+                    drop(capacity_guard);
+                } else {
                     self.settle_forge_capacity_guard_in(
                         request,
                         capacity_guard,
@@ -428,8 +429,6 @@ impl OneNode {
                         exact_forge_bytes,
                     )
                     .await;
-                } else {
-                    drop(capacity_guard);
                 }
                 Ok((tx, landed))
             }
