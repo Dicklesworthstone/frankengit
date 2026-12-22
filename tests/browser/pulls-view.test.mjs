@@ -209,6 +209,21 @@ test('disconnect clears private views and a late PR response cannot restore them
   assert.equal(h.app.client.connected, false); assert.equal(h.nodes.selected.textContent, ''); assert.equal(h.nodes.body.value, '');
   assert.match(h.nodes.status.textContent, /Disconnected/); assert.equal(h.calls.at(-1).signal.aborted, true);
 });
+test('changing PR credentials clears the previous replay base and empty-commit choice', async () => {
+  const h = harness();
+  await h.connect(); await h.open();
+  h.nodes['candidate-method'].value = 'rebase';
+  h.nodes['rebase-upstream'].value = 'e'.repeat(40);
+  h.nodes['rebase-empty'].value = 'drop';
+  h.nodes['rebase-merge-profile'].value = 'path-merge-v1';
+  await h.connect('d'.repeat(64));
+  assert.equal(h.app.client.connected, true);
+  assert.equal(h.nodes['candidate-method'].value, 'merge-commit');
+  assert.equal(h.nodes['rebase-upstream'].value, '');
+  assert.equal(h.nodes['rebase-empty'].value, 'stop');
+  assert.equal(h.nodes['rebase-merge-profile'].value, 'builtin-attributes-v1');
+  assert.equal(h.calls.some(call => call.method === 'POST'), false);
+});
 test('dismissed review rows display the administrator without replacing their original owner', async () => {
   const h = harness(call => new URL(call.url).pathname.endsWith('/reviews') ? json(reviews({ reviews: [
     reviewRow({ decision: 'dismiss', freshness: 'dismissed', actor, dismissal_policy_epoch: 2, reason: '<script>literal dismissal</script>' }),

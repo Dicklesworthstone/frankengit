@@ -2,6 +2,7 @@
 // only explicit sends publish, and uncertain requests retain their identity.
 import { QueueClient, CANDIDATE_RECEIPT_LIMIT } from './queues.mjs';
 import { decimal, integer, hex, unhex, utf8, oid } from './pulls-core.mjs';
+import { DEFAULT_MERGE_PROFILE, replayProfile } from './pulls-candidate.mjs';
 import { isQueueCandidate } from './queues-protocol.mjs';
 
 export function displayText(value) {
@@ -53,10 +54,16 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     const node = doc.getElementById(id); if (!node) throw new Error(`Missing queue UI element: ${id}`); return [id, node];
   }));
   const client = new QueueClient({ href, fetchImpl, cryptoImpl }), download = downloadImpl ?? downloader(doc);
-  nodes['queue-action'].value ||= 'enqueue'; nodes['target-kind'].value ||= 'text'; nodes['source-kind'].value ||= 'text';
-  nodes['page-limit'].value ||= '20'; nodes.priority.value ||= '0';
-  nodes['candidate-message-kind'].value ||= 'text'; nodes['candidate-profile'].value ||= 'builtin-attributes-v1';
-  nodes['candidate-empty'].value ||= 'stop'; nodes['candidate-rebase-profile'].value ||= 'builtin-attributes-v1';
+  nodes['page-limit'].value ||= '20';
+  function resetDraft() {
+    for (const id of DRAFTS) nodes[id].value = '';
+    nodes['queue-action'].value = 'enqueue'; nodes.priority.value = '0';
+    nodes['target-kind'].value = 'text'; nodes['source-kind'].value = 'text';
+    nodes['candidate-message-kind'].value = 'text'; nodes['candidate-profile'].value = DEFAULT_MERGE_PROFILE;
+    nodes['candidate-empty'].value = 'stop'; nodes['candidate-rebase-profile'].value = replayProfile();
+    nodes['receipt-import-file'].value = ''; nodes['candidate-import-file'].value = ''; nodes.confirm.checked = false;
+  }
+  resetDraft();
   let prefix = null;
   let generation = 0, operation = null, selected = null, page = null;
   const dynamic = new Set();
@@ -144,8 +151,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   function disconnect() {
     generation += 1; operation = null; client.disconnect(); clearViews();
     download.revoke?.();
-    for (const id of DRAFTS) nodes[id].value = '';
-    nodes.token.value = ''; nodes['receipt-import-file'].value = ''; nodes['candidate-import-file'].value = ''; nodes.confirm.checked = false;
+    resetDraft(); nodes.token.value = '';
     status('Disconnected. Any unresolved prepared request is retained for recovery.'); controls();
   }
   async function run(kind, work) {
@@ -156,7 +162,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     try { await work(guard); }
     catch (error) {
       if (current === generation) {
-        if (!client.connected) { clearViews(); for (const id of DRAFTS) nodes[id].value = ''; }
+        if (!client.connected) { clearViews(); resetDraft(); }
         status(error.outcomeUnknown ? `Outcome remains unknown: ${error.message} The original request is retained. Look up its outcome or explicitly retry identical bytes.` : error.message);
       }
     } finally {
@@ -452,6 +458,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
       if (draft() !== original) throw new Error('Queue prefix draft changed during preparation.');
       prefix = result; drawBinding(result);
       const report = nodes['prefix-report'], { projected_steps: steps, original_subjects: subjects, stop } = result.metadata;
+      report.append(text('p', 'Merge profile: ' + result.metadata.profile));
       for (const [index, step] of steps.entries()) report.append(text('pre',
         `PR #${subjects[index].pull_request} · ${step.commit}\nParents: ${step.projected_target_tip}, ${step.source_tip}\nTree: ${step.tree}`));
       if (stop) {

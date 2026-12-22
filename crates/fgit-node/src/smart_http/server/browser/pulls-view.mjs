@@ -4,7 +4,7 @@ import { PullClient } from './pulls.mjs';
 import { markdownBody } from './markdown.mjs';
 import { decimal, oid, unhex, fail, showReply, subjectReferences, pullLabels, pullLabelState } from './pulls-core.mjs';
 import { RECEIPT_LIMIT, fastForwardCommand, ProtectionClient, protectionPolicy, protectionChanges } from './pulls-actions.mjs';
-import { candidateMethod } from './pulls-candidate.mjs';
+import { candidateMethod, DEFAULT_MERGE_PROFILE, replayProfile } from './pulls-candidate.mjs';
 import { ResolutionEditor } from './pulls-resolution-view.mjs';
 import { appendChecksPanel } from './pulls-checks.mjs';
 import { appendCheckEvidenceAccess } from './pulls-check-evidence.mjs';
@@ -202,10 +202,14 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   cryptoImpl = globalThis.crypto, downloadImpl = null } = {}) {
   const nodes = Object.fromEntries(IDS.map(id => { const el = doc.getElementById(id); if (!el) fail(`Missing UI element: ${id}`); return [id, el]; }));
   const client = new PullClient({ href, fetchImpl, cryptoImpl }), download = downloadImpl ?? downloader(doc);
-  nodes['candidate-method'].value ||= 'merge-commit';
-  nodes['candidate-profile'].value ||= 'builtin-attributes-v1';
-  nodes['rebase-empty'].value ||= 'stop';
-  nodes['rebase-merge-profile'].value ||= 'builtin-attributes-v1';
+  function resetCandidateOptions() {
+    nodes['candidate-method'].value = 'merge-commit';
+    nodes['candidate-profile'].value = DEFAULT_MERGE_PROFILE;
+    nodes['rebase-upstream'].value = '';
+    nodes['rebase-empty'].value = 'stop';
+    nodes['rebase-merge-profile'].value = replayProfile();
+  }
+  resetCandidateOptions();
   function resetMetadataEncodings() {
     nodes['source-ref-encoding'].value = 'text'; nodes['target-ref-encoding'].value = 'text';
   }
@@ -356,9 +360,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     for (const id of ['selected', 'snapshot', 'pr-list', 'list-paging', 'reviews', 'review-paging', 'candidate']) nodes[id].replaceChildren();
     for (const id of ['select-number', 'pr-number', 'expected-version', 'source-ref', 'target-ref', 'source-tip', 'target-tip', 'title', 'body',
       'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'review-version', 'reason', 'required-reviewers', 'label-filter-values']) nodes[id].value = '';
-    nodes['candidate-method'].value = 'merge-commit';
-    nodes['candidate-profile'].value = 'builtin-attributes-v1';
-    nodes['rebase-merge-profile'].value = 'builtin-attributes-v1';
+    resetCandidateOptions();
     nodes.confirm.checked = false;
   }
   function disconnect() {

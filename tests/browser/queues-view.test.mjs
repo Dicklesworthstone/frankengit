@@ -396,6 +396,42 @@ test('editing candidate metadata clears inspected authority while retained landi
   h.app.disconnect(); assert.equal(h.app.client.pending.key, pending.key); assert.equal(h.nodes['candidate-message'].value, '');
 });
 
+test('queue reconnect clears draft choices while preserving the original staged bytes', async () => {
+  const h = harness();
+  await h.connect(); await h.open(); await h.enqueue();
+  const { key, body } = h.app.client.pending;
+  await h.action('land-rebase');
+  for (const id of ['source-kind', 'target-kind', 'candidate-message-kind']) h.nodes[id].value = 'hex';
+  h.nodes['candidate-profile'].value = 'recursive-path-merge-v1';
+  h.nodes['candidate-rebase-profile'].value = 'path-merge-v1';
+  h.nodes['candidate-empty'].value = 'drop';
+  await h.connect();
+  assert.equal(h.app.client.connected, true);
+  assert.equal(h.nodes['queue-action'].value, 'enqueue');
+  assert.equal(h.nodes.priority.value, '0');
+  for (const id of ['source-kind', 'target-kind', 'candidate-message-kind']) assert.equal(h.nodes[id].value, 'text');
+  assert.equal(h.nodes['candidate-profile'].value, 'builtin-attributes-v1');
+  assert.equal(h.nodes['candidate-rebase-profile'].value, 'builtin-attributes-v1');
+  assert.equal(h.nodes['candidate-empty'].value, 'stop');
+  assert.equal(h.app.client.pending.key, key); assert.equal(h.app.client.pending.body, body);
+  assert.equal(h.app.client.pending.fields.priority, 8);
+  assert.equal(h.calls.some(call => call.method === 'POST'), false);
+});
+
+test('a rejected queue credential resets the replay draft while a missing grant preserves it', async () => {
+  for (const code of [401, 403]) {
+    const h = harness(call => new URL(call.url).pathname.includes('/pulls/') ? json({}, code) : null);
+    await h.connect(); await h.open(); await h.action('land-rebase');
+    h.nodes['candidate-empty'].value = 'drop'; h.nodes['candidate-upstream'].value = 'e'.repeat(40);
+    h.nodes['load-pull'].fire('click'); await settled();
+    assert.equal(new URL(h.calls.at(-1).url).pathname.endsWith('/pulls/1'), true);
+    assert.equal(h.app.client.connected, code === 403);
+    assert.equal(h.nodes['candidate-empty'].value, code === 401 ? 'stop' : 'drop');
+    assert.equal(h.nodes['candidate-upstream'].value, code === 401 ? '' : 'e'.repeat(40));
+    assert.equal(h.calls.some(call => call.method === 'POST'), false);
+  }
+});
+
 test('queue recursive profile displays and exports real best bases while candidate staging remains explicit', async () => {
   const f = queueFixture(); f.metadata.profile = 'recursive-path-merge-v1';
   f.metadata.recursive_base = { bases: [f.landingFields.merge_base, 'f'.repeat(40)], tree: 'c'.repeat(40) };
@@ -695,6 +731,7 @@ test('ordered prefix reads exact subjects and exports a complete read-only previ
     const { h, prepare, f, report } = prefixHarness(algorithm);
     await prepare();
     assert.equal(h.nodes['prefix-section'].hidden, false, h.nodes.status.textContent);
+    assert.ok(h.nodes['prefix-report'].textContent.includes('Merge profile: ' + report.profile));
     assert.match(h.nodes['prefix-report'].textContent, /PR #1.*PR #2/s);
     assert.equal(h.nodes.prepare.disabled, true);
     assert.equal(h.app.client.pending, null); assert.equal(h.app.client.candidateReady, false);
@@ -710,7 +747,7 @@ test('ordered prefix reads exact subjects and exports a complete read-only previ
 });
 
 test('stopped prefix identifies the conflicting PR and retains only its diagnostic report', async () => {
-  const { h, prepare } = prefixHarness('sha1', result => {
+  const { h, prepare, report } = prefixHarness('sha1', result => {
     const step = result.projected_steps.pop();
     result.state = 'stopped'; result.preparation_id = null; result.candidate = null; result.bundle = null;
     result.stop = { index: 1, pull_request: 2, source_tip: step.source_tip, projected_target_tip: step.projected_target_tip,
@@ -718,6 +755,7 @@ test('stopped prefix identifies the conflicting PR and retains only its diagnost
   });
   await prepare();
   assert.equal(h.nodes['prefix-download'].disabled, true); assert.equal(h.nodes['prefix-report-download'].disabled, false, h.nodes.status.textContent);
+  assert.ok(h.nodes['prefix-report'].textContent.includes('Merge profile: ' + report.profile));
   assert.match(h.nodes['prefix-report'].textContent, /Stopped at PR #2: conflicted.*src\/main.rs/s);
   assert.equal(h.app.client.pending, null);
 });
