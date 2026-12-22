@@ -127,8 +127,9 @@ where
 /// lifecycle transitions and `CanonicalOutboxDeliveryReceipt` bodies carrying
 /// `projection_receipt_evidence` before folding them into the MMR checkpoint.
 ///
-/// External webhook destinations and unresolved `Escalated`/`Leaked` entries
-/// are never touched by this operation.
+/// An existing deferral belongs to the delivery protocol that published it.
+/// Even a matching destination and a current projection watermark cannot
+/// settle that obligation. Unresolved `Escalated`/`Leaked` entries also stay active.
 pub async fn settle_and_compact_projection_outbox_async<S, P, C>(
     store: &S,
     cx: &S::Context,
@@ -565,21 +566,14 @@ where
                     .map_err(codec_error)?,
                 );
             }
-            (
-                CompactionMode::SettleForgeProjection(evidence),
-                ObligationState::Committed | ObligationState::DeferredExternally,
-            ) if entry.effect_class() == forge_event_class
-                && entry.destination() == forge_projection_dest =>
+            (CompactionMode::SettleForgeProjection(evidence), ObligationState::Committed)
+                if entry.effect_class() == forge_event_class
+                    && entry.destination() == forge_projection_dest =>
             {
-                let deferred = if effect.state() == ObligationState::Committed {
-                    let next = effect
-                        .transition(LifecycleEvent::Defer, None)
-                        .map_err(codec_error)?;
-                    extra_effects.push(next.clone());
-                    next
-                } else {
-                    effect
-                };
+                let deferred = effect
+                    .transition(LifecycleEvent::Defer, None)
+                    .map_err(codec_error)?;
+                extra_effects.push(deferred.clone());
                 let deferred_root = storage::root(&deferred)?;
                 let receipt = CanonicalOutboxDeliveryReceipt::try_new(
                     repository,

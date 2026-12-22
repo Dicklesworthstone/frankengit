@@ -185,6 +185,58 @@ fn missing_compaction_chunk_fails_closed_and_never_triggers_duplicate_send() {
 }
 
 #[test]
+fn projection_receipt_cannot_replace_a_paused_delivery_attempt() {
+    let fixture = Fixture::new();
+    fixture.stop_after(StopAfter::Pending(3));
+    let mut first = Transport::new(
+        fixture.key,
+        [
+            Observation::Probe(ProbeVerdict::NotDelivered),
+            Observation::Delivery(DeliveryVerdict::TransientFailure),
+        ],
+    );
+    assert!(
+        fixture
+            .deliver(&mut first, 3, MaterializationFault::None)
+            .is_err()
+    );
+    assert_eq!(first.calls, [Call::Probe, Call::Deliver(2)]);
+    fixture.resume();
+    let head = fixture.basis();
+    let effect = fixture.effect();
+    let progress = fixture.progress();
+    assert_eq!(effect.state(), ObligationState::DeferredExternally);
+    assert_eq!(progress.state(), ReconcileState::Pending { attempt: 3 });
+
+    let report = run(settle_and_compact_projection_outbox_async(
+        &fixture.store,
+        &(),
+        &fixture.context,
+        &fixture.projection(MaterializationFault::None),
+        AdmissionLimits::default(),
+        b"watermark:projection-absorbed",
+        64,
+        CompactionCrashBoundary::None,
+        &|| Ok(()),
+    ))
+    .unwrap();
+    assert!(report.is_none());
+    assert_eq!(fixture.basis(), head);
+    assert_eq!(fixture.effect(), effect);
+    assert_eq!(fixture.progress(), progress);
+
+    let mut retry = Transport::new(
+        fixture.key,
+        [Observation::Delivery(DeliveryVerdict::Accepted)],
+    );
+    let settled = fixture
+        .deliver(&mut retry, 3, MaterializationFault::None)
+        .unwrap();
+    assert_eq!(retry.calls, [Call::Deliver(3)]);
+    assert_eq!(settled.state(), ObligationState::Acknowledged);
+}
+
+#[test]
 fn unresolved_escalation_is_never_compacted_and_keeps_active_slot() {
     let fixture = Fixture::new();
     let mut escalate = Transport::new(

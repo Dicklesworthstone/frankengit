@@ -696,6 +696,47 @@ fn interrupted_filtered_fanout_recovers_only_the_selected_routes_without_resendi
         assert!(marked.contains("\"finished\":false"), "{marked}");
         assert_eq!(progress(), before);
 
+        // Remove the local registration hold. The published in-flight plan
+        // must still survive a projection watermark and a process restart.
+        let registrations = store.list();
+        for registration in &registrations {
+            store
+                .register(WebhookRegistration {
+                    active: false,
+                    ..registration.clone()
+                })
+                .unwrap();
+        }
+        let head = fixture.head();
+        let compact = Command::new(env!("CARGO_BIN_EXE_fg"))
+            .args(["webhook", "compact"])
+            .arg(fixture.root.join("node"))
+            .args([
+                TENANT,
+                REPOSITORY,
+                "--trusted-local",
+                "--object-format",
+                format.as_str(),
+                "--principal",
+                PRINCIPAL,
+                "--settle-projection",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            compact.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compact.stderr)
+        );
+        let output = String::from_utf8(compact.stdout).unwrap();
+        assert!(output.contains("\"compacted\":false"), "{output}");
+        assert_eq!(fixture.head(), head);
+        assert_eq!(progress(), before);
+        assert_eq!(inspect(), marked);
+        for registration in registrations {
+            store.register(registration).unwrap();
+        }
+
         let recovered = command.output().unwrap();
         assert_eq!(
             recovered.status.code(),

@@ -77,6 +77,15 @@ registration dates. The count includes entries a legacy sweep may already
 have sent. It is **not** a per-webhook backlog. An unreadable or busy
 registration store also blocks projection settlement.
 
+Disabling every registration removes the local hold. An event already
+claimed for delivery still belongs to its original worker. On each attempt
+to publish a checkpoint, the compactor checks the event's canonical state
+again. It can issue a projection receipt only for a `Committed` event.
+A `DeferredExternally` event keeps its active slot, including its pending
+retry or in-flight marker. If nothing else can be compacted, the command
+reports `"compacted":false` and leaves the authority head unchanged.
+Restore the original routing configuration before resuming that delivery.
+
 For new deliveries, choose the complete intended route set **before the
 first send** and use [canonical dispatch or fanout](WEBHOOK_DISPATCHER.md#canonical-dispatch-with-an-explicit-route-intent).
 If a canonical sweep pauses with an outstanding route, resume with the same
