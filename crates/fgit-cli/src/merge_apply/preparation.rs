@@ -192,6 +192,13 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
         }
     })?;
     if conflicted {
+        if let MergePreparation::Conflicted { conflicts, .. } = &artifact.outcome
+            && let Some(message) = conflicts
+                .iter()
+                .find_map(|row| row.attribute_message.as_deref())
+        {
+            return Err(format!("{message} No candidate bundle was created."));
+        }
         Err(
             "merge conflicts require explicit resolution; no candidate bundle was created"
                 .to_owned(),

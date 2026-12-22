@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import zlib
 
 TENANT, REPOSITORY, PRINCIPAL = "a1" * 16, "a2" * 16, "a3" * 16
@@ -42,7 +43,7 @@ def commit(root, parents, message):
     return (headers + f"author {IDENTITY} 1 +0000\ncommitter {IDENTITY} 1 +0000\n\n").encode() + message
 
 
-def fixture(path, algorithm, conflict=False):
+def fixture(path, algorithm, conflict=False, *, case=None):
     (path / "refs/heads").mkdir(parents=True)
     (path / "HEAD").write_text(f"ref: {TARGET}\n")
     (path / "config").write_text(
@@ -58,15 +59,37 @@ def fixture(path, algorithm, conflict=False):
         target.write_bytes(zlib.compress(f"{kind} {len(body)}\0".encode() + body))
         return identity
 
-    b = store("blob", b"one\ntwo\nthree\nfour\nfive\n")
-    o = store("blob", b"ONE\ntwo\nthree\nfour\nfive\n")
-    t = store("blob", b"THEIRS\ntwo\nthree\nfour\nfive\n" if conflict else b"one\ntwo\nthree\nfour\nFIVE\n")
-    kept = store("blob", b"unchanged sibling\n")
-    bt = store("tree", tree([(b"text", 0o100644, b)]))
-    ot = store("tree", tree([(b"text", 0o100755, o)]))
-    tt = store("tree", tree([(b"text", 0o100644, t)]))
-    roots = [store("tree", tree([(b"dir", 0o40000, sub), (b"keep", 0o100644, kept)]))
-             for sub in (bt, ot, tt)]
+    if case is None:
+        b = store("blob", b"one\ntwo\nthree\nfour\nfive\n")
+        o = store("blob", b"ONE\ntwo\nthree\nfour\nfive\n")
+        t = store("blob", b"THEIRS\ntwo\nthree\nfour\nfive\n" if conflict else b"one\ntwo\nthree\nfour\nFIVE\n")
+        kept = store("blob", b"unchanged sibling\n")
+        bt = store("tree", tree([(b"text", 0o100644, b)]))
+        ot = store("tree", tree([(b"text", 0o100755, o)]))
+        tt = store("tree", tree([(b"text", 0o100644, t)]))
+        roots = [store("tree", tree([(b"dir", 0o40000, sub), (b"keep", 0o100644, kept)]))
+                 for sub in (bt, ot, tt)]
+    else:
+        rules, edit = case
+        kept = store("blob", b"unchanged sibling\n")
+        lines = [f"line {i}\n".encode() for i in range(1, 41)]
+        roots = []
+        for side in ("base", "ours", "theirs"):
+            entries = [(b"keep", 0o100644, kept)]
+            if rules:
+                selected = b"* text\n" if edit == "changed" and side == "theirs" else rules.encode()
+                entries.append((b".gitattributes", 0o100644, store("blob", selected)))
+            if side == "theirs":
+                entries.append((b"source", 0o100644, store("blob", b"source\n")))
+            if not ((side == "base" and edit in ("add", "mode")) or (side == "theirs" and edit == "delete")):
+                body = lines.copy()
+                if side == "ours":
+                    body[0] = b"target\n"
+                elif side == "theirs":
+                    body[0 if edit == "overlap" else -1] = b"source\n"
+                mode = 0o100755 if edit == "mode" and side == "ours" else 0o100644
+                entries.append((b"f.txt", mode, store("blob", b"".join(body))))
+            roots.append(store("tree", tree(entries)))
     base = store("commit", commit(roots[0], [], b"base\n"))
     target = store("commit", commit(roots[1], [base], b"target\n"))
     source = store("commit", commit(roots[2], [base], b"source\n"))
@@ -262,6 +285,126 @@ def run_format(binary, algorithm, conflict=False):
                           "case": "prepare_apply_retry", "result": "passed", "candidate": candidate}))
 
 
+BUILTIN = "builtin-attributes-v1"
+ATTRIBUTE_CASES = [
+    (rule, "disjoint", None) for rule in (
+        "", "* text=auto", "* text=auto eol=lf", "*.sh text eol=lf", "*.png binary",
+        "*.lock linguist-generated=true", "docs export-ignore", "*.rs diff=rust",
+        "*.psd filter=lfs diff=lfs merge=lfs -text")
+] + [
+    ("f.txt merge=union", "disjoint", "AttributesRequireDriver"),
+    ("* text=auto", "changed", "AttributesRequireDriver"),
+    ("f.txt binary", "disjoint", "Binary"),
+    ("* text=auto", "overlap", "Content"),
+    ("* text=auto", "add", "Content"),
+    ("* text=auto", "delete", "ModifyDelete"),
+    ("* text=auto", "mode", "Mode"),
+]
+
+
+def expected_attribute_result(algorithm, history, rule, edit, resolved):
+    """Reconstruct the tree and candidate without reading the product receipt."""
+    middle = b"".join(f"line {n}\n".encode() for n in range(2, 40))
+    body = b"target\n" + middle + (b"line 40\n" if resolved else b"source\n")
+    entries = [(b"keep", 0o100644, history["kept"]),
+               (b"source", 0o100644, oid(algorithm, "blob", b"source\n")),
+               (b"f.txt", 0o100755 if edit == "mode" else 0o100644, oid(algorithm, "blob", body))]
+    if rule:
+        entries.append((b".gitattributes", 0o100644, oid(algorithm, "blob", rule.encode())))
+    root = oid(algorithm, "tree", tree(entries))
+    return root, oid(algorithm, "commit", commit(root, [history["target"], history["source"]], b"prepared merge\n"))
+
+
+def attribute_case(binary, algorithm, case, log, revision, digest):
+    rule, edit, kind = case
+    with tempfile.TemporaryDirectory(prefix="fg-attributes-") as tmp:
+        root = Path(tmp)
+        source, node = root / "source", root / "node"
+        history = fixture(source, algorithm, case=(rule, edit))
+
+        def step(name, arguments, expected, *, succeeds=True):
+            # Use only controlled labels and product outcome enums in the log.
+            # Never include the command, raw output or repository coordinates.
+            started = time.monotonic_ns()
+            actual, code = "no_result", None
+            try:
+                completed = subprocess.run([str(binary), *map(str, arguments)], capture_output=True, timeout=180)
+                code = completed.returncode
+                if completed.stderr:
+                    print(completed.stderr.decode(errors="replace").replace(REPOSITORY, "[repository]"),
+                          end="", file=__import__("sys").stderr)
+                if expected == "exit_zero":
+                    actual = "exit_zero" if code == 0 else "exit_nonzero"
+                    result = None
+                else:
+                    require(bool(completed.stdout), f"{name} returned no receipt (exit {code})")
+                    result = json.loads(completed.stdout)
+                    value = result["outcome"]
+                    actual = value if value in ("committed", "refused", "prepared", "conflicted") else "unknown"
+                require((code == 0) == succeeds and actual == expected, f"{name} unexpected exit or result")
+                return result
+            finally:
+                log.write(json.dumps(dict(sha=revision, fg_sha256=digest, object_format=algorithm,
+                    step=name, input={"attributes": rule, "edit": edit}, expected=expected,
+                    actual=actual, exit_code=code, elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)) + "\n")
+                log.flush()
+
+        step("init", ["init", node, TENANT, REPOSITORY, algorithm], "exit_zero")
+        step("import", ["import", node, TENANT, REPOSITORY, PRINCIPAL, "attrs-import", source], "exit_zero")
+        bundle = root / "default.bundle"
+
+        def command(path, profile=None):
+            args = prep_args(node, path, algorithm)
+            index = args.index("--profile")
+            if profile is None:
+                del args[index:index + 2]
+            else:
+                args[index + 1] = profile
+            return args
+
+        expected = "conflicted" if kind else "prepared"
+        result = step("prepare-default", command(bundle), expected, succeeds=not kind)
+        explicit = root / "explicit.bundle"
+        repeated = step("prepare-explicit", command(explicit, BUILTIN), expected, succeeds=not kind)
+        if not kind:
+            require(result.pop("bundle_path") == str(bundle) and repeated.pop("bundle_path") == str(explicit),
+                    "wrong bundle destination")
+        require(result["profile"] == BUILTIN and result == repeated, "default and explicit receipts differ")
+        require(result["merge_base"] == history["base"] and not result["published_to_repository"], "base or publication")
+        if kind:
+            require(not bundle.exists() and not explicit.exists(), "stopped preparation emitted a bundle")
+            row, = result["conflicts"]
+            require(row["path_hex"] == b"f.txt".hex() and row["kind"] == kind, "wrong stopped path or kind")
+            if kind == "AttributesRequireDriver":
+                note = row["attribute_message"]
+                detail = "changed" if edit == "changed" else "line 1 selects unsupported merge=union"
+                require("f.txt" in note and ".gitattributes" in note and detail in note, "missing driver evidence")
+                return
+            args = command(bundle)
+            args[1] = "resolve"
+            args.extend(["--expected-target", history["target"], "--expected-source", history["source"],
+                         "--merge-base", history["base"], "--ours", "f.txt"])
+            result = step("resolve", args, "prepared")
+            require(result["merge_profile"] == BUILTIN and result["resolutions"][0]["choice"] == "Ours", "wrong choice")
+        else:
+            require(bundle.read_bytes() == explicit.read_bytes(), "profile changed bundle bytes")
+            legacy = root / "legacy.bundle"
+            old = step("prepare-path", command(legacy, "path-v1"), "conflicted" if rule else "prepared", succeeds=not rule)
+            if rule:
+                require(not legacy.exists() and old["conflicts"][0]["kind"] == "AttributesRequireDriver", "legacy drift")
+            else:
+                require(legacy.read_bytes() == bundle.read_bytes(), "unattributed candidate changed")
+                bundle, result = legacy, old
+        expected_tree, candidate = expected_attribute_result(algorithm, history, rule, edit, bool(kind))
+        actual, objects = inspect_bundle(bundle.read_bytes(), algorithm, history["target"], history["source"])
+        require(result["root_tree"] == expected_tree and result["candidate_commit"] == candidate == actual
+                and candidate in objects, "wrong tree or native commit")
+        arguments = apply_args(node, bundle, result, "reviewed-attribute-merge", 1)
+        accepted = step("apply", arguments, "committed")
+        require(accepted["candidate_commit"] == candidate and accepted["published_to_repository"], "wrong publication")
+        require(step("retry", arguments, "committed") == accepted, "terminal decision changed")
+
+
 def self_test():
     for algorithm in ("sha1", "sha256"):
         with tempfile.TemporaryDirectory() as temporary:
@@ -287,6 +430,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fg", type=Path, help="path to a real, already-built fg executable")
     parser.add_argument("--self-test", action="store_true", help="test only the independent Python helpers")
+    parser.add_argument("--attributes-log", type=Path, help="run the attribute matrix and retain one NDJSON row per fg call")
+    parser.add_argument("--revision", help="checkout SHA of the test harness, independent of fg provenance")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -295,7 +440,20 @@ def main():
         parser.error("--fg is required; missing runtime evidence is not a skipped success")
     binary = args.fg.resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "fg must be an executable file")
-    print(json.dumps({"type": "binary_under_test", "path": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}))
+    with binary.open("rb") as stream:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+        digest = sha.hexdigest()
+    if args.attributes_log:
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", args.revision or ""):
+            parser.error("--attributes-log requires the exact --revision")
+        with args.attributes_log.open("x", encoding="utf-8") as log:
+            for algorithm in ("sha1", "sha256"):
+                for case in ATTRIBUTE_CASES:
+                    attribute_case(binary, algorithm, case, log, args.revision, digest)
+        return
+    print(json.dumps({"type": "binary_under_test", "path": str(binary), "sha256": digest}))
     for algorithm in ("sha1", "sha256"):
         run_format(binary, algorithm)
         run_format(binary, algorithm, conflict=True)
