@@ -262,7 +262,7 @@ test('disconnect with a terminal packet pending EOF discards both stages', async
 });
 
 test('search form exposes packet budgets only on opt-in and shows the selection reason', async t => {
-  const { document, get, urlApi } = dom(), stream = streamReply(), { wire } = packet();
+  const { document, get, urlApi, urls } = dom(), stream = streamReply(), { wire } = packet();
   const calls = [];
   const view = mount(document, { href: 'http://localhost/team/repo.git/ui/search/' },
     { cryptoImpl: webcrypto, urlApi, fetchImpl: async (url, options) => {
@@ -289,8 +289,32 @@ test('search form exposes packet budgets only on opt-in and shows the selection 
   assert.equal(calls[0].get('celf_token_budget'), '4');
   assert.match(get('results').textContent, /below_candidate_threshold/);
   assert.match(get('results').textContent, /Priority 1 · src\/run/);
+  const input = get('context-preview-tokens'), compare = get('context-preview-compare');
+  const comparison = get('context-preview-results');
+  assert.equal(input.value, '4');
+  input.value = '5'; compare.click();
+  assert.match(comparison.textContent, /Would add.*src\/a\.txt/);
+  assert.match(comparison.textContent, /Would drop.*src\/run/);
+  assert.match(comparison.textContent, /5 of 5/);
+  assert.equal(tokens.value, '4');
+  input.value = '3'; input.emit('input');
+  assert.equal(comparison.textContent, '');
+  compare.click();
+  assert.match(comparison.textContent, /No file fits/);
+  assert.match(comparison.textContent, /4 tokens/);
+  input.value = '0'; compare.click();
+  assert.match(comparison.textContent, /1 to 1048576/);
+  assert.equal(calls.length, 1);
+  get('results').descendants().find(el => el.textContent === 'Download exact source-context report').click();
+  const saved = JSON.parse(await [...urls.values()][0].text());
+  assert.deepEqual(saved.context.packet.selected_paths_hex, [winner]);
+  assert.equal(saved.context.packet.token_budget, 4);
+  assert.equal(Object.hasOwn(saved.context, 'packetPool'), false);
   assert.doesNotMatch(get('results').textContent, /no combined continuation, scan, rebuild, semantic refinement/i);
   get('context-selection').value = 'raw-path-prefix'; get('context-selection').emit('change');
+  assert.equal(compare.disabled, true);
+  assert.equal(input.disabled, true);
+  assert.equal(comparison.textContent, '');
   assert.equal(time.disabled, true);
   assert.equal(tokens.disabled, true);
   assert.equal(get('results').textContent, '');

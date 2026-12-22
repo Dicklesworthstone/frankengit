@@ -7,3 +7,6 @@
 .match p { margin: 0.35rem 0; color: var(--muted); font-size: 0.8rem; }
 .match pre { margin-top: 0.5rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.budget-candidate { padding-block: 0.75rem; border-top: 1px solid var(--line-2); font-variant-numeric: tabular-nums; }
+.budget-candidate:first-of-type { margin-top: 0.75rem; }
+.budget-candidate p { color: var(--soft); font-size: 0.875rem; margin-top: 0.2rem; }

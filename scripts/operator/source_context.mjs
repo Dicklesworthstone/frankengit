@@ -5,7 +5,8 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isDeepStrictEqual } from 'node:util';
 import { isCredentialToken } from './credential_token.mjs';
-import { PACKET_DEFAULTS, PACKET_PROFILE, packetCertificateBytes, validatePacket } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE, comparePacketBudget, packetCertificateBytes, packetPool,
+  validatePacket } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance,
   initialProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
@@ -659,6 +660,17 @@ function preview(r, q, check) {
 }
 
 export function validate(reply, input, check = () => {}) {
+  return checkedContext(reply, input, check).summary;
+}
+
+export function previewPacketBudget(reply, input, tokens, check = () => {}) {
+  const { summary, priority } = checkedContext(reply, input, check);
+  if (!summary.packet) fail('context_packet_required');
+  const pool = packetPool(priority, reply.refinement);
+  return comparePacketBudget(pool, summary.packet, summary.query.limits, tokens, fail, check);
+}
+
+function checkedContext(reply, input, check) {
   const q = query(input), limits = q.limits; check(); record(reply);
   const provenance = contextProvenance(reply, fail, check), unicode = q.token_profile === UNICODE;
   if (reply.selection !== (q.selection ?? 'raw-path-prefix') ||
@@ -764,7 +776,7 @@ export function validate(reply, input, check = () => {}) {
   }
   if (sourceBytes !== reply.source_bytes_read || excerptBytes !== reply.excerpt_bytes) fail('context_byte_accounting_changed');
   check();
-  return { query: q, source: selected, lexical_generation: generation, lexical_checkpoint: checkpoint, complete: reply.complete,
+  const summary = { query: q, source: selected, lexical_generation: generation, lexical_checkpoint: checkpoint, complete: reply.complete,
     candidate_files: candidates.size, returned_files: paths.length, omitted_files: candidates.size - paths.length,
     full_blob_hash_verified_paths: fullBlobs, partial_excerpts_hash_verified: false,
     source_material_untrusted: true, agent_context_packet: false, authority_verified: false,
@@ -776,6 +788,7 @@ export function validate(reply, input, check = () => {}) {
     ...(packet ? { packet } : {}),
     ...(provenance ? { index_source: provenance.mode, current_source: provenance.current,
       index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}) };
+  return { summary, priority };
 }
 
 // The second line stays provisional until the entire HTTP body has ended.

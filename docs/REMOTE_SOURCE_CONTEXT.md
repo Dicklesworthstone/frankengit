@@ -181,6 +181,34 @@ grade relevance or verify search completeness. A follow-up can opt into this pro
 Once selected, the chain retains the profile and both budget ceilings
 so a later step cannot reset them. Start a new capture to switch back.
 
+### Comparing budgets on a saved packet
+
+For a pinned `context-celf-v1` bundle, ask the offline reader which files
+would fit a different path feature allowance. For example, try five tokens.
+
+```sh
+node scripts/fg_source_context.mjs inspect \
+  --bundle /srv/context-exports/investigation-001 \
+  --expected-sha256 "$RETAINED_MANIFEST_SHA256" \
+  --preview-tokens 5
+```
+
+The reader verifies the original capture before computing `budget_preview`.
+It holds the original scores, refinement outcome, candidate pool and file
+cap fixed. Enter a whole number from 1 to 1048576. The comparison needs no
+credentials, writes no files and cannot increase a continuation's budget.
+The top-level receipt and exit status still describe the captured files.
+
+Read `budget_preview.candidates` in initial weighted rank order.
+`captured_position` and `preview_position` are one-based, with `null`
+for a file outside that selection. Sort by the non-null preview positions
+to see the proposed order. `token_cost` counts path features. A
+`greedy_step` can belong to a losing alternative when the best single
+file wins. For paths longer than 256 bytes, the inspection receipt
+sets `path_hex` to `null` and gives `path_sha256` over the original
+path bytes to keep the JSON line bounded. The full paths remain in
+the pinned retrieval hits.
+
 ## See ranked hits while excerpts are loading
 
 Append `--progressive` to the capture command above or to `continue`. This
@@ -417,7 +445,8 @@ is not a secret-redaction or prompt-injection-proofing service.
 
 Exit codes: **0** complete context/inspection; **3** explicit partial coverage or
 `--require-complete` refusal; **2** input, API, validation or export failure;
-**4** export completed but receipt output failed. A broken output pipe does not
+**4** export completed but receipt output failed. A failed inspection output
+exits **2** because inspection creates no export. A broken output pipe does not
 erase a saved bundle. SIGTERM/SIGINT abort and close active reads without a retry.
 No mutation outcome, merge approval, workflow success or policy authority is claimed.
 

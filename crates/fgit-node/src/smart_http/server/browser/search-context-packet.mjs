@@ -131,7 +131,9 @@ function bound(rows, budget, cap) {
   return Math.min(cardinality, fraction);
 }
 
-function replay(rows, limits, failedBudget, packet, fail, check) {
+// Consume a private set of rows. Both receipt replay and local comparisons
+// start from the whole checked pool, never just the files that were read.
+function select(rows, limits, failedBudget, check) {
   const { celf_token_budget: budget, context_max_files: cap } = limits;
   const coverage = new Map();
   const score = () => {
@@ -144,6 +146,7 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
   const reason = !limits.refine_budget_ms || failedBudget ? 'zero_time_budget'
     : rows.length < 32 ? 'below_candidate_threshold' : !best ? 'no_feasible_candidates' : null;
   let upper = bound(rows, budget, cap), achieved = 0, tokens = 0, mode = FALLBACK;
+  const trace = [];
   let selected = [];
   if (reason) {
     for (const row of rows.sort((a, b) => b.score - a.score || byPath(a, b))) {
@@ -154,7 +157,6 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
       tokens += row.tokens;
       selected.push(row.path);
     }
-    if (packet.trace.length || packet.submodularity_checks !== 0) fail('context_packet_fallback_changed');
   } else {
     mode = 'knapsack_celf_density';
     // Initially the queue has exact singleton gains. Later each cached
@@ -164,7 +166,6 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
       const i = rows.findIndex(r => r.tokens <= budget - tokens);
       if (i < 0) break;
       const [winner] = rows.splice(i, 1);
-      const entry = packet.trace[selected.length];
       let refreshes = 0;
       if (selected.length) {
         // The winner must be refreshed, as must every feasible stale
@@ -182,18 +183,11 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
       achieved += gain(winner, coverage, true);
       tokens += winner.tokens;
       selected.push(winner.path);
-      if (!fields(entry, ['step', 'path_hex', 'token_cost', 'marginal_gain_ppm', 'gain_per_token_ppm',
-        'cumulative_value_ppm', 'lazy_reevaluations']) || entry.step !== selected.length ||
-          entry.path_hex !== winner.path || entry.token_cost !== winner.tokens || entry.marginal_gain_ppm !== winner.gain ||
-          entry.gain_per_token_ppm !== ppm(winner.gain, winner.tokens) || entry.cumulative_value_ppm !== achieved ||
-          entry.lazy_reevaluations !== refreshes) {
-        fail('context_packet_trace_changed');
-      }
+      trace.push({ step: selected.length, path_hex: winner.path, token_cost: winner.tokens,
+        marginal_gain_ppm: winner.gain, gain_per_token_ppm: ppm(winner.gain, winner.tokens),
+        cumulative_value_ppm: achieved, lazy_reevaluations: refreshes });
       score();
       if (selected.length <= 8) upper = Math.min(upper, achieved + bound(rows, budget, cap));
-    }
-    if (packet.trace.length !== selected.length || packet.submodularity_checks !== Math.min(16, rows.length)) {
-      fail('context_packet_trace_changed');
     }
     // The trace always describes greedy, even when the singleton wins.
     if (singleton > achieved) {
@@ -202,11 +196,65 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
     }
   }
   upper = Math.max(upper, achieved);
-  if (packet.mode !== mode || packet.fallback_reason !== reason || packet.total_tokens !== tokens ||
-      packet.achieved_ppm !== achieved || packet.upper_bound_ppm !== upper || packet.guarantee_ratio_ppm !== ppm(achieved, upper) ||
+  return { mode, fallback_reason: reason, total_tokens: tokens, achieved_ppm: achieved, upper_bound_ppm: upper,
+    guarantee_ratio_ppm: ppm(achieved, upper), selected, trace, checks: reason ? 0 : Math.min(16, rows.length) };
+}
+
+function replay(rows, limits, failedBudget, packet, fail, check) {
+  const { selected, trace, checks, ...scores } = select(rows, limits, failedBudget, check);
+  if (packet.trace.length !== trace.length || packet.submodularity_checks !== checks) {
+    fail(scores.mode === FALLBACK ? 'context_packet_fallback_changed' : 'context_packet_trace_changed');
+  }
+  for (const [i, step] of trace.entries()) {
+    const entry = packet.trace[i], keys = Object.keys(step);
+    if (!fields(entry, keys) || keys.some(key => entry[key] !== step[key])) fail('context_packet_trace_changed');
+  }
+  if (Object.keys(scores).some(key => packet[key] !== scores[key]) ||
       selected.length !== packet.selected_paths_hex.length || selected.some((p, i) => p !== packet.selected_paths_hex[i])) {
     fail('context_packet_selection_changed');
   }
+}
+
+// Keep only joined rank data for the local comparison. No references to
+// excerpts, channel hits, credentials or mutable feature maps survive.
+export function packetPool(priority, refinement) {
+  const changes = new Map(refinement.rank_changes.map(row => [row.path_hex, row]));
+  return priority.map(({ path_hex, score_q16 }, i) => {
+    const change = changes.get(path_hex);
+    return { path_hex, initial_rank: i + 1, initial_score_q16: score_q16,
+      refined_rank: change?.refined_rank ?? null, graph_boost_q16: change?.graph_boost_q16 ?? 0,
+      semantic_boost_q16: change?.semantic_boost_q16 ?? 0, final_score_q16: change?.final_score_q16 ?? score_q16 };
+  });
+}
+
+// Hold the original refinement outcome and file cap fixed. Changing the
+// feature allowance can change even the first winner, or enable greedy
+// selection after the original budget admitted no feasible candidates.
+export function comparePacketBudget(pool, packet, limits, tokens, fail, check) {
+  if (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > 1048576) fail('invalid_context_preview_tokens');
+  if (!Array.isArray(pool) || pool.length > 32 || pool.length !== packet.candidate_count) fail('invalid_context_preview_pool');
+  const rows = pool.map(({ path_hex, final_score_q16 }) => {
+    check();
+    if (typeof path_hex !== 'string' || path_hex.length > 8192 || !/^(?:[0-9a-f]{2})+$/.test(path_hex) ||
+        !natural(final_score_q16)) fail('invalid_context_preview_pool');
+    return candidate({ path_hex, score_q16: final_score_q16 });
+  });
+  if (packet.terminal_phase === 'Refined') addGraph(rows, check);
+  const result = select(rows.slice(), { ...limits, celf_token_budget: tokens },
+    packet.refinement_fallback_reason === 'budget_exceeded', check);
+  const position = (order, path) => order.indexOf(path) + 1 || null;
+  const candidates = pool.map((row, i) => {
+    const step = result.trace.find(t => t.path_hex === row.path_hex);
+    return { ...row, token_cost: rows[i].tokens,
+      captured_position: position(packet.selected_paths_hex, row.path_hex),
+      preview_position: position(result.selected, row.path_hex),
+      greedy_step: step?.step ?? null, marginal_gain_ppm: step?.marginal_gain_ppm ?? null };
+  });
+  check();
+  return { advisory_only: true, token_budget: tokens, context_max_files: limits.context_max_files,
+    mode: result.mode, fallback_reason: result.fallback_reason, selected_count: result.selected.length,
+    total_tokens: result.total_tokens, achieved_ppm: result.achieved_ppm, upper_bound_ppm: result.upper_bound_ppm,
+    guarantee_ratio_ppm: result.guarantee_ratio_ppm, candidates };
 }
 
 // Encode only after validatePacket has replayed every value and matched both

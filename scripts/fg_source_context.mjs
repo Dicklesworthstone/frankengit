@@ -20,6 +20,7 @@ const USAGE = `usage: node scripts/fg_source_context.mjs capture
 
        node scripts/fg_source_context.mjs inspect
   --bundle <absolute-private-bundle-directory> --expected-sha256 <retained-manifest-sha256>
+  [--preview-tokens <1..1048576>]
 
 One native content/path query, with optional explicit symbols, supplies excerpts
 under the original scope, source pins, independent index checkpoints and budgets.
@@ -35,8 +36,11 @@ source), and a last-written manifest.json. Keep its printed hash independently.
 Continue inherits the verified endpoint, scope, exact source and observed index
 floors. Its follow-up requires terms and may only narrow path/budget restrictions.
 It does not refresh a moved source or merge queries. Keep both printed receipts.
-Inspect uses no credential, network or native executable. Never erase an existing
-or incomplete bundle to make a retry succeed. See docs/REMOTE_SOURCE_CONTEXT.md.
+Inspect uses no credential, network or native executable. For a context-celf-v1
+bundle, --preview-tokens compares file choices at another path feature budget.
+The original file cap, excerpts, coverage and exit status stay unchanged.
+Never erase an existing or incomplete bundle to make a retry succeed.
+See docs/REMOTE_SOURCE_CONTEXT.md.
 Exit 0: complete context; 3: explicit partial coverage (or --require-complete refused);
 2: input/read/export failure; 4: bundle committed locally but stdout failed.`;
 function options(args) {
@@ -44,7 +48,7 @@ function options(args) {
       !['capture', 'continue', 'inspect'].includes(args[0])) fail('invalid_context_cli_arguments');
   const allowed = args[0] === 'capture' ? ['--endpoint', '--query-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete', '--progressive']
     : args[0] === 'continue' ? ['--bundle', '--expected-sha256', '--followup-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete', '--progressive']
-    : ['--bundle', '--expected-sha256'];
+    : ['--bundle', '--expected-sha256', '--preview-tokens'];
   const fields = new Map();
   for (let i = 1; i < args.length;) {
     const flag = args[i++];
@@ -80,8 +84,14 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
   try {
     if (args.length === 1 && args[0] === '--help') { await emit(stdout, { usage: USAGE }); return 0; }
     const { operation, fields } = options(args);
-    if (operation === 'inspect') result = await inspectBundle(fields.get('--bundle'), fields.get('--expected-sha256'));
-    else {
+    if (operation === 'inspect') {
+      const tokens = fields.get('--preview-tokens');
+      if (tokens !== undefined && (!/^[1-9][0-9]{0,6}$/.test(tokens) || Number(tokens) > 1048576)) {
+        fail('invalid_context_preview_tokens');
+      }
+      result = await inspectBundle(fields.get('--bundle'), fields.get('--expected-sha256'),
+        { signal: stop.signal, previewTokens: tokens === undefined ? undefined : Number(tokens) });
+    } else {
       const output = absolute(fields.get('--output')), continuing = operation === 'continue';
       const bundle = continuing ? absolute(fields.get('--bundle')) : null;
       if (bundle && (output === bundle || output.startsWith(bundle + sep))) fail('context_output_inside_prior_bundle');
@@ -129,11 +139,13 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
         return 2;
       } catch (writeError) { error = writeError; }
     }
+    // Only publication can leave a new export behind after a broken pipe.
+    const published = result?.type === 'source_context_export';
     try { await emit(stderr, { type: 'source_context_error', code: error.code ?? 'context_operation_failed', status: error.status ?? null,
       message: error.message, repository_mutated: false, acquisition_retried: false,
       ...(error.context_bundle ? { incomplete_or_unconfirmed_bundle: error.context_bundle } : {}),
-      ...(result ? { retained_export: result } : {}) }); } catch { /* Preserve the original files and failure. */ }
-    return result ? 4 : 2;
+      ...(published ? { retained_export: result } : {}) }); } catch { /* Preserve the original files and failure. */ }
+    return published ? 4 : 2;
   } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));

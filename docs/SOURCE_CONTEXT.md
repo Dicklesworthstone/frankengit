@@ -366,6 +366,27 @@ could also recompute it. The check cannot authenticate the node, confirm
 its score adjustments or establish search coverage. Full-blob verification
 separately checks bytes at the selected paths and snapshot.
 
+### Comparing token budgets without another search
+
+Expand **Compare token budgets** under a packet result, change the path
+feature allowance and press **Compare locally**. The comparison starts
+from the same authorized pool, including candidates without excerpts.
+It runs only when that pool contains at least one file. Changing this
+field leaves the original search form, excerpts and download untouched.
+The comparison disappears when you discard the result.
+
+Each row shows the feature cost, captured and proposed positions and
+the initial weighted rank. If refinement succeeded, the row also shows
+the refined rank and the node's graph and semantic contributions in Q16.
+The final packet can have a different order because coverage per token
+depends on the files already chosen. A winning singleton can displace
+the entire greedy set. In that case the greedy steps explain the alternative.
+
+**Would add** means the file would enter the selection at this allowance.
+The browser makes no blob request and cannot predict whether the file
+will fit the separate source and excerpt limits. To read its bytes,
+set the desired budget in the main form and submit a new search.
+
 ### Candidate filtering in native refinement
 
 The local `OneNode::refine_source_initial_local_in` API first checks the

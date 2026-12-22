@@ -9,11 +9,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../../scripts/fg_source_context.mjs';
 import { packetCertificateBytes } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
-import { acquire, command, query, validate } from '../../scripts/operator/source_context.mjs';
+import { acquire, command, previewPacketBudget, query, validate } from '../../scripts/operator/source_context.mjs';
 import { continuationQuery } from '../../scripts/operator/source_context_continue.mjs';
 import { assembleSessionContext, createSession, runSessionStep } from '../../scripts/operator/source_context_session.mjs';
 import { contextProvenance } from '../../scripts/operator/source_context_provenance.mjs';
-import { publishBundle, loadBundle, renderText } from '../../scripts/operator/source_context_export.mjs';
+import { publishBundle, loadBundle, inspectBundle, renderText } from '../../scripts/operator/source_context_export.mjs';
 import { input, peer, report, TOKEN, withReadLabels } from './source_context_fixtures.mjs';
 import { assemble, hex } from './source_context_symbols_fixtures.mjs';
 import { oracle, packetDigest, PROFILE } from './source_context_ranking_fixtures.mjs';
@@ -158,10 +158,87 @@ for (const format of ['sha1', 'sha256']) for (const current of [false, true]) {
     const loaded = await loadBundle(saved.bundle, saved.manifest_sha256);
     assert.equal(loaded.receipt.selection, selection);
     assert.deepEqual(loaded.capture, capture);
+    const reduced = await inspectBundle(saved.bundle, saved.manifest_sha256, { previewTokens: 1 });
+    assert.equal(reduced.complete, true);
+    assert.equal(reduced.budget_preview.total_tokens, 1);
+    assert.deepEqual(reduced.budget_preview.candidates.map(c =>
+      [c.initial_rank, c.refined_rank, c.semantic_boost_q16, c.captured_position, c.preview_position]),
+    [[1, 2, 0, 2, null], [2, 1, 1024, 1, 1]]);
     assert.equal(server.calls.length, 1);
     assert.equal(capture.summary.agent_context_packet, false);
   });
 }
+
+test('offline budget preview can displace a hydrated file without changing the bundle or its status', async t => {
+  const { q, response } = example('sha256', true, { context_max_files: 1, refine_budget_ms: 0, celf_token_budget: 1 });
+  const server = await peer(t, (_, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response));
+  });
+  const root = await mkdtemp(join(tmpdir(), 'fg-budget-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const capture = await acquire(server.endpoint, TOKEN, q);
+  const { bundle, manifest_sha256 } = await publishBundle(join(root, 'capture'), capture);
+  const args = ['inspect', '--bundle', bundle, '--expected-sha256', manifest_sha256];
+  const lines = [], stream = new Writable({ write(chunk, _, done) { lines.push(JSON.parse(chunk)); done(); } });
+  const run = (...extra) => main([...args, ...extra], { stdout: stream, stderr: stream });
+  assert.equal(await run('--preview-tokens', '2'), 3);
+  const { budget_preview: preview, ...actual } = lines.at(-1);
+  assert.deepEqual(actual, await inspectBundle(bundle, manifest_sha256));
+  assert.equal(actual.packet.token_budget, 1);
+  assert.equal(preview.advisory_only, true);
+  assert.equal(preview.fallback_reason, 'zero_time_budget');
+  assert.equal(preview.total_tokens, 2);
+  assert.equal(preview.selected_count, 1);
+  assert.deepEqual(preview.candidates.map(c =>
+    [c.path_hex, c.token_cost, c.captured_position, c.preview_position, c.refined_rank]),
+  [[first, 2, null, 1, null], [last, 1, 1, null, null]]);
+  assert.equal(await run('--preview-tokens', '1'), 3);
+  assert.deepEqual(lines.at(-1).budget_preview.candidates.map(c => c.preview_position), [null, 1]);
+  for (const invalid of ['0', '01', '1e2', '2.1', '1048577']) {
+    assert.equal(await run('--preview-tokens', invalid), 2);
+    assert.equal(lines.at(-1).code, 'invalid_context_preview_tokens');
+  }
+  assert.equal(await run('--preview-tokens', '1', '--preview-tokens', '2'), 2);
+  const broken = new Writable({ write(_bytes, _encoding, done) { done(new Error('broken stdout')); } });
+  assert.equal(await main([...args, '--preview-tokens', '2'], { stdout: broken, stderr: stream }), 2);
+  assert.equal(lines.at(-1).message, 'broken stdout');
+  assert.equal(Object.hasOwn(lines.at(-1), 'retained_export'), false);
+  await assert.rejects(inspectBundle(bundle, '0'.repeat(64), { previewTokens: 1 }), /manifest_integrity/);
+  assert.deepEqual((await loadBundle(bundle, manifest_sha256)).capture, capture);
+  assert.equal(server.calls.length, 1);
+});
+
+test('inspection retains a byte identity for maximum-length names and needs a checked packet', async t => {
+  const { q, response } = example('sha1', false, { refine_budget_ms: 0, context_max_files: 1 });
+  const path = Buffer.concat([Buffer.from('a'), Buffer.alloc(4095, 0x80)]);
+  const r = report(q, [{ path, bytes: Buffer.from('recover') }]);
+  r.selection = selection;
+  r.semantic_refinement = false;
+  r.refinement = response.refinement;
+  // One ASCII word and one segment, both on the first slope.
+  const packet = r.refinement.celf_packet;
+  Object.assign(packet, { candidate_count: 1, total_tokens: 1, achieved_ppm: 866250, upper_bound_ppm: 866250,
+    guarantee_ratio_ppm: 1000000, selected_paths_hex: [hex(path)] });
+  packet.certificate_digest = packetDigest(packet);
+  const server = await peer(t, (_, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(withReadLabels(r)));
+  });
+  const root = await mkdtemp(join(tmpdir(), 'fg-long-path-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const capture = await acquire(server.endpoint, TOKEN, q);
+  const { bundle, manifest_sha256 } = await publishBundle(join(root, 'capture'), capture);
+  const options = { previewTokens: 1048576 };
+  const preview = (await inspectBundle(bundle, manifest_sha256, options)).budget_preview;
+  assert.equal(preview.candidates[0].path_hex, null);
+  assert.equal(preview.candidates[0].path_sha256, createHash('sha256').update(path).digest('hex'));
+  assert.equal(preview.candidates[0].preview_position, 1);
+  await assert.rejects(inspectBundle(bundle, manifest_sha256, { ...options, signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.throws(() => previewPacketBudget(withReadLabels(report()), input(), 1), /context_packet_required/);
+  packet.certificate_digest = '0'.repeat(64);
+  assert.throws(() => previewPacketBudget(withReadLabels(r), q, 1), /context_packet_certificate_changed/);
+});
 
 test('refinement can select outside the preview and follow-ups retain the reduced budgets', () => {
   const { q, response } = example('sha1', false, { context_max_files: 1 });
@@ -196,6 +273,16 @@ test('one expensive singleton can beat the first greedy choice under a file cap'
   r.refinement.celf_packet.certificate_digest = packetDigest(r.refinement.celf_packet);
   const reply = withReadLabels(r);
   assert.deepEqual(validate(reply, q).packet.selected_paths_hex, [path]);
+  const original = previewPacketBudget(reply, q, 2);
+  assert.equal(original.mode, 'knapsack_celf_best_singleton');
+  assert.equal(original.candidates[0].greedy_step, 1);
+  assert.equal(original.candidates[0].preview_position, null);
+  assert.equal(original.candidates.at(-1).greedy_step, null);
+  assert.equal(original.candidates.at(-1).preview_position, 1);
+  const reduced = previewPacketBudget(reply, q, 1);
+  assert.equal(reduced.mode, 'knapsack_celf_density');
+  assert.equal(reduced.candidates[0].preview_position, 1);
+  assert.equal(reduced.candidates.at(-1).preview_position, null);
   reply.refinement.celf_packet.mode = 'knapsack_celf_density';
   assert.throws(() => validate(reply, q), /context_packet_selection/);
 });
@@ -324,6 +411,11 @@ test('verify a 32-of-33 candidate pool before applying the two-file cap and repl
   assert.equal(result.packet.candidate_count, 32);
   assert.equal(result.packet.total_tokens, 2);
   assert.equal(result.omitted_files, 31);
+  const preview = previewPacketBudget(response, q, 1);
+  assert.equal(preview.candidates.length, 32);
+  assert.equal(preview.candidates[0].marginal_gain_ppm, 866250);
+  assert.equal(preview.candidates[1].preview_position, null);
+  assert.equal(previewPacketBudget(response, q, 1048576).selected_count, 2);
   for (const change of [
     p => { p.trace[0].gain_per_token_ppm++; }, p => { p.trace[0].token_cost++; },
     p => { p.trace[0].marginal_gain_ppm++; }, p => { p.trace[1].step--; },

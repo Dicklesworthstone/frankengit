@@ -2,7 +2,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, mkdir } from 'node:fs/promises';
 import { isAbsolute, resolve, dirname, join, parse as parsePath } from 'node:path';
-import { command, endpoint, fail, parse, sha256, validate } from './source_context.mjs';
+import { command, endpoint, fail, parse, previewPacketBudget, sha256, validate } from './source_context.mjs';
 
 const CAPTURE_LIMIT = 12 * 1024 * 1024, TEXT_LIMIT = 8 * 1024 * 1024;
 const encoded = value => Buffer.from(`${JSON.stringify(value)}\n`);
@@ -211,6 +211,18 @@ export async function loadBundle(path, expectedManifest, check = () => {}) {
   return { capture, receipt: { ...receipt(path, manifest, bytes, capture.summary), type: 'source_context_inspection', read_only: true,
     acquisition_retried: false, wire_response_hash_rechecked: false } };
 }
-export async function inspectBundle(path, expectedManifest) {
-  return (await loadBundle(path, expectedManifest)).receipt;
+export async function inspectBundle(path, expectedManifest, { previewTokens, signal } = {}) {
+  const check = () => signal?.throwIfAborted();
+  const { capture, receipt } = await loadBundle(path, expectedManifest, check);
+  if (previewTokens === undefined) return receipt;
+  const preview = previewPacketBudget(capture.native_response, capture.summary.query, previewTokens, check);
+  // Keep the inspection record bounded even with 32 maximum-length names.
+  // Long names can be joined back to the pinned hits by their raw byte hash.
+  for (const row of preview.candidates) {
+    if (row.path_hex.length > 512) {
+      row.path_sha256 = sha256(Buffer.from(row.path_hex, 'hex'));
+      row.path_hex = null;
+    }
+  }
+  return { ...receipt, budget_preview: preview };
 }

@@ -309,6 +309,7 @@ export function mount(document, location, options = {}) {
         run: action => runMembership(value, version, action) });
       contextView.element.append(contextVerification.element, contextMembership.element, contextPackage.element);
       region.append(contextView.element); resultButtons.add(contextView.download);
+      if (contextView.compare) resultButtons.add(contextView.compare);
     }
     region.append(element('h2', `${value.totalHits} results across combined channels`),
       element('p', 'One native request selected one source snapshot and an exact generation vector. Channels remain separate; duplicate files across channels are not deduplicated or ranked.'),

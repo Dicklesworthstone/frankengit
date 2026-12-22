@@ -2258,6 +2258,21 @@ can be discarded without rescoring. The reader counts these cases and
 checks the reported `lazy_reevaluations` even when the winning paths
 and token totals look right.
 
+#### What changes if you spend one more token?
+
+Keep the one-file limit in the example above. At four tokens the first
+path is too expensive, so the reader gets `src/run`. At five tokens the
+higher-ranked `src/a.txt` fits and takes the only slot. A larger budget
+can replace a file even when it cannot increase the file count.
+
+Try **Compare token budgets** in a [browser packet result](docs/SOURCE_CONTEXT.md#comparing-token-budgets-without-another-search)
+or use [`inspect --preview-tokens 5`](docs/REMOTE_SOURCE_CONTEXT.md#comparing-budgets-on-a-saved-packet)
+on a saved capture. Both clients rerun selection over the original pool
+of up to 32 candidates. They show the feature cost of each path, the
+score changes reported by the node and the files that would enter or
+leave the selection. This runs locally, even when the original budget
+couldn't fit a single file. The original excerpts stay intact.
+
 #### Why the packet has two path orders
 
 Suppose the search ranks `z` ahead of `a/a` and both fit. The native

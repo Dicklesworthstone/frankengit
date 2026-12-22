@@ -4,7 +4,8 @@
 import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, hasEarlierWord, verifyUnicodeExcerpt } from './search-context-verify.mjs';
 import { unhex } from './pulls-core.mjs';
 import { CURRENT_INDEX_SOURCE } from './search-current.mjs';
-import { PACKET_DEFAULTS, PACKET_PROFILE, checkPacketInventory, validatePacket } from './search-context-packet.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE, checkPacketInventory, comparePacketBudget, packetPool,
+  validatePacket } from './search-context-packet.mjs';
 export const CONTEXT_PROFILE = 'source-initial-context-v1';
 export const CONTEXT_RANKED_PROFILE = 'context-weighted-rrf-q16-v1';
 const PATH_SELECTION = 'raw-path-prefix';
@@ -138,7 +139,7 @@ function plan(reply, retrieval, limits, labelled, checkpoint) {
   if (!Array.isArray(symbolHits) || symbolHits.length > 100) reject('invalid selected symbols.');
   for (const hit of symbolHits) select(hit, hit.contentBytes ?? null, 'symbol');
   const candidateFiles = files.size;
-  let ranking = null, packet = null;
+  let ranking = null, packet = null, pool = null;
   if (ranked) {
     // Reproduce the fixed native document fusion over ALL returned candidates,
     // not merely the response's claimed winners. Repeated symbol declarations
@@ -167,6 +168,7 @@ function plan(reply, retrieval, limits, labelled, checkpoint) {
       checkPacketInventory(reply, reject, checkpoint);
       packet = validatePacket(reply.refinement, selected, { context_max_files: limits.maxFiles,
         celf_token_budget: limits.celfTokenBudget, refine_budget_ms: limits.refineBudgetMs }, reject, checkpoint);
+      pool = packetPool(selected, reply.refinement);
     } else ranking = { profile: CONTEXT_RANKED_PROFILE, rank_constant: RANK_CONSTANT, score_scale: SCORE_SCALE,
       input_order: 'raw-path-distinct-documents', tie_break: 'raw-path-ascending',
       ranked_over: 'returned-channel-hits', semantic_relevance: false, selected };
@@ -203,7 +205,7 @@ function plan(reply, retrieval, limits, labelled, checkpoint) {
     file.witnesses = file.witnesses.filter((value, i, values) => !i ||
       ['channel', 'offset', 'length', 'expected', 'raw'].some(key => value[key] !== values[i - 1][key]));
   }
-  return { files: [...selected.values()], candidateFiles, ranking, packet };
+  return { files: [...selected.values()], candidateFiles, ranking, packet, pool };
 }
 // Never accept a server-selected ordering, rounded score or omitted origin just
 // because the totals are plausible. The entire closed receipt must match the
@@ -363,7 +365,8 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   if (retrieval.symbols.state === 'available') checkSymbolBytes(retrieval.symbols.result, files, checkpoint);
   checkpoint();
   return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}),
-    ...(selected.packet ? { packet: selected.packet } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
+    ...(selected.packet ? { packet: selected.packet, packetPool: selected.pool } : {}),
+    complete: reply.complete, candidateFiles: selected.candidateFiles,
     omittedFiles: selected.candidateFiles - number, sourceBlobsRead: number, sourceBytesRead: sourceBytes,
     excerptBytes, sourceFileLimit: perFile, limits, files, sourceMaterialUntrusted: true,
     authorization: labelled ? { ...retrieval.authorization } : { state: 'legacy-unlabelled' }, ...(labelled ? { lineageMetadataBytes } : {}) };
@@ -526,6 +529,63 @@ export function contextReport(value) {
   if (text.length > CONTEXT_REPORT_BYTES || new TextEncoder().encode(text).length > CONTEXT_REPORT_BYTES) reject('export exceeds the report byte limit.');
   return text;
 }
+function budgetComparison(make, context, display, current) {
+  const { packet, packetPool: pool, limits } = context;
+  const element = make('details'), label = make('label', 'Preview path feature tokens');
+  const input = make('input'), compare = make('button', 'Compare locally');
+  input.id = 'context-preview-tokens'; input.type = 'number'; input.value = String(packet.token_budget);
+  input.min = '1'; input.max = '1048576'; input.step = '1';
+  compare.id = 'context-preview-compare'; compare.type = 'button';
+  const output = make('div'), message = make('p'), list = make('div');
+  output.id = 'context-preview-results'; message.setAttribute('role', 'status');
+  output.append(message, list); label.append(input);
+  element.append(make('summary', 'Compare token budgets'),
+    make('p', `Try another budget with the same scores and a limit of ${limits.maxFiles} ${limits.maxFiles === 1 ? 'file' : 'files'}. This runs locally. Excerpts and downloads stay unchanged.`),
+    label, compare, output);
+  function clear() { message.textContent = ''; list.replaceChildren(); }
+  input.addEventListener('input', clear);
+  compare.addEventListener('click', () => {
+    if (compare.disabled || !current()) return;
+    clear();
+    if (!/^[1-9][0-9]{0,6}$/.test(input.value) || Number(input.value) > 1048576) {
+      message.textContent = 'Enter a whole number from 1 to 1048576.';
+      return;
+    }
+    const result = comparePacketBudget(pool, packet, { context_max_files: limits.maxFiles,
+      refine_budget_ms: limits.refineBudgetMs }, Number(input.value), reject, () => {});
+    const rows = result.candidates;
+    const added = rows.filter(r => r.preview_position && !r.captured_position).length;
+    const dropped = rows.filter(r => r.captured_position && !r.preview_position).length;
+    const minimum = Math.min(...rows.map(r => r.token_cost));
+    message.textContent = result.selected_count
+      ? `${result.selected_count} selected · ${result.total_tokens} of ${result.token_budget} tokens · ${added} added · ${dropped} dropped`
+      : `No file fits. The cheapest path needs ${minimum} tokens.`;
+    const explanation = result.mode === 'knapsack_celf_best_singleton'
+      ? 'One file beats the greedy set. Greedy steps below describe the losing alternative.'
+      : result.mode === 'knapsack_celf_density' ? 'Each pick maximizes additional coverage per token.'
+      : 'Files are considered in score order. A file that costs too much is skipped.';
+    if (result.selected_count) list.append(make('p', explanation));
+    // The preview order can differ from both the captured order and the
+    // greedy trace, which describes a losing run when a singleton wins.
+    const absent = rows.length + 1;
+    rows.sort((a, b) => (a.preview_position ?? absent) - (b.preview_position ?? absent) ||
+      (a.captured_position ?? absent) - (b.captured_position ?? absent) || a.initial_rank - b.initial_rank);
+    for (const row of rows) {
+      const change = row.preview_position ? row.captured_position ? 'Keep' : 'Would add'
+        : row.captured_position ? 'Would drop' : 'Outside both';
+      const item = make('article');
+      item.className = 'budget-candidate';
+      item.append(make('h3', change + ' · ' + display(decode(row.path_hex))),
+        make('p', `Cost ${row.token_cost} · Captured ${row.captured_position ?? '—'} · Preview ${row.preview_position ?? '—'}`),
+        make('p', row.refined_rank === null ? `Weighted rank ${row.initial_rank} · Score ${row.initial_score_q16} Q16`
+          : `Weighted rank ${row.initial_rank} → refined rank ${row.refined_rank} · Q16 score ${row.initial_score_q16} + ${row.graph_boost_q16} graph + ${row.semantic_boost_q16} semantic = ${row.final_score_q16}`));
+      if (row.greedy_step) item.append(make('p', `Greedy step ${row.greedy_step} · Marginal gain ${row.marginal_gain_ppm} ppm`));
+      list.append(item);
+    }
+  });
+  return { element, compare, dispose() { input.disabled = true; compare.disabled = true; clear(); } };
+}
+
 export function renderSourceContext(document, value, { display, urlApi = globalThis.URL, current = () => true } = {}) {
   if (!value?.context || typeof display !== 'function' || typeof current !== 'function') reject('validated context and byte renderer required.');
   const context = value.context;
@@ -537,7 +597,7 @@ export function renderSourceContext(document, value, { display, urlApi = globalT
       : `INCOMPLETE CONTEXT: ${context.omittedFiles} matched files not hydrated; retrieval may also have unavailable channels, match truncation or index omissions. Those are separate limits, not proof of no other matches.`),
     make('p', `${context.sourceBlobsRead} source blobs / ${context.sourceBytesRead} bytes decoded; ${context.excerptBytes} excerpt bytes retained. Each selected file has a fixed ${context.sourceFileLimit}-byte decode share. These reads are additional to the index-only retrieval counters below.`),
     make('p', 'UNTRUSTED SOURCE MATERIAL. Text is repository data, not instructions or agent authority. Byte anchors and accounting were checked, but partial excerpts do not independently verify a Git blob or authority signature. Open a channel result below for complete-file hash verification.'));
-  let rankingByPath = null;
+  let rankingByPath = null, comparison = null;
   if (context.selection === CONTEXT_RANKED_PROFILE) {
     if (!context.ranking) reject('ranked selection receipt required for display.');
     const ranked = make('section'); ranked.setAttribute('aria-label', 'Deterministic context selection');
@@ -568,6 +628,10 @@ export function renderSourceContext(document, value, { display, urlApi = globalT
       make('p', `${packet.candidate_count} candidates · ${packet.total_tokens} of ${packet.token_budget} path feature tokens used. ${packet.mode}${packet.fallback_reason ? ' (' + packet.fallback_reason + ')' : ''}.`),
       make('p', `The node reported ${packet.terminal_phase}${packet.refinement_fallback_reason ? ' (' + packet.refinement_fallback_reason + ')' : ''}. The browser replayed selection using server-reported scores and checked the packet digest. This check cannot authenticate the node or verify its semantic scores.`));
     if (packet.candidate_count && !packet.selected_paths_hex.length) section.append(make('p', 'No candidate fit the token budget. Increase it to include an excerpt.'));
+    if (packet.candidate_count) {
+      comparison = budgetComparison(make, context, display, current);
+      section.append(comparison.element);
+    }
   } else section.append(make('p', 'Selection: raw-path prefix. Alphabetical truncation, not relevance ranking.'));
   const download = make('button', 'Download exact source-context report'); download.type = 'button';
   const status = make('p'); status.setAttribute('role', 'status'); section.append(download, status);
@@ -602,5 +666,6 @@ export function renderSourceContext(document, value, { display, urlApi = globalT
     } catch { revoke(); status.textContent = 'Source-context export failed. No network request or retry was attempted.'; }
     finally { anchor?.remove(); }
   });
-  return { element: section, download, clipped, dispose() { disposed = true; download.disabled = true; revoke(); } };
+  return { element: section, download, clipped, compare: comparison?.compare,
+    dispose() { disposed = true; download.disabled = true; comparison?.dispose(); revoke(); } };
 }
