@@ -406,6 +406,7 @@ test('queue recursive profile displays and exports real best bases while candida
   const prepare = h.calls.find(call => call.url.endsWith('/prepare'));
   assert.equal(new URLSearchParams(prepare.body).get('profile'), 'recursive-path-merge-v1');
   assert.match(h.nodes['candidate-report'].textContent, /Recursive merge preparation/);
+  assert.match(h.nodes['candidate-report'].textContent, /Merge profile: recursive-path-merge-v1/);
   assert.match(h.nodes['candidate-report'].textContent, /Real best bases \(2\)/);
   assert.ok(h.nodes['candidate-report'].textContent.includes(f.metadata.recursive_base.tree));
   h.nodes['candidate-inspection-download'].fire('click'); await settled();
@@ -547,6 +548,7 @@ test('queue page prepares and displays actual authors, messages, ordered parents
     assert.equal(h.app.client.candidateReady, true); assert.equal(h.nodes.prepare.disabled, false); assert.equal(h.app.client.pending, null);
     const shown = h.nodes['candidate-report'].textContent;
     assert.match(shown, /inspected rebase series \(2 commits\)/);
+    assert.ok(shown.includes('Merge profile: ' + h.f.metadata.merge_profile));
     assert.match(shown, /author Author <author@example.invalid> 1 \+0000/);
     assert.match(shown, /committer Maintainer <maintainer@example.invalid> 7 \+0000/);
     assert.match(shown, /Add protected configuration/); assert.match(shown, /Remove temporary configuration/);
@@ -593,6 +595,7 @@ test('queue page imports a completed rebase for its original subject without req
   h.nodes['candidate-import'].fire('submit'); await settled();
   assert.equal(h.nodes['candidate-import-file'].value, ''); assert.equal(h.app.client.candidateReady, true);
   assert.match(h.nodes['candidate-report'].textContent, /Imported artifact; no preparation receipt was supplied/);
+  assert.doesNotMatch(h.nodes['candidate-report'].textContent, /Merge profile:/);
   assert.equal(h.calls.filter(c => c.url.endsWith('/prepare-rebase')).length, 0);
   assert.equal(h.calls.filter(c => c.url.endsWith('/inspect-rebase')).length, 1);
   for (const name of ['candidate-author', 'candidate-message', 'candidate-committer', 'candidate-timestamp', 'candidate-upstream']) {

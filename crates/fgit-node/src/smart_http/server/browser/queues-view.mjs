@@ -321,6 +321,9 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   function drawCandidate(result) {
     const target = nodes['candidate-report']; target.replaceChildren(); nodes['candidate-section'].hidden = false;
     drawBinding(result);
+    if (result.metadata) {
+      target.append(text('p', 'Merge profile: ' + (result.metadata.merge_profile ?? result.metadata.profile)));
+    }
     if (result.metadata?.recursive_base) {
       const receipt = result.metadata.recursive_base;
       target.append(text('h3', 'Recursive merge preparation'),
@@ -328,7 +331,6 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     }
     if (!result.candidate) {
       const stopped = result.metadata, rebasing = stopped.method === 'rebase';
-      target.append(text('p', 'Merge profile: ' + (stopped.merge_profile ?? stopped.profile)));
       target.append(text('h3', stopped.conflicts.some(c => c.attribute_message) ? 'Automatic preparation stopped'
         : stopped.state === 'conflicted' ? 'Conflicts stop candidate preparation'
         : stopped.state === 'became_empty' ? 'Rebase stopped at an empty commit' : 'Already up to date — no candidate'));

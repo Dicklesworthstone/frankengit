@@ -238,7 +238,8 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     };
     item(doc, nodes.candidate, 'p', 'Merge profile: ' + (metadata.merge_profile ?? metadata.profile));
     if (result.inspection) {
-      const rendered = renderInspection(doc, nodes.candidate, result.inspection);
+      // Inspection replaces its container. Keep the preparation profile alongside it.
+      const rendered = renderInspection(doc, item(doc, nodes.candidate, 'div'), result.inspection);
       renderRecursiveBase();
       status((resolved ? 'Resolved candidate constructed and inspected. No vote or publication exists.'
         : 'Candidate prepared and inspected, without publication.') +

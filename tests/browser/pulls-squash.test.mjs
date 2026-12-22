@@ -343,6 +343,7 @@ async function mountedSquash(sample, { conflicted = false, resolve = null, inspe
 
 for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': page prepares and explicitly publishes squash without a fast-forward substitution', async () => {
   const sample = squashFixture(algorithm, true), ui = await mountedSquash(sample);
+  assert.ok(ui.node('candidate').textContent.includes('Merge profile: ' + sample.metadata.profile));
   assert.equal(ui.client.candidate.method, 'squash'); assert.equal(ui.node('merge-heading').textContent, 'Reviewed squash');
   assert.equal(ui.node('merge-stage').textContent, 'Prepare squash — do not send');
   assert.equal(ui.node('merge-reviewer-fields').hidden, false); assert.equal(ui.node('required-reviewers').required, true);
@@ -397,6 +398,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: page resolves ex
   assert.deepEqual(command.getAll('resolution'), ['61:file:100755:file_0']);
   assert.ok(Buffer.from(await resolved.body.arrayBuffer()).includes(bytes));
   wait.resolve(json(sample.inspection)); await until(() => ui.client.candidate && !ui.node('review-stage').disabled);
+  assert.ok(ui.node('candidate').textContent.includes('Merge profile: ' + metadata.profile));
   assert.equal(ui.client.candidate.method, 'squash'); assert.equal(ui.client.conflict, null); assert.equal(ui.client.pending, null);
   assert.equal(ui.node('resolution').hidden, true); assert.equal(ui.node('resolution-paths').textContent, '');
   assert.equal(ui.node('merge-heading').textContent, 'Reviewed squash'); assert.equal(ui.node('required-reviewers').required, true);
