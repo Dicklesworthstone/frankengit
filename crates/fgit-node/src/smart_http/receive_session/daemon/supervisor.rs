@@ -183,6 +183,10 @@ impl OneNode {
                     self.runtime.wait_for(Duration::from_millis(1));
                     continue;
                 }
+                Err(e) if crate::is_transient_accept_error(&e) => {
+                    self.runtime.wait_for(Duration::from_millis(10));
+                    continue;
+                }
                 Err(e) => {
                     failure = Some(io_error("accept guarded daemon connection", e));
                     break;

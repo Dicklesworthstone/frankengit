@@ -401,6 +401,10 @@ pub(super) struct MetricsRegistry {
     pushes_accepted: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    head_timeouts: AtomicU64,
+    pre_request_refusals: AtomicU64,
+    transient_accept_errors: AtomicU64,
+    auth_rate_limited: AtomicU64,
     sampled: SampledAtomics,
 }
 
@@ -416,6 +420,10 @@ impl MetricsRegistry {
             pushes_accepted: AtomicU64::new(0),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            head_timeouts: AtomicU64::new(0),
+            pre_request_refusals: AtomicU64::new(0),
+            transient_accept_errors: AtomicU64::new(0),
+            auth_rate_limited: AtomicU64::new(0),
             sampled: SampledAtomics::default(),
         }
     }
@@ -461,6 +469,27 @@ impl MetricsRegistry {
 
     pub(super) fn add_bytes_out(&self, count: u64) {
         self.bytes_out.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_head_timeouts(&self, count: u64) {
+        if count != 0 {
+            self.head_timeouts.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_pre_request_refusals(&self, count: u64) {
+        if count != 0 {
+            self.pre_request_refusals
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_transient_accept_error(&self) {
+        self.transient_accept_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_auth_rate_limited(&self) {
+        self.auth_rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn apply_sample(&self, sample: &StorageSample) {
@@ -620,6 +649,50 @@ impl MetricsRegistry {
             "frankengit_http_bytes_out_total",
             &[],
             self.bytes_out.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_head_timeouts_total",
+            "HTTP connections closed because the request head did not arrive before head_timeout.",
+        );
+        enc.metric_type("frankengit_http_head_timeouts_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_head_timeouts_total",
+            &[],
+            self.head_timeouts.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_pre_request_refusals_total",
+            "HTTP connections evicted, closed early, or refused before delivering a valid request head.",
+        );
+        enc.metric_type("frankengit_http_pre_request_refusals_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_pre_request_refusals_total",
+            &[],
+            self.pre_request_refusals.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_transient_accept_errors_total",
+            "Transient TCP accept errors recovered via bounded backoff without stopping the listener.",
+        );
+        enc.metric_type("frankengit_http_transient_accept_errors_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_transient_accept_errors_total",
+            &[],
+            self.transient_accept_errors.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_auth_rate_limited_total",
+            "HTTP requests refused with 429 Too Many Requests due to per-peer failed authentication limits.",
+        );
+        enc.metric_type("frankengit_http_auth_rate_limited_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_auth_rate_limited_total",
+            &[],
+            self.auth_rate_limited.load(Ordering::Relaxed),
         );
 
         enc.help(
@@ -1603,6 +1676,10 @@ impl MetricsListener {
                             thread::sleep(Duration::from_millis(5));
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) if crate::is_transient_accept_error(&error) => {
+                            metrics.record_transient_accept_error();
+                            thread::sleep(Duration::from_millis(10));
+                        }
                         Err(_) => break,
                     }
                 }

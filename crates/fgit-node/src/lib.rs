@@ -9655,6 +9655,189 @@ impl NodeFeatureFlags {
     }
 }
 
+/// Validated HTTP ingress protection policy (`frankengit-http-idle-connection-lockout-sd5kt`).
+///
+/// Separates pre-request head reception from `max_in_flight` worker slots so
+/// idle or slow unauthenticated TCP connections cannot starve honest clients,
+/// and enforces per-peer failed-authentication rate limiting
+/// (`SECURITY_THREAT_MODEL.md` §7.5a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpIngressPolicy {
+    head_timeout: Duration,
+    max_pre_head_total: usize,
+    max_pre_head_per_peer: usize,
+    auth_failure_max_per_window: u32,
+    auth_failure_window: Duration,
+}
+
+impl HttpIngressPolicy {
+    /// Default short deadline for receiving a complete HTTP request head (10 s).
+    pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Upper bound for configurable HTTP head deadline (300 s).
+    pub const MAX_HEAD_TIMEOUT: Duration = Duration::from_secs(300);
+    /// Default total bound for connections awaiting a complete HTTP head.
+    pub const DEFAULT_MAX_PRE_HEAD_TOTAL: usize = 64;
+    /// Upper bound for configurable total pre-head connections.
+    pub const MAX_PRE_HEAD_TOTAL: usize = 4_096;
+    /// Default per-peer bound for connections awaiting a complete HTTP head
+    /// (bypassed under trusted-proxy mode where all traffic shares one IP).
+    pub const DEFAULT_MAX_PRE_HEAD_PER_PEER: usize = 8;
+    /// Upper bound for configurable per-peer pre-head connections.
+    pub const MAX_PRE_HEAD_PER_PEER: usize = 512;
+    /// Default per-peer failed authentication ceiling per window.
+    pub const DEFAULT_AUTH_FAILURE_LIMIT: u32 = 32;
+    /// Upper bound for configurable per-peer failed authentication ceiling.
+    pub const MAX_AUTH_FAILURE_LIMIT: u32 = 10_000;
+    /// Default sliding window for per-peer failed authentication counting (60 s).
+    pub const DEFAULT_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+    /// Upper bound for configurable failed authentication window (3600 s).
+    pub const MAX_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(3_600);
+
+    /// Returns the validated default HTTP ingress policy.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            head_timeout: Self::DEFAULT_HEAD_TIMEOUT,
+            max_pre_head_total: Self::DEFAULT_MAX_PRE_HEAD_TOTAL,
+            max_pre_head_per_peer: Self::DEFAULT_MAX_PRE_HEAD_PER_PEER,
+            auth_failure_max_per_window: Self::DEFAULT_AUTH_FAILURE_LIMIT,
+            auth_failure_window: Self::DEFAULT_AUTH_FAILURE_WINDOW,
+        }
+    }
+
+    /// Configures the per-connection HTTP request-head deadline.
+    pub fn with_head_timeout(mut self, timeout: Duration) -> Result<Self, &'static str> {
+        if timeout.is_zero() || timeout > Self::MAX_HEAD_TIMEOUT {
+            return Err("HTTP head timeout must be non-zero and at most 300 seconds");
+        }
+        self.head_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Configures the total pre-head staging pool ceiling.
+    pub const fn with_max_pre_head_total(mut self, max_total: usize) -> Result<Self, &'static str> {
+        if max_total == 0 || max_total > Self::MAX_PRE_HEAD_TOTAL {
+            return Err("HTTP max pre-head total must be in 1..=4096");
+        }
+        self.max_pre_head_total = max_total;
+        Ok(self)
+    }
+
+    /// Configures the per-peer pre-head staging pool ceiling (direct mode).
+    pub const fn with_max_pre_head_per_peer(
+        mut self,
+        max_per_peer: usize,
+    ) -> Result<Self, &'static str> {
+        if max_per_peer == 0 || max_per_peer > Self::MAX_PRE_HEAD_PER_PEER {
+            return Err("HTTP max pre-head per peer must be in 1..=512");
+        }
+        self.max_pre_head_per_peer = max_per_peer;
+        Ok(self)
+    }
+
+    /// Configures per-peer failed-authentication rate limiting.
+    pub fn with_auth_failure_limit(
+        mut self,
+        max_per_window: u32,
+        window: Duration,
+    ) -> Result<Self, &'static str> {
+        if max_per_window == 0 || max_per_window > Self::MAX_AUTH_FAILURE_LIMIT {
+            return Err("HTTP auth failure limit must be in 1..=10000");
+        }
+        if window.is_zero() || window > Self::MAX_AUTH_FAILURE_WINDOW {
+            return Err("HTTP auth failure window must be non-zero and at most 3600 seconds");
+        }
+        self.auth_failure_max_per_window = max_per_window;
+        self.auth_failure_window = window;
+        Ok(self)
+    }
+
+    /// Maximum wall-clock time allowed to receive a complete HTTP request head.
+    #[must_use]
+    pub const fn head_timeout(&self) -> Duration {
+        self.head_timeout
+    }
+
+    /// Maximum total simultaneous connections awaiting a complete HTTP head.
+    #[must_use]
+    pub const fn max_pre_head_total(&self) -> usize {
+        self.max_pre_head_total
+    }
+
+    /// Maximum simultaneous connections per peer IP awaiting an HTTP head.
+    #[must_use]
+    pub const fn max_pre_head_per_peer(&self) -> usize {
+        self.max_pre_head_per_peer
+    }
+
+    /// Maximum failed authentication attempts per peer within the window.
+    #[must_use]
+    pub const fn auth_failure_max_per_window(&self) -> u32 {
+        self.auth_failure_max_per_window
+    }
+
+    /// Sliding window for per-peer failed authentication counting.
+    #[must_use]
+    pub const fn auth_failure_window(&self) -> Duration {
+        self.auth_failure_window
+    }
+}
+
+impl Default for HttpIngressPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Classifies transient TCP `accept()` failures that must trigger bounded
+/// backoff rather than terminating a network listener
+/// (`frankengit-http-idle-connection-lockout-sd5kt`).
+pub(crate) fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            12 /* ENOMEM */
+            | 23 /* ENFILE */
+            | 24 /* EMFILE */
+            | 71 /* EPROTO */
+            | 103 /* ECONNABORTED */
+            | 104 /* ECONNRESET */
+            | 105 /* ENOBUFS */
+        )
+    ) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            12 /* ENOMEM */
+            | 23 /* ENFILE */
+            | 24 /* EMFILE */
+            | 53 /* ECONNABORTED */
+            | 54 /* ECONNRESET */
+            | 55 /* ENOBUFS */
+        )
+    ) {
+        return true;
+    }
+    false
+}
+
 /// Explicit inputs for initializing one embedded node.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -9780,6 +9963,10 @@ pub struct NodeConfig {
     /// Optional owner-ratified trusted-proxy serving profile for private
     /// non-loopback `fg serve-http` listeners (`frankengit-epic-zy8q.58`).
     http_trusted_proxy: Option<HttpTrustedProxyProfile>,
+    /// Bounded HTTP ingress protection policy: separate pre-head staging pool,
+    /// head deadline, and per-peer failed-authentication rate limiting
+    /// (`frankengit-http-idle-connection-lockout-sd5kt`).
+    http_ingress_policy: HttpIngressPolicy,
     /// Optional operator-owned signed plane channel configuration for inbound
     /// loopback-only typed intents and staged files (`frankengit-epic-zy8q.25`).
     plane_channel: Option<PlaneChannelConfig>,
@@ -9917,6 +10104,7 @@ impl NodeConfig {
             git_daemon_receive_principal: None,
             http_trusted_origin: None,
             http_trusted_proxy: None,
+            http_ingress_policy: HttpIngressPolicy::new(),
             plane_channel: None,
             identity_authority: None,
             capacity_quota: None,
@@ -10250,6 +10438,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn http_trusted_proxy(&self) -> Option<&HttpTrustedProxyProfile> {
         self.http_trusted_proxy.as_ref()
+    }
+
+    /// Configures HTTP ingress head timeout, pre-head pool bounds, and per-peer
+    /// failed-authentication rate limiting (`frankengit-http-idle-connection-lockout-sd5kt`).
+    #[must_use]
+    pub const fn with_http_ingress_policy(mut self, policy: HttpIngressPolicy) -> Self {
+        self.http_ingress_policy = policy;
+        self
+    }
+
+    /// Returns the active HTTP ingress protection policy.
+    #[must_use]
+    pub const fn http_ingress_policy(&self) -> HttpIngressPolicy {
+        self.http_ingress_policy
     }
 
     /// Configures the loopback-only signed plane channel (`frankengit-epic-zy8q.25`).
@@ -15583,6 +15785,7 @@ impl OneNode {
         ]);
         warmup.activate(&self.runtime);
 
+        let mut accept_backoff = Duration::from_millis(5);
         while accepted < server_limits.max_sessions {
             warmup.poll(&self.runtime);
             if active.load(Ordering::Acquire) >= server_limits.max_in_flight {
@@ -15591,11 +15794,20 @@ impl OneNode {
             }
             let (stream, _) = match listener.accept() {
                 Ok((stream, addr)) => {
+                    accept_backoff = Duration::from_millis(5);
                     let _ = stream.set_nonblocking(false);
                     (stream, addr)
                 }
+                Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
                 Err(source) if source.kind() == io::ErrorKind::WouldBlock => {
                     self.runtime.wait_for(Duration::from_millis(1));
+                    continue;
+                }
+                Err(source) if is_transient_accept_error(&source) => {
+                    self.runtime.wait_for(accept_backoff);
+                    accept_backoff = accept_backoff
+                        .saturating_mul(2)
+                        .min(Duration::from_millis(100));
                     continue;
                 }
                 Err(source) => {

@@ -587,6 +587,7 @@ impl OneNode {
         );
         warmup.activate(&self.runtime);
 
+        let mut accept_backoff = Duration::from_millis(5);
         loop {
             warmup.poll(&self.runtime);
             reap(&mut pending);
@@ -604,10 +605,20 @@ impl OneNode {
             }
 
             let stream = match listener.borrow().accept() {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) => {
+                    accept_backoff = Duration::from_millis(5);
+                    stream
+                }
                 Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
                 Err(source) if source.kind() == io::ErrorKind::WouldBlock => {
                     self.runtime.wait_for(Duration::from_millis(1));
+                    continue;
+                }
+                Err(source) if crate::is_transient_accept_error(&source) => {
+                    self.runtime.wait_for(accept_backoff);
+                    accept_backoff = accept_backoff
+                        .saturating_mul(2)
+                        .min(Duration::from_millis(100));
                     continue;
                 }
                 Err(source) => {

@@ -23,6 +23,7 @@ mod discovery;
 mod discussions;
 mod events;
 mod graph_views;
+mod ingress;
 mod issues;
 #[cfg(unix)]
 mod lfs;
@@ -1008,8 +1009,19 @@ fn serve_smart_http_profiles_on_runtime(
     }
     const IDLE_ACCEPT_POLL_MIN: Duration = Duration::from_millis(1);
     const IDLE_ACCEPT_POLL_MAX: Duration = Duration::from_millis(20);
+    const ACCEPT_BURST_PER_TICK: usize = 16;
+    const TRANSIENT_ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
+    const TRANSIENT_ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(100);
+    let ingress_policy = profiles.first().config.http_ingress_policy();
+    let mut pre_head = ingress::PreHeadPool::new(ingress_policy);
+    let auth_limiter = Arc::new(ingress::AuthFailureLimiter::new(
+        ingress_policy.auth_failure_max_per_window(),
+        ingress_policy.auth_failure_window(),
+    ));
     let mut idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
+    let mut accept_backoff = TRANSIENT_ACCEPT_BACKOFF_MIN;
     let mut last_eviction_sweep = Instant::now();
+    let mut accepting = true;
     while failure.is_none() && !startup_stopped {
         warmup.poll(runtime);
         let mut ev_idx = 0;
@@ -1080,30 +1092,73 @@ fn serve_smart_http_profiles_on_runtime(
         // A stop retires acceptance without abandoning any accepted child.
         // Stop/error retires acceptance, not the responsibility for any
         // accepted request. The common epilogue joins every child.
-        match acceptance.keep_accepting(accepted, pending.len(), last_activity.elapsed()) {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Some(poll_reload) = controllers.reload {
-                    let started = Instant::now();
-                    if !matches!(poll_reload(), routing::CatalogReloadRequest::None) {
-                        emit_catalog_reload_refused(
-                            reload_generation,
-                            profiles.route_count(),
-                            pending.len(),
-                            routing::CatalogReloadFailure::ShuttingDown,
-                            started.elapsed(),
-                        );
+        if accepting {
+            match acceptance.keep_accepting(
+                accepted,
+                pending.len() + pre_head.total_len(),
+                last_activity.elapsed(),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(poll_reload) = controllers.reload {
+                        let started = Instant::now();
+                        if !matches!(poll_reload(), routing::CatalogReloadRequest::None) {
+                            emit_catalog_reload_refused(
+                                reload_generation,
+                                profiles.route_count(),
+                                pending.len(),
+                                routing::CatalogReloadFailure::ShuttingDown,
+                                started.elapsed(),
+                            );
+                        }
+                    }
+                    accepting = false;
+                    if matches!(acceptance, lifetime::Acceptance::UntilStopped(_)) {
+                        let closed_waiting = pre_head.close_waiting();
+                        if closed_waiting != 0 {
+                            refused.fetch_add(closed_waiting, Ordering::Relaxed);
+                            metrics_registry.record_pre_request_refusals(closed_waiting as u64);
+                        }
+                        let closed_ready = pre_head.close_ready();
+                        if closed_ready != 0 {
+                            refused.fetch_add(closed_ready, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    if pre_head.is_empty() {
+                        break;
                     }
                 }
-                break;
+                Err(error) => {
+                    failure = Some(io_error("poll HTTP service stop", error));
+                    let closed_waiting = pre_head.close_waiting();
+                    if closed_waiting != 0 {
+                        refused.fetch_add(closed_waiting, Ordering::Relaxed);
+                        metrics_registry.record_pre_request_refusals(closed_waiting as u64);
+                    }
+                    let closed_ready = pre_head.close_ready();
+                    if closed_ready != 0 {
+                        refused.fetch_add(closed_ready, Ordering::Relaxed);
+                    }
+                    break;
+                }
             }
-            Err(error) => {
-                failure = Some(io_error("poll HTTP service stop", error));
-                break;
+        } else if pre_head.is_empty() {
+            break;
+        } else if let lifetime::Acceptance::Bounded { idle_timeout, .. } = acceptance
+            && pending.is_empty()
+            && pre_head.ready_len() == 0
+            && last_activity.elapsed() >= idle_timeout
+        {
+            let closed_waiting = pre_head.close_waiting();
+            if closed_waiting != 0 {
+                refused.fetch_add(closed_waiting, Ordering::Relaxed);
+                metrics_registry.record_pre_request_refusals(closed_waiting as u64);
             }
+            break;
         }
         // Reloads run strictly serialized on the single accept-loop thread.
-        if let Some(poll_reload) = controllers.reload {
+        if accepting && let Some(poll_reload) = controllers.reload {
             let reload_started = Instant::now();
             match poll_reload() {
                 routing::CatalogReloadRequest::None => {}
@@ -1189,92 +1244,174 @@ fn serve_smart_http_profiles_on_runtime(
                 }
             }
         }
-        if pending.len() >= max_in_flight {
-            runtime.wait_for(Duration::from_millis(1));
-            continue;
+        // Stage 1 (accept + non-blocking pre-head pool): accept newly arrived
+        // connections even while all `max_in_flight` worker slots are occupied
+        // so idle unauthenticated peers can never lock out honest clients.
+        let mut made_progress = false;
+        if accepting {
+            let max_burst = match acceptance {
+                lifetime::Acceptance::Bounded { max_sessions, .. } => max_sessions
+                    .saturating_sub(accepted)
+                    .min(ACCEPT_BURST_PER_TICK),
+                lifetime::Acceptance::UntilStopped(_) => ACCEPT_BURST_PER_TICK,
+            };
+            for _ in 0..max_burst {
+                let (stream, peer) = match listener.accept() {
+                    Ok(connection) => {
+                        idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
+                        accept_backoff = TRANSIENT_ACCEPT_BACKOFF_MIN;
+                        made_progress = true;
+                        connection
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if crate::is_transient_accept_error(&error) => {
+                        metrics_registry.record_transient_accept_error();
+                        runtime.wait_for(accept_backoff);
+                        accept_backoff = accept_backoff
+                            .saturating_mul(2)
+                            .min(TRANSIENT_ACCEPT_BACKOFF_MAX);
+                        break;
+                    }
+                    Err(source) => {
+                        failure = Some(io_error("accept Smart HTTP connection", source));
+                        break;
+                    }
+                };
+                accepted += 1;
+                // Stage 1 (accept): check trusted-proxy source CIDR before reading
+                // a single request byte or scheduling a request worker.
+                if let Some(tp) = &trusted_proxy
+                    && !tp.allows_peer(peer.ip())
+                {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    drop(stream);
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    metrics_registry.record_request(
+                        metrics::ServiceClass::Unknown,
+                        metrics::RequestOutcome::Refused,
+                    );
+                    metrics_registry.record_refusal_cause(metrics::RefusalCause::ProxyRefused);
+                    trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
+                        listener: Some(address),
+                        peer_class: "out_of_range",
+                        stage: "accept",
+                        credential_check: "skipped",
+                        outcome: "refused",
+                        refusal_cause: Some("peer_not_in_allowed_cidr"),
+                        forwarded: None,
+                        elapsed_ms: 0,
+                    });
+                    continue;
+                }
+                let admit_counts =
+                    pre_head.admit(stream, peer.ip(), Instant::now(), trusted_proxy.is_some());
+                let dropped = admit_counts.evicted.saturating_add(admit_counts.rejected);
+                if dropped != 0 {
+                    refused.fetch_add(dropped, Ordering::Relaxed);
+                    metrics_registry.record_pre_request_refusals(dropped as u64);
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
         }
-        let (stream, peer) = match listener.accept() {
-            Ok(connection) => {
+
+        // Advance all pre-head sockets non-blockingly and promote complete heads.
+        if pre_head.waiting_len() != 0 {
+            let poll = pre_head.poll(profiles.http_limits(), Instant::now());
+            if poll.head_timeouts != 0 {
+                refused.fetch_add(poll.head_timeouts, Ordering::Relaxed);
+                metrics_registry.record_head_timeouts(poll.head_timeouts as u64);
+                made_progress = true;
+            }
+            if poll.pre_request_refusals != 0 {
+                refused.fetch_add(poll.pre_request_refusals, Ordering::Relaxed);
+                metrics_registry.record_pre_request_refusals(poll.pre_request_refusals as u64);
+                made_progress = true;
+            }
+            if poll.promoted != 0 {
+                last_activity = Instant::now();
                 idle_accept_poll = IDLE_ACCEPT_POLL_MIN;
-                connection
+                made_progress = true;
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                runtime.wait_for(idle_accept_poll);
-                idle_accept_poll = idle_accept_poll.saturating_mul(2).min(IDLE_ACCEPT_POLL_MAX);
-                continue;
-            }
-            Err(source) => {
-                failure = Some(io_error("accept Smart HTTP connection", source));
-                break;
-            }
-        };
-        accepted += 1;
-        last_activity = Instant::now();
-        // Stage 1 (accept): check trusted-proxy source CIDR before reading
-        // a single request byte or scheduling a request worker.
-        if let Some(tp) = &trusted_proxy
-            && !tp.allows_peer(peer.ip())
+        }
+
+        // Dispatch ready connections (which already delivered a valid head) into
+        // bounded blocking worker slots.
+        while pending.len() < max_in_flight
+            && let Some(ready) = pre_head.pop_ready()
         {
-            let _ = stream.shutdown(Shutdown::Both);
-            drop(stream);
-            refused.fetch_add(1, Ordering::Relaxed);
-            metrics_registry.record_request(
-                metrics::ServiceClass::Unknown,
-                metrics::RequestOutcome::Refused,
+            made_progress = true;
+            last_activity = Instant::now();
+            // Queue time counts against ingress: a queued peer does not acquire
+            // a new wall-clock allowance when a blocking worker becomes free.
+            let deadline = GitDaemonSessionDeadline::new(
+                profiles.first().timeout,
+                GitDaemonSessionWorkScaling::FLAT,
             );
-            metrics_registry.record_refusal_cause(metrics::RefusalCause::ProxyRefused);
-            trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
-                listener: Some(address),
-                peer_class: "out_of_range",
-                stage: "accept",
-                credential_check: "skipped",
-                outcome: "refused",
-                refusal_cause: Some("peer_not_in_allowed_cidr"),
-                forwarded: None,
-                elapsed_ms: 0,
-            });
-            continue;
-        }
-        // Queue time counts against ingress: a queued peer does not acquire
-        // a new wall-clock allowance when a blocking worker becomes free.
-        let deadline = GitDaemonSessionDeadline::new(
-            profiles.first().timeout,
-            GitDaemonSessionWorkScaling::FLAT,
-        );
-        let finished = Arc::new(AtomicBool::new(false));
-        let completion = Completion {
-            finished: Arc::clone(&finished),
-            completed: Arc::clone(&completed),
-            refused: Arc::clone(&refused),
-            success: false,
-        };
-        let child_profiles = Arc::clone(&profiles);
-        let child_metrics = Arc::clone(&metrics_registry);
-        match runtime.submit_blocking(move || {
-            let mut completion = completion;
-            completion.success = serve_connection_with_routes_and_metrics(
-                stream,
-                deadline,
-                child_profiles.first(),
-                Some(&child_profiles),
-                Some(&child_metrics),
-            );
-        }) {
-            Ok(task) => pending.push(PendingSession {
-                finished,
-                join: Box::new(move || {
-                    task.wait();
+            let finished = Arc::new(AtomicBool::new(false));
+            let completion = Completion {
+                finished: Arc::clone(&finished),
+                completed: Arc::clone(&completed),
+                refused: Arc::clone(&refused),
+                success: false,
+            };
+            let child_profiles = Arc::clone(&profiles);
+            let child_metrics = Arc::clone(&metrics_registry);
+            let child_auth_limiter = Arc::clone(&auth_limiter);
+            match runtime.submit_blocking(move || {
+                let mut completion = completion;
+                completion.success = serve_connection_with_ingress(
+                    ready.stream,
+                    deadline,
+                    child_profiles.first(),
+                    ConnectionIngress {
+                        prefetched_head: ready.prefetched_head,
+                        known_peer_ip: Some(ready.peer_ip),
+                        routes: Some(&child_profiles),
+                        metrics: Some(&child_metrics),
+                        auth_limiter: Some(&child_auth_limiter),
+                    },
+                );
+            }) {
+                Ok(task) => pending.push(PendingSession {
+                    finished,
+                    join: Box::new(move || {
+                        task.wait();
+                    }),
                 }),
-            }),
-            Err(error) => {
-                failure = Some(io_error(
-                    "schedule Smart HTTP connection",
-                    io::Error::other(error.to_string()),
-                ));
-                break;
+                Err(error) => {
+                    failure = Some(io_error(
+                        "schedule Smart HTTP connection",
+                        io::Error::other(error.to_string()),
+                    ));
+                    break;
+                }
             }
         }
+        if failure.is_some() {
+            break;
+        }
+        if !made_progress {
+            let sleep_budget = if pre_head.is_empty() && pending.is_empty() {
+                let current = idle_accept_poll;
+                idle_accept_poll = idle_accept_poll.saturating_mul(2).min(IDLE_ACCEPT_POLL_MAX);
+                current
+            } else {
+                IDLE_ACCEPT_POLL_MIN
+            };
+            runtime.wait_for(sleep_budget);
+        }
+    }
+    let remaining_waiting = pre_head.close_waiting();
+    if remaining_waiting != 0 {
+        refused.fetch_add(remaining_waiting, Ordering::Relaxed);
+        metrics_registry.record_pre_request_refusals(remaining_waiting as u64);
+    }
+    let remaining_ready = pre_head.close_ready();
+    if remaining_ready != 0 {
+        refused.fetch_add(remaining_ready, Ordering::Relaxed);
     }
     warmup.request_stop();
     if let Some(worker) = &mut maintenance {
@@ -2045,15 +2182,51 @@ fn serve_connection_with_routes(
     serve_connection_with_routes_and_metrics(stream, deadline, ingress, routes, None)
 }
 
+struct ConnectionIngress<'a> {
+    prefetched_head: Vec<u8>,
+    known_peer_ip: Option<std::net::IpAddr>,
+    routes: Option<&'a routing::Profiles>,
+    metrics: Option<&'a Arc<metrics::MetricsRegistry>>,
+    auth_limiter: Option<&'a Arc<ingress::AuthFailureLimiter>>,
+}
+
+#[cfg(test)]
 fn serve_connection_with_routes_and_metrics(
-    mut stream: TcpStream,
+    stream: TcpStream,
     deadline: GitDaemonSessionDeadline,
     ingress: &Profile,
     routes: Option<&routing::Profiles>,
     metrics: Option<&Arc<metrics::MetricsRegistry>>,
 ) -> bool {
+    serve_connection_with_ingress(
+        stream,
+        deadline,
+        ingress,
+        ConnectionIngress {
+            prefetched_head: Vec::new(),
+            known_peer_ip: None,
+            routes,
+            metrics,
+            auth_limiter: None,
+        },
+    )
+}
+
+fn serve_connection_with_ingress(
+    mut stream: TcpStream,
+    deadline: GitDaemonSessionDeadline,
+    ingress: &Profile,
+    ctx: ConnectionIngress<'_>,
+) -> bool {
+    let ConnectionIngress {
+        prefetched_head,
+        known_peer_ip,
+        routes,
+        metrics,
+        auth_limiter,
+    } = ctx;
     let _in_flight = metrics.map(metrics::MetricsRegistry::begin_request);
-    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
+    let peer_ip = known_peer_ip.or_else(|| stream.peer_addr().ok().map(|addr| addr.ip()));
     if stream.set_nonblocking(false).is_err() {
         return false;
     }
@@ -2063,6 +2236,24 @@ fn serve_connection_with_routes_and_metrics(
     };
     let admission_deadline = deadline.clone();
     let metrics_ref = metrics.map(Arc::as_ref);
+    let limits = routes.map_or(ingress.http, routing::Profiles::http_limits);
+    let initial_head_result = if prefetched_head.is_empty() {
+        let head_timeout =
+            GitDaemonSessionTimeout::try_new(ingress.config.http_ingress_policy().head_timeout())
+                .unwrap_or(ingress.timeout);
+        let head_deadline =
+            GitDaemonSessionDeadline::new(head_timeout, GitDaemonSessionWorkScaling::FLAT);
+        let mut head_reader = CountingReader {
+            inner: DeadlineTcpStream::new(&mut stream, head_deadline),
+            metrics: metrics_ref,
+        };
+        read_head(&mut head_reader, limits)
+    } else {
+        if let Some(active_metrics) = metrics_ref {
+            active_metrics.add_bytes_in(prefetched_head.len() as u64);
+        }
+        Ok(prefetched_head)
+    };
     let mut reader = CountingReader {
         inner: DeadlineTcpStream::new(&mut stream, deadline.clone()),
         metrics: metrics_ref,
@@ -2097,14 +2288,24 @@ fn serve_connection_with_routes_and_metrics(
     let mut proxy_credential_check: &'static str = "skipped";
     let mut proxy_forwarded: Option<trusted_proxy::ForwardedOrigin> = None;
     let mut proxy_logged = false;
-    let served = (|| -> Result<(), Status> {
-        let limits = routes.map_or(ingress.http, routing::Profiles::http_limits);
-        let bytes = read_head(&mut reader, limits)?;
+    let mut served = (|| -> Result<(), Status> {
+        let bytes = initial_head_result?;
         // This shared policy precedes every adapter return, including an
         // authentication/key refusal or a discovery redirect. Otherwise an
         // adapter can reveal whether the configured repository route matched.
         let envelope = head::parse(&bytes, limits)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        if !trusted_proxy_active
+            && envelope.authorization().is_some()
+            && let Some(ip) = peer_ip
+            && let Some(limiter) = auth_limiter
+            && limiter.is_limited(ip, Instant::now())
+        {
+            if let Some(active_metrics) = metrics_ref {
+                active_metrics.record_auth_rate_limited();
+            }
+            return Err(Status::RateLimited);
+        }
         // Stage 2 (proxy_auth): verify proxy credential in constant time before
         // cross-site checks, routing, or repository authentication. Forwarded
         // headers are extracted ONLY if this check passes.
@@ -3066,6 +3267,21 @@ fn serve_connection_with_routes_and_metrics(
         }
         result
     })();
+    if !trusted_proxy_active
+        && matches!(served, Err(Status::Unauthorized))
+        && let Some(ip) = peer_ip
+        && let Some(limiter) = auth_limiter
+    {
+        let now = Instant::now();
+        if limiter.is_limited(ip, now) {
+            served = Err(Status::RateLimited);
+            if let Some(active_metrics) = metrics_ref {
+                active_metrics.record_auth_rate_limited();
+            }
+        } else {
+            let _ = limiter.record_failure(ip, now);
+        }
+    }
     if trusted_proxy_active && !proxy_logged {
         let (stage, outcome, refusal_cause) = match served {
             Ok(()) => ("auth", "pass", None),

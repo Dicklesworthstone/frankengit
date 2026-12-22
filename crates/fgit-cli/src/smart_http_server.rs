@@ -18,7 +18,8 @@ use fgit_node::outcome_checkpoint::{
 use fgit_node::s3_fifo::EvictionPolicy;
 use fgit_node::{
     AuthorityRetryPolicy, GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits,
-    GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
+    GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpIngressPolicy, HttpTrustedOrigin,
+    NodeConfig, OneNode,
 };
 use fgit_types::{
     GitHashAlgorithm, PrincipalId, RefName, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -45,7 +46,9 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--lfs-root <private-directory>] [--artifact-root <absolute-private-directory>]
   [--require-lfs-payloads <absolute-private-directory>]
   [--expected-incarnation <id>] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
-  [--idle-timeout-secs <1..86400>] [--session-timeout-secs <1..3600>]
+  [--idle-timeout-secs <1..86400>] [--head-timeout-secs <1..300>] [--session-timeout-secs <1..3600>]
+  [--max-pre-head-total <1..4096>] [--max-pre-head-per-peer <1..512>]
+  [--auth-failure-limit <1..10000>] [--auth-failure-window-secs <1..3600>]
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--auto-checkpoint-threshold <1..65535>] [--auto-checkpoint-priority <1..65535>]
@@ -631,6 +634,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--max-sessions"
                     | "--max-in-flight"
                     | "--idle-timeout-secs"
+                    | "--head-timeout-secs"
+                    | "--max-pre-head-total"
+                    | "--max-pre-head-per-peer"
+                    | "--auth-failure-limit"
+                    | "--auth-failure-window-secs"
                     | "--session-timeout-secs"
                     | "--session-secs-per-mib"
                     | "--session-max-extension-secs"
@@ -999,6 +1007,45 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let in_flight = number(&flags, "--max-in-flight", 4, 16)? as usize;
     let limits = GitDaemonServerLimits::try_new(sessions, in_flight).map_err(|e| e.to_string())?;
     let idle_timeout = Duration::from_secs(number(&flags, "--idle-timeout-secs", 300, 86400)?);
+    let head_timeout = Duration::from_secs(number(
+        &flags,
+        "--head-timeout-secs",
+        HttpIngressPolicy::DEFAULT_HEAD_TIMEOUT.as_secs(),
+        HttpIngressPolicy::MAX_HEAD_TIMEOUT.as_secs(),
+    )?);
+    let max_pre_head_total = usize::try_from(number(
+        &flags,
+        "--max-pre-head-total",
+        HttpIngressPolicy::DEFAULT_MAX_PRE_HEAD_TOTAL as u64,
+        HttpIngressPolicy::MAX_PRE_HEAD_TOTAL as u64,
+    )?)
+    .map_err(|_| "--max-pre-head-total out of range".to_owned())?;
+    let max_pre_head_per_peer = usize::try_from(number(
+        &flags,
+        "--max-pre-head-per-peer",
+        HttpIngressPolicy::DEFAULT_MAX_PRE_HEAD_PER_PEER as u64,
+        HttpIngressPolicy::MAX_PRE_HEAD_PER_PEER as u64,
+    )?)
+    .map_err(|_| "--max-pre-head-per-peer out of range".to_owned())?;
+    let auth_failure_limit = u32::try_from(number(
+        &flags,
+        "--auth-failure-limit",
+        u64::from(HttpIngressPolicy::DEFAULT_AUTH_FAILURE_LIMIT),
+        u64::from(HttpIngressPolicy::MAX_AUTH_FAILURE_LIMIT),
+    )?)
+    .map_err(|_| "--auth-failure-limit out of range".to_owned())?;
+    let auth_failure_window = Duration::from_secs(number(
+        &flags,
+        "--auth-failure-window-secs",
+        HttpIngressPolicy::DEFAULT_AUTH_FAILURE_WINDOW.as_secs(),
+        HttpIngressPolicy::MAX_AUTH_FAILURE_WINDOW.as_secs(),
+    )?);
+    let ingress_policy = HttpIngressPolicy::new()
+        .with_head_timeout(head_timeout)
+        .and_then(|p| p.with_max_pre_head_total(max_pre_head_total))
+        .and_then(|p| p.with_max_pre_head_per_peer(max_pre_head_per_peer))
+        .and_then(|p| p.with_auth_failure_limit(auth_failure_limit, auth_failure_window))
+        .map_err(str::to_owned)?;
     let timeout = GitDaemonSessionTimeout::try_new(Duration::from_secs(number(
         &flags,
         "--session-timeout-secs",
@@ -1019,6 +1066,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     };
     let mut config = NodeConfig::new(arguments[0].clone().into(), tenant, repository)
         .with_persistent_graph_ancestry(true)
+        .with_http_ingress_policy(ingress_policy)
         .with_git_daemon_session_timeout(timeout)
         .with_git_daemon_receive_processing_timeout(processing)
         .with_git_daemon_receive_byte_envelope(
@@ -3131,5 +3179,52 @@ mod tests {
             "plane.keys".into(),
         ]);
         assert!(parse(&provisioning).is_err());
+    }
+
+    #[test]
+    fn http_ingress_policy_flags_parse_and_refuse_out_of_range() {
+        let default_policy = parse(&arguments()).unwrap().config.http_ingress_policy();
+        assert_eq!(default_policy, HttpIngressPolicy::new());
+
+        let mut custom_args = arguments();
+        custom_args.extend(
+            [
+                "--head-timeout-secs",
+                "15",
+                "--max-pre-head-total",
+                "128",
+                "--max-pre-head-per-peer",
+                "12",
+                "--auth-failure-limit",
+                "10",
+                "--auth-failure-window-secs",
+                "120",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let custom = parse(&custom_args).unwrap().config.http_ingress_policy();
+        assert_eq!(custom.head_timeout(), Duration::from_secs(15));
+        assert_eq!(custom.max_pre_head_total(), 128);
+        assert_eq!(custom.max_pre_head_per_peer(), 12);
+        assert_eq!(custom.auth_failure_max_per_window(), 10);
+        assert_eq!(custom.auth_failure_window(), Duration::from_secs(120));
+
+        for (flag, bad) in [
+            ("--head-timeout-secs", "0"),
+            ("--head-timeout-secs", "301"),
+            ("--max-pre-head-total", "0"),
+            ("--max-pre-head-total", "4097"),
+            ("--max-pre-head-per-peer", "0"),
+            ("--max-pre-head-per-peer", "513"),
+            ("--auth-failure-limit", "0"),
+            ("--auth-failure-limit", "10001"),
+            ("--auth-failure-window-secs", "0"),
+            ("--auth-failure-window-secs", "3601"),
+        ] {
+            let mut bad_args = arguments();
+            bad_args.extend([flag.to_owned(), bad.to_owned()]);
+            assert!(parse(&bad_args).is_err(), "{flag}={bad} must be refused");
+        }
     }
 }
