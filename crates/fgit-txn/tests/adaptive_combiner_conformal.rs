@@ -535,3 +535,61 @@ fn per_slot_asupersync_cancellation_pre_and_post_submission_preserves_obligation
         "zero leaked PreparedTxnSlot obligations"
     );
 }
+
+#[test]
+fn lone_push_never_shed_after_slow_commits_while_concurrent_push_still_sheds() {
+    for alg in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut ctrl = AdaptiveCombinerController::new(AdaptiveWindowConfig::default_for(alg))
+            .expect("default adaptive config");
+
+        // Feed 12 slow commits (1.5 s each, > 250 ms SLO) so CUSUM/e-process alarms fire.
+        let mut saw_alarm = false;
+        for step in 0..12_usize {
+            let obs = make_obs(alg, 8_192, 1, 1_500_000, 1_600_000, 1, step);
+            let rec = ctrl.observe_and_select(&obs).expect("slow step");
+            if rec.cusum_alarmed || rec.e_process_alarmed {
+                saw_alarm = true;
+            }
+            assert!(
+                rec.shed_recommendation.is_none(),
+                "a lone push (queue_depth=1) must not emit a load-shed recommendation"
+            );
+        }
+        assert!(
+            saw_alarm,
+            "12 observations of 1.5 s must raise regime alarms"
+        );
+        assert_eq!(ctrl.regime(), CombinerRegime::ConservativeFallback);
+
+        // AC 1: With nothing else in flight (queue_depth == 1), admission succeeds
+        // 100 times in a row (fails on parent commit at iteration 0).
+        for attempt in 0..100_u32 {
+            assert!(
+                ctrl.check_admission(1).is_ok(),
+                "lone push must never be shed for load (alg={alg:?}, attempt={attempt})"
+            );
+        }
+        assert_eq!(ctrl.shed_count(), 0);
+
+        // AC 2: With the same history, a second concurrent push (queue_depth == 2)
+        // is still refused under the saturation backpressure rule, and the hard
+        // ceiling still refuses.
+        let shed_concurrent = ctrl
+            .check_admission(2)
+            .expect_err("second concurrent push while stalled must still shed");
+        assert_eq!(
+            shed_concurrent.reason,
+            OverloadShedReason::WitnessSaturationEnvelopeBreached
+        );
+        assert!(shed_concurrent.retry_after_ms >= 250);
+
+        let shed_hard = ctrl
+            .check_admission(ctrl.config().hard_queue_ceiling)
+            .expect_err("hard queue ceiling must still shed");
+        assert_eq!(
+            shed_hard.reason,
+            OverloadShedReason::HardQueueCeilingExceeded
+        );
+        assert!(shed_hard.retry_after_ms >= 250);
+    }
+}

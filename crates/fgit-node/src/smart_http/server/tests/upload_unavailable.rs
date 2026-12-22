@@ -238,3 +238,49 @@ fn upload_refusal_operator_log_retains_phase_response_boundary_and_typed_cause()
     assert!(sanitized.contains("wire detail"));
     assert!(sanitized.contains("forged-log-line"));
 }
+
+#[test]
+fn rate_limited_refusal_names_busy_reason_no_mutation_and_retry_after() {
+    let refusal = NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+        crate::NodeReceiveTransportRefusal::QuotaContained {
+            code: "combiner_overload_shed",
+            expires_secs: 2,
+        },
+    ));
+    let notice = RateLimitedNotice::from_refusal(&refusal).expect("notice extracted");
+    let mut response = Vec::new();
+    write_error_with_notice(
+        &mut response,
+        HttpVersion::Http11,
+        Status::RateLimited,
+        None,
+        Some(notice),
+    )
+    .unwrap();
+    let response = std::str::from_utf8(&response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+    assert!(headers.contains("Retry-After: 2\r\n"), "{headers}");
+    assert_eq!(
+        body,
+        "server is busy (combiner_overload_shed); this push changed nothing; retry after 2s\n"
+    );
+    assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+
+    let mut default_response = Vec::new();
+    write_error(
+        &mut default_response,
+        HttpVersion::Http11,
+        Status::RateLimited,
+        None,
+    )
+    .unwrap();
+    let default_response = std::str::from_utf8(&default_response).unwrap();
+    let (headers, body) = default_response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+    assert!(headers.contains("Retry-After: 60\r\n"), "{headers}");
+    assert_eq!(
+        body,
+        "server is busy (too many requests); nothing was changed; retry after 60s\n"
+    );
+}

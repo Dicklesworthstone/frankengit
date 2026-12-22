@@ -55,7 +55,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--auto-checkpoint-poll-ms <10..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--disable-auto-checkpoint]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--combiner-window-mode adaptive|static] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--delta-base-mode linear|arborescence] [--eviction-policy s3-fifo-adaptive|s3-fifo-static|lru-baseline] [--object-decode-cache-kib <0..4194304>] [--budget-controller lyapunov|static] [--combiner-window-mode static|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]
@@ -107,6 +107,14 @@ The file is never removed automatically. Inaccessible or non-regular control
 entries cause a draining error, not silent continued service. Do not combine
 --continuous with --max-sessions or --idle-timeout-secs; all per-request deadlines,
 connection limits, credentials and quotas remain enforced.
+
+--combiner-window-mode defaults to static (also configurable via
+FGIT_COMBINER_WINDOW_MODE=static|adaptive). In static mode pushes use fixed
+single-commit bounds while still enforcing the hard concurrent-writer queue
+ceiling (FGIT_COMBINER_HARD_QUEUE_CEILING, default 32). In adaptive mode the
+Mondrian conformal + CUSUM/e-process controller tracks commit latency and sheds
+excess concurrent backlog (never a lone push with no other writer in flight)
+with HTTP 429, Retry-After, and an explicit message confirming nothing changed.
 
 Optional index maintenance requires --allow-source and scoped credentials.
 Create each private state directory with mode 0700 before starting; select init

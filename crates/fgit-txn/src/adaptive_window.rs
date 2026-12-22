@@ -988,11 +988,13 @@ impl AdaptiveCombinerController {
         ) {
             return Ok(());
         }
-        if self.last_witness_shed && queue_depth >= 1 {
-            // One-shot backpressure shed: refuse this overloaded arrival with
-            // typed `503 Retry-After` and allow the subsequent probe arrival to
-            // re-measure whether the stall has cleared (preventing permanent
-            // lockout under `WriterGate(1)` serialized ingress).
+        if self.last_witness_shed && queue_depth > 1 {
+            // One-shot backpressure shed when at least one other push is
+            // already in flight or waiting (`queue_depth` includes the
+            // arriving push, so `queue_depth <= 1` means a lone push behind
+            // nobody — refusing it cannot shorten any queue,
+            // frankengit-lone-push-refused-as-overload-ui81z). Clear the latch
+            // on refusal so the next probe can re-measure stall recovery.
             self.last_witness_shed = false;
             self.shed_count = self.shed_count.saturating_add(1);
             return Err(OverloadShedReceipt {
@@ -1422,7 +1424,7 @@ impl AdaptiveCombinerController {
                 regime: next_regime,
                 card_sha256: self.last_conformal_card_sha256.clone(),
             })
-        } else if self.last_witness_shed {
+        } else if self.last_witness_shed && obs.queue_depth > 1 {
             Some(OverloadShedReceipt {
                 reason: OverloadShedReason::WitnessSaturationEnvelopeBreached,
                 retry_after_ms: (self.config.retry_backoff_min_us / 1_000).max(250),

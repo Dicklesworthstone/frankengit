@@ -2006,17 +2006,98 @@ fn format_upload_error(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RateLimitedNotice {
+    PushBusy {
+        code: &'static str,
+        retry_after_secs: u64,
+    },
+    WriteCapacityCap {
+        retry_after_secs: u64,
+    },
+    TooManyRequests {
+        retry_after_secs: u64,
+    },
+}
+
+impl RateLimitedNotice {
+    fn from_refusal(error: &NodeSmartHttpRefusal) -> Option<Self> {
+        let NodeSmartHttpRefusal::ReceiveTransport(transport) = error else {
+            return None;
+        };
+        match transport.as_ref() {
+            NodeReceiveTransportRefusal::QuotaContained { code, expires_secs } => {
+                Some(Self::PushBusy {
+                    code,
+                    retry_after_secs: (*expires_secs).max(1),
+                })
+            }
+            NodeReceiveTransportRefusal::CapacityCapExceeded(refusal)
+                if matches!(
+                    refusal.cap_kind,
+                    crate::capacity_quota::CapacityCapKind::WriteCeiling
+                ) =>
+            {
+                Some(Self::WriteCapacityCap {
+                    retry_after_secs: 60,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    const fn retry_after_secs(self) -> u64 {
+        match self {
+            Self::PushBusy {
+                retry_after_secs, ..
+            }
+            | Self::WriteCapacityCap { retry_after_secs }
+            | Self::TooManyRequests { retry_after_secs } => retry_after_secs,
+        }
+    }
+
+    fn body(self) -> String {
+        match self {
+            Self::PushBusy {
+                code,
+                retry_after_secs,
+            } => format!(
+                "server is busy ({code}); this push changed nothing; retry after {retry_after_secs}s\n"
+            ),
+            Self::WriteCapacityCap { retry_after_secs } => format!(
+                "server is busy (write rate cap exceeded); this push changed nothing; retry after {retry_after_secs}s\n"
+            ),
+            Self::TooManyRequests { retry_after_secs } => format!(
+                "server is busy (too many requests); nothing was changed; retry after {retry_after_secs}s\n"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
 fn write_error(
     writer: &mut impl Write,
     version: HttpVersion,
     status: Status,
     upload: Option<UploadUnavailable>,
 ) -> io::Result<()> {
+    write_error_with_notice(writer, version, status, upload, None)
+}
+
+fn write_error_with_notice(
+    writer: &mut impl Write,
+    version: HttpVersion,
+    status: Status,
+    upload: Option<UploadUnavailable>,
+    rate_limited: Option<RateLimitedNotice>,
+) -> io::Result<()> {
     let version = match version {
         HttpVersion::Http10 => "HTTP/1.0",
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let configured_bound;
+    let rate_limited_body;
+    let rate_limited_header;
     let body = if status == Status::Unavailable {
         match upload {
             Some(UploadUnavailable::SessionDeadline) => {
@@ -2031,6 +2112,12 @@ fn write_error(
                 "repository operation unavailable; a push may already be committed; retry with the same Idempotency-Key\n"
             }
         }
+    } else if status == Status::RateLimited {
+        let notice = rate_limited.unwrap_or(RateLimitedNotice::TooManyRequests {
+            retry_after_secs: 60,
+        });
+        rate_limited_body = notice.body();
+        rate_limited_body.as_str()
     } else if status == Status::CrossSite {
         "cross-site request refused: its Origin (or Sec-Fetch-Site) is not this server; nothing was changed\n"
     } else if status == Status::ProxyAuthRefused {
@@ -2040,7 +2127,11 @@ fn write_error(
     };
     let extra = match status {
         Status::Unauthorized => AUTHENTICATION_CHALLENGES,
-        Status::RateLimited => "Retry-After: 60\r\n",
+        Status::RateLimited => {
+            let secs = rate_limited.map_or(60, RateLimitedNotice::retry_after_secs);
+            rate_limited_header = format!("Retry-After: {secs}\r\n");
+            rate_limited_header.as_str()
+        }
         Status::Method => "Allow: GET, POST\r\n",
         _ => "",
     };
@@ -2283,6 +2374,7 @@ fn serve_connection_with_ingress(
     let mut recovery = false;
     let mut recovery_error = None;
     let mut upload_unavailable = None;
+    let mut rate_limited = None;
     let req_started = Instant::now();
     let trusted_proxy_active = ingress.config.http_trusted_proxy().is_some();
     let mut proxy_credential_check: &'static str = "skipped";
@@ -2935,7 +3027,13 @@ fn serve_connection_with_ingress(
                 profile
                     .writers
                     .acquire(&admission_deadline)
-                    .ok_or(Status::RateLimited)?,
+                    .ok_or_else(|| {
+                        rate_limited = Some(RateLimitedNotice::PushBusy {
+                            code: "writer_capacity",
+                            retry_after_secs: 60,
+                        });
+                        Status::RateLimited
+                    })?,
             )
         } else {
             None
@@ -3249,6 +3347,9 @@ fn serve_connection_with_ingress(
                     if upload_unavailable.is_some() {
                         upload_unavailable = Some(UploadUnavailable::from_refusal(&error));
                     }
+                    if let Some(notice) = RateLimitedNotice::from_refusal(&error) {
+                        rate_limited = Some(notice);
+                    }
                     Status::from(error)
                 })?;
             }
@@ -3367,7 +3468,13 @@ fn serve_connection_with_ingress(
                     let _ = error.send(&mut writer, version);
                 }
             } else {
-                let _ = write_error(&mut writer, version, status, upload_unavailable);
+                let _ = write_error_with_notice(
+                    &mut writer,
+                    version,
+                    status,
+                    upload_unavailable,
+                    rate_limited,
+                );
             }
         }
     }

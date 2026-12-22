@@ -10128,9 +10128,9 @@ impl NodeConfig {
             lyapunov_governance: Arc::new(joint_budget::SharedLyapunovGovernance::new(
                 joint_budget::BudgetControllerMode::Lyapunov,
             )),
-            combiner_window_mode: adaptive_combiner::CombinerWindowMode::Adaptive,
+            combiner_window_mode: adaptive_combiner::CombinerWindowMode::Static,
             adaptive_combiner: Arc::new(adaptive_combiner::SharedAdaptiveCombiner::new(
-                adaptive_combiner::CombinerWindowMode::Adaptive,
+                adaptive_combiner::CombinerWindowMode::Static,
                 GitHashAlgorithm::Sha1,
             )),
         }
@@ -10218,8 +10218,10 @@ impl NodeConfig {
         self.budget_controller_mode
     }
 
-    /// Selects the FlatCombiner adaptive microbatch window mode (`adaptive`
-    /// default or `static` instant rollback comparator, `frankengit-x3lm`).
+    /// Selects the FlatCombiner microbatch window mode (`static` default until
+    /// cross-session batching consumes the calculated batch size, or `adaptive`
+    /// for Mondrian CRC + CUSUM/e-process window control;
+    /// `frankengit-lone-push-refused-as-overload-ui81z`, `frankengit-x3lm`).
     #[must_use]
     pub fn with_combiner_window_mode(
         mut self,

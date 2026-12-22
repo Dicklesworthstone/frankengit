@@ -112,6 +112,16 @@ When increasing `--max-in-flight`, budget for multiple decoded quarantines
 waiting on the writer, using their expanded-byte limits rather than compressed
 request sizes. No unbounded preparation workers are introduced.
 
+Write admission defaults to `--combiner-window-mode static` (also configurable
+via `FGIT_COMBINER_WINDOW_MODE=static|adaptive`). Static mode keeps fixed
+single-commit bounds while still enforcing the hard concurrent-writer ceiling
+(`FGIT_COMBINER_HARD_QUEUE_CEILING`, default `32`). Adaptive mode adds Mondrian
+conformal + CUSUM/e-process stall tracking and sheds surplus concurrent writers
+when another push is already in flight or waiting; a lone push behind nobody is
+never refused for load. Any load or capacity refusal returns HTTP `429 Too Many
+Requests` with `Retry-After` and a plain-text body stating that the server is
+busy, that the push changed nothing, and when to retry.
+
 ## Large-RPC probe bodies
 
 Before a request exceeds `http.postBuffer`, Git's remote-curl sends a separate

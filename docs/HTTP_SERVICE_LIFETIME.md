@@ -65,6 +65,18 @@ disables retention; a restart begins with an empty cache. The budget covers
 retained entries separately from in-flight request memory and scratch output,
 and does not alter authorization, selection, work limits or response bytes.
 
+`--combiner-window-mode static|adaptive` (or `FGIT_COMBINER_WINDOW_MODE`)
+controls write-admission microbatch windowing on `fg serve-http`. It defaults
+to `static`: pushes run with fixed single-commit bounds while still enforcing
+the hard concurrent-writer queue ceiling (`FGIT_COMBINER_HARD_QUEUE_CEILING`,
+default `32`). Passing `--combiner-window-mode adaptive` enables the Mondrian
+conformal + CUSUM/e-process controller, which tracks commit latency and sheds
+excess concurrent backlog during stalls while never refusing a lone push with
+no other writer in flight. When write admission refuses a push for load or
+ceiling pressure, the server returns `HTTP 429 Too Many Requests` with a
+`Retry-After` header and a plain-text body stating that the server is busy,
+that the push changed nothing, and when to retry.
+
 ## One lifetime, not repeating bounded windows
 
 The two modes enter the same accept loop. Continuous mode does not simulate an
