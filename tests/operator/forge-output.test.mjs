@@ -90,6 +90,25 @@ async function bounded(promise, milliseconds, message) {
 
 const boundedExit = (run, milliseconds = 4000) => bounded(run.exited, milliseconds, 'CLI did not reap with blocked stdout');
 
+test('operator diagnostics exit after the ten-second write deadline', { concurrency: 3 }, async t => {
+  await Promise.all(['bootstrap_native_branches', 'archive_native_issues', 'fg_source_context'].map(cli =>
+    t.test(cli, { timeout: 20000 }, async t => {
+      const args = ['--unknown-option'];
+      const normal = launch(t, cli, args, true);
+      assert.deepEqual(await boundedExit(normal), { code: 2, signal: null });
+      await normal.closed;
+      assert.ok(JSON.parse(normal.errors()).type.endsWith('_error'));
+      assert.equal(normal.output().length, 0);
+
+      const blocked = launch(t, cli, args, true, { fillError: true, drainError: false });
+      const ended = await bounded(blocked.exited, 15000, 'CLI failed to exit with blocked stderr');
+      await blocked.controlClosed;
+      assert.equal(blocked.control(), 'B', 'the inherited stderr descriptor must be full');
+      assert.deepEqual(ended, { code: 2, signal: null });
+      assert.equal(blocked.output().length, 0);
+    })));
+});
+
 for (const cli of ['forge_inbox', 'forge_issues']) {
   test(`${cli}: drained large output is the permitted twin`, { timeout: 10000 }, async t => {
     const f = await fixture(t, cli), run = launch(t, cli, [...f.args, '--timeout-ms', '1500'], true);

@@ -148,4 +148,6 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     return published ? 4 : 2;
   } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));
+// main awaits request closure, bundle custody and bounded output. A blocked
+// inherited descriptor can otherwise outlive the output deadline.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));

@@ -80,7 +80,10 @@ function write(stream,value,timeoutMs=10000) {
       setImmediate(()=>{stream.removeListener?.('error',onError);error?reject(error):resolve();});
     };
     const onError=error=>finish(error);
-    const timer=setTimeout(()=>finish(new Error('branch_bootstrap_output_timeout')),timeoutMs);
+    const timer=setTimeout(()=>{
+      finish(new Error('branch_bootstrap_output_timeout'));
+      stream.destroy?.();
+    },timeoutMs);
     stream.once?.('error',onError);
     try{stream.write(text,finish);}catch(error){finish(error);}
   });
@@ -110,4 +113,6 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
     stdout.removeListener?.('error',pipe);stderr.removeListener?.('error',pipe);
   }
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)process.exitCode=await main(process.argv.slice(2));
+// main awaits operation cleanup and both output deadlines. A full inherited
+// pipe can keep Node alive after the last write has timed out.
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)process.exit(await main(process.argv.slice(2)));

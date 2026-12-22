@@ -100,4 +100,6 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     return result ? 4 : error.archive_progress?.directory_created ? 3 : 2;
   } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));
+// main drains the read, finalizes archive state and awaits bounded output.
+// A timed-out write to an inherited pipe can still keep Node alive.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));

@@ -101,10 +101,20 @@ test('broken output retains a prepared plan and never repeats a native call',asy
   assert.equal(value(await run(t,stored(f,p,'status'))).state,'ready');assert.equal(value(await run(t,network(f,p))).complete,true);
 });
 test('stalled output remains bounded by the command deadline with retained result diagnostics',async t=>{
-  const f=await fixture(t),p=await prep(t,f);let err='';
-  const stdout=new Writable({write(){}}),stderr=new Writable({write(b,_e,done){err+=b;done();}});
-  const code=await main([...stored(f,p,'status'),'--timeout-ms','80'],{stdout,stderr});
-  assert.equal(code,4);assert.equal(JSON.parse(err).retained_result.plan_sha256,p.plan_sha256);assert.equal(f.requests.length,0);
+  const f=await fixture(t),p=await prep(t,f);let err='', attempted='';
+  const stdout=new Writable({write(b){attempted+=b;}}),stderr=new Writable({write(b,_e,done){err+=b;done();}});
+  // Require the verified plan to reach the stalled output. An earlier
+  // preflight timeout would exercise a different custody boundary.
+  const start=performance.now();
+  const code=await main([...stored(f,p,'status'),'--timeout-ms','1500'],{stdout,stderr});
+  assert.ok(performance.now()-start<5000,'status fell back to the ten-second output timeout');
+  assert.equal(code,4,err);
+  const retained=JSON.parse(err).retained_result;
+  assert.equal(retained.plan_sha256,p.plan_sha256);assert.equal(f.requests.length,0);
+  assert.deepEqual(JSON.parse(attempted),retained);
+  assert.equal(stdout.destroyed,true);assert.equal(stdout.listenerCount('error'),0);
+  assert.equal(value(await run(t,stored(f,p,'status'))).state,'ready');
+  assert.equal(f.requests.length,0);
 });
 test('CLI rejects ambiguous numbers, duplicated flags and implicit scope overrides before HTTP',async t=>{
   const f=await fixture(t),p=await prep(t,f);
