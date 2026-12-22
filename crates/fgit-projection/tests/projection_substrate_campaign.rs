@@ -1257,9 +1257,8 @@ fn validate_projection_manifest(manifest_text: &str) -> Result<(), &'static str>
 #[test]
 fn planted_defects_are_all_detected_causally() {
     // 1 & 2. Planted projection-as-authority AND planted forbidden backend/runtime.
-    let real_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-        .expect("read manifest");
-    assert_eq!(validate_projection_manifest(&real_manifest), Ok(()));
+    let real_manifest = include_str!("../Cargo.toml");
+    assert_eq!(validate_projection_manifest(real_manifest), Ok(()));
     assert_eq!(
         validate_projection_manifest(&format!(
             "{real_manifest}\nfgit-authority.workspace = true\n"

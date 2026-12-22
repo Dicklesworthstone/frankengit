@@ -1,6 +1,6 @@
 //! Optional real-client campaign; no upstream Git in production.
 mod cutoff_oracle;
-use super::partial_oracle::{checked, command, inventory, live_client};
+use super::partial_oracle::{checked, command, inventory, live_client, oracle_dir};
 use super::*;
 use std::process::Command;
 
@@ -112,8 +112,7 @@ fn append(node: &OneNode, parent: GitOid, foreign: GitOid, serial: usize) -> Rev
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_shallow_clone_deepen_incremental_fetch_and_unshallow() {
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    let oracle = oracle_dir().join("oracle.sh");
     let output = Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "shallow-node"])
         .output()
@@ -354,8 +353,7 @@ fn pinned_git_shallow_clone_deepen_incremental_fetch_and_unshallow() {
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_unshallow_completes_all_visible_client_branch_boundaries() {
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    let oracle = oracle_dir().join("oracle.sh");
     let output = Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "shallow-multiple-branches"])
         .output()

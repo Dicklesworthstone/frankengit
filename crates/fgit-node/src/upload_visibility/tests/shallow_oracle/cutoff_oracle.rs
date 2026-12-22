@@ -74,8 +74,7 @@ fn dated(node: &OneNode, parent: GitOid, timestamp: i64) -> Revision {
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_cutoffs_clone_widen_checkout_and_unshallow() {
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    let oracle = oracle_dir().join("oracle.sh");
     let output = Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "cutoff-node"])
         .output()

@@ -639,10 +639,10 @@ fn the_committed_workflow_golden_matches_the_lowering() {
     // checks it through that command. Having both means a divergence between
     // the library path and the command path shows up as a disagreement rather
     // than as two green runs of the same code.
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workflow-goldens");
-    let source = std::fs::read_to_string(dir.join("ci.workflow.yml")).expect("fixture present");
-    let golden = std::fs::read_to_string(dir.join("ci.graph")).expect("golden present");
-    let produced = compile(&source, &Limits::DEFAULT)
+    // Carry the two inputs from the build revision into the returned test binary.
+    let source = include_str!("workflow-goldens/ci.workflow.yml");
+    let golden = include_str!("workflow-goldens/ci.graph");
+    let produced = compile(source, &Limits::DEFAULT)
         .expect("the fixture is inside the subset")
         .canonical_bytes();
     assert_eq!(golden, produced, "the committed graph is stale");

@@ -26,6 +26,9 @@
 /// are added; the test below is the tripwire.
 #[cfg(test)]
 mod tests {
+    // Keep the build's manifest available when the test runs on another host.
+    const MANIFEST: &str = include_str!("../Cargo.toml");
+
     /// Truth-process crates whose appearance in this manifest would breach
     /// the boundary. Extend alongside the registry when new truth owners are
     /// added; the assertion below is the tripwire.
@@ -37,14 +40,10 @@ mod tests {
     /// worth failing on, and the fix is to delete the line.
     #[test]
     fn manifest_admits_no_truth_process_dependencies() {
-        let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-        let manifest = std::fs::read_to_string(manifest_path)
-            .expect("the crate's own Cargo.toml is readable from tests");
-
         for forbidden in TRUTH_PROCESS_CRATES {
             assert!(
-                !manifest.contains(forbidden),
-                "authority-negative breach: {forbidden} appears in {manifest_path}; \
+                !MANIFEST.contains(forbidden),
+                "authority-negative breach: {forbidden} appears in fgit-projection/Cargo.toml; \
                  projection capabilities must not depend on truth-process crates"
             );
         }
@@ -56,9 +55,6 @@ mod tests {
     /// gate ever sees it.
     #[test]
     fn manifest_dependencies_stay_in_the_admitted_closure() {
-        let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-        let manifest = std::fs::read_to_string(manifest_path).expect("manifest readable");
-
         for admitted in [
             "asupersync.workspace = true",
             "fgit-types.workspace = true",
@@ -66,8 +62,8 @@ mod tests {
             "sqlmodel-frankensqlite",
         ] {
             assert!(
-                manifest.contains(admitted),
-                "expected dependency line `{admitted}` missing from {manifest_path}"
+                MANIFEST.contains(admitted),
+                "expected dependency line `{admitted}` missing from fgit-projection/Cargo.toml"
             );
         }
     }

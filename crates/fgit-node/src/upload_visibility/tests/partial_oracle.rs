@@ -2,9 +2,32 @@ use super::*;
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+// Cargo and the host suite runner start tests in the package directory.
+// Direct invocations from the checkout root use the same pinned launcher.
+pub(super) fn oracle_dir() -> PathBuf {
+    let cwd = std::env::current_dir().expect("running checkout");
+    let root = if cwd.ends_with("crates/fgit-node") {
+        cwd.ancestors().nth(2).expect("workspace root")
+    } else {
+        &cwd
+    };
+    assert!(
+        root.join("crates/fgit-node/Cargo.toml").is_file(),
+        "run from the workspace or fgit-node directory"
+    );
+    root.join("scripts/e2e/oracle")
+}
+
+#[test]
+fn returned_test_can_find_both_host_oracle_entry_points() {
+    let dir = oracle_dir();
+    for file in ["oracle.sh", "partial_clone_client.py"] {
+        assert!(dir.join(file).is_file(), "missing host oracle file {file}");
+    }
+}
+
 pub(super) fn command(run: &str, operation: &str, client: &str, extra: &[&str]) -> Command {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/e2e/oracle/partial_clone_client.py");
+    let script = oracle_dir().join("partial_clone_client.py");
     let mut command = Command::new("python3");
     command
         .arg(script)
@@ -90,8 +113,7 @@ pub(super) fn inventory(run: &str, client: &str) -> BTreeSet<String> {
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_partial_clone_promisor_and_lazy_read_round_trip() {
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    let oracle = oracle_dir().join("oracle.sh");
     let run = Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "partial-clone-node"])
         .output()

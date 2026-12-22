@@ -707,9 +707,8 @@ fn sparse_preflight_cannot_replace_a_cancelled_original_database_context() {
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_sparse_clone_records_promisor_and_lazily_recovers_omitted_blob() {
-    use super::super::partial_oracle::{checked, command, inventory, live_client};
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    use super::super::partial_oracle::{checked, command, inventory, live_client, oracle_dir};
+    let oracle = oracle_dir().join("oracle.sh");
     let run = std::process::Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "sparse-clone-node"])
         .output()
