@@ -573,8 +573,10 @@ mod linux_syscall_order {
                         AsyncConnection::open(&cx, db.to_str().expect("utf8").to_owned())
                             .await
                             .expect("open permitted checkpoint connection");
+                    // Use RESTART (not TRUNCATE) so fsqlite reports pre-reset
+                    // `(busy=0, log>0, checkpointed==log)` rather than post-truncate `(0,0,0)`.
                     let rows = conn
-                        .query(&cx, "PRAGMA wal_checkpoint(TRUNCATE);")
+                        .query(&cx, "PRAGMA wal_checkpoint(RESTART);")
                         .await
                         .expect("permitted checkpoint succeeds");
                     let row = rows.first().expect("one checkpoint row");
