@@ -10,6 +10,7 @@ pub mod agent_credential_token;
 pub mod agent_recover;
 pub mod agent_settle;
 pub mod agent_tasks;
+pub mod agent_verifier;
 pub mod agent_verify_ecc;
 pub mod bounded_file;
 pub mod cold_index_cli;

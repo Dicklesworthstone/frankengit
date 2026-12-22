@@ -1,5 +1,6 @@
 //! Canonical queue management, head refresh, preparation and atomic landing.
 mod autonomous;
+mod autonomous_policy;
 mod candidate;
 mod options;
 mod output;
@@ -114,6 +115,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
 fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     if args.first().map(String::as_str) == Some("land-autonomous") {
         return autonomous::run(&args[1..], out);
+    }
+    if args.first().map(String::as_str) == Some("autonomous-policy") {
+        return autonomous_policy::run(&args[1..], out);
     }
     if args == ["--help"]
         || (args.len() == 2

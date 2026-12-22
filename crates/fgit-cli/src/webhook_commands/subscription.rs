@@ -22,6 +22,7 @@ pub(super) fn require_subscription(
             }
             ForgeEventPayload::PrincipalTokenChangedNative(_)
             | ForgeEventPayload::DeployKeyChangedNative(_)
+            | ForgeEventPayload::VerifierKeyChangedNative(_)
             | ForgeEventPayload::AccountChangedNative(_)
             | ForgeEventPayload::RepositoryOwnershipChangedNative(_)
             | ForgeEventPayload::RepositoryAccessChangedNative(_)
@@ -63,6 +64,7 @@ pub(super) fn require_subscription(
             ForgeEventPayload::AttachmentChangedNative(_) => "attachment",
             ForgeEventPayload::ReviewProtectionChanged(_) => "review_protection",
             ForgeEventPayload::EvidenceExchangePolicyChangedNative(_) => "review_protection",
+            ForgeEventPayload::AutonomousMergePolicyChangedNative(_) => "review_protection",
             ForgeEventPayload::ForeignEvidenceImportedNative(_) => "workflow_check",
             ForgeEventPayload::MergeQueueChangedNative(_) => "merge_queue",
             ForgeEventPayload::WorkflowCheckObservedNative(_) => "workflow_check",

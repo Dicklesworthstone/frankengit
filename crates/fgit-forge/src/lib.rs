@@ -63,6 +63,7 @@ pub use aggregate::{
     AccountNumber, AggregateHead, AggregateId, AggregateVersion, AttachmentNumber, DeployKeyNumber,
     DiscussionNumber, ExpectedVersion, IssueNumber, MilestoneNumber, OrganisationNumber,
     PrincipalTokenNumber, PullRequestNumber, QueueNumber, ReleaseNumber, TeamNumber,
+    VerifierKeyNumber,
 };
 pub use merge_queue::{
     BatchLandingPackage, BatchStatus, MergeQueueSnapshot, QueueAction, QueueBatchEntry,

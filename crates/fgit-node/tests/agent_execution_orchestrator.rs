@@ -802,6 +802,7 @@ fn ac3_all_eight_adversarial_refusals_beside_permitted_controls() {
                 secrets_revoked: true,
                 containment_note: "forged".to_owned(),
             },
+            provenance: fgit_node::CheckReceiptProvenance::NodeProduced,
         };
         let bad_req = default_request(
             3003,
@@ -812,6 +813,7 @@ fn ac3_all_eight_adversarial_refusals_beside_permitted_controls() {
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt: forged_receipt,
                 expected_report_sha256: [0xAB; 32],
+                requested_workflow_path: None,
             },
         );
         let err = node
@@ -1250,6 +1252,45 @@ fn b7_external_ed25519_verifier_attestation_and_revocation_matrix() {
         );
         stage_req.producer_pubkey = Some(prod_pub);
         stage_req.sponsor_pubkey = Some(spon_pub);
+        // Enroll verif_pub in canonical repository state BEFORE staging/signing!
+        let enroll_cmd = fgit_forge::event::verifier_key::VerifierKeyCommand {
+            number: fgit_forge::VerifierKeyNumber::FIRST,
+            expected_version: fgit_forge::ExpectedVersion::NewStream,
+            action: fgit_forge::event::verifier_key::VerifierKeyAction::Enroll {
+                principal: PrincipalId::from_bytes([0x55; 16]),
+                sponsor_principal: None,
+                public_key: verif_pub,
+                scope_bits: fgit_forge::event::verifier_key::VERIFIER_SCOPE_ALL,
+                ref_scope_spec: "all".to_owned(),
+                established_facts: fgit_forge::event::verifier_key::EnrolledVerifierFacts {
+                    workspace: Some(500),
+                    credentials: Some(501),
+                    model_harness: Some(502),
+                    context: Some(503),
+                    oracle: Some(504),
+                    sponsor: Some(505),
+                    human: Some(506),
+                },
+                label: format!("enrolled-verifier-{label}"),
+            },
+        };
+        let enroll_session = LoopbackReceiveSession::authenticated(
+            OWNER,
+            IdempotencyKey::new(format!("b7-enroll-{label}").into_bytes()).expect("key"),
+        );
+        let (_, enroll_outcome) = node
+            .runtime()
+            .block_on(node.admit_verifier_key_durable_in(
+                &req,
+                &enroll_session,
+                &enroll_cmd,
+                Default::default(),
+            ))
+            .expect("enroll canonical verifier key");
+        assert!(matches!(
+            enroll_outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         let staged = if fmt_idx == 0 {
             node.runtime()
                 .block_on(node.stage_agent_candidate_for_verification_in::<Sha1>(&req, &stage_req))
@@ -1272,6 +1313,7 @@ fn b7_external_ed25519_verifier_attestation_and_revocation_matrix() {
                 AgentCheckStrategy::VerifiedExternalReceipt {
                     receipt: staged.check_evidence.clone(),
                     expected_report_sha256: staged.check_evidence.report_sha256,
+                    requested_workflow_path: None,
                 },
             );
             r.verifiers.clear();
@@ -1492,6 +1534,7 @@ fn b7_external_ed25519_verifier_attestation_and_revocation_matrix() {
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt: staged_after.check_evidence.clone(),
                 expected_report_sha256: staged_after.check_evidence.report_sha256,
+                requested_workflow_path: None,
             },
         );
         r_rev.patch_bytes = patch_v2;

@@ -287,6 +287,14 @@ pub enum ForgeEventKind {
     ForeignEvidenceImported {
         evidence: ForgeEntityId,
     },
+    /// Canonical repository-controlled agent verifier key enrollment or revocation.
+    VerifierKeyChanged {
+        verifier_key: ForgeEntityId,
+    },
+    /// Canonical repository-controlled autonomous merge branch policy.
+    AutonomousMergePolicyChanged {
+        policy: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -319,6 +327,8 @@ impl ForgeEventKind {
             | Self::PrincipalLifecycleChanged { .. }
             | Self::EvidenceExchangePolicyChanged { .. }
             | Self::ForeignEvidenceImported { .. }
+            | Self::VerifierKeyChanged { .. }
+            | Self::AutonomousMergePolicyChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -359,6 +369,8 @@ impl ForgeEventKind {
             Self::PrincipalLifecycleChanged { lifecycle } => *lifecycle,
             Self::EvidenceExchangePolicyChanged { policy } => *policy,
             Self::ForeignEvidenceImported { evidence } => *evidence,
+            Self::VerifierKeyChanged { verifier_key } => *verifier_key,
+            Self::AutonomousMergePolicyChanged { policy } => *policy,
         }
     }
 }

@@ -787,6 +787,7 @@ mod linux_crash_stages {
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt: staged.check_evidence.clone(),
                 expected_report_sha256: [0xEE; 32],
+                requested_workflow_path: None,
             },
         );
         let forged_err = fresh
@@ -796,6 +797,7 @@ mod linux_crash_stages {
         assert!(matches!(
             forged_err,
             AgentExecutionRefusal::ForgedToolReceipt(_)
+                | AgentExecutionRefusal::AlteredCandidateManifest(_)
         ));
         assert_eq!(current_main_tip(&fresh), seed.commit);
         assert_eq!(marker_count(&marker), 1);
@@ -811,6 +813,7 @@ mod linux_crash_stages {
             AgentCheckStrategy::VerifiedExternalReceipt {
                 expected_report_sha256: staged.check_evidence.report_sha256,
                 receipt: staged.check_evidence.clone(),
+                requested_workflow_path: None,
             },
         );
         let receipt = fresh

@@ -1,70 +1,61 @@
-//! CLI entrypoint for `fg queue land-autonomous` (Plan §25.9, `frankengit-ckw6`).
+//! CLI entrypoint for `fg queue land-autonomous` (Plan §25.9, `frankengit-ckw6`,
+//! `frankengit-agent-verifier-trust-root-iwv2p`).
 //!
-//! Verifies an external Ed25519 `VerifierAttestationEnvelope` (produced by
-//! `fg agent verify-ecc`), machine-classifies 7-dimension verifier independence
-//! via `fgit_agent::ecc::classify_independence`, loads a bounded
-//! `AutonomousMergePolicy` JSON document (disabled by default!), and invokes
-//! `OneNode::land_queue_head_autonomous_durable_in` so ref move + PR merge +
-//! queue completion publish in ONE atomic `RepositoryCommitRecord`.
+//! Passes candidate coordinates, mandatory `--producer-pubkey` and
+//! `--sponsor-pubkey`, and the signed external `VerifierAttestationEnvelope`
+//! directly to `OneNode::land_queue_head_autonomous_durable_in`, which reads:
+//! - branch policy & trusted check publishers from canonical repository state
+//!   (`AggregateId::AutonomousMergePolicy`);
+//! - verifier enrollment, scope, revocations, and independence facts from
+//!   canonical repository state (`AggregateId::VerifierKey`);
+//! - exact-candidate CI check conclusions from canonical repository workflow
+//!   check records (`WorkflowCheckObservedNative` /
+//!   `CandidateWorkflowCheckObservedNative`);
+//! - expiry from the node's real authority clock.
+//!
+//! Caller-supplied `--policy-json`, `--check-result`, `--producer-facts-seed`,
+//! and `--current-attestation-epoch` are explicitly refused fail-closed (exit 3).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-use fgit_admission::merge::native::queue::{
-    AutonomousLandingEvidence, AutonomousQueueLandingCommand, QueueLandingCommand,
-};
-use fgit_agent::{
-    IndependenceDimension, MAX_VERIFIER_ATTESTATION_BYTES, PartyFacts, VerifierAttestationEnvelope,
-    VerifierAttestationExpectation, classify_independence,
-};
+use fgit_admission::merge::native::queue::QueueLandingCommand;
+use fgit_agent::{MAX_VERIFIER_ATTESTATION_BYTES, VerifierAttestationEnvelope};
 use fgit_authority::IdempotencyKey;
-use fgit_crypto::sha256_digest;
 use fgit_forge::{AggregateVersion, PullRequestNumber, QueueNumber};
 use fgit_node::{
     AutonomousLandingNodeError, AutonomousLandingRequest, LoopbackReceiveSession, NodeConfig,
     OneNode,
 };
-use fgit_policy::{
-    AutonomousMergePolicy, AutonomousVerifierDimension, CandidateCheckObservation,
-    MAX_AUTONOMOUS_POLICY_FRAME_BYTES, RefPattern, StatusCheckConclusion,
-};
-use fgit_schema::json::{self, Value, number, object, text};
+use fgit_schema::json::{Value, number, object, text};
 use fgit_types::{
-    AsciiSlug, DecisionOutcome, GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RefName,
-    RepositoryId, RepositoryIncarnationId, TenantId,
+    DecisionOutcome, GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RefName, RepositoryId,
+    RepositoryIncarnationId, TenantId,
 };
 
 pub(super) const USAGE: &str = "\
 usage: fg queue land-autonomous <storage-root> <tenant-id> <repository-id> <queue-number>
   --trusted-local --principal <agent-id> --sponsor <sponsor-id>
+  --producer-pubkey <64hex> --sponsor-pubkey <64hex>
   --expected-incarnation <id> --idempotency-key <key>
   --expected-version <positive-version> --expected-policy-epoch <positive-epoch>
   --pull-request <number> --expected-pull-version <positive-version>
   --source-ref <refs/heads/source> --target-ref <refs/heads/target>
   --expected-source-tip <oid> --expected-target-tip <oid>
-  --policy-json <path> --verifier-attestation <path>
-  --producer-facts-seed <u64>
-  [--check-result <slug>=<commit-oid>:<success|failure|pending>]...
+  --verifier-attestation <path>
   [--autonomy-budget-used <u64>] [--unresolved-findings <u64>]
   [--advisory-model-score-ppm <0..1000000>] [--attempt-model-score-override]
-  [--current-attestation-epoch <u64>] [--object-format sha1|sha256]
+  [--object-format sha1|sha256]
 
 Lands the exact queue-head PR autonomously in ONE atomic RCR only when the
-branch policy explicitly opts in and every deterministic precondition holds
-(native tree-diff sensitive-path exclusion, exact-candidate CI checks, external
-Ed25519 verifier attestation, 7-dimension independence floor, non-revoked
-sponsor/agent/verifier keys, and rollback-ready RCR attribution).
-Exit 0: committed/recovered; 3: canonical/policy refusal; 2: input/infra error.";
-
-const JSON_LIMITS: json::Limits = json::Limits {
-    input: MAX_AUTONOMOUS_POLICY_FRAME_BYTES,
-    depth: 12,
-    nodes: 1_024,
-    items: 128,
-    string: 4_096,
-};
+repository's canonical autonomous merge policy opts in and every deterministic
+precondition holds (canonical branch policy, canonical enrolled verifier key,
+canonical exact-candidate workflow checks, native tree-diff exclusion, mandatory
+producer/sponsor keys, real authority clock, and rollback-ready RCR attribution).
+Caller overrides (--policy-json, --check-result, --producer-facts-seed,
+--current-attestation-epoch) are always refused.
+Exit 0: committed/recovered; 3: canonical/policy/verifier refusal; 2: input/infra error.";
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -76,177 +67,57 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn map_dimension(dim: IndependenceDimension) -> AutonomousVerifierDimension {
-    match dim {
-        IndependenceDimension::Workspace => AutonomousVerifierDimension::Workspace,
-        IndependenceDimension::Credentials => AutonomousVerifierDimension::Credentials,
-        IndependenceDimension::ModelHarness => AutonomousVerifierDimension::Harness,
-        IndependenceDimension::Context => AutonomousVerifierDimension::Context,
-        IndependenceDimension::Oracle => AutonomousVerifierDimension::Oracle,
-        IndependenceDimension::Sponsor => AutonomousVerifierDimension::Sponsor,
-        IndependenceDimension::Human => AutonomousVerifierDimension::Human,
+fn parse_hex_32(raw: &str, flag: &str) -> Result<[u8; 32], String> {
+    if raw.len() != 64 {
+        return Err(format!("{flag} must be 64 hex chars"));
     }
+    let mut out = [0_u8; 32];
+    for (idx, pair) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return Err(format!("invalid hex in {flag}")),
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return Err(format!("invalid hex in {flag}")),
+        };
+        out[idx] = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
-fn parse_policy_json(
-    raw: &[u8],
-    default_branch: &RefName,
-) -> Result<AutonomousMergePolicy, String> {
-    if raw.len() > MAX_AUTONOMOUS_POLICY_FRAME_BYTES {
-        return Err("autonomous merge policy JSON exceeds 64 KiB ceiling".into());
-    }
-    let parsed =
-        json::parse_with(raw, JSON_LIMITS).map_err(|err| format!("invalid policy JSON: {err}"))?;
-    let root = parsed
-        .object()
-        .ok_or("autonomous merge policy JSON must be an object")?;
-    let branch_str = root
-        .get("branch_pattern")
-        .and_then(Value::text)
-        .map(str::to_owned)
-        .unwrap_or_else(|| String::from_utf8_lossy(default_branch.as_bytes()).into_owned());
-    let branch_pattern = RefPattern::compile(&branch_str)
-        .map_err(|err| format!("invalid policy branch_pattern {branch_str:?}: {err}"))?;
-    let mut policy = AutonomousMergePolicy::disabled_default(branch_pattern)
-        .map_err(|err| format!("default policy init failed: {err}"))?;
-
-    if let Some(val) = root.get("enabled") {
-        let Value::Bool(b) = val else {
-            return Err("policy `enabled` must be a boolean".into());
-        };
-        policy.enabled = *b;
-    }
-    if let Some(arr) = root.get("allowed_paths") {
-        let Value::Array(items) = arr else {
-            return Err("policy `allowed_paths` must be an array".into());
-        };
-        policy.allowed_paths.clear();
-        for item in items {
-            let s = item
-                .text()
-                .ok_or("policy `allowed_paths` entries must be strings")?;
-            let pat = RefPattern::compile(s)
-                .map_err(|err| format!("invalid allowed_paths pattern {s:?}: {err}"))?;
-            policy.allowed_paths.insert(pat);
-        }
-    }
-    if let Some(arr) = root.get("forbidden_sensitive_paths") {
-        let Value::Array(items) = arr else {
-            return Err("policy `forbidden_sensitive_paths` must be an array".into());
-        };
-        policy.forbidden_sensitive_paths.clear();
-        for item in items {
-            let s = item
-                .text()
-                .ok_or("policy `forbidden_sensitive_paths` entries must be strings")?;
-            let pat = RefPattern::compile(s)
-                .map_err(|err| format!("invalid forbidden_sensitive_paths pattern {s:?}: {err}"))?;
-            policy.forbidden_sensitive_paths.insert(pat);
-        }
-    }
-    if let Some(arr) = root.get("forbidden_sensitive_basenames") {
-        let Value::Array(items) = arr else {
-            return Err("policy `forbidden_sensitive_basenames` must be an array".into());
-        };
-        policy.forbidden_sensitive_basenames.clear();
-        for item in items {
-            let s = item
-                .text()
-                .ok_or("policy `forbidden_sensitive_basenames` entries must be strings")?;
-            policy.forbidden_sensitive_basenames.insert(s.to_owned());
-        }
-    }
-    if let Some(arr) = root.get("required_verifier_dimensions") {
-        let Value::Array(items) = arr else {
-            return Err("policy `required_verifier_dimensions` must be an array".into());
-        };
-        policy.required_verifier_dimensions.clear();
-        for item in items {
-            let s = item
-                .text()
-                .ok_or("policy `required_verifier_dimensions` entries must be strings")?;
-            let dim = AutonomousVerifierDimension::from_token(s)
-                .ok_or_else(|| format!("unknown verifier dimension {s:?}"))?;
-            policy.required_verifier_dimensions.insert(dim);
-        }
-    }
-    if let Some(v) = root.get("min_independent_dimensions") {
-        let n = v
-            .unsigned()
-            .ok_or("policy `min_independent_dimensions` must be an integer")?;
-        policy.min_independent_dimensions =
-            u8::try_from(n).map_err(|_| "min_independent_dimensions out of u8 range")?;
-    }
-    if let Some(arr) = root.get("required_checks") {
-        let Value::Array(items) = arr else {
-            return Err("policy `required_checks` must be an array".into());
-        };
-        policy.required_checks.clear();
-        for item in items {
-            let s = item
-                .text()
-                .ok_or("policy `required_checks` entries must be strings")?;
-            let slug = AsciiSlug::try_new("required_check", s.as_bytes())
-                .map_err(|err| format!("invalid required check slug {s:?}: {err}"))?;
-            policy.required_checks.insert(slug);
-        }
-    }
-    if let Some(v) = root.get("max_changed_files") {
-        let n = v
-            .unsigned()
-            .ok_or("policy `max_changed_files` must be an integer")?;
-        policy.max_changed_files =
-            u32::try_from(n).map_err(|_| "max_changed_files out of u32 range")?;
-    }
-    if let Some(v) = root.get("max_changed_lines") {
-        let n = v
-            .unsigned()
-            .ok_or("policy `max_changed_lines` must be an integer")?;
-        policy.max_changed_lines =
-            u32::try_from(n).map_err(|_| "max_changed_lines out of u32 range")?;
-    }
-    if let Some(v) = root.get("max_autonomy_budget") {
-        policy.max_autonomy_budget = v
-            .unsigned()
-            .ok_or("policy `max_autonomy_budget` must be an integer")?;
-    }
-    Ok(policy)
-}
-
-fn parse_check_result(
-    raw: &str,
+fn emit_refusal(
+    out: &mut impl Write,
+    code: &str,
+    detail: &str,
+    verifier_key_id: Option<u128>,
+    incarnation: Option<RepositoryIncarnationId>,
     format: GitHashAlgorithm,
-) -> Result<(AsciiSlug, CandidateCheckObservation), String> {
-    let (slug_str, rest) = raw
-        .split_once('=')
-        .ok_or_else(|| format!("invalid --check-result {raw:?}; expected <slug>=<oid>:<status>"))?;
-    let (oid_str, status_str) = rest
-        .split_once(':')
-        .ok_or_else(|| format!("invalid --check-result {raw:?}; expected <slug>=<oid>:<status>"))?;
-    let slug = AsciiSlug::try_new("check", slug_str.as_bytes())
-        .map_err(|err| format!("invalid check slug {slug_str:?}: {err}"))?;
-    let commit = GitOid::from_hex(format, oid_str)
-        .map_err(|err| format!("invalid commit OID {oid_str:?} in --check-result: {err}"))?;
-    let conclusion = match status_str {
-        "success" => StatusCheckConclusion::Success,
-        "failure" => StatusCheckConclusion::Failure,
-        "cancelled" => StatusCheckConclusion::Cancelled,
-        "timed_out" => StatusCheckConclusion::TimedOut,
-        "action_required" => StatusCheckConclusion::ActionRequired,
-        other => {
-            return Err(format!(
-                "invalid check conclusion {other:?}; expected success|failure|cancelled|timed_out|action_required"
-            ));
-        }
-    };
-    Ok((slug, CandidateCheckObservation { commit, conclusion }))
-}
-
-fn domain_oid_digest(domain: &[u8], oid: GitOid) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(domain.len() + 32);
-    pre.extend_from_slice(domain);
-    pre.extend_from_slice(oid.as_bytes());
-    sha256_digest(&pre)
+) -> Result<u8, String> {
+    let doc = object([
+        ("schema", text("frankengit.queue_autonomous_landing.v1")),
+        ("status", text("refused")),
+        ("refusal_code", text(code)),
+        ("refusal", text(detail)),
+        (
+            "verifier_key_id",
+            verifier_key_id.map_or(Value::Null, |k| text(format!("{k:032x}"))),
+        ),
+        (
+            "repository_incarnation",
+            incarnation.map_or(Value::Null, |i| text(i.to_string())),
+        ),
+        ("object_format", text(format.as_str())),
+    ]);
+    let rendered = doc
+        .encode(32 * 1024)
+        .map_err(|err| format!("failed to encode refusal JSON: {err}"))?;
+    writeln!(out, "{rendered}").map_err(|e| format!("write error: {e}"))?;
+    Ok(3)
 }
 
 pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
@@ -269,6 +140,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let mut trusted = false;
     let mut principal_str: Option<String> = None;
     let mut sponsor_str: Option<String> = None;
+    let mut producer_pubkey_str: Option<String> = None;
+    let mut sponsor_pubkey_str: Option<String> = None;
     let mut incarnation_str: Option<String> = None;
     let mut key_str: Option<String> = None;
     let mut expected_version_raw: Option<u64> = None;
@@ -279,16 +152,13 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let mut target_ref_str: Option<String> = None;
     let mut source_tip_str: Option<String> = None;
     let mut target_tip_str: Option<String> = None;
-    let mut policy_json_path: Option<PathBuf> = None;
     let mut attestation_path: Option<PathBuf> = None;
-    let mut producer_facts_seed: Option<u64> = None;
-    let mut raw_check_results: Vec<String> = Vec::new();
     let mut autonomy_budget_used: u64 = 100;
     let mut unresolved_findings: u64 = 0;
     let mut advisory_model_score_ppm: Option<u32> = None;
     let mut attempted_model_score_override = false;
-    let mut current_attestation_epoch: u64 = 1;
     let mut format = GitHashAlgorithm::Sha1;
+    let mut forbidden_caller_input: Option<(&'static str, &'static str)> = None;
 
     let mut idx = 4;
     while idx < args.len() {
@@ -306,6 +176,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             "--trusted-local" => trusted = true,
             "--principal" => principal_str = Some(next(&mut idx, flag)?),
             "--sponsor" => sponsor_str = Some(next(&mut idx, flag)?),
+            "--producer-pubkey" => producer_pubkey_str = Some(next(&mut idx, flag)?),
+            "--sponsor-pubkey" => sponsor_pubkey_str = Some(next(&mut idx, flag)?),
             "--expected-incarnation" => incarnation_str = Some(next(&mut idx, flag)?),
             "--idempotency-key" => key_str = Some(next(&mut idx, flag)?),
             "--expected-version" => {
@@ -340,18 +212,37 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             "--target-ref" => target_ref_str = Some(next(&mut idx, flag)?),
             "--expected-source-tip" => source_tip_str = Some(next(&mut idx, flag)?),
             "--expected-target-tip" => target_tip_str = Some(next(&mut idx, flag)?),
-            "--policy-json" => policy_json_path = Some(PathBuf::from(next(&mut idx, flag)?)),
             "--verifier-attestation" => {
                 attestation_path = Some(PathBuf::from(next(&mut idx, flag)?));
             }
-            "--producer-facts-seed" => {
-                producer_facts_seed = Some(
-                    next(&mut idx, flag)?
-                        .parse()
-                        .map_err(|_| "invalid --producer-facts-seed")?,
-                );
+            "--policy-json" => {
+                let _ = next(&mut idx, flag)?;
+                forbidden_caller_input.get_or_insert((
+                    "caller_policy_override_refused",
+                    "--policy-json is forbidden: autonomous merge reads canonical repository policy only",
+                ));
             }
-            "--check-result" => raw_check_results.push(next(&mut idx, flag)?),
+            "--check-result" => {
+                let _ = next(&mut idx, flag)?;
+                forbidden_caller_input.get_or_insert((
+                    "caller_check_result_refused",
+                    "--check-result is forbidden: autonomous merge reads canonical repository workflow check records only",
+                ));
+            }
+            "--producer-facts-seed" => {
+                let _ = next(&mut idx, flag)?;
+                forbidden_caller_input.get_or_insert((
+                    "caller_producer_facts_seed_refused",
+                    "--producer-facts-seed is forbidden: producer independence facts are derived from canonical authority only",
+                ));
+            }
+            "--current-attestation-epoch" => {
+                let _ = next(&mut idx, flag)?;
+                forbidden_caller_input.get_or_insert((
+                    "caller_clock_override_refused",
+                    "--current-attestation-epoch is forbidden: expiry is evaluated against the node's real authority clock",
+                ));
+            }
             "--autonomy-budget-used" => {
                 autonomy_budget_used = next(&mut idx, flag)?
                     .parse()
@@ -372,11 +263,6 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                 advisory_model_score_ppm = Some(score);
             }
             "--attempt-model-score-override" => attempted_model_score_override = true,
-            "--current-attestation-epoch" => {
-                current_attestation_epoch = next(&mut idx, flag)?
-                    .parse()
-                    .map_err(|_| "invalid --current-attestation-epoch")?;
-            }
             "--object-format" => {
                 format = match next(&mut idx, flag)?.as_str() {
                     "sha1" => GitHashAlgorithm::Sha1,
@@ -388,6 +274,10 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         }
     }
 
+    if let Some((code, detail)) = forbidden_caller_input {
+        return emit_refusal(out, code, detail, None, None, format);
+    }
+
     if !trusted {
         return Err("--trusted-local is required for local autonomous queue landing".into());
     }
@@ -397,6 +287,14 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     let sponsor_principal =
         PrincipalId::from_hex(sponsor_str.as_deref().ok_or("--sponsor is required")?)
             .map_err(|_| "invalid --sponsor")?;
+    let producer_pubkey = producer_pubkey_str
+        .as_deref()
+        .map(|s| parse_hex_32(s, "--producer-pubkey"))
+        .transpose()?;
+    let sponsor_pubkey = sponsor_pubkey_str
+        .as_deref()
+        .map(|s| parse_hex_32(s, "--sponsor-pubkey"))
+        .transpose()?;
     let incarnation = RepositoryIncarnationId::from_hex(
         incarnation_str
             .as_deref()
@@ -446,11 +344,6 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     )
     .map_err(|_| "invalid --expected-target-tip")?;
 
-    let policy_path = policy_json_path.ok_or("--policy-json is required")?;
-    let policy_raw = fs::read(&policy_path)
-        .map_err(|err| format!("cannot read --policy-json {}: {err}", policy_path.display()))?;
-    let policy = parse_policy_json(&policy_raw, &target_ref)?;
-
     let att_path = attestation_path.ok_or("--verifier-attestation is required")?;
     let att_meta = fs::metadata(&att_path).map_err(|err| {
         format!(
@@ -467,78 +360,11 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             att_path.display()
         )
     })?;
-    let envelope = VerifierAttestationEnvelope::from_json_bounded(&att_raw)
+    let verifier_envelope = VerifierAttestationEnvelope::from_json_bounded(&att_raw)
         .map_err(|err| format!("invalid verifier attestation: {err}"))?;
+    let verifier_key_id = verifier_envelope.payload.verifier_key_id;
 
-    let seed = u128::from(producer_facts_seed.ok_or("--producer-facts-seed is required")?);
-    let producer_facts = PartyFacts {
-        workspace: Some(seed),
-        credentials: Some(seed.saturating_add(1)),
-        model_harness: Some(seed.saturating_add(2)),
-        context: Some(seed.saturating_add(3)),
-        oracle: Some(seed.saturating_add(4)),
-        sponsor: Some(seed.saturating_add(5)),
-        human: Some(seed.saturating_add(6)),
-    };
-
-    // Verify cryptographic Ed25519 signature, domain separation, tenant/repo/
-    // hash-domain binding, exact ECC subject/base commitments, and verdict.
-    let expected_ecc_id = domain_oid_digest(b"frankengit/autonomous-merge-ecc/v1\0", head_tip);
-    let expected_base_id = domain_oid_digest(
-        b"frankengit/autonomous-merge-base/v1\0",
-        expected_target_tip,
-    );
-    let expectation = VerifierAttestationExpectation {
-        tenant_id: *tenant.as_bytes(),
-        repository_id: *repository.as_bytes(),
-        hash_algorithm: format,
-        ecc_id: expected_ecc_id,
-        base_head_id: expected_base_id,
-        proposed_closure_root: envelope.payload.proposed_closure_root,
-        required_check_receipt_digests: Vec::new(),
-        producer_pubkey: None,
-        sponsor_pubkey: None,
-        revoked_verifier_keys: BTreeSet::new(),
-        revoked_verifier_pubkeys: BTreeSet::new(),
-        current_epoch: current_attestation_epoch,
-    };
-
-    let (
-        ecc_commitments_intact,
-        ecc_commitment_digest,
-        verifier_key_id,
-        verifier_independent_dimensions,
-    ) = match envelope.verify(&expectation) {
-        Ok(verified_att) => {
-            let classification = classify_independence(&producer_facts, &verified_att);
-            let mut dims = BTreeSet::new();
-            for dim in IndependenceDimension::ALL {
-                if !classification.shared.contains(&dim)
-                    && !classification.unreported.contains(&dim)
-                {
-                    dims.insert(map_dimension(*dim));
-                }
-            }
-            let digest = envelope
-                .attestation_sha256()
-                .map_err(|err| format!("attestation digest error: {err}"))?;
-            (true, digest, Some(envelope.payload.verifier_key_id), dims)
-        }
-        Err(_) => (
-            false,
-            [0_u8; 32],
-            Some(envelope.payload.verifier_key_id),
-            BTreeSet::new(),
-        ),
-    };
-
-    let mut exact_candidate_checks = BTreeMap::new();
-    for raw_chk in &raw_check_results {
-        let (slug, obs) = parse_check_result(raw_chk, format)?;
-        exact_candidate_checks.insert(slug, obs);
-    }
-
-    let command = AutonomousQueueLandingCommand {
+    let auto_req = AutonomousLandingRequest {
         queue: QueueLandingCommand {
             number: queue_number,
             expected_version,
@@ -550,26 +376,15 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             target_ref,
             expected_target_tip,
         },
-        policy,
-        evidence: AutonomousLandingEvidence {
-            sponsor_principal,
-            agent_principal,
-            ecc_commitment_digest,
-            ecc_commitments_intact,
-            ecc_subject_commit: head_tip,
-            ecc_base_head: expected_target_tip,
-            verifier_independent_dimensions,
-            exact_candidate_checks,
-            autonomy_budget_used,
-            unresolved_security_findings: unresolved_findings,
-            rollback_rcr_attribution_ready: true,
-            advisory_model_score_ppm,
-            attempted_model_score_override,
-        },
-    };
-    let auto_req = AutonomousLandingRequest {
-        command,
-        verifier_key_id,
+        sponsor_principal,
+        agent_principal,
+        producer_pubkey,
+        sponsor_pubkey,
+        verifier_envelope,
+        autonomy_budget_used,
+        unresolved_security_findings: unresolved_findings,
+        advisory_model_score_ppm,
+        attempted_model_score_override,
     };
 
     let configuration = NodeConfig::new(storage, tenant, repository)
@@ -617,6 +432,13 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                 ("repository_incarnation", text(live_incarnation.to_string())),
                 ("object_format", text(format.as_str())),
                 ("tx_id", text(tx_id.to_string())),
+                ("verifier_key_id", text(format!("{verifier_key_id:032x}"))),
+                (
+                    "deciding_rule",
+                    text(
+                        "canonical_autonomous_policy+canonical_verifier_key+canonical_workflow_checks",
+                    ),
+                ),
                 (
                     "policy_digest",
                     text(encode_hex(&landed.receipt.policy_digest)),
@@ -667,35 +489,30 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             writeln!(out, "{rendered}").map_err(|e| format!("write error: {e}"))?;
             Ok(if committed { 0 } else { 3 })
         }
-        (Err(AutonomousLandingNodeError::PolicyRefused(refusal)), Ok(())) => {
-            let doc = object([
-                ("schema", text("frankengit.queue_autonomous_landing.v1")),
-                ("status", text("refused")),
-                ("refusal", text(refusal.to_string())),
-                ("repository_incarnation", text(live_incarnation.to_string())),
-                ("object_format", text(format.as_str())),
-            ]);
-            let rendered = doc
-                .encode(32 * 1024)
-                .map_err(|err| format!("failed to encode refusal JSON: {err}"))?;
-            writeln!(out, "{rendered}").map_err(|e| format!("write error: {e}"))?;
-            Ok(3)
-        }
-        (Err(AutonomousLandingNodeError::Cancelled), Ok(())) => {
-            let doc = object([
-                ("schema", text("frankengit.queue_autonomous_landing.v1")),
-                ("status", text("cancelled")),
-                (
-                    "refusal",
-                    text("autonomous queue landing cancelled cleanly"),
-                ),
-            ]);
-            let rendered = doc
-                .encode(16 * 1024)
-                .map_err(|err| format!("failed to encode cancel JSON: {err}"))?;
-            writeln!(out, "{rendered}").map_err(|e| format!("write error: {e}"))?;
-            Ok(3)
-        }
+        (Err(AutonomousLandingNodeError::PolicyRefused(refusal)), Ok(())) => emit_refusal(
+            out,
+            "policy_refused",
+            &refusal.to_string(),
+            Some(verifier_key_id),
+            Some(live_incarnation),
+            format,
+        ),
+        (Err(AutonomousLandingNodeError::VerifierRefused(refusal)), Ok(())) => emit_refusal(
+            out,
+            "verifier_refused",
+            &refusal.to_string(),
+            Some(verifier_key_id),
+            Some(live_incarnation),
+            format,
+        ),
+        (Err(AutonomousLandingNodeError::Cancelled), Ok(())) => emit_refusal(
+            out,
+            "cancelled",
+            "autonomous queue landing cancelled cleanly",
+            Some(verifier_key_id),
+            Some(live_incarnation),
+            format,
+        ),
         (Err(other), Ok(())) => Err(other.to_string()),
         (Ok(_), Err(clean)) => Err(format!("node shutdown failed: {clean}")),
         (Err(err), Err(clean)) => Err(format!("{err}; node shutdown failed: {clean}")),

@@ -206,10 +206,11 @@ pub use ecc::{
     VerifierAttestation, classify_independence,
 };
 pub use ecc_attestation::{
-    MAX_ATTESTATION_CHECK_RECEIPTS, MAX_VERIFIER_ATTESTATION_BYTES, VERIFIER_ATTESTATION_DOMAIN,
-    VERIFIER_ATTESTATION_SCHEMA_VERSION, VerifierAttestationEnvelope,
-    VerifierAttestationExpectation, VerifierAttestationPayload, VerifierAttestationRefusal,
-    derive_verifier_key_id,
+    EnrolledVerifierTrustRecord, MAX_ATTESTATION_CHECK_RECEIPTS, MAX_VERIFIER_ATTESTATION_BYTES,
+    VERIFIER_ATTESTATION_DOMAIN, VERIFIER_ATTESTATION_DOMAIN_V2,
+    VERIFIER_ATTESTATION_SCHEMA_VERSION, VERIFIER_ATTESTATION_SCHEMA_VERSION_V1,
+    VerifierAttestationEnvelope, VerifierAttestationExpectation, VerifierAttestationPayload,
+    VerifierAttestationRefusal, derive_verifier_key_id,
 };
 pub use effect_authorization::{
     AuthorizedOutboxReservationRefused, CapabilityEffectAuthorization,

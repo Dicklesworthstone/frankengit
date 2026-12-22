@@ -52,6 +52,8 @@ pub enum ForgeOperation {
     PrincipalLifecycleChange,
     EvidenceExchangePolicyChange,
     ForeignEvidenceImport,
+    VerifierKeyChange,
+    AutonomousMergePolicyChange,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -132,6 +134,8 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::PrincipalLifecycleChange
         | ForgeOperation::EvidenceExchangePolicyChange
         | ForgeOperation::ForeignEvidenceImport
+        | ForgeOperation::VerifierKeyChange
+        | ForgeOperation::AutonomousMergePolicyChange
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -189,6 +193,8 @@ mod tests {
             ForgeOperation::PrincipalLifecycleChange,
             ForgeOperation::EvidenceExchangePolicyChange,
             ForgeOperation::ForeignEvidenceImport,
+            ForgeOperation::VerifierKeyChange,
+            ForgeOperation::AutonomousMergePolicyChange,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,

@@ -32,11 +32,20 @@ use fgit_types::GitHashAlgorithm;
 
 use crate::ecc::{IndependenceDimension, PartyFacts, VerifierAttestation};
 
-/// DSSE v1 domain-separation payload type for external ECC verifier attestations.
+/// Legacy v1 DSSE domain-separation payload type (kept readable for forensic
+/// inspection, ALWAYS treated as unverified by admission gates).
 pub const VERIFIER_ATTESTATION_DOMAIN: &str = "frankengit/verifier-attestation/v1";
 
-/// Schema version for [`VerifierAttestationEnvelope`].
-pub const VERIFIER_ATTESTATION_SCHEMA_VERSION: u16 = 1;
+/// Current v2 DSSE v1 domain-separation payload type for external ECC verifier
+/// attestations verified against canonical repository verifier-key enrollment.
+pub const VERIFIER_ATTESTATION_DOMAIN_V2: &str = "frankengit/verifier-attestation/v2";
+
+/// Legacy schema version for attestations written before canonical trust-root
+/// enforcement (readable, always counts as unverified).
+pub const VERIFIER_ATTESTATION_SCHEMA_VERSION_V1: u16 = 1;
+
+/// Current schema version for [`VerifierAttestationEnvelope`].
+pub const VERIFIER_ATTESTATION_SCHEMA_VERSION: u16 = 2;
 
 /// Hard pre-allocation byte ceiling for serialized verifier attestation JSON.
 pub const MAX_VERIFIER_ATTESTATION_BYTES: usize = 64 * 1024;
@@ -45,7 +54,8 @@ pub const MAX_VERIFIER_ATTESTATION_BYTES: usize = 64 * 1024;
 pub const MAX_ATTESTATION_CHECK_RECEIPTS: usize = 64;
 
 const VERIFIER_KEY_ID_DOMAIN: &[u8] = b"frankengit/verifier-key-id/v1\0";
-const CANONICAL_PAYLOAD_MAGIC: &[u8] = b"FGIT-ECC-VERIFIER-ATTESTATION-V1\0";
+const CANONICAL_PAYLOAD_MAGIC_V1: &[u8] = b"FGIT-ECC-VERIFIER-ATTESTATION-V1\0";
+const CANONICAL_PAYLOAD_MAGIC_V2: &[u8] = b"FGIT-ECC-VERIFIER-ATTESTATION-V2\0";
 
 const JSON_LIMITS: json::Limits = json::Limits {
     input: MAX_VERIFIER_ATTESTATION_BYTES,
@@ -89,14 +99,26 @@ pub struct VerifierAttestationPayload {
 }
 
 impl VerifierAttestationPayload {
-    /// Produces the deterministic binary preimage signed under
-    /// [`VERIFIER_ATTESTATION_DOMAIN`].
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, VerifierAttestationRefusal> {
-        if self.schema_version != VERIFIER_ATTESTATION_SCHEMA_VERSION {
-            return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion {
-                observed: self.schema_version,
-            });
+    /// DSSE domain tag corresponding to this payload's schema version.
+    #[must_use]
+    pub const fn domain_str(&self) -> Option<&'static str> {
+        match self.schema_version {
+            VERIFIER_ATTESTATION_SCHEMA_VERSION_V1 => Some(VERIFIER_ATTESTATION_DOMAIN),
+            VERIFIER_ATTESTATION_SCHEMA_VERSION => Some(VERIFIER_ATTESTATION_DOMAIN_V2),
+            _ => None,
         }
+    }
+
+    /// Produces the deterministic binary preimage signed under this payload's
+    /// schema-versioned DSSE domain.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, VerifierAttestationRefusal> {
+        let magic = match self.schema_version {
+            VERIFIER_ATTESTATION_SCHEMA_VERSION_V1 => CANONICAL_PAYLOAD_MAGIC_V1,
+            VERIFIER_ATTESTATION_SCHEMA_VERSION => CANONICAL_PAYLOAD_MAGIC_V2,
+            observed => {
+                return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion { observed });
+            }
+        };
         if self.expires_at_epoch <= self.issued_at_epoch {
             return Err(VerifierAttestationRefusal::InvalidExpiryWindow {
                 issued_at_epoch: self.issued_at_epoch,
@@ -117,10 +139,9 @@ impl VerifierAttestationPayload {
         sorted_receipts.sort_unstable();
         sorted_receipts.dedup();
 
-        let mut out = Vec::with_capacity(
-            CANONICAL_PAYLOAD_MAGIC.len() + 256 + sorted_receipts.len().saturating_mul(32),
-        );
-        out.extend_from_slice(CANONICAL_PAYLOAD_MAGIC);
+        let mut out =
+            Vec::with_capacity(magic.len() + 256 + sorted_receipts.len().saturating_mul(32));
+        out.extend_from_slice(magic);
         out.extend_from_slice(&self.schema_version.to_be_bytes());
         out.extend_from_slice(&self.tenant_id);
         out.extend_from_slice(&self.repository_id);
@@ -167,6 +188,19 @@ pub struct VerifierAttestationEnvelope {
     pub signature: [u8; SIGNATURE_BYTES],
 }
 
+/// Canonical repository-enrolled verifier key and its administrator-established
+/// independence facts (`frankengit-agent-verifier-trust-root-iwv2p`).
+///
+/// Any `None` dimension in `established_facts` is `"not_established"` and
+/// counts as NOT independent — caller-supplied attestation flags never override
+/// or widen this record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrolledVerifierTrustRecord {
+    pub verifier_key_id: u128,
+    pub public_key: [u8; 32],
+    pub established_facts: PartyFacts,
+}
+
 /// Canonical context that an external verifier attestation MUST match during
 /// `OneNode` admission verification.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,8 +212,13 @@ pub struct VerifierAttestationExpectation {
     pub base_head_id: [u8; 32],
     pub proposed_closure_root: [u8; 32],
     pub required_check_receipt_digests: Vec<[u8; 32]>,
+    /// Required producer Ed25519 verifying key (`None` or all-zero fails closed).
     pub producer_pubkey: Option<[u8; 32]>,
+    /// Required sponsor Ed25519 verifying key (`None` or all-zero fails closed).
     pub sponsor_pubkey: Option<[u8; 32]>,
+    /// Active, in-scope canonical verifier keys enrolled in repository state.
+    /// Empty means NO key is trusted (fail-closed).
+    pub enrolled_verifiers: Vec<EnrolledVerifierTrustRecord>,
     pub revoked_verifier_keys: BTreeSet<u128>,
     pub revoked_verifier_pubkeys: BTreeSet<[u8; 32]>,
     pub current_epoch: u64,
@@ -197,6 +236,11 @@ pub enum VerifierAttestationRefusal {
     UnsupportedSchemaVersion {
         observed: u16,
     },
+    /// Pre-trust-root schema v1 attestation stays readable for audit but NEVER
+    /// satisfies verification gates.
+    LegacyAttestationUnverified {
+        schema_version: u16,
+    },
     InvalidExpiryWindow {
         issued_at_epoch: u64,
         expires_at_epoch: u64,
@@ -208,6 +252,15 @@ pub enum VerifierAttestationRefusal {
     VerifierPubkeyMismatch,
     VerifierKeyIdMismatch,
     SignatureInvalid(String),
+    MissingProducerPubkey,
+    MissingSponsorPubkey,
+    VerifierKeyNotEnrolled {
+        verifier_key_id: u128,
+    },
+    VerifierKeyOutOfScope {
+        verifier_key_id: u128,
+        reason: String,
+    },
     CrossTenantReplay,
     CrossRepositoryReplay,
     CrossHashDomainReplay {
@@ -248,6 +301,10 @@ impl fmt::Display for VerifierAttestationRefusal {
                 formatter,
                 "unsupported verifier attestation schema version {observed}"
             ),
+            Self::LegacyAttestationUnverified { schema_version } => write!(
+                formatter,
+                "legacy verifier attestation schema v{schema_version} is readable for audit only and counts as unverified"
+            ),
             Self::InvalidExpiryWindow {
                 issued_at_epoch,
                 expires_at_epoch,
@@ -271,6 +328,23 @@ impl fmt::Display for VerifierAttestationRefusal {
                     "verifier Ed25519 signature verification failed: {detail}"
                 )
             }
+            Self::MissingProducerPubkey => formatter.write_str(
+                "producer_pubkey is required for verifier attestation verification (non-collusion cannot be checked without it)",
+            ),
+            Self::MissingSponsorPubkey => formatter.write_str(
+                "sponsor_pubkey is required for verifier attestation verification (non-collusion cannot be checked without it)",
+            ),
+            Self::VerifierKeyNotEnrolled { verifier_key_id } => write!(
+                formatter,
+                "verifier key {verifier_key_id:032x} is not enrolled in canonical repository state"
+            ),
+            Self::VerifierKeyOutOfScope {
+                verifier_key_id,
+                reason,
+            } => write!(
+                formatter,
+                "enrolled verifier key {verifier_key_id:032x} is out of scope: {reason}"
+            ),
             Self::CrossTenantReplay => {
                 formatter.write_str("verifier attestation tenant_id does not match target tenant")
             }
@@ -325,7 +399,15 @@ impl fmt::Display for VerifierAttestationRefusal {
 impl std::error::Error for VerifierAttestationRefusal {}
 
 impl VerifierAttestationEnvelope {
-    /// Signs `payload` under [`VERIFIER_ATTESTATION_DOMAIN`] using `signing_key`.
+    /// True when this attestation uses a legacy schema version written prior
+    /// to canonical trust-root enforcement. Legacy envelopes stay readable for
+    /// inspection and audit, and ALWAYS count as unverified.
+    #[must_use]
+    pub const fn is_legacy_unverified(&self) -> bool {
+        self.payload.schema_version < VERIFIER_ATTESTATION_SCHEMA_VERSION
+    }
+
+    /// Signs `payload` under its schema-versioned DSSE domain using `signing_key`.
     pub fn sign(
         mut payload: VerifierAttestationPayload,
         signing_key: &DsseEd25519SigningKey,
@@ -337,21 +419,28 @@ impl VerifierAttestationEnvelope {
         payload.verifier_key_id = derive_verifier_key_id(&derived_pub);
         payload.check_receipt_digests.sort_unstable();
         payload.check_receipt_digests.dedup();
+        let domain =
+            payload
+                .domain_str()
+                .ok_or(VerifierAttestationRefusal::UnsupportedSchemaVersion {
+                    observed: payload.schema_version,
+                })?;
         let canonical = payload.canonical_bytes()?;
         let signature = signing_key
-            .sign(VERIFIER_ATTESTATION_DOMAIN, &canonical)
+            .sign(domain, &canonical)
             .map_err(|err| VerifierAttestationRefusal::SignatureInvalid(err.to_string()))?;
         Ok(Self { payload, signature })
     }
 
-    /// Verifies the Ed25519 signature, domain separation, key non-collusion,
-    /// expiry, revocation, and exact target/closure/check bindings, returning
-    /// the verified [`VerifierAttestation`] for 7-dimension independence
-    /// classification.
-    pub fn verify(
-        &self,
-        expected: &VerifierAttestationExpectation,
-    ) -> Result<VerifierAttestation, VerifierAttestationRefusal> {
+    /// Verifies the cryptographic signature of a legacy v1 attestation strictly
+    /// for offline inspection/forensics. Never returns a trusted
+    /// [`VerifierAttestation`] and never grants admission credit.
+    pub fn verify_legacy_v1_signature_for_audit(&self) -> Result<(), VerifierAttestationRefusal> {
+        if self.payload.schema_version != VERIFIER_ATTESTATION_SCHEMA_VERSION_V1 {
+            return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion {
+                observed: self.payload.schema_version,
+            });
+        }
         let canonical = self.payload.canonical_bytes()?;
         let vk = VerifyingKey::from_bytes(self.payload.verifier_pubkey);
         verify_dsse_ed25519(
@@ -360,12 +449,50 @@ impl VerifierAttestationEnvelope {
             &canonical,
             &self.signature,
         )
+        .map_err(|err| VerifierAttestationRefusal::SignatureInvalid(err.to_string()))
+    }
+
+    /// Verifies the Ed25519 signature, domain separation, canonical key
+    /// enrollment, required producer/sponsor non-collusion, expiry, revocation,
+    /// and exact target/closure/check bindings, returning a verified
+    /// [`VerifierAttestation`] whose 7-dimension independence facts come
+    /// EXCLUSIVELY from the canonical enrollment record (`established_facts`),
+    /// never from caller-supplied attestation flags.
+    pub fn verify(
+        &self,
+        expected: &VerifierAttestationExpectation,
+    ) -> Result<VerifierAttestation, VerifierAttestationRefusal> {
+        if self.payload.schema_version == VERIFIER_ATTESTATION_SCHEMA_VERSION_V1 {
+            return Err(VerifierAttestationRefusal::LegacyAttestationUnverified {
+                schema_version: VERIFIER_ATTESTATION_SCHEMA_VERSION_V1,
+            });
+        }
+        if self.payload.schema_version != VERIFIER_ATTESTATION_SCHEMA_VERSION {
+            return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion {
+                observed: self.payload.schema_version,
+            });
+        }
+        let canonical = self.payload.canonical_bytes()?;
+        let vk = VerifyingKey::from_bytes(self.payload.verifier_pubkey);
+        verify_dsse_ed25519(
+            &vk,
+            VERIFIER_ATTESTATION_DOMAIN_V2,
+            &canonical,
+            &self.signature,
+        )
         .map_err(|err| VerifierAttestationRefusal::SignatureInvalid(err.to_string()))?;
 
-        if expected.producer_pubkey == Some(self.payload.verifier_pubkey) {
+        let Some(producer_pk) = expected.producer_pubkey.filter(|k| *k != [0_u8; 32]) else {
+            return Err(VerifierAttestationRefusal::MissingProducerPubkey);
+        };
+        let Some(sponsor_pk) = expected.sponsor_pubkey.filter(|k| *k != [0_u8; 32]) else {
+            return Err(VerifierAttestationRefusal::MissingSponsorPubkey);
+        };
+
+        if producer_pk == self.payload.verifier_pubkey {
             return Err(VerifierAttestationRefusal::SelfSignedByProducer);
         }
-        if expected.sponsor_pubkey == Some(self.payload.verifier_pubkey) {
+        if sponsor_pk == self.payload.verifier_pubkey {
             return Err(VerifierAttestationRefusal::SignedBySponsor);
         }
         if expected
@@ -379,6 +506,16 @@ impl VerifierAttestationEnvelope {
                 verifier_key_id: self.payload.verifier_key_id,
             });
         }
+        let enrolled = expected
+            .enrolled_verifiers
+            .iter()
+            .find(|rec| {
+                rec.public_key == self.payload.verifier_pubkey
+                    && rec.verifier_key_id == self.payload.verifier_key_id
+            })
+            .ok_or(VerifierAttestationRefusal::VerifierKeyNotEnrolled {
+                verifier_key_id: self.payload.verifier_key_id,
+            })?;
         if self.payload.tenant_id != expected.tenant_id {
             return Err(VerifierAttestationRefusal::CrossTenantReplay);
         }
@@ -421,9 +558,12 @@ impl VerifierAttestationEnvelope {
             return Err(VerifierAttestationRefusal::VerdictNotUpheld);
         }
 
+        // Independence facts come EXCLUSIVELY from canonical enrollment; any
+        // caller-supplied verifier_party_facts inside the envelope are ignored
+        // so callers cannot fabricate independence.
         Ok(VerifierAttestation {
             verifier: self.payload.verifier_key_id,
-            facts: self.payload.verifier_party_facts,
+            facts: enrolled.established_facts,
             upheld: true,
         })
     }
@@ -455,8 +595,13 @@ impl VerifierAttestationEnvelope {
             ("sponsor", opt_u128_value(facts.sponsor)),
             ("human", opt_u128_value(facts.human)),
         ]);
+        let domain = self.payload.domain_str().ok_or(
+            VerifierAttestationRefusal::UnsupportedSchemaVersion {
+                observed: self.payload.schema_version,
+            },
+        )?;
         let doc = object([
-            ("domain", text(VERIFIER_ATTESTATION_DOMAIN)),
+            ("domain", text(domain)),
             (
                 "schema_version",
                 number(u64::from(self.payload.schema_version)),
@@ -514,19 +659,23 @@ impl VerifierAttestationEnvelope {
             )
         })?;
         let domain = req_str(root, "domain")?;
-        if domain != VERIFIER_ATTESTATION_DOMAIN {
-            return Err(VerifierAttestationRefusal::MalformedJson(format!(
-                "unexpected domain {domain:?}; expected {VERIFIER_ATTESTATION_DOMAIN:?}"
-            )));
-        }
         let schema_u64 = req_u64(root, "schema_version")?;
         let schema_version = u16::try_from(schema_u64).map_err(|_| {
             VerifierAttestationRefusal::UnsupportedSchemaVersion { observed: u16::MAX }
         })?;
-        if schema_version != VERIFIER_ATTESTATION_SCHEMA_VERSION {
-            return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion {
-                observed: schema_version,
-            });
+        match (domain, schema_version) {
+            (VERIFIER_ATTESTATION_DOMAIN, VERIFIER_ATTESTATION_SCHEMA_VERSION_V1)
+            | (VERIFIER_ATTESTATION_DOMAIN_V2, VERIFIER_ATTESTATION_SCHEMA_VERSION) => {}
+            (_, VERIFIER_ATTESTATION_SCHEMA_VERSION_V1 | VERIFIER_ATTESTATION_SCHEMA_VERSION) => {
+                return Err(VerifierAttestationRefusal::MalformedJson(format!(
+                    "domain {domain:?} does not match schema_version {schema_version}"
+                )));
+            }
+            _ => {
+                return Err(VerifierAttestationRefusal::UnsupportedSchemaVersion {
+                    observed: schema_version,
+                });
+            }
         }
         let tenant_id = parse_hex_16(req_str(root, "tenant_id")?, "tenant_id")?;
         let repository_id = parse_hex_16(req_str(root, "repository_id")?, "repository_id")?;
@@ -772,6 +921,11 @@ mod tests {
             required_check_receipt_digests: vec![[0x77; 32]],
             producer_pubkey: Some(*producer_key.verifying_key().as_bytes()),
             sponsor_pubkey: Some(*sponsor_key.verifying_key().as_bytes()),
+            enrolled_verifiers: vec![EnrolledVerifierTrustRecord {
+                verifier_key_id: derive_verifier_key_id(&verif_pub),
+                public_key: verif_pub,
+                established_facts: party(2_000),
+            }],
             revoked_verifier_keys: BTreeSet::new(),
             revoked_verifier_pubkeys: BTreeSet::new(),
             current_epoch: 50,
@@ -969,13 +1123,61 @@ mod tests {
         );
 
         // 15. Verdict upheld=false refused.
-        let mut not_upheld = payload;
+        let mut not_upheld = payload.clone();
         not_upheld.upheld = false;
         let not_upheld_env =
             VerifierAttestationEnvelope::sign(not_upheld, &verif_key).expect("sign");
         assert_eq!(
             not_upheld_env.verify(&expectation),
             Err(VerifierAttestationRefusal::VerdictNotUpheld)
+        );
+
+        // 16. Unenrolled verifier key refused.
+        let mut exp_unenrolled = expectation.clone();
+        exp_unenrolled.enrolled_verifiers.clear();
+        assert_eq!(
+            valid_env.verify(&exp_unenrolled),
+            Err(VerifierAttestationRefusal::VerifierKeyNotEnrolled {
+                verifier_key_id: valid_env.payload.verifier_key_id,
+            })
+        );
+
+        // 17. Missing producer or sponsor pubkey fails closed.
+        let mut exp_no_prod = expectation.clone();
+        exp_no_prod.producer_pubkey = None;
+        assert_eq!(
+            valid_env.verify(&exp_no_prod),
+            Err(VerifierAttestationRefusal::MissingProducerPubkey)
+        );
+        let mut exp_no_sponsor = expectation.clone();
+        exp_no_sponsor.sponsor_pubkey = None;
+        assert_eq!(
+            valid_env.verify(&exp_no_sponsor),
+            Err(VerifierAttestationRefusal::MissingSponsorPubkey)
+        );
+
+        // 18. Caller-supplied verifier_party_facts NEVER widen enrolled facts.
+        let mut exp_unestablished = expectation.clone();
+        exp_unestablished.enrolled_verifiers[0].established_facts = PartyFacts::all_unreported();
+        let verified_unestablished = valid_env
+            .verify(&exp_unestablished)
+            .expect("signature + enrollment valid");
+        let class = classify_independence(&party(1_000), &verified_unestablished);
+        assert_eq!(class.unreported, IndependenceDimension::ALL);
+        assert!(!class.is_fully_independent());
+
+        // 19. Legacy v1 attestation stays readable and inspectable, ALWAYS counts as unverified.
+        let mut v1_payload = payload;
+        v1_payload.schema_version = VERIFIER_ATTESTATION_SCHEMA_VERSION_V1;
+        let v1_env = VerifierAttestationEnvelope::sign(v1_payload, &verif_key).expect("sign v1");
+        let v1_json = v1_env.to_json().expect("v1 json");
+        let v1_decoded = VerifierAttestationEnvelope::from_json_bounded(v1_json.as_bytes())
+            .expect("v1 readable");
+        assert!(v1_decoded.is_legacy_unverified());
+        assert!(v1_decoded.verify_legacy_v1_signature_for_audit().is_ok());
+        assert_eq!(
+            v1_decoded.verify(&expectation),
+            Err(VerifierAttestationRefusal::LegacyAttestationUnverified { schema_version: 1 })
         );
     }
 }

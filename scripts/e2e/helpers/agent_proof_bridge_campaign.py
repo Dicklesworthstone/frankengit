@@ -923,6 +923,57 @@ def main() -> int:
         verif_pub = derive_pub(verif_key, "verif")
         assert len({prod_pub, spon_pub, verif_pub}) == 3
 
+        # Enroll verifier key canonically via `fg agent verifier enroll` with
+        # established 7-dimension independence facts, then refresh `head0` so
+        # subsequent refusal invariants assert zero head advancement.
+        run_fg(
+            fg_bin,
+            [
+                "agent",
+                "verifier",
+                "enroll",
+                str(node_dir),
+                TENANT,
+                repo_id,
+                "--trusted-local",
+                "--principal",
+                OWNER,
+                "--expected-incarnation",
+                incarnation,
+                "--idempotency-key",
+                f"k8eq-enroll-verif-{fmt}",
+                "--number",
+                "1",
+                "--verifier-principal",
+                "55" * 16,
+                "--public-key",
+                verif_pub,
+                "--label",
+                f"k8eq-verifier-{fmt}",
+                "--scope",
+                "all",
+                "--ref-scope",
+                "all",
+                "--workspace-id",
+                "7101",
+                "--credentials-id",
+                "7102",
+                "--harness-id",
+                "7103",
+                "--context-id",
+                "7104",
+                "--oracle-id",
+                "7105",
+                "--sponsor-id",
+                "7106",
+                "--human-id",
+                "7107",
+                "--object-format",
+                fmt,
+            ],
+        )
+        head0 = doctor_head_state(fg_bin, node_dir, TENANT, repo_id)
+
         patch_path = area / "change.patch"
         patch_path.write_text(
             'diff --git a/src/lib.rs b/src/lib.rs\n'
@@ -1005,10 +1056,6 @@ def main() -> int:
                     str(manifest_path),
                     "--verifier-facts-seed",
                     "7000",
-                    "--issued-at-epoch",
-                    "1",
-                    "--expires-at-epoch",
-                    "10000",
                     "--output",
                     str(valid_att),
                 ],
@@ -1242,10 +1289,6 @@ def main() -> int:
                 manifest_obj["check_report_sha256"],
                 "--verifier-facts-seed",
                 "7000",
-                "--issued-at-epoch",
-                "1",
-                "--expires-at-epoch",
-                "10000",
             ],
         )
         r8 = run_fg(
@@ -1587,8 +1630,6 @@ def main() -> int:
                 "--verifier-key-file", str(verif_key),
                 "--candidate-manifest", str(manifest2),
                 "--verifier-facts-seed", "7000",
-                "--issued-at-epoch", "1",
-                "--expires-at-epoch", "10000",
                 "--output", str(revoked_att),
             ],
         )

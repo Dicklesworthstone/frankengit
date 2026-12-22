@@ -31,6 +31,7 @@ mod linux_mcp_orchestrator {
     use std::time::Duration;
 
     use fgit_authority::IdempotencyKey;
+    use fgit_crypto::DsseEd25519SigningKey;
     use fgit_forge::initial_commit::InitialCommitPlan;
     use fgit_forge::patch::PatchLimits;
     use fgit_forge::preparation::MergeMetadata;
@@ -49,8 +50,35 @@ mod linux_mcp_orchestrator {
     const ISSUER_KEY_HEX: &str = "727471612d6d63702d6973737565722d7365637265742d6b65792d76312d3031";
     const VERIFIER_SEED_HEX: &str =
         "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
+    const VERIFIER_PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0x95; 16]);
+    const PRODUCER_SEED: [u8; 32] = [0x17; 32];
+    const SPONSOR_SEED: [u8; 32] = [0x27; 32];
     const APPROVAL_ROOT_HEX: &str =
         "4242424242424242424242424242424242424242424242424242424242424242";
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn pubkey_hex_from_seed(seed: [u8; 32]) -> String {
+        let sk = DsseEd25519SigningKey::from_seed(seed);
+        hex_lower(sk.verifying_key().as_bytes())
+    }
+
+    fn pubkey_hex_from_hex_seed(seed_hex: &str) -> String {
+        let mut seed = [0_u8; 32];
+        for (idx, chunk) in seed_hex.as_bytes().chunks_exact(2).enumerate() {
+            let hi = (chunk[0] as char).to_digit(16).expect("hex hi") as u8;
+            let lo = (chunk[1] as char).to_digit(16).expect("hex lo") as u8;
+            seed[idx] = (hi << 4) | lo;
+        }
+        pubkey_hex_from_seed(seed)
+    }
 
     struct TempDir {
         path: PathBuf,
@@ -364,6 +392,14 @@ mod linux_mcp_orchestrator {
             ("capability_id", number(capability_id)),
             ("approval_root", text(APPROVAL_ROOT_HEX)),
             ("issuer_key_hex", text(ISSUER_KEY_HEX)),
+            (
+                "producer_pubkey_hex",
+                text(pubkey_hex_from_seed(PRODUCER_SEED)),
+            ),
+            (
+                "sponsor_pubkey_hex",
+                text(pubkey_hex_from_seed(SPONSOR_SEED)),
+            ),
             ("journal_dir", text(journal_dir.to_string_lossy())),
             ("stage_candidate_only", Value::Bool(stage_only)),
         ];
@@ -511,6 +547,61 @@ mod linux_mcp_orchestrator {
             "revoke-capability failed: stdout={} stderr={}",
             String::from_utf8_lossy(&revoke_out.stdout),
             String::from_utf8_lossy(&revoke_out.stderr),
+        );
+
+        // 3b. Canonically enroll the verifier key (`VERIFIER_SEED_HEX`) before staging.
+        let verifier_pubkey_hex = pubkey_hex_from_hex_seed(VERIFIER_SEED_HEX);
+        let enroll_out = Command::new(env!("CARGO_BIN_EXE_fg"))
+            .args([
+                "agent",
+                "verifier",
+                "enroll",
+                storage.to_str().unwrap(),
+                &TENANT.to_string(),
+                &REPO.to_string(),
+                "--trusted-local",
+                "--principal",
+                &OWNER.to_string(),
+                "--expected-incarnation",
+                &inc.to_string(),
+                "--idempotency-key",
+                &format!("rtqa-mcp-enroll-verifier-{}", format.as_str()),
+                "--number",
+                "1",
+                "--verifier-principal",
+                &VERIFIER_PRINCIPAL.to_string(),
+                "--public-key",
+                &verifier_pubkey_hex,
+                "--label",
+                "rtqa-mcp-verifier",
+                "--scope",
+                "all",
+                "--ref-scope",
+                "all",
+                "--workspace-id",
+                "8201",
+                "--credentials-id",
+                "8202",
+                "--harness-id",
+                "8203",
+                "--context-id",
+                "8204",
+                "--oracle-id",
+                "8205",
+                "--sponsor-id",
+                "8206",
+                "--human-id",
+                "8207",
+                "--object-format",
+                format.as_str(),
+            ])
+            .output()
+            .expect("run fg agent verifier enroll");
+        assert!(
+            enroll_out.status.success(),
+            "verifier enroll failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&enroll_out.stdout),
+            String::from_utf8_lossy(&enroll_out.stderr),
         );
 
         // 4. Stage candidate via MCP + verify missing attestation & prompt injection refusals!

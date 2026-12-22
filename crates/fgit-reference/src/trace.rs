@@ -420,6 +420,14 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(29);
             write_slug(out, "ForgeEntityId", evidence.label())?;
         }
+        ForgeEventKind::VerifierKeyChanged { verifier_key } => {
+            out.write_raw_byte(30);
+            write_slug(out, "ForgeEntityId", verifier_key.label())?;
+        }
+        ForgeEventKind::AutonomousMergePolicyChanged { policy } => {
+            out.write_raw_byte(31);
+            write_slug(out, "ForgeEntityId", policy.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -540,6 +548,12 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         29 => Ok(ForgeEventKind::ForeignEvidenceImported {
             evidence: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        30 => Ok(ForgeEventKind::VerifierKeyChanged {
+            verifier_key: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        31 => Ok(ForgeEventKind::AutonomousMergePolicyChanged {
+            policy: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

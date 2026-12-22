@@ -57,12 +57,12 @@ pub use agent_execution::{
     AGENT_EXECUTION_ENVELOPE_MAGIC, AGENT_EXECUTION_ENVELOPE_VERSION_MAJOR,
     AGENT_EXECUTION_ENVELOPE_VERSION_MINOR, AGENT_EXECUTION_LOG_SCHEMA, AGENT_EXECUTION_PROFILE,
     AgentCheckStrategy, AgentExecutionEnvelope, AgentExecutionLog, AgentExecutionReceipt,
-    AgentExecutionRefusal, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
-    EXECUTION_ENVELOPE_FILENAME, ExecutedCheckEvidence, MAX_EXECUTION_ENVELOPE_BYTES,
-    MAX_UNTRUSTED_INSTRUCTION_BYTES, ModelHarnessProvenance, NodeCapabilityAdmissionExpectation,
-    PreparedAgentExecution, RecoveredAgentExecution, decode_execution_envelope,
-    encode_execution_envelope, migrate_execution_envelope_to_current,
-    validate_untrusted_instruction_text,
+    AgentExecutionRefusal, AgentExecutionRequest, AgentTargetBranch, CheckReceiptProvenance,
+    ContainmentEvidence, EXECUTION_ENVELOPE_FILENAME, ExecutedCheckEvidence,
+    MAX_EXECUTION_ENVELOPE_BYTES, MAX_UNTRUSTED_INSTRUCTION_BYTES, ModelHarnessProvenance,
+    NodeCapabilityAdmissionExpectation, PreparedAgentExecution, RecoveredAgentExecution,
+    current_authority_unix_seconds, decode_execution_envelope, encode_execution_envelope,
+    migrate_execution_envelope_to_current, validate_untrusted_instruction_text,
 };
 pub mod agent_situation;
 pub use agent_situation::{
@@ -94,6 +94,7 @@ pub use degradation_runtime::{
 };
 pub mod evidence_exchange;
 pub mod pipeline_budget;
+pub mod verifier_keys;
 pub use account_records::{
     AccountOperationRefusal, AuthenticatedAccountSession, CreateAccountAgentCredentialRequest,
     CreateAccountTokenRequest, IdentityAuthorityConfig, IssuedAccountAgentCredential,

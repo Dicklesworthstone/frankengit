@@ -560,6 +560,8 @@ const fn named_ref(intent: &Intent) -> Option<&RefName> {
             | ForgeEventKind::PrincipalLifecycleChanged { .. }
             | ForgeEventKind::EvidenceExchangePolicyChanged { .. }
             | ForgeEventKind::ForeignEvidenceImported { .. }
+            | ForgeEventKind::VerifierKeyChanged { .. }
+            | ForgeEventKind::AutonomousMergePolicyChanged { .. }
             | ForgeEventKind::PullRequestCommented { .. }
             | ForgeEventKind::ReviewProtectionChanged { .. } => None,
         },

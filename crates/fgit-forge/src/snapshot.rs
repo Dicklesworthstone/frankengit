@@ -505,6 +505,8 @@ pub fn apply_forge_event_to_prs(
             | ForgeEventPayload::PrincipalLifecycleChangedNative(_)
             | ForgeEventPayload::EvidenceExchangePolicyChangedNative(_)
             | ForgeEventPayload::ForeignEvidenceImportedNative(_)
+            | ForgeEventPayload::VerifierKeyChangedNative(_)
+            | ForgeEventPayload::AutonomousMergePolicyChangedNative(_)
             | ForgeEventPayload::DiscussionChangedNative(_)
             | ForgeEventPayload::NotificationPreferenceChangedNative(_)
             | ForgeEventPayload::PullRequestReviewedNative(_)

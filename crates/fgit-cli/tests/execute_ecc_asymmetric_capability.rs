@@ -407,6 +407,60 @@ mod linux_asymmetric_execute_ecc {
         let patch_path = scratch.path().join("change.patch");
         fs::write(&patch_path, edit_patch_text()).expect("write patch");
 
+        // Enroll verifier key in canonical repository state with established
+        // independence facts so canonical trust-root checks accept it.
+        run_fg_ok_json(&[
+            "agent".into(),
+            "verifier".into(),
+            "enroll".into(),
+            storage.to_str().unwrap().into(),
+            TENANT.to_string(),
+            REPO.to_string(),
+            "--trusted-local".into(),
+            "--principal".into(),
+            OWNER.to_string(),
+            "--expected-incarnation".into(),
+            inc.to_string(),
+            "--idempotency-key".into(),
+            format!("asym-enroll-verifier-{}", format.as_str()),
+            "--number".into(),
+            "1".into(),
+            "--verifier-principal".into(),
+            PrincipalId::from_bytes([0x45; 16]).to_string(),
+            "--public-key".into(),
+            verifier_pubkey_hex.clone(),
+            "--label".into(),
+            "asym-independent-verifier".into(),
+            "--scope".into(),
+            "ecc".into(),
+            "--ref-scope".into(),
+            "refs/heads/agent/*".into(),
+            "--workspace-id".into(),
+            "7001".into(),
+            "--credentials-id".into(),
+            "7002".into(),
+            "--harness-id".into(),
+            "7003".into(),
+            "--context-id".into(),
+            "7004".into(),
+            "--oracle-id".into(),
+            "7005".into(),
+            "--sponsor-id".into(),
+            "7006".into(),
+            "--human-id".into(),
+            "7007".into(),
+            "--object-format".into(),
+            format.as_str().into(),
+        ]);
+
+        let now_unix = fgit_node::current_authority_unix_seconds();
+        let not_before_str = now_unix.saturating_sub(60).to_string();
+        let exp_10k_str = now_unix.saturating_add(10_000).to_string();
+        let exp_5k_str = now_unix.saturating_add(5_000).to_string();
+        let exp_4500_str = now_unix.saturating_add(4_500).to_string();
+        let exp_4k_str = now_unix.saturating_add(4_000).to_string();
+        let issued_str = now_unix.saturating_sub(10).to_string();
+
         // 1. Mint a staging capability token (scoped to refs/heads/agent/task-1) and seal it.
         let stage_tok = scratch.path().join("stage.tok");
         let stage_eph = scratch.path().join("stage.eph");
@@ -429,9 +483,9 @@ mod linux_asymmetric_execute_ecc {
             "--object-format".into(),
             format.as_str().into(),
             "--not-before-epoch".into(),
-            "1".into(),
+            not_before_str.clone(),
             "--expires-epoch".into(),
-            "10000".into(),
+            exp_10k_str.clone(),
             "--max-bytes".into(),
             "268435456".into(),
             "--ops".into(),
@@ -538,9 +592,9 @@ mod linux_asymmetric_execute_ecc {
             "--object-format".into(),
             format.as_str().into(),
             "--not-before-epoch".into(),
-            "1".into(),
+            not_before_str.clone(),
             "--expires-epoch".into(),
-            "10000".into(),
+            exp_10k_str.clone(),
             "--max-bytes".into(),
             "536870912".into(),
             "--ops".into(),
@@ -564,13 +618,13 @@ mod linux_asymmetric_execute_ecc {
             "--max-bytes".into(),
             "268435456".into(),
             "--expires-epoch".into(),
-            "5000".into(),
+            exp_5k_str.clone(),
             "--require-verifier-pubkey".into(),
             verifier_pubkey_hex.clone(),
             "--expected-ecc".into(),
             staged_ecc_id.clone(),
             "--max-discharge-expires".into(),
-            "4500".into(),
+            exp_4500_str.clone(),
         ]);
         let hop1_cap_id = atten_json["hop_capability_id"]
             .text()
@@ -610,9 +664,9 @@ mod linux_asymmetric_execute_ecc {
             "--object-format".into(),
             format.as_str().into(),
             "--issued-at-epoch".into(),
-            "5".into(),
+            issued_str.clone(),
             "--expires-epoch".into(),
-            "4000".into(),
+            exp_4k_str.clone(),
         ]);
 
         // 5. Producer seals final possession submission for CLI execution.
@@ -861,9 +915,9 @@ mod linux_asymmetric_execute_ecc {
             "--object-format".into(),
             format.as_str().into(),
             "--not-before-epoch".into(),
-            "1".into(),
+            not_before_str,
             "--expires-epoch".into(),
-            "10000".into(),
+            exp_10k_str,
             "--max-bytes".into(),
             "536870912".into(),
             "--ops".into(),
@@ -887,13 +941,13 @@ mod linux_asymmetric_execute_ecc {
             "--max-bytes".into(),
             "268435456".into(),
             "--expires-epoch".into(),
-            "5000".into(),
+            exp_5k_str,
             "--require-verifier-pubkey".into(),
             verifier_pubkey_hex,
             "--expected-ecc".into(),
             mcp_staged_ecc_id.clone(),
             "--max-discharge-expires".into(),
-            "4500".into(),
+            exp_4500_str,
         ]);
         run_fg_ok_json(&[
             "agent".into(),
@@ -913,9 +967,9 @@ mod linux_asymmetric_execute_ecc {
             "--object-format".into(),
             format.as_str().into(),
             "--issued-at-epoch".into(),
-            "5".into(),
+            issued_str,
             "--expires-epoch".into(),
-            "4000".into(),
+            exp_4k_str,
         ]);
         run_fg_ok_json(&[
             "agent".into(),

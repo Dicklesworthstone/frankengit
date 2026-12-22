@@ -127,6 +127,8 @@ pub const fn forge_event_family_tag(kind: &ForgeEventKind) -> &'static str {
         ForgeEventKind::PrincipalLifecycleChanged { .. } => "principal_lifecycle",
         ForgeEventKind::EvidenceExchangePolicyChanged { .. } => "evidence_exchange_policy",
         ForgeEventKind::ForeignEvidenceImported { .. } => "foreign_evidence",
+        ForgeEventKind::VerifierKeyChanged { .. } => "verifier_key",
+        ForgeEventKind::AutonomousMergePolicyChanged { .. } => "autonomous_merge_policy",
     }
 }
 

@@ -21,7 +21,8 @@ use fgit_agent::{
 use fgit_agent::{
     Capability, CapabilityGrantPolicyMode, CapabilityId, EccPolicy, EvidenceClass,
     IndependenceDimension, MAX_VERIFIER_ATTESTATION_BYTES, PartyFacts, PlanApproval,
-    VerifiedCapabilityChain, VerifierAttestationEnvelope, revocation_id_to_capability_id,
+    VerifiedCapabilityChain, VerifierAttestationEnvelope, VerifierAttestationRefusal,
+    revocation_id_to_capability_id,
 };
 #[cfg(target_os = "linux")]
 use fgit_authority::outcome_index_root;
@@ -42,8 +43,9 @@ use fgit_node::NodeCapabilityAdmissionExpectation;
 use fgit_node::agent_execution::{AGENT_EXECUTION_PROFILE, AgentExecutionRefusal};
 #[cfg(target_os = "linux")]
 use fgit_node::agent_execution::{
-    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
-    ExecutedCheckEvidence, ModelHarnessProvenance,
+    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, CheckReceiptProvenance,
+    ContainmentEvidence, ExecutedCheckEvidence, ModelHarnessProvenance,
+    current_authority_unix_seconds,
 };
 use fgit_node::agent_situation::{
     AgentSituationCollectionRequest, AgentSituationDisclosurePolicy, ComponentDisclosureLevel,
@@ -54,7 +56,9 @@ use fgit_schema::json::number;
 use fgit_treefs::TreePath;
 use fgit_types::RefName;
 #[cfg(target_os = "linux")]
-use fgit_types::{Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid};
+use fgit_types::{
+    DecisionOutcome, Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid,
+};
 
 use super::mutations as common;
 use super::{
@@ -463,7 +467,8 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
         (Grade::CpuMicros, budget_cpu),
         (Grade::MemoryBytes, budget_bytes),
     ]);
-    let default_logical_now = LogicalTime::new(10);
+    let authority_now_unix = current_authority_unix_seconds();
+    let default_logical_now = LogicalTime::new(authority_now_unix);
     let allowed_ops = ClassSet::from_classes(&[
         OperationClass::ReadCanonicalObject,
         OperationClass::ReadDerivedGeneration,
@@ -479,26 +484,9 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
     let sponsor_pubkey = string(args, "sponsor_pubkey_hex")?
         .map(parse_hex_32)
         .transpose()?;
-    let prod_seed = {
-        let mut pre = b"frankengit/mcp-producer-facts/v1\0".to_vec();
-        pre.extend_from_slice(&run_id.value().to_be_bytes());
-        if let Some(pk) = producer_pubkey {
-            pre.extend_from_slice(&pk);
-        }
-        let d = sha256_digest(&pre);
-        let mut raw = [0_u8; 16];
-        raw.copy_from_slice(&d[..16]);
-        u128::from_be_bytes(raw) & 0x00ff_ffff_ffff_ffff_ffff_ffff_ffff_ff00
-    };
-    let producer_facts = PartyFacts {
-        workspace: Some(prod_seed),
-        credentials: Some(prod_seed + 1),
-        model_harness: Some(prod_seed + 2),
-        context: Some(prod_seed + 3),
-        oracle: Some(prod_seed + 4),
-        sponsor: Some(prod_seed + 5),
-        human: Some(prod_seed + 6),
-    };
+    // Producer independence facts are derived server-side inside OneNode from
+    // canonical repository incarnation, workspace, and required keys.
+    let producer_facts = PartyFacts::all_unreported();
     let ecc_policy = EccPolicy {
         required_classes: vec![EvidenceClass::Executed],
         required_independence: IndependenceDimension::ALL.to_vec(),
@@ -577,8 +565,13 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
                     idempotency_key_str.as_bytes(),
                 ),
             };
-            let cap_logical_now = opt_u64(args, "capability_current_epoch")?
-                .map_or(default_logical_now, LogicalTime::new);
+            let cap_logical_now = match opt_u64(args, "capability_current_epoch")? {
+                Some(supplied) if supplied < authority_now_unix => {
+                    return Err(ToolError::failed("caller_clock_override_refused"));
+                }
+                Some(supplied) => LogicalTime::new(supplied),
+                None => default_logical_now,
+            };
             let cap_ecc_commitment = match string(args, "capability_ecc_commitment_hex")? {
                 Some(raw) => Some(parse_hex_32(raw)?),
                 None => manifest_receipt.as_ref().map(|r| r.subject_id),
@@ -662,7 +655,7 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
             if issuer_key.is_empty() {
                 return Err(ToolError::invalid("invalid_argument"));
             }
-            let run_expiry = LogicalTime::new(3_610);
+            let run_expiry = LogicalTime::new(authority_now_unix.saturating_add(3_600));
             let cap_id_val = opt_u64(args, "capability_id")?
                 .map(u128::from)
                 .unwrap_or_else(|| u128::from(run_id_num).saturating_add(1));
@@ -776,6 +769,7 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt,
                 expected_report_sha256: expected_sha,
+                requested_workflow_path: Some(workflow_path),
             }
         }
         None => AgentCheckStrategy::TrustedCandidateWorkflow {
@@ -897,6 +891,14 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
         (receipt, None)
     };
 
+    let committed = matches!(
+        receipt.terminal_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    );
+    if !committed {
+        return Err(ToolError::failed("publication_refused"));
+    }
+
     let mut out = common::binding(backend, principal, false);
     out.insert("type".into(), text("agent_execute_ecc"));
     out.insert("published".into(), Value::Bool(true));
@@ -918,6 +920,33 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
     out.insert(
         "obligations_outstanding".into(),
         number(receipt.containment.obligations_outstanding),
+    );
+    out.insert(
+        "check_receipt_provenance".into(),
+        text(receipt.log.check_receipt_provenance),
+    );
+    out.insert(
+        "deciding_verifier_keys".into(),
+        Value::Array(
+            receipt
+                .log
+                .deciding_verifier_keys
+                .iter()
+                .map(text)
+                .collect(),
+        ),
+    );
+    out.insert("deciding_rule".into(), text(&receipt.log.deciding_rule));
+    out.insert(
+        "unestablished_dimensions".into(),
+        Value::Array(
+            receipt
+                .log
+                .unestablished_dimensions
+                .iter()
+                .map(text)
+                .collect(),
+        ),
     );
     out.insert("log_line_json".into(), text(receipt.log.to_json()));
     if let Some(verified) = &final_verified {
@@ -1044,9 +1073,53 @@ fn map_exec_refusal(err: AgentExecutionRefusal) -> ToolError {
         AgentExecutionRefusal::PromptInjectionEscalation(_) => {
             ToolError::failed("prompt_injection_refused")
         }
-        AgentExecutionRefusal::VerifierAttestation(_) => {
-            ToolError::failed("verifier_attestation_required")
+        AgentExecutionRefusal::LeaseExpired { .. } => ToolError::failed("lease_expired"),
+        AgentExecutionRefusal::OperatorAssertedCheckReceiptRefused(_) => {
+            ToolError::failed("operator_asserted_check_receipt_refused")
         }
+        AgentExecutionRefusal::AlteredCandidateManifest(_) => {
+            ToolError::failed("altered_candidate_manifest")
+        }
+        AgentExecutionRefusal::VerifierAttestation(ref inner) => match inner {
+            VerifierAttestationRefusal::VerifierKeyNotEnrolled { .. } => {
+                ToolError::failed("verifier_key_not_enrolled")
+            }
+            VerifierAttestationRefusal::VerifierKeyOutOfScope { .. } => {
+                ToolError::failed("verifier_key_out_of_scope")
+            }
+            VerifierAttestationRefusal::RevokedVerifierKey { .. } => {
+                ToolError::failed("verifier_key_revoked")
+            }
+            VerifierAttestationRefusal::SelfSignedByProducer => {
+                ToolError::failed("self_signed_by_producer")
+            }
+            VerifierAttestationRefusal::SignedBySponsor => ToolError::failed("signed_by_sponsor"),
+            VerifierAttestationRefusal::MissingProducerPubkey => {
+                ToolError::failed("missing_producer_pubkey")
+            }
+            VerifierAttestationRefusal::MissingSponsorPubkey => {
+                ToolError::failed("missing_sponsor_pubkey")
+            }
+            VerifierAttestationRefusal::Expired { .. } => {
+                ToolError::failed("verifier_attestation_expired")
+            }
+            VerifierAttestationRefusal::NotYetValid { .. } => {
+                ToolError::failed("verifier_attestation_not_yet_valid")
+            }
+            VerifierAttestationRefusal::LegacyAttestationUnverified { .. } => {
+                ToolError::failed("legacy_attestation_unverified")
+            }
+            VerifierAttestationRefusal::CrossTenantReplay
+            | VerifierAttestationRefusal::CrossRepositoryReplay
+            | VerifierAttestationRefusal::CrossHashDomainReplay { .. }
+            | VerifierAttestationRefusal::BaseHeadMismatch
+            | VerifierAttestationRefusal::EccIdMismatch
+            | VerifierAttestationRefusal::ClosureRootMismatch
+            | VerifierAttestationRefusal::CheckReceiptMismatch => {
+                ToolError::failed("verifier_attestation_context_mismatch")
+            }
+            _ => ToolError::failed("verifier_attestation_required"),
+        },
         AgentExecutionRefusal::InvalidInput(_) => ToolError::invalid("invalid_argument"),
         _ => ToolError::failed("execution_refused"),
     }
@@ -1195,5 +1268,6 @@ fn parse_check_evidence_from_manifest_json(raw: &str) -> Result<ExecutedCheckEvi
             secrets_revoked: true,
             containment_note,
         },
+        provenance: CheckReceiptProvenance::OperatorAsserted,
     })
 }

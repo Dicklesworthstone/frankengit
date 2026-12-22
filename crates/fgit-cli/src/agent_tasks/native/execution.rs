@@ -38,8 +38,9 @@ use fgit_forge::preparation::MergeMetadata;
 use fgit_node::NodeCapabilityAdmissionExpectation;
 #[cfg(target_os = "linux")]
 use fgit_node::agent_execution::{
-    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
-    ExecutedCheckEvidence, ModelHarnessProvenance,
+    AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, CheckReceiptProvenance,
+    ContainmentEvidence, ExecutedCheckEvidence, ModelHarnessProvenance,
+    current_authority_unix_seconds,
 };
 use fgit_node::agent_execution::{AgentExecutionLog, EXECUTION_ENVELOPE_FILENAME};
 use fgit_node::{NodeRequestContext, OneNode};
@@ -51,7 +52,9 @@ use fgit_schema::json::{Value, number, object, text};
 #[cfg(target_os = "linux")]
 use fgit_treefs::TreePath;
 #[cfg(target_os = "linux")]
-use fgit_types::{Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RefName};
+use fgit_types::{
+    DecisionOutcome, Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RefName,
+};
 
 #[cfg(target_os = "linux")]
 use super::files;
@@ -194,8 +197,30 @@ pub(super) fn execute(
         (Grade::CpuMicros, budget_cpu),
         (Grade::MemoryBytes, budget_bytes),
     ]);
+    let authority_now_unix = current_authority_unix_seconds();
+    let default_logical_now = LogicalTime::new(authority_now_unix);
+    let explicit_expiry_unix = match opt_u64(spec, "lease_expires_at_unix")? {
+        Some(ts) => Some(ts),
+        None => opt_u64(spec, "expires_at_unix")?,
+    };
     let lease_secs = opt_u64(spec, "lease_secs")?.unwrap_or(3_600);
-    let default_logical_now = LogicalTime::new(10);
+    let compute_run_expiry = |now_unix: u64| -> Result<LogicalTime, String> {
+        if let Some(abs_exp) = explicit_expiry_unix {
+            if abs_exp <= now_unix {
+                return Err(format!(
+                    "agent execution lease expired at unix={abs_exp} (authority_now={now_unix})"
+                ));
+            }
+            Ok(LogicalTime::new(abs_exp))
+        } else {
+            if lease_secs == 0 {
+                return Err(format!(
+                    "agent execution lease expired (lease_secs=0, authority_now={now_unix})"
+                ));
+            }
+            Ok(LogicalTime::new(now_unix.saturating_add(lease_secs)))
+        }
+    };
     let allowed_ops = ClassSet::from_classes(&[
         OperationClass::ReadCanonicalObject,
         OperationClass::ReadDerivedGeneration,
@@ -277,9 +302,15 @@ pub(super) fn execute(
                 idempotency_key_str.as_bytes(),
             )
         });
-        let cap_logical_now = cap_opts
-            .current_epoch
-            .map_or(default_logical_now, LogicalTime::new);
+        let cap_logical_now = match cap_opts.current_epoch {
+            Some(supplied) if supplied < authority_now_unix => {
+                return Err(format!(
+                    "--capability-current-epoch {supplied} cannot backdate real authority clock {authority_now_unix}"
+                ));
+            }
+            Some(supplied) => LogicalTime::new(supplied),
+            None => default_logical_now,
+        };
         let cap_ecc_commitment = cap_opts
             .ecc_commitment
             .or_else(|| manifest_receipt.as_ref().map(|r| r.subject_id));
@@ -312,12 +343,19 @@ pub(super) fn execute(
             (Grade::CpuMicros, budget_cpu),
             (Grade::MemoryBytes, exec_budget_bytes),
         ]);
+        let requested_expiry = compute_run_expiry(cap_logical_now.value())?;
         let exec_expiry = LogicalTime::new(
-            cap_logical_now
+            requested_expiry
                 .value()
-                .saturating_add(lease_secs.max(10))
                 .min(verified.effective_scope.expires_at_epoch),
         );
+        if exec_expiry <= cap_logical_now {
+            return Err(format!(
+                "asymmetric capability lease expired at unix={} (authority_now={})",
+                exec_expiry.value(),
+                cap_logical_now.value()
+            ));
+        }
         let exec_cap_id = revocation_id_to_capability_id(verified.root_token_id);
         let mut ephemeral_seal_preimage =
             b"frankengit/execute-ecc-verified-asymmetric/v1\0".to_vec();
@@ -344,7 +382,7 @@ pub(super) fn execute(
         asymmetric_ecc_commitment = cap_ecc_commitment;
         (exec_budget, cap_logical_now, exec_expiry, chain)
     } else {
-        let run_expiry = LogicalTime::new(10_u64.saturating_add(lease_secs.max(10)));
+        let run_expiry = compute_run_expiry(default_logical_now.value())?;
         let issuer_key = parse_hex_vec(req_str(spec, "issuer_key_hex")?, "issuer_key_hex")?;
         let cap_id_val = opt_u64(spec, "capability_id")?
             .map(u128::from)
@@ -362,21 +400,10 @@ pub(super) fn execute(
             .map_err(|err| err.to_string())?;
         (requested_budget, default_logical_now, run_expiry, chain)
     };
-    let prod_seed = match opt_u64(spec, "producer_facts_seed")? {
-        Some(seed) => u128::from(seed),
-        None => {
-            let mut preimage = b"frankengit/producer-facts/v1\0".to_vec();
-            preimage.extend_from_slice(&run_id.value().to_be_bytes());
-            if let Some(pk) = producer_pubkey {
-                preimage.extend_from_slice(&pk);
-            }
-            let d = sha256_digest(&preimage);
-            let mut raw = [0_u8; 16];
-            raw.copy_from_slice(&d[..16]);
-            u128::from_be_bytes(raw) & 0x00ff_ffff_ffff_ffff_ffff_ffff_ffff_ff00
-        }
-    };
-    let producer_facts = party_facts(prod_seed);
+    // Producer independence facts are derived server-side inside OneNode from
+    // canonical repository incarnation, workspace, and required keys; any
+    // caller `producer_facts_seed` in the spec is ignored.
+    let producer_facts = PartyFacts::all_unreported();
     let ecc_policy = EccPolicy {
         required_classes: vec![EvidenceClass::Executed],
         required_independence: IndependenceDimension::ALL.to_vec(),
@@ -502,6 +529,7 @@ pub(super) fn execute(
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt,
                 expected_report_sha256: expected_sha,
+                requested_workflow_path: Some(workflow_path),
             }
         }
         None => AgentCheckStrategy::TrustedCandidateWorkflow {
@@ -611,7 +639,14 @@ pub(super) fn execute(
     if let Some(verified) = &final_verified {
         populate_asymmetric_capability_report(report, verified);
     }
-    report.finish("ecc_executed_and_published", 0);
+    if matches!(
+        receipt.terminal_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ) {
+        report.finish("ecc_executed_and_published", 0);
+    } else {
+        report.finish("ecc_publication_refused", 3);
+    }
     Ok(())
 }
 
@@ -767,6 +802,19 @@ fn populate_execution_report(
         Value::Bool(log.recovered_without_reexecution),
     );
     report.put("settlement_applied", Value::Bool(settlement_applied));
+    report.put(
+        "check_receipt_provenance",
+        text(log.check_receipt_provenance),
+    );
+    report.put(
+        "deciding_verifier_keys",
+        Value::Array(log.deciding_verifier_keys.iter().map(text).collect()),
+    );
+    report.put("deciding_rule", text(&log.deciding_rule));
+    report.put(
+        "unestablished_dimensions",
+        Value::Array(log.unestablished_dimensions.iter().map(text).collect()),
+    );
     report.put("execution_log_json", text(log.to_json()));
 }
 
@@ -806,20 +854,11 @@ fn load_check_evidence_from_manifest(path: &Path) -> Result<ExecutedCheckEvidenc
             secrets_revoked: true,
             containment_note,
         },
+        // Caller-supplied manifests ALWAYS enter as OperatorAsserted; OneNode
+        // only promotes to NodeProduced after matching its own persisted check
+        // execution record byte-for-byte.
+        provenance: CheckReceiptProvenance::OperatorAsserted,
     })
-}
-
-#[cfg(target_os = "linux")]
-const fn party_facts(base: u128) -> PartyFacts {
-    PartyFacts {
-        workspace: Some(base),
-        credentials: Some(base + 1),
-        model_harness: Some(base + 2),
-        context: Some(base + 3),
-        oracle: Some(base + 4),
-        sponsor: Some(base + 5),
-        human: Some(base + 6),
-    }
 }
 
 #[cfg(target_os = "linux")]

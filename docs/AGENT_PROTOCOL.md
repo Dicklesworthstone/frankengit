@@ -624,7 +624,23 @@ profile accepts only `SatisfiedWithEvidence`; partial, blocked, unsatisfied,
 omitted and not-applicable outcomes refuse. Named verifier attestations must be
 present and upheld. Requirements requesting independence must link a fully
 independent verifier, and the ECC policy's required dimensions must be supported
-by upheld attestations. Independence is computed from the existing party facts.
+by upheld attestations. Independence is computed from canonical enrollment and
+server-observed party facts:
+- Verifier public keys MUST be canonically enrolled in repository state
+  (`AggregateId::VerifierKey`, managed via `fg agent verifier enroll|revoke|list`)
+  with explicit operation and ref scopes. Unenrolled, revoked, or out-of-scope
+  verifier keys are refused at BOTH verification and final publication checks.
+- Producer and sponsor public keys are mandatory non-collusion inputs; missing
+  producer or sponsor keys fail closed.
+- Any independence dimension left unset (`None`) in canonical enrollment is
+  recorded as `"not_established"` and counts as NOT independent; caller-supplied
+  CLI flags (`--verifier-facts-seed`, `--producer-facts-seed`, etc.) never
+  establish independence.
+- Caller-written candidate manifests (`--candidate-manifest`) are labelled
+  `operator_asserted` and cannot satisfy required independent or executed checks
+  unless matched byte-for-byte against a node-produced workflow execution record.
+- Expiry is evaluated against the real authority clock (UNIX seconds); pre-change
+  schema v1 attestations remain readable for audit and always count as unverified.
 
 The reconciliation report must name the same complete run and authenticated
 authority receipt, contain no unresolved effects, and precede the preparation

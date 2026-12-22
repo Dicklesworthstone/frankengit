@@ -27,6 +27,7 @@ use storage::root;
 pub mod accounts;
 pub mod agent_credentials;
 pub mod attachments;
+pub mod autonomous_merge_policy;
 mod blocking;
 pub use blocking::{
     SyncNativeMergeProjection, admit_native_merge, admit_sealed_native_merge,
@@ -66,6 +67,7 @@ pub mod repository_ownership;
 pub mod settlement;
 pub(crate) mod storage;
 pub mod teams;
+pub mod verifier_keys;
 pub mod workflow_checks;
 pub use storage::{
     legacy_genesis_root, load_forge_positions, load_forge_positions_for_layout_in,

@@ -35,8 +35,11 @@ TENANT = "91" * 16
 REPO_SHA1 = "92" * 16
 REPO_SHA256 = "93" * 16
 OWNER = "94" * 16
+VERIFIER_PRINCIPAL = "95" * 16
 ISSUER_KEY_HEX = "727471612d6532652d6973737565722d7365637265742d6b65792d76312d3939"
 VERIFIER_SEED_HEX = "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"
+PRODUCER_SEED_HEX = "17" * 32
+SPONSOR_SEED_HEX = "27" * 32
 APPROVAL_ROOT_HEX = "42" * 32
 
 
@@ -231,7 +234,7 @@ def run_format(fg: str, fg_mcp: str, work: Path, fmt: str) -> dict:
     require(sit["read_only"] is True and sit["pinned_commit_oid"] == seed_commit, f"bad situation: {sit}")
     require(is_error(r_sit[2]) and "snapshot_mismatch" in json.dumps(r_sit[2]), f"expected snapshot_mismatch: {r_sit[2]}")
 
-    # 3. Monotonic revocation of capability 7777 before staging
+    # 3. Monotonic revocation of capability 7777 and canonical verifier enrollment before staging
     rev_res = run_cmd([
         fg, "agent", "revoke-capability", str(storage), TENANT, repo_id,
         "--trusted-local", "--principal", OWNER,
@@ -239,6 +242,39 @@ def run_format(fg: str, fg_mcp: str, work: Path, fmt: str) -> dict:
         "--capability-id", "7777",
     ])
     require(rev_res.returncode == 0, f"revoke-capability failed: {rev_res.stderr}\n{rev_res.stdout}")
+
+    def derive_pubkey(seed_hex: str, tag: str) -> str:
+        kfile = fmt_dir / f"{tag}.key"
+        kfile.write_text(seed_hex, encoding="utf-8")
+        os.chmod(kfile, 0o600)
+        probe = fmt_dir / f"probe-{tag}.json"
+        pres = run_cmd([
+            fg, "agent", "verify-ecc",
+            "--verifier-key-file", str(kfile),
+            "--output", str(probe),
+            "--tenant", TENANT, "--repository", repo_id, "--object-format", fmt,
+            "--ecc-id", "aa" * 32, "--base-head-id", "bb" * 32,
+            "--closure-root", "cc" * 32, "--check-receipt", "dd" * 32,
+        ])
+        require(pres.returncode == 0, f"derive pubkey {tag} failed: {pres.stderr}\n{pres.stdout}")
+        return json.loads(pres.stdout)["verifier_pubkey"]
+
+    producer_pubkey_hex = derive_pubkey(PRODUCER_SEED_HEX, "producer")
+    sponsor_pubkey_hex = derive_pubkey(SPONSOR_SEED_HEX, "sponsor")
+    verifier_pubkey_hex = derive_pubkey(VERIFIER_SEED_HEX, "verifier-probe")
+
+    enroll_res = run_cmd([
+        fg, "agent", "verifier", "enroll", str(storage), TENANT, repo_id,
+        "--trusted-local", "--principal", OWNER,
+        "--expected-incarnation", inc, "--idempotency-key", f"rtqa-e2e-enroll-{fmt}",
+        "--number", "1", "--verifier-principal", VERIFIER_PRINCIPAL,
+        "--public-key", verifier_pubkey_hex, "--label", "rtqa-e2e-verifier",
+        "--scope", "all", "--ref-scope", "all",
+        "--workspace-id", "8301", "--credentials-id", "8302", "--harness-id", "8303",
+        "--context-id", "8304", "--oracle-id", "8305", "--sponsor-id", "8306", "--human-id", "8307",
+        "--object-format", fmt,
+    ])
+    require(enroll_res.returncode == 0, f"verifier enroll failed: {enroll_res.stderr}\n{enroll_res.stdout}")
 
     patch_text = (
         "diff --git a/src/lib.rs b/src/lib.rs\n"
@@ -267,6 +303,8 @@ def run_format(fg: str, fg_mcp: str, work: Path, fmt: str) -> dict:
             "capability_id": cap_id,
             "approval_root": APPROVAL_ROOT_HEX,
             "issuer_key_hex": ISSUER_KEY_HEX,
+            "producer_pubkey_hex": producer_pubkey_hex,
+            "sponsor_pubkey_hex": sponsor_pubkey_hex,
             "journal_dir": str(jdir),
             "stage_candidate_only": stage_only,
         }

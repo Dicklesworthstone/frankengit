@@ -98,6 +98,10 @@ forge_counter!(
     "Repository-scoped canonical SSH deploy-key identity."
 );
 forge_counter!(
+    VerifierKeyNumber,
+    "Repository-scoped canonical agent verifier key identity."
+);
+forge_counter!(
     AccountNumber,
     "Canonical account identity bound 1:1 to a PrincipalId."
 );
@@ -221,6 +225,10 @@ pub enum AggregateId {
     EvidenceExchangePolicy,
     /// One immutable verified foreign evidence record imported via `fgit-exchange`.
     ForeignEvidence(crate::event::evidence_exchange::ForeignEvidenceId),
+    /// A repository-controlled, scoped, revocable agent verifier Ed25519 key.
+    VerifierKey(VerifierKeyNumber),
+    /// One repository-scoped canonical autonomous merge policy stream.
+    AutonomousMergePolicy,
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -293,6 +301,10 @@ pub(crate) const AGGREGATE_KIND_PRINCIPAL_LIFECYCLE: u32 = 25;
 pub(crate) const AGGREGATE_KIND_EVIDENCE_EXCHANGE_POLICY: u32 = 26;
 /// Canonical verified foreign-evidence record aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_FOREIGN_EVIDENCE: u32 = 27;
+/// Canonical agent verifier key aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_VERIFIER_KEY: u32 = 28;
+/// Canonical autonomous merge policy aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_AUTONOMOUS_MERGE_POLICY: u32 = 29;
 impl From<AccountNumber> for AggregateId {
     fn from(number: AccountNumber) -> Self {
         Self::Account(number)
@@ -306,6 +318,11 @@ impl From<PrincipalTokenNumber> for AggregateId {
 impl From<DeployKeyNumber> for AggregateId {
     fn from(number: DeployKeyNumber) -> Self {
         Self::DeployKey(number)
+    }
+}
+impl From<VerifierKeyNumber> for AggregateId {
+    fn from(number: VerifierKeyNumber) -> Self {
+        Self::VerifierKey(number)
     }
 }
 impl From<ReleaseNumber> for AggregateId {
@@ -390,6 +407,8 @@ impl fmt::Display for AggregateId {
             }
             Self::EvidenceExchangePolicy => formatter.write_str("evidence-exchange-policy"),
             Self::ForeignEvidence(id) => fmt::Display::fmt(id, formatter),
+            Self::VerifierKey(number) => write!(formatter, "verifier-key/{number}"),
+            Self::AutonomousMergePolicy => formatter.write_str("autonomous-merge-policy"),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

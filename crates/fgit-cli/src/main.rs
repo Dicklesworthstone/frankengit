@@ -1024,6 +1024,13 @@ fn cmd_agent(arguments: &[String]) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("verifier") => match fgit_cli::agent_verifier::run(&arguments[2..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{}", fgit_cli::agent_verifier::error_json("cli", &error));
+                ExitCode::from(2)
+            }
+        },
         Some("verify-ecc") => match fgit_cli::agent_verify_ecc::run_verify_ecc(&arguments[2..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

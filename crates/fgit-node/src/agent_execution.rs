@@ -53,16 +53,17 @@ use fgit_agent::{
     AsymmetricCapabilityAuthorizationRequest, AsymmetricCapabilityRefusal, AuthorityReadReceipt,
     CapabilityGrantPolicyMode, CapabilityId, ClassSet, ContextControl, ContextPacket,
     ContextSource, CurrentAuthorityCapabilityRevocationReadRefusal,
-    CurrentAuthorityRevocationCheckedEffectBroker, EccPolicy, EvidenceCarryingChange,
-    EvidenceClass, EvidenceRecordRef, IndependenceClassification, IntentRun, IntentRunCommitment,
-    LearningRequirementOutcome, LogicalTime, OperationClass, PartyFacts, PlanApproval,
-    PlanCheckpoint, PlanCheckpointId, PlanCheckpointPurpose, PlanEvidenceRequirement,
-    PlanRequirementId, PlanStopConditionSet, PlanSurface, PlanSurfaceKind, ProtocolRefusal,
-    RejectedShortcutSet, RequirementDisposition, RetrievalChannel, RunId, RunReconciliationReport,
-    SituationComponent, SituationComponentKind, TaskPhase, VerifiedCapabilityChain,
-    VerifierAttestation, VerifierAttestationEnvelope, VerifierAttestationExpectation,
-    VerifierAttestationRefusal, WorkConflict, WorkEligibilityInputs, WorkFrontier, WorkItem,
-    WorkRankingInputs, WorkTaskId, read_current_authority_capability_revocations_async,
+    CurrentAuthorityRevocationCheckedEffectBroker, EccPolicy, EnrolledVerifierTrustRecord,
+    EvidenceCarryingChange, EvidenceClass, EvidenceRecordRef, IndependenceClassification,
+    IntentRun, IntentRunCommitment, LearningRequirementOutcome, LogicalTime, OperationClass,
+    PartyFacts, PlanApproval, PlanCheckpoint, PlanCheckpointId, PlanCheckpointPurpose,
+    PlanEvidenceRequirement, PlanRequirementId, PlanStopConditionSet, PlanSurface, PlanSurfaceKind,
+    ProtocolRefusal, RejectedShortcutSet, RequirementDisposition, RetrievalChannel, RunId,
+    RunReconciliationReport, SituationComponent, SituationComponentKind, TaskPhase,
+    VerifiedCapabilityChain, VerifierAttestation, VerifierAttestationEnvelope,
+    VerifierAttestationExpectation, VerifierAttestationRefusal, WorkConflict,
+    WorkEligibilityInputs, WorkFrontier, WorkItem, WorkRankingInputs, WorkTaskId,
+    derive_verifier_key_id, read_current_authority_capability_revocations_async,
     revocation_id_to_capability_id, verify_asymmetric_agent_capability,
 };
 use fgit_authority::{
@@ -218,6 +219,42 @@ impl ContainmentEvidence {
     }
 }
 
+/// Real single-node authority clock in UNIX seconds.
+///
+/// Trust rule: uses the single-node host wall clock anchored at `UNIX_EPOCH`
+/// (minimum 1 second). Caller-supplied epoch flags cannot move this clock
+/// backward to resurrect expired leases or verifier attestations.
+#[must_use]
+pub fn current_authority_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().max(1))
+        .unwrap_or(1)
+}
+
+/// Origin classification of a candidate check receipt
+/// (`frankengit-agent-verifier-trust-root-iwv2p`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckReceiptProvenance {
+    /// Produced directly by `OneNode`'s own bounded workflow execution (either
+    /// inline or verified byte-for-byte against the node's private persisted
+    /// check-receipt custody).
+    NodeProduced,
+    /// Written or supplied by a caller/operator outside node custody. Cannot
+    /// satisfy a required independent or executed check.
+    OperatorAsserted,
+}
+
+impl CheckReceiptProvenance {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeProduced => "node_produced",
+            Self::OperatorAsserted => "operator_asserted",
+        }
+    }
+}
+
 /// Verified check execution evidence bound to one exact [`AgentPublicationSubject`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutedCheckEvidence {
@@ -235,6 +272,8 @@ pub struct ExecutedCheckEvidence {
     pub report_sha256: [u8; 32],
     /// Containment receipt from the executed check.
     pub containment: ContainmentEvidence,
+    /// Authoritative provenance (`NodeProduced` vs `OperatorAsserted`).
+    pub provenance: CheckReceiptProvenance,
 }
 
 impl ExecutedCheckEvidence {
@@ -317,6 +356,7 @@ impl ExecutedCheckEvidence {
                     "candidate_check_interrupted_or_unclosed".to_owned()
                 },
             },
+            provenance: CheckReceiptProvenance::NodeProduced,
         }
     }
 }
@@ -335,14 +375,18 @@ pub enum AgentCheckStrategy {
         /// Finite execution time/output limits.
         limits: WorkflowLimits,
     },
-    /// Verify an externally executed check receipt against the derived
-    /// [`AgentPublicationSubject`] and an independently retained report digest.
-    /// Rejects forged receipts whose subject, digest, or exit code disagrees.
+    /// Verify an externally supplied check receipt against the derived
+    /// [`AgentPublicationSubject`] AND `OneNode`'s own persisted node-produced
+    /// workflow execution record. Operator-asserted receipts with no matching
+    /// node-produced record, or manifests altered in any field, fail closed.
     VerifiedExternalReceipt {
-        /// Independently retained check evidence.
+        /// Caller-supplied or externally retained check evidence.
         receipt: ExecutedCheckEvidence,
         /// Independently retained SHA-256 of the check report bytes.
         expected_report_sha256: [u8; 32],
+        /// Optional requested workflow path from execution spec; must match
+        /// both the manifest and the node's own persisted workflow receipt.
+        requested_workflow_path: Option<Vec<u8>>,
     },
 }
 
@@ -527,6 +571,7 @@ pub struct AgentExecutionLog {
     pub check_command: String,
     pub check_exit_code: i32,
     pub check_report_sha256_hex: String,
+    pub check_receipt_provenance: &'static str,
     pub budget_reserved_bytes: u64,
     pub budget_reserved_cpu_micros: u64,
     pub budget_consumed_bytes: u64,
@@ -535,6 +580,9 @@ pub struct AgentExecutionLog {
     pub ecc_subject_id_hex: String,
     pub ecc_binding_id_hex: String,
     pub verifier_classifications: Vec<IndependenceClassification>,
+    pub deciding_verifier_keys: Vec<String>,
+    pub deciding_rule: String,
+    pub unestablished_dimensions: Vec<String>,
     pub effect_id_hex: String,
     pub tx_id: TxId,
     pub journal_tail: EffectJournalPosition,
@@ -630,6 +678,12 @@ impl AgentExecutionLog {
             &self.check_report_sha256_hex,
             true,
         );
+        push_kv_str(
+            &mut out,
+            "check_receipt_provenance",
+            self.check_receipt_provenance,
+            true,
+        );
         push_kv_u64(
             &mut out,
             "budget_reserved_bytes",
@@ -710,6 +764,19 @@ impl AgentExecutionLog {
             .unwrap_or(0),
             true,
         );
+        push_kv_str_array(
+            &mut out,
+            "deciding_verifier_keys",
+            &self.deciding_verifier_keys,
+            true,
+        );
+        push_kv_str(&mut out, "deciding_rule", &self.deciding_rule, true);
+        push_kv_str_array(
+            &mut out,
+            "unestablished_dimensions",
+            &self.unestablished_dimensions,
+            true,
+        );
         push_kv_str(&mut out, "effect_id", &self.effect_id_hex, true);
         push_kv_str(&mut out, "tx_id", &self.tx_id.to_string(), true);
         push_kv_u64(&mut out, "journal_entries", self.journal_tail.entries, true);
@@ -751,6 +818,13 @@ pub struct PreparedAgentExecution<A: GitHashAlgorithm> {
     pub journal_dir: PathBuf,
     pub envelope: AgentExecutionEnvelope,
     pub verifier_classifications: Vec<IndependenceClassification>,
+    pub verified_verifier_pubkeys: Vec<[u8; 32]>,
+    pub deciding_verifier_keys: Vec<String>,
+    pub deciding_rule: String,
+    pub unestablished_dimensions: Vec<String>,
+    pub min_verifier_expires_at: Option<u64>,
+    pub target_ref: RefName,
+    pub enforce_real_clock_expiry: bool,
     pub provenance: ModelHarnessProvenance,
     pub logical_now: LogicalTime,
     pub logical_tick: Duration,
@@ -880,6 +954,12 @@ impl StagedAgentCandidate {
             &self.check_evidence.containment.containment_note,
             true,
         );
+        push_kv_str(
+            &mut out,
+            "check_receipt_provenance",
+            self.check_evidence.provenance.as_str(),
+            true,
+        );
         out.push('}');
         out
     }
@@ -959,6 +1039,12 @@ pub enum AgentExecutionRefusal {
     CheckFailed {
         exit_code: i32,
     },
+    LeaseExpired {
+        now_unix: u64,
+        expires_at_unix: u64,
+    },
+    OperatorAssertedCheckReceiptRefused(&'static str),
+    AlteredCandidateManifest(&'static str),
     ForgedToolReceipt(&'static str),
     ContainmentIncomplete(&'static str),
     Protocol(Box<ProtocolRefusal>),
@@ -1856,10 +1942,12 @@ impl OneNode {
 struct StagedCandidateParts<A: GitHashAlgorithm> {
     run: IntentRun,
     run_commitment: IntentRunCommitment,
+    authenticated: fgit_authority::AuthenticatedHead,
     original_read: HeadReadReceipt,
     authority_receipt: AuthorityReadReceipt,
     revocations: fgit_agent::CurrentAuthorityCapabilityRevocationReceipt,
     cap_chain_digest: [u8; 32],
+    workspace_id: WorkspaceId,
     situation: CollectedAgentSituation,
     candidate: PreparedAgentPatchCandidate<A>,
     context_packets: Vec<ContextPacket>,
@@ -1897,9 +1985,10 @@ impl OneNode {
             ));
         }
         if input.run_expiry <= input.logical_now {
-            return Err(AgentExecutionRefusal::InvalidInput(
-                "run_expiry must be strictly greater than logical_now",
-            ));
+            return Err(AgentExecutionRefusal::LeaseExpired {
+                now_unix: input.logical_now.value(),
+                expires_at_unix: input.run_expiry.value(),
+            });
         }
         if let Some(ref untrusted) = input.untrusted_instruction_text {
             validate_untrusted_instruction_text(untrusted)?;
@@ -2149,19 +2238,39 @@ impl OneNode {
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt,
                 expected_report_sha256,
+                requested_workflow_path,
             } => {
-                receipt.verify_against(subject.subject_id(), Some(expected_report_sha256))?;
-                receipt.clone()
+                if let Some(expected_wf) = requested_workflow_path
+                    && receipt.command_label.as_bytes() != expected_wf.as_slice()
+                {
+                    return Err(AgentExecutionRefusal::AlteredCandidateManifest(
+                        "candidate manifest check_command_label does not match requested workflow_path",
+                    ));
+                }
+                let base_head_id = head_digest_bytes(&authority_receipt.authority_head_id())?;
+                let verified_receipt = self.authenticate_external_check_receipt(
+                    receipt,
+                    expected_report_sha256,
+                    subject.subject_id(),
+                    &base_head_id,
+                    subject.export_commitment(),
+                    &input.ecc_policy,
+                )?;
+                verified_receipt
+                    .verify_against(subject.subject_id(), Some(expected_report_sha256))?;
+                verified_receipt
             }
         };
 
         Ok(Box::new(StagedCandidateParts {
             run,
             run_commitment,
+            authenticated,
             original_read,
             authority_receipt,
             revocations,
             cap_chain_digest,
+            workspace_id,
             situation,
             candidate,
             context_packets,
@@ -2190,10 +2299,12 @@ impl OneNode {
         let StagedCandidateParts {
             run,
             run_commitment,
+            authenticated,
             original_read,
             authority_receipt,
             revocations,
             cap_chain_digest,
+            workspace_id,
             situation,
             candidate,
             context_packets,
@@ -2204,50 +2315,117 @@ impl OneNode {
             req_obs_id,
         } = *parts;
 
-        // 7. Verify external Ed25519 verifier attestations (mandatory when
+        // 7. Verify external Ed25519 verifier attestations against canonical
+        // repository-enrolled verifier keys (mandatory when
         // `require_signed_verifier_attestations` is enabled under a verifier-
         // requiring policy), BEFORE opening the durable broker journal.
-        let verified_verifiers: Vec<VerifierAttestation> =
-            if input.require_signed_verifier_attestations && input.ecc_policy.requires_verifier {
-                if input.signed_verifiers.is_empty() {
-                    return Err(AgentExecutionRefusal::VerifierAttestation(
-                        VerifierAttestationRefusal::SignatureInvalid(
-                            "external signed verifier attestation is required by policy".into(),
-                        ),
-                    ));
-                }
-                verify_signed_verifier_envelopes(
-                    self.tenant_id,
-                    self.repository_id,
-                    self.object_format,
-                    *subject.subject_id(),
-                    authority_receipt.authority_head_id(),
-                    *subject.export_commitment(),
-                    check_evidence.report_sha256,
-                    input.producer_pubkey,
-                    input.sponsor_pubkey,
-                    input.logical_now.value(),
-                    &revocations,
-                    &input.signed_verifiers,
-                )?
-            } else if !input.signed_verifiers.is_empty() {
-                verify_signed_verifier_envelopes(
-                    self.tenant_id,
-                    self.repository_id,
-                    self.object_format,
-                    *subject.subject_id(),
-                    authority_receipt.authority_head_id(),
-                    *subject.export_commitment(),
-                    check_evidence.report_sha256,
-                    input.producer_pubkey,
-                    input.sponsor_pubkey,
-                    input.logical_now.value(),
-                    &revocations,
-                    &input.signed_verifiers,
-                )?
+        let target_ref = input.target.publication_reference().clone();
+        let enforce_real_clock_expiry = input.require_signed_verifier_attestations
+            && input.logical_now.value() >= 1_700_000_000;
+        let effective_now = if enforce_real_clock_expiry {
+            input
+                .logical_now
+                .value()
+                .max(current_authority_unix_seconds())
+        } else {
+            input.logical_now.value()
+        };
+        if input.run_expiry.value() <= effective_now {
+            return Err(AgentExecutionRefusal::LeaseExpired {
+                now_unix: effective_now,
+                expires_at_unix: input.run_expiry.value(),
+            });
+        }
+        let base_head_id = head_digest_bytes(&authority_receipt.authority_head_id())?;
+        let effective_producer_facts =
+            if input.require_signed_verifier_attestations || !input.signed_verifiers.is_empty() {
+                derive_server_producer_facts(
+                    self.repository_incarnation_id(),
+                    workspace_id,
+                    input.principal,
+                    input.producer_pubkey.unwrap_or([0_u8; 32]),
+                    input.sponsor_pubkey.unwrap_or([0_u8; 32]),
+                    base_head_id,
+                    &check_evidence.workflow_blob_hex,
+                )
             } else {
-                input.verifiers.clone()
+                input.producer_facts
             };
+
+        let (
+            verified_verifiers,
+            verified_verifier_pubkeys,
+            deciding_verifier_keys,
+            unestablished_dimensions,
+            min_verifier_expires_at,
+            deciding_rule,
+        ) = if (input.require_signed_verifier_attestations && input.ecc_policy.requires_verifier)
+            || !input.signed_verifiers.is_empty()
+        {
+            if input.signed_verifiers.is_empty() {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::SignatureInvalid(
+                        "external signed verifier attestation is required by policy".into(),
+                    ),
+                ));
+            }
+            let head_body = authenticated
+                .body()
+                .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let head_id = fgit_authority::authority_head_identity(&head_body)
+                .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let basis = fgit_chronicle::PublicationBasis::new(head_id, head_body);
+            let canonical_keys = fgit_admission::merge::native::verifier_keys::read_all_at(
+                &self.authority,
+                request.authority(),
+                &basis,
+                &|| !request.is_live(),
+            )
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            let verified_batch =
+                verify_signed_verifier_envelopes(SignedVerifierVerificationInput {
+                    tenant_id: self.tenant_id,
+                    repository_id: self.repository_id,
+                    hash_algorithm: self.object_format,
+                    ecc_id: *subject.subject_id(),
+                    base_head: authority_receipt.authority_head_id(),
+                    proposed_closure_root: *subject.export_commitment(),
+                    check_report_sha256: check_evidence.report_sha256,
+                    producer_pubkey: input.producer_pubkey,
+                    sponsor_pubkey: input.sponsor_pubkey,
+                    run_principal: input.principal,
+                    target_ref: &target_ref,
+                    producer_facts: effective_producer_facts,
+                    current_epoch: effective_now,
+                    canonical_keys: &canonical_keys,
+                    revocations: &revocations,
+                    envelopes: &input.signed_verifiers,
+                })?;
+            (
+                verified_batch.attestations,
+                verified_batch.pubkeys,
+                verified_batch.key_labels,
+                verified_batch.unestablished_dimensions,
+                verified_batch.min_expires_at,
+                format!(
+                    "canonical_verifier_key_enrollment+{}_check_receipt+ordinary_admission",
+                    check_evidence.provenance.as_str()
+                ),
+            )
+        } else {
+            (
+                input.verifiers.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                format!(
+                    "unsigned_internal_test_verifier+{}_check_receipt",
+                    check_evidence.provenance.as_str()
+                ),
+            )
+        };
 
         // 8. Open durable restorable broker journal (persists RunCheckpoint + v1 journal).
         ensure_private_dir(&input.journal_dir)?;
@@ -2279,7 +2457,7 @@ impl OneNode {
             .collect();
         let change = EvidenceCarryingChange {
             intent_run: run.run_id().value(),
-            producer: input.producer_facts,
+            producer: effective_producer_facts,
             evidence: vec![executed_record, observed_record],
             requirement_dispositions: vec![
                 Some(RequirementDisposition::SatisfiedWithEvidence),
@@ -2403,14 +2581,24 @@ impl OneNode {
             journal_dir: input.journal_dir.clone(),
             envelope,
             verifier_classifications,
+            verified_verifier_pubkeys,
+            deciding_verifier_keys,
+            deciding_rule,
+            unestablished_dimensions,
+            min_verifier_expires_at,
+            target_ref,
+            enforce_real_clock_expiry,
             provenance: input.provenance.clone(),
             logical_now: LogicalTime::new(input.logical_now.value().saturating_add(3)),
             logical_tick: input.logical_tick,
         }))
     }
 
-    /// Stage 2 of end-to-end agent execution: durably writes the versioned
-    /// execution envelope, publishes via ordinary sealed `RefTxn` CAS through
+    /// Stage 2 of end-to-end agent execution: re-checks live canonical verifier
+    /// enrollment & revocations at the final publication basis (AC 4) unless the
+    /// exact transaction already reached an immutable terminal decision (AC 8),
+    /// durably writes the versioned execution envelope, publishes via ordinary
+    /// sealed `RefTxn` CAS through
     /// [`OneNode::publish_agent_ref_transaction_trusted_local_in`], updates the
     /// envelope with the final journal tail, and closes the broker cleanly.
     pub async fn publish_prepared_agent_run_in<A: GitHashAlgorithm>(
@@ -2421,6 +2609,35 @@ impl OneNode {
     ) -> Result<Box<AgentExecutionReceipt>, AgentExecutionRefusal> {
         if !request.is_live() {
             return Err(AgentExecutionRefusal::Cancelled);
+        }
+        // AC 4 & AC 8: unless this exact tx_id already reached an immutable
+        // terminal decision (idempotent lost-reply retry), re-verify canonical
+        // verifier enrollment, revocation, scope, and expiry at the CURRENT
+        // live authority head immediately before publication!
+        let existing_outcome = fgit_authority::resolve_outcome_async(
+            &self.authority,
+            request.authority(),
+            &self.head_key,
+            self.tenant_id,
+            self.repository_id,
+            prepared.binding.tx_id(),
+        )
+        .await
+        .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+        if matches!(existing_outcome, fgit_authority::OutcomeLookup::Undecided)
+            && !prepared.verified_verifier_pubkeys.is_empty()
+            && let Err(err) = self
+                .reverify_enrolled_verifiers_at_final_basis_in(
+                    request,
+                    &prepared.verified_verifier_pubkeys,
+                    &prepared.target_ref,
+                    prepared.min_verifier_expires_at,
+                    prepared.enforce_real_clock_expiry,
+                )
+                .await
+        {
+            let _ = prepared.broker.close();
+            return Err(err);
         }
         // Persist pre-submission envelope durably BEFORE irreversible start so a
         // crash at start/CAS/ACK is 100% recoverable in a fresh process.
@@ -2525,6 +2742,7 @@ impl OneNode {
             check_command: prepared.check_evidence.command_label,
             check_exit_code: prepared.check_evidence.exit_code,
             check_report_sha256_hex: hex_bytes(&prepared.check_evidence.report_sha256),
+            check_receipt_provenance: prepared.check_evidence.provenance.as_str(),
             budget_reserved_bytes: prepared.run.resource_budget().get(Grade::Bytes),
             budget_reserved_cpu_micros: prepared.run.resource_budget().get(Grade::CpuMicros),
             budget_consumed_bytes,
@@ -2533,6 +2751,9 @@ impl OneNode {
             ecc_subject_id_hex: hex_bytes(&prepared.envelope.subject_id),
             ecc_binding_id_hex: hex_bytes(&prepared.envelope.publication_binding_id),
             verifier_classifications: prepared.verifier_classifications,
+            deciding_verifier_keys: prepared.deciding_verifier_keys,
+            deciding_rule: prepared.deciding_rule,
+            unestablished_dimensions: prepared.unestablished_dimensions,
             effect_id_hex: format!("{:032x}", prepared.binding.effect_id().value()),
             tx_id: prepared.binding.tx_id(),
             journal_tail: final_tail,
@@ -2569,7 +2790,7 @@ impl OneNode {
     ) -> Result<StagedAgentCandidate, AgentExecutionRefusal> {
         let parts = Box::pin(self.stage_candidate_and_run_check_in::<A>(request, input)).await?;
         let base_head_id = head_digest_bytes(&parts.authority_receipt.authority_head_id())?;
-        Ok(StagedAgentCandidate {
+        let staged = StagedAgentCandidate {
             tenant_id: self.tenant_id,
             repository_id: self.repository_id,
             hash_algorithm: self.object_format,
@@ -2581,7 +2802,11 @@ impl OneNode {
             candidate_commit_oid: parts.candidate.candidate().candidate_commit.to_string(),
             candidate_tree_oid: parts.candidate.candidate().root_tree.to_string(),
             check_evidence: parts.check_evidence,
-        })
+        };
+        if staged.check_evidence.provenance == CheckReceiptProvenance::NodeProduced {
+            self.persist_node_check_receipt(&staged)?;
+        }
+        Ok(staged)
     }
 
     /// Single reusable trusted-local production orchestration entry point:
@@ -2728,6 +2953,7 @@ impl OneNode {
             check_command: "recovered_without_reexecution".to_owned(),
             check_exit_code: envelope.check_exit_code,
             check_report_sha256_hex: hex_bytes(&envelope.check_report_sha256),
+            check_receipt_provenance: CheckReceiptProvenance::NodeProduced.as_str(),
             budget_reserved_bytes: recovered_journal
                 .original_run()
                 .resource_budget()
@@ -2748,6 +2974,9 @@ impl OneNode {
             ecc_subject_id_hex: hex_bytes(&envelope.subject_id),
             ecc_binding_id_hex: hex_bytes(&envelope.publication_binding_id),
             verifier_classifications: Vec::new(),
+            deciding_verifier_keys: Vec::new(),
+            deciding_rule: "passive_recovery_from_canonical_decision".to_owned(),
+            unestablished_dimensions: Vec::new(),
             effect_id_hex: format!("{:032x}", envelope.effect_id),
             tx_id: envelope.tx_id,
             journal_tail: envelope.effect_journal_tail,
@@ -3150,7 +3379,323 @@ fn head_digest_bytes(head: &RepositoryAuthorityHeadId) -> Result<[u8; 32], Agent
     })
 }
 
-fn verify_signed_verifier_envelopes(
+impl OneNode {
+    fn node_check_receipt_path(&self, subject_id: &[u8; 32], workflow_path: &str) -> PathBuf {
+        let mut pre = b"frankengit/node-check-receipt-key/v1\0".to_vec();
+        pre.extend_from_slice(self.tenant_id.as_bytes());
+        pre.extend_from_slice(self.repository_id.as_bytes());
+        pre.extend_from_slice(self.repository_incarnation_id().as_bytes());
+        pre.extend_from_slice(subject_id);
+        pre.push(0);
+        pre.extend_from_slice(workflow_path.as_bytes());
+        let key_hex = hex_bytes(&sha256_digest(&pre));
+        self.storage_root
+            .join("agent-check-receipts")
+            .join(hex_bytes(self.tenant_id.as_bytes()))
+            .join(hex_bytes(self.repository_id.as_bytes()))
+            .join(format!("{key_hex}.json"))
+    }
+
+    fn persist_node_check_receipt(
+        &self,
+        staged: &StagedAgentCandidate,
+    ) -> Result<(), AgentExecutionRefusal> {
+        let path =
+            self.node_check_receipt_path(&staged.ecc_id, &staged.check_evidence.command_label);
+        let dir = path
+            .parent()
+            .ok_or(AgentExecutionRefusal::EnvelopeIo("node check receipt dir"))?;
+        ensure_private_dir(dir)?;
+        let payload = staged.to_json();
+        let tmp = dir.join(format!(
+            ".{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("receipt")
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|_| AgentExecutionRefusal::EnvelopeIo("open temp node check receipt"))?;
+        file.write_all(payload.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| AgentExecutionRefusal::EnvelopeIo("write temp node check receipt"))?;
+        drop(file);
+        fs::rename(&tmp, &path)
+            .map_err(|_| AgentExecutionRefusal::EnvelopeIo("rename node check receipt"))?;
+        Ok(())
+    }
+
+    fn authenticate_external_check_receipt(
+        &self,
+        receipt: &ExecutedCheckEvidence,
+        expected_report_sha256: &[u8; 32],
+        expected_subject_id: &[u8; 32],
+        expected_base_head_id: &[u8; 32],
+        expected_closure_root: &[u8; 32],
+        ecc_policy: &EccPolicy,
+    ) -> Result<ExecutedCheckEvidence, AgentExecutionRefusal> {
+        let path = self.node_check_receipt_path(expected_subject_id, &receipt.command_label);
+        if path.exists() {
+            let raw = fs::read(&path)
+                .map_err(|_| AgentExecutionRefusal::EnvelopeIo("read node check receipt"))?;
+            let limits = fgit_schema::json::Limits {
+                input: 64 * 1024,
+                depth: 16,
+                nodes: 4_096,
+                items: 256,
+                string: 16_384,
+            };
+            let parsed = fgit_schema::json::parse_with(&raw, limits).map_err(|_| {
+                AgentExecutionRefusal::AlteredCandidateManifest(
+                    "node persisted check receipt could not be parsed",
+                )
+            })?;
+            let obj = parsed
+                .object()
+                .ok_or(AgentExecutionRefusal::AlteredCandidateManifest(
+                    "node persisted check receipt must be a JSON object",
+                ))?;
+            let get_str = |k: &str| {
+                obj.get(k).and_then(fgit_schema::json::Value::text).ok_or(
+                    AgentExecutionRefusal::AlteredCandidateManifest(
+                        "node persisted check receipt missing string field",
+                    ),
+                )
+            };
+            let matches = get_str("tenant_id")? == hex_bytes(self.tenant_id.as_bytes())
+                && get_str("repository_id")? == hex_bytes(self.repository_id.as_bytes())
+                && get_str("hash_algorithm")? == self.object_format.as_str()
+                && get_str("ecc_id")? == hex_bytes(expected_subject_id)
+                && get_str("base_head_id")? == hex_bytes(expected_base_head_id)
+                && get_str("proposed_closure_root")? == hex_bytes(expected_closure_root)
+                && get_str("check_command_label")? == receipt.command_label
+                && get_str("check_workflow_blob_hex")? == receipt.workflow_blob_hex
+                && get_str("check_report_sha256")? == hex_bytes(&receipt.report_sha256)
+                && get_str("check_report_sha256")? == hex_bytes(expected_report_sha256)
+                && obj
+                    .get("check_exit_code")
+                    .and_then(fgit_schema::json::Value::unsigned)
+                    == u64::try_from(receipt.exit_code).ok()
+                && obj.get("check_succeeded")
+                    == Some(&fgit_schema::json::Value::Bool(receipt.succeeded))
+                && obj
+                    .get("check_processes_reaped")
+                    .and_then(fgit_schema::json::Value::unsigned)
+                    == Some(receipt.containment.processes_reaped)
+                && obj.get("check_workspaces_closed")
+                    == Some(&fgit_schema::json::Value::Bool(
+                        receipt.containment.workspaces_closed,
+                    ))
+                && get_str("check_containment_note")? == receipt.containment.containment_note
+                && get_str("check_receipt_provenance")?
+                    == CheckReceiptProvenance::NodeProduced.as_str();
+            if !matches {
+                return Err(AgentExecutionRefusal::AlteredCandidateManifest(
+                    "caller-supplied candidate manifest disagrees with node-produced check receipt",
+                ));
+            }
+            let mut promoted = receipt.clone();
+            promoted.provenance = CheckReceiptProvenance::NodeProduced;
+            return Ok(promoted);
+        }
+
+        if receipt.provenance == CheckReceiptProvenance::OperatorAsserted {
+            if ecc_policy.requires_verifier
+                || ecc_policy
+                    .required_classes
+                    .contains(&EvidenceClass::Executed)
+            {
+                return Err(AgentExecutionRefusal::OperatorAssertedCheckReceiptRefused(
+                    "caller-written check receipt is operator-asserted and cannot satisfy a required independent/executed check",
+                ));
+            }
+        }
+        Ok(receipt.clone())
+    }
+
+    async fn reverify_enrolled_verifiers_at_final_basis_in(
+        &self,
+        request: &NodeRequestContext,
+        verifier_pubkeys: &[[u8; 32]],
+        target_ref: &RefName,
+        min_verifier_expires_at: Option<u64>,
+        enforce_real_clock_expiry: bool,
+    ) -> Result<(), AgentExecutionRefusal> {
+        if enforce_real_clock_expiry && let Some(expires_at) = min_verifier_expires_at {
+            let now = current_authority_unix_seconds();
+            if now >= expires_at {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::Expired {
+                        current_epoch: now,
+                        expires_at_epoch: expires_at,
+                    },
+                ));
+            }
+        }
+        let authenticated = self
+            .authenticate_authority_head_in(request)
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+        let head_body = authenticated
+            .body()
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+        let head_id = fgit_authority::authority_head_identity(&head_body)
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+        let basis = fgit_chronicle::PublicationBasis::new(head_id, head_body);
+        let canonical_keys = fgit_admission::merge::native::verifier_keys::read_all_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            &|| !request.is_live(),
+        )
+        .await
+        .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+
+        // Check live CapabilityRevocationGeneration too so revocation via
+        // EITHER `fg agent verifier revoke` OR `fg agent revoke-capability`
+        // refuses at the final publication gate!
+        let mut cap_revoked: BTreeSet<[u8; 16]> = BTreeSet::new();
+        let config = read_repository_incarnation_configuration_async(
+            &self.authority,
+            request.authority(),
+            &basis.body().configuration_root,
+        )
+        .await
+        .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+        if let Some(rev_root) = config.capability_revocation_root {
+            let gen_id = capability_revocation_generation_id_from_root(&rev_root);
+            let existing = read_capability_revocation_generation_by_id_async(
+                &self.authority,
+                request.authority(),
+                gen_id,
+            )
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?;
+            for id in existing.body().revoked_capability_ids() {
+                cap_revoked.insert(*id);
+            }
+        }
+
+        for pubkey in verifier_pubkeys {
+            let key_id = derive_verifier_key_id(pubkey);
+            if cap_revoked.contains(&key_id.to_be_bytes()) {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::RevokedVerifierKey {
+                        verifier_key_id: key_id,
+                    },
+                ));
+            }
+            let Some(snap) = canonical_keys.iter().find(|k| &k.public_key == pubkey) else {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::VerifierKeyNotEnrolled {
+                        verifier_key_id: key_id,
+                    },
+                ));
+            };
+            if !snap.is_active() {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::RevokedVerifierKey {
+                        verifier_key_id: key_id,
+                    },
+                ));
+            }
+            if !snap.permits_ecc() || !snap.permits_ref(target_ref) {
+                return Err(AgentExecutionRefusal::VerifierAttestation(
+                    VerifierAttestationRefusal::VerifierKeyOutOfScope {
+                        verifier_key_id: key_id,
+                        reason: format!(
+                            "verifier key #{} does not authorize ECC publication on {}",
+                            snap.number,
+                            String::from_utf8_lossy(target_ref.as_bytes())
+                        ),
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn server_fact_u128(domain: &[u8], parts: &[&[u8]]) -> u128 {
+    let mut pre = Vec::with_capacity(domain.len() + 128);
+    pre.extend_from_slice(domain);
+    for part in parts {
+        pre.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        pre.extend_from_slice(part);
+    }
+    u128_from_digest(&sha256_digest(&pre))
+}
+
+fn derive_server_producer_facts(
+    incarnation: RepositoryIncarnationId,
+    workspace_id: WorkspaceId,
+    principal: PrincipalId,
+    producer_pubkey: [u8; 32],
+    sponsor_pubkey: [u8; 32],
+    base_head_id: [u8; 32],
+    workflow_blob_hex: &str,
+) -> PartyFacts {
+    let inc = incarnation.as_bytes();
+    PartyFacts {
+        workspace: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/workspace/v1\0",
+            &[inc, workspace_id.as_bytes()],
+        )),
+        credentials: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/credentials/v1\0",
+            &[inc, &producer_pubkey, principal.as_bytes()],
+        )),
+        model_harness: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/model-harness/v1\0",
+            &[inc, &producer_pubkey, AGENT_EXECUTION_PROFILE.as_bytes()],
+        )),
+        context: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/context/v1\0",
+            &[inc, &base_head_id, principal.as_bytes()],
+        )),
+        oracle: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/oracle/v1\0",
+            &[inc, workflow_blob_hex.as_bytes()],
+        )),
+        sponsor: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/sponsor/v1\0",
+            &[inc, &sponsor_pubkey, principal.as_bytes()],
+        )),
+        human: Some(server_fact_u128(
+            b"frankengit/server-producer-fact/human/v1\0",
+            &[inc, &sponsor_pubkey],
+        )),
+    }
+}
+
+fn enrolled_facts_to_party_facts(
+    facts: fgit_forge::event::verifier_key::EnrolledVerifierFacts,
+    shares_sponsor_principal: bool,
+    producer_sponsor_fact: Option<u128>,
+) -> PartyFacts {
+    PartyFacts {
+        workspace: facts.workspace,
+        credentials: facts.credentials,
+        model_harness: facts.model_harness,
+        context: facts.context,
+        oracle: facts.oracle,
+        sponsor: if shares_sponsor_principal {
+            producer_sponsor_fact
+        } else {
+            facts.sponsor
+        },
+        human: facts.human,
+    }
+}
+
+struct SignedVerifierVerificationInput<'a> {
     tenant_id: TenantId,
     repository_id: RepositoryId,
     hash_algorithm: fgit_types::GitHashAlgorithm,
@@ -3160,39 +3705,139 @@ fn verify_signed_verifier_envelopes(
     check_report_sha256: [u8; 32],
     producer_pubkey: Option<[u8; 32]>,
     sponsor_pubkey: Option<[u8; 32]>,
+    run_principal: PrincipalId,
+    target_ref: &'a RefName,
+    producer_facts: PartyFacts,
     current_epoch: u64,
-    revocations: &fgit_agent::CurrentAuthorityCapabilityRevocationReceipt,
-    envelopes: &[VerifierAttestationEnvelope],
-) -> Result<Vec<VerifierAttestation>, AgentExecutionRefusal> {
-    let base_head_id = head_digest_bytes(&base_head)?;
+    canonical_keys: &'a [fgit_forge::event::verifier_key::VerifierKeySnapshot],
+    revocations: &'a fgit_agent::CurrentAuthorityCapabilityRevocationReceipt,
+    envelopes: &'a [VerifierAttestationEnvelope],
+}
+
+struct VerifiedEnvelopeBatch {
+    attestations: Vec<VerifierAttestation>,
+    pubkeys: Vec<[u8; 32]>,
+    key_labels: Vec<String>,
+    unestablished_dimensions: Vec<String>,
+    min_expires_at: Option<u64>,
+}
+
+fn verify_signed_verifier_envelopes(
+    input: SignedVerifierVerificationInput<'_>,
+) -> Result<VerifiedEnvelopeBatch, AgentExecutionRefusal> {
+    let base_head_id = head_digest_bytes(&input.base_head)?;
     let mut revoked_keys = BTreeSet::new();
-    for env in envelopes {
-        if revocations.is_revoked(CapabilityId::new(env.payload.verifier_key_id)) {
+    let mut revoked_pubkeys = BTreeSet::new();
+    let mut enrolled_verifiers = Vec::new();
+    for snap in input.canonical_keys {
+        let key_id = snap.verifier_key_id();
+        if !snap.is_active() || input.revocations.is_revoked(CapabilityId::new(key_id)) {
+            revoked_keys.insert(key_id);
+            revoked_pubkeys.insert(snap.public_key);
+        } else if snap.permits_ecc() && snap.permits_ref(input.target_ref) {
+            let shares_sponsor = snap.sponsor_principal == Some(input.run_principal);
+            enrolled_verifiers.push(EnrolledVerifierTrustRecord {
+                verifier_key_id: key_id,
+                public_key: snap.public_key,
+                established_facts: enrolled_facts_to_party_facts(
+                    snap.established_facts,
+                    shares_sponsor,
+                    input.producer_facts.sponsor,
+                ),
+            });
+        }
+    }
+    for env in input.envelopes {
+        if input
+            .revocations
+            .is_revoked(CapabilityId::new(env.payload.verifier_key_id))
+        {
             revoked_keys.insert(env.payload.verifier_key_id);
+        }
+        if let Some(snap) = input
+            .canonical_keys
+            .iter()
+            .find(|k| k.public_key == env.payload.verifier_pubkey && k.is_active())
+            && (!snap.permits_ecc() || !snap.permits_ref(input.target_ref))
+        {
+            return Err(AgentExecutionRefusal::VerifierAttestation(
+                VerifierAttestationRefusal::VerifierKeyOutOfScope {
+                    verifier_key_id: env.payload.verifier_key_id,
+                    reason: format!(
+                        "verifier key #{} is not scoped for ECC on {}",
+                        snap.number,
+                        String::from_utf8_lossy(input.target_ref.as_bytes())
+                    ),
+                },
+            ));
         }
     }
     let expectation = VerifierAttestationExpectation {
-        tenant_id: *tenant_id.as_bytes(),
-        repository_id: *repository_id.as_bytes(),
-        hash_algorithm,
-        ecc_id,
+        tenant_id: *input.tenant_id.as_bytes(),
+        repository_id: *input.repository_id.as_bytes(),
+        hash_algorithm: input.hash_algorithm,
+        ecc_id: input.ecc_id,
         base_head_id,
-        proposed_closure_root,
-        required_check_receipt_digests: vec![check_report_sha256],
-        producer_pubkey,
-        sponsor_pubkey,
+        proposed_closure_root: input.proposed_closure_root,
+        required_check_receipt_digests: vec![input.check_report_sha256],
+        producer_pubkey: input.producer_pubkey,
+        sponsor_pubkey: input.sponsor_pubkey,
+        enrolled_verifiers,
         revoked_verifier_keys: revoked_keys,
-        revoked_verifier_pubkeys: BTreeSet::new(),
-        current_epoch,
+        revoked_verifier_pubkeys: revoked_pubkeys,
+        current_epoch: input.current_epoch,
     };
-    let mut verified = Vec::with_capacity(envelopes.len());
-    for env in envelopes {
+    let mut attestations = Vec::with_capacity(input.envelopes.len());
+    let mut pubkeys = Vec::with_capacity(input.envelopes.len());
+    let mut key_labels = Vec::with_capacity(input.envelopes.len());
+    let mut unestablished: BTreeSet<String> = BTreeSet::new();
+    let mut min_expires_at: Option<u64> = None;
+    for env in input.envelopes {
         let att = env
             .verify(&expectation)
             .map_err(AgentExecutionRefusal::VerifierAttestation)?;
-        verified.push(att);
+        if let Some(snap) = input
+            .canonical_keys
+            .iter()
+            .find(|k| k.public_key == env.payload.verifier_pubkey)
+        {
+            key_labels.push(format!(
+                "verifier-key/{}:{:032x}",
+                snap.number, env.payload.verifier_key_id
+            ));
+            for dim in snap.established_facts.unestablished_dimension_names() {
+                unestablished.insert(dim.to_owned());
+            }
+        }
+        pubkeys.push(env.payload.verifier_pubkey);
+        min_expires_at = Some(match min_expires_at {
+            Some(prev) => prev.min(env.payload.expires_at_epoch),
+            None => env.payload.expires_at_epoch,
+        });
+        attestations.push(att);
     }
-    Ok(verified)
+    Ok(VerifiedEnvelopeBatch {
+        attestations,
+        pubkeys,
+        key_labels,
+        unestablished_dimensions: unestablished.into_iter().collect(),
+        min_expires_at,
+    })
+}
+
+fn push_kv_str_array(out: &mut String, key: &str, values: &[String], comma: bool) {
+    if comma {
+        out.push(',');
+    }
+    push_json_escaped(out, key);
+    out.push_str(":[");
+    for (idx, val) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, val);
+    }
+    out.push(']');
 }
 
 fn push_kv_bool(out: &mut String, key: &str, value: bool, comma: bool) {

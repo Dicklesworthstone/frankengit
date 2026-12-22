@@ -140,6 +140,10 @@ pub const fn classify_event(
             ForgeEventPayload::ForeignEvidenceImportedNative(_) => {
                 ForgeOperation::ForeignEvidenceImport
             }
+            ForgeEventPayload::VerifierKeyChangedNative(_) => ForgeOperation::VerifierKeyChange,
+            ForgeEventPayload::AutonomousMergePolicyChangedNative(_) => {
+                ForgeOperation::AutonomousMergePolicyChange
+            }
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange

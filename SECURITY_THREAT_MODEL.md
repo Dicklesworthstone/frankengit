@@ -678,6 +678,42 @@ permission, and an absent selector retains strict source-position matching.
 Exact source bytes remain separate untrusted data, and omissions remain visible.
 This read path grants no durable agent credential, effect or publication right.
 
+#### Agent verifier trust root, check-receipt provenance, and autonomous merge boundary (`ATK-023`)
+
+- **Threat (`ATK-023`):** A single local operator or compromised agent mints an
+  undeclared Ed25519 key, fabricates a passing candidate manifest for a failing
+  workflow, omits producer/sponsor keys, manipulates `--verifier-facts-seed` /
+  `--producer-facts-seed` flags, supplies forged `--policy-json` or
+  `--check-result` arguments to `fg queue land-autonomous`, replays a pre-change
+  v1 attestation, or exploits a verifier key revoked between signing and
+  publication.
+- **Controls:**
+  1. Verifier keys live in canonical repository state (`AggregateId::VerifierKey`,
+     admin-controlled when review protection is installed) with explicit
+     operation (`ecc`, `autonomous_merge`) and branch (`ref_scope_spec`) scopes
+     and irreversible revocation, re-checked at BOTH verification and final
+     publication basis (`reverify_enrolled_verifiers_at_final_basis_in`).
+  2. `producer_pubkey` and `sponsor_pubkey` are mandatory non-zero inputs;
+     self-signed or sponsor-signed attestations fail closed.
+  3. Verifier independence facts come exclusively from canonical enrollment
+     (`EnrolledVerifierFacts`, with unset dimensions recorded as
+     `"not_established"` and counted as non-independent) and server-derived
+     producer facts — never from caller seeds or attestation flags.
+  4. Caller-supplied candidate manifests enter as `CheckReceiptProvenance::OperatorAsserted`
+     and cannot satisfy required independent/executed checks unless matched
+     byte-for-byte against `OneNode`'s own persisted `NodeProduced` workflow
+     execution record.
+  5. Autonomous merge (`fg queue land-autonomous` / `land_queue_head_autonomous_durable_in`)
+     reads branch policy and trusted check publishers exclusively from canonical
+     `AggregateId::AutonomousMergePolicy` and newest exact-commit
+     `WorkflowCheckObservedNative` / `CandidateWorkflowCheckObservedNative`
+     records, explicitly refusing `--policy-json`, `--check-result`,
+     `--producer-facts-seed`, and `--current-attestation-epoch`.
+  6. Expiry uses the single-node real authority clock (`current_authority_unix_seconds()`);
+     legacy schema v1 attestations stay readable and always count as unverified;
+     canonical publication refusals (including `ProtectedRefTransitionDenied`)
+     always exit non-zero (`3`).
+
 ### 7.7 CI runner, workflow, cache, and supply-chain execution attacks
 
 **Threats**

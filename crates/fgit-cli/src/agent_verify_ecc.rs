@@ -20,11 +20,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fgit_agent::{
-    CapabilityId, MAX_VERIFIER_ATTESTATION_BYTES, PartyFacts, VERIFIER_ATTESTATION_SCHEMA_VERSION,
-    VerifierAttestationEnvelope, VerifierAttestationPayload, derive_verifier_key_id,
+    CapabilityId, MAX_VERIFIER_ATTESTATION_BYTES, PartyFacts, VERIFIER_ATTESTATION_DOMAIN_V2,
+    VERIFIER_ATTESTATION_SCHEMA_VERSION, VerifierAttestationEnvelope, VerifierAttestationPayload,
+    derive_verifier_key_id,
 };
 use fgit_crypto::{DigestAlgorithm, DsseEd25519SigningKey, sha256_digest};
-use fgit_node::{GitDaemonSessionTimeout, NodeConfig, OneNode, TerminationSignals};
+use fgit_node::{
+    GitDaemonSessionTimeout, NodeConfig, OneNode, TerminationSignals,
+    current_authority_unix_seconds,
+};
 use fgit_schema::json::{self, Value, number, object, text};
 use fgit_types::{
     Digest, DigestBytes, GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId,
@@ -110,8 +114,8 @@ pub fn run_verify_ecc(args: &[String]) -> Result<u8, String> {
     let mut oracle_id: Option<u128> = None;
     let mut sponsor_id: Option<u128> = None;
     let mut human_id: Option<u128> = None;
-    let mut issued_at_epoch: u64 = 1;
-    let mut expires_at_epoch: u64 = 1_000_000;
+    let mut issued_at_epoch: Option<u64> = None;
+    let mut expires_at_epoch: Option<u64> = None;
     let mut upheld = true;
 
     let mut i = 0;
@@ -165,15 +169,17 @@ pub fn run_verify_ecc(args: &[String]) -> Result<u8, String> {
             "--human-id" => human_id = Some(parse_u128_arg(&next_val(&mut i, flag)?, flag)?),
             "--issued-at-epoch" => {
                 let raw = next_val(&mut i, flag)?;
-                issued_at_epoch = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --issued-at-epoch {raw:?}"))?;
+                issued_at_epoch = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --issued-at-epoch {raw:?}"))?,
+                );
             }
             "--expires-at-epoch" => {
                 let raw = next_val(&mut i, flag)?;
-                expires_at_epoch = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --expires-at-epoch {raw:?}"))?;
+                expires_at_epoch = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --expires-at-epoch {raw:?}"))?,
+                );
             }
             "--verdict" => match next_val(&mut i, flag)?.as_str() {
                 "upheld" => upheld = true,
@@ -263,20 +269,23 @@ pub fn run_verify_ecc(args: &[String]) -> Result<u8, String> {
         (tenant, repo, alg, ecc, head, closure, receipts)
     };
 
-    let base_seed = facts_seed.map(u128::from).unwrap_or_else(|| {
-        // Deterministically derive distinct non-zero verifier party facts from
-        // the verifier's own cryptographic key identity (never a hardcoded 200).
-        let derived = verifier_key_id & 0x00ff_ffff_ffff_ffff_ffff_ffff_ffff_ff00;
-        derived.max(10_000)
-    });
+    let now_unix = current_authority_unix_seconds();
+    let issued_at_epoch = issued_at_epoch.unwrap_or(now_unix);
+    let expires_at_epoch =
+        expires_at_epoch.unwrap_or_else(|| issued_at_epoch.saturating_add(3_600));
+
+    // Signing never establishes independence: caller-supplied flags are stored
+    // strictly as audit metadata while `OneNode` derives independence ONLY from
+    // canonical repository verifier-key enrollment (`AggregateId::VerifierKey`).
+    let _ = facts_seed;
     let verifier_party_facts = PartyFacts {
-        workspace: Some(workspace_id.unwrap_or(base_seed)),
-        credentials: Some(credentials_id.unwrap_or(base_seed.saturating_add(1))),
-        model_harness: Some(harness_id.unwrap_or(base_seed.saturating_add(2))),
-        context: Some(context_id.unwrap_or(base_seed.saturating_add(3))),
-        oracle: Some(oracle_id.unwrap_or(base_seed.saturating_add(4))),
-        sponsor: Some(sponsor_id.unwrap_or(base_seed.saturating_add(5))),
-        human: Some(human_id.unwrap_or(base_seed.saturating_add(6))),
+        workspace: workspace_id,
+        credentials: credentials_id,
+        model_harness: harness_id,
+        context: context_id,
+        oracle: oracle_id,
+        sponsor: sponsor_id,
+        human: human_id,
     };
 
     let payload = VerifierAttestationPayload {
@@ -303,9 +312,12 @@ pub fn run_verify_ecc(args: &[String]) -> Result<u8, String> {
 
     let receipt = object([
         ("type", text("agent_verify_ecc")),
-        ("schema_version", number(1)),
+        (
+            "schema_version",
+            number(u64::from(VERIFIER_ATTESTATION_SCHEMA_VERSION)),
+        ),
         ("complete", Value::Bool(true)),
-        ("domain", text(fgit_agent::VERIFIER_ATTESTATION_DOMAIN)),
+        ("domain", text(VERIFIER_ATTESTATION_DOMAIN_V2)),
         ("verifier_pubkey", text(encode_hex(&verifier_pubkey))),
         ("verifier_key_id", text(format!("{verifier_key_id:032x}"))),
         ("hash_algorithm", text(hash_algorithm.as_str())),
@@ -315,8 +327,11 @@ pub fn run_verify_ecc(args: &[String]) -> Result<u8, String> {
             "proposed_closure_root",
             text(encode_hex(&proposed_closure_root)),
         ),
+        ("issued_at_epoch", number(issued_at_epoch)),
+        ("expires_at_epoch", number(expires_at_epoch)),
         ("attestation_sha256", text(encode_hex(&attestation_sha256))),
         ("upheld", Value::Bool(upheld)),
+        ("independence_source", text("canonical_enrollment_only")),
         ("output_path", text(out_path.to_string_lossy())),
     ]);
     let rendered = receipt
@@ -692,6 +707,12 @@ mod tests {
         assert_eq!(run_verify_ecc(&args).expect("verify-ecc"), 0);
         let raw = fs::read(&out_path).expect("read att");
         let env = VerifierAttestationEnvelope::from_json_bounded(&raw).expect("parse att");
+        let prod_pk = *DsseEd25519SigningKey::from_seed([0x11; 32])
+            .verifying_key()
+            .as_bytes();
+        let spon_pk = *DsseEd25519SigningKey::from_seed([0x22; 32])
+            .verifying_key()
+            .as_bytes();
         let exp = VerifierAttestationExpectation {
             tenant_id: [0xaa; 16],
             repository_id: [0xbb; 16],
@@ -700,8 +721,13 @@ mod tests {
             base_head_id: [0xdd; 32],
             proposed_closure_root: [0xee; 32],
             required_check_receipt_digests: vec![[0x77; 32]],
-            producer_pubkey: None,
-            sponsor_pubkey: None,
+            producer_pubkey: Some(prod_pk),
+            sponsor_pubkey: Some(spon_pk),
+            enrolled_verifiers: vec![fgit_agent::EnrolledVerifierTrustRecord {
+                verifier_key_id: env.payload.verifier_key_id,
+                public_key: env.payload.verifier_pubkey,
+                established_facts: PartyFacts::all_unreported(),
+            }],
             revoked_verifier_keys: BTreeSet::new(),
             revoked_verifier_pubkeys: BTreeSet::new(),
             current_epoch: 10,

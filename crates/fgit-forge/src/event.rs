@@ -18,6 +18,7 @@ pub mod account;
 pub mod admission;
 pub mod agent_credential;
 pub mod attachment;
+pub mod autonomous_merge_policy;
 pub mod deploy_key;
 pub mod discussion;
 pub mod evidence_exchange;
@@ -40,6 +41,7 @@ pub mod repository_access;
 pub mod repository_ownership;
 pub mod review;
 pub mod team;
+pub mod verifier_key;
 pub mod workflow_check;
 use issue::{IssueAction, NativeIssueEvent};
 use pull_request::{NativePullRequestEvent, PullRequestAction};
@@ -95,6 +97,8 @@ const KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED: u32 = 46;
 const KIND_FOREIGN_EVIDENCE_IMPORTED: u32 = 47;
 const KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED_V2: u32 = 48;
 const KIND_FOREIGN_EVIDENCE_IMPORTED_V2: u32 = 49;
+const KIND_NATIVE_VERIFIER_KEY_CHANGED: u32 = 50;
+const KIND_AUTONOMOUS_MERGE_POLICY_CHANGED: u32 = 51;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -239,6 +243,10 @@ pub enum ForgeEventPayload {
     EvidenceExchangePolicyChangedNative(evidence_exchange::NativeEvidenceExchangePolicyEvent),
     /// Canonical verified foreign evidence record imported via `fgit-exchange`, required wire kind 47.
     ForeignEvidenceImportedNative(evidence_exchange::NativeForeignEvidenceEvent),
+    /// Canonical repository-controlled agent verifier key lifecycle, required wire kind 50.
+    VerifierKeyChangedNative(verifier_key::NativeVerifierKeyEvent),
+    /// Canonical repository-controlled autonomous merge policy, required wire kind 51.
+    AutonomousMergePolicyChangedNative(autonomous_merge_policy::NativeAutonomousMergePolicyEvent),
     /// Independent discussion lifecycle and conversation, required wire kind 24.
     DiscussionChangedNative(discussion::NativeDiscussionEvent),
     NotificationPreferenceChangedNative(notification::NativeNotificationEvent),
@@ -301,6 +309,8 @@ impl ForgeEventPayload {
                     KIND_FOREIGN_EVIDENCE_IMPORTED
                 }
             }
+            Self::VerifierKeyChangedNative(_) => KIND_NATIVE_VERIFIER_KEY_CHANGED,
+            Self::AutonomousMergePolicyChangedNative(_) => KIND_AUTONOMOUS_MERGE_POLICY_CHANGED,
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -464,6 +474,15 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_FOREIGN_EVIDENCE);
             out.write_raw(id.as_bytes());
+        }
+        AggregateId::VerifierKey(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_VERIFIER_KEY);
+            out.write_scalar(number.get());
+        }
+        AggregateId::AutonomousMergePolicy => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_AUTONOMOUS_MERGE_POLICY);
         }
         AggregateId::PullRequestConversation(number) => {
             out.write_scalar(0_u64);
@@ -633,6 +652,13 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
             Ok(AggregateId::ForeignEvidence(
                 evidence_exchange::ForeignEvidenceId::from_bytes(bytes),
             ))
+        }
+        crate::aggregate::AGGREGATE_KIND_VERIFIER_KEY => Ok(AggregateId::VerifierKey(counter(
+            "aggregate.verifier_key",
+            input.read_scalar::<u64>("aggregate.verifier_key")?,
+        )?)),
+        crate::aggregate::AGGREGATE_KIND_AUTONOMOUS_MERGE_POLICY => {
+            Ok(AggregateId::AutonomousMergePolicy)
         }
         crate::aggregate::AGGREGATE_KIND_PULL_REQUEST_CONVERSATION => {
             Ok(AggregateId::PullRequestConversation(counter(
@@ -848,6 +874,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
                 change.write(out)?
             }
         }
+        ForgeEventPayload::VerifierKeyChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::AutonomousMergePolicyChangedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out),
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -981,6 +1009,14 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_FOREIGN_EVIDENCE_IMPORTED_V2 => ForgeEventPayload::ForeignEvidenceImportedNative(
             evidence_exchange::NativeForeignEvidenceEvent::read_v2(input)?,
         ),
+        KIND_NATIVE_VERIFIER_KEY_CHANGED => ForgeEventPayload::VerifierKeyChangedNative(
+            verifier_key::NativeVerifierKeyEvent::read(input)?,
+        ),
+        KIND_AUTONOMOUS_MERGE_POLICY_CHANGED => {
+            ForgeEventPayload::AutonomousMergePolicyChangedNative(
+                autonomous_merge_policy::NativeAutonomousMergePolicyEvent::read(input)?,
+            )
+        }
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(
                 notification::NativeNotificationEvent::read(input)?,
@@ -1081,6 +1117,8 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
     external_subject_link::validate_event_shape(&event)?;
     principal_lifecycle::validate_event_shape(&event)?;
     evidence_exchange::validate_event_shape(&event)?;
+    verifier_key::validate_event(&event)?;
+    autonomous_merge_policy::validate_event(&event)?;
     notification::validate_event(&event)?;
     validate_queue(&event)?;
     workflow_check::validate_event(&event)?;
@@ -1169,6 +1207,11 @@ impl Counter for crate::aggregate::PrincipalTokenNumber {
     }
 }
 impl Counter for crate::aggregate::DeployKeyNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::aggregate::VerifierKeyNumber {
     fn build(value: u64) -> Option<Self> {
         Self::try_new(value)
     }

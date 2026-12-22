@@ -161,6 +161,29 @@ for idx, fmt in enumerate(("sha1", "sha256")):
     verif_pub = get_pubkey(verif_key, "verif")
     assert len({prod_pub, spon_pub, verif_pub}) == 3
 
+    # Enroll verifier key canonically via `fg agent verifier enroll` with established
+    # 7-dimension independence facts (required by canonical verifier trust root).
+    run_fg([
+        "agent", "verifier", "enroll", str(node_dir), TENANT, repo_id,
+        "--trusted-local", "--principal", OWNER,
+        "--expected-incarnation", incarnation,
+        "--idempotency-key", f"b7-enroll-verif-{fmt}",
+        "--number", "1",
+        "--verifier-principal", "55" * 16,
+        "--public-key", verif_pub,
+        "--label", f"independent-verifier-{fmt}",
+        "--scope", "all",
+        "--ref-scope", "all",
+        "--workspace-id", "5001",
+        "--credentials-id", "5002",
+        "--harness-id", "5003",
+        "--context-id", "5004",
+        "--oracle-id", "5005",
+        "--sponsor-id", "5006",
+        "--human-id", "5007",
+        "--object-format", fmt,
+    ])
+
     patch_path = area / "change.patch"
     patch_path.write_text(
         'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn status() -> &\'static str {\n-    "initial"\n+    "verified-external"\n }\n',
@@ -284,8 +307,6 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-key-file", str(verif_key),
         "--candidate-manifest", str(manifest_path),
         "--verifier-facts-seed", "7000",
-        "--issued-at-epoch", "1",
-        "--expires-at-epoch", "10000",
         "--output", str(valid_att),
     ]).stdout)
     j_ok = area / "j-ok"
@@ -366,8 +387,6 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-key-file", str(verif_key),
         "--candidate-manifest", str(manifest2),
         "--verifier-facts-seed", "7000",
-        "--issued-at-epoch", "1",
-        "--expires-at-epoch", "10000",
         "--output", str(revoked_att),
     ])
     r_rev = run_fg(native_base2(area / "j-rev") + [

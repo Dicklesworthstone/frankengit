@@ -683,6 +683,14 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(29);
             out.write_text("ForgeEntityId", evidence.label().as_str())?;
         }
+        ForgeEventKind::VerifierKeyChanged { verifier_key } => {
+            out.write_raw_byte(30);
+            out.write_text("ForgeEntityId", verifier_key.label().as_str())?;
+        }
+        ForgeEventKind::AutonomousMergePolicyChanged { policy } => {
+            out.write_raw_byte(31);
+            out.write_text("ForgeEntityId", policy.label().as_str())?;
+        }
         ForgeEventKind::WorkflowCheckObserved { check, source } => {
             out.write_raw_byte(8);
             out.write_text("ForgeEntityId", check.label().as_str())?;
