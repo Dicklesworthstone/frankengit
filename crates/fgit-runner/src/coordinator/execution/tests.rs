@@ -98,14 +98,7 @@ impl ContainmentSubstrate for Fixture {
         );
         Ok(SubstrateObservation {
             exit: self.exit,
-            usage: ResourceUsage {
-                cpu_micros: 2,
-                memory_bytes: self.memory,
-                disk_bytes: 3,
-                network_bytes: 0,
-                processes: 1,
-                wall_clock_millis: 4,
-            },
+            usage: ResourceUsage::measured(2, self.memory, 3, 0, 1, 4),
             reaped: RunnerReaped {
                 processes_reaped: 1,
                 containment: ContainmentClass::Cooperative,

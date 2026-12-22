@@ -370,8 +370,25 @@ impl FileOutputStore {
         capsule: &BuildInputCapsule,
         step: &LoweredWorkflowStep,
     ) -> Result<Option<&RetainedOutputExecution>, OutputStoreRefusal> {
+        self.retained_execution_by_commitment(trust, capsule.id().commitment(), step)
+    }
+
+    /// Inspect an exact historical receipt by its recorded capsule commitment
+    /// (for example, from an artifact or log provenance manifest). This read
+    /// grants no reuse permission; callers requiring containment must still
+    /// enforce [`CheckReceipt::require_isolation`].
+    pub fn retained_execution_by_commitment(
+        &self,
+        trust: &TrustDomain,
+        capsule_commitment: Commitment,
+        step: &LoweredWorkflowStep,
+    ) -> Result<Option<&RetainedOutputExecution>, OutputStoreRefusal> {
         self.healthy()?;
-        let key = ReuseKey::new(trust.clone(), capsule.id(), step.step_id().clone());
+        let key = ReuseKey::new(
+            trust.clone(),
+            crate::CapsuleId(capsule_commitment),
+            step.step_id().clone(),
+        );
         Ok(self.producers.get(&key))
     }
 

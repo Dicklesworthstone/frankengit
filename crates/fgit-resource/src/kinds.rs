@@ -577,6 +577,31 @@ pub enum SandboxProfile {
     VirtualMachine,
     /// An ephemeral container image.
     EphemeralImage,
+    /// Unsandboxed execution on the trusted host with no isolation boundary.
+    ///
+    /// Receipts carrying this profile are never acceptable to any policy that
+    /// requires process, container, or VM containment.
+    UnsandboxedTrustedHost,
+}
+
+impl SandboxProfile {
+    /// Whether this profile establishes an isolation boundary between user
+    /// code and the host service account.
+    #[must_use]
+    pub const fn is_isolated(self) -> bool {
+        !matches!(self, Self::UnsandboxedTrustedHost)
+    }
+
+    /// Stable canonical token for receipts and evidence records.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::ProcessIsolated => "process-isolated",
+            Self::VirtualMachine => "virtual-machine",
+            Self::EphemeralImage => "ephemeral-image",
+            Self::UnsandboxedTrustedHost => "unsandboxed-trusted-host",
+        }
+    }
 }
 
 /// The network policy a runner executes under.
@@ -588,6 +613,18 @@ pub enum NetworkPolicy {
     Allowlisted,
     /// Unrestricted egress; permitted only outside the truth plane.
     Unrestricted,
+}
+
+impl NetworkPolicy {
+    /// Stable canonical token for receipts and evidence records.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Allowlisted => "allowlisted",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
 }
 
 /// What the reserve phase binds for a runner slot.

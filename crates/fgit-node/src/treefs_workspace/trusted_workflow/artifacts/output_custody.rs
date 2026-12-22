@@ -21,19 +21,18 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
-use fgit_resource::kinds::{
-    ContainmentClass, ExitClass, NetworkPolicy, RunnerReaped, SandboxProfile,
-};
+use fgit_resource::kinds::{ContainmentClass, ExitClass, RunnerReaped};
 use fgit_runner::output_store::{
     FileOutputStore, OutputStoreLimits, OutputStorePin, OutputStoreRefusal, OutputStoreScope,
 };
-use fgit_runner::workflow::{JobOutcome, JobReport};
+use fgit_runner::workflow::{JobOutcome, JobReport, StepProcessUsage};
 use fgit_runner::{
     BuildCommand, BuildInputCapsule, CheckReceipt, Commitment, ContainmentSubstrate,
     DeterminismDeclaration, EnvironmentBinding, ExecutionRunId, JobRequest, LogRedactionReceipt,
-    LoweredWorkflowStep, ResourceCeilings, ResourceUsage, ReusePolicy, RunnerControlPlane,
-    RunnerPolicy, RunnerText, SandboxPlan, SecretBroker, SourceObject, SpotCheckSchedule,
-    SubstrateObservation, SubstrateRefusal, TrustDomain, WorkflowStepDeclaration,
+    LoweredWorkflowStep, ResourceCeilings, ResourceMeasurement, ResourceUsage, ReusePolicy,
+    RunnerControlPlane, RunnerPolicy, RunnerText, SandboxPlan, SecretBroker, SourceObject,
+    SpotCheckSchedule, SubstrateObservation, SubstrateRefusal, TrustDomain,
+    WorkflowStepDeclaration,
 };
 use fgit_types::{
     Digest, DigestBytes, GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryCommitId,
@@ -72,14 +71,79 @@ pub(super) struct JobCapsuleContext<'a> {
     pub(super) artifact_contract_json: &'a str,
 }
 
+/// Cumulative host-measured resource observations across the executed steps of
+/// one trusted-host workflow job.
+///
+/// Any dimension that was not observed for every executed step stays `None`
+/// (emitted as [`ResourceMeasurement::NotMeasured`]) rather than being
+/// underreported or fabricated.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::treefs_workspace::trusted_workflow) struct JobMeasuredUsage {
+    pub(super) steps_executed: u32,
+    pub(super) elapsed_millis: Option<u64>,
+    pub(super) cpu_micros: Option<u64>,
+    pub(super) peak_rss_bytes: Option<u64>,
+    cpu_complete: bool,
+    rss_complete: bool,
+}
+
+impl JobMeasuredUsage {
+    /// Folds one executed step's wall time and platform-measured process usage
+    /// into this job's running totals.
+    pub(in crate::treefs_workspace::trusted_workflow) fn record_step(
+        &mut self,
+        elapsed_millis: u64,
+        usage: StepProcessUsage,
+    ) {
+        let first = self.steps_executed == 0;
+        self.steps_executed = self.steps_executed.saturating_add(1);
+        self.elapsed_millis = Some(
+            self.elapsed_millis
+                .unwrap_or(0)
+                .saturating_add(elapsed_millis),
+        );
+        if first {
+            self.cpu_complete = usage.cpu_micros.is_some();
+            self.cpu_micros = usage.cpu_micros;
+            self.rss_complete = usage.peak_rss_bytes.is_some();
+            self.peak_rss_bytes = usage.peak_rss_bytes;
+        } else {
+            if self.cpu_complete {
+                match usage.cpu_micros {
+                    Some(step_cpu) => {
+                        self.cpu_micros =
+                            Some(self.cpu_micros.unwrap_or(0).saturating_add(step_cpu));
+                    }
+                    None => {
+                        self.cpu_complete = false;
+                        self.cpu_micros = None;
+                    }
+                }
+            }
+            if self.rss_complete {
+                match usage.peak_rss_bytes {
+                    Some(step_rss) => {
+                        self.peak_rss_bytes = Some(self.peak_rss_bytes.unwrap_or(0).max(step_rss));
+                    }
+                    None => {
+                        self.rss_complete = false;
+                        self.peak_rss_bytes = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Verified execution observation folded into a canonical [`CheckReceipt`].
 pub(super) struct JobReceiptObservation<'a> {
     pub(super) job_index: usize,
     pub(super) outcome: JobOutcome,
     pub(super) output_bindings: &'a [(&'a [u8], Digest)],
-    pub(super) total_payload_bytes: u64,
-    pub(super) elapsed_millis: u64,
-    pub(super) step_count: u32,
+    pub(super) elapsed_millis: Option<u64>,
+    pub(super) cpu_micros: Option<u64>,
+    pub(super) peak_rss_bytes: Option<u64>,
+    pub(super) processes_reaped: u32,
     pub(super) log_root_bytes: &'a [u8],
 }
 
@@ -356,8 +420,13 @@ pub(super) fn build_job_capsule(
 }
 
 /// Runs [`RunnerControlPlane`] admission and terminal settlement over the real
-/// observed job outcome and captured output/log commitments, returning a
-/// cryptographically verified [`CheckReceipt`].
+/// observed trusted-host job outcome and captured output/log commitments,
+/// returning a cryptographically verified [`CheckReceipt`].
+///
+/// Trusted-host execution enforces no sandbox isolation and no network egress
+/// restriction; the emitted receipt states `UnsandboxedTrustedHost` and
+/// `Unrestricted`, records real platform-measured quantities where available,
+/// and leaves unmeasured quantities explicitly `NotMeasured`.
 pub(super) fn emit_check_receipt(
     capsule: &BuildInputCapsule,
     trust_domain: &str,
@@ -367,25 +436,28 @@ pub(super) fn emit_check_receipt(
         RunnerText::parse("trust_domain", trust_domain)
             .map_err(|e| format!("runner trust domain: {e}"))?,
     );
-    let wall_clock_millis = obs.elapsed_millis.max(1);
-    let disk_bytes = obs.total_payload_bytes;
-    let processes = obs.step_count.max(1);
+    let wall_ceiling = obs.elapsed_millis.unwrap_or(0).saturating_add(3_600_000);
+    let cpu_ceiling = obs
+        .cpu_micros
+        .unwrap_or(0)
+        .saturating_add(u64::MAX / 4)
+        .max(1);
+    let memory_ceiling = obs
+        .peak_rss_bytes
+        .unwrap_or(0)
+        .saturating_add(u64::MAX / 4)
+        .max(1);
     let ceilings = ResourceCeilings::new(
+        cpu_ceiling,
+        memory_ceiling,
         u64::MAX / 4,
         u64::MAX / 4,
-        disk_bytes.saturating_add(64 * 1024 * 1024).max(1),
-        0,
-        processes.saturating_add(64),
-        wall_clock_millis.saturating_add(3_600_000),
+        obs.processes_reaped.saturating_add(64).max(1),
+        wall_ceiling.max(1),
     )
     .map_err(|e| format!("runner ceilings: {e}"))?;
-    let policy = RunnerPolicy::new(
-        trust,
-        SandboxProfile::ProcessIsolated,
-        NetworkPolicy::Denied,
-        ceilings,
-    )
-    .map_err(|e| format!("runner policy: {e}"))?;
+    let policy = RunnerPolicy::trusted_host_unsandboxed(trust, ceilings)
+        .map_err(|e| format!("runner policy: {e}"))?;
 
     let mut artifacts = Vec::with_capacity(obs.output_bindings.len());
     for (slot_tag, payload_digest) in obs.output_bindings {
@@ -417,15 +489,15 @@ pub(super) fn emit_check_receipt(
     let observation = SubstrateObservation {
         exit,
         usage: ResourceUsage {
-            cpu_micros: wall_clock_millis.saturating_mul(1000),
-            memory_bytes: disk_bytes,
-            disk_bytes,
-            network_bytes: 0,
-            processes,
-            wall_clock_millis,
+            cpu_micros: ResourceMeasurement::from_option(obs.cpu_micros),
+            memory_bytes: ResourceMeasurement::from_option(obs.peak_rss_bytes),
+            disk_bytes: ResourceMeasurement::NotMeasured,
+            network_bytes: ResourceMeasurement::NotMeasured,
+            processes: ResourceMeasurement::NotMeasured,
+            wall_clock_millis: ResourceMeasurement::from_option(obs.elapsed_millis),
         },
         reaped: RunnerReaped {
-            processes_reaped: processes,
+            processes_reaped: obs.processes_reaped,
             containment: ContainmentClass::Cooperative,
         },
         log_redaction,

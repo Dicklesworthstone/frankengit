@@ -62,14 +62,7 @@ fn policy_with_ceilings(domain: &str, resource_ceilings: ResourceCeilings) -> Ru
 }
 
 const fn usage(network_bytes: u64, processes: u32) -> ResourceUsage {
-    ResourceUsage {
-        cpu_micros: 1,
-        memory_bytes: 1,
-        disk_bytes: 1,
-        network_bytes,
-        processes,
-        wall_clock_millis: 1,
-    }
+    ResourceUsage::measured(1, 1, 1, network_bytes, processes, 1)
 }
 
 fn observation(

@@ -33,6 +33,7 @@ fn produced(value: &str) -> StepExecution {
             values,
             captured_bytes,
         }),
+        process_usage: crate::workflow::StepProcessUsage::default(),
     }
 }
 
@@ -116,6 +117,7 @@ impl WorkflowExecutor for Executor {
                     values: OutputValues::default(),
                     captured_bytes: 0,
                 }),
+                process_usage: crate::workflow::StepProcessUsage::default(),
             })
         })
     }
@@ -316,6 +318,7 @@ fn raw_output_capture_and_exported_values_share_the_cumulative_log_budget() {
         worker.replies.push_back(Ok(StepExecution {
             observation: consumer,
             outputs: None,
+            process_usage: crate::workflow::StepProcessUsage::default(),
         }));
         let report = run(SOURCE, &mut worker, total);
         assert_eq!(report.jobs[0].outcome, JobOutcome::Succeeded);

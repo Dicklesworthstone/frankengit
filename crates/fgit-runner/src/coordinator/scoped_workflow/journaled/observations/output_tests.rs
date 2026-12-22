@@ -100,6 +100,7 @@ impl WorkflowExecutor for Worker {
                 retain_workspace: self.outcome == StepOutcome::ContainmentFailure,
             },
             outputs,
+            process_usage: crate::workflow::StepProcessUsage::default(),
         })
     }
 }

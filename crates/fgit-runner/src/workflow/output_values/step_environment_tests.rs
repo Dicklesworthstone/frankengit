@@ -8,6 +8,7 @@ fn unnamed() -> StepExecution {
     StepExecution {
         observation: observed(),
         outputs: None,
+        process_usage: crate::workflow::StepProcessUsage::default(),
     }
 }
 

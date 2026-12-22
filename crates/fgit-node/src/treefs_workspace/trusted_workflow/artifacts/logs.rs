@@ -100,6 +100,7 @@ impl Collector<'_> {
     /// from execution cancellation. This method cannot start or replay a step.
     /// Newly acquired stage responsibility is settled even when that allowance
     /// expires. Earlier stages remain owned by their original caller.
+    #[cfg(test)]
     pub(in crate::treefs_workspace::trusted_workflow) fn capture_logs(
         &mut self,
         index: usize,
@@ -109,8 +110,22 @@ impl Collector<'_> {
         stages: &mut Vec<PathBuf>,
         live: &dyn Fn() -> bool,
     ) -> Result<(), WorkerFailure> {
+        self.capture_logs_with_usage(index, report, None, root, directory, stages, live)
+    }
+
+    pub(in crate::treefs_workspace::trusted_workflow) fn capture_logs_with_usage(
+        &mut self,
+        index: usize,
+        report: &JobReport,
+        measured: Option<&super::JobMeasuredUsage>,
+        root: &File,
+        directory: &Path,
+        stages: &mut Vec<PathBuf>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), WorkerFailure> {
         let prior_stages = stages.len();
-        let result = self.capture_logs_inner(index, report, root, directory, stages, live);
+        let result =
+            self.capture_logs_inner(index, report, measured, root, directory, stages, live);
         while stages.len() > prior_stages {
             if let Err(cleanup) = remove_stage(stages) {
                 let detail = match &result {
@@ -127,6 +142,7 @@ impl Collector<'_> {
         &mut self,
         index: usize,
         report: &JobReport,
+        measured: Option<&super::JobMeasuredUsage>,
         root: &File,
         directory: &Path,
         stages: &mut Vec<PathBuf>,
@@ -184,9 +200,13 @@ impl Collector<'_> {
                 job_index: index,
                 outcome: report.outcome,
                 output_bindings: &bindings,
-                total_payload_bytes: total as u64,
-                elapsed_millis,
-                step_count: u32::try_from(report.steps.len()).unwrap_or(u32::MAX),
+                elapsed_millis: Some(elapsed_millis),
+                cpu_micros: measured.and_then(|u| u.cpu_micros),
+                peak_rss_bytes: measured.and_then(|u| u.peak_rss_bytes),
+                processes_reaped: measured.map_or_else(
+                    || u32::try_from(report.steps.len()).unwrap_or(u32::MAX),
+                    |u| u.steps_executed,
+                ),
                 log_root_bytes: &log_root_bytes,
             },
         )?;

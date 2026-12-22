@@ -961,6 +961,7 @@ fn run_inputs<A: GitHashAlgorithm>(
         capture_paths: Vec::new(),
         retained: false,
         job_index: 0,
+        current_job_usage: artifacts::JobMeasuredUsage::default(),
         artifacts: collector,
         shared_inputs,
     };
@@ -1042,6 +1043,7 @@ struct Executor<'a, A: GitHashAlgorithm> {
     capture_paths: Vec<PathBuf>,
     retained: bool,
     job_index: usize,
+    current_job_usage: artifacts::JobMeasuredUsage,
     artifacts: Option<artifacts::Collector<'a>>,
     shared_inputs: shared_inputs::SharedInputs,
 }
@@ -1056,6 +1058,7 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
             return Err(WorkerFailure::new("previous job is not quiescent", true));
         }
         self.job_index = index;
+        self.current_job_usage = artifacts::JobMeasuredUsage::default();
         let (plan, input_receipt) = match &self.artifacts {
             Some(collector) => match collector.prepare_inputs(
                 self.plan.clone(),
@@ -1224,6 +1227,12 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
             &|| !self.control.interrupt_requested() && live(),
         );
         drop(step);
+        if let Ok(ref execution) = executed {
+            self.current_job_usage.record_step(
+                execution.observation.elapsed_millis,
+                execution.process_usage,
+            );
+        }
         // Keep the actual step observation, including any retention duty.
         // The scheduler observes cancellation before another step or a green
         // job result, and still owns workspace close and the terminal journal.
@@ -1249,6 +1258,18 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
         job: &WorkflowJob,
         live: &dyn Fn() -> bool,
     ) -> Result<(), WorkerFailure> {
+        self.capture_job_outputs_for_outcome(
+            job,
+            fgit_runner::workflow::JobOutcome::Succeeded,
+            live,
+        )
+    }
+    fn capture_job_outputs_for_outcome(
+        &mut self,
+        job: &WorkflowJob,
+        outcome: fgit_runner::workflow::JobOutcome,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), WorkerFailure> {
         let (workspace, _) = self
             .current
             .as_ref()
@@ -1267,6 +1288,8 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
             workspace,
             self.job_index,
             &job.id,
+            outcome,
+            &self.current_job_usage,
             &self.parent,
             &self.directory,
             &mut self.capture_paths,
@@ -1288,9 +1311,10 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
         };
         // The job workspace has closed (or is explicitly retained). The collector
         // reads only owned StepObservation bytes and settles its new stage files.
-        let captured = collector.capture_logs(
+        let captured = collector.capture_logs_with_usage(
             self.job_index,
             report,
+            Some(&self.current_job_usage),
             &self.parent,
             &self.directory,
             &mut self.capture_paths,

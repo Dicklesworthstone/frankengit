@@ -689,6 +689,15 @@ where
     ) -> Result<(), WorkerFailure> {
         self.inner.capture_job_outputs(job, live)
     }
+    fn capture_job_outputs_for_outcome(
+        &mut self,
+        job: &fgit_schema::workflow::Job,
+        outcome: JobOutcome,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), WorkerFailure> {
+        self.inner
+            .capture_job_outputs_for_outcome(job, outcome, live)
+    }
     fn has_job_logs(&self) -> bool {
         self.inner.has_job_logs()
     }

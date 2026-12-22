@@ -37,6 +37,7 @@ pub use inputs::{
     TrustedWorkflowArtifactInputReceipt, TrustedWorkflowJobArtifactInputs,
 };
 pub use logs::{TrustedWorkflowJobLogs, TrustedWorkflowLogStream, TrustedWorkflowStepLog};
+pub(super) use output_custody::JobMeasuredUsage;
 pub use output_custody::{
     active_trusted_shell_reuse_policy, open_output_store_custody, output_store_directory,
     output_store_scope, read_output_store_pin,
@@ -578,13 +579,17 @@ impl<'a> Collector<'a> {
         workspace: &SparseWorkspace<A>,
         index: usize,
         job: &str,
+        outcome: JobOutcome,
+        measured: &JobMeasuredUsage,
         root: &File,
         directory: &Path,
         stages: &mut Vec<PathBuf>,
         live: &dyn Fn() -> bool,
     ) -> Result<(), WorkerFailure> {
-        self.capture_inner(workspace, index, job, root, directory, stages, live)
-            .map_err(|detail| WorkerFailure::new(format!("artifact custody: {detail}"), false))
+        self.capture_inner(
+            workspace, index, job, outcome, measured, root, directory, stages, live,
+        )
+        .map_err(|detail| WorkerFailure::new(format!("artifact custody: {detail}"), false))
     }
 
     fn capture_inner<A: GitHashAlgorithm>(
@@ -592,6 +597,8 @@ impl<'a> Collector<'a> {
         workspace: &SparseWorkspace<A>,
         index: usize,
         job: &str,
+        outcome: JobOutcome,
+        measured: &JobMeasuredUsage,
         root: &File,
         directory: &Path,
         stages: &mut Vec<PathBuf>,
@@ -619,7 +626,6 @@ impl<'a> Collector<'a> {
         // 1. Read, validate, and budget-charge every selected output before
         //    minting the runner CheckReceipt or publishing any custody record.
         let mut captured_files = Vec::with_capacity(selected.len());
-        let mut total_payload_bytes: u64 = 0;
         for selection in selected {
             let maximum = self
                 .session
@@ -637,7 +643,6 @@ impl<'a> Collector<'a> {
                 })?;
             self.session.charge(body.len())?;
             let payload_sha256 = digest(&body);
-            total_payload_bytes = total_payload_bytes.saturating_add(body.len() as u64);
             captured_files.push((selection, body, mode, payload_sha256));
         }
         // 2. Bind canonical BuildInputCapsule & runner CheckReceipt before
@@ -661,11 +666,12 @@ impl<'a> Collector<'a> {
             self.session.config.trust_domain(),
             &output_custody::JobReceiptObservation {
                 job_index: index,
-                outcome: JobOutcome::Succeeded,
+                outcome,
                 output_bindings: &bindings,
-                total_payload_bytes,
-                elapsed_millis: 1,
-                step_count: 1,
+                elapsed_millis: measured.elapsed_millis,
+                cpu_micros: measured.cpu_micros,
+                peak_rss_bytes: measured.peak_rss_bytes,
+                processes_reaped: measured.steps_executed,
                 log_root_bytes: &output_root_bytes,
             },
         )?;

@@ -98,6 +98,7 @@ fn skipped_named_steps_have_status_without_fabricating_observations() {
     let mut worker = Executor::new(StepExecution {
         observation: observed(),
         outputs: None,
+        process_usage: crate::workflow::StepProcessUsage::default(),
     });
     let report = run(source, &mut worker, 65536);
     assert_eq!(worker.scripts, ["skipped-outcome", "skipped-conclusion"]);

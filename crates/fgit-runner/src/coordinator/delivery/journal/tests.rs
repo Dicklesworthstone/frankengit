@@ -641,14 +641,7 @@ impl ContainmentSubstrate for Substrate {
     ) -> Result<crate::SubstrateObservation, crate::SubstrateRefusal> {
         Ok(crate::SubstrateObservation {
             exit: fgit_resource::kinds::ExitClass::Succeeded,
-            usage: crate::ResourceUsage {
-                cpu_micros: 1,
-                memory_bytes: 1,
-                disk_bytes: 1,
-                network_bytes: 0,
-                processes: 1,
-                wall_clock_millis: 1,
-            },
+            usage: crate::ResourceUsage::measured(1, 1, 1, 0, 1, 1),
             reaped: fgit_resource::kinds::RunnerReaped {
                 processes_reaped: 1,
                 containment: fgit_resource::kinds::ContainmentClass::Cooperative,

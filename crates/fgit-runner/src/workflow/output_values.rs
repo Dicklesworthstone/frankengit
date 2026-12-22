@@ -15,10 +15,22 @@ pub struct StepOutputObservation {
     pub captured_bytes: usize,
 }
 
+/// Platform-measured resource observations for one trusted-host step process
+/// group. Unmeasured dimensions remain `None` rather than being fabricated.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StepProcessUsage {
+    /// Child CPU time (user + system, including reaped descendants) observed
+    /// from `/proc/<pid>/stat` at reap, in microseconds.
+    pub cpu_micros: Option<u64>,
+    /// Peak resident set size (`VmHWM`) observed for the child process, in bytes.
+    pub peak_rss_bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StepExecution {
     pub observation: StepObservation,
     pub outputs: Option<StepOutputObservation>,
+    pub process_usage: StepProcessUsage,
 }
 
 /// Normalize an adapter's capture before arithmetic or dependency resolution.

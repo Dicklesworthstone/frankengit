@@ -64,14 +64,7 @@ impl ContainmentSubstrate for MockSubstrate {
         if self.fail {
             Ok(SubstrateObservation {
                 exit: ExitClass::Failed,
-                usage: ResourceUsage {
-                    cpu_micros: 10,
-                    memory_bytes: 1024,
-                    disk_bytes: 512,
-                    network_bytes: 0,
-                    processes: 1,
-                    wall_clock_millis: 15,
-                },
+                usage: ResourceUsage::measured(10, 1024, 512, 0, 1, 15),
                 reaped: RunnerReaped {
                     processes_reaped: 1,
                     containment: ContainmentClass::Cooperative,
@@ -86,14 +79,7 @@ impl ContainmentSubstrate for MockSubstrate {
         } else {
             Ok(SubstrateObservation {
                 exit: ExitClass::Succeeded,
-                usage: ResourceUsage {
-                    cpu_micros: 20,
-                    memory_bytes: 2048,
-                    disk_bytes: 1024,
-                    network_bytes: 0,
-                    processes: 1,
-                    wall_clock_millis: 25,
-                },
+                usage: ResourceUsage::measured(20, 2048, 1024, 0, 1, 25),
                 reaped: RunnerReaped {
                     processes_reaped: 1,
                     containment: ContainmentClass::Cooperative,

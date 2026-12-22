@@ -7,9 +7,10 @@ use crate::{
     ContainmentFailureKind, DeterminismDeclaration, EnvironmentBinding, ExecutionRunId,
     LogRedactionReceipt, LoweredWorkflowStep, MAX_ARTIFACTS, MAX_COMMAND_ARGUMENTS,
     MAX_ENVIRONMENT_BINDINGS, MAX_RUNNER_TEXT_BYTES, MAX_SECRET_LEASES, MAX_SOURCE_OBJECTS,
-    ResourceDimension, ResourceUsage, ReuseClass, ReuseKey, ReusePolicy, RunnerText, SourceObject,
-    SpotCheckSchedule, SubstrateObservation, SubstrateRefusal, TrustDomain, VerificationLane,
-    WorkflowStepDeclaration, has_duplicate_commitment, receipt_evidence_parts,
+    ResourceDimension, ResourceMeasurement, ResourceUsage, ReuseClass, ReuseKey, ReusePolicy,
+    RunnerText, SourceObject, SpotCheckSchedule, SubstrateObservation, SubstrateRefusal,
+    TrustDomain, VerificationLane, WorkflowStepDeclaration, has_duplicate_commitment,
+    receipt_evidence_parts,
 };
 use fgit_codec::{DecodeLimits, decode_body};
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes};
@@ -62,6 +63,12 @@ pub(super) fn execution_bytes(
         + receipt.evidence().frame().len()
 }
 
+const fn is_v1_receipt(receipt: &CheckReceipt) -> bool {
+    matches!(receipt.sandbox_profile(), SandboxProfile::ProcessIsolated)
+        && matches!(receipt.network_policy(), NetworkPolicy::Denied)
+        && receipt.usage().all_measured()
+}
+
 pub(super) fn encode(
     operation: &Operation,
     limits: OutputStoreLimits,
@@ -79,18 +86,20 @@ pub(super) fn encode(
             policy,
             execution,
         } => {
-            out.byte(1)?;
+            let v2 = !is_v1_receipt(&execution.receipt);
+            out.byte(if v2 { 4 } else { 1 })?;
             out.text(trust.name())?;
             out.step(step)?;
             out.policy(policy)?;
-            out.execution(execution, trust)?;
+            out.execution(execution, trust, v2)?;
         }
         Operation::SpotCheck { key, execution } => {
-            out.byte(2)?;
+            let v2 = !is_v1_receipt(&execution.receipt);
+            out.byte(if v2 { 5 } else { 2 })?;
             out.text(key.trust_domain().name())?;
             out.commitment(key.capsule_id().commitment())?;
             out.text(key.step_id())?;
-            out.execution(execution, key.trust_domain())?;
+            out.execution(execution, key.trust_domain(), v2)?;
         }
         Operation::Reverify {
             class,
@@ -99,7 +108,8 @@ pub(super) fn encode(
             policy,
             executions,
         } => {
-            out.byte(3)?;
+            let v2 = executions.iter().any(|e| !is_v1_receipt(&e.receipt));
+            out.byte(if v2 { 6 } else { 3 })?;
             out.text(class.trust_domain().name())?;
             out.text(class.step_id())?;
             out.commitment(*expected_negative)?;
@@ -107,7 +117,7 @@ pub(super) fn encode(
             out.policy(policy)?;
             out.count(executions.len(), limits.entries)?;
             for execution in executions {
-                out.execution(execution, class.trust_domain())?;
+                out.execution(execution, class.trust_domain(), v2)?;
             }
         }
     }
@@ -121,11 +131,12 @@ pub(super) fn decode(
 ) -> Result<Operation, OutputStoreRefusal> {
     let mut input = Input { bytes, live };
     let operation = match input.byte()? {
-        1 => {
+        tag @ (1 | 4) => {
+            let v2 = tag == 4;
             let trust = TrustDomain::new(input.text()?);
             let step = input.step()?;
             let policy = input.policy()?;
-            let execution = input.execution(&trust)?;
+            let execution = input.execution(&trust, v2)?;
             Operation::Record {
                 trust,
                 step,
@@ -133,17 +144,19 @@ pub(super) fn decode(
                 execution,
             }
         }
-        2 => {
+        tag @ (2 | 5) => {
+            let v2 = tag == 5;
             let trust = TrustDomain::new(input.text()?);
             let capsule = crate::CapsuleId(input.commitment()?);
             let step = input.text()?;
-            let execution = input.execution(&trust)?;
+            let execution = input.execution(&trust, v2)?;
             Operation::SpotCheck {
                 key: ReuseKey::new(trust, capsule, step),
                 execution,
             }
         }
-        3 => {
+        tag @ (3 | 6) => {
+            let v2 = tag == 6;
             let class = ReuseClass {
                 trust_domain: TrustDomain::new(input.text()?),
                 step_id: input.text()?,
@@ -154,7 +167,7 @@ pub(super) fn decode(
             let count = input.count(limits.entries, 1)?;
             let mut executions = Vec::with_capacity(count);
             for _ in 0..count {
-                executions.push(input.execution(class.trust_domain())?);
+                executions.push(input.execution(class.trust_domain(), v2)?);
             }
             Operation::Reverify {
                 class,
@@ -260,26 +273,85 @@ impl Output<'_> {
         &mut self,
         execution: &RetainedOutputExecution,
         trust: &TrustDomain,
+        v2: bool,
     ) -> Result<(), OutputStoreRefusal> {
         validate_receipt(&execution.capsule, trust, &execution.receipt)?;
         self.capsule(&execution.capsule)?;
         self.text(execution.run_id.as_text())?;
-        self.receipt(&execution.receipt)
+        self.receipt(&execution.receipt, v2)
     }
-    fn receipt(&mut self, receipt: &CheckReceipt) -> Result<(), OutputStoreRefusal> {
+    fn receipt(&mut self, receipt: &CheckReceipt, v2: bool) -> Result<(), OutputStoreRefusal> {
+        if v2 {
+            self.byte(sandbox_code(receipt.sandbox_profile()))?;
+            self.byte(network_code(receipt.network_policy()))?;
+        }
         self.u64(receipt.logical_order())?;
         self.outcome(receipt.outcome())?;
         let usage = receipt.usage();
-        for value in [
-            usage.cpu_micros,
-            usage.memory_bytes,
-            usage.disk_bytes,
-            usage.network_bytes,
-        ] {
-            self.u64(value)?;
+        if v2 {
+            let mut mask = 0_u8;
+            if usage.cpu_micros.is_measured() {
+                mask |= 1 << 0;
+            }
+            if usage.memory_bytes.is_measured() {
+                mask |= 1 << 1;
+            }
+            if usage.disk_bytes.is_measured() {
+                mask |= 1 << 2;
+            }
+            if usage.network_bytes.is_measured() {
+                mask |= 1 << 3;
+            }
+            if usage.processes.is_measured() {
+                mask |= 1 << 4;
+            }
+            if usage.wall_clock_millis.is_measured() {
+                mask |= 1 << 5;
+            }
+            self.byte(mask)?;
+            if let ResourceMeasurement::Measured(value) = usage.cpu_micros {
+                self.u64(value)?;
+            }
+            if let ResourceMeasurement::Measured(value) = usage.memory_bytes {
+                self.u64(value)?;
+            }
+            if let ResourceMeasurement::Measured(value) = usage.disk_bytes {
+                self.u64(value)?;
+            }
+            if let ResourceMeasurement::Measured(value) = usage.network_bytes {
+                self.u64(value)?;
+            }
+            if let ResourceMeasurement::Measured(value) = usage.processes {
+                self.u32(value)?;
+            }
+            if let ResourceMeasurement::Measured(value) = usage.wall_clock_millis {
+                self.u64(value)?;
+            }
+        } else {
+            let (
+                ResourceMeasurement::Measured(cpu_micros),
+                ResourceMeasurement::Measured(memory_bytes),
+                ResourceMeasurement::Measured(disk_bytes),
+                ResourceMeasurement::Measured(network_bytes),
+                ResourceMeasurement::Measured(processes),
+                ResourceMeasurement::Measured(wall_clock_millis),
+            ) = (
+                usage.cpu_micros,
+                usage.memory_bytes,
+                usage.disk_bytes,
+                usage.network_bytes,
+                usage.processes,
+                usage.wall_clock_millis,
+            )
+            else {
+                return Err(OutputStoreRefusal::UnsupportedReceipt);
+            };
+            for value in [cpu_micros, memory_bytes, disk_bytes, network_bytes] {
+                self.u64(value)?;
+            }
+            self.u32(processes)?;
+            self.u64(wall_clock_millis)?;
         }
-        self.u32(usage.processes)?;
-        self.u64(usage.wall_clock_millis)?;
         self.count(receipt.artifacts().len(), MAX_ARTIFACTS)?;
         for artifact in receipt.artifacts() {
             self.commitment(*artifact)?;
@@ -331,6 +403,12 @@ impl Output<'_> {
                     }
                     SubstrateRefusal::OutputCaptureLimitExceeded => self.byte(6),
                 }
+            }
+            CheckOutcome::ContainmentFailure {
+                kind: ContainmentFailureKind::UnmeasuredResourceDimension { dimension },
+            } => {
+                self.byte(7)?;
+                self.byte(dimension_code(dimension))
             }
         }
     }
@@ -459,10 +537,11 @@ impl<'a> Input<'a> {
     fn execution(
         &mut self,
         trust: &TrustDomain,
+        v2: bool,
     ) -> Result<RetainedOutputExecution, OutputStoreRefusal> {
         let capsule = self.capsule()?;
         let run_id = ExecutionRunId(self.text()?);
-        let receipt = self.receipt(&capsule, trust)?;
+        let receipt = self.receipt(&capsule, trust, v2)?;
         Ok(RetainedOutputExecution {
             capsule,
             run_id,
@@ -473,16 +552,67 @@ impl<'a> Input<'a> {
         &mut self,
         capsule: &BuildInputCapsule,
         trust: &TrustDomain,
+        v2: bool,
     ) -> Result<CheckReceipt, OutputStoreRefusal> {
+        let (sandbox, network) = if v2 {
+            (self.sandbox()?, self.network()?)
+        } else {
+            (SandboxProfile::ProcessIsolated, NetworkPolicy::Denied)
+        };
         let logical_order = self.u64()?;
         let outcome = self.outcome()?;
-        let usage = ResourceUsage {
-            cpu_micros: self.u64()?,
-            memory_bytes: self.u64()?,
-            disk_bytes: self.u64()?,
-            network_bytes: self.u64()?,
-            processes: self.u32()?,
-            wall_clock_millis: self.u64()?,
+        let usage = if v2 {
+            let mask = self.byte()?;
+            if (mask & !0b0011_1111) != 0 {
+                return Err(OutputStoreRefusal::CorruptJournal);
+            }
+            let cpu_micros = if (mask & (1 << 0)) != 0 {
+                ResourceMeasurement::Measured(self.u64()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            let memory_bytes = if (mask & (1 << 1)) != 0 {
+                ResourceMeasurement::Measured(self.u64()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            let disk_bytes = if (mask & (1 << 2)) != 0 {
+                ResourceMeasurement::Measured(self.u64()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            let network_bytes = if (mask & (1 << 3)) != 0 {
+                ResourceMeasurement::Measured(self.u64()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            let processes = if (mask & (1 << 4)) != 0 {
+                ResourceMeasurement::Measured(self.u32()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            let wall_clock_millis = if (mask & (1 << 5)) != 0 {
+                ResourceMeasurement::Measured(self.u64()?)
+            } else {
+                ResourceMeasurement::NotMeasured
+            };
+            ResourceUsage {
+                cpu_micros,
+                memory_bytes,
+                disk_bytes,
+                network_bytes,
+                processes,
+                wall_clock_millis,
+            }
+        } else {
+            ResourceUsage::measured(
+                self.u64()?,
+                self.u64()?,
+                self.u64()?,
+                self.u64()?,
+                self.u32()?,
+                self.u64()?,
+            )
         };
         let count = self.count(MAX_ARTIFACTS, 32)?;
         let mut artifacts = Vec::with_capacity(count);
@@ -511,7 +641,7 @@ impl<'a> Input<'a> {
             command: capsule.command().clone(),
             cache_namespace: CacheNamespace::for_capsule(trust, capsule),
             logical_order,
-            runner_request: expected_request(capsule, trust)?,
+            runner_request: expected_request(capsule, trust, sandbox, network)?,
             outcome,
             usage,
             artifacts,
@@ -527,6 +657,23 @@ impl<'a> Input<'a> {
         };
         validate_receipt(capsule, trust, &receipt)?;
         Ok(receipt)
+    }
+    fn sandbox(&mut self) -> Result<SandboxProfile, OutputStoreRefusal> {
+        Ok(match self.byte()? {
+            0 => SandboxProfile::ProcessIsolated,
+            1 => SandboxProfile::VirtualMachine,
+            2 => SandboxProfile::EphemeralImage,
+            3 => SandboxProfile::UnsandboxedTrustedHost,
+            _ => return Err(OutputStoreRefusal::CorruptJournal),
+        })
+    }
+    fn network(&mut self) -> Result<NetworkPolicy, OutputStoreRefusal> {
+        Ok(match self.byte()? {
+            0 => NetworkPolicy::Denied,
+            1 => NetworkPolicy::Allowlisted,
+            2 => NetworkPolicy::Unrestricted,
+            _ => return Err(OutputStoreRefusal::CorruptJournal),
+        })
     }
     fn outcome(&mut self) -> Result<CheckOutcome, OutputStoreRefusal> {
         Ok(match self.byte()? {
@@ -560,6 +707,11 @@ impl<'a> Input<'a> {
                     _ => return Err(OutputStoreRefusal::CorruptJournal),
                 },
             },
+            7 => CheckOutcome::ContainmentFailure {
+                kind: ContainmentFailureKind::UnmeasuredResourceDimension {
+                    dimension: self.dimension()?,
+                },
+            },
             _ => return Err(OutputStoreRefusal::CorruptJournal),
         })
     }
@@ -587,18 +739,37 @@ const fn dimension_code(dimension: ResourceDimension) -> u8 {
     }
 }
 
+const fn sandbox_code(profile: SandboxProfile) -> u8 {
+    match profile {
+        SandboxProfile::ProcessIsolated => 0,
+        SandboxProfile::VirtualMachine => 1,
+        SandboxProfile::EphemeralImage => 2,
+        SandboxProfile::UnsandboxedTrustedHost => 3,
+    }
+}
+
+const fn network_code(network: NetworkPolicy) -> u8 {
+    match network {
+        NetworkPolicy::Denied => 0,
+        NetworkPolicy::Allowlisted => 1,
+        NetworkPolicy::Unrestricted => 2,
+    }
+}
+
 fn expected_request(
     capsule: &BuildInputCapsule,
     trust: &TrustDomain,
+    sandbox: SandboxProfile,
+    network: NetworkPolicy,
 ) -> Result<RunnerRequest, OutputStoreRefusal> {
     let opaque = |commitment: Commitment| {
         OpaqueHandle::new(commitment.digest().bytes().as_bytes())
             .map_err(|_| OutputStoreRefusal::ReceiptBindingMismatch)
     };
     Ok(RunnerRequest {
-        sandbox: SandboxProfile::ProcessIsolated,
+        sandbox,
         toolchain: opaque(capsule.toolchain_commitment())?,
-        network: NetworkPolicy::Denied,
+        network,
         cache_namespace: opaque(CacheNamespace::for_capsule(trust, capsule).commitment())?,
     })
 }
@@ -613,7 +784,13 @@ pub(super) fn validate_receipt(
     if receipt.capsule_id() != capsule.id()
         || receipt.command() != capsule.command()
         || receipt.cache_namespace() != CacheNamespace::for_capsule(trust, capsule)
-        || receipt.runner_request() != expected_request(capsule, trust)?
+        || receipt.runner_request()
+            != expected_request(
+                capsule,
+                trust,
+                receipt.sandbox_profile(),
+                receipt.network_policy(),
+            )?
         || receipt.artifacts().len() > MAX_ARTIFACTS
         || has_duplicate_commitment(receipt.artifacts())
         || usize::from(receipt.revoked_secrets()) > MAX_SECRET_LEASES
@@ -636,6 +813,8 @@ pub(super) fn validate_receipt(
     let expected = receipt_evidence_parts(
         capsule,
         receipt.logical_order(),
+        receipt.sandbox_profile(),
+        receipt.network_policy(),
         receipt.outcome(),
         &observation,
     )

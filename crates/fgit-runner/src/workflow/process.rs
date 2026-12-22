@@ -5,7 +5,7 @@
 
 use super::{
     StepContext, StepExecution, StepLimits, StepObservation, StepOutcome, StepOutputObservation,
-    WorkerFailure, shell_command,
+    StepProcessUsage, WorkerFailure, shell_command,
 };
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -111,6 +111,7 @@ pub fn run_trusted_step_with_output_values(
                 values: Default::default(),
                 captured_bytes: 0,
             }),
+            process_usage: StepProcessUsage::default(),
         });
     }
     let output = stdout
@@ -127,6 +128,7 @@ pub fn run_trusted_step_with_output_values(
                 values: Default::default(),
                 captured_bytes: 0,
             }),
+            process_usage: StepProcessUsage::default(),
         });
     }
     // Interpreter paths and flags belong to the native adapter. Workflow text
@@ -153,7 +155,9 @@ pub fn run_trusted_step_with_output_values(
         .spawn()
         .map_err(|e| WorkerFailure::new(format!("spawn trusted shell: {e}"), false))?;
     let mut child = ProcessGroup::new(child);
+    child.sample_resources();
     loop {
+        child.sample_resources();
         match child.exited() {
             Ok(true) => {
                 let completion =
@@ -251,10 +255,12 @@ pub fn run_trusted_step_with_output_values(
         .as_ref()
         .map(|capture| capture.finish(&mut result, started + limits.timeout, live))
         .transpose()?;
+    let process_usage = child.process_usage();
     result.elapsed_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(StepExecution {
         observation: result,
         outputs,
+        process_usage,
     })
 }
 fn capture(file: &File, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {

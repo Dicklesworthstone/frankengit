@@ -174,7 +174,12 @@ impl CoordinatorObligationLedger {
         verified_containment: bool,
     ) -> Result<(), CoordinatorRefusal> {
         let reserved_cpu = reserved.reserved().get(Grade::CpuMicros);
-        let actual_cpu = receipt.usage().cpu_micros.min(reserved_cpu);
+        let actual_cpu = receipt
+            .usage()
+            .cpu_micros
+            .measured()
+            .unwrap_or(reserved_cpu)
+            .min(reserved_cpu);
         let actual = ResourceVector::single(Grade::CpuMicros, actual_cpu);
         let committed = match reserved.commit(receipt.runner_finished(), &actual) {
             Ok(committed) => committed,
@@ -728,14 +733,7 @@ mod tests {
             ) -> Result<SubstrateObservation, SubstrateRefusal> {
                 Ok(SubstrateObservation {
                     exit: ExitClass::Succeeded,
-                    usage: ResourceUsage {
-                        cpu_micros: 10,
-                        memory_bytes: 1024,
-                        disk_bytes: 0,
-                        network_bytes: 0,
-                        processes: 1,
-                        wall_clock_millis: 5,
-                    },
+                    usage: ResourceUsage::measured(10, 1024, 0, 0, 1, 5),
                     reaped: RunnerReaped {
                         processes_reaped: 1,
                         containment: ContainmentClass::Cooperative,

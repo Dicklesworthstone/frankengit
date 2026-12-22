@@ -2,6 +2,7 @@
 //! The unreaped direct child pins its numeric PID/PGID. Never signal a group
 //! after reaping that child: its numeric identity may then name somebody else.
 //! This is trusted-host cleanup, not a sandbox for processes that escape groups.
+use super::super::StepProcessUsage;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, test_kill_process, waitid,
 };
@@ -15,6 +16,9 @@ const DRAIN: Duration = Duration::from_secs(3);
 const MAX_PROC_ENTRIES: usize = 16_384;
 const MAX_STAT_BYTES: usize = 4096;
 const MAX_STATUS_BYTES: usize = 16 * 1024;
+const MAX_AUXV_BYTES: usize = 8192;
+const AT_NULL: usize = 0;
+const AT_CLKTCK: usize = 17;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CompletionStop {
@@ -33,6 +37,8 @@ pub(super) struct ProcessGroup {
     pid: Pid,
     finalized: bool,
     ownership_lost: bool,
+    cpu_micros: Option<u64>,
+    peak_rss_bytes: Option<u64>,
 }
 impl ProcessGroup {
     // Caller must spawn with process_group(0), and must never independently
@@ -44,6 +50,32 @@ impl ProcessGroup {
             pid,
             finalized: false,
             ownership_lost: false,
+            cpu_micros: None,
+            peak_rss_bytes: None,
+        }
+    }
+
+    /// Samples `/proc/<pid>/status` (`VmHWM`) for the live child process.
+    ///
+    /// On Linux, a zombie releases its `mm` before reap, so sampling while the
+    /// child is running captures real peak resident memory without fabricating
+    /// values when the child exits before a sample lands.
+    pub(super) fn sample_resources(&mut self) {
+        if self.finalized || self.ownership_lost {
+            return;
+        }
+        let pid = self.pid.as_raw_pid() as u32;
+        if let Some(bytes) = read_vm_hwm_bytes(Path::new("/proc"), pid) {
+            self.peak_rss_bytes = Some(self.peak_rss_bytes.map_or(bytes, |prev| prev.max(bytes)));
+        }
+    }
+
+    /// Returns platform-measured child CPU time and peak resident memory.
+    /// Any quantity that could not be observed stays `None` (not measured).
+    pub(super) const fn process_usage(&self) -> StepProcessUsage {
+        StepProcessUsage {
+            cpu_micros: self.cpu_micros,
+            peak_rss_bytes: self.peak_rss_bytes,
         }
     }
 
@@ -171,8 +203,14 @@ impl ProcessGroup {
         }
     }
     fn reap(&mut self) -> io::Result<ExitStatus> {
-        // Only called after WNOWAIT reported a terminal direct child. This is
-        // the FINAL process operation, whether it succeeds or ownership is lost.
+        // Only called after WNOWAIT reported a terminal direct child. Capture
+        // final kernel CPU accounting (and last-chance VmHWM) while the zombie
+        // still anchors its PID, before try_wait releases it.
+        let pid = self.pid.as_raw_pid() as u32;
+        self.sample_resources();
+        if let Some(cpu_micros) = read_cpu_micros(Path::new("/proc"), pid) {
+            self.cpu_micros = Some(cpu_micros);
+        }
         self.finalized = true;
         self.child
             .try_wait()?
@@ -410,6 +448,97 @@ fn stat(bytes: &[u8], expected: u32) -> io::Result<(u32, u8)> {
     Ok((group, state))
 }
 
+fn read_vm_hwm_bytes(root: &Path, pid: u32) -> Option<u64> {
+    let mut bytes = vec![0; MAX_STATUS_BYTES + 1];
+    let path = root.join(pid.to_string()).join("status");
+    let len = read_proc_file(&path, &mut bytes, "process status limit exceeded").ok()?;
+    parse_status_vm_hwm_bytes(&bytes[..len], pid)
+}
+
+fn parse_status_vm_hwm_bytes(bytes: &[u8], expected: u32) -> Option<u64> {
+    let parse_first_u64 = |field: &[u8]| {
+        let token = field
+            .split(|b| b.is_ascii_whitespace())
+            .find(|s| !s.is_empty())?;
+        std::str::from_utf8(token).ok()?.parse::<u64>().ok()
+    };
+    let mut pid = None;
+    let mut vm_hwm_kib = None;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if let Some(field) = line.strip_prefix(b"Pid:") {
+            pid = parse_first_u64(field).and_then(|v| u32::try_from(v).ok());
+        } else if let Some(field) = line.strip_prefix(b"VmHWM:") {
+            vm_hwm_kib = parse_first_u64(field);
+        }
+    }
+    if pid != Some(expected) {
+        return None;
+    }
+    vm_hwm_kib.map(|kib| kib.saturating_mul(1024))
+}
+
+fn read_cpu_micros(root: &Path, pid: u32) -> Option<u64> {
+    let clk_tck = read_clock_ticks_per_second(root)?;
+    let mut bytes = [0; MAX_STAT_BYTES + 1];
+    let path = root.join(pid.to_string()).join("stat");
+    let len = read_proc_file(&path, &mut bytes, "process stat limit exceeded").ok()?;
+    let ticks = parse_stat_cpu_ticks(&bytes[..len], pid)?;
+    let micros = u128::from(ticks)
+        .saturating_mul(1_000_000)
+        .checked_div(u128::from(clk_tck))?;
+    Some(u64::try_from(micros).unwrap_or(u64::MAX))
+}
+
+fn read_clock_ticks_per_second(root: &Path) -> Option<u64> {
+    let mut bytes = [0; MAX_AUXV_BYTES + 1];
+    let path = root.join("self").join("auxv");
+    let len = read_proc_file(&path, &mut bytes, "process auxv limit exceeded").ok()?;
+    parse_auxv_clk_tck(&bytes[..len])
+}
+
+fn parse_auxv_clk_tck(bytes: &[u8]) -> Option<u64> {
+    let word = std::mem::size_of::<usize>();
+    let pair = word * 2;
+    for entry in bytes.chunks_exact(pair) {
+        let key = usize::from_ne_bytes(entry[..word].try_into().ok()?);
+        let value = usize::from_ne_bytes(entry[word..].try_into().ok()?);
+        if key == AT_NULL {
+            break;
+        }
+        if key == AT_CLKTCK && value > 0 {
+            return u64::try_from(value).ok();
+        }
+    }
+    None
+}
+
+fn parse_stat_cpu_ticks(bytes: &[u8], expected: u32) -> Option<u64> {
+    let start = bytes.windows(2).position(|p| p == b" (")?;
+    let pid = std::str::from_utf8(&bytes[..start])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    if pid != expected {
+        return None;
+    }
+    let close = bytes
+        .iter()
+        .rposition(|b| *b == b')')
+        .filter(|close| *close > start)?;
+    let fields: Vec<&[u8]> = bytes[close + 1..]
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // After ')': field 0 is state, 11=utime, 12=stime, 13=cutime, 14=cstime.
+    let mut total = 0_u64;
+    for index in 11..=14 {
+        let token = std::str::from_utf8(*fields.get(index)?).ok()?;
+        let value = token.parse::<u64>().ok()?;
+        total = total.saturating_add(value);
+    }
+    Some(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +557,34 @@ mod tests {
         ] {
             assert!(stat(bytes, 123).is_err());
         }
+    }
+
+    #[test]
+    fn proc_parsers_extract_cpu_ticks_vm_hwm_and_auxv_clk_tck() {
+        let sample_stat = b"77 (sh ) cmd) Z 1 77 77 0 -1 4194304 10 20 0 0 12 8 3 2 20 0 1";
+        assert_eq!(parse_stat_cpu_ticks(sample_stat, 77), Some(25));
+        assert_eq!(parse_stat_cpu_ticks(sample_stat, 78), None);
+
+        let sample_status = b"Name:\tsh\nPid:\t77\nVmPeak:\t4096 kB\nVmHWM:\t1536 kB\n";
+        assert_eq!(
+            parse_status_vm_hwm_bytes(sample_status, 77),
+            Some(1536 * 1024)
+        );
+        assert_eq!(parse_status_vm_hwm_bytes(sample_status, 78), None);
+        assert_eq!(
+            parse_status_vm_hwm_bytes(b"Pid:\t77\nState:\tZ (zombie)\n", 77),
+            None
+        );
+
+        let mut auxv = Vec::new();
+        auxv.extend_from_slice(&(6_usize).to_ne_bytes());
+        auxv.extend_from_slice(&(4096_usize).to_ne_bytes());
+        auxv.extend_from_slice(&AT_CLKTCK.to_ne_bytes());
+        auxv.extend_from_slice(&(100_usize).to_ne_bytes());
+        auxv.extend_from_slice(&AT_NULL.to_ne_bytes());
+        auxv.extend_from_slice(&(0_usize).to_ne_bytes());
+        assert_eq!(parse_auxv_clk_tck(&auxv), Some(100));
+        assert!(read_clock_ticks_per_second(Path::new("/proc")).is_some_and(|hz| hz > 0));
     }
 }
 

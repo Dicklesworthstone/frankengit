@@ -103,14 +103,7 @@ impl ContainmentSubstrate for Substrate {
 fn observation(artifacts: &[&str], exit: ExitClass) -> SubstrateObservation {
     SubstrateObservation {
         exit,
-        usage: ResourceUsage {
-            cpu_micros: 7,
-            memory_bytes: 11,
-            disk_bytes: 13,
-            network_bytes: 0,
-            processes: 2,
-            wall_clock_millis: 17,
-        },
+        usage: ResourceUsage::measured(7, 11, 13, 0, 2, 17),
         reaped: RunnerReaped {
             processes_reaped: 3,
             containment: ContainmentClass::NonCooperative,
@@ -212,7 +205,9 @@ fn original_capsule_receipt_and_policy_survive_reopen_without_new_execution() {
     // Even receipt fields outside the compact execution evidence cannot replace
     // an original producer's full retained observation on an idempotent call.
     let mut changed_observation = original.clone();
-    changed_observation.usage.cpu_micros += 1;
+    changed_observation.usage.cpu_micros = crate::ResourceMeasurement::Measured(
+        changed_observation.usage.cpu_micros.measured().unwrap() + 1,
+    );
     assert_eq!(
         record(&mut store, &input, "producer", &changed_observation),
         Err(OutputStoreRefusal::Reuse(
@@ -579,7 +574,8 @@ fn conflicting_duplicate_original_observation_is_rejected_during_actual_reopen()
     // producer reference or evidence. A checksum-correct duplicate must not
     // exploit that distinction to bypass the public full-observation check.
     let mut changed = original;
-    changed.usage.cpu_micros += 1;
+    changed.usage.cpu_micros =
+        crate::ResourceMeasurement::Measured(changed.usage.cpu_micros.measured().unwrap() + 1);
     let operation = Operation::Record {
         trust: trust(),
         step: step(),
@@ -902,12 +898,12 @@ fn all_terminal_observations_roundtrip_without_changing_original_receipt_fields(
         for exit in [ExitClass::Succeeded, ExitClass::ResourceCeiling] {
             let mut measured = observation(&[], exit);
             match dimension {
-                0 => measured.usage.cpu_micros = 101,
-                1 => measured.usage.memory_bytes = 101,
-                2 => measured.usage.disk_bytes = 101,
-                3 => measured.usage.network_bytes = 1,
-                4 => measured.usage.processes = 5,
-                _ => measured.usage.wall_clock_millis = 101,
+                0 => measured.usage.cpu_micros = crate::ResourceMeasurement::Measured(101),
+                1 => measured.usage.memory_bytes = crate::ResourceMeasurement::Measured(101),
+                2 => measured.usage.disk_bytes = crate::ResourceMeasurement::Measured(101),
+                3 => measured.usage.network_bytes = crate::ResourceMeasurement::Measured(1),
+                4 => measured.usage.processes = crate::ResourceMeasurement::Measured(5),
+                _ => measured.usage.wall_clock_millis = crate::ResourceMeasurement::Measured(101),
             }
             observations.push(Ok(measured));
         }
@@ -940,4 +936,197 @@ fn all_terminal_observations_roundtrip_without_changing_original_receipt_fields(
         assert_eq!(execution.receipt, original);
         assert_eq!(execution.capsule, input);
     }
+}
+
+#[test]
+fn trusted_host_v2_receipts_preserve_honest_profile_unmeasured_usage_v1_compat_and_isolation_refusal()
+ {
+    let temp = Temp::new();
+    let mut store = create(&temp);
+
+    // 1. Legacy v1 isolated receipt encodes with v1 tag (1) and passes isolation policy.
+    let isolated_capsule = capsule("isolated-v1");
+    let isolated_receipt = receipt(&isolated_capsule, 1, &["isolated-artifact"]);
+    assert_eq!(
+        isolated_receipt.sandbox_profile(),
+        SandboxProfile::ProcessIsolated
+    );
+    assert_eq!(isolated_receipt.network_policy(), NetworkPolicy::Denied);
+    assert!(isolated_receipt.is_isolated());
+    assert_eq!(
+        isolated_receipt.require_isolation(NetworkPolicy::Denied),
+        Ok(())
+    );
+    let v1_op = Operation::Record {
+        trust: trust(),
+        step: step(),
+        policy: policy(false),
+        execution: RetainedOutputExecution {
+            capsule: isolated_capsule.clone(),
+            run_id: run("v1-run"),
+            receipt: isolated_receipt.clone(),
+        },
+    };
+    let v1_bytes = codec::encode(&v1_op, OutputStoreLimits::default(), &|| true).unwrap();
+    assert_eq!(v1_bytes[0], 1, "legacy isolated receipt must keep v1 tag 1");
+    record(&mut store, &isolated_capsule, "v1-run", &isolated_receipt).unwrap();
+
+    // 2. Trusted-host unsandboxed receipt encodes with v2 tag (4), records
+    //    UnsandboxedTrustedHost + Unrestricted + NotMeasured dimensions, and is
+    //    refused by any policy requiring isolation.
+    let trusted_capsule = capsule("trusted-host-v2");
+    let ceilings = ResourceCeilings::new(100_000, 100_000, 100_000, 100_000, 8, 10_000).unwrap();
+    let mut control = RunnerControlPlane::new(ceilings, 1).unwrap();
+    let mut broker = SecretBroker::default();
+    let admitted = control
+        .admit(
+            trusted_capsule.clone(),
+            RunnerPolicy::trusted_host_unsandboxed(trust(), ceilings).unwrap(),
+            JobRequest::new(false, Vec::new(), Vec::new(), 2).unwrap(),
+            &mut broker,
+            2,
+        )
+        .unwrap();
+    let trusted_obs = SubstrateObservation {
+        exit: ExitClass::Succeeded,
+        usage: ResourceUsage {
+            cpu_micros: crate::ResourceMeasurement::Measured(20_000),
+            memory_bytes: crate::ResourceMeasurement::NotMeasured,
+            disk_bytes: crate::ResourceMeasurement::NotMeasured,
+            network_bytes: crate::ResourceMeasurement::NotMeasured,
+            processes: crate::ResourceMeasurement::NotMeasured,
+            wall_clock_millis: crate::ResourceMeasurement::Measured(42),
+        },
+        reaped: RunnerReaped {
+            processes_reaped: 1,
+            containment: ContainmentClass::Cooperative,
+        },
+        log_redaction: LogRedactionReceipt::new(root("trusted-log"), 12, 0),
+        artifacts: vec![root("trusted-artifact")],
+    };
+    let trusted_receipt = control
+        .execute(admitted, &mut Substrate(Ok(trusted_obs)), &mut broker)
+        .unwrap();
+    assert_eq!(
+        trusted_receipt.sandbox_profile(),
+        SandboxProfile::UnsandboxedTrustedHost
+    );
+    assert_eq!(
+        trusted_receipt.network_policy(),
+        NetworkPolicy::Unrestricted
+    );
+    assert!(!trusted_receipt.is_isolated());
+    assert_eq!(
+        trusted_receipt.usage().network_bytes,
+        crate::ResourceMeasurement::NotMeasured
+    );
+    assert_eq!(
+        trusted_receipt.usage().memory_bytes,
+        crate::ResourceMeasurement::NotMeasured
+    );
+    assert_eq!(
+        trusted_receipt.usage().disk_bytes,
+        crate::ResourceMeasurement::NotMeasured
+    );
+    assert_eq!(
+        trusted_receipt.usage().cpu_micros,
+        crate::ResourceMeasurement::Measured(20_000)
+    );
+    assert_eq!(
+        trusted_receipt.usage().wall_clock_millis,
+        crate::ResourceMeasurement::Measured(42)
+    );
+    assert_eq!(
+        trusted_receipt.require_isolation(NetworkPolicy::Denied),
+        Err(crate::IsolationPolicyRefusal::UnsandboxedExecution {
+            profile: SandboxProfile::UnsandboxedTrustedHost,
+        })
+    );
+    assert_eq!(
+        trusted_receipt.require_isolation(NetworkPolicy::Unrestricted),
+        Err(crate::IsolationPolicyRefusal::UnsandboxedExecution {
+            profile: SandboxProfile::UnsandboxedTrustedHost,
+        })
+    );
+    let v2_op = Operation::Record {
+        trust: trust(),
+        step: step(),
+        policy: policy(false),
+        execution: RetainedOutputExecution {
+            capsule: trusted_capsule.clone(),
+            run_id: run("v2-run"),
+            receipt: trusted_receipt.clone(),
+        },
+    };
+    let v2_bytes = codec::encode(&v2_op, OutputStoreLimits::default(), &|| true).unwrap();
+    assert_eq!(v2_bytes[0], 4, "trusted-host receipt must use v2 tag 4");
+    record(&mut store, &trusted_capsule, "v2-run", &trusted_receipt).unwrap();
+
+    // 3. Reopening the journal reads BOTH v1 and v2 receipts faithfully.
+    let pin = store.pin();
+    drop(store);
+    let reopened = open(&temp, Some(pin)).unwrap();
+    let loaded_v1 = reopened
+        .retained_execution(&trust(), &isolated_capsule, &step())
+        .unwrap()
+        .expect("v1 retained execution");
+    assert_eq!(loaded_v1.receipt, isolated_receipt);
+    let loaded_v2 = reopened
+        .retained_execution(&trust(), &trusted_capsule, &step())
+        .unwrap()
+        .expect("v2 retained execution");
+    assert_eq!(loaded_v2.receipt, trusted_receipt);
+    assert_eq!(
+        loaded_v2.receipt.sandbox_profile(),
+        SandboxProfile::UnsandboxedTrustedHost
+    );
+    assert_eq!(
+        loaded_v2.receipt.network_policy(),
+        NetworkPolicy::Unrestricted
+    );
+    assert_eq!(
+        loaded_v2.receipt.usage().network_bytes,
+        crate::ResourceMeasurement::NotMeasured
+    );
+
+    // 4. An isolated policy receiving unmeasured usage turns into a containment failure.
+    let mut isolated_control = RunnerControlPlane::new(ceilings, 1).unwrap();
+    let isolated_admitted = isolated_control
+        .admit(
+            capsule("isolated-missing-metric"),
+            RunnerPolicy::new(
+                trust(),
+                SandboxProfile::ProcessIsolated,
+                NetworkPolicy::Denied,
+                ceilings,
+            )
+            .unwrap(),
+            JobRequest::new(false, Vec::new(), Vec::new(), 3).unwrap(),
+            &mut broker,
+            3,
+        )
+        .unwrap();
+    let mut missing_net = observation(&["x"], ExitClass::Succeeded);
+    missing_net.usage.network_bytes = crate::ResourceMeasurement::NotMeasured;
+    let failed_receipt = isolated_control
+        .execute(
+            isolated_admitted,
+            &mut Substrate(Ok(missing_net)),
+            &mut broker,
+        )
+        .unwrap();
+    assert_eq!(
+        failed_receipt.outcome(),
+        crate::CheckOutcome::ContainmentFailure {
+            kind: crate::ContainmentFailureKind::UnmeasuredResourceDimension {
+                dimension: crate::ResourceDimension::NetworkBytes,
+            },
+        }
+    );
+    assert_eq!(
+        failed_receipt.require_isolation(NetworkPolicy::Denied),
+        Err(crate::IsolationPolicyRefusal::UnmeasuredResource {
+            dimension: crate::ResourceDimension::NetworkBytes,
+        })
+    );
 }

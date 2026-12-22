@@ -661,33 +661,55 @@ impl ResourceCeilings {
         })
     }
 
-    /// The first exceeded resource in a stable public ordering.
+    /// The first exceeded measured resource in a stable public ordering.
+    ///
+    /// Unmeasured dimensions (`ResourceMeasurement::NotMeasured`) never trigger
+    /// a ceiling violation here; isolated policies refuse unmeasured dimensions
+    /// explicitly as containment failures.
     #[must_use]
     pub fn first_exceeded(self, usage: ResourceUsage) -> Option<ResourceDimension> {
         [
             (
                 ResourceDimension::CpuMicros,
-                usage.cpu_micros > self.cpu_micros,
+                usage
+                    .cpu_micros
+                    .measured()
+                    .is_some_and(|observed| observed > self.cpu_micros),
             ),
             (
                 ResourceDimension::MemoryBytes,
-                usage.memory_bytes > self.memory_bytes,
+                usage
+                    .memory_bytes
+                    .measured()
+                    .is_some_and(|observed| observed > self.memory_bytes),
             ),
             (
                 ResourceDimension::DiskBytes,
-                usage.disk_bytes > self.disk_bytes,
+                usage
+                    .disk_bytes
+                    .measured()
+                    .is_some_and(|observed| observed > self.disk_bytes),
             ),
             (
                 ResourceDimension::NetworkBytes,
-                usage.network_bytes > self.network_bytes,
+                usage
+                    .network_bytes
+                    .measured()
+                    .is_some_and(|observed| observed > self.network_bytes),
             ),
             (
                 ResourceDimension::Processes,
-                usage.processes > self.processes,
+                usage
+                    .processes
+                    .measured()
+                    .is_some_and(|observed| observed > self.processes),
             ),
             (
                 ResourceDimension::WallClockMillis,
-                usage.wall_clock_millis > self.wall_clock_millis,
+                usage
+                    .wall_clock_millis
+                    .measured()
+                    .is_some_and(|observed| observed > self.wall_clock_millis),
             ),
         ]
         .into_iter()
@@ -724,21 +746,146 @@ impl ResourceCeilings {
     }
 }
 
-/// Measured resource usage returned by a containment substrate.
+/// One resource quantity reported by an execution boundary.
+///
+/// Explicitly separates a directly measured value (including a real zero) from
+/// an unmeasured dimension so receipts never fabricate zero or copy another
+/// metric when a substrate did not measure that resource.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ResourceMeasurement<T> {
+    /// Directly observed by the execution or kernel boundary.
+    Measured(T),
+    /// Not measured by this execution boundary.
+    NotMeasured,
+}
+
+impl<T: Copy> ResourceMeasurement<T> {
+    /// Returns the directly measured value, or `None` when not measured.
+    #[must_use]
+    pub const fn measured(self) -> Option<T> {
+        match self {
+            Self::Measured(value) => Some(value),
+            Self::NotMeasured => None,
+        }
+    }
+
+    /// Whether this quantity was directly measured.
+    #[must_use]
+    pub const fn is_measured(self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+
+    /// Whether this quantity was not measured.
+    #[must_use]
+    pub const fn is_not_measured(self) -> bool {
+        matches!(self, Self::NotMeasured)
+    }
+
+    /// Builds a measurement from an optional observation.
+    #[must_use]
+    pub const fn from_option(value: Option<T>) -> Self {
+        match value {
+            Some(measured) => Self::Measured(measured),
+            None => Self::NotMeasured,
+        }
+    }
+}
+
+impl<T> From<T> for ResourceMeasurement<T> {
+    fn from(value: T) -> Self {
+        Self::Measured(value)
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for ResourceMeasurement<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Measured(value) => write!(formatter, "{value}"),
+            Self::NotMeasured => formatter.write_str("not_measured"),
+        }
+    }
+}
+
+/// Measured resource usage returned by a containment substrate or host path.
+///
+/// Dimensions that the execution boundary did not observe MUST be recorded as
+/// [`ResourceMeasurement::NotMeasured`], never as `0` and never copied from
+/// another metric.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ResourceUsage {
-    /// CPU time consumed by all run processes.
-    pub cpu_micros: u64,
-    /// Peak memory charged to the run.
-    pub memory_bytes: u64,
+    /// CPU time consumed by all run processes, in microseconds.
+    pub cpu_micros: ResourceMeasurement<u64>,
+    /// Peak resident memory charged to the run, in bytes.
+    pub memory_bytes: ResourceMeasurement<u64>,
     /// Writable disk bytes charged to the run.
-    pub disk_bytes: u64,
+    pub disk_bytes: ResourceMeasurement<u64>,
     /// Network bytes observed at the substrate boundary.
-    pub network_bytes: u64,
+    pub network_bytes: ResourceMeasurement<u64>,
     /// Highest concurrent process count observed.
-    pub processes: u32,
-    /// Elapsed wall-clock time measured by the substrate.
-    pub wall_clock_millis: u64,
+    pub processes: ResourceMeasurement<u32>,
+    /// Elapsed wall-clock time measured by the substrate, in milliseconds.
+    pub wall_clock_millis: ResourceMeasurement<u64>,
+}
+
+impl ResourceUsage {
+    /// Constructs a usage record where every dimension was directly measured.
+    #[must_use]
+    pub const fn measured(
+        cpu_micros: u64,
+        memory_bytes: u64,
+        disk_bytes: u64,
+        network_bytes: u64,
+        processes: u32,
+        wall_clock_millis: u64,
+    ) -> Self {
+        Self {
+            cpu_micros: ResourceMeasurement::Measured(cpu_micros),
+            memory_bytes: ResourceMeasurement::Measured(memory_bytes),
+            disk_bytes: ResourceMeasurement::Measured(disk_bytes),
+            network_bytes: ResourceMeasurement::Measured(network_bytes),
+            processes: ResourceMeasurement::Measured(processes),
+            wall_clock_millis: ResourceMeasurement::Measured(wall_clock_millis),
+        }
+    }
+
+    /// Constructs a usage record where no dimension was measured.
+    #[must_use]
+    pub const fn not_measured() -> Self {
+        Self {
+            cpu_micros: ResourceMeasurement::NotMeasured,
+            memory_bytes: ResourceMeasurement::NotMeasured,
+            disk_bytes: ResourceMeasurement::NotMeasured,
+            network_bytes: ResourceMeasurement::NotMeasured,
+            processes: ResourceMeasurement::NotMeasured,
+            wall_clock_millis: ResourceMeasurement::NotMeasured,
+        }
+    }
+
+    /// Returns the first unmeasured dimension in protocol order, if any.
+    #[must_use]
+    pub const fn first_unmeasured(self) -> Option<ResourceDimension> {
+        if self.cpu_micros.is_not_measured() {
+            Some(ResourceDimension::CpuMicros)
+        } else if self.memory_bytes.is_not_measured() {
+            Some(ResourceDimension::MemoryBytes)
+        } else if self.disk_bytes.is_not_measured() {
+            Some(ResourceDimension::DiskBytes)
+        } else if self.network_bytes.is_not_measured() {
+            Some(ResourceDimension::NetworkBytes)
+        } else if self.processes.is_not_measured() {
+            Some(ResourceDimension::Processes)
+        } else if self.wall_clock_millis.is_not_measured() {
+            Some(ResourceDimension::WallClockMillis)
+        } else {
+            None
+        }
+    }
+
+    /// Whether every resource dimension carries a direct measurement.
+    #[must_use]
+    pub const fn all_measured(self) -> bool {
+        self.first_unmeasured().is_none()
+    }
 }
 
 /// A dimension named by a resource termination or refusal.
@@ -808,6 +955,33 @@ impl RunnerPolicy {
         })
     }
 
+    /// Creates an explicit unsandboxed trusted-host execution policy with
+    /// unrestricted network access.
+    ///
+    /// Receipts emitted under this policy state the real lack of isolation and
+    /// are refused by any isolation policy check
+    /// ([`CheckReceipt::require_isolation`]).
+    pub fn trusted_host_unsandboxed(
+        trust_domain: TrustDomain,
+        ceilings: ResourceCeilings,
+    ) -> Result<Self, RunnerRefusal> {
+        if !cfg!(target_os = "linux") {
+            return Err(RunnerRefusal::UnsupportedPlatform);
+        }
+        Ok(Self {
+            trust_domain,
+            profile: SandboxProfile::UnsandboxedTrustedHost,
+            network: NetworkPolicy::Unrestricted,
+            ceilings,
+        })
+    }
+
+    /// Whether this policy requires an isolation boundary.
+    #[must_use]
+    pub const fn is_isolated(&self) -> bool {
+        self.profile.is_isolated()
+    }
+
     /// Trust partition used by secrets and cache entries.
     #[must_use]
     pub const fn trust_domain(&self) -> &TrustDomain {
@@ -820,7 +994,7 @@ impl RunnerPolicy {
         self.profile
     }
 
-    /// Egress policy, currently always denied for the supported profile.
+    /// Egress policy enforced for this execution.
     #[must_use]
     pub const fn network(&self) -> NetworkPolicy {
         self.network
@@ -1182,14 +1356,14 @@ impl RunnerControlPlane {
         if self.available_slots == 0 {
             return Err(RunnerRefusal::NoRunnerCapacity);
         }
-        if let Some(dimension) = self.maximum.first_exceeded(ResourceUsage {
-            cpu_micros: policy.ceilings.cpu_micros,
-            memory_bytes: policy.ceilings.memory_bytes,
-            disk_bytes: policy.ceilings.disk_bytes,
-            network_bytes: policy.ceilings.network_bytes,
-            processes: policy.ceilings.processes,
-            wall_clock_millis: policy.ceilings.wall_clock_millis,
-        }) {
+        if let Some(dimension) = self.maximum.first_exceeded(ResourceUsage::measured(
+            policy.ceilings.cpu_micros,
+            policy.ceilings.memory_bytes,
+            policy.ceilings.disk_bytes,
+            policy.ceilings.network_bytes,
+            policy.ceilings.processes,
+            policy.ceilings.wall_clock_millis,
+        )) {
             return Err(RunnerRefusal::ResourceCeilingAboveRunnerMaximum { dimension });
         }
         let cache_namespace = CacheNamespace::for_capsule(policy.trust_domain(), &capsule);
@@ -1235,24 +1409,32 @@ impl RunnerControlPlane {
         observation: SubstrateObservation,
         broker: &mut SecretBroker,
     ) -> Result<CheckReceipt, RunnerRefusal> {
-        let outcome = match (
-            admitted
-                .plan
-                .policy
-                .ceilings
-                .first_exceeded(observation.usage),
-            observation.exit,
-        ) {
-            (Some(dimension), ExitClass::ResourceCeiling) => {
-                CheckOutcome::ResourceCeiling { dimension }
+        let outcome = if admitted.plan.policy.is_isolated()
+            && let Some(dimension) = observation.usage.first_unmeasured()
+        {
+            CheckOutcome::ContainmentFailure {
+                kind: ContainmentFailureKind::UnmeasuredResourceDimension { dimension },
             }
-            (Some(dimension), _) => CheckOutcome::ContainmentFailure {
-                kind: ContainmentFailureKind::MissingResourceTermination { dimension },
-            },
-            (None, ExitClass::ResourceCeiling) => CheckOutcome::ContainmentFailure {
-                kind: ContainmentFailureKind::UnmeasuredResourceTermination,
-            },
-            (None, exit) => CheckOutcome::from_non_resource_exit(exit),
+        } else {
+            match (
+                admitted
+                    .plan
+                    .policy
+                    .ceilings
+                    .first_exceeded(observation.usage),
+                observation.exit,
+            ) {
+                (Some(dimension), ExitClass::ResourceCeiling) => {
+                    CheckOutcome::ResourceCeiling { dimension }
+                }
+                (Some(dimension), _) => CheckOutcome::ContainmentFailure {
+                    kind: ContainmentFailureKind::MissingResourceTermination { dimension },
+                },
+                (None, ExitClass::ResourceCeiling) => CheckOutcome::ContainmentFailure {
+                    kind: ContainmentFailureKind::UnmeasuredResourceTermination,
+                },
+                (None, exit) => CheckOutcome::from_non_resource_exit(exit),
+            }
         };
         self.finalize(admitted, outcome, observation, broker)
     }
@@ -1265,14 +1447,7 @@ impl RunnerControlPlane {
     ) -> Result<CheckReceipt, RunnerRefusal> {
         let observation = SubstrateObservation {
             exit: ExitClass::Cancelled,
-            usage: ResourceUsage {
-                cpu_micros: 0,
-                memory_bytes: 0,
-                disk_bytes: 0,
-                network_bytes: 0,
-                processes: 0,
-                wall_clock_millis: 0,
-            },
+            usage: ResourceUsage::measured(0, 0, 0, 0, 0, 0),
             reaped: RunnerReaped {
                 processes_reaped: 0,
                 containment: ContainmentClass::Cooperative,
@@ -1430,6 +1605,11 @@ pub enum ContainmentFailureKind {
     },
     /// The substrate claimed resource termination without any measured excess.
     UnmeasuredResourceTermination,
+    /// An isolated policy received an unmeasured resource dimension.
+    UnmeasuredResourceDimension {
+        /// First unmeasured resource in protocol order.
+        dimension: ResourceDimension,
+    },
 }
 
 impl ContainmentFailureKind {
@@ -1437,9 +1617,64 @@ impl ContainmentFailureKind {
         match self {
             Self::MissingResourceTermination { dimension } => dimension.token(),
             Self::UnmeasuredResourceTermination => "unmeasured-resource-termination",
+            Self::UnmeasuredResourceDimension { dimension } => dimension.token(),
         }
     }
 }
+
+/// Typed refusal emitted when an isolation policy rejects a [`CheckReceipt`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum IsolationPolicyRefusal {
+    /// The receipt records unsandboxed trusted-host execution.
+    UnsandboxedExecution {
+        /// Observed sandbox profile on the receipt.
+        profile: SandboxProfile,
+    },
+    /// The receipt allowed more network egress than the policy permits.
+    NetworkPolicyTooPermissive {
+        /// Maximum network policy allowed by the caller.
+        required: NetworkPolicy,
+        /// Network policy actually enforced during execution.
+        observed: NetworkPolicy,
+    },
+    /// The receipt omitted one or more resource measurements needed to verify
+    /// containment enforcement.
+    UnmeasuredResource {
+        /// First unmeasured dimension in protocol order.
+        dimension: ResourceDimension,
+    },
+}
+
+impl fmt::Display for IsolationPolicyRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsandboxedExecution { profile } => {
+                write!(
+                    formatter,
+                    "check receipt refused: execution profile {} is not isolated",
+                    profile.token()
+                )
+            }
+            Self::NetworkPolicyTooPermissive { required, observed } => {
+                write!(
+                    formatter,
+                    "check receipt refused: network policy {} exceeds required {}",
+                    observed.token(),
+                    required.token()
+                )
+            }
+            Self::UnmeasuredResource { dimension } => {
+                write!(
+                    formatter,
+                    "check receipt refused: required resource {} was not measured",
+                    dimension.token()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for IsolationPolicyRefusal {}
 
 impl SubstrateRefusal {
     const fn token(self) -> &'static str {
@@ -1557,6 +1792,50 @@ impl CheckReceipt {
     #[must_use]
     pub const fn evidence(&self) -> &EvidenceRecord {
         &self.evidence
+    }
+
+    /// Sandbox isolation profile actually enforced during execution.
+    #[must_use]
+    pub const fn sandbox_profile(&self) -> SandboxProfile {
+        self.runner_request.sandbox
+    }
+
+    /// Network egress policy actually enforced during execution.
+    #[must_use]
+    pub const fn network_policy(&self) -> NetworkPolicy {
+        self.runner_request.network
+    }
+
+    /// Whether this receipt records isolated execution.
+    #[must_use]
+    pub const fn is_isolated(&self) -> bool {
+        self.runner_request.sandbox.is_isolated()
+    }
+
+    /// Enforces a policy that requires sandbox isolation and at most
+    /// `required_network` egress.
+    ///
+    /// Any trusted-host unsandboxed receipt, overly permissive network policy,
+    /// or unmeasured resource dimension is refused fail-closed.
+    pub fn require_isolation(
+        &self,
+        required_network: NetworkPolicy,
+    ) -> Result<(), IsolationPolicyRefusal> {
+        if !self.runner_request.sandbox.is_isolated() {
+            return Err(IsolationPolicyRefusal::UnsandboxedExecution {
+                profile: self.runner_request.sandbox,
+            });
+        }
+        if self.runner_request.network > required_network {
+            return Err(IsolationPolicyRefusal::NetworkPolicyTooPermissive {
+                required: required_network,
+                observed: self.runner_request.network,
+            });
+        }
+        if let Some(dimension) = self.usage.first_unmeasured() {
+            return Err(IsolationPolicyRefusal::UnmeasuredResource { dimension });
+        }
+        Ok(())
     }
 
     /// Re-verifies the linked canonical provenance frame.
@@ -2788,12 +3067,21 @@ fn receipt_evidence(
     outcome: CheckOutcome,
     observation: &SubstrateObservation,
 ) -> Result<EvidenceRecord, RunnerRefusal> {
-    receipt_evidence_parts(&plan.capsule, plan.logical_order, outcome, observation)
+    receipt_evidence_parts(
+        &plan.capsule,
+        plan.logical_order,
+        plan.policy.profile(),
+        plan.policy.network(),
+        outcome,
+        observation,
+    )
 }
 
 fn receipt_evidence_parts(
     capsule: &BuildInputCapsule,
     logical_order: u64,
+    sandbox: SandboxProfile,
+    network: NetworkPolicy,
     outcome: CheckOutcome,
     observation: &SubstrateObservation,
 ) -> Result<EvidenceRecord, RunnerRefusal> {
@@ -2813,11 +3101,27 @@ fn receipt_evidence_parts(
         )?,
     ];
     let sources = canonical_evidence_text_set(sources, "source_input")?;
-    let assumptions = vec![
-        evidence_text("assumption", "ambient-env-cleared".to_owned())?,
-        evidence_text("assumption", "metadata-egress-denied".to_owned())?,
-        evidence_text("assumption", "secrets-brokered".to_owned())?,
-    ];
+    let legacy_isolated_denied =
+        sandbox == SandboxProfile::ProcessIsolated && network == NetworkPolicy::Denied;
+    let assumptions = if legacy_isolated_denied {
+        vec![
+            evidence_text("assumption", "ambient-env-cleared".to_owned())?,
+            evidence_text("assumption", "metadata-egress-denied".to_owned())?,
+            evidence_text("assumption", "secrets-brokered".to_owned())?,
+        ]
+    } else if sandbox == SandboxProfile::UnsandboxedTrustedHost {
+        vec![
+            evidence_text("assumption", format!("sandbox-profile-{}", sandbox.token()))?,
+            evidence_text("assumption", format!("network-policy-{}", network.token()))?,
+            evidence_text("assumption", "trusted-host-no-isolation".to_owned())?,
+        ]
+    } else {
+        vec![
+            evidence_text("assumption", format!("sandbox-profile-{}", sandbox.token()))?,
+            evidence_text("assumption", format!("network-policy-{}", network.token()))?,
+            evidence_text("assumption", "secrets-brokered".to_owned())?,
+        ]
+    };
     let assumptions = canonical_evidence_text_set(assumptions, "assumption")?;
     let mut artifacts = vec![EvidenceArtifact::new(
         evidence_text("log_root", "runner-log-root".to_owned())?,
@@ -2830,15 +3134,25 @@ fn receipt_evidence_parts(
         ));
     }
     let artifacts = canonical_evidence_artifact_set(artifacts)?;
+    let implementation = if legacy_isolated_denied {
+        "fgit-runner-v1"
+    } else {
+        "fgit-runner-v2"
+    };
+    let verifier = if sandbox.is_isolated() {
+        "containment-substrate"
+    } else {
+        "trusted-host-process-group"
+    };
     let context = EvidenceContext::new(
         sources,
-        evidence_text("implementation", "fgit-runner-v1".to_owned())?,
+        evidence_text("implementation", implementation.to_owned())?,
         evidence_text("toolchain", capsule.toolchain().as_str().to_owned())?,
         evidence_text("selection", "exact-capsule".to_owned())?,
         evidence_text("window", format!("logical-{logical_order}"))?,
         evidence_text("policy", outcome.token().to_owned())?,
         assumptions,
-        evidence_text("verifier", "containment-substrate".to_owned())?,
+        evidence_text("verifier", verifier.to_owned())?,
         artifacts,
         evidence_text("fallback", "typed-substrate-refusal".to_owned())?,
         ReplayCompleteness::Structural,
@@ -2976,14 +3290,7 @@ mod tests {
     fn observation(exit: ExitClass, memory_bytes: u64) -> SubstrateObservation {
         SubstrateObservation {
             exit,
-            usage: ResourceUsage {
-                cpu_micros: 2,
-                memory_bytes,
-                disk_bytes: 3,
-                network_bytes: 0,
-                processes: 1,
-                wall_clock_millis: 4,
-            },
+            usage: ResourceUsage::measured(2, memory_bytes, 3, 0, 1, 4),
             reaped: RunnerReaped {
                 processes_reaped: 1,
                 containment: ContainmentClass::Cooperative,
@@ -3061,7 +3368,10 @@ mod tests {
             }
         );
         assert_eq!(receipt.reaped().processes_reaped, 0);
-        assert_eq!(receipt.usage().processes, 0);
+        assert_eq!(
+            receipt.usage().processes,
+            super::ResourceMeasurement::Measured(0)
+        );
         assert_eq!(receipt.revoked_secrets(), 1);
         assert!(broker.is_revoked(lease));
         assert_eq!(control.available_slots, 1);

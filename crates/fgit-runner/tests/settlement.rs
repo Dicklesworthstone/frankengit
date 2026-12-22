@@ -45,14 +45,7 @@ impl ContainmentSubstrate for Worker {
     fn launch(&mut self, _: &SandboxPlan) -> Result<SubstrateObservation, SubstrateRefusal> {
         Ok(SubstrateObservation {
             exit: ExitClass::Succeeded,
-            usage: ResourceUsage {
-                cpu_micros: 1,
-                memory_bytes: 1,
-                disk_bytes: 1,
-                network_bytes: 0,
-                processes: 1,
-                wall_clock_millis: 1,
-            },
+            usage: ResourceUsage::measured(1, 1, 1, 0, 1, 1),
             reaped: RunnerReaped {
                 processes_reaped: 1,
                 containment: ContainmentClass::Cooperative,

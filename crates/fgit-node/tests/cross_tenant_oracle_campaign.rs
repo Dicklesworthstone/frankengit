@@ -818,14 +818,7 @@ fn domain_5_runner_trust_domain_cache_and_secret_isolation() {
         .expect("admit tenant A job");
     let mut substrate = StubSubstrate(SubstrateObservation {
         exit: ExitClass::Succeeded,
-        usage: ResourceUsage {
-            cpu_micros: 10,
-            memory_bytes: 20,
-            disk_bytes: 30,
-            network_bytes: 0,
-            processes: 1,
-            wall_clock_millis: 15,
-        },
+        usage: ResourceUsage::measured(10, 20, 30, 0, 1, 15),
         reaped: RunnerReaped {
             processes_reaped: 1,
             containment: ContainmentClass::NonCooperative,

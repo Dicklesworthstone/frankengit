@@ -23,7 +23,9 @@ pub use process::{
     run_trusted_step, run_trusted_step_with_context, run_trusted_step_with_output_values,
 };
 mod output_values;
-pub use output_values::{StepExecution, StepOutputCapture, StepOutputObservation};
+pub use output_values::{
+    StepExecution, StepOutputCapture, StepOutputObservation, StepProcessUsage,
+};
 pub(crate) mod conditions;
 
 pub const TRUSTED_RUNNER_LABEL: &str = "fgit-trusted-local";
@@ -447,7 +449,11 @@ impl WorkflowPlan {
                                 } else {
                                     executor.execute_step_with_context(
                                         step_index, &step.run, &context, budget, &step_live,
-                                    ).map(|observation| StepExecution { observation, outputs: None })
+                                    ).map(|observation| StepExecution {
+                                        observation,
+                                        outputs: None,
+                                        process_usage: StepProcessUsage::default(),
+                                    })
                                 }
                             });
                             match observed {
@@ -476,6 +482,7 @@ impl WorkflowPlan {
                                 Ok(StepExecution {
                                     observation: mut observed,
                                     mut outputs,
+                                    process_usage: _,
                                 }) => {
                                     // Normalize safety outcomes BEFORE clamping output.
                                     // A second metadata defect must never conceal loss of
@@ -607,9 +614,11 @@ impl WorkflowPlan {
                             // liveness predicate later returns true again.
                             if !job_live() {
                                 result.outcome = job_stopped();
-                            } else if let Err(failure) =
-                                executor.capture_job_outputs(job, &job_live)
-                            {
+                            } else if let Err(failure) = executor.capture_job_outputs_for_outcome(
+                                job,
+                                result.outcome,
+                                &job_live,
+                            ) {
                                 containment_lost |= failure.retain_workspace;
                                 result.outcome = if !failure.retain_workspace && !job_live() {
                                     job_stopped()
@@ -795,6 +804,7 @@ pub trait WorkflowExecutor {
             .map(|observation| StepExecution {
                 observation,
                 outputs: None,
+                process_usage: StepProcessUsage::default(),
             })
     }
 
@@ -835,6 +845,18 @@ pub trait WorkflowExecutor {
             "executor does not implement output custody",
             false,
         ))
+    }
+
+    /// Outcome-aware wrapper over [`Self::capture_job_outputs`] so executors
+    /// recording output custody receipts bind the observed [`JobOutcome`]
+    /// rather than assuming success. Defaults to [`Self::capture_job_outputs`].
+    fn capture_job_outputs_for_outcome(
+        &mut self,
+        job: &Job,
+        _outcome: JobOutcome,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), WorkerFailure> {
+        self.capture_job_outputs(job, live)
     }
 
     fn finish_job(&mut self, retain: bool) -> Result<(), WorkerFailure>;

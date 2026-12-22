@@ -31,11 +31,12 @@ use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactScope, Lo
 use fgit_object_fabric::artifact::{
     ArtifactIdentity, ArtifactPayloadKind, MediaType, RetentionProfile,
 };
+use fgit_resource::kinds::{NetworkPolicy, SandboxProfile};
 use fgit_runner::output_store::{FileOutputStore, OutputStoreLimits, OutputStoreRefusal};
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_runner::{
-    DeterminismDeclaration, ReuseDecision, ReuseMiss, RunnerText, TrustDomain,
-    WorkflowStepDeclaration,
+    DeterminismDeclaration, IsolationPolicyRefusal, ResourceMeasurement, ReuseDecision, ReuseMiss,
+    RunnerText, TrustDomain, WorkflowStepDeclaration,
 };
 use fgit_types::{
     DecisionOutcome, Digest, DigestBytes, GitHashAlgorithm, GitOid, PrincipalId, RefName,
@@ -747,4 +748,101 @@ jobs:
             })
     );
     assert_eq!(fs::read_dir(&cancel_root).unwrap().count(), 0);
+}
+
+#[test]
+fn trusted_workflow_emits_honest_unsandboxed_receipt_with_real_process_metrics_and_not_measured_fields()
+ {
+    let workflow = "\
+name: receipt-truth
+on: push
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    steps:
+      - name: burn-and-emit
+        run: |
+          i=0
+          while [ \"$i\" -lt 200 ]; do i=$((i + 1)); done
+          printf 'tiny-payload-17b!' > out.bin
+";
+    let fixture = Fixture::new(GitHashAlgorithm::Sha1, workflow);
+    let artifact_root = fixture.private_dir("receipt-truth-artifacts");
+    let selection =
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"out.bin").unwrap();
+    let cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        artifact_root.clone(),
+        vec![selection],
+        16_384,
+        65_536,
+    )
+    .unwrap();
+    let run = fixture
+        .execute(&cfg, 0x77, WorkflowLimits::default())
+        .expect("trusted workflow run completes");
+    assert!(run.succeeded());
+    assert_eq!(run.artifacts.len(), 1);
+    assert_eq!(run.artifacts[0].outputs[0].payload_bytes, 17);
+
+    let store = open_output_store_custody(
+        &artifact_root,
+        run.tenant,
+        run.repository,
+        run.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        None,
+        &|| true,
+    )
+    .expect("open output store custody with v2 trusted-host receipt");
+    let trust = TrustDomain::new(
+        RunnerText::parse("trust_domain", TRUSTED_WORKFLOW_ARTIFACT_TRUST).unwrap(),
+    );
+    let step = WorkflowStepDeclaration::new(
+        RunnerText::parse("step_id", "build").unwrap(),
+        DeterminismDeclaration::DeclaredDeterministic,
+    )
+    .lower();
+    let capsule_commitment =
+        fgit_runner::Commitment::try_from_digest(run.artifacts[0].build_input_capsule_id)
+            .expect("sha256 capsule digest");
+    let retained = store
+        .retained_execution_by_commitment(&trust, capsule_commitment, &step)
+        .expect("lookup retained trusted-host execution")
+        .expect("retained trusted-host execution present in output store");
+    let receipt = retained.receipt();
+    assert_eq!(
+        receipt.evidence().id().as_internal_object_id().digest(),
+        run.artifacts[0].check_receipt_id.bytes()
+    );
+
+    // 1. Honest isolation & network declarations — never ProcessIsolated / Denied.
+    assert_eq!(
+        receipt.sandbox_profile(),
+        SandboxProfile::UnsandboxedTrustedHost
+    );
+    assert_eq!(receipt.network_policy(), NetworkPolicy::Unrestricted);
+    assert!(!receipt.is_isolated());
+
+    // 2. Policy requiring isolation refuses this trusted-host receipt.
+    assert_eq!(
+        receipt.require_isolation(NetworkPolicy::Denied),
+        Err(IsolationPolicyRefusal::UnsandboxedExecution {
+            profile: SandboxProfile::UnsandboxedTrustedHost,
+        })
+    );
+
+    // 3. Unmeasured dimensions are NotMeasured — never 0 and never copied from payload bytes.
+    let usage = receipt.usage();
+    assert_eq!(usage.network_bytes, ResourceMeasurement::NotMeasured);
+    assert_eq!(usage.disk_bytes, ResourceMeasurement::NotMeasured);
+    assert_eq!(usage.processes, ResourceMeasurement::NotMeasured);
+
+    // 4. Real platform measurements: wall time and kernel child CPU time are measured,
+    //    and memory_bytes is either NotMeasured or a real KiB-aligned VmHWM (never 17!).
+    assert!(usage.wall_clock_millis.is_measured());
+    assert!(usage.cpu_micros.is_measured());
+    if let ResourceMeasurement::Measured(mem) = usage.memory_bytes {
+        assert_ne!(mem, 17, "memory_bytes must never copy payload disk bytes");
+        assert_eq!(mem % 1024, 0, "VmHWM must be KiB-aligned");
+    }
 }

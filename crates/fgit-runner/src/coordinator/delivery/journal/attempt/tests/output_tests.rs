@@ -68,6 +68,7 @@ impl WorkflowExecutor for OutputExecutor {
         Ok(StepExecution {
             observation: self.inner.execute_step(index, script, limits, live)?,
             outputs,
+            process_usage: crate::workflow::StepProcessUsage::default(),
         })
     }
     fn finish_job(&mut self, retain: bool) -> Result<(), WorkerFailure> {

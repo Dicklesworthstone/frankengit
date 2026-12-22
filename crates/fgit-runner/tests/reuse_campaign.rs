@@ -120,14 +120,7 @@ fn successful_receipt(
         .expect("fixture run is admitted");
     let mut substrate = FixedSubstrate(SubstrateObservation {
         exit: ExitClass::Succeeded,
-        usage: fgit_runner::ResourceUsage {
-            cpu_micros: 1,
-            memory_bytes: 1,
-            disk_bytes: 1,
-            network_bytes: 0,
-            processes: 1,
-            wall_clock_millis: 1,
-        },
+        usage: fgit_runner::ResourceUsage::measured(1, 1, 1, 0, 1, 1),
         reaped: RunnerReaped {
             processes_reaped: 1,
             containment: ContainmentClass::Cooperative,
