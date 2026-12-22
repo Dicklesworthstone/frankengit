@@ -106,6 +106,7 @@ pub(super) fn serve(
         .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|err| match err {
             CredentialFailure::UnknownCredential => Status::Unauthorized,
+            CredentialFailure::MalformedTokenFormat => Status::UnauthorizedMalformedToken,
             other => Status::from(other),
         })?;
     if grant.principal == Grant::PUBLIC_ANONYMOUS_PRINCIPAL {

@@ -81,7 +81,20 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 "--limit" | "--after" | "--expected-head" | "--object-format"
             )
         {
-            return Err(format!("unknown or inapplicable PR search option {flag:?}"));
+            let safe: String = flag
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '\'' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            return Err(format!(
+                "unknown or inapplicable PR search option '{safe}'; run 'fg pr search --help' for supported options"
+            ));
         }
         let value = arguments
             .get(at)

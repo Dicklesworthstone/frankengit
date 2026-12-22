@@ -464,7 +464,12 @@ fn configuration(
             let id_format = match flags.get("--identity-object-format").copied() {
                 None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
                 Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
-                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+                Some(_) => {
+                    return Err(
+                        "invalid field --identity-object-format: expected sha1 or sha256"
+                            .to_owned(),
+                    );
+                }
             };
             config = config.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
                 PathBuf::from(*id_root),
@@ -511,8 +516,12 @@ fn open_route(
     let prepared = (|| {
         node.validate_smart_http_credentials_file(&record.credentials)
             .map_err(|error| error.to_string())?;
-        node.validate_receive_lfs_storage()
-            .map_err(|code| format!("cannot open required LFS custody: {code:?}"))?;
+        node.validate_receive_lfs_storage().map_err(|code| {
+            format!(
+                "cannot open required LFS custody: {}",
+                fgit_cli::humanize_refusal_code(code)
+            )
+        })?;
         let generation = node
             .runtime()
             .block_on(node.authenticate_authority_head())

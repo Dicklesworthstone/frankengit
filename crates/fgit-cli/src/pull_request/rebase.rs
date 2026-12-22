@@ -332,7 +332,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         | "--max-diff-work"
                 ));
         if !allowed {
-            return Err(format!("unknown or inapplicable PR rebase option {flag:?}"));
+            let safe: String = flag
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '\'' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            return Err(format!(
+                "unknown or inapplicable PR rebase option '{safe}'; run 'fg pr prepare-rebase --help' for supported options"
+            ));
         }
         let value = if flag == "--trusted-local" {
             ""

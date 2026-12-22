@@ -37,8 +37,18 @@ The credential file starts with that header. Each following row is:
 <sha256-of-ASCII-bearer-token> <principal-id> <comma-separated-scopes>
 ```
 
-Bearer tokens contain exactly 64 lowercase hexadecimal characters. Store the
-SHA-256 of those **64 ASCII characters**, not the hash of their decoded 32 bytes.
+Accepted HTTP bearer/basic token formats are:
+
+- **64 lowercase hexadecimal characters** (`[0-9a-f]{64}`),
+- **canonical personal access token** (`fg_pat_<64 lowercase hex>`), or
+- **canonical agent credential token** (`fgagent_<64 lowercase hex>`, Bearer only).
+
+Store the SHA-256 of the token's ASCII characters (for a 64-character hex token,
+hash those **64 ASCII characters**, not the hash of their decoded 32 bytes; for
+`fg_pat_...`, hash the full 71-character ASCII token). A request with a
+syntactically invalid token receives HTTP `401` naming these accepted formats
+(which leaks nothing about stored credentials), whereas a well-formed unknown
+token receives the generic `401` refusal.
 The file contains digests, not plaintext bearer secrets. Files must be stable,
 private regular files on Unix (0600 or stricter), not symlinks. Store credentials
 outside repository content and never commit them or put them in URLs.

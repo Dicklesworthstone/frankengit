@@ -1595,6 +1595,7 @@ enum Status {
     PartialContent,
     BadRequest,
     Unauthorized,
+    UnauthorizedMalformedToken,
     Forbidden,
     NotFound,
     Conflict,
@@ -1620,7 +1621,7 @@ impl Status {
             Self::NoContent => "204 No Content",
             Self::PartialContent => "206 Partial Content",
             Self::BadRequest => "400 Bad Request",
-            Self::Unauthorized => "401 Unauthorized",
+            Self::Unauthorized | Self::UnauthorizedMalformedToken => "401 Unauthorized",
             Self::Forbidden => "403 Forbidden",
             Self::NotFound => "404 Not Found",
             Self::Conflict => "409 Conflict",
@@ -1643,6 +1644,7 @@ impl From<CredentialFailure> for Status {
     fn from(error: CredentialFailure) -> Self {
         match error {
             CredentialFailure::UnknownCredential => Self::Unauthorized,
+            CredentialFailure::MalformedTokenFormat => Self::UnauthorizedMalformedToken,
             _ => Self::Unavailable,
         }
     }
@@ -2118,6 +2120,8 @@ fn write_error_with_notice(
         });
         rate_limited_body = notice.body();
         rate_limited_body.as_str()
+    } else if status == Status::UnauthorizedMalformedToken {
+        "Smart HTTP request refused: token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>\n"
     } else if status == Status::CrossSite {
         "cross-site request refused: its Origin (or Sec-Fetch-Site) is not this server; nothing was changed\n"
     } else if status == Status::ProxyAuthRefused {
@@ -2126,7 +2130,7 @@ fn write_error_with_notice(
         "Smart HTTP request refused\n"
     };
     let extra = match status {
-        Status::Unauthorized => AUTHENTICATION_CHALLENGES,
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => AUTHENTICATION_CHALLENGES,
         Status::RateLimited => {
             let secs = rate_limited.map_or(60, RateLimitedNotice::retry_after_secs);
             rate_limited_header = format!("Retry-After: {secs}\r\n");
@@ -3369,7 +3373,10 @@ fn serve_connection_with_ingress(
         result
     })();
     if !trusted_proxy_active
-        && matches!(served, Err(Status::Unauthorized))
+        && matches!(
+            served,
+            Err(Status::Unauthorized | Status::UnauthorizedMalformedToken)
+        )
         && let Some(ip) = peer_ip
         && let Some(limiter) = auth_limiter
     {
@@ -3388,7 +3395,9 @@ fn serve_connection_with_ingress(
             Ok(()) => ("auth", "pass", None),
             Err(Status::NotFound) => ("route", "refused", Some("route_not_found")),
             Err(Status::CrossSite) => ("route", "refused", Some("cross_site_refused")),
-            Err(Status::Unauthorized) => ("auth", "refused", Some("unauthorized")),
+            Err(Status::Unauthorized | Status::UnauthorizedMalformedToken) => {
+                ("auth", "refused", Some("unauthorized"))
+            }
             Err(Status::Forbidden) => ("auth", "refused", Some("forbidden")),
             Err(Status::BadRequest) => ("route", "refused", Some("bad_request")),
             Err(status) => (
@@ -3428,7 +3437,10 @@ fn serve_connection_with_ingress(
     // adds zero latency to authorized responses.
     const CATALOG_UNAUTHORIZED_TIMING_FLOOR: Duration = Duration::from_millis(10);
     if routes.is_some()
-        && matches!(served, Err(Status::Unauthorized))
+        && matches!(
+            served,
+            Err(Status::Unauthorized | Status::UnauthorizedMalformedToken)
+        )
         && !writer.started
         && let Some(remaining_floor) =
             CATALOG_UNAUTHORIZED_TIMING_FLOOR.checked_sub(req_started.elapsed())
@@ -4261,5 +4273,38 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(!head.contains("WWW-Authenticate"));
         assert!(body.starts_with("trusted-proxy request refused"));
+    }
+
+    #[test]
+    fn unauthorized_preserves_body_while_malformed_token_names_accepted_formats() {
+        let mut unknown = Vec::new();
+        write_error(
+            &mut unknown,
+            HttpVersion::Http11,
+            Status::Unauthorized,
+            None,
+        )
+        .unwrap();
+        let unknown = String::from_utf8(unknown).unwrap();
+        let (unknown_head, unknown_body) = unknown.split_once("\r\n\r\n").unwrap();
+        assert!(unknown_head.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(unknown_head.contains("WWW-Authenticate: Bearer realm=\"frankengit\""));
+        assert_eq!(unknown_body, "Smart HTTP request refused\n");
+
+        let mut malformed = Vec::new();
+        write_error(
+            &mut malformed,
+            HttpVersion::Http11,
+            Status::UnauthorizedMalformedToken,
+            None,
+        )
+        .unwrap();
+        let malformed = String::from_utf8(malformed).unwrap();
+        let (malformed_head, malformed_body) = malformed.split_once("\r\n\r\n").unwrap();
+        assert!(malformed_head.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(malformed_head.contains("WWW-Authenticate: Bearer realm=\"frankengit\""));
+        assert!(malformed_body.contains("64 lowercase hexadecimal characters"));
+        assert!(malformed_body.contains("fg_pat_<64 lowercase hex>"));
+        assert!(malformed_body.contains("fgagent_<64 lowercase hex>"));
     }
 }

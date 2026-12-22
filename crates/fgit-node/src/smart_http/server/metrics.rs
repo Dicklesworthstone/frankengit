@@ -172,7 +172,7 @@ impl RefusalCause {
         match status {
             Status::Success | Status::NoContent | Status::PartialContent => None,
             Status::BadRequest => Some(Self::BadRequest),
-            Status::Unauthorized => Some(Self::Unauthorized),
+            Status::Unauthorized | Status::UnauthorizedMalformedToken => Some(Self::Unauthorized),
             Status::Forbidden => Some(Self::Forbidden),
             Status::NotFound => Some(Self::NotFound),
             Status::Conflict => Some(Self::Conflict),
@@ -1593,7 +1593,7 @@ fn aggregate_joint_budget_metrics(
 
 const fn error_code(status: Status) -> &'static str {
     match status {
-        Status::Unauthorized => "authentication_required",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => "authentication_required",
         Status::Forbidden => "read_scope_required",
         Status::Method => "method_not_allowed",
         Status::Timeout => "request_timeout",
@@ -1615,7 +1615,9 @@ fn send_metrics_response(
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let extra = match status {
-        Status::Unauthorized => "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => {
+            "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n"
+        }
         Status::RateLimited => "Retry-After: 60\r\n",
         Status::Method => "Allow: GET\r\n",
         _ => "",

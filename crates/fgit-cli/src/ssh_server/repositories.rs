@@ -645,8 +645,12 @@ fn open_route_with_identity(
     };
     let mut node = OneNode::open_existing(config).map_err(|error| error.to_string())?;
     let prepared = (|| {
-        node.validate_receive_lfs_storage()
-            .map_err(|code| format!("cannot open required LFS custody: {code:?}"))?;
+        node.validate_receive_lfs_storage().map_err(|code| {
+            format!(
+                "cannot open required LFS custody: {}",
+                fgit_cli::humanize_refusal_code(code)
+            )
+        })?;
         let generation = node
             .runtime()
             .block_on(node.authenticate_authority_head())

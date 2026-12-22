@@ -50,6 +50,12 @@ struct Options {
 }
 
 pub fn run(arguments: &[String]) -> Result<(), String> {
+    if arguments == ["--help"] || arguments == ["-h"] {
+        println!(
+            "{USAGE}\n\n{BATCH_USAGE}\n\n{BENCH_USAGE}\n\nSee also: fg workspace apply --help; fg workspace inspect --help; fg workspace recover --help"
+        );
+        return Ok(());
+    }
     if arguments.first().is_some_and(|arg| arg == "recover") {
         return invocation::recover(arguments);
     }

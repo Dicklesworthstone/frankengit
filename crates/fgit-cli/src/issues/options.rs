@@ -99,8 +99,10 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
     if arguments[1].is_empty() || arguments[1].len() > 4096 {
         return Err("storage root must contain 1..4096 bytes".to_owned());
     }
-    let tenant = TenantId::from_hex(&arguments[2]).map_err(|_| "invalid tenant ID")?;
-    let repository = RepositoryId::from_hex(&arguments[3]).map_err(|_| "invalid repository ID")?;
+    let tenant = TenantId::from_hex(&arguments[2])
+        .map_err(|_| "invalid field tenant-id: expected 32 lowercase hexadecimal characters")?;
+    let repository = RepositoryId::from_hex(&arguments[3])
+        .map_err(|_| "invalid field repository-id: expected 32 lowercase hexadecimal characters")?;
     let number = if action == "list" {
         None
     } else {
@@ -157,7 +159,20 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                     || (action == "show" && flag == "--after-version")
             };
         if !allowed {
-            return Err(format!("unknown or inapplicable issue option {flag:?}"));
+            let safe: String = flag
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '\'' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            return Err(format!(
+                "unknown or inapplicable issue option '{safe}'; run 'fg issue --help' for supported options"
+            ));
         }
         let value = arguments
             .get(cursor)

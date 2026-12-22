@@ -32,7 +32,7 @@ mod identity;
 #[path = "ssh_server/repositories.rs"]
 mod repositories;
 
-const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-id> <listen-address>
+pub(crate) const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-id> <listen-address>
   --host-key-file <path>
   (--deploy-key <pubkey-hex> --principal <principal-id-hex> --scopes <read|write|read,write> | --deploy-keys-file <path> | --canonical-deploy-keys)
   [--canonical-deploy-keys]
@@ -569,8 +569,12 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
     let mut auto_checkpoint_worker: Option<AutoOutcomeCheckpointService> = None;
 
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
-        node.validate_receive_lfs_storage()
-            .map_err(|code| format!("cannot open required LFS custody: {code:?}"))?;
+        node.validate_receive_lfs_storage().map_err(|code| {
+            format!(
+                "cannot open required LFS custody: {}",
+                fgit_cli::humanize_refusal_code(code)
+            )
+        })?;
         let selected = node
             .runtime()
             .block_on(node.authenticate_authority_head())

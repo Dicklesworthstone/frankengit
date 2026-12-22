@@ -294,6 +294,10 @@ pub fn run_os_cli(args: &[OsString]) -> ExitCode {
     run_os_cli_with_timeout(args, None)
 }
 fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> ExitCode {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let budget = match OperatorDeadline::new(timeout) {
         Ok(budget) => budget,
         Err(error) => {

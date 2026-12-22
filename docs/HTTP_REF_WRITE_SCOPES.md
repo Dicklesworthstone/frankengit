@@ -30,9 +30,15 @@ adding selectors to a v1 file fails validation.
 Tokens, digest calculation, private regular-file requirements, service-scope
 ordering, and repository-incarnation binding are unchanged. See
 [HTTP_ISSUE_API.md](HTTP_ISSUE_API.md) for the credential-file deployment profile.
-Store the hash of the token's 64 lowercase hexadecimal ASCII characters, not the
-hash of its decoded bytes. Neither the token nor the grant belongs in repository
-content.
+Accepted HTTP token formats are 64 lowercase hexadecimal characters,
+`fg_pat_<64 lowercase hex>`, or `fgagent_<64 lowercase hex>`.
+Store the SHA-256 hash of the token's ASCII characters (for a 64-character hex
+token, hash those 64 ASCII characters rather than the decoded 32 bytes; for an
+`fg_pat_` token, hash the full 71-character ASCII string). A request supplying a
+Bearer or Basic password in an unsupported format receives HTTP `401` naming the
+accepted formats without consulting the credential store; a well-formed unknown
+token receives the generic `401` refusal. Neither the token nor the grant
+belongs in repository content.
 
 The last field is exactly one of:
 

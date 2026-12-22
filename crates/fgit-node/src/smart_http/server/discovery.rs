@@ -262,7 +262,10 @@ pub(super) fn authenticate_routes<'a>(
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     if !is_canonical_pat && !is_hex64 {
-        return Err(Status::Unauthorized);
+        if token.starts_with(fgit_forge::event::account::ACCOUNT_SESSION_TOKEN_PREFIX) {
+            return Err(Status::Unauthorized);
+        }
+        return Err(Status::UnauthorizedMalformedToken);
     }
     let mut profiles = Vec::new();
     profiles
@@ -351,6 +354,9 @@ pub(super) fn authenticate_routes<'a>(
             {
                 Ok(grant) => grant,
                 Err(CredentialFailure::UnknownCredential) => continue,
+                Err(CredentialFailure::MalformedTokenFormat) => {
+                    return Err(Status::UnauthorizedMalformedToken);
+                }
                 Err(error) => return Err(Status::from(error)),
             };
             if super::access::identity_authority_exists(profile) {
@@ -628,7 +634,7 @@ fn append(body: &mut String, text: &str, maximum: usize) -> Result<(), Status> {
 
 const fn error_code(status: Status) -> &'static str {
     match status {
-        Status::Unauthorized => "authentication_required",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => "authentication_required",
         Status::Forbidden => "read_scope_required",
         Status::Method => "method_not_allowed",
         Status::Timeout => "request_timeout",
@@ -652,7 +658,9 @@ fn send(
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let extra = match status {
-        Status::Unauthorized => "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => {
+            "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n"
+        }
         Status::RateLimited => "Retry-After: 60\r\n",
         Status::Method => "Allow: GET\r\n",
         _ => "",

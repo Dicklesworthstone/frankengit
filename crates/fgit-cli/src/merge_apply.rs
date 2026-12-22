@@ -212,9 +212,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         merge_commit: candidate
             .ok_or("--expected-commit is required and must name the reviewed commit")?,
     };
-    merge
-        .validate()
-        .map_err(|error| format!("invalid reviewed merge coordinates: {error:?}"))?;
+    merge.validate().map_err(|_| {
+        "invalid reviewed merge coordinates: --source-ref and target ref must be distinct refs/heads/* branches, and --expected-source, --expected-target, --merge-base, and --expected-commit must be non-zero commit IDs in the same object format".to_owned()
+    })?;
     if !merge.source_ref.as_bytes().starts_with(b"refs/heads/")
         || !merge.target_ref.as_bytes().starts_with(b"refs/heads/")
         || merge.source_ref == merge.target_ref

@@ -88,8 +88,19 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 "--limit" | "--after" | "--expected-head" | "--object-format"
             )
         {
+            let safe: String = flag
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '\'' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
             return Err(format!(
-                "unknown or inapplicable issue search option {flag:?}"
+                "unknown or inapplicable issue search option '{safe}'; run 'fg issue search --help' for supported options"
             ));
         }
         let value = arguments

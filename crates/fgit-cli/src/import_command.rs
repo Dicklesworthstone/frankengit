@@ -71,9 +71,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     let mut options = Options {
         storage: args[0].clone().into(),
-        tenant: TenantId::from_hex(&args[1]).map_err(|e| e.to_string())?,
-        repository: RepositoryId::from_hex(&args[2]).map_err(|e| e.to_string())?,
-        principal: PrincipalId::from_hex(&args[3]).map_err(|e| e.to_string())?,
+        tenant: TenantId::from_hex(&args[1]).map_err(|_| {
+            "invalid field tenant-id: expected 32 lowercase hexadecimal characters".to_owned()
+        })?,
+        repository: RepositoryId::from_hex(&args[2]).map_err(|_| {
+            "invalid field repository-id: expected 32 lowercase hexadecimal characters".to_owned()
+        })?,
+        principal: PrincipalId::from_hex(&args[3]).map_err(|_| {
+            "invalid field principal-id: expected 32 lowercase hexadecimal characters".to_owned()
+        })?,
         key: args[4].as_bytes().to_vec(),
         source: args[5].clone().into(),
         incarnation: None,
@@ -155,7 +161,19 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .ok_or("--max-expanded-mib requires an integer in 1..=16384")?;
                 options.maximum_bytes = Some(mib * 1024 * 1024);
             }
-            _ => return Err(format!("unknown or duplicate import option {flag:?}")),
+            _ => {
+                return Err(format!(
+                    "unknown or duplicate import option '{}'; run 'fg import --help' for supported options",
+                    flag.chars()
+                        .take(48)
+                        .map(|c| if c.is_ascii_graphic() && c != '\'' {
+                            c
+                        } else {
+                            '?'
+                        })
+                        .collect::<String>()
+                ));
+            }
         }
     }
     if options.prune && options.mappings.is_empty() {
@@ -212,9 +230,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let mut node = OneNode::open_existing(config).map_err(|e| e.to_string())?;
     if let Err(error) = node.bring_into_service_at_current_head().map(|_| ()) {
         let cleanup = node.shutdown().err().map(|e| e.to_string());
-        return Err(format!(
-            "cannot admit source import: {error}; shutdown error: {cleanup:?}"
-        ));
+        return Err(match cleanup {
+            Some(ce) => format!("cannot admit source import: {error}; shutdown error: {ce}"),
+            None => format!("cannot admit source import: {error}"),
+        });
     }
     // Mint ONCE before any source I/O. In particular, do not replace this with
     // request_context() after the expensive staging half has spent its budget.
@@ -242,17 +261,31 @@ pub fn run(args: &[String]) -> Result<u8, String> {
 /// The command's error text for an import with no terminal decision. Only a
 /// failure after admission began carries the non-commit caveat; a refusal
 /// before the import was sealed published nothing (frankengit-6sl7).
+fn format_import_cleanup_suffix(observer_error: Option<&str>, cleanup: Option<&str>) -> String {
+    let mut suffix = String::new();
+    if let Some(obs) = observer_error {
+        suffix.push_str("; signal observer error: ");
+        suffix.push_str(obs);
+    }
+    if let Some(clean) = cleanup {
+        suffix.push_str("; shutdown error: ");
+        suffix.push_str(clean);
+    }
+    suffix
+}
+
 fn describe_failure(
     failure: lifecycle::Failure,
     observer_error: Option<&str>,
     cleanup: Option<&str>,
 ) -> String {
+    let suffix = format_import_cleanup_suffix(observer_error, cleanup);
     match failure {
-        lifecycle::Failure::Refused(error) => format!(
-            "{error}; signal observer error: {observer_error:?}; shutdown error: {cleanup:?}. Refused before the import was sealed: nothing was published."
-        ),
+        lifecycle::Failure::Refused(error) => {
+            format!("{error}{suffix}. Refused before the import was sealed: nothing was published.")
+        }
         lifecycle::Failure::Uncertain(error) => format!(
-            "{error}; signal observer error: {observer_error:?}; shutdown error: {cleanup:?}. An interrupted publication is not proof of non-commit; retry the identical source refs and key or use fg outcome."
+            "{error}{suffix}. An interrupted publication is not proof of non-commit; retry the identical source refs and key or use fg outcome."
         ),
     }
 }

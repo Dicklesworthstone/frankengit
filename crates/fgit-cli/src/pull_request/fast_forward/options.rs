@@ -76,8 +76,19 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                 | "--expected-target"
                 | "--object-format"
         ) {
+            let safe: String = supplied
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '\'' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
             return Err(format!(
-                "unknown or inapplicable fast-forward option {supplied:?}"
+                "unknown or inapplicable fast-forward option '{safe}'; run 'fg pr fast-forward --help' for supported options"
             ));
         }
         let value = arguments

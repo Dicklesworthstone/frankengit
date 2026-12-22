@@ -276,7 +276,7 @@ impl ApiError {
 
     pub(super) const fn from_status(status: Status, mutation: bool) -> Self {
         let code = match status {
-            Status::Unauthorized => "unauthorized",
+            Status::Unauthorized | Status::UnauthorizedMalformedToken => "unauthorized",
             Status::Forbidden => "forbidden",
             Status::NotFound => "not_found",
             Status::TooLarge | Status::HeaderTooLarge => "resource_limit",
@@ -318,19 +318,26 @@ impl ApiError {
         let evaluated = self
             .degradation
             .map(|(class, refused)| evaluate_hosted_degradation_receipt(class, refused));
+        let format_detail = if matches!(self.status, Status::UnauthorizedMalformedToken) {
+            ",\"detail\":\"token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>\""
+        } else {
+            ""
+        };
         let body = match evaluated {
             Some(receipt) => format!(
-                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{},{}}}",
+                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{}{},{}}}",
                 output::quote(family),
                 output::quote(self.code),
                 self.outcome_unknown,
+                format_detail,
                 receipt.to_json_fields()
             ),
             None => format!(
-                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{}}}",
+                "{{\"type\":{},\"schema_version\":1,\"code\":{},\"outcome_unknown\":{}{}}}",
                 output::quote(family),
                 output::quote(self.code),
-                self.outcome_unknown
+                self.outcome_unknown,
+                format_detail
             ),
         };
         write_json_with_degradation(
@@ -392,7 +399,9 @@ fn write_json_with_degradation(
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let extra = match status {
-        Status::Unauthorized => "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => {
+            "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n"
+        }
         Status::RateLimited => "Retry-After: 60\r\n",
         Status::Method => "Allow: GET, POST\r\n",
         _ => "",

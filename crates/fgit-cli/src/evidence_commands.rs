@@ -70,6 +70,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(USAGE.into());
     };
+    if matches!(sub, "--help" | "-h" | "help")
+        || (args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h"))
+    {
+        writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
     match sub {
         "keygen" => run_keygen(&args[1..]),
         "export" => run_export(&args[1..]),

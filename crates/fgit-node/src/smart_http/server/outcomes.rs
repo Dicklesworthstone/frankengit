@@ -109,7 +109,7 @@ impl ApiError {
     }
     pub(super) const fn from_status(status: Status) -> Self {
         let code = match status {
-            Status::Unauthorized => "unauthorized",
+            Status::Unauthorized | Status::UnauthorizedMalformedToken => "unauthorized",
             Status::Forbidden => "forbidden",
             Status::NotFound => "not_found",
             Status::RateLimited => "rate_limited",
@@ -126,7 +126,9 @@ impl ApiError {
             Status::Unavailable | Status::Timeout | Status::RateLimited
         );
         let remediation = match self.status {
-            Status::Unauthorized => "authenticate_as_original_principal",
+            Status::Unauthorized | Status::UnauthorizedMalformedToken => {
+                "authenticate_as_original_principal"
+            }
             Status::Forbidden => "request_outcomes_read_grant",
             _ if retryable => "retry_same_lookup",
             _ => "correct_lookup_parameters",
@@ -467,7 +469,9 @@ fn send_json(
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let extra = match status {
-        Status::Unauthorized => "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n",
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => {
+            "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n"
+        }
         Status::RateLimited => "Retry-After: 60\r\n",
         Status::Method => "Allow: POST\r\n",
         _ => "",

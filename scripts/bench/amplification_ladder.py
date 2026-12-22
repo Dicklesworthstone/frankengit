@@ -883,10 +883,20 @@ def import_refusal(result: subprocess.CompletedProcess) -> Optional[str]:
     # fg import reports profile limits before sealing on stderr (exit 2).
     # Usage errors, cleanup failures and uncertain publication share this exit.
     message = result.stderr.strip()
-    closed = ("; signal observer error: None; shutdown error: None. "
-              "Refused before the import was sealed: nothing was published.")
-    if result.returncode == 2 and not result.stdout.strip() and message.endswith(closed):
-        reason = message.removesuffix(closed)
+    closed_legacy = ("; signal observer error: None; shutdown error: None. "
+                     "Refused before the import was sealed: nothing was published.")
+    closed_clean = ". Refused before the import was sealed: nothing was published."
+    reason = None
+    if result.returncode == 2 and not result.stdout.strip():
+        if message.endswith(closed_legacy):
+            reason = message.removesuffix(closed_legacy)
+        elif (
+            message.endswith(closed_clean)
+            and "; signal observer error:" not in message
+            and "; shutdown error:" not in message
+        ):
+            reason = message.removesuffix(closed_clean)
+    if reason is not None:
         limit = re.match(r"fg: (?:reachable|packed) object bytes ([0-9]{1,20}) exceed import limit ([0-9]{1,20})\b",
                          reason)
         if limit is None:

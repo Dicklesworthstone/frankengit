@@ -110,7 +110,9 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             mutation
                 .command
                 .proposed_event(mutation.principal)
-                .map_err(|_| "invalid issue command or file contents")?;
+                .map_err(|_| {
+                    "invalid issue fields: check that --title is non-empty (1..=256 printable characters), --body/--body-file is within 64 KiB, and any --label values are valid non-empty labels"
+                })?;
         }
         Operation::AnchoredComment(mutation) => {
             if let Some(path) = &mutation.body_file {
@@ -381,9 +383,10 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         (operation, Err(error)) => {
             Err(format_execution_error(operation, error, cleanup.as_deref()))
         }
-        _ => Err(format!(
-            "issue operation/result mismatch; cleanup: {cleanup:?}"
-        )),
+        _ => Err(match cleanup.as_deref() {
+            Some(ce) => format!("issue operation/result mismatch; shutdown failed: {ce}"),
+            None => "issue operation/result mismatch".to_owned(),
+        }),
     }
 }
 

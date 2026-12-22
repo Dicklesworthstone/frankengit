@@ -71,7 +71,7 @@ pub(super) fn authenticate(
         return Ok(None);
     }
     if !crate::agent_credentials::valid_agent_credential_token(token.as_bytes()) {
-        return Err(Status::Unauthorized);
+        return Err(Status::UnauthorizedMalformedToken);
     }
     let operation = operation(envelope)?;
     let mutation = operation

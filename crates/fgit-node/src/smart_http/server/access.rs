@@ -569,6 +569,9 @@ pub(super) fn enforce_route_access(
         })
     {
         let _ = scheme;
+        if !crate::agent_credentials::valid_agent_credential_token(token.as_bytes()) {
+            return Err(Status::UnauthorizedMalformedToken);
+        }
         let sponsor = inspect_agent_sponsor(profile, token, transport_deadline)?;
         Some(sponsor)
     } else if let Some(auth) = envelope.authorization() {

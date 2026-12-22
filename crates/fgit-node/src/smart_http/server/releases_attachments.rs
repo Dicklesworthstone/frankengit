@@ -318,10 +318,13 @@ pub(super) fn serve(
         Ok(grant) => grant,
         Err(err) => {
             let status = Status::from(err);
-            let cause = if status == Status::Unauthorized {
-                "unauthorized"
-            } else {
-                "credential_unavailable"
+            let (cause, detail) = match status {
+                Status::Unauthorized => ("unauthorized", "authentication required"),
+                Status::UnauthorizedMalformedToken => (
+                    "unauthorized",
+                    "token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>",
+                ),
+                _ => ("credential_unavailable", "authentication required"),
             };
             return finish_error(
                 writer,
@@ -329,7 +332,7 @@ pub(super) fn serve(
                 &fields,
                 status,
                 cause,
-                "authentication required",
+                detail,
                 started,
             );
         }
@@ -1837,7 +1840,7 @@ fn finish_error(
 ) -> Result<(), Status> {
     let (status_code, status_line) = match status {
         Status::BadRequest => (400, "400 Bad Request"),
-        Status::Unauthorized => (401, "401 Unauthorized"),
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => (401, "401 Unauthorized"),
         Status::Forbidden => (403, "403 Forbidden"),
         Status::NotFound => (404, "404 Not Found"),
         Status::Method => (405, "405 Method Not Allowed"),

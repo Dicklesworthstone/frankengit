@@ -46,7 +46,7 @@ pub(super) fn authenticate(
         return Ok(None);
     }
     if !valid_principal_token(&raw_token) {
-        return Err(Status::Unauthorized);
+        return Err(Status::UnauthorizedMalformedToken);
     }
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

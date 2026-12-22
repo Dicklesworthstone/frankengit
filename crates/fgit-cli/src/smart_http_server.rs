@@ -1210,7 +1210,12 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             let id_format = match flags.get("--identity-object-format").copied() {
                 None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
                 Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
-                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+                Some(_) => {
+                    return Err(
+                        "invalid field --identity-object-format: expected sha1 or sha256"
+                            .to_owned(),
+                    );
+                }
             };
             config = config.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
                 PathBuf::from(*id_root),
@@ -1356,9 +1361,7 @@ fn parse_authority_retry_policy(value: &str) -> Result<AuthorityRetryPolicy, Str
     match value {
         "adaptive" => Ok(AuthorityRetryPolicy::Adaptive),
         "fixed" => Ok(AuthorityRetryPolicy::Fixed),
-        _ => Err(format!(
-            "unsupported --authority-retry-policy {value:?}: expected adaptive or fixed"
-        )),
+        _ => Err("unsupported --authority-retry-policy: expected adaptive or fixed".to_owned()),
     }
 }
 
@@ -1367,15 +1370,16 @@ fn parse_eviction_policy(value: &str) -> Result<EvictionPolicy, String> {
         "s3-fifo-adaptive" => Ok(EvictionPolicy::S3FifoAdaptive),
         "s3-fifo-static" => Ok(EvictionPolicy::S3FifoStatic),
         "lru-baseline" => Ok(EvictionPolicy::LruBaseline),
-        _ => Err(format!(
-            "unsupported --eviction-policy {value:?}: expected s3-fifo-adaptive, s3-fifo-static, or lru-baseline"
-        )),
+        _ => Err(
+            "unsupported --eviction-policy: expected s3-fifo-adaptive, s3-fifo-static, or lru-baseline"
+                .to_owned(),
+        ),
     }
 }
 
 fn parse_object_decode_cache_kib(value: &str) -> Result<usize, String> {
     let kib = value.parse::<usize>().map_err(|_| {
-        format!("invalid --object-decode-cache-kib {value:?}: expected integer 0..=4194304")
+        "invalid --object-decode-cache-kib: expected integer 0..=4194304".to_owned()
     })?;
     if kib > 4_194_304 {
         return Err(format!(
@@ -1516,8 +1520,12 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         }
         node.validate_smart_http_lfs_storage()
             .map_err(|e| e.to_string())?;
-        node.validate_receive_lfs_storage()
-            .map_err(|code| format!("cannot open required LFS custody: {code:?}"))?;
+        node.validate_receive_lfs_storage().map_err(|code| {
+            format!(
+                "cannot open required LFS custody: {}",
+                fgit_cli::humanize_refusal_code(code)
+            )
+        })?;
         #[cfg(unix)]
         if artifacts_enabled {
             node.validate_workflow_artifact_storage()

@@ -164,6 +164,7 @@ pub(super) fn finish(
     // Observer failure is a separate command failure, not a fabricated rollback
     // or a claim that a successfully closed node remained open. Keep the normal
     // v1 receipt byte-for-byte stable for current consumers.
+    let cleanup_suffix = super::format_import_cleanup_suffix(observer_error, node_error);
     if options.json {
         write_terminal_receipt(
             output,
@@ -171,14 +172,11 @@ pub(super) fn finish(
             decision.tx_id,
             &decision.terminal,
         )
-        .map_err(|error| {
-            format!(
-                "{error}; signal observer error: {observer_error:?}; shutdown error: {node_error:?}"
-            )
-        })?;
+        .map_err(|error| format!("{error}{cleanup_suffix}"))?;
     } else if let DecisionOutcome::Refused { code, .. } = decision.terminal.outcome {
         return Err(format!(
-            "source import reached terminal refusal: {code:?}; {}; signal observer error: {observer_error:?}; shutdown error: {node_error:?}",
+            "source import reached terminal refusal: {}; {}{cleanup_suffix}",
+            fgit_cli::humanize_refusal_code(code),
             describe(decision.tx_id, &decision.terminal),
         ));
     } else {
@@ -191,15 +189,11 @@ pub(super) fn finish(
             decision.tx_id,
             &decision.terminal,
         )
-        .map_err(|error| {
-            format!(
-                "{error}; signal observer error: {observer_error:?}; shutdown error: {node_error:?}"
-            )
-        })?;
+        .map_err(|error| format!("{error}{cleanup_suffix}"))?;
     }
     if observer_error.is_some() || node_error.is_some() {
         return Err(format!(
-            "{}; signal observer error: {observer_error:?}; shutdown error: {node_error:?}; do not assume rollback",
+            "{}{cleanup_suffix}; do not assume rollback",
             describe(decision.tx_id, &decision.terminal),
         ));
     }

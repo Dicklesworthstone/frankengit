@@ -88,8 +88,72 @@ pub fn take_global_command_timeout(mut arguments: Vec<String>) -> Result<Vec<Str
     Ok(arguments)
 }
 
+pub const INIT_USAGE: &str = "\
+usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256]
+  [--creation-idempotency-key <key>]
+  [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2]
+  [--initial-branch <name>]
+  [--with-agent-revocations]
+  [--owner-account <account-number> --owner-actor <principal-id-hex> --owner-idempotency-key <key>
+   [--owner-route <route>]
+   [--identity-storage-root <dir> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256]]]
+
+Creates a new canonical repository authority store.
+Select `--root-layout ref-merkle-v2` (or `authority-object-merkle-v2`) if clients will use `fg verify-read`.";
+
+pub const EXPORT_USAGE: &str = "\
+usage: fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path>
+  [--expected-incarnation <id>]
+  [--pack-max-expanded-mib <non-zero>]
+  [--pack-max-blob-mib <non-zero>]
+  [--pack-compression default|adaptive]
+  [--delta-base-mode linear|arborescence]
+
+Exports an authority-selected Git pack to a previously absent destination file.";
+
+pub const AT_USAGE: &str = "\
+usage: fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position>
+  [refs|prs|issues|orgs|teams|evidence|checks <pr-number>|reviews <pr-number>|comments <pr-number>|diff <other-position>]
+  [--pin] [--actor <principal-id-hex>] [--expected-incarnation <id>]
+
+Positions: `latest`, `decision:<n>`, `commit:<oid>`, `sequence:<n>`, `head:<id>`, or `capsule:<id>`.";
+
+/// Convert a PascalCase [`RefusalCode`] into plain lowercase words for human CLI messages.
+#[must_use]
+pub fn humanize_refusal_code(code: RefusalCode) -> String {
+    let raw = code.as_str();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && ch.is_ascii_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn safe_cli_token(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars().take(48) {
+        if ch.is_ascii_graphic() && !matches!(ch, '\'' | '{' | '}') {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    if value.chars().count() > 48 {
+        out.push_str("...");
+    }
+    out
+}
+
 fn parse_command_timeout(value: &str) -> Result<GitDaemonSessionTimeout, String> {
-    let invalid = || format!("invalid --timeout-secs {value:?}: expected positive decimal seconds");
+    let invalid = || {
+        format!(
+            "invalid --timeout-secs '{}': expected positive decimal seconds (for example 30 or 0.5)",
+            safe_cli_token(value)
+        )
+    };
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty() && fraction.is_empty()
         || !whole.bytes().all(|b| b.is_ascii_digit())
@@ -354,17 +418,32 @@ impl Display for CliRefusal {
                 sample.as_str(),
                 repository.as_str()
             ),
-            Self::Tenant(error)
-            | Self::Repository(error)
-            | Self::RepositoryIncarnation(error)
-            | Self::Principal(error)
-            | Self::Object(error) => {
-                Display::fmt(error, formatter)
+            Self::Tenant(_) => formatter.write_str(
+                "invalid tenant-id: expected 32 lowercase hexadecimal characters; generate one with `fg setup` or pass an existing tenant ID",
+            ),
+            Self::Repository(_) => formatter.write_str(
+                "invalid repository-id: expected 32 lowercase hexadecimal characters; generate one with `fg setup` or pass an existing repository ID",
+            ),
+            Self::RepositoryIncarnation(_) => formatter.write_str(
+                "invalid --expected-incarnation: expected 32 lowercase hexadecimal characters; read the current incarnation with `fg doctor`",
+            ),
+            Self::Principal(_) => formatter.write_str(
+                "invalid principal-id: expected 32 lowercase hexadecimal characters; pass a canonical principal ID",
+            ),
+            Self::Object(error) => {
+                write!(
+                    formatter,
+                    "invalid object ID ({error}): expected 40 lowercase hex characters (SHA-1) or 64 lowercase hex characters (SHA-256)"
+                )
             }
             Self::Node(error) => Display::fmt(error, formatter),
             Self::Import(error) => Display::fmt(error, formatter),
             Self::ImportRefused(code) => {
-                write!(formatter, "source import reached terminal refusal: {code:?}")
+                write!(
+                    formatter,
+                    "source import reached terminal refusal: {}",
+                    humanize_refusal_code(*code)
+                )
             }
             Self::Listener(error) => write!(formatter, "cannot bind fg serve listener: {error}"),
             Self::Serve(error) => Display::fmt(error, formatter),
@@ -440,7 +519,8 @@ impl Display for CliRefusal {
             ),
             Self::ImportRefusedCleanup { code, cleanup } => write!(
                 formatter,
-                "import reached terminal refusal {code:?} and node shutdown also failed ({cleanup})"
+                "import reached terminal refusal ({}) and node shutdown also failed ({cleanup})",
+                humanize_refusal_code(*code)
             ),
             Self::DoctorCleanup {
                 inspection,
@@ -1246,7 +1326,8 @@ fn extract_owner_assignment(
                         .and_then(fgit_forge::AccountNumber::try_new)
                         .ok_or_else(|| {
                             CliRefusal::OwnerAssignment(format!(
-                                "invalid --owner-account {value:?}"
+                                "invalid --owner-account '{}': expected a positive decimal account number",
+                                safe_cli_token(value)
                             ))
                         })?;
                     account = Some(n);
@@ -1392,7 +1473,8 @@ fn record_repository_owner(
         (Ok((_, terminal)), Ok(())) => match terminal.outcome {
             DecisionOutcome::Committed { .. } => Ok(()),
             DecisionOutcome::Refused { code, .. } => Err(CliRefusal::OwnerAssignment(format!(
-                "owner assignment refused: {code:?}"
+                "owner assignment refused: {}",
+                humanize_refusal_code(code)
             ))),
         },
         (Err(refusal), _) => Err(CliRefusal::OwnerAssignment(refusal.to_string())),

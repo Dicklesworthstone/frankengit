@@ -203,52 +203,99 @@ enum Scope {
     MilestonesWrite,
 }
 
+const VALID_FILE_SCOPES_V1_V3: &str = "read, receive, issues-read, issues-write, outcomes-read, pulls-read, pulls-write, reviews-read, reviews-write, merges-write, protection-read, protection-write, lfs-read, lfs-write, artifact-read, queues-read, queues-write, queues-land, notifications-write, discussions-read, discussions-write, default-branch-write, releases-read, releases-write, attachments-read, attachments-write";
+const VALID_FILE_SCOPES_V4: &str = "read, receive, issues-read, issues-write, outcomes-read, pulls-read, pulls-write, reviews-read, reviews-write, merges-write, protection-read, protection-write, lfs-read, lfs-write, artifact-read, queues-read, queues-write, queues-land, notifications-write, discussions-read, discussions-write, source-read, source-history-read, source-candidates, source-publish, default-branch-write, source-verified-read, pulls-diff-read, pulls-feedback-read, source-branch-create, pulls-check-evidence-read, releases-read, releases-write, attachments-read, attachments-write, milestones-read, milestones-write";
+
+fn safe_unknown_scope_label(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.len() > 40 {
+        return None;
+    }
+    if raw.starts_with(fgit_forge::event::principal_token::PRINCIPAL_TOKEN_PREFIX)
+        || raw.starts_with(crate::agent_credentials::TOKEN_PREFIX)
+        || raw.starts_with(fgit_forge::event::account::ACCOUNT_SESSION_TOKEN_PREFIX)
+    {
+        return None;
+    }
+    if raw.len() >= 32
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    if raw.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+    }) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn unknown_scope_error(line_no: usize, raw: &str, canonical_scopes: bool) -> CredentialFailure {
+    let valid = if canonical_scopes {
+        VALID_FILE_SCOPES_V4
+    } else {
+        VALID_FILE_SCOPES_V1_V3
+    };
+    let reason = if raw.is_empty() {
+        "empty scope name".to_owned()
+    } else if let Some(safe) = safe_unknown_scope_label(raw) {
+        format!("unknown scope '{safe}'")
+    } else {
+        "unknown or malformed scope name".to_owned()
+    };
+    CredentialFailure::InvalidFile(format!(
+        "HTTP credential file line {line_no}, field scopes: {reason}; valid scopes are: {valid}; replace with valid comma-separated scope names in canonical order"
+    ))
+}
+
 impl Scope {
-    fn parse(text: &str) -> Result<Self, CredentialFailure> {
+    fn parse(text: &str) -> Option<Self> {
         match text {
-            "read" => Ok(Self::Read),
-            "receive" => Ok(Self::Receive),
-            "issues-read" => Ok(Self::IssuesRead),
-            "issues-write" => Ok(Self::IssuesWrite),
-            "outcomes-read" => Ok(Self::OutcomesRead),
-            "pulls-read" => Ok(Self::PullsRead),
-            "pulls-write" => Ok(Self::PullsWrite),
-            "reviews-read" => Ok(Self::ReviewsRead),
-            "reviews-write" => Ok(Self::ReviewsWrite),
-            "merges-write" => Ok(Self::MergesWrite),
-            "protection-read" => Ok(Self::ProtectionRead),
-            "protection-write" => Ok(Self::ProtectionWrite),
-            "lfs-read" => Ok(Self::LfsRead),
-            "lfs-write" => Ok(Self::LfsWrite),
-            "artifact-read" => Ok(Self::ArtifactRead),
-            "queues-read" => Ok(Self::QueuesRead),
-            "queues-write" => Ok(Self::QueuesWrite),
-            "queues-land" => Ok(Self::QueuesLand),
-            "notifications-write" => Ok(Self::NotificationsWrite),
-            "discussions-read" => Ok(Self::DiscussionsRead),
-            "discussions-write" => Ok(Self::DiscussionsWrite),
-            "default-branch-write" => Ok(Self::DefaultBranchWrite),
-            "releases-read" => Ok(Self::ReleasesRead),
-            "releases-write" => Ok(Self::ReleasesWrite),
-            "attachments-read" => Ok(Self::AttachmentsRead),
-            "attachments-write" => Ok(Self::AttachmentsWrite),
-            _ => Err(CredentialFailure::InvalidFile),
+            "read" => Some(Self::Read),
+            "receive" => Some(Self::Receive),
+            "issues-read" => Some(Self::IssuesRead),
+            "issues-write" => Some(Self::IssuesWrite),
+            "outcomes-read" => Some(Self::OutcomesRead),
+            "pulls-read" => Some(Self::PullsRead),
+            "pulls-write" => Some(Self::PullsWrite),
+            "reviews-read" => Some(Self::ReviewsRead),
+            "reviews-write" => Some(Self::ReviewsWrite),
+            "merges-write" => Some(Self::MergesWrite),
+            "protection-read" => Some(Self::ProtectionRead),
+            "protection-write" => Some(Self::ProtectionWrite),
+            "lfs-read" => Some(Self::LfsRead),
+            "lfs-write" => Some(Self::LfsWrite),
+            "artifact-read" => Some(Self::ArtifactRead),
+            "queues-read" => Some(Self::QueuesRead),
+            "queues-write" => Some(Self::QueuesWrite),
+            "queues-land" => Some(Self::QueuesLand),
+            "notifications-write" => Some(Self::NotificationsWrite),
+            "discussions-read" => Some(Self::DiscussionsRead),
+            "discussions-write" => Some(Self::DiscussionsWrite),
+            "default-branch-write" => Some(Self::DefaultBranchWrite),
+            "releases-read" => Some(Self::ReleasesRead),
+            "releases-write" => Some(Self::ReleasesWrite),
+            "attachments-read" => Some(Self::AttachmentsRead),
+            "attachments-write" => Some(Self::AttachmentsWrite),
+            _ => None,
         }
     }
 
-    fn parse_canonical(text: &str) -> Result<Self, CredentialFailure> {
+    fn parse_canonical(text: &str) -> Option<Self> {
         match text {
-            "source-read" => Ok(Self::SourceRead),
-            "source-history-read" => Ok(Self::SourceHistoryRead),
-            "source-candidates" => Ok(Self::SourceCandidates),
-            "source-publish" => Ok(Self::SourcePublish),
-            "source-verified-read" => Ok(Self::SourceVerifiedRead),
-            "pulls-diff-read" => Ok(Self::PullsDiffRead),
-            "pulls-feedback-read" => Ok(Self::PullsFeedbackRead),
-            "source-branch-create" => Ok(Self::SourceBranchCreate),
-            "pulls-check-evidence-read" => Ok(Self::PullsCheckEvidenceRead),
-            "milestones-read" => Ok(Self::MilestonesRead),
-            "milestones-write" => Ok(Self::MilestonesWrite),
+            "source-read" => Some(Self::SourceRead),
+            "source-history-read" => Some(Self::SourceHistoryRead),
+            "source-candidates" => Some(Self::SourceCandidates),
+            "source-publish" => Some(Self::SourcePublish),
+            "source-verified-read" => Some(Self::SourceVerifiedRead),
+            "pulls-diff-read" => Some(Self::PullsDiffRead),
+            "pulls-feedback-read" => Some(Self::PullsFeedbackRead),
+            "source-branch-create" => Some(Self::SourceBranchCreate),
+            "pulls-check-evidence-read" => Some(Self::PullsCheckEvidenceRead),
+            "milestones-read" => Some(Self::MilestonesRead),
+            "milestones-write" => Some(Self::MilestonesWrite),
             other => Self::parse(other),
         }
     }
@@ -473,12 +520,17 @@ impl Grant {
     ) -> Result<Self, CredentialFailure> {
         let mut scopes = Scopes::default();
         for raw_scope in &authenticated.scopes {
-            let scope = Scope::parse_canonical(raw_scope)?;
+            let scope = Scope::parse_canonical(raw_scope)
+                .ok_or_else(|| unknown_scope_error(1, raw_scope, true))?;
             scopes.insert(scope);
         }
         let ref_write_scope = match authenticated.ref_write_scope.as_deref() {
             Some(spec) => RefWriteScope::parse(spec)
-                .map_err(|_| CredentialFailure::InvalidFile)?
+                .map_err(|_| {
+                    CredentialFailure::InvalidFile(
+                        "canonical token ref-write scope specification is invalid; specify all, none, or comma-separated exact:<hex>/prefix:<hex> selectors".to_owned(),
+                    )
+                })?
                 .map(Arc::new),
             None => None,
         };
@@ -728,25 +780,31 @@ struct Entry {
     expires_at: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CredentialFailure {
     UnknownCredential,
+    MalformedTokenFormat,
     Unavailable,
-    InvalidFile,
+    InvalidFile(String),
     WrongRepository,
     UnsafeFile,
 }
 impl Display for CredentialFailure {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UnknownCredential => "HTTP credential is not accepted",
-            Self::Unavailable => "HTTP credential file is unavailable",
-            Self::InvalidFile => "HTTP credential file is invalid or exceeds its bounds",
-            Self::WrongRepository => {
-                "HTTP credential file selects a different repository incarnation"
-            }
-            Self::UnsafeFile => "HTTP credential file must be a stable private regular file",
-        })
+        match self {
+            Self::UnknownCredential => f.write_str("HTTP credential is not accepted"),
+            Self::MalformedTokenFormat => f.write_str(
+                "HTTP token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>",
+            ),
+            Self::Unavailable => f.write_str("HTTP credential file is unavailable"),
+            Self::InvalidFile(detail) => f.write_str(detail),
+            Self::WrongRepository => f.write_str(
+                "HTTP credential file selects a different repository incarnation; regenerate the header with `fg serve-http ... --print-credentials-header`",
+            ),
+            Self::UnsafeFile => f.write_str(
+                "HTTP credential file must be a stable private regular file (mode 0600, no symlinks); fix permissions with `chmod 600 <credentials-file>`",
+            ),
+        }
     }
 }
 impl Error for CredentialFailure {}
@@ -944,6 +1002,10 @@ impl CredentialSource {
             };
         }
         if matches!(self, Self::CanonicalOnly) {
+            // Check token format first so a syntactically invalid Bearer/Basic
+            // token still receives the format-guidance 401 without consulting
+            // any credential store.
+            let _ = credential_digest(authorization)?;
             return Err(CredentialFailure::UnknownCredential);
         }
         let candidate = credential_digest(authorization)?;
@@ -1171,7 +1233,12 @@ fn token_digest(token: &[u8]) -> Result<[u8; 32], CredentialFailure> {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
     let is_canonical_pat = crate::identity_records::valid_principal_token(token);
     if !is_legacy_hex && !is_canonical_pat {
-        return Err(CredentialFailure::UnknownCredential);
+        if token.starts_with(fgit_forge::event::account::ACCOUNT_SESSION_TOKEN_PREFIX.as_bytes())
+            || crate::agent_credentials::valid_agent_credential_token(token)
+        {
+            return Err(CredentialFailure::UnknownCredential);
+        }
+        return Err(CredentialFailure::MalformedTokenFormat);
     }
     Ok(sha256_digest(token))
 }
@@ -1311,13 +1378,13 @@ fn load(path: &Path, binding: Binding) -> Result<Vec<Entry>, CredentialFailure> 
     parse(&bytes, binding)
 }
 
-fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N], CredentialFailure> {
+fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N], ()> {
     if text.len() != N * 2
         || !text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err(CredentialFailure::InvalidFile);
+        return Err(());
     }
     let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
     let mut result = [0; N];
@@ -1330,15 +1397,22 @@ fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N], CredentialFailure> {
     Ok(result)
 }
 
+fn invalid_field(line_no: usize, field: &str, detail: impl fmt::Display) -> CredentialFailure {
+    CredentialFailure::InvalidFile(format!(
+        "HTTP credential file line {line_no}, field {field}: {detail}"
+    ))
+}
+
 #[cfg(test)]
 fn grant(principal: PrincipalId, scopes: &str) -> Result<Grant, CredentialFailure> {
-    grant_with_scopes(principal, scopes, false)
+    grant_with_scopes(principal, scopes, false, 2)
 }
 
 fn grant_with_scopes(
     principal: PrincipalId,
     scopes: &str,
     canonical_scopes: bool,
+    line_no: usize,
 ) -> Result<Grant, CredentialFailure> {
     let mut grant = Grant {
         principal,
@@ -1348,16 +1422,37 @@ fn grant_with_scopes(
         agent_deadline: None,
         capacity_storage_account: None,
     };
-    let mut previous = None;
+    let mut previous: Option<Scope> = None;
     for name in scopes.split(',') {
         // Preserve strict canonical order and refusal of duplicate/unknown scopes.
         let scope = if canonical_scopes {
-            Scope::parse_canonical(name)?
+            Scope::parse_canonical(name)
         } else {
-            Scope::parse(name)?
-        };
-        if previous.is_some_and(|previous| scope <= previous) {
-            return Err(CredentialFailure::InvalidFile);
+            Scope::parse(name)
+        }
+        .ok_or_else(|| unknown_scope_error(line_no, name, canonical_scopes))?;
+        if grant.scopes.contains(scope) {
+            return Err(invalid_field(
+                line_no,
+                "scopes",
+                format!(
+                    "duplicate scope '{}'; list each scope at most once in canonical order",
+                    scope.name()
+                ),
+            ));
+        }
+        if let Some(prev) = previous
+            && scope < prev
+        {
+            return Err(invalid_field(
+                line_no,
+                "scopes",
+                format!(
+                    "scope '{}' is out of canonical order (must appear before '{}'); reorder scopes into canonical order",
+                    scope.name(),
+                    prev.name()
+                ),
+            ));
         }
         grant.scopes.insert(scope);
         previous = Some(scope);
@@ -1367,80 +1462,220 @@ fn grant_with_scopes(
 
 fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure> {
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(CredentialFailure::InvalidFile);
+        return Err(CredentialFailure::InvalidFile(format!(
+            "HTTP credential file exceeds maximum size of {MAX_FILE_BYTES} bytes; remove unused grants so the file stays within {MAX_FILE_BYTES} bytes"
+        )));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| CredentialFailure::InvalidFile)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        CredentialFailure::InvalidFile(
+            "HTTP credential file is not valid UTF-8; save the file as plain UTF-8/ASCII text"
+                .to_owned(),
+        )
+    })?;
     let mut lines = text.lines();
     let mut header = lines
         .next()
-        .ok_or(CredentialFailure::InvalidFile)?
+        .ok_or_else(|| {
+            invalid_field(
+                1,
+                "header",
+                "file is empty; generate the header with `fg serve-http ... --print-credentials-header`",
+            )
+        })?
         .split(' ');
-    let (scoped_refs, with_mfa_column, with_canonical_scopes, with_expiry_column) =
+    let (scoped_refs, with_mfa_column, with_canonical_scopes, with_expiry_column, expected_cols) =
         match header.next() {
-            Some(HEADER) => (false, false, false, false),
-            Some(HEADER_V2) => (true, false, false, false),
-            Some(HEADER_V3) => (true, true, false, false),
-            Some(HEADER_V4) => (true, true, true, true),
-            _ => return Err(CredentialFailure::InvalidFile),
+            Some(HEADER) => (false, false, false, false, 3_usize),
+            Some(HEADER_V2) => (true, false, false, false, 4_usize),
+            Some(HEADER_V3) => (true, true, false, false, 5_usize),
+            Some(HEADER_V4) => (true, true, true, true, 6_usize),
+            _ => {
+                return Err(invalid_field(
+                    1,
+                    "header",
+                    format!(
+                        "unsupported credential file version header; expected {HEADER}, {HEADER_V2}, {HEADER_V3}, or {HEADER_V4} (generate with `fg serve-http ... --print-credentials-header`)"
+                    ),
+                ));
+            }
         };
     let selected = Binding {
-        tenant: TenantId::from_bytes(lower_hex(
-            header.next().ok_or(CredentialFailure::InvalidFile)?,
-        )?),
-        repository: RepositoryId::from_bytes(lower_hex(
-            header.next().ok_or(CredentialFailure::InvalidFile)?,
-        )?),
-        incarnation: RepositoryIncarnationId::from_bytes(lower_hex(
-            header.next().ok_or(CredentialFailure::InvalidFile)?,
-        )?),
+        tenant: TenantId::from_bytes(
+            lower_hex(header.next().ok_or_else(|| {
+                invalid_field(
+                    1,
+                    "tenant_id",
+                    "missing tenant ID in header; generate with `fg serve-http ... --print-credentials-header`",
+                )
+            })?)
+            .map_err(|()| {
+                invalid_field(
+                    1,
+                    "tenant_id",
+                    "expected 32 lowercase hexadecimal characters; generate the header with `fg serve-http ... --print-credentials-header`",
+                )
+            })?,
+        ),
+        repository: RepositoryId::from_bytes(
+            lower_hex(header.next().ok_or_else(|| {
+                invalid_field(
+                    1,
+                    "repository_id",
+                    "missing repository ID in header; generate with `fg serve-http ... --print-credentials-header`",
+                )
+            })?)
+            .map_err(|()| {
+                invalid_field(
+                    1,
+                    "repository_id",
+                    "expected 32 lowercase hexadecimal characters; generate the header with `fg serve-http ... --print-credentials-header`",
+                )
+            })?,
+        ),
+        incarnation: RepositoryIncarnationId::from_bytes(
+            lower_hex(header.next().ok_or_else(|| {
+                invalid_field(
+                    1,
+                    "incarnation_id",
+                    "missing repository incarnation ID in header; generate with `fg serve-http ... --print-credentials-header`",
+                )
+            })?)
+            .map_err(|()| {
+                invalid_field(
+                    1,
+                    "incarnation_id",
+                    "expected 32 lowercase hexadecimal characters; generate the header with `fg serve-http ... --print-credentials-header`",
+                )
+            })?,
+        ),
     };
     if header.next().is_some() {
-        return Err(CredentialFailure::InvalidFile);
+        return Err(invalid_field(
+            1,
+            "header",
+            "unexpected extra field after incarnation_id; header must contain exactly 4 space-separated fields",
+        ));
     }
     if selected != binding {
         return Err(CredentialFailure::WrongRepository);
     }
     let mut entries = Vec::new();
     let mut digests = BTreeSet::new();
-    for line in lines {
+    for (idx, line) in lines.enumerate() {
+        let line_no = idx + 2;
         if entries.len() == MAX_GRANTS {
-            return Err(CredentialFailure::InvalidFile);
+            return Err(invalid_field(
+                line_no,
+                "row",
+                format!("exceeds maximum of {MAX_GRANTS} credential rows; remove unused grants"),
+            ));
         }
         let mut fields = line.split(' ');
-        let digest = lower_hex(fields.next().ok_or(CredentialFailure::InvalidFile)?)?;
-        let principal = PrincipalId::from_bytes(lower_hex(
-            fields.next().ok_or(CredentialFailure::InvalidFile)?,
-        )?);
+        let digest = lower_hex(fields.next().ok_or_else(|| {
+            invalid_field(
+                line_no,
+                "token_digest",
+                "missing token digest; supply the 64 lowercase hexadecimal SHA-256 of the ASCII bearer token (never the plaintext token)",
+            )
+        })?)
+        .map_err(|()| {
+            invalid_field(
+                line_no,
+                "token_digest",
+                "expected 64 lowercase hexadecimal characters (SHA-256 of the ASCII bearer token, never the plaintext token); compute with `printf '%s' \"$TOKEN\" | sha256sum`",
+            )
+        })?;
+        let principal = PrincipalId::from_bytes(
+            lower_hex(fields.next().ok_or_else(|| {
+                invalid_field(
+                    line_no,
+                    "principal_id",
+                    "missing principal ID; supply the 32 lowercase hexadecimal principal ID",
+                )
+            })?)
+            .map_err(|()| {
+                invalid_field(
+                    line_no,
+                    "principal_id",
+                    "expected 32 lowercase hexadecimal characters; supply a canonical principal ID",
+                )
+            })?,
+        );
         let mut grant = grant_with_scopes(
             principal,
-            fields.next().ok_or(CredentialFailure::InvalidFile)?,
+            fields.next().ok_or_else(|| {
+                invalid_field(
+                    line_no,
+                    "scopes",
+                    "missing comma-separated scope list; supply valid scopes such as `read`",
+                )
+            })?,
             with_canonical_scopes,
+            line_no,
         )?;
         if scoped_refs {
-            grant.ref_write_scope =
-                RefWriteScope::parse(fields.next().ok_or(CredentialFailure::InvalidFile)?)
-                    .map_err(|_| CredentialFailure::InvalidFile)?
-                    .map(Arc::new);
+            let raw_ref_scope = fields.next().ok_or_else(|| {
+                invalid_field(
+                    line_no,
+                    "ref_write_scope",
+                    "missing 4th field; specify `all`, `none`, or comma-separated `exact:<lowercase-hex>` / `prefix:<lowercase-hex>` selectors",
+                )
+            })?;
+            grant.ref_write_scope = RefWriteScope::parse(raw_ref_scope)
+                .map_err(|_| {
+                    invalid_field(
+                        line_no,
+                        "ref_write_scope",
+                        "invalid ref-write ceiling; specify `all`, `none`, or comma-separated `exact:<lowercase-hex>` / `prefix:<lowercase-hex>` selectors rooted in `refs/` (prefixes must end in `/`)",
+                    )
+                })?
+                .map(Arc::new);
         }
         let mfa_key = if with_mfa_column {
-            match fields.next().ok_or(CredentialFailure::InvalidFile)? {
+            match fields.next().ok_or_else(|| {
+                invalid_field(
+                    line_no,
+                    "mfa",
+                    "missing 5th field; specify `token` or `mfa:<64-lowercase-hex-ed25519-verifying-key>`",
+                )
+            })? {
                 "token" => None,
                 other => {
-                    let hex_key = other
-                        .strip_prefix("mfa:")
-                        .ok_or(CredentialFailure::InvalidFile)?;
-                    let bytes: [u8; 32] = lower_hex(hex_key)?;
+                    let hex_key = other.strip_prefix("mfa:").ok_or_else(|| {
+                        invalid_field(
+                            line_no,
+                            "mfa",
+                            "expected `token` or `mfa:<64-lowercase-hex-ed25519-verifying-key>`",
+                        )
+                    })?;
+                    let bytes: [u8; 32] = lower_hex(hex_key).map_err(|()| {
+                        invalid_field(
+                            line_no,
+                            "mfa",
+                            "MFA verifying key must be 64 lowercase hexadecimal characters after `mfa:`",
+                        )
+                    })?;
                     if bytes == [0; 32]
                         || (bytes[0] >= 0xed
                             && bytes[1..31] == [0xff; 30]
                             && (bytes[31] & 0x7f) == 0x7f)
                     {
-                        return Err(CredentialFailure::InvalidFile);
+                        return Err(invalid_field(
+                            line_no,
+                            "mfa",
+                            "MFA verifying key is not a valid canonical Ed25519 public key; supply a valid Ed25519 public key in 64 lowercase hex characters",
+                        ));
                     }
                     let key = VerifyingKey::from_bytes(bytes);
                     match verify_dsse_ed25519(&key, MFA_PROOF_PAYLOAD_TYPE, b"", &[0_u8; 64]) {
                         Err(DsseSignatureError::Signature(SignatureError::Invalid)) => Some(key),
-                        _ => return Err(CredentialFailure::InvalidFile),
+                        _ => {
+                            return Err(invalid_field(
+                                line_no,
+                                "mfa",
+                                "MFA verifying key is not on the Ed25519 curve; supply a valid Ed25519 public key in 64 lowercase hex characters",
+                            ));
+                        }
                     }
                 }
             }
@@ -1448,16 +1683,35 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
             None
         };
         let expires_at = if with_expiry_column {
-            match fields.next().ok_or(CredentialFailure::InvalidFile)? {
+            match fields.next().ok_or_else(|| {
+                invalid_field(
+                    line_no,
+                    "expires",
+                    "missing 6th field; specify `never` or `expires:<positive-unix-seconds>`",
+                )
+            })? {
                 "never" => None,
                 other => {
-                    let raw = other
-                        .strip_prefix("expires:")
-                        .ok_or(CredentialFailure::InvalidFile)?;
-                    let ts =
-                        parse_canonical_u64(raw).map_err(|_| CredentialFailure::InvalidFile)?;
+                    let raw = other.strip_prefix("expires:").ok_or_else(|| {
+                        invalid_field(
+                            line_no,
+                            "expires",
+                            "expected `never` or `expires:<positive-unix-seconds>`",
+                        )
+                    })?;
+                    let ts = parse_canonical_u64(raw).map_err(|_| {
+                        invalid_field(
+                            line_no,
+                            "expires",
+                            "expiry timestamp must be a canonical positive decimal Unix timestamp without leading zeros",
+                        )
+                    })?;
                     if ts == 0 {
-                        return Err(CredentialFailure::InvalidFile);
+                        return Err(invalid_field(
+                            line_no,
+                            "expires",
+                            "expiry timestamp must be greater than 0; use `never` for non-expiring grants",
+                        ));
                     }
                     Some(ts)
                 }
@@ -1465,8 +1719,21 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
         } else {
             None
         };
-        if fields.next().is_some() || !digests.insert(digest) {
-            return Err(CredentialFailure::InvalidFile);
+        if fields.next().is_some() {
+            return Err(invalid_field(
+                line_no,
+                "row",
+                format!(
+                    "unexpected extra field(s); this credential file version expects exactly {expected_cols} space-separated fields per row"
+                ),
+            ));
+        }
+        if !digests.insert(digest) {
+            return Err(invalid_field(
+                line_no,
+                "token_digest",
+                "duplicate token digest already declared on an earlier line; keep only one row per token digest",
+            ));
         }
         entries
             .try_reserve(1)
@@ -1527,7 +1794,7 @@ mod tests {
             assert!(!value.permits_source_publication());
         }
         // A file grant cannot synthesize canonical sponsorship and path scope.
-        assert!(Scope::parse("source-publish").is_err());
+        assert!(Scope::parse("source-publish").is_none());
     }
 
     #[test]
@@ -1569,7 +1836,7 @@ mod tests {
             value.scopes = Scopes(scope.mask());
             assert!(!value.permits_source_branch_creation());
         }
-        assert!(Scope::parse("source-branch-create").is_err());
+        assert!(Scope::parse("source-branch-create").is_none());
     }
 
     #[test]
@@ -1654,7 +1921,7 @@ mod tests {
         }
         assert!(!value.permits_reviewed_merge());
         assert!(!value.permits_queue_landing());
-        assert!(Scope::parse("source-candidates").is_err());
+        assert!(Scope::parse("source-candidates").is_none());
     }
 
     #[test]
@@ -1837,12 +2104,12 @@ mod tests {
         ] {
             assert!(matches!(
                 parse((scoped_header() + &first + &bad).as_bytes(), binding()),
-                Err(CredentialFailure::InvalidFile)
+                Err(CredentialFailure::InvalidFile(_))
             ));
         }
         assert!(matches!(
             parse((header() + &first).as_bytes(), binding()),
-            Err(CredentialFailure::InvalidFile)
+            Err(CredentialFailure::InvalidFile(_))
         ));
         assert!(
             parse(scoped_header().as_bytes(), binding())
@@ -1890,7 +2157,7 @@ mod tests {
         fs::rename(&replacement, &path).unwrap();
         assert!(matches!(
             source.authenticate(Some(&authorization)),
-            Err(CredentialFailure::InvalidFile)
+            Err(CredentialFailure::InvalidFile(_))
         ));
         private_write(&replacement, scoped_header().as_bytes());
         fs::rename(&replacement, &path).unwrap();
@@ -1972,7 +2239,7 @@ mod tests {
         ] {
             assert!(matches!(
                 grant(principal, invalid),
-                Err(CredentialFailure::InvalidFile)
+                Err(CredentialFailure::InvalidFile(_))
             ));
         }
         let token = "a".repeat(64);
@@ -2042,7 +2309,7 @@ mod tests {
         ] {
             assert!(matches!(
                 grant(principal, invalid),
-                Err(CredentialFailure::InvalidFile)
+                Err(CredentialFailure::InvalidFile(_))
             ));
         }
         let token = "a".repeat(64);
@@ -2152,15 +2419,22 @@ mod tests {
             format!("user\n:{token}"),
             format!("user\0:{token}"),
             format!("user\u{7f}:{token}"),
-            format!("user:{token}:extra"),
-            format!("user:{}", "a".repeat(63)),
-            format!("user:{}", "A".repeat(64)),
-            token,
+            token.clone(),
             format!("user:{}", "b".repeat(64)),
         ] {
             assert!(matches!(
                 source.authenticate(Some(&basic(user_pass.as_bytes()))),
                 Err(CredentialFailure::UnknownCredential)
+            ));
+        }
+        for malformed_user_pass in [
+            format!("user:{token}:extra"),
+            format!("user:{}", "a".repeat(63)),
+            format!("user:{}", "A".repeat(64)),
+        ] {
+            assert!(matches!(
+                source.authenticate(Some(&basic(malformed_user_pass.as_bytes()))),
+                Err(CredentialFailure::MalformedTokenFormat)
             ));
         }
         assert!(matches!(
@@ -2173,13 +2447,16 @@ mod tests {
             Some("Basic"),
             Some("Digest token"),
             Some("Basic  Zg=="),
-            Some("Bearer invalid"),
         ] {
             assert!(matches!(
                 source.authenticate(authorization),
                 Err(CredentialFailure::UnknownCredential)
             ));
         }
+        assert!(matches!(
+            source.authenticate(Some("Bearer invalid")),
+            Err(CredentialFailure::MalformedTokenFormat)
+        ));
     }
 
     #[test]
@@ -2228,7 +2505,7 @@ mod tests {
         private_write(&path, b"malformed");
         assert!(matches!(
             source.authenticate(Some(&rotated)),
-            Err(CredentialFailure::InvalidFile)
+            Err(CredentialFailure::InvalidFile(_))
         ));
         private_write(&path, header().as_bytes());
         assert!(matches!(
@@ -2310,7 +2587,7 @@ mod tests {
             );
             assert!(matches!(
                 grant(principal, &format!("{name},{name}")),
-                Err(CredentialFailure::InvalidFile)
+                Err(CredentialFailure::InvalidFile(_))
             ));
         }
         assert!(grant(principal, &names.join(",")).is_ok());
@@ -2318,7 +2595,7 @@ mod tests {
         reversed.reverse();
         assert!(matches!(
             grant(principal, &reversed.join(",")),
-            Err(CredentialFailure::InvalidFile)
+            Err(CredentialFailure::InvalidFile(_))
         ));
     }
 
@@ -2621,7 +2898,7 @@ mod tests {
         private_write(&path, b"malformed");
         assert!(matches!(
             source.authenticate(Some(&rotated)),
-            Err(CredentialFailure::InvalidFile)
+            Err(CredentialFailure::InvalidFile(_))
         ));
         private_write(&path, header().as_bytes());
         assert!(matches!(
@@ -2806,9 +3083,11 @@ mod tests {
                 hex32(&token_hash),
                 principal,
             );
-            assert_eq!(
-                parse(bad_table.as_bytes(), b).err(),
-                Some(CredentialFailure::InvalidFile),
+            assert!(
+                matches!(
+                    parse(bad_table.as_bytes(), b),
+                    Err(CredentialFailure::InvalidFile(_))
+                ),
                 "expected InvalidFile for malformed Ed25519 key {bad_key_hex}"
             );
         }
@@ -2820,7 +3099,7 @@ mod tests {
     fn every_known_canonical_token_scope_parses_in_http_credentials() {
         for &scope in fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES {
             assert!(
-                Scope::parse_canonical(scope).is_ok(),
+                Scope::parse_canonical(scope).is_some(),
                 "KNOWN_TOKEN_SCOPES entry {scope:?} must parse in Scope::parse_canonical"
             );
         }
@@ -2934,14 +3213,116 @@ mod tests {
                 hex32(&hash_expiring),
                 principal,
             );
-            assert_eq!(
-                parse(bad.as_bytes(), b).err(),
-                Some(CredentialFailure::InvalidFile),
+            assert!(
+                matches!(
+                    parse(bad.as_bytes(), b),
+                    Err(CredentialFailure::InvalidFile(_))
+                ),
                 "expected InvalidFile for bad expiry {bad_expiry:?}"
             );
         }
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn credential_file_parse_errors_name_line_field_reason_remedy_and_never_echo_secrets() {
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let b = binding();
+        let secret_token = "a".repeat(64);
+        let secret_digest = hex(&sha256_digest(secret_token.as_bytes()));
+        let canary_pat = "fg_pat_1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let canary_upper = "SECRET_CANARY_987654321";
+
+        // 1. Unknown safe scope names line, field, safe token, and valid scopes; permitted twin succeeds.
+        let unknown_scope = format!(
+            "{}{} {} write\n",
+            header(),
+            secret_digest,
+            PrincipalId::from_bytes([4; 16])
+        );
+        let err = parse(unknown_scope.as_bytes(), b)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("field scopes"), "{err}");
+        assert!(err.contains("'write'"), "{err}");
+        assert!(err.contains("valid scopes are:"), "{err}");
+        assert!(err.contains("read, receive"), "{err}");
+        assert!(!err.contains(&secret_digest), "digest leaked: {err}");
+        let valid_twin = format!(
+            "{}{} {} read\n",
+            header(),
+            secret_digest,
+            PrincipalId::from_bytes([4; 16])
+        );
+        assert_eq!(parse(valid_twin.as_bytes(), b).unwrap().len(), 1);
+
+        // 2. Out-of-order scopes name line 3, field scopes, and the first out-of-order scope + predecessor.
+        let out_of_order = format!(
+            "{}{} {} read\n{} {} receive,read\n",
+            header(),
+            secret_digest,
+            PrincipalId::from_bytes([4; 16]),
+            hex(&sha256_digest("b".repeat(64).as_bytes())),
+            PrincipalId::from_bytes([5; 16]),
+        );
+        let err = parse(out_of_order.as_bytes(), b).err().unwrap().to_string();
+        assert!(err.contains("line 3"), "{err}");
+        assert!(err.contains("field scopes"), "{err}");
+        assert!(err.contains("'read'"), "{err}");
+        assert!(err.contains("'receive'"), "{err}");
+        assert!(err.contains("canonical order"), "{err}");
+        let ordered_twin = format!(
+            "{}{} {} read\n{} {} read,receive\n",
+            header(),
+            secret_digest,
+            PrincipalId::from_bytes([4; 16]),
+            hex(&sha256_digest("b".repeat(64).as_bytes())),
+            PrincipalId::from_bytes([5; 16]),
+        );
+        assert_eq!(parse(ordered_twin.as_bytes(), b).unwrap().len(), 2);
+
+        // 3. Secret-like values in digest or scopes columns are NEVER echoed.
+        for bad_row in [
+            format!("{canary_pat} {} read\n", PrincipalId::from_bytes([4; 16])),
+            format!("{canary_upper} {} read\n", PrincipalId::from_bytes([4; 16])),
+            format!(
+                "{secret_digest} {} {canary_pat}\n",
+                PrincipalId::from_bytes([4; 16])
+            ),
+            format!(
+                "{secret_digest} {} {canary_upper}\n",
+                PrincipalId::from_bytes([4; 16])
+            ),
+            format!(
+                "{secret_digest} {} {secret_token}\n",
+                PrincipalId::from_bytes([4; 16])
+            ),
+        ] {
+            let table = format!("{}{bad_row}", header());
+            let err = parse(table.as_bytes(), b).err().unwrap().to_string();
+            assert!(err.contains("line 2"), "{err}");
+            assert!(!err.contains(canary_pat), "PAT leaked: {err}");
+            assert!(!err.contains(canary_upper), "canary leaked: {err}");
+            assert!(!err.contains(&secret_token), "token leaked: {err}");
+            assert!(!err.contains(&secret_digest), "digest leaked: {err}");
+        }
+
+        // 4. Duplicate digest on line 3 never prints the digest.
+        let dup_digest = format!(
+            "{}{} {} read\n{} {} receive\n",
+            header(),
+            secret_digest,
+            PrincipalId::from_bytes([4; 16]),
+            secret_digest,
+            PrincipalId::from_bytes([5; 16]),
+        );
+        let err = parse(dup_digest.as_bytes(), b).err().unwrap().to_string();
+        assert!(err.contains("line 3"), "{err}");
+        assert!(err.contains("field token_digest"), "{err}");
+        assert!(!err.contains(&secret_digest), "digest leaked: {err}");
     }
 
     #[test]

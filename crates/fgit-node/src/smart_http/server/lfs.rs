@@ -1011,7 +1011,7 @@ fn send_head_extra(
         HttpVersion::Http11 => "HTTP/1.1",
     };
     let extra = match status {
-        Status::Unauthorized => AUTHENTICATION_CHALLENGES,
+        Status::Unauthorized | Status::UnauthorizedMalformedToken => AUTHENTICATION_CHALLENGES,
         Status::RateLimited => "Retry-After: 60\r\n",
         Status::Method => "Allow: GET, POST, PUT\r\n",
         _ => "",

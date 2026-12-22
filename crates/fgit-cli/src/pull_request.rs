@@ -132,7 +132,10 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         mutation
             .command
             .proposed_event(mutation.principal, options.format)
-            .map_err(|_| "invalid native PR command or metadata".to_owned())?;
+            .map_err(|_| {
+                "invalid PR fields: check that --title is non-empty (1..=256 printable characters), --body/--body-file is within 64 KiB, --source-ref and --target-ref are valid distinct branches, and --expected-source/--expected-target match the repository object format"
+                    .to_owned()
+            })?;
     }
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
