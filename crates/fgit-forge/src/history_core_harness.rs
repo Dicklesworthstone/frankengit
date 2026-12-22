@@ -19,6 +19,6 @@
 //! every transitive artifact directory, including nonstandard build layouts.
 //! It compiles this harness and executes its tests with one test thread.
 
+pub mod history;
 #[path = "preparation/source.rs"]
 pub mod preparation;
-pub mod history;

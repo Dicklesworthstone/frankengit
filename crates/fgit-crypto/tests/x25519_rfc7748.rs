@@ -70,8 +70,7 @@ fn rfc7748_section_5_2_single_shot_and_section_6_1_diffie_hellman_vectors() {
         hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
     );
 
-    let expected_shared =
-        hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    let expected_shared = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
     let shared_ab = alice_priv
         .diffie_hellman(&bob_pub)
         .expect("Alice->Bob DH must succeed");

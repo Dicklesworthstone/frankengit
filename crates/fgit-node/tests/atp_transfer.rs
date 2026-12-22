@@ -2475,7 +2475,10 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
     let mut eof_probe = [0_u8; 16];
     let n_read = enc_attacker.read(&mut eof_probe).unwrap_or(0);
     let enc_elapsed = enc_started.elapsed();
-    assert_eq!(n_read, 0, "encrypted server must close plaintext connection immediately");
+    assert_eq!(
+        n_read, 0,
+        "encrypted server must close plaintext connection immediately"
+    );
     assert!(
         enc_elapsed < Duration::from_secs(2),
         "encrypted plaintext refusal must not stall (took {enc_elapsed:?})"
@@ -2484,7 +2487,8 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
 
     let enc_probe_client = open_fresh_node(&scratch.0, "enc-probe-client", format);
     let good_token = AtpBearerToken::new("strict-preauth-token-488").expect("good token");
-    let enc_sec = fgit_node::atp_transfer::network::AtpClientSecurityConfig::encrypted(REPO, format);
+    let enc_sec =
+        fgit_node::atp_transfer::network::AtpClientSecurityConfig::encrypted(REPO, format);
     let cancel = AtomicBool::new(false);
     let cancel_notify = Notify::new();
     let (enc_probe_resp, enc_metrics) = enc_probe_client
@@ -2500,7 +2504,9 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
         .expect("authorized encrypted probe must succeed right after plaintext refusal");
     assert!(enc_probe_resp.visible_ref_count >= 1);
     assert!(enc_metrics.bytes_sent > 0 && enc_metrics.bytes_received > 0);
-    enc_probe_client.shutdown().expect("shutdown enc probe client");
+    enc_probe_client
+        .shutdown()
+        .expect("shutdown enc probe client");
 
     enc_sd.store(true, Ordering::SeqCst);
     enc_sn.notify_waiters();
@@ -2526,15 +2532,11 @@ fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
     //     on the 45-byte header BEFORE allocating or reading payload bytes, reply with
     //     RESP_UNAUTHORIZED promptly (well under the 30s session_timeout), and immediately
     //     serve a subsequent authorized Probe RPC.
-    let (addr, sd, sn, srv_handle) = spawn_live_atp_server_with_config(
-        src_dir,
-        format,
-        "strict-preauth-token-488",
-        |cfg| {
+    let (addr, sd, sn, srv_handle) =
+        spawn_live_atp_server_with_config(src_dir, format, "strict-preauth-token-488", |cfg| {
             cfg.security_policy =
                 fgit_atp_git::secure_channel::AtpTransportSecurityPolicy::InsecureLoopbackOnly;
-        },
-    );
+        });
 
     let started = Instant::now();
     let mut attacker = std::net::TcpStream::connect(addr).expect("connect attacker");
@@ -2867,7 +2869,8 @@ fn spawn_fountain_pollution_proxy(
                         let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                         // Read client FGATPN01 frame
                         let mut req_hdr = [0_u8; 45];
-                        if client.read_exact(&mut req_hdr).is_err() || &req_hdr[..8] != b"FGATPN01" {
+                        if client.read_exact(&mut req_hdr).is_err() || &req_hdr[..8] != b"FGATPN01"
+                        {
                             return;
                         }
                         let req_kind = req_hdr[8];
@@ -2955,7 +2958,8 @@ fn poison_fountain_wire_symbols(raw: &mut [u8], num: usize, den: usize) {
         return;
     }
     let mut pos = 8_usize;
-    let block_count = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+    let block_count =
+        u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
     pos += 4;
     for _ in 0..block_count {
         if pos + 4 > raw.len() {
@@ -3080,7 +3084,8 @@ fn networked_atp_noise_ik_mitm_pinning_and_non_loopback_refusal_sha1_and_sha256(
         let manifest_seed = [0x66_u8; 32];
         let server_pub = X25519SecretKey::from_bytes(server_static_bytes).public_key();
         let allowed_client_pub = X25519SecretKey::from_bytes(allowed_client_bytes).public_key();
-        let manifest_vk = fgit_crypto::DsseEd25519SigningKey::from_seed(manifest_seed).verifying_key();
+        let manifest_vk =
+            fgit_crypto::DsseEd25519SigningKey::from_seed(manifest_seed).verifying_key();
 
         let (srv_addr, sd, sn, srv_handle) = spawn_live_atp_server_with_config(
             src_dir.clone(),
@@ -3138,10 +3143,7 @@ fn networked_atp_noise_ik_mitm_pinning_and_non_loopback_refusal_sha1_and_sha256(
             ))
             .expect_err("MITM ciphertext bit-flip must fail closed");
         assert!(
-            matches!(
-                mitm_err,
-                AtpTransferRefusal::Network(AtpNetError::Noise(_))
-            ),
+            matches!(mitm_err, AtpTransferRefusal::Network(AtpNetError::Noise(_))),
             "expected Noise AEAD refusal on MITM bit-flip, got {mitm_err:?}"
         );
         assert_eq!(snapshot_refs_and_objects(&recv), before_recv);
@@ -3155,13 +3157,8 @@ fn networked_atp_noise_ik_mitm_pinning_and_non_loopback_refusal_sha1_and_sha256(
         ep1.client_static_key = Some(allowed_client_bytes);
         ep1.expected_server_static_pub = Some(server_pub);
         ep1.manifest_verifying_key = Some(manifest_vk);
-        let mut ep2 = AtpRemoteEndpoint::direct_tcp(
-            PathId::new(2),
-            slow_clean_addr,
-            tok,
-            2,
-            "clean-backup",
-        );
+        let mut ep2 =
+            AtpRemoteEndpoint::direct_tcp(PathId::new(2), slow_clean_addr, tok, 2, "clean-backup");
         ep2.client_static_key = Some(allowed_client_bytes);
         ep2.expected_server_static_pub = Some(server_pub);
         ep2.manifest_verifying_key = Some(manifest_vk);
@@ -3180,7 +3177,10 @@ fn networked_atp_noise_ik_mitm_pinning_and_non_loopback_refusal_sha1_and_sha256(
             outcome.admission.commands[0].terminal.outcome,
             DecisionOutcome::Committed { .. }
         ));
-        assert_eq!(outcome.security_policy, AtpTransportSecurityPolicy::Encrypted);
+        assert_eq!(
+            outcome.security_policy,
+            AtpTransportSecurityPolicy::Encrypted
+        );
         assert!(outcome.merkle_fountain_used);
         assert!(!outcome.git_http_fallback_used);
         assert!(
@@ -3288,7 +3288,9 @@ fn networked_atp_merkle_antipollution_smart_http_fallback_and_cancel_sha1_and_sh
                 &session("partial-polluted-erasure-recovery"),
                 partial_query,
             ))
-            .expect("RaptorQ must recover cleanly from surviving clean symbols under 75% pollution");
+            .expect(
+                "RaptorQ must recover cleanly from surviving clean symbols under 75% pollution",
+            );
         assert!(matches!(
             partial_outcome.admission.commands[0].terminal.outcome,
             DecisionOutcome::Committed { .. }
@@ -3386,7 +3388,8 @@ fn networked_atp_merkle_antipollution_smart_http_fallback_and_cancel_sha1_and_sh
                     .with_worker_threads(2),
             )
             .expect("open http node");
-            node.bring_into_service_at_current_head().expect("serve http");
+            node.bring_into_service_at_current_head()
+                .expect("serve http");
             let route = String::from_utf8(node.git_daemon_repository_path().as_bytes().to_vec())
                 .expect("utf8 route");
             let _ = route_tx.send(route);
@@ -3482,15 +3485,16 @@ fn networked_atp_merkle_antipollution_smart_http_fallback_and_cancel_sha1_and_sh
         cancel_query.probe_timeout = Duration::from_secs(10);
         cancel_query.transfer_timeout = Duration::from_secs(10);
         let t0 = Instant::now();
-        let cancel_res = recv_cancel.runtime().block_on(
-            recv_cancel.fetch_atp_remote_controlled_in(
-                &recv_cancel.request_context(),
-                &session("cancel-mid-handshake"),
-                cancel_query,
-                &cancel_flag,
-                &cancel_notify,
-            ),
-        );
+        let cancel_res =
+            recv_cancel
+                .runtime()
+                .block_on(recv_cancel.fetch_atp_remote_controlled_in(
+                    &recv_cancel.request_context(),
+                    &session("cancel-mid-handshake"),
+                    cancel_query,
+                    &cancel_flag,
+                    &cancel_notify,
+                ));
         let cancel_elapsed = t0.elapsed();
         let _ = trigger.join();
         stall_stop.store(true, Ordering::SeqCst);

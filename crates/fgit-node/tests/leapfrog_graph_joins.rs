@@ -76,10 +76,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "fgit-ltnen-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("fgit-ltnen-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }
@@ -257,7 +255,9 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
                 &op_session(ADMIN, &format!("ltnen-xref-{src}-{dst}")),
                 &IssueCommand {
                     number: IssueNumber::try_new(src).unwrap(),
-                    expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(1).unwrap()),
+                    expected_version: ExpectedVersion::Exactly(
+                        AggregateVersion::try_new(1).unwrap(),
+                    ),
                     action: IssueAction::AddCrossReference {
                         target: CrossReferenceTarget::Issue(IssueNumber::try_new(dst).unwrap()),
                         note: "depends on".to_owned(),
@@ -365,18 +365,21 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
         .with_agent_journal_dirs(vec![journal_dir.clone()]);
     let lf_report = node
         .runtime()
-        .block_on(
-            node.read_graph_view_in(&req, &base_req.clone().with_join_engine(JoinEngineMode::Leapfrog)),
-        )
+        .block_on(node.read_graph_view_in(
+            &req,
+            &base_req.clone().with_join_engine(JoinEngineMode::Leapfrog),
+        ))
         .expect("leapfrog GRAPH-007");
     let pw_report = node
         .runtime()
-        .block_on(node.read_graph_view_in(
-            &req,
-            &base_req
-                .clone()
-                .with_join_engine(JoinEngineMode::PairwiseReference),
-        ))
+        .block_on(
+            node.read_graph_view_in(
+                &req,
+                &base_req
+                    .clone()
+                    .with_join_engine(JoinEngineMode::PairwiseReference),
+            ),
+        )
         .expect("pairwise GRAPH-007");
 
     let lf_joins = match &lf_report.analysis {
@@ -525,21 +528,25 @@ fn verify_live_graph_007_parity(format: GitHashAlgorithm) {
     //    private task/journal dirs are attached or omitted!
     let bob_with_dirs = node
         .runtime()
-        .block_on(node.read_graph_view_in(
-            &req,
-            &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(BOB))
-                .with_agent_task_dirs(vec![task_dir.clone()])
-                .with_agent_journal_dirs(vec![journal_dir.clone()])
-                .with_join_engine(JoinEngineMode::Leapfrog),
-        ))
+        .block_on(
+            node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(BOB))
+                    .with_agent_task_dirs(vec![task_dir.clone()])
+                    .with_agent_journal_dirs(vec![journal_dir.clone()])
+                    .with_join_engine(JoinEngineMode::Leapfrog),
+            ),
+        )
         .expect("BOB with dirs");
     let bob_without_dirs = node
         .runtime()
-        .block_on(node.read_graph_view_in(
-            &req,
-            &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(BOB))
-                .with_join_engine(JoinEngineMode::Leapfrog),
-        ))
+        .block_on(
+            node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::AgentCoordination, Some(BOB))
+                    .with_join_engine(JoinEngineMode::Leapfrog),
+            ),
+        )
         .expect("BOB without dirs");
 
     let (bob_w, bob_wo) = match (&bob_with_dirs.analysis, &bob_without_dirs.analysis) {
@@ -848,7 +855,12 @@ fn verify_org_impact_cycles_and_diamonds(format: GitHashAlgorithm) {
         assert_eq!(retry.cycles_3way, lf_clean.cycles_3way);
         assert_eq!(retry.diamonds_4way, lf_clean.diamonds_4way);
     }
-    assert_eq!(lf_secret.cycles_3way[0].provenance.effective_min_auth_epoch(), 7);
+    assert_eq!(
+        lf_secret.cycles_3way[0]
+            .provenance
+            .effective_min_auth_epoch(),
+        7
+    );
     assert_eq!(
         lf_secret.diamonds_4way[0]
             .provenance

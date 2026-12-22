@@ -221,13 +221,13 @@ fn open_node_with_policy(
 }
 
 #[test]
-fn one_node_object_decode_and_pack_caches_preserve_exact_isomorphism_and_resist_scan_pollution_sha1_and_sha256() {
+fn one_node_object_decode_and_pack_caches_preserve_exact_isomorphism_and_resist_scan_pollution_sha1_and_sha256()
+ {
     let scratch = Scratch::new("node-isomorphism-scan");
     let main_ref = RefName::try_new(b"refs/heads/main").expect("main ref");
 
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let (git_dir, hot_paths, cold_paths) =
-            build_fixture_git_dir(&scratch.0, format, 16, 120);
+        let (git_dir, hot_paths, cold_paths) = build_fixture_git_dir(&scratch.0, format, 16, 120);
 
         let mut bundle_bytes_by_policy: Vec<(EvictionPolicy, Vec<u8>)> = Vec::new();
         let mut hot_hits_by_policy: Vec<(EvictionPolicy, u64)> = Vec::new();
@@ -321,9 +321,8 @@ fn one_node_object_decode_and_pack_caches_preserve_exact_isomorphism_and_resist_
                         head_id,
                     ))
                     .expect("verified cold blob read");
-                let verified =
-                    verify_blob_against_head(head_id, &main_ref, path.as_bytes(), &env)
-                        .expect("verify cold blob proof");
+                let verified = verify_blob_against_head(head_id, &main_ref, path.as_bytes(), &env)
+                    .expect("verify cold blob proof");
                 assert!(verified.bytes.starts_with(b"cold-clone-scan-file-"));
             }
 
@@ -340,9 +339,8 @@ fn one_node_object_decode_and_pack_caches_preserve_exact_isomorphism_and_resist_
                         head_id,
                     ))
                     .expect("post-scan hot blob read");
-                let verified =
-                    verify_blob_against_head(head_id, &main_ref, path.as_bytes(), &env)
-                        .expect("verify post-scan hot blob proof");
+                let verified = verify_blob_against_head(head_id, &main_ref, path.as_bytes(), &env)
+                    .expect("verify post-scan hot blob proof");
                 assert!(verified.bytes.starts_with(b"hot-working-set-file-"));
             }
             let stats_after = node.object_decode_cache_stats();
@@ -441,13 +439,8 @@ fn sixteen_shard_concurrent_stress_enforces_byte_ceilings_domain_isolation_and_c
                 } else {
                     10_000 + worker * 1_000 + step
                 };
-                let key = CacheDomainKey::new(
-                    tenant,
-                    REPO_A,
-                    alg,
-                    CacheKeyKind::ObjectDecode,
-                    raw_key,
-                );
+                let key =
+                    CacheDomainKey::new(tenant, REPO_A, alg, CacheKeyKind::ObjectDecode, raw_key);
                 if let Some(val) = shared.get_cloned(&key) {
                     assert_eq!(val[0], u8::from(tenant == TENANT_A));
                 } else {
@@ -509,8 +502,13 @@ fn open_existing_rebind_preserves_shared_object_decode_cache_across_requests() {
         let node_dir = scratch.0.join(format!("node-{format:?}"));
 
         // Process 1: initialize and seed repository under its original incarnation.
-        let init_node =
-            open_node_with_policy(&node_dir, format, EvictionPolicy::S3FifoAdaptive, 64 * 1024, 0);
+        let init_node = open_node_with_policy(
+            &node_dir,
+            format,
+            EvictionPolicy::S3FifoAdaptive,
+            64 * 1024,
+            0,
+        );
         let req_init = init_node.request_context();
         let _ = init_node
             .runtime()
@@ -589,9 +587,8 @@ fn open_existing_rebind_preserves_shared_object_decode_cache_across_requests() {
                 head_id,
             ))
             .expect("cached read across open_existing");
-        let verified =
-            verify_blob_against_head(head_id, &main_ref, hot_paths[0].as_bytes(), &env)
-                .expect("verify blob");
+        let verified = verify_blob_against_head(head_id, &main_ref, hot_paths[0].as_bytes(), &env)
+            .expect("verify blob");
         assert!(verified.bytes.starts_with(b"hot-working-set-file-000"));
         assert!(
             req2.object_decode_cache_stats().hits > hits_before,

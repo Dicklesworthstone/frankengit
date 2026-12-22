@@ -496,10 +496,12 @@ pub(crate) fn project_replayed(
                             coupled_forge_required: false,
                         })
                     }
-                    ObservedOutcome::ConfigurationLost => Some(AbstractOp::InterruptedPublication {
-                        predecessor,
-                        generation,
-                    }),
+                    ObservedOutcome::ConfigurationLost => {
+                        Some(AbstractOp::InterruptedPublication {
+                            predecessor,
+                            generation,
+                        })
+                    }
                     _ => None,
                 }
             }

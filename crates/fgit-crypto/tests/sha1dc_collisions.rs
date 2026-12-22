@@ -280,8 +280,11 @@ fn streaming_chunk_size_invariance_holds_for_colliding_and_benign_inputs() {
                 break;
             }
         }
-        let err_s = shambles_err
-            .unwrap_or_else(|| h_shambles.finish().expect_err("must detect Shambles collision"));
+        let err_s = shambles_err.unwrap_or_else(|| {
+            h_shambles
+                .finish()
+                .expect_err("must detect Shambles collision")
+        });
         assert!(matches!(
             err_s,
             CollisionDefenseError::Suspected(ev) if ev.block_index == 9 && ev.disturbance_vector == Some(27)

@@ -1889,7 +1889,10 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
             limits,
         ))
         .expect("admit standalone PAT fixture on repo_b");
-    assert!(matches!(pat_pre_out.outcome, DecisionOutcome::Committed { .. }));
+    assert!(matches!(
+        pat_pre_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
     repo_b
         .runtime()
         .block_on(repo_b.authenticate_principal_token_in(&b_req, surviving_pat.as_bytes(), now))
@@ -2011,11 +2014,7 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
     //    AND minting a new standalone PAT for deprovisioned ALICE MUST be refused at admission!
     let pat_err = repo_b
         .runtime()
-        .block_on(repo_b.authenticate_principal_token_in(
-            &b_req,
-            surviving_pat.as_bytes(),
-            now,
-        ))
+        .block_on(repo_b.authenticate_principal_token_in(&b_req, surviving_pat.as_bytes(), now))
         .err()
         .expect("surviving PAT on un-fanned repo_b must be refused");
     assert!(

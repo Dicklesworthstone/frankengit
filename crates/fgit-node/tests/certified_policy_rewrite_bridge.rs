@@ -51,10 +51,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "fgit-po3tr-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("fgit-po3tr-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -188,7 +186,9 @@ fn verify_live_bridge(format: GitHashAlgorithm) {
                 &op_session(ADMIN, &format!("po3tr-xref-{src}-{dst}")),
                 &IssueCommand {
                     number: IssueNumber::try_new(src).unwrap(),
-                    expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(1).unwrap()),
+                    expected_version: ExpectedVersion::Exactly(
+                        AggregateVersion::try_new(1).unwrap(),
+                    ),
                     action: IssueAction::AddCrossReference {
                         target: CrossReferenceTarget::Issue(IssueNumber::try_new(dst).unwrap()),
                         note: "cycle".to_owned(),
@@ -245,15 +245,19 @@ fn verify_live_bridge(format: GitHashAlgorithm) {
 
     let enabled = node
         .runtime()
-        .block_on(node.query_graph_007_with_certified_policy_in(
-            &req,
-            &query.clone().with_certified_rewrites(CertifiedRewriteMode::Enabled),
-            &policy_expr,
-            CertifiedRewriteMode::Enabled,
-            SaturationConfig::default(),
-            links.clone(),
-            env_mapper,
-        ))
+        .block_on(
+            node.query_graph_007_with_certified_policy_in(
+                &req,
+                &query
+                    .clone()
+                    .with_certified_rewrites(CertifiedRewriteMode::Enabled),
+                &policy_expr,
+                CertifiedRewriteMode::Enabled,
+                SaturationConfig::default(),
+                links.clone(),
+                env_mapper,
+            ),
+        )
         .expect("certified rewrite enabled");
 
     let disabled = node
@@ -349,7 +353,8 @@ fn forged_certificate_in_leapfrog_bridge_refuses_strict_and_fails_closed_to_deny
     ));
 
     // 2. Fail-closed constructor discards forged_opt and executes orig (Deny)!
-    let fc = CertifiedLeapfrogFilter::new_fail_closed(orig.clone(), forged_opt, forged_cert, mapper);
+    let fc =
+        CertifiedLeapfrogFilter::new_fail_closed(orig.clone(), forged_opt, forged_cert, mapper);
     assert!(fc.fallback_triggered());
     assert_eq!(fc.active_ast(), &orig);
     let dummy_prov = ProvenancePolynomial::singleton(ProvenanceWitnessId::new(1), 5, 1);
@@ -359,5 +364,8 @@ fn forged_certificate_in_leapfrog_bridge_refuses_strict_and_fails_closed_to_deny
     );
 
     // 3. Direct verifier agrees.
-    assert!(verify_rewrite_certificate(fc.orig_ast(), &PolicyQueryExpr::Allow, fc.certificate()).is_err());
+    assert!(
+        verify_rewrite_certificate(fc.orig_ast(), &PolicyQueryExpr::Allow, fc.certificate())
+            .is_err()
+    );
 }

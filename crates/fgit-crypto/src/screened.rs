@@ -116,7 +116,9 @@ pub fn screened_git_object_id_with_detector(
     detector: &mut dyn Sha1CollisionDetector,
 ) -> Result<AnyGitOid, CollisionDefenseError> {
     match format {
-        GitObjectFormat::Sha1 => screened_sha1_git_oid(kind, content, detector).map(AnyGitOid::Sha1),
+        GitObjectFormat::Sha1 => {
+            screened_sha1_git_oid(kind, content, detector).map(AnyGitOid::Sha1)
+        }
         GitObjectFormat::Sha256 => Ok(GitOidSha256::of_object(kind, content).erase()),
     }
 }
@@ -283,7 +285,9 @@ impl ScreenedGitObjectHasher {
                 let digest = hasher.finish()?;
                 Ok(GitOidSha1::from_bytes(digest).erase())
             }
-            ScreenedBackend::Sha256(hasher) => Ok(GitOidSha256::from_bytes(hasher.finish()).erase()),
+            ScreenedBackend::Sha256(hasher) => {
+                Ok(GitOidSha256::from_bytes(hasher.finish()).erase())
+            }
         }
     }
 }

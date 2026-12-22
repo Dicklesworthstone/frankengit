@@ -89,9 +89,9 @@ pub use ldfi::{
     compute_minimal_hitting_sets, formula_to_support_clauses, run_ldfi_campaign,
 };
 pub use lineage::{
-    DependencyEdge, FaultHook, FaultKind, InvariantId, LineageFormula, LineageGraph,
-    LineageNodeId, LineageOpKind, LineageRefusal, MAX_HOOKS_PER_NODE, MAX_LINEAGE_EDGES,
-    MAX_LINEAGE_NODES, TraceNode,
+    DependencyEdge, FaultHook, FaultKind, InvariantId, LineageFormula, LineageGraph, LineageNodeId,
+    LineageOpKind, LineageRefusal, MAX_HOOKS_PER_NODE, MAX_LINEAGE_EDGES, MAX_LINEAGE_NODES,
+    TraceNode,
 };
 pub use minimize::{
     CausalSignature, DeltaDebugReduction, FailureOracle, HierarchicalPairReduction, Reduction,

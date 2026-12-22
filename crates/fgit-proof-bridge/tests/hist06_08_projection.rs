@@ -27,7 +27,11 @@ fn repo_root() -> PathBuf {
 fn hist06_08_dual_hash_traces_project_verify_and_reject_all_three_planted_mutants() {
     let store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(308));
     let traces = record_hist06_08_histories(&store).expect("record HIST-06..08");
-    assert_eq!(traces.len(), 6, "expected SHA-1 & SHA-256 pairs for HIST-06, HIST-07, HIST-08");
+    assert_eq!(
+        traces.len(),
+        6,
+        "expected SHA-1 & SHA-256 pairs for HIST-06, HIST-07, HIST-08"
+    );
 
     let names: Vec<&str> = traces.iter().map(|t| t.name.as_str()).collect();
     for expected in [
@@ -45,7 +49,8 @@ fn hist06_08_dual_hash_traces_project_verify_and_reject_all_three_planted_mutant
     }
 
     for trace in &traces {
-        verify_against_ordered_residue(trace).expect("each HIST-06..08 trace refines OrderedResidue");
+        verify_against_ordered_residue(trace)
+            .expect("each HIST-06..08 trace refines OrderedResidue");
     }
 
     let rendered = render_authority_diff(&traces);
@@ -113,10 +118,8 @@ fn stale_bridge_binary_fails_closed_with_clear_version_mismatch_in_check_sh() {
         return;
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "fgit-stale-bridge-test-{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fgit-stale-bridge-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
     let fake_stale = tmp_dir.join("stale-bridge-bin");

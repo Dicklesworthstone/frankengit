@@ -269,10 +269,7 @@ fn exact_table_line_and_route_limits_have_one_byte_or_record_refused_twins() {
 fn routed_ownership_uses_the_same_explicit_contract_before_catalog_io() {
     let mut base = arguments(&[]);
     base.retain(|value| value != "--unowned-repositories");
-    assert_eq!(
-        run(&base).err().unwrap(),
-        super::super::identity::REQUIRED
-    );
+    assert_eq!(run(&base).err().unwrap(), super::super::identity::REQUIRED);
     for format in ["sha1", "sha256"] {
         let mut configured = base.clone();
         configured.extend(
@@ -1267,7 +1264,10 @@ fn canonical_authorization_does_not_hide_an_invalid_configured_fallback() {
     private_write(&key_file, b"bad first row\n");
     for (contents, mode) in [
         (b"bad first row\n".to_vec(), 0o600),
-        (format!("{}bad final row\n", deploy_keys()).into_bytes(), 0o600),
+        (
+            format!("{}bad final row\n", deploy_keys()).into_bytes(),
+            0o600,
+        ),
         (deploy_keys().into_bytes(), 0o644),
     ] {
         fs::write(&key_file, contents).unwrap();

@@ -801,10 +801,7 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
         }
         _ => {
             while i < bytes.len()
-                && !matches!(
-                    bytes[i],
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                )
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
             {
                 i += 1;
             }
@@ -884,9 +881,21 @@ mod tests {
         ];
         let violations = check_planned_owner_beads(&bad_catalog, &jsonl).expect("check bad");
         assert_eq!(violations.len(), 3);
-        assert!(violations.iter().any(|v| v.history_id == "HIST-CLOSED" && v.observed_status == "closed"));
-        assert!(violations.iter().any(|v| v.history_id == "HIST-TOMB" && v.observed_status == "tombstone"));
-        assert!(violations.iter().any(|v| v.history_id == "HIST-MISSING" && v.observed_status == "missing"));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.history_id == "HIST-CLOSED" && v.observed_status == "closed")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.history_id == "HIST-TOMB" && v.observed_status == "tombstone")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.history_id == "HIST-MISSING" && v.observed_status == "missing")
+        );
 
         let _ = fs::remove_file(&jsonl);
         let _ = fs::remove_dir(&dir);

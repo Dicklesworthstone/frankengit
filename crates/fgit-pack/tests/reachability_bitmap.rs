@@ -11,10 +11,9 @@ use fgit_crypto::sha256_digest;
 use fgit_git_object::ObjectType;
 use fgit_pack::{
     ClosureFallbackReason, ClosureFilter, ClosureMode, ClosureQuery, MAX_BITMAP_MEMORY_BYTES,
-    MemoryObjectGraph, ObjectFormat, ObjectId, ReachabilityBitmapIndexV2,
-    ReachabilityBitmapLimits, ReachabilityGraphNode, ReachabilityIndexRefusal,
-    bfs_reference_closure, compute_upload_pack_closure, compute_upload_pack_closure_from_file,
-    sorted_oids_sha256_hex,
+    MemoryObjectGraph, ObjectFormat, ObjectId, ReachabilityBitmapIndexV2, ReachabilityBitmapLimits,
+    ReachabilityGraphNode, ReachabilityIndexRefusal, bfs_reference_closure,
+    compute_upload_pack_closure, compute_upload_pack_closure_from_file, sorted_oids_sha256_hex,
 };
 use fgit_types::native::{GitOidSha1, GitOidSha256};
 
@@ -213,21 +212,13 @@ fn roaring_closure_isomorphic_to_bfs_across_sha1_and_sha256_with_filters_and_fro
                 &[fx.commits[40], fx.branch_tip],
                 ClosureFilter::None,
             ),
-            (
-                &[fx.merge_tip],
-                &[fx.commits[10]],
-                ClosureFilter::BlobNone,
-            ),
+            (&[fx.merge_tip], &[fx.commits[10]], ClosureFilter::BlobNone),
             (
                 &[fx.merge_tip],
                 &[fx.commits[10]],
                 ClosureFilter::BlobLimit(1024),
             ),
-            (
-                &[fx.merge_tip],
-                &[],
-                ClosureFilter::ShallowDepth(3),
-            ),
+            (&[fx.merge_tip], &[], ClosureFilter::ShallowDepth(3)),
         ];
 
         for (wants, haves, filter) in scenarios {
@@ -345,7 +336,12 @@ fn stale_corrupt_cross_hash_disabled_hidden_and_over_budget_fall_back_to_bfs() {
     );
     assert_eq!(
         r_xhash.oids,
-        bfs_reference_closure(&fx_sha256.graph, &[fx_sha256.merge_tip], &[], ClosureFilter::None)
+        bfs_reference_closure(
+            &fx_sha256.graph,
+            &[fx_sha256.merge_tip],
+            &[],
+            ClosureFilter::None
+        )
     );
 
     // 4. Tight memory budget forces BFS fallback
@@ -392,14 +388,21 @@ fn stale_corrupt_cross_hash_disabled_hidden_and_over_budget_fall_back_to_bfs() {
         .expect("readdir")
         .map(|e| e.expect("entry").file_name())
         .collect();
-    assert_eq!(entries.len(), 1, "no leftover temp file after atomic rename");
+    assert_eq!(
+        entries.len(),
+        1,
+        "no leftover temp file after atomic rename"
+    );
 
     let q_live = ClosureQuery {
         closure_bitmap_enabled: true,
         ..q_disabled
     };
     let r_loaded = compute_upload_pack_closure_from_file(&fx_sha1.graph, &rbm_path, &q_live);
-    assert_eq!(r_loaded.telemetry.closure_mode, ClosureMode::RoaringAccelerated);
+    assert_eq!(
+        r_loaded.telemetry.closure_mode,
+        ClosureMode::RoaringAccelerated
+    );
     assert_eq!(r_loaded.oids, expected_bfs);
 
     // Flip 1 byte in persisted file -> MUST refuse decode and fall back cleanly to BFS!

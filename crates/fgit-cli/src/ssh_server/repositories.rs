@@ -557,8 +557,7 @@ fn open_route(
     open_route_with_identity(record, config, receive, false, None, true)
 }
 
-const MISSING_KEY_SOURCE: &str =
-    "an SSH route without a deploy-key file requires --canonical-deploy-keys or a configured identity authority";
+const MISSING_KEY_SOURCE: &str = "an SSH route without a deploy-key file requires --canonical-deploy-keys or a configured identity authority";
 
 fn validate_key_source(
     record: &Record,
@@ -666,28 +665,27 @@ fn open_route_with_identity(
                 false,
             )?
         };
-        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys
-                || (effective_identity.is_some() && file_authorizer.is_none())
-                || has_local_owner
-            {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_node(
-                    &node,
-                    file_authorizer,
-                ))
-            } else if effective_identity.is_some() {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
-                    &node,
-                    file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?,
-                ))
-            } else if let Some(file_auth) = file_authorizer {
-                file_auth
-            } else {
-                return Err(format!(
-                    "route {} omits deploy-keys file ('-') without canonical authorization",
-                    record.route
-                ));
-            };
+        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if canonical_deploy_keys
+            || (effective_identity.is_some() && file_authorizer.is_none())
+            || has_local_owner
+        {
+            Arc::new(CanonicalDeployKeyAuthorizer::for_node(
+                &node,
+                file_authorizer,
+            ))
+        } else if effective_identity.is_some() {
+            Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
+                &node,
+                file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?,
+            ))
+        } else if let Some(file_auth) = file_authorizer {
+            file_auth
+        } else {
+            return Err(format!(
+                "route {} omits deploy-keys file ('-') without canonical authorization",
+                record.route
+            ));
+        };
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if unowned_repositories {
             Arc::new(
                 UnownedRepositoryAuthorizer::try_for_node(&node, authorizer)

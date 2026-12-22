@@ -9,8 +9,8 @@ use asupersync::security::SecurityContext;
 use fgit_object_fabric::ObjectKind;
 use fgit_raptorq::{
     CHUNK_BLOCK_BYTES, ChunkedRaptorQManifest, DomainShardBundle, ProtectedKeyMetadata,
-    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry,
-    decode_chunk_striped, encode_object_chunked_striped, reconstruct_object_chunked_striped,
+    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry, decode_chunk_striped,
+    encode_object_chunked_striped, reconstruct_object_chunked_striped,
 };
 use fgit_types::GitHashAlgorithm;
 
@@ -65,7 +65,10 @@ fn stripe_6_2_storage_overhead_is_strictly_below_1_45x_and_recovers_all_28_two_d
     assert_eq!(decoded_manifest, manifest);
 
     // Measure EXACT total persisted storage across ALL 8 domains + manifest!
-    let shard_wire_bytes: Vec<Vec<u8>> = all_shards[0].iter().map(DomainShardBundle::encode).collect();
+    let shard_wire_bytes: Vec<Vec<u8>> = all_shards[0]
+        .iter()
+        .map(DomainShardBundle::encode)
+        .collect();
     let total_shards_bytes: usize = shard_wire_bytes.iter().map(Vec::len).sum();
     let total_stored_bytes = total_shards_bytes + manifest_bytes.len();
     let total_amplification_per_mille =
@@ -122,8 +125,17 @@ fn stripe_6_2_storage_overhead_is_strictly_below_1_45x_and_recovers_all_28_two_d
             .unwrap()
         })
         .collect();
-    let refused = decode_chunk_striped(&decoded_manifest, 0, &five_surviving, &security, &mut || true);
-    assert!(refused.is_err(), "losing 3 domains with m=2 must fail closed");
+    let refused = decode_chunk_striped(
+        &decoded_manifest,
+        0,
+        &five_surviving,
+        &security,
+        &mut || true,
+    );
+    assert!(
+        refused.is_err(),
+        "losing 3 domains with m=2 must fail closed"
+    );
 }
 
 #[test]
@@ -204,13 +216,8 @@ fn large_8mib_and_20mib_chunked_blobs_recover_under_2_domain_loss_in_sha1_and_sh
             .cloned()
             .collect();
         tampered_shards[0].symbols[0].data[0] ^= 0xFF;
-        let tampered_res = decode_chunk_striped(
-            &manifest,
-            0,
-            &tampered_shards,
-            &security,
-            &mut || true,
-        );
+        let tampered_res =
+            decode_chunk_striped(&manifest, 0, &tampered_shards, &security, &mut || true);
         assert_eq!(tampered_res, Err(RaptorRefusal::AuthenticationRejected));
 
         // Tampered manifest bytes MUST fail closed on decode_verified!

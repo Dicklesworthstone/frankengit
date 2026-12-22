@@ -33,8 +33,8 @@ pub use crate::leapfrog::{
     MAX_RELATION_ARITY, QueryRelation, TrieIter, TriePredicateFilter, execute_conjunctive_join,
 };
 pub use crate::provenance_semiring::{
-    MAX_PROVENANCE_MONOMIALS_PER_TUPLE, MAX_PROVENANCE_WITNESSES_PER_MONOMIAL,
-    ProvenanceMonomial, ProvenancePolynomial, ProvenanceWitnessId,
+    MAX_PROVENANCE_MONOMIALS_PER_TUPLE, MAX_PROVENANCE_WITNESSES_PER_MONOMIAL, ProvenanceMonomial,
+    ProvenancePolynomial, ProvenanceWitnessId,
 };
 
 pub use crate::algorithms::{

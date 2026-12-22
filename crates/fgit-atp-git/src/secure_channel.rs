@@ -391,8 +391,7 @@ impl SymmetricState {
             self.mix_hash(plaintext);
             return plaintext.to_vec();
         }
-        let (ct, tag) =
-            xchacha20_poly1305_seal(&self.k, &HANDSHAKE_NONCE_ZERO, &self.h, plaintext);
+        let (ct, tag) = xchacha20_poly1305_seal(&self.k, &HANDSHAKE_NONCE_ZERO, &self.h, plaintext);
         let mut combined = Vec::with_capacity(ct.len() + AEAD_TAG_BYTES);
         combined.extend_from_slice(&ct);
         combined.extend_from_slice(&tag);
@@ -584,12 +583,11 @@ impl NoiseInitiatorHandshake {
         // -> encrypted payload
         let enc_payload = state.encrypt_and_hash(payload);
 
-        let payload_wire_len = u16::try_from(enc_payload.len()).map_err(|_| {
-            NoiseError::HandshakePayloadTooLarge {
+        let payload_wire_len =
+            u16::try_from(enc_payload.len()).map_err(|_| NoiseError::HandshakePayloadTooLarge {
                 offered: payload.len(),
                 maximum: MAX_HANDSHAKE_PAYLOAD_BYTES,
-            }
-        })?;
+            })?;
         let mut wire = Vec::with_capacity(8 + 2 + 32 + enc_s.len() + 2 + enc_payload.len());
         wire.extend_from_slice(NOISE_MSG1_MAGIC);
         wire.extend_from_slice(&NOISE_WIRE_VERSION.to_be_bytes());
@@ -715,8 +713,7 @@ pub fn respond_noise_ik(
     let ie_pub = X25519PublicKey::from_bytes(ie_bytes);
     let enc_s = &msg1[42..90];
     let payload_wire_len = usize::from(u16::from_be_bytes([msg1[90], msg1[91]]));
-    if !(AEAD_TAG_BYTES..=MAX_HANDSHAKE_PAYLOAD_BYTES + AEAD_TAG_BYTES)
-        .contains(&payload_wire_len)
+    if !(AEAD_TAG_BYTES..=MAX_HANDSHAKE_PAYLOAD_BYTES + AEAD_TAG_BYTES).contains(&payload_wire_len)
         || msg1.len() != 92 + payload_wire_len
     {
         return Err(NoiseError::MalformedHandshake);
@@ -774,12 +771,11 @@ pub fn respond_noise_ik(
     // <- encrypted responder payload
     let enc_resp = state.encrypt_and_hash(response_payload);
 
-    let resp_wire_len = u16::try_from(enc_resp.len()).map_err(|_| {
-        NoiseError::HandshakePayloadTooLarge {
+    let resp_wire_len =
+        u16::try_from(enc_resp.len()).map_err(|_| NoiseError::HandshakePayloadTooLarge {
             offered: response_payload.len(),
             maximum: MAX_HANDSHAKE_PAYLOAD_BYTES,
-        }
-    })?;
+        })?;
     let mut msg2_wire = Vec::with_capacity(8 + 2 + 32 + 2 + enc_resp.len());
     msg2_wire.extend_from_slice(NOISE_MSG2_MAGIC);
     msg2_wire.extend_from_slice(&NOISE_WIRE_VERSION.to_be_bytes());

@@ -202,9 +202,8 @@ impl fmt::Display for SymbolAuthError {
                 write!(formatter, "malformed ATP symbol auth wire frame: {detail}")
             }
             Self::RaptorEncodeFailed => formatter.write_str("RFC 6330 RaptorQ encoding failed"),
-            Self::RaptorDecodeFailed => {
-                formatter.write_str("RFC 6330 RaptorQ decoding failed or insufficient clean symbols")
-            }
+            Self::RaptorDecodeFailed => formatter
+                .write_str("RFC 6330 RaptorQ decoding failed or insufficient clean symbols"),
             Self::PayloadDigestMismatch => formatter.write_str(
                 "decoded fountain payload SHA-256 disagreed with signed manifest commitment",
             ),
@@ -305,10 +304,9 @@ impl SymbolBlockManifestBody {
             2 => GitHashAlgorithm::Sha256,
             _ => return Err(SymbolAuthError::MalformedWire("object format")),
         };
-        let head_alg = fgit_types::hash::DigestAlgorithmId::try_new(u16::from_be_bytes([
-            raw[7], raw[8],
-        ]))
-        .map_err(|_| SymbolAuthError::MalformedWire("source head alg"))?;
+        let head_alg =
+            fgit_types::hash::DigestAlgorithmId::try_new(u16::from_be_bytes([raw[7], raw[8]]))
+                .map_err(|_| SymbolAuthError::MalformedWire("source head alg"))?;
         let head_digest = DigestBytes::try_new(&raw[9..41])
             .map_err(|_| SymbolAuthError::MalformedWire("source head digest"))?;
         let source_head = RepositoryAuthorityHeadId::from_digest(
@@ -457,7 +455,9 @@ impl AuthenticatedSymbolFrame {
             return Err(SymbolAuthError::MalformedWire("proof depth exceeds 16"));
         }
         if self.payload.len() > MAX_SYMBOL_SIZE_BYTES {
-            return Err(SymbolAuthError::InvalidCodingParams("symbol payload too large"));
+            return Err(SymbolAuthError::InvalidCodingParams(
+                "symbol payload too large",
+            ));
         }
         let payload_len = u16::try_from(self.payload.len())
             .map_err(|_| SymbolAuthError::InvalidCodingParams("payload u16"))?;
@@ -536,7 +536,9 @@ impl AuthenticatedSymbolFrame {
         let siblings_start = payload_end + 9;
         let expected_len = siblings_start + depth * 32;
         if raw.len() != expected_len {
-            return Err(SymbolAuthError::MalformedWire("symbol frame trailing/short bytes"));
+            return Err(SymbolAuthError::MalformedWire(
+                "symbol frame trailing/short bytes",
+            ));
         }
         let mut siblings = Vec::with_capacity(depth);
         for chunk in raw[siblings_start..].as_chunks::<32>().0 {
@@ -651,7 +653,13 @@ pub fn encode_authenticated_fountain_block(
         ..EncodingConfig::default()
     };
     let pool = SymbolPool::new_with_pool_id(
-        PoolConfig::new(symbol_size, total_symbols.saturating_add(8), total_symbols.saturating_add(8), false, 0),
+        PoolConfig::new(
+            symbol_size,
+            total_symbols.saturating_add(8),
+            total_symbols.saturating_add(8),
+            false,
+            0,
+        ),
         0,
     );
     let mut encoder = EncodingPipeline::new(enc_cfg, pool);
@@ -662,7 +670,9 @@ pub fn encode_authenticated_fountain_block(
             .map_err(|_| SymbolAuthError::RaptorEncodeFailed)?
             .into_symbol();
         if sym.id().sbn() != 0 {
-            return Err(SymbolAuthError::InvalidCodingParams("expected single source block"));
+            return Err(SymbolAuthError::InvalidCodingParams(
+                "expected single source block",
+            ));
         }
         raw_symbols.push((sym.id().esi(), !sym.kind().is_source(), sym.data().to_vec()));
     }
@@ -673,8 +683,8 @@ pub fn encode_authenticated_fountain_block(
         return Err(SymbolAuthError::RaptorEncodeFailed);
     }
     for (idx, (esi, _, _)) in raw_symbols.iter().enumerate() {
-        let expected_esi = u32::try_from(idx)
-            .map_err(|_| SymbolAuthError::InvalidCodingParams("esi overflow"))?;
+        let expected_esi =
+            u32::try_from(idx).map_err(|_| SymbolAuthError::InvalidCodingParams("esi overflow"))?;
         if *esi != expected_esi {
             return Err(SymbolAuthError::RaptorEncodeFailed);
         }
@@ -988,7 +998,11 @@ impl MerkleGuardedRaptorDecoder {
         } else {
             SymbolKind::Source
         };
-        let sym = Symbol::new(SymbolId::new(obj_id, 0, frame.esi), frame.payload.clone(), kind);
+        let sym = Symbol::new(
+            SymbolId::new(obj_id, 0, frame.esi),
+            frame.payload.clone(),
+            kind,
+        );
         let auth_sym = AuthenticatedSymbol::from_parts(sym, AuthenticationTag::zero());
         if let Ok(result) = self.decoder.feed(auth_sym) {
             self.admitted_symbols = self.admitted_symbols.saturating_add(1);

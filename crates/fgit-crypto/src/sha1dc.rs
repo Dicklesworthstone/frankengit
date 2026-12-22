@@ -109,38 +109,262 @@ impl DisturbanceVectorSpec {
 /// All 32 published SHA-1 disturbance vectors (16 Type-I `I(43..52)` and 16
 /// Type-II `II(45..56)`), indexed by their bit position `0..32`.
 pub const DISTURBANCE_VECTORS: [DisturbanceVectorSpec; 32] = [
-    DisturbanceVectorSpec::new(1, 43, 0, 58, 0, "SHA-1 near-collision differential path I(43,0)"),
-    DisturbanceVectorSpec::new(1, 44, 0, 58, 1, "SHA-1 near-collision differential path I(44,0)"),
-    DisturbanceVectorSpec::new(1, 45, 0, 58, 2, "SHA-1 near-collision differential path I(45,0)"),
-    DisturbanceVectorSpec::new(1, 46, 0, 58, 3, "SHA-1 near-collision differential path I(46,0)"),
-    DisturbanceVectorSpec::new(1, 46, 2, 58, 4, "SHA-1 near-collision differential path I(46,2)"),
-    DisturbanceVectorSpec::new(1, 47, 0, 58, 5, "SHA-1 near-collision differential path I(47,0)"),
-    DisturbanceVectorSpec::new(1, 47, 2, 58, 6, "SHA-1 near-collision differential path I(47,2)"),
-    DisturbanceVectorSpec::new(1, 48, 0, 58, 7, "SHA-1 near-collision differential path I(48,0)"),
-    DisturbanceVectorSpec::new(1, 48, 2, 58, 8, "SHA-1 near-collision differential path I(48,2)"),
-    DisturbanceVectorSpec::new(1, 49, 0, 58, 9, "SHA-1 near-collision differential path I(49,0)"),
-    DisturbanceVectorSpec::new(1, 49, 2, 58, 10, "SHA-1 near-collision differential path I(49,2)"),
-    DisturbanceVectorSpec::new(1, 50, 0, 65, 11, "SHA-1 near-collision differential path I(50,0)"),
-    DisturbanceVectorSpec::new(1, 50, 2, 65, 12, "SHA-1 near-collision differential path I(50,2)"),
-    DisturbanceVectorSpec::new(1, 51, 0, 65, 13, "SHA-1 near-collision differential path I(51,0)"),
-    DisturbanceVectorSpec::new(1, 51, 2, 65, 14, "SHA-1 near-collision differential path I(51,2)"),
-    DisturbanceVectorSpec::new(1, 52, 0, 65, 15, "SHA-1 near-collision differential path I(52,0)"),
-    DisturbanceVectorSpec::new(2, 45, 0, 58, 16, "SHA-1 near-collision differential path II(45,0)"),
-    DisturbanceVectorSpec::new(2, 46, 0, 58, 17, "SHA-1 near-collision differential path II(46,0)"),
-    DisturbanceVectorSpec::new(2, 46, 2, 58, 18, "SHA-1 near-collision differential path II(46,2)"),
-    DisturbanceVectorSpec::new(2, 47, 0, 58, 19, "SHA-1 near-collision differential path II(47,0)"),
-    DisturbanceVectorSpec::new(2, 48, 0, 58, 20, "SHA-1 near-collision differential path II(48,0)"),
-    DisturbanceVectorSpec::new(2, 49, 0, 58, 21, "SHA-1 near-collision differential path II(49,0)"),
-    DisturbanceVectorSpec::new(2, 49, 2, 58, 22, "SHA-1 near-collision differential path II(49,2)"),
-    DisturbanceVectorSpec::new(2, 50, 0, 65, 23, "SHA-1 near-collision differential path II(50,0)"),
-    DisturbanceVectorSpec::new(2, 50, 2, 65, 24, "SHA-1 near-collision differential path II(50,2)"),
-    DisturbanceVectorSpec::new(2, 51, 0, 65, 25, "SHA-1 near-collision differential path II(51,0)"),
-    DisturbanceVectorSpec::new(2, 51, 2, 65, 26, "SHA-1 near-collision differential path II(51,2)"),
-    DisturbanceVectorSpec::new(2, 52, 0, 65, 27, "SHA-1 near-collision differential path II(52,0)"),
-    DisturbanceVectorSpec::new(2, 53, 0, 65, 28, "SHA-1 near-collision differential path II(53,0)"),
-    DisturbanceVectorSpec::new(2, 54, 0, 65, 29, "SHA-1 near-collision differential path II(54,0)"),
-    DisturbanceVectorSpec::new(2, 55, 0, 65, 30, "SHA-1 near-collision differential path II(55,0)"),
-    DisturbanceVectorSpec::new(2, 56, 0, 65, 31, "SHA-1 near-collision differential path II(56,0)"),
+    DisturbanceVectorSpec::new(
+        1,
+        43,
+        0,
+        58,
+        0,
+        "SHA-1 near-collision differential path I(43,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        44,
+        0,
+        58,
+        1,
+        "SHA-1 near-collision differential path I(44,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        45,
+        0,
+        58,
+        2,
+        "SHA-1 near-collision differential path I(45,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        46,
+        0,
+        58,
+        3,
+        "SHA-1 near-collision differential path I(46,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        46,
+        2,
+        58,
+        4,
+        "SHA-1 near-collision differential path I(46,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        47,
+        0,
+        58,
+        5,
+        "SHA-1 near-collision differential path I(47,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        47,
+        2,
+        58,
+        6,
+        "SHA-1 near-collision differential path I(47,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        48,
+        0,
+        58,
+        7,
+        "SHA-1 near-collision differential path I(48,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        48,
+        2,
+        58,
+        8,
+        "SHA-1 near-collision differential path I(48,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        49,
+        0,
+        58,
+        9,
+        "SHA-1 near-collision differential path I(49,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        49,
+        2,
+        58,
+        10,
+        "SHA-1 near-collision differential path I(49,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        50,
+        0,
+        65,
+        11,
+        "SHA-1 near-collision differential path I(50,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        50,
+        2,
+        65,
+        12,
+        "SHA-1 near-collision differential path I(50,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        51,
+        0,
+        65,
+        13,
+        "SHA-1 near-collision differential path I(51,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        51,
+        2,
+        65,
+        14,
+        "SHA-1 near-collision differential path I(51,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        1,
+        52,
+        0,
+        65,
+        15,
+        "SHA-1 near-collision differential path I(52,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        45,
+        0,
+        58,
+        16,
+        "SHA-1 near-collision differential path II(45,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        46,
+        0,
+        58,
+        17,
+        "SHA-1 near-collision differential path II(46,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        46,
+        2,
+        58,
+        18,
+        "SHA-1 near-collision differential path II(46,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        47,
+        0,
+        58,
+        19,
+        "SHA-1 near-collision differential path II(47,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        48,
+        0,
+        58,
+        20,
+        "SHA-1 near-collision differential path II(48,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        49,
+        0,
+        58,
+        21,
+        "SHA-1 near-collision differential path II(49,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        49,
+        2,
+        58,
+        22,
+        "SHA-1 near-collision differential path II(49,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        50,
+        0,
+        65,
+        23,
+        "SHA-1 near-collision differential path II(50,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        50,
+        2,
+        65,
+        24,
+        "SHA-1 near-collision differential path II(50,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        51,
+        0,
+        65,
+        25,
+        "SHA-1 near-collision differential path II(51,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        51,
+        2,
+        65,
+        26,
+        "SHA-1 near-collision differential path II(51,2)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        52,
+        0,
+        65,
+        27,
+        "SHA-1 near-collision differential path II(52,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        53,
+        0,
+        65,
+        28,
+        "SHA-1 near-collision differential path II(53,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        54,
+        0,
+        65,
+        29,
+        "SHA-1 near-collision differential path II(54,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        55,
+        0,
+        65,
+        30,
+        "SHA-1 near-collision differential path II(55,0)",
+    ),
+    DisturbanceVectorSpec::new(
+        2,
+        56,
+        0,
+        65,
+        31,
+        "SHA-1 near-collision differential path II(56,0)",
+    ),
 ];
 
 /// Algebraically derive the 80-word XOR message-difference mask `DM[0..80]`
@@ -215,20 +439,14 @@ macro_rules! ubc_ne_same {
 
 macro_rules! ubc_eq {
     ($w:expr, $wa:literal, $sa:literal, $wb:literal, $sb:literal, $dvm:literal) => {
-        !(((($w[$wa] << (31 - $sa)) ^ ($w[$wb] << (31 - $sb)))
-            .cast_signed()
-            >> 31)
-            .cast_unsigned()
+        !(((($w[$wa] << (31 - $sa)) ^ ($w[$wb] << (31 - $sb))).cast_signed() >> 31).cast_unsigned()
             & $dvm)
     };
 }
 
 macro_rules! ubc_ne {
     ($w:expr, $wa:literal, $sa:literal, $wb:literal, $sb:literal, $dvm:literal) => {
-        (((($w[$wa] << (31 - $sa)) ^ ($w[$wb] << (31 - $sb)))
-            .cast_signed()
-            >> 31)
-            .cast_unsigned())
+        (((($w[$wa] << (31 - $sa)) ^ ($w[$wb] << (31 - $sb))).cast_signed() >> 31).cast_unsigned())
             | !$dvm
     };
 }
@@ -617,52 +835,322 @@ const fn sha1_rounds_capturing_states(
     // Rounds 0..20
     let mut round = 0;
     while round < 20 {
-        fwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round], wa, wb, wc, wd, we);
-        fwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 1], we, wa, wb, wc, wd);
-        fwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 2], wd, we, wa, wb, wc);
-        fwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 3], wc, wd, we, wa, wb);
-        fwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 4], wb, wc, wd, we, wa);
+        fwd_round!(
+            sha1_choose,
+            SHA1_ROUND_CONSTANTS[0],
+            sched[round],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        fwd_round!(
+            sha1_choose,
+            SHA1_ROUND_CONSTANTS[0],
+            sched[round + 1],
+            we,
+            wa,
+            wb,
+            wc,
+            wd
+        );
+        fwd_round!(
+            sha1_choose,
+            SHA1_ROUND_CONSTANTS[0],
+            sched[round + 2],
+            wd,
+            we,
+            wa,
+            wb,
+            wc
+        );
+        fwd_round!(
+            sha1_choose,
+            SHA1_ROUND_CONSTANTS[0],
+            sched[round + 3],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
+        fwd_round!(
+            sha1_choose,
+            SHA1_ROUND_CONSTANTS[0],
+            sched[round + 4],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
         round += 5;
     }
     // Rounds 20..40
     while round < 40 {
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round], wa, wb, wc, wd, we);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 1], we, wa, wb, wc, wd);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 2], wd, we, wa, wb, wc);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 3], wc, wd, we, wa, wb);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 4], wb, wc, wd, we, wa);
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[1],
+            sched[round],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[1],
+            sched[round + 1],
+            we,
+            wa,
+            wb,
+            wc,
+            wd
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[1],
+            sched[round + 2],
+            wd,
+            we,
+            wa,
+            wb,
+            wc
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[1],
+            sched[round + 3],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[1],
+            sched[round + 4],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
         round += 5;
     }
     // Rounds 40..55
     while round < 55 {
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round], wa, wb, wc, wd, we);
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 1], we, wa, wb, wc, wd);
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 2], wd, we, wa, wb, wc);
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 3], wc, wd, we, wa, wb);
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 4], wb, wc, wd, we, wa);
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[round],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[round + 1],
+            we,
+            wa,
+            wb,
+            wc,
+            wd
+        );
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[round + 2],
+            wd,
+            we,
+            wa,
+            wb,
+            wc
+        );
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[round + 3],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[round + 4],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
         round += 5;
     }
     // Rounds 55..58, then capture state_58, then rounds 58..60
-    fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[55], wa, wb, wc, wd, we);
-    fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[56], we, wa, wb, wc, wd);
-    fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[57], wd, we, wa, wb, wc);
+    fwd_round!(
+        sha1_majority,
+        SHA1_ROUND_CONSTANTS[2],
+        sched[55],
+        wa,
+        wb,
+        wc,
+        wd,
+        we
+    );
+    fwd_round!(
+        sha1_majority,
+        SHA1_ROUND_CONSTANTS[2],
+        sched[56],
+        we,
+        wa,
+        wb,
+        wc,
+        wd
+    );
+    fwd_round!(
+        sha1_majority,
+        SHA1_ROUND_CONSTANTS[2],
+        sched[57],
+        wd,
+        we,
+        wa,
+        wb,
+        wc
+    );
     let state_58 = [wc, wd, we, wa, wb];
-    fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[58], wc, wd, we, wa, wb);
-    fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[59], wb, wc, wd, we, wa);
+    fwd_round!(
+        sha1_majority,
+        SHA1_ROUND_CONSTANTS[2],
+        sched[58],
+        wc,
+        wd,
+        we,
+        wa,
+        wb
+    );
+    fwd_round!(
+        sha1_majority,
+        SHA1_ROUND_CONSTANTS[2],
+        sched[59],
+        wb,
+        wc,
+        wd,
+        we,
+        wa
+    );
     // Rounds 60..65, then capture state_65, then rounds 65..80
-    fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[60], wa, wb, wc, wd, we);
-    fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[61], we, wa, wb, wc, wd);
-    fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[62], wd, we, wa, wb, wc);
-    fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[63], wc, wd, we, wa, wb);
-    fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[64], wb, wc, wd, we, wa);
+    fwd_round!(
+        sha1_parity,
+        SHA1_ROUND_CONSTANTS[3],
+        sched[60],
+        wa,
+        wb,
+        wc,
+        wd,
+        we
+    );
+    fwd_round!(
+        sha1_parity,
+        SHA1_ROUND_CONSTANTS[3],
+        sched[61],
+        we,
+        wa,
+        wb,
+        wc,
+        wd
+    );
+    fwd_round!(
+        sha1_parity,
+        SHA1_ROUND_CONSTANTS[3],
+        sched[62],
+        wd,
+        we,
+        wa,
+        wb,
+        wc
+    );
+    fwd_round!(
+        sha1_parity,
+        SHA1_ROUND_CONSTANTS[3],
+        sched[63],
+        wc,
+        wd,
+        we,
+        wa,
+        wb
+    );
+    fwd_round!(
+        sha1_parity,
+        SHA1_ROUND_CONSTANTS[3],
+        sched[64],
+        wb,
+        wc,
+        wd,
+        we,
+        wa
+    );
     let state_65 = [wa, wb, wc, wd, we];
     round = 65;
     while round < 80 {
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round], wa, wb, wc, wd, we);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 1], we, wa, wb, wc, wd);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 2], wd, we, wa, wb, wc);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 3], wc, wd, we, wa, wb);
-        fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 4], wb, wc, wd, we, wa);
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[round],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[round + 1],
+            we,
+            wa,
+            wb,
+            wc,
+            wd
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[round + 2],
+            wd,
+            we,
+            wa,
+            wb,
+            wc
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[round + 3],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
+        fwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[round + 4],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
         round += 5;
     }
 
@@ -686,66 +1174,408 @@ const fn recompress_from_step(
 ) -> [u32; 5] {
     let [mut wa, mut wb, mut wc, mut wd, mut we] = state_at_step;
     let ihv_in_prime = if test_step == 65 {
-        bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[64], wa, wb, wc, wd, we);
-        bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[63], wb, wc, wd, we, wa);
-        bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[62], wc, wd, we, wa, wb);
-        bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[61], wd, we, wa, wb, wc);
-        bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[60], we, wa, wb, wc, wd);
+        bwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[64],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        bwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[63],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
+        bwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[62],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
+        bwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[61],
+            wd,
+            we,
+            wa,
+            wb,
+            wc
+        );
+        bwd_round!(
+            sha1_parity,
+            SHA1_ROUND_CONSTANTS[3],
+            sched[60],
+            we,
+            wa,
+            wb,
+            wc,
+            wd
+        );
         let mut round = 60;
         while round > 40 {
             round -= 5;
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 4], wa, wb, wc, wd, we);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 3], wb, wc, wd, we, wa);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 2], wc, wd, we, wa, wb);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 1], wd, we, wa, wb, wc);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round], we, wa, wb, wc, wd);
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 4],
+                wa,
+                wb,
+                wc,
+                wd,
+                we
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 3],
+                wb,
+                wc,
+                wd,
+                we,
+                wa
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 2],
+                wc,
+                wd,
+                we,
+                wa,
+                wb
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 1],
+                wd,
+                we,
+                wa,
+                wb,
+                wc
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round],
+                we,
+                wa,
+                wb,
+                wc,
+                wd
+            );
         }
         while round > 20 {
             round -= 5;
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 4], wa, wb, wc, wd, we);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 3], wb, wc, wd, we, wa);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 2], wc, wd, we, wa, wb);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 1], wd, we, wa, wb, wc);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round], we, wa, wb, wc, wd);
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 4],
+                wa,
+                wb,
+                wc,
+                wd,
+                we
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 3],
+                wb,
+                wc,
+                wd,
+                we,
+                wa
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 2],
+                wc,
+                wd,
+                we,
+                wa,
+                wb
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 1],
+                wd,
+                we,
+                wa,
+                wb,
+                wc
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round],
+                we,
+                wa,
+                wb,
+                wc,
+                wd
+            );
         }
         while round > 0 {
             round -= 5;
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 4], wa, wb, wc, wd, we);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 3], wb, wc, wd, we, wa);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 2], wc, wd, we, wa, wb);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 1], wd, we, wa, wb, wc);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round], we, wa, wb, wc, wd);
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 4],
+                wa,
+                wb,
+                wc,
+                wd,
+                we
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 3],
+                wb,
+                wc,
+                wd,
+                we,
+                wa
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 2],
+                wc,
+                wd,
+                we,
+                wa,
+                wb
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 1],
+                wd,
+                we,
+                wa,
+                wb,
+                wc
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round],
+                we,
+                wa,
+                wb,
+                wc,
+                wd
+            );
         }
         [wa, wb, wc, wd, we]
     } else {
-        bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[57], wa, wb, wc, wd, we);
-        bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[56], wb, wc, wd, we, wa);
-        bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[55], wc, wd, we, wa, wb);
+        bwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[57],
+            wa,
+            wb,
+            wc,
+            wd,
+            we
+        );
+        bwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[56],
+            wb,
+            wc,
+            wd,
+            we,
+            wa
+        );
+        bwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[55],
+            wc,
+            wd,
+            we,
+            wa,
+            wb
+        );
         let [mut pa, mut pb, mut pc, mut pd, mut pe] = [wd, we, wa, wb, wc];
         let mut round = 55;
         while round > 40 {
             round -= 5;
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 4], pa, pb, pc, pd, pe);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 3], pb, pc, pd, pe, pa);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 2], pc, pd, pe, pa, pb);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round + 1], pd, pe, pa, pb, pc);
-            bwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[round], pe, pa, pb, pc, pd);
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 4],
+                pa,
+                pb,
+                pc,
+                pd,
+                pe
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 3],
+                pb,
+                pc,
+                pd,
+                pe,
+                pa
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 2],
+                pc,
+                pd,
+                pe,
+                pa,
+                pb
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round + 1],
+                pd,
+                pe,
+                pa,
+                pb,
+                pc
+            );
+            bwd_round!(
+                sha1_majority,
+                SHA1_ROUND_CONSTANTS[2],
+                sched[round],
+                pe,
+                pa,
+                pb,
+                pc,
+                pd
+            );
         }
         while round > 20 {
             round -= 5;
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 4], pa, pb, pc, pd, pe);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 3], pb, pc, pd, pe, pa);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 2], pc, pd, pe, pa, pb);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round + 1], pd, pe, pa, pb, pc);
-            bwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[1], sched[round], pe, pa, pb, pc, pd);
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 4],
+                pa,
+                pb,
+                pc,
+                pd,
+                pe
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 3],
+                pb,
+                pc,
+                pd,
+                pe,
+                pa
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 2],
+                pc,
+                pd,
+                pe,
+                pa,
+                pb
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round + 1],
+                pd,
+                pe,
+                pa,
+                pb,
+                pc
+            );
+            bwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[1],
+                sched[round],
+                pe,
+                pa,
+                pb,
+                pc,
+                pd
+            );
         }
         while round > 0 {
             round -= 5;
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 4], pa, pb, pc, pd, pe);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 3], pb, pc, pd, pe, pa);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 2], pc, pd, pe, pa, pb);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round + 1], pd, pe, pa, pb, pc);
-            bwd_round!(sha1_choose, SHA1_ROUND_CONSTANTS[0], sched[round], pe, pa, pb, pc, pd);
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 4],
+                pa,
+                pb,
+                pc,
+                pd,
+                pe
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 3],
+                pb,
+                pc,
+                pd,
+                pe,
+                pa
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 2],
+                pc,
+                pd,
+                pe,
+                pa,
+                pb
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round + 1],
+                pd,
+                pe,
+                pa,
+                pb,
+                pc
+            );
+            bwd_round!(
+                sha1_choose,
+                SHA1_ROUND_CONSTANTS[0],
+                sched[round],
+                pe,
+                pa,
+                pb,
+                pc,
+                pd
+            );
         }
         [pa, pb, pc, pd, pe]
     };
@@ -754,25 +1584,133 @@ const fn recompress_from_step(
     let final_working = if test_step == 65 {
         let mut round = 65;
         while round < 80 {
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round], fa, fb, fc, fd, fe);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 1], fe, fa, fb, fc, fd);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 2], fd, fe, fa, fb, fc);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 3], fc, fd, fe, fa, fb);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 4], fb, fc, fd, fe, fa);
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round],
+                fa,
+                fb,
+                fc,
+                fd,
+                fe
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 1],
+                fe,
+                fa,
+                fb,
+                fc,
+                fd
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 2],
+                fd,
+                fe,
+                fa,
+                fb,
+                fc
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 3],
+                fc,
+                fd,
+                fe,
+                fa,
+                fb
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 4],
+                fb,
+                fc,
+                fd,
+                fe,
+                fa
+            );
             round += 5;
         }
         [fa, fb, fc, fd, fe]
     } else {
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[58], fa, fb, fc, fd, fe);
-        fwd_round!(sha1_majority, SHA1_ROUND_CONSTANTS[2], sched[59], fe, fa, fb, fc, fd);
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[58],
+            fa,
+            fb,
+            fc,
+            fd,
+            fe
+        );
+        fwd_round!(
+            sha1_majority,
+            SHA1_ROUND_CONSTANTS[2],
+            sched[59],
+            fe,
+            fa,
+            fb,
+            fc,
+            fd
+        );
         let [mut qa, mut qb, mut qc, mut qd, mut qe] = [fd, fe, fa, fb, fc];
         let mut round = 60;
         while round < 80 {
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round], qa, qb, qc, qd, qe);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 1], qe, qa, qb, qc, qd);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 2], qd, qe, qa, qb, qc);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 3], qc, qd, qe, qa, qb);
-            fwd_round!(sha1_parity, SHA1_ROUND_CONSTANTS[3], sched[round + 4], qb, qc, qd, qe, qa);
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round],
+                qa,
+                qb,
+                qc,
+                qd,
+                qe
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 1],
+                qe,
+                qa,
+                qb,
+                qc,
+                qd
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 2],
+                qd,
+                qe,
+                qa,
+                qb,
+                qc
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 3],
+                qc,
+                qd,
+                qe,
+                qa,
+                qb
+            );
+            fwd_round!(
+                sha1_parity,
+                SHA1_ROUND_CONSTANTS[3],
+                sched[round + 4],
+                qb,
+                qc,
+                qd,
+                qe,
+                qa
+            );
             round += 5;
         }
         [qa, qb, qc, qd, qe]
@@ -1514,8 +2452,8 @@ fn slow_ubc_and_verify(
         *word = u32::from_be_bytes(*source);
     }
     for i in 16..32 {
-        schedule[i] =
-            (schedule[i - 3] ^ schedule[i - 8] ^ schedule[i - 14] ^ schedule[i - 16]).rotate_left(1);
+        schedule[i] = (schedule[i - 3] ^ schedule[i - 8] ^ schedule[i - 14] ^ schedule[i - 16])
+            .rotate_left(1);
     }
     schedule[32..65].copy_from_slice(&scratch.w_mid32[..33]);
     for i in 65..80 {
@@ -1540,14 +2478,8 @@ fn compress_and_verify_dvs(
     block_index: u64,
 ) -> ([u32; 5], Option<CollisionEvidence>) {
     let (ihv_out, state_58, state_65) = sha1_rounds_capturing_states(ihv_in, schedule);
-    let evidence = verify_dvs_with_states(
-        ihv_out,
-        state_58,
-        state_65,
-        schedule,
-        ubc_mask,
-        block_index,
-    );
+    let evidence =
+        verify_dvs_with_states(ihv_out, state_58, state_65, schedule, ubc_mask, block_index);
     (ihv_out, evidence)
 }
 
@@ -1848,14 +2780,8 @@ impl Sha1DcHasher {
             let (next_state, b0_mask, b2_u16) =
                 compress_and_filter_block!(state, block, scratch, vk0, vk1, vk2, vk3);
             if (b0_mask | u32::from(b2_u16)) != 0 {
-                let (triggered, collision) = slow_ubc_and_verify(
-                    block,
-                    &next_state,
-                    &scratch,
-                    b0_mask,
-                    b2_u16,
-                    block_index,
-                );
+                let (triggered, collision) =
+                    slow_ubc_and_verify(block, &next_state, &scratch, b0_mask, b2_u16, block_index);
                 if triggered {
                     ubc_triggers = ubc_triggers.wrapping_add(1);
                 }
@@ -1924,15 +2850,8 @@ mod tests {
             let vk1 = Simd::splat(SHA1_ROUND_CONSTANTS[1]);
             let vk2 = Simd::splat(SHA1_ROUND_CONSTANTS[2]);
             let vk3 = Simd::splat(SHA1_ROUND_CONSTANTS[3]);
-            let (_, b0_mask, b2_u16) = compress_and_filter_block!(
-                SHA1_INITIAL_STATE,
-                &block,
-                scratch,
-                vk0,
-                vk1,
-                vk2,
-                vk3
-            );
+            let (_, b0_mask, b2_u16) =
+                compress_and_filter_block!(SHA1_INITIAL_STATE, &block, scratch, vk0, vk1, vk2, vk3);
             let observed = if (b0_mask | u32::from(b2_u16)) == 0 {
                 0
             } else {

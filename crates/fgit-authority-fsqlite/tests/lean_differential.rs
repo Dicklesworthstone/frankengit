@@ -45,10 +45,7 @@ struct Scratch {
 impl Scratch {
     fn new(label: &str) -> Self {
         let mut path = std::env::temp_dir();
-        path.push(format!(
-            "fgit-lean-diff-{}-{label}.db",
-            std::process::id()
-        ));
+        path.push(format!("fgit-lean-diff-{}-{label}.db", std::process::id()));
         let scratch = Self { path };
         scratch.remove();
         scratch
@@ -487,7 +484,9 @@ impl AuthorityStore for ReopenableFaultingFsqlite<'_> {
     }
 
     fn read_head(&self, key: &HeadKey) -> Result<HeadRead, AuthorityFailure> {
-        self.run_faulted(AuthorityOpKind::ReadHead, |s| Ok((s.read_head(key)?, false)))
+        self.run_faulted(AuthorityOpKind::ReadHead, |s| {
+            Ok((s.read_head(key)?, false))
+        })
     }
 
     fn compare_exchange_head(
@@ -640,8 +639,7 @@ fn hist07_real_child_sigkill_wal_durable_cold_reopen_refines_lean_model() {
         let node = RuntimeProfile::deterministic()
             .build()
             .expect("child runtime");
-        let store =
-            BlockingFsqliteAuthority::open(&node, &db_path, StoreInstanceId::from_raw(77));
+        let store = BlockingFsqliteAuthority::open(&node, &db_path, StoreInstanceId::from_raw(77));
         let _ = record_wal_durable_sigkill_histories(&store, || Ok(()))
             .expect("child publishes durable SHA-1 & SHA-256 heads");
         println!("FGIT_HIST07_CHILD_DURABLE_READY");
@@ -679,7 +677,10 @@ fn hist07_real_child_sigkill_wal_durable_cold_reopen_refines_lean_model() {
         }
         line.clear();
     }
-    assert!(saw_ready, "child must signal durable WAL persistence before SIGKILL");
+    assert!(
+        saw_ready,
+        "child must signal durable WAL persistence before SIGKILL"
+    );
 
     // Deliver REAL SIGKILL (never graceful shutdown!) and reap child.
     child.kill().expect("deliver OS SIGKILL to child");

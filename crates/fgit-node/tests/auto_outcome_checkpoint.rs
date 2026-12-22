@@ -183,10 +183,8 @@ fn push_ref_decision(node: &OneNode, commit: GitOid, ordinal: u64) -> TxId {
     let key_bytes = format!("auto-ckpt-push-{ordinal:04}").into_bytes();
     let ref_name = RefName::try_new(format!("refs/heads/branch-{ordinal:04}").as_bytes())
         .expect("valid ref name");
-    let sess = LoopbackReceiveSession::authenticated(
-        OWNER,
-        IdempotencyKey::new(key_bytes).expect("key"),
-    );
+    let sess =
+        LoopbackReceiveSession::authenticated(OWNER, IdempotencyKey::new(key_bytes).expect("key"));
     let receipt = node
         .runtime()
         .block_on(node.admit_branch_updates_durable_in(
@@ -209,7 +207,8 @@ fn push_ref_decision(node: &OneNode, commit: GitOid, ordinal: u64) -> TxId {
 }
 
 #[test]
-fn low_threshold_auto_checkpoint_publishes_and_survives_cold_reopen_without_churn_sha1_and_sha256() {
+fn low_threshold_auto_checkpoint_publishes_and_survives_cold_reopen_without_churn_sha1_and_sha256()
+{
     for (idx, format) in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256]
         .into_iter()
         .enumerate()
@@ -585,7 +584,8 @@ fn corrupt_newest_checkpoint_fails_closed_without_silent_rollback_and_pauses_zer
 }
 
 #[test]
-fn concurrent_foreground_pushes_and_background_service_preserve_foreground_floor_and_drain_zero_obligations() {
+fn concurrent_foreground_pushes_and_background_service_preserve_foreground_floor_and_drain_zero_obligations()
+ {
     let scratch = Scratch::new("concurrent-service");
     let (node, _) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
     let commit = seed_initial_commit(&node, &scratch.0, GitHashAlgorithm::Sha1);
@@ -599,8 +599,8 @@ fn concurrent_foreground_pushes_and_background_service_preserve_foreground_floor
     };
 
     // Start the Asupersync region-owned background worker while foreground pushes stream in!
-    let service =
-        AutoOutcomeCheckpointService::start(&node, auto_cfg).expect("start auto checkpoint service");
+    let service = AutoOutcomeCheckpointService::start(&node, auto_cfg)
+        .expect("start auto checkpoint service");
 
     for ordinal in 1..=12 {
         push_ref_decision(&node, commit, ordinal);

@@ -342,11 +342,8 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
                 .fallback
                 .as_ref()
                 .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
-            let grant = source.authorize_command_grant(
-                authenticated_key,
-                repository_id,
-                service,
-            )?;
+            let grant =
+                source.authorize_command_grant(authenticated_key, repository_id, service)?;
             self.check_owner_lifecycle(service)?;
             return Ok(grant);
         }

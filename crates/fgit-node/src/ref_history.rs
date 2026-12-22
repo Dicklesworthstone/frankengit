@@ -388,12 +388,7 @@ impl OneNode {
                     let new_tip = if previous_root == record.resulting_ref_root {
                         running_tip
                     } else if let Some(delta) = self
-                        .ref_history_delta_in(
-                            request,
-                            record.ref_delta_root,
-                            query.limits,
-                            budget,
-                        )
+                        .ref_history_delta_in(request, record.ref_delta_root, query.limits, budget)
                         .await?
                     {
                         let tip = match delta.changes().get(reference) {

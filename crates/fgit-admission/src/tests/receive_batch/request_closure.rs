@@ -46,7 +46,9 @@ fn closure_fixture(format: GitObjectFormat, count: u32) -> ValidatedReceive {
     if receive.receipt.delete_only {
         receive.receipt.pack_bytes = 0;
     }
-    receive.closure.objects = (1..=count).map(|value| closure_oid(format, value)).collect();
+    receive.closure.objects = (1..=count)
+        .map(|value| closure_oid(format, value))
+        .collect();
     receive.closure.object_closure_root = permitted_object_closure_root(
         &PermittedObjectClosure::new(receive.closure.objects.clone()),
     )
@@ -121,7 +123,10 @@ fn one_request_closure_copy_matches_cold_preparation_across_commands_and_replans
             }
             assert!(committed > 0);
             assert!(refused > 0);
-            assert_eq!(reused.copies, 1, "the input set is copied once per invocation");
+            assert_eq!(
+                reused.copies, 1,
+                "the input set is copied once per invocation"
+            );
             assert_eq!(receive.closure.objects.len(), count as usize);
         }
     }
@@ -156,11 +161,11 @@ fn dropping_a_suspended_prepared_commit_restores_the_complete_request_closure() 
         };
         let mut reused = SessionRequestClosure::new(&receive.closure);
         let mut suspended = Box::pin(async {
-            let BatchPreparation::Commit(prepared) = reused
-                .prepare(&context, lowered, tx_id, &snapshot)
-                .unwrap() else {
-                    panic!("the first command must prepare a committing request");
-                };
+            let BatchPreparation::Commit(prepared) =
+                reused.prepare(&context, lowered, tx_id, &snapshot).unwrap()
+            else {
+                panic!("the first command must prepare a committing request");
+            };
             assert_eq!(prepared.request.promised_closure, receive.closure.objects);
             std::future::pending::<()>().await;
             // Keep the owned guard alive across the awaited materializer.
@@ -172,16 +177,19 @@ fn dropping_a_suspended_prepared_commit_restores_the_complete_request_closure() 
             std::task::Poll::Pending
         ));
         drop(suspended);
-        let BatchPreparation::Commit(retried) = reused
-            .prepare(&context, lowered, tx_id, &snapshot)
-            .unwrap() else {
-                panic!("cancellation must leave an exactly retryable request");
-            };
+        let BatchPreparation::Commit(retried) =
+            reused.prepare(&context, lowered, tx_id, &snapshot).unwrap()
+        else {
+            panic!("cancellation must leave an exactly retryable request");
+        };
         assert_eq!(retried.request, expected.request);
         assert_eq!(retried.fold, expected.fold);
         assert_eq!(retried.request.promised_closure, receive.closure.objects);
         drop(retried);
-        assert_eq!(reused.copies, 1, "dropping the future returns the owned set");
+        assert_eq!(
+            reused.copies, 1,
+            "dropping the future returns the owned set"
+        );
     }
 }
 

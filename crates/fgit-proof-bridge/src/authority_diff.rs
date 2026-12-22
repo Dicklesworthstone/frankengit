@@ -1712,7 +1712,9 @@ fn record_coupled_ref_forge_policy_history<S: AuthorityStore + ?Sized>(
     {
         return Err(AuthorityDiffRefusal::UnexpectedObservation {
             scenario,
-            detail: "coupled batch1 did not advance both ref_root and forge_position_root at epoch 1".to_owned(),
+            detail:
+                "coupled batch1 did not advance both ref_root and forge_position_root at epoch 1"
+                    .to_owned(),
         });
     }
     steps.push(step_from_head(
@@ -1902,14 +1904,7 @@ where
         AuthorityOpKind::CompareExchangeHead,
         FaultKind::LoseResponse,
     )]));
-    let ambiguous = publish_decisions(
-        store,
-        &slot,
-        gen_receipt.token(),
-        &batch1,
-        &head2,
-        tenant(),
-    );
+    let ambiguous = publish_decisions(store, &slot, gen_receipt.token(), &batch1, &head2, tenant());
     let is_ambiguous = matches!(
         &ambiguous,
         Err(OutcomeFailure::Seal(seal))
@@ -2016,7 +2011,9 @@ where
     if !matches!(dup_outcome, PublicationOutcome::AlreadyDecided { .. }) {
         return Err(AuthorityDiffRefusal::UnexpectedObservation {
             scenario: SCENARIO,
-            detail: format!("duplicate retry after crash expected AlreadyDecided, got {dup_outcome:?}"),
+            detail: format!(
+                "duplicate retry after crash expected AlreadyDecided, got {dup_outcome:?}"
+            ),
         });
     }
     let (_, final_head) = read_observed_head(store, &slot, SCENARIO)?;
@@ -2088,14 +2085,7 @@ where
         AuthorityOpKind::CompareExchangeHead,
         FaultKind::LoseRequest,
     )]));
-    let ambiguous = publish_decisions(
-        store,
-        &slot,
-        gen_receipt.token(),
-        &batch1,
-        &head2,
-        tenant(),
-    );
+    let ambiguous = publish_decisions(store, &slot, gen_receipt.token(), &batch1, &head2, tenant());
     let is_ambiguous = matches!(
         &ambiguous,
         Err(OutcomeFailure::Seal(seal))
@@ -2342,10 +2332,14 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                     )));
                 }
                 let Some(pred) = rebase(*predecessor) else {
-                    return Err(mismatch("combiner publish predecessor below genesis".to_owned()));
+                    return Err(mismatch(
+                        "combiner publish predecessor below genesis".to_owned(),
+                    ));
                 };
                 let Some(next) = rebase(*next_gen) else {
-                    return Err(mismatch("combiner publish generation below genesis".to_owned()));
+                    return Err(mismatch(
+                        "combiner publish generation below genesis".to_owned(),
+                    ));
                 };
                 if pred != generation || generation.checked_add(1) != Some(next) {
                     return Err(mismatch(format!(
@@ -2418,7 +2412,11 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 }
                 (0, 0)
             }
-            [AbstractOp::MarkDurable { generation: target_gen }] => {
+            [
+                AbstractOp::MarkDurable {
+                    generation: target_gen,
+                },
+            ] => {
                 let Some(g) = rebase(*target_gen) else {
                     return Err(mismatch("markDurable generation below genesis".to_owned()));
                 };
@@ -2553,8 +2551,22 @@ where
         ("interrupted-pub", 0x61_u8, 2_u64, 1_u64, 1_u64, 1_u64),
         ("cas-loser-disjoint", 0x62_u8, 3_u64, 2_u64, 2_u64, 1_u64),
         ("cas-loser-conflict", 0x63_u8, 3_u64, 2_u64, 1_u64, 1_u64),
-        ("coupled-ref-forge-sha1", 0x65_u8, 3_u64, 2_u64, 2_u64, 2_u64),
-        ("coupled-ref-forge-sha256", 0x66_u8, 3_u64, 2_u64, 2_u64, 2_u64),
+        (
+            "coupled-ref-forge-sha1",
+            0x65_u8,
+            3_u64,
+            2_u64,
+            2_u64,
+            2_u64,
+        ),
+        (
+            "coupled-ref-forge-sha256",
+            0x66_u8,
+            3_u64,
+            2_u64,
+            2_u64,
+            2_u64,
+        ),
     ];
     for (label, repo_tag, exp_gen, exp_dec, exp_repo, exp_epoch) in expected_slots {
         let slot = head_slot(label);
@@ -2666,12 +2678,28 @@ where
     // Also verify SHA-1 and SHA-256 coupled ref+forge transactions survived reopen.
     for (label, repo_tag, algorithm) in [
         ("coupled-ref-forge-sha1", 0x65_u8, GitHashAlgorithm::Sha1),
-        ("coupled-ref-forge-sha256", 0x66_u8, GitHashAlgorithm::Sha256),
+        (
+            "coupled-ref-forge-sha256",
+            0x66_u8,
+            GitHashAlgorithm::Sha256,
+        ),
     ] {
         let repository_id = repo(repo_tag);
         for (key, oid_byte, pr_val, seq, commit_xor) in [
-            (b"diff-coupled-0".as_slice(), 0xE1_u8, b"pr:1:refs/heads/main".as_slice(), 1_u64, 0x11_u8),
-            (b"diff-coupled-1".as_slice(), 0xE2_u8, b"pr:2:refs/heads/main".as_slice(), 2_u64, 0x12_u8),
+            (
+                b"diff-coupled-0".as_slice(),
+                0xE1_u8,
+                b"pr:1:refs/heads/main".as_slice(),
+                1_u64,
+                0x11_u8,
+            ),
+            (
+                b"diff-coupled-1".as_slice(),
+                0xE2_u8,
+                b"pr:2:refs/heads/main".as_slice(),
+                2_u64,
+                0x12_u8,
+            ),
         ] {
             let entry = ScopedEntry::new(
                 AsciiSlug::from_static("forge"),
@@ -2747,11 +2775,9 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
                 }
             }
             PlantedDivergence::LostResponseFabricatesDuplicateDecision => {
-                if let Some(pos) = trace
-                    .steps
-                    .iter()
-                    .position(|step| matches!(step.operations.as_slice(), [AbstractOp::LostResponse]))
-                {
+                if let Some(pos) = trace.steps.iter().position(|step| {
+                    matches!(step.operations.as_slice(), [AbstractOp::LostResponse])
+                }) {
                     let base = trace.steps[pos].clone();
                     trace.steps.insert(
                         pos + 1,
@@ -2831,7 +2857,8 @@ pub fn plant_divergence(traces: &[ProjectedTrace], kind: PlantedDivergence) -> V
                     {
                         pinned = Some(*object_id);
                     }
-                    if let [AbstractOp::GcReclaim { object_id, .. }] = step.operations.as_mut_slice()
+                    if let [AbstractOp::GcReclaim { object_id, .. }] =
+                        step.operations.as_mut_slice()
                         && let Some(live_obj) = pinned
                     {
                         *object_id = live_obj;
@@ -2880,7 +2907,8 @@ fn record_flat_combiner_serial_equiv_history<S: AuthorityStore + ?Sized>(
 
     // Seal all 3 sessions in arrival order on both the batched combiner store
     // and an independent serial single-decision reference oracle store!
-    let oracle_store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(u64::from(repo_tag) + 900));
+    let oracle_store =
+        MemoryAuthorityStore::new(StoreInstanceId::from_raw(u64::from(repo_tag) + 900));
     let oracle_slot = head_slot(&format!("{slot_label}-serial-oracle"));
     initialize_repository(&oracle_store, &oracle_slot, &genesis)?;
 
@@ -2911,9 +2939,7 @@ fn record_flat_combiner_serial_equiv_history<S: AuthorityStore + ?Sized>(
         let (_, head_now) = read_observed_head(store, &slot, scenario)?;
         steps.push(step_from_head(
             idx,
-            vec![AbstractOp::SealRequest {
-                target: idx as u64,
-            }],
+            vec![AbstractOp::SealRequest { target: idx as u64 }],
             &head_now,
         ));
         tx_ids.push((idx as u64, tx, commit_tag));

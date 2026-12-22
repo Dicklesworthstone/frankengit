@@ -12,9 +12,9 @@ use fgit_git_object::{
 };
 use fgit_pack::{
     CachedResolver, DeltaBase, DeltaObject, EntryKind, NativeChecksumVerifier, ObjectFormat,
-    PackError, PackLimits, PackObject, PackTrailerVerifier, ResolutionBudget,
-    verify_native_object, verify_native_object_structure,
-    verify_native_object_structure_with_detector, verify_native_object_with_detector,
+    PackError, PackLimits, PackObject, PackTrailerVerifier, ResolutionBudget, verify_native_object,
+    verify_native_object_structure, verify_native_object_structure_with_detector,
+    verify_native_object_with_detector,
 };
 
 const fn always() -> bool {

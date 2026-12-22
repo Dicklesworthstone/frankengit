@@ -89,7 +89,12 @@ fn complete_handshake(
     )?;
     let (resp_pt, i_sess) = init.finish(&accepted.msg2_wire)?;
     assert_eq!(i_sess.transcript_hash(), accepted.session.transcript_hash());
-    Ok((i_sess, accepted.session, accepted.initiator_payload, resp_pt))
+    Ok((
+        i_sess,
+        accepted.session,
+        accepted.initiator_payload,
+        resp_pt,
+    ))
 }
 
 #[test]
@@ -357,7 +362,9 @@ fn noise_ik_adversarial_failures_all_fail_closed() {
     assert_eq!(r_sess.rx_rekey_count(), 1);
     assert_eq!(r_sess.rx_counter(), 0);
     // One post-rekey frame succeeds (total_frames reaches 5 == max_total_frames).
-    let f4 = i_sess.encrypt_frame(FRAME_FLAG_FINAL, b"after-rekey").expect("f4");
+    let f4 = i_sess
+        .encrypt_frame(FRAME_FLAG_FINAL, b"after-rekey")
+        .expect("f4");
     assert_eq!(r_sess.decrypt_frame(&f4).expect("df4").1, b"after-rekey");
     // Next frame exceeds hard lifetime ceiling -> SessionClosed!
     assert_eq!(
@@ -445,8 +452,8 @@ fn merkle_antipollution_rejects_50pct_poisoned_path_a_and_decodes_clean_path_b_b
                 frame.proof_sibling_bytes()
             );
             let frame_wire = frame.to_wire_bytes().expect("encode symbol frame");
-            let roundtripped =
-                AuthenticatedSymbolFrame::from_wire_bytes(&frame_wire).expect("decode symbol frame");
+            let roundtripped = AuthenticatedSymbolFrame::from_wire_bytes(&frame_wire)
+                .expect("decode symbol frame");
             assert_eq!(&roundtripped, frame);
         }
 
@@ -484,8 +491,14 @@ fn merkle_antipollution_rejects_50pct_poisoned_path_a_and_decodes_clean_path_b_b
                 break;
             }
         }
-        assert!(decoder.is_complete(), "block must decode cleanly on first try");
-        assert!(!decoder.is_path_demoted(path_b), "clean Path B stays healthy");
+        assert!(
+            decoder.is_complete(),
+            "block must decode cleanly on first try"
+        );
+        assert!(
+            !decoder.is_path_demoted(path_b),
+            "clean Path B stays healthy"
+        );
         let recovered = decoder
             .finish_decode()
             .expect("quarantine SHA-256 verified decode");
@@ -512,8 +525,8 @@ fn all_atp_paths_polluted_signals_clean_fallback_to_git_http_ssh() {
     )
     .expect("encode block");
 
-    let mut decoder = MerkleGuardedRaptorDecoder::new(&block.manifest, &verifying_key)
-        .expect("create decoder");
+    let mut decoder =
+        MerkleGuardedRaptorDecoder::new(&block.manifest, &verifying_key).expect("create decoder");
 
     // Both Path A and Path B deliver poisoned symbols.
     for path in [PathId::new(1), PathId::new(2)] {

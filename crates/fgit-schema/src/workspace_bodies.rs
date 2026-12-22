@@ -434,10 +434,7 @@ fn resolve_family(expression: &str, flat_source: &str) -> Option<String> {
 
 /// Resolve the family argument of a same-file `SchemaId` constant. The source
 /// scanner does not evaluate arbitrary Rust or choose among shadowed constants.
-fn schema_id_family_expression<'source>(
-    name: &str,
-    source: &'source str,
-) -> Option<&'source str> {
+fn schema_id_family_expression<'source>(name: &str, source: &'source str) -> Option<&'source str> {
     if name.is_empty()
         || !name
             .bytes()

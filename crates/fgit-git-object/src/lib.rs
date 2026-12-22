@@ -764,8 +764,9 @@ pub fn identify_object_body_with_detector(
     detector: &mut dyn Sha1CollisionDetector,
 ) -> Result<(AnyGitOid, Option<ParsedObject>), ObjectError> {
     let parsed = parse_structure(object_type, body, profile, limits)?;
-    let oid = fgit_crypto::screened_git_object_id_with_detector(format, object_type, body, detector)
-        .map_err(map_collision_defense_error)?;
+    let oid =
+        fgit_crypto::screened_git_object_id_with_detector(format, object_type, body, detector)
+            .map_err(map_collision_defense_error)?;
     Ok((oid, parsed))
 }
 

@@ -10,8 +10,7 @@ use fgit_node::IdentityAuthorityConfig;
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 
 pub(super) const UNOWNED_FLAG: &str = "--unowned-repositories";
-pub(super) const REQUIRED: &str =
-    "SSH ownership configuration is required: supply --identity-storage-root, --identity-tenant and --identity-repository, or explicitly assert that every served repository is unowned with --unowned-repositories";
+pub(super) const REQUIRED: &str = "SSH ownership configuration is required: supply --identity-storage-root, --identity-tenant and --identity-repository, or explicitly assert that every served repository is unowned with --unowned-repositories";
 
 const IDENTITY_FLAGS: [&str; 4] = [
     "--identity-storage-root",
@@ -44,8 +43,7 @@ pub(super) fn parse_optional(
     if flags.contains_key(UNOWNED_FLAG) {
         if IDENTITY_FLAGS.iter().any(|flag| flags.contains_key(flag)) {
             return Err(
-                "--unowned-repositories cannot be combined with any --identity-* option"
-                    .into(),
+                "--unowned-repositories cannot be combined with any --identity-* option".into(),
             );
         }
         return Ok(None);
@@ -102,7 +100,11 @@ mod tests {
     #[test]
     fn ownership_is_explicit_for_both_object_formats() {
         assert_eq!(parse(&BTreeMap::new()).unwrap_err(), REQUIRED);
-        assert!(parse(&BTreeMap::from([(UNOWNED_FLAG, "")])).unwrap().is_none());
+        assert!(
+            parse(&BTreeMap::from([(UNOWNED_FLAG, "")]))
+                .unwrap()
+                .is_none()
+        );
 
         for format in [None, Some("sha1"), Some("sha256")] {
             let mut flags = configured();

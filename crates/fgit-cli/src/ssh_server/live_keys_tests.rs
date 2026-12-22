@@ -299,7 +299,10 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 AdmissionLimits::default(),
             ))
             .unwrap();
-        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         let (_, terminal) = identity
             .runtime()
             .block_on(identity.assign_repository_owner_in(
@@ -311,7 +314,10 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 AdmissionLimits::default(),
             ))
             .unwrap();
-        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
 
         // Both keys have canonical write grants. Explicit sources select only
         // key 1, so key 2 must remain refused and narrower file scopes must win.
@@ -338,7 +344,10 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                     AdmissionLimits::default(),
                 ))
                 .unwrap();
-            assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+            assert!(matches!(
+                terminal.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
         }
 
         let (repository, _) = OneNode::init(
@@ -377,7 +386,9 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
             arguments.retain(|argument| argument != "--unowned-repositories");
             arguments[1] = repository_root.to_str().unwrap().to_owned();
             assert!(
-                arguments.iter().all(|argument| argument != "--canonical-deploy-keys")
+                arguments
+                    .iter()
+                    .all(|argument| argument != "--canonical-deploy-keys")
             );
             let prepared = parse(&arguments).unwrap();
             let mut repository =
@@ -430,11 +441,9 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
         );
         fixture.replace(&row(1, PRINCIPAL, "read"));
         assert_eq!(
-            services[1].1.authorize_command(
-                &key(1),
-                REPOSITORY,
-                SshGitService::ReceivePack,
-            ),
+            services[1]
+                .1
+                .authorize_command(&key(1), REPOSITORY, SshGitService::ReceivePack,),
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
                 requested: DeployKeyScope::Write,
             })),
@@ -446,11 +455,9 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
         let selected_principal = PrincipalId::from_bytes([0x77; 16]);
         fixture.replace(&row(1, selected_principal, "read,write"));
         assert_eq!(
-            services[1].1.authorize_command(
-                &key(1),
-                REPOSITORY,
-                SshGitService::ReceivePack,
-            ),
+            services[1]
+                .1
+                .authorize_command(&key(1), REPOSITORY, SshGitService::ReceivePack,),
             Ok(selected_principal),
         );
         fixture.replace(&row(1, PRINCIPAL, "read,write"));
@@ -466,7 +473,10 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 AdmissionLimits::default(),
             ))
             .unwrap();
-        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         assert_commands(false);
         let (_, terminal) = identity
             .runtime()
@@ -481,7 +491,10 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 AdmissionLimits::default(),
             ))
             .unwrap();
-        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         assert_commands(false);
         for (repository, authorizer) in services {
             drop(authorizer);
