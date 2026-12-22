@@ -165,6 +165,29 @@ The [upgrade guide](docs/SINGLE_NODE_UPGRADE.md#keeping-a-merge-reproducible-acr
 lists the legacy spellings for automation. Rename detection still needs an
 explicit profile. The attribute matcher makes no similarity guesses.
 
+### When an approval arrives after a refused landing
+
+Suppose a protected branch requires one review of the exact candidate at
+the front of the merge queue. You can prepare that candidate before anyone
+approves it. The PR and queue pages show the merge profile beside the
+inspection report. The profile explains how FrankenGit combined the files.
+The commit ID identifies the exact result the reviewer is being asked to
+approve. An imported bundle can be inspected without a preparation receipt,
+so the page leaves out the profile in that case.
+
+If you try to land too early, the server can record an `EvidenceMissing`
+refusal. Approval changes what a **new** attempt can do. Repeating the first
+request with its original key still returns the refusal. Once you know that
+decision and have the approval, submit the reviewed candidate with a fresh
+key and the same queue and branch guards if they are still current.
+
+If the connection instead drops before you know the result, keep the
+original key, principal and command. A retry can recover a recorded decision
+even after the queue moves. A decided request can omit the bundle on retry.
+Keep the bytes until you have the decision, since a first submission needs
+them. See [preparing the queue head](docs/NATIVE_HTTP_QUEUE_PREPARATION.md)
+and [recovering a landing](docs/NATIVE_HTTP_QUEUES.md).
+
 ## Where to go next
 
 | You want to | Read |

@@ -4,8 +4,8 @@
 // { open, step, upload, tokens, seed, files } and returns plain observations.
 // `step(body, token)` runs `body` as an async function in the page, with `fg`
 // (the UI helpers), `seed` and `token` in scope. Steps act only through the
-// page's own controls and assert nothing: the smoke and the suite judge the
-// observations and read every write back through the API.
+// page's own controls. The smoke and the suite judge the observations
+// and read every write back through the API.
 //
 // A writing page runs `forbidden` before `write`, and both attempt the same
 // change: the read-only token first, then the full token. So the permitted
@@ -363,6 +363,44 @@ const transfersWrite = token => async ({ open, step, upload, tokens, files }) =>
   await upload('bundle-file', files.bundle);
   const loaded = await step(transfersLoad);
   return loaded.stopped ? loaded : step(transfersFetch('refs/heads/imported'));
+};
+
+// Only the protected merge fixture has this two-sided conflict and candidate oracle.
+export const MERGE_RESOLUTION = {
+  name: 'merge-resolution', path: 'ui/pulls/',
+  steps: {
+    resolve: ({ step, tokens }) => step(`
+      fg.set('token', token);
+      fg.submit('connection');
+      await fg.until(() => document.querySelector('#pr-list button'), 'the queued PR');
+      document.querySelector('#pr-list button').click();
+      await fg.until(() => fg.enabled('prepare-candidate'), 'the open PR');
+      const profile = document.getElementById('candidate-profile').value;
+      if (profile !== seed.profile) throw new Error('unexpected default profile');
+      fg.set('policy-epoch', '2');
+      fg.set('author', seed.identity);
+      fg.set('committer', seed.identity);
+      fg.set('timestamp', '1');
+      fg.set('message', seed.message);
+      fg.submit('prepare');
+      await fg.until(() => fg.visible('resolution') && fg.enabled('resolve-candidate'), 'conflict choices');
+      const candidate = () => fg.text('candidate');
+      const named = () => document.querySelector('#candidate > p')?.textContent === 'Merge profile: ' + profile;
+      if (!named() || !candidate().includes('f.txt · ' + seed.kind)) throw new Error('wrong conflict report');
+      const choice = document.querySelector('#resolution-paths select');
+      if (!choice || choice.value || !choice.querySelector('option[value="ours"]:enabled')) {
+        throw new Error('target choice missing or an implicit choice was made');
+      }
+      choice.value = 'ours';
+      choice.dispatchEvent(new Event('change', { bubbles: true }));
+      fg.submit('resolution');
+      await fg.until(() => fg.enabled('candidate-download'), 'resolved candidate inspection');
+      if (!named() || document.querySelector('#candidate h3')?.textContent !== 'Inspected candidate ' + seed.commit) {
+        throw new Error('inspection drift after resolution');
+      }
+      return { profile, inspected: true };
+    `, tokens.read),
+  },
 };
 
 export const SCENARIOS = [

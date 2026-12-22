@@ -12,7 +12,7 @@
 // scenario's observations. It prints one JSON object and asserts nothing
 // itself; browser_pages_smoke.py and suites/browser/pages.sh do.
 //
-// usage: node --experimental-websocket browser_pages_probe.mjs <config.json>
+// usage: node --experimental-websocket browser_pages_probe.mjs <config.json> (or - for stdin)
 //   config: { chrome, profileDir, base, tokens: {full, read, other}, seed: {...},
 //             files: {bundle} }
 import { spawn } from 'node:child_process';
@@ -20,12 +20,12 @@ import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { SCENARIOS } from './browser_pages_scenarios.mjs';
+import { MERGE_RESOLUTION, SCENARIOS } from './browser_pages_scenarios.mjs';
 
-const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const config = JSON.parse(readFileSync(process.argv[2] === '-' ? 0 : process.argv[2], 'utf8'));
 const { chrome, profileDir, base } = config;
 if (!chrome || !/^http:\/\/127\.0\.0\.1:\d+\/.*\/$/.test(base ?? '') || !profileDir) {
-  console.error('usage: browser_pages_probe.mjs <config.json> with chrome, profileDir and base');
+  console.error('usage: browser_pages_probe.mjs <config.json|-> with chrome, profileDir and base');
   process.exit(2);
 }
 
@@ -152,6 +152,11 @@ try {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Network.enable');
+  if (config.only?.includes(MERGE_RESOLUTION.name)) {
+    await send('Network.setUserAgentOverride', {
+      userAgent: 'frankengit-e2e (+https://github.com/Dicklesworthstone/frankengit)',
+    });
+  }
   await send('Log.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', { source: VIOLATIONS });
 
@@ -179,7 +184,9 @@ try {
   };
 
   const pages = [];
-  const chosen = config.only?.length ? SCENARIOS.filter(scenario => config.only.includes(scenario.name)) : SCENARIOS;
+  const chosen = config.only?.length
+    ? [...SCENARIOS, MERGE_RESOLUTION].filter(scenario => config.only.includes(scenario.name))
+    : SCENARIOS;
   for (const scenario of chosen) {
     page = { errors: [], api: [] };
     current = 'boot';

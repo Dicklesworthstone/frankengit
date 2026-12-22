@@ -28,4 +28,23 @@ result=$FGE_LAST_EXIT
 fge_phase assert
 if [[ -f $steps ]]; then fge_artifact "$steps" ndjson; fi
 fge_assert_exit SMOKE-MERGE-ATTRIBUTES 0 "$result" 'Default and pinned native attributes, resolution, application and retry'
+fge_phase action
+http_steps=$(fge_artifact_path merge-attributes-http.ndjson)
+chrome=${FGE_CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+browser=()
+if [[ -n $chrome && -n ${FGE_NODE:-$(command -v node || true)} ]]; then
+    browser=(--chrome "$chrome")
+    fge_context merge_browser "$("$chrome" --version)"
+else
+    fge_context merge_browser unavailable_http_only
+fi
+fge_run_timeout "${FGE_SMOKE_TIMEOUT:-1500}" attributes-http python3 -B "$E2E_ROOT/merge_attributes_http.py" \
+    --fg "$FG_BIN" "${browser[@]}" --log "$http_steps" --revision "$(fge__git_revision "$FGE_REPO_ROOT")" || true
+result=$FGE_LAST_EXIT
+fge_phase assert
+if [[ -f $http_steps ]]; then fge_artifact "$http_steps" ndjson; fi
+fge_assert_exit SMOKE-MERGE-HTTP 0 "$result" 'Native PR and queue preparation, exact review, protected landing and retry'
+if [[ ${#browser[@]} == 0 ]]; then
+    fge_skip SMOKE-MERGE-BROWSER 'Chrome and Node are required for the served PR resolution checks'
+fi
 fge_phase teardown

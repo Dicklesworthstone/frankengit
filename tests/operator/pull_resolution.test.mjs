@@ -27,13 +27,33 @@ for (const algorithm of ['sha1', 'sha256']) for (const method of ['merge-commit'
     const fields = new URLSearchParams(body);
     assert.equal(fields.get('source_tip'), p.f.source); assert.equal(fields.get('target_tip'), p.f.target);
     assert.equal(fields.get('merge_base'), p.f.base); assert.equal(fields.get('policy_epoch'), '3');
-    assert.equal(fields.get('pull_request_version'), '9'); assert.equal(fields.get('profile'), null);
+    assert.equal(fields.get('pull_request_version'), '9');
+    assert.equal(original.request.profile, 'builtin-attributes-v1');
+    assert.deepEqual(fields.getAll('profile'), [original.request.profile]);
+    assert.equal(result.capture.preparation.profile, original.request.profile);
     assert.equal(fields.get('method'), method === 'squash' ? 'squash' : null);
     assert.equal(fields.get('resolution'), `${p.choices[0].path_hex}:${choice}${choice === 'file' ? ':100644:file_0' : ''}`);
     const reopened = await validateCandidateCapture(candidateJson(Buffer.from(candidateCanonical(result.capture))), result.bundle);
     assert.equal(reopened.artifact.fields.candidate_commit, p.f.candidate); assert.equal(p.requests.length, 5);
     assert.equal(candidateCanonical(original), before); assert.deepEqual(result.capture.resolution.preparation, original.preparation);
     assert.equal(result.capture.preparation.snapshot_token, HEAD);
+  });
+  test(`${algorithm} ${method}: pre-upgrade conflict keeps its path profile through resolution`, LINUX_ORACLE, async t => {
+    const p = await resolutionPeer(t, { algorithm, method });
+    p.input.profile = 'path-merge-v1';
+    p.original.preparation.profile = p.input.profile;
+    p.resolved.profile = p.input.profile;
+    const original = await capture(p);
+    // Older requests omitted the selector. Their preparation still names the algorithm.
+    delete original.request.profile;
+    const result = await resolvePullCandidate(original, p.choices, TOKEN);
+    const fields = new URLSearchParams(p.requests[3].body.toString());
+    assert.deepEqual(fields.getAll('profile'), ['path-merge-v1']);
+    assert.equal(result.capture.preparation.profile, 'path-merge-v1');
+    await validateCandidateCapture(result.capture, result.bundle);
+    const changed = structuredClone(result.capture);
+    changed.preparation.profile = 'builtin-attributes-v1';
+    await assert.rejects(validateCandidateCapture(changed, result.bundle));
   });
   test(`${algorithm} ${method}: ordinary clean capture is unchanged`, LINUX_ORACLE, async t => {
     const p = await candidatePeer(t, { algorithm, method }), r = await capturePullCandidate(p.input, TOKEN);
