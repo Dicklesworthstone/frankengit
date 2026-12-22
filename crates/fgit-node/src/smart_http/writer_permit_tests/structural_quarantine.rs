@@ -836,9 +836,13 @@ fn seeded_concurrent_creates_decide_as_serial_admission_does() {
 /// A refused command, whether for a stale old value, a refname conflict or a
 /// ref policy, leaves none of its receive's objects in the store and nothing
 /// staged, on raw/SSH and HTTP alike, while its canonical decision is
-/// unchanged: the client is sent the same report-status bytes and an identical
-/// retry replays the same refused terminal. The permitted twin publishes
+/// unchanged: the client is sent the same report-status bytes and a retry
+/// replays the same refused terminal. The permitted twin publishes
 /// (frankengit-tz5z acceptance 1 and 2).
+///
+/// HTTP names a retry by its key. Raw Git has none: when the advertisement
+/// still shows the old value, the same bytes ask for the change again and are
+/// decided again (frankengit-repeated-push-ignored-aep8k).
 #[test]
 fn a_refused_receive_publishes_none_of_its_objects_and_its_permitted_twin_does() {
     for http in [true, false] {
@@ -897,12 +901,31 @@ fn a_refused_receive_publishes_none_of_its_objects_and_its_permitted_twin_does()
                 "{name}: the refused receive published its object"
             );
             assert_eq!(staged(), 0, "{name}: the refused receive left staged files");
-            // The refusal is a recorded decision: an identical retry replays
-            // its terminal without a new decision, and still publishes nothing.
+            // The refusal is a recorded decision: a retry replays its terminal
+            // without a new decision, and still publishes nothing. The stale
+            // push is a retry on raw Git too, since its old value is not shown.
             let before = generation(&node);
-            let (retried, _) = receive(&node, http, &bytes, key, None);
-            assert_eq!(retried.unwrap().commands[0].terminal, terminal, "{name}");
-            assert_eq!(generation(&node), before, "{name}: the retry decided again");
+            let (retried, resent) = receive(&node, http, &bytes, key, None);
+            let retried = retried.unwrap().commands[0].terminal;
+            if http || code == RefusalCode::ExpectedOldRefMismatch {
+                assert_eq!(retried, terminal, "{name}");
+                assert_eq!(generation(&node), before, "{name}: the retry decided again");
+            } else {
+                assert!(
+                    matches!(retried.outcome, DecisionOutcome::Refused { code: refused, .. } if refused == code),
+                    "{name}: {retried:?}"
+                );
+                assert!(
+                    retried.decision_sequence > terminal.decision_sequence,
+                    "{name}: the new request got the earlier decision"
+                );
+                assert_ne!(generation(&node), before, "{name}: nothing was decided");
+            }
+            assert!(
+                resent.windows(report.len()).any(|window| window == report),
+                "{name}: {}",
+                String::from_utf8_lossy(&resent)
+            );
             assert!(node.read_git_object(id).is_err(), "{name}");
             assert_eq!(staged(), 0, "{name}");
         }
