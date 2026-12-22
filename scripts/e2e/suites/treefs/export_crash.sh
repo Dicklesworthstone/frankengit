@@ -26,11 +26,11 @@
 # 3. WHAT IS REPORTED UNSUPPORTED, WITH THE MISSING CAPABILITY NAMED.
 #    docs/GIT_TREE_FS.md §14 lists eleven interruption points. Several of them
 #    name capability that does not exist yet: there is no durable session
-#    journal (assert_durable() always refuses), no FUSE adapter, no lazy fetch,
-#    and no host rename chain. Those are emitted as `unsupported` with the exact
-#    missing thing named, never as pass and never as a silent skip. A suite that
-#    quietly omits the crash points its subject cannot survive is worse than no
-#    suite, because it reads as coverage.
+#    journal (assert_durable() always refuses), no FUSE adapter and no lazy
+#    fetch. unclaimed_interruption_points.sh emits those as `unsupported` with
+#    the exact missing thing named, never as pass. A suite that quietly omits the
+#    crash points its subject cannot survive is worse than no suite, because it
+#    reads as coverage.
 #
 # The oracle is a development/conformance boundary only (AGENTS.md §3.1, §6):
 # upstream Git runs pinned and sandboxed, and never in a production path.
@@ -533,22 +533,13 @@ fge_obligation_close fs-probe
 # ---------------------------------------------------------------------------
 # spec coverage ledger
 #
-# docs/GIT_TREE_FS.md §14 names eleven interruption points. Several require
-# capability that does not exist yet. Each is reported as `unsupported` naming
-# the exact missing thing, never as pass and never as a silent omission: a suite
-# that quietly drops the crash points its subject cannot survive reads as
-# coverage while providing none.
+# docs/GIT_TREE_FS.md §14 names eleven interruption points. Three need capability
+# that does not exist (durable session journal, FUSE, lazy fetch). They are published non-claims of the single-node release and
+# report `unsupported` in the optional suite
+# unclaimed_interruption_points.sh. They are never reported as pass, and the full
+# release gate still needs them. The rename chain and manifest import belong to the
+# fgit-runner host writer and are drilled in crash_matrix.sh (owner ruling 2026-12-21 on frankengit-release-gate-unsupported-cells-olg41).
 # ---------------------------------------------------------------------------
-fge_unsupported FG-026D-SPEC-VISIBLE \
-  'GIT_TREE_FS §14 "after visible, before durable journal": TreeFS has no durable session journal — ExportJournal is an in-memory value with no encoder, and assert_durable()/assert_visible() always refuse'
-fge_unsupported FG-026D-SPEC-FUSE \
-  'GIT_TREE_FS §14 "during FUSE read/writeback": no FUSE host adapter exists in fgit-treefs'
-fge_unsupported FG-026D-SPEC-LAZYFETCH \
-  'GIT_TREE_FS §14 "while lazy fetch is in flight": no lazy object fetch exists; ObjectSource reads are synchronous and local'
-fge_unsupported FG-026D-SPEC-RENAME \
-  'GIT_TREE_FS §14 "during rename chain": no host materialization writer exists; materialize() returns a ReferenceLayout without writing'
-fge_unsupported FG-026D-SPEC-MANIFEST \
-  'GIT_TREE_FS §14 "after output creation, before manifest import": no manifest import path exists in this crate'
 
 # ---------------------------------------------------------------------------
 # FG-076 overlap, machine-listed as the bead requires
@@ -567,8 +558,8 @@ overlap="$(fge_artifact_path fg076-overlap.tsv)"
   printf 'FG-026D-SPEC-VISIBLE\toverlap\tthe durable-journal gap belongs to FG-076 to close; recorded here so the gap is visible from the export side too\n'
   printf 'FG-026D-SPEC-FUSE\toverlap\tFUSE adapter is out of scope for both; listed so neither bead is read as covering it\n'
   printf 'FG-026D-SPEC-LAZYFETCH\toverlap\tlazy fetch is out of scope for both\n'
-  printf 'FG-026D-SPEC-RENAME\toverlap\trename chain belongs to the host materialization writer, unbuilt\n'
-  printf 'FG-026D-SPEC-MANIFEST\toverlap\tmanifest import is out of scope for both\n'
+  printf 'FG-026D-SPEC-RENAME\toverlap\tthe fgit-runner host writer owns renames; FG-076-MATRIX-005 drills them\n'
+  printf 'FG-026D-SPEC-MANIFEST\toverlap\tthe fgit-runner host writer owns manifest import; FG-076-MATRIX-009 drills it\n'
 } >|"$overlap"
 fge_artifact fg076-overlap.tsv text
 

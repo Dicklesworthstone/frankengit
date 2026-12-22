@@ -14,13 +14,15 @@ use fgit_runner::sparse_workspace::{
     HostEpoch, HostRefusal, SparseDirectoryLease, SparseWorkspace, SparseWorkspacePlan,
 };
 use fgit_treefs::{
-    BaseView, ExportLimits, ExportPlanner, ObjectSource, ObjectSourceError, PathPolicy, ReadGrant,
-    SparseLimits, SparseManifest, TreeCapability, TreePath, WorkspaceId,
+    BaseView, EntryClass, ExportLimits, ExportPlanner, FileMode, IntentLog, ObjectSource,
+    ObjectSourceError, PathPolicy, ReadGrant, SparseLimits, SparseManifest, TreeCapability,
+    TreeEditIntent, TreePath, WorkspaceId,
 };
 use fgit_types::{CodecVersion, DigestAlgorithmId, DigestBytes, RepositoryCommitId, RepositoryId};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -1014,6 +1016,176 @@ fn fresh_process_crash_windows_recover_complete_or_explicitly_incomplete_roots()
     }
 }
 
+/// Body of one output at one version: every eight-byte word is the version, so a
+/// torn or mixed file cannot look whole.
+fn versioned_body(version: u64) -> Vec<u8> {
+    version.to_le_bytes().repeat(4096)
+}
+
+fn whole_version(body: &[u8]) -> u64 {
+    assert_eq!(
+        body.len(),
+        32_768,
+        "an output is replaced whole or not at all"
+    );
+    let version = u64::from_le_bytes(body[..8].try_into().unwrap());
+    assert_eq!(
+        body,
+        versioned_body(version),
+        "an output mixes two versions"
+    );
+    version
+}
+
+fn write_intent(name: &[u8], content: &[u8], mode: FileMode) -> TreeEditIntent {
+    TreeEditIntent::Write {
+        path: path(name),
+        content: content.to_vec(),
+        mode,
+        entry_class: EntryClass::Content,
+    }
+}
+
+/// Reopen the dead child's workspace, import twice, and close it with nothing left.
+fn recover_and_import(scratch: &Scratch, workspace_plan: &SparseWorkspacePlan<Sha1>) -> IntentLog {
+    let obligations = ledger();
+    let mut w = SparseWorkspace::reopen(
+        workspace_plan.clone(),
+        scratch.parent(),
+        path(b"crash"),
+        reserve(&obligations, workspace_plan),
+        &capability(),
+        0,
+    )
+    .expect("the published workspace survives its writer");
+    let log = w.import(&capability(), 0, &|_| false).unwrap();
+    assert_eq!(
+        w.import(&capability(), 0, &|_| false).unwrap(),
+        log,
+        "importing again after recovery yields the same edits"
+    );
+    let _ = w.close().unwrap();
+    quiescent(obligations);
+    assert!(!scratch.0.join("crash").exists());
+    assert!(!scratch.0.join(".fgit-staged-crash").exists());
+    log
+}
+
+#[test]
+fn process_death_between_output_creation_and_import_recovers_the_exact_edits() {
+    // GIT_TREE_FS section 14, "after output creation, before manifest import".
+    let scratch = Scratch::new();
+    let (_, _, manifest) = fixture(&scratch.0, None);
+    let workspace_plan = plan(manifest);
+    let mut expected = IntentLog::new();
+    expected.push(write_intent(
+        b"generated/output",
+        b"declared output\n",
+        FileMode::Regular,
+    ));
+    expected.push(write_intent(
+        b"src/input",
+        b"changed by a real process\n",
+        FileMode::Regular,
+    ));
+    expected.push(TreeEditIntent::Delete {
+        path: path(b"src/tool"),
+    });
+    for window in [
+        "output-unimported",
+        "importing-first",
+        "importing-third",
+        "imported",
+    ] {
+        run_child(&scratch.0, window, None);
+        assert_eq!(
+            recover_and_import(&scratch, &workspace_plan),
+            expected,
+            "window {window}"
+        );
+    }
+    // Near-identical twin: the same death with no output written imports no edit.
+    run_child(&scratch.0, "durable", None);
+    assert!(recover_and_import(&scratch, &workspace_plan).is_empty());
+}
+
+#[test]
+fn process_death_inside_a_chain_of_output_renames_leaves_every_output_whole() {
+    // GIT_TREE_FS section 14, "during rename chain". Each output is written to a
+    // private temporary file, synced and renamed over its target.
+    let scratch = Scratch::new();
+    let (_, _, manifest) = fixture(&scratch.0, None);
+    let workspace_plan = plan(manifest);
+    let versions = |log: &IntentLog| {
+        let find = |name: &[u8]| {
+            log.intents().iter().find_map(|intent| match intent {
+                TreeEditIntent::Write {
+                    path: p, content, ..
+                } if p.as_bytes() == name => Some(whole_version(content)),
+                _ => None,
+            })
+        };
+        (find(b"src/input"), find(b"generated/output"))
+    };
+
+    // Exact window: the first rename landed and the second never started.
+    run_child(&scratch.0, "renamed-first-only", None);
+    assert_eq!(
+        versions(&recover_and_import(&scratch, &workspace_plan)),
+        (Some(1), None)
+    );
+    // Exact window: the second output's temporary file exists and is half written.
+    run_child(&scratch.0, "second-half-written", None);
+    assert_eq!(
+        versions(&recover_and_import(&scratch, &workspace_plan)),
+        (Some(1), None)
+    );
+    // Permitted twin: both renames landed.
+    run_child(&scratch.0, "renamed-both", None);
+    assert_eq!(
+        versions(&recover_and_import(&scratch, &workspace_plan)),
+        (Some(1), Some(1))
+    );
+
+    // Arbitrary windows: SIGKILL a child that keeps replacing both outputs.
+    let ready = scratch.0.join(".rename-chain-ready");
+    let (mut between, mut residue) = (0, 0);
+    for round in 0_u64..24 {
+        let mut child = ChildReaper(
+            host_child(&scratch.0, "rename-chain", None)
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        while !ready.exists() {
+            assert!(child.0.try_wait().unwrap().is_none(), "child ended early");
+            assert!(start.elapsed() < Duration::from_secs(20), "child not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_micros(200 + round * 370));
+        child.0.kill().unwrap();
+        assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+        fs::remove_file(&ready).unwrap();
+        residue += ["src", "generated"]
+            .iter()
+            .flat_map(|dir| fs::read_dir(scratch.0.join("crash").join(dir)).unwrap())
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".fgit-cow-")
+            })
+            .count();
+        let (first, second) = versions(&recover_and_import(&scratch, &workspace_plan));
+        let first = first.expect("the child replaced both outputs before it said ready");
+        let second = second.expect("the child replaced both outputs before it said ready");
+        assert!(
+            first == second || first == second + 1,
+            "round {round}: outputs at versions {first} and {second} are not adjacent"
+        );
+        between += u64::from(first != second);
+    }
+    eprintln!("rename chain: rounds=24 killed_between_renames={between} temporary_files={residue}");
+}
+
 struct ChildReaper(std::process::Child);
 impl Drop for ChildReaper {
     fn drop(&mut self) {
@@ -1024,7 +1196,7 @@ impl Drop for ChildReaper {
     }
 }
 
-fn run_child(root: &Path, mode: &str, workspace: Option<&Path>) {
+fn host_child(root: &Path, mode: &str, workspace: Option<&Path>) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -1043,7 +1215,11 @@ fn run_child(root: &Path, mode: &str, workspace: Option<&Path>) {
     if let Some(workspace) = workspace {
         command.env("FGIT_HOST_TEST_WORKSPACE", workspace);
     }
-    let mut child = ChildReaper(command.spawn().unwrap());
+    command
+}
+
+fn run_child(root: &Path, mode: &str, workspace: Option<&Path>) {
+    let mut child = ChildReaper(host_child(root, mode, workspace).spawn().unwrap());
     let start = Instant::now();
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -1339,6 +1515,92 @@ fn host_subprocess_driver() {
     let workspace_plan = plan(manifest);
     let obligations = ledger();
     let r = reserve(&obligations, &workspace_plan);
+    if matches!(
+        mode.as_str(),
+        "output-unimported" | "importing-first" | "importing-third" | "imported"
+    ) {
+        let mut w = SparseWorkspace::materialize(
+            workspace_plan,
+            File::open(&root).unwrap(),
+            path(b"crash"),
+            r,
+            &capability(),
+            0,
+            &|_| false,
+        )
+        .unwrap();
+        fs::write(
+            w.tool_directory().join("src/input"),
+            b"changed by a real process\n",
+        )
+        .unwrap();
+        fs::write(
+            w.tool_directory().join("generated/output"),
+            b"declared output\n",
+        )
+        .unwrap();
+        fs::remove_file(w.tool_directory().join("src/tool")).unwrap();
+        let window = match mode.as_str() {
+            "output-unimported" => std::process::exit(77),
+            "importing-first" => HostEpoch::Importing(0),
+            "importing-third" => HostEpoch::Importing(2),
+            _ => HostEpoch::Imported,
+        };
+        let _log = w.import(&capability(), 0, &|e| {
+            if e == window {
+                std::process::exit(77);
+            }
+            false
+        });
+        panic!("requested import window was not reached");
+    }
+    if matches!(
+        mode.as_str(),
+        "renamed-first-only" | "second-half-written" | "renamed-both" | "rename-chain"
+    ) {
+        let mut w = SparseWorkspace::materialize(
+            workspace_plan,
+            File::open(&root).unwrap(),
+            path(b"crash"),
+            r,
+            &capability(),
+            0,
+            &|_| false,
+        )
+        .unwrap();
+        let mut replace = |name: &[u8], version: u64| {
+            w.write_file(
+                &path(name),
+                &versioned_body(version),
+                FileMode::Regular,
+                &capability(),
+                0,
+            )
+            .unwrap();
+        };
+        replace(b"src/input", 1);
+        if mode == "second-half-written" {
+            // What a death inside the writer leaves: a synced prefix, not yet renamed.
+            let partial = root.join("crash/generated/.fgit-cow-1-1");
+            fs::write(partial, &versioned_body(1)[..16_384]).unwrap();
+        }
+        if matches!(mode.as_str(), "renamed-first-only" | "second-half-written") {
+            std::process::exit(77);
+        }
+        replace(b"generated/output", 1);
+        if mode == "renamed-both" {
+            std::process::exit(77);
+        }
+        fs::write(root.join(".rename-chain-ready"), b"ready").unwrap();
+        let start = Instant::now();
+        let mut version = 2;
+        while start.elapsed() < Duration::from_secs(25) {
+            replace(b"src/input", version);
+            replace(b"generated/output", version);
+            version += 1;
+        }
+        panic!("the parent never killed this child");
+    }
     let epoch = match mode.as_str() {
         "staging" => HostEpoch::Staging,
         "parents" => HostEpoch::CreatingParent(1),

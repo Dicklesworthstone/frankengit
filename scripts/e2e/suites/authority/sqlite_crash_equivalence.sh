@@ -217,8 +217,9 @@ fi
 #
 # FG-005b's acceptance says the report publishes the support matrix and that
 # any unproved cell is "unsupported/non-pass and is admission-capped in
-# production". One cell is unproved, and it is recorded as a TYPED UNSUPPORTED
-# assertion rather than as a prose note.
+# production". One cell is unproved, E2E-021. It is recorded as a TYPED UNSUPPORTED
+# assertion in engine_cancellation_unclaimed.sh, a published non-claim of the
+# single-node release (owner ruling 2026-12-21 on frankengit-release-gate-unsupported-cells-olg41).
 #
 # E2E-027 used to sit beside it and no longer does. The distinction it carried
 # is worth keeping even though the cell is gone: it was PRESENT CAPABILITY
@@ -228,14 +229,14 @@ fi
 # reader deciding where to spend an hour needs to know which. nv0a was fixed by
 # the crate owner, so the reproduction runs green and the cell retired.
 #
-# That makes this lane's terminal status non-pass, and it should: the harness
+# That makes the unclaimed suite's terminal status non-pass, and it should: the harness
 # treats an unsupported assertion as non-pass precisely so a partially proved
 # profile cannot report a clean green. An earlier version of this file wrote
 # the same facts as an `fge_step` and the lane reported PASS -- true of every
 # assertion it ran, and misleading about the profile as a whole. A support
 # matrix with holes in it must not look like a support matrix without them.
 #
-# E2E-021 converts to a pass the moment the named capability exists. It is not
+# E2E-021 comes back here as a pass the moment the named capability exists. It is not
 # a defect in the implementation; it is absent capability in the surface
 # available to a verifier.
 #
@@ -262,8 +263,6 @@ fi
 # defect-blocked cell and an absent-capability cell both read as non-pass, but
 # one is waiting on a capability and the other on a bug nobody may be fixing.
 
-fge_unsupported FG-005B-E2E-021 \
-  'cancellation of a statement the VDBE is ACTIVELY STEPPING, i.e. observing the ENGINE-SIDE cancellation rather than the caller-side one. Not reachable through this store published surface, and the reason is structural rather than a matter of effort. CORRECTED: this cell previously said the store statements are too short to reach a VDBE opcode checkpoint, and stamped that MEASURED. It is false. The guard is opcode_count & (4096-1) == 0 with opcode_count initialised to 0 and incremented AFTER the test, so the checkpoint fires on opcode 0 of EVERY statement however short. Length was never the barrier. The real barrier is preemption: the caller await observes cancellation first and returns, so the VDBE Abort never becomes the caller-visible answer. Measured by FG-005B-E2E-025, which pins an after-dispatch cancel surfacing as Interrupt (caller-side) and not Abort (engine-side). This was the third correction to this cell and the worst of them, because a false mechanism carrying a MEASURED label is exactly what the labelling was introduced to prevent
 
 # The structural PRECONDITION for that cell, which IS checkable today.
 #
@@ -274,7 +273,7 @@ fge_unsupported FG-005B-E2E-021 \
 # lost the property."
 #
 # That rule lives only in a doc comment, and a doc comment is not a check. This
-# does not prove cancellation works -- FG-005B-E2E-021 above still says it is
+# does not prove engine-side cancellation -- FG-005B-E2E-021 still says it is
 # unproved -- but it does prove the precondition has not silently regressed,
 # which is the difference between "unproved" and "quietly impossible".
 #

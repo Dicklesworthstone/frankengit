@@ -1678,6 +1678,48 @@ fge_phase teardown
         self.assertEqual(int(m_u.group(1)), len(unclaimed))
         self.assertEqual(doc_unclaimed, unclaimed)
 
+    def test_required_suites_have_no_unconditional_nonpass_cell(self) -> None:
+        """A required suite that always reports unsupported or skip can never pass.
+
+        Unconditional means at column zero and outside a here-document. Guarded
+        calls sit inside a block and are indented.
+        """
+        def unconditional(text: str) -> list[str]:
+            found, terminator = [], None
+            for line in text.splitlines():
+                if terminator is not None:
+                    if line.strip() == terminator:
+                        terminator = None
+                    continue
+                opened = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
+                if opened and not line.lstrip().startswith("#"):
+                    terminator = opened.group(1)
+                if re.match(r"(fge_unsupported|fge_skip)\b", line):
+                    found.append(line.split()[1] if len(line.split()) > 1 else line)
+            return found
+
+        manifest = parse_manifest(REPO_ROOT / "scripts/e2e/manifests/single-node.tsv")
+        offenders = {
+            row.suite_id: cells
+            for row in manifest
+            if row.classification == "required"
+            and (cells := unconditional((REPO_ROOT / row.script_path).read_text(encoding="utf-8")))
+        }
+        self.assertEqual(offenders, {})
+        self.assertEqual(unconditional("fge_phase assert\nfge_unsupported X-001 'never'\n"), ["X-001"])
+        self.assertEqual(unconditional("fge_skip X-002 'never'\n"), ["X-002"])
+        self.assertEqual(unconditional("if ! oracle; then\n  fge_unsupported X-003 'no oracle'\nfi\n"), [])
+        self.assertEqual(unconditional("cat <<'EOF'\nfge_skip X-004 'text'\nEOF\n"), [])
+
+        optional = {row.suite_id: row for row in manifest if row.classification == "optional"}
+        published = {
+            "suites-treefs-unclaimed_interruption_points": 4,
+            "suites-authority-engine_cancellation_unclaimed": 1,
+        }
+        for suite_id, count in published.items():
+            script = REPO_ROOT / optional[suite_id].script_path
+            self.assertEqual(len(unconditional(script.read_text(encoding="utf-8"))), count)
+
     def test_fgit_ssh_ucr22_declares_wrapper_metadata_distinct_from_live_ssh_suites(self) -> None:
         """UCR-22 consumer script declares lib.sh cargo-test-wrapper metadata under its own owner,
         distinct from live SSH multi-repo routing and required SSH transport security."""

@@ -36,6 +36,17 @@ The 2026-12-09 ruling on `frankengit-epic-zy8q.2` excluded exactly four of FG-09
 
 No other FG-091 blocker is excluded. All 16 single-node blockers that were open on 2026-12-09 (and all closed FG-091 blockers) remain in the 45-owner `kept` set.
 
+### Limits inside claimed areas
+
+The 2026-12-21 owner ruling on `frankengit-release-gate-unsupported-cells-olg41` publishes these limits. Two optional suites report each one as `unsupported`: [`unclaimed_interruption_points.sh`](../scripts/e2e/suites/treefs/unclaimed_interruption_points.sh) and [`engine_cancellation_unclaimed.sh`](../scripts/e2e/suites/authority/engine_cancellation_unclaimed.sh). The full `release` profile still needs all of them.
+
+| Not claimed | What it means for a user |
+| --- | --- |
+| Mounted TreeFS (FUSE) | Workspaces are ordinary directories that `fg` writes. There is no mounted view. |
+| Workspace sessions that survive process loss | If `fg` stops, unpublished edits in an open session are gone. Published commits and refs are not affected. |
+| Lazy object fetch in workspaces | A workspace reads objects from the local node only. |
+| Cancellation observed inside the database engine | A cancelled request is reported at the caller. Tests pin that answer. They do not show that the engine stopped mid-statement. |
+
 ## 4. Claimed vs. Unclaimed E2E Suite Areas
 
 `scripts/e2e/run_all.sh --profile single-node` enforces set equality on every top-level suite directory under `scripts/e2e/suites/` that contains at least one `required` row in [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv).
@@ -44,7 +55,7 @@ No other FG-091 blocker is excluded. All 16 single-node blockers that were open 
 
 `account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `pack`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `smokes`, `tier-a`, `transport`, `treefs`, `wire`, `workflow`.
 
-The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 171 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 173 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
 The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 

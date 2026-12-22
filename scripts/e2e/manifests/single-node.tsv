@@ -41,6 +41,7 @@ suites-agent-task_store_persistence	frankengit-audit-agent-task-store-xcu9	singl
 suites-agent-verifier_independence	frankengit-fg072-verifier-independence-0vuk	g4	scripts/e2e/suites/agent/verifier_independence.sh	any	required	security	pass
 suites-authority-authorityd_cluster	frankengit-rs36	single-node	scripts/e2e/suites/authority/authorityd_cluster.sh	linux	optional	fault	pass
 suites-authority-creation_attempt_faults	frankengit-fg059-incarnations-migration-v6f	single-node	scripts/e2e/suites/authority/creation_attempt_faults.sh	linux	optional	mechanism	pass
+suites-authority-engine_cancellation_unclaimed	frankengit-release-gate-unsupported-cells-olg41	single-node	scripts/e2e/suites/authority/engine_cancellation_unclaimed.sh	linux	optional	mechanism	pass
 suites-authority-faults	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/authority/faults.sh	linux	optional	mechanism	pass
 suites-authority-merkle_escrow_partition_e2e	frankengit-saguw	single-node	scripts/e2e/suites/authority/merkle_escrow_partition_e2e.sh	linux	optional	fault	pass
 suites-authority-seal_outcome_races	frankengit-fg007b-seal-races-ujf	single-node	scripts/e2e/suites/authority/seal_outcome_races.sh	linux	optional	mechanism	pass
@@ -239,6 +240,7 @@ suites-treefs-export_crash	frankengit-fg076-treefs-crash-matrix-mnmu	g2	scripts/
 suites-treefs-path_security	frankengit-fg026b-treefs-pathsec-37z	single-node	scripts/e2e/suites/treefs/path_security.sh	linux	optional	mechanism	pass
 suites-treefs-shared_host_materialization	frankengit-root-doctrine-x2mv.4.40	single-node	scripts/e2e/suites/treefs/shared_host_materialization.sh	linux	optional	mechanism	pass
 suites-treefs-sparse_workspace_host	frankengit-audit-treefs-host-zb0q	single-node	scripts/e2e/suites/treefs/sparse_workspace_host.sh	linux	optional	mechanism	pass
+suites-treefs-unclaimed_interruption_points	frankengit-release-gate-unsupported-cells-olg41	single-node	scripts/e2e/suites/treefs/unclaimed_interruption_points.sh	linux	optional	mechanism	pass
 suites-wire-receivepack_adversarial	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_adversarial.sh	linux	required	differential	pass
 suites-wire-receivepack_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_differential.sh	linux	required	differential	pass
 suites-wire-receivepack_push_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_push_differential.sh	linux	required	differential	pass
