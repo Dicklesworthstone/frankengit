@@ -90,9 +90,11 @@ pub(super) fn history(
     let mut pending = BTreeSet::new();
     for &id in &request.deepen_not {
         work.tick()?;
-        let root = commit_root(objects, id, work)?
-            .ok_or_else(|| disclosure_refusal(RefusalCode::EvidenceInvalid))?;
-        work.insert(&mut pending, root)?;
+        // A tag that names a tree or a blob excludes nothing, as in Git
+        // (frankengit-shallow-exclude-tree-tag-ryqxr).
+        if let Some(root) = commit_root(objects, id, work)? {
+            work.insert(&mut pending, root)?;
+        }
     }
     while let Some(id) = pending.pop_first() {
         if !work.insert(&mut excluded, id)? {
@@ -353,13 +355,35 @@ mod tests {
         );
     }
     #[test]
-    fn empty_history_invalid_roots_and_mixed_controls_never_fall_back_to_full_pack() {
+    fn a_ref_that_names_no_commit_excludes_nothing() {
+        // Measured with stock Git 2.56.1: a clone that excludes a tree or blob
+        // tag gets the complete history, and another excluded ref still cuts.
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let mut graph = Graph::new(format);
+            let root = graph.commit(10, &[]);
+            let tip = graph.commit(20, &[root[0]]);
+            let tree_tag = graph.add(ObjectType::Tag, None, vec![(root[1], ObjectType::Tree)]);
+            let outer = graph.add(ObjectType::Tag, None, vec![(tree_tag, ObjectType::Tag)]);
+            let ignored = vec![root[1], root[2], tree_tag, outer];
+            let req = request(tip[0], None, ignored.clone());
+            assert_eq!(
+                selected(&graph, &req),
+                tip.into_iter().chain(root).collect()
+            );
+            assert_eq!(update(&graph, &req).shallow, vec![]);
+            let cut = ignored.into_iter().chain([root[0]]).collect();
+            let req = request(tip[0], None, cut);
+            assert_eq!(selected(&graph, &req), tip.into_iter().collect());
+            assert_eq!(update(&graph, &req).shallow, vec![tip[0]]);
+        }
+    }
+    #[test]
+    fn empty_history_and_mixed_controls_never_fall_back_to_full_pack() {
         let mut graph = Graph::new(GitHashAlgorithm::Sha256);
         let root = graph.commit(10, &[]);
         for mut req in [
             request(root[0], Some(11), vec![]),
             request(root[0], None, vec![root[0]]),
-            request(root[0], None, vec![root[2]]),
         ] {
             assert!(select(&graph.objects, &req, &PackLimits::default(), &mut || true).is_err());
             req.deepen = Some(2);
