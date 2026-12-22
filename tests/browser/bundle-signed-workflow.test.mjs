@@ -197,26 +197,47 @@ test('expired approval after decoding refuses before destination creation; publi
     assert.equal(result.state, 'complete'); assert.throws(() => signed.checkCurrent(), e => e.code === 'attestation_expired');
   } finally { Date.now = original; }
 }));
-async function killedRecovery(f, phase) {
+async function interruptRecovery(f, phase, disconnect = false) {
   const child = fork(new URL('./bundle-signed-recovery-child.mjs', import.meta.url), [f.input, f.envelope, f.publicKey, repository, sequence, f.destination, headHex, phase, 'fresh'],
     { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...process.env, PATH: '/nonexistent' } });
   let stderr = ''; child.stderr.on('data', chunk => { stderr += chunk; });
   const exit = once(child, 'exit');
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`child timeout: ${stderr}`)), 10000);
+  });
+  const earlyExit = exit.then(([code, signal]) => { throw new Error(`child exited early ${code}/${signal}: ${stderr}`); });
+  const next = async () => (await Promise.race([once(child, 'message'), earlyExit, timeout]))[0];
   try {
-    const ready = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`child timeout: ${stderr}`)), 10000);
-      child.once('message', value => { clearTimeout(timer); value.ready ? resolve(value) : reject(new Error(JSON.stringify(value))); });
-      child.once('exit', (code, signal) => { clearTimeout(timer); reject(new Error(`child exited early ${code}/${signal}: ${stderr}`)); });
-      child.once('error', error => { clearTimeout(timer); reject(error); });
-    });
+    const ready = await next();
+    assert.equal(ready.ready, true, JSON.stringify(ready));
+    if (phase === 'partial-pack') assert.match(ready.phase, /^writing:objects\/pack\/.+\.pack$/);
+    else assert.equal(ready.phase, phase);
+    // A queued ready notification can outlive the process. Require a round
+    // trip while recovery is still stopped at the requested boundary.
+    const reply = next();
+    child.send('probe');
+    assert.equal(await reply, 'parked');
+    if (disconnect) {
+      const closed = once(child, 'close');
+      child.disconnect();
+      assert.deepEqual(await Promise.race([closed, timeout]), [1, null]);
+      assert.equal(stderr, '');
+      return ready;
+    }
     assert(child.kill('SIGKILL')); const ended = await exit; assert.equal(ended[1], 'SIGKILL'); return ready;
   } finally {
+    clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit; }
   }
 }
+test('signed recovery stops before publication if its test parent disconnects', () => withSignedFixture(async f => {
+  await interruptRecovery(f, 'before_publication', true);
+  assert.equal(await absent(join(f.destination, 'HEAD')), true);
+}));
 for (const format of ['sha1', 'sha256']) for (const phase of ['partial-pack', 'before_publication', 'published']) {
   test(`${format}: signed CLI resumes real process death at ${phase}, rechecks trust, and preserves source identity`, () => withSignedFixture(async f => {
-    const reached = await killedRecovery(f, phase); const hadHead = !await absent(join(f.destination, 'HEAD'));
+    const reached = await interruptRecovery(f, phase); const hadHead = !await absent(join(f.destination, 'HEAD'));
     assert.equal(hadHead, phase === 'published');
     if (phase === 'partial-pack') assert(reached.written > 0 && reached.written < reached.total);
     const before = await treeSnapshot(f.destination);
