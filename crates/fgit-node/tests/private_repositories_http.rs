@@ -53,8 +53,8 @@ use fgit_identity::deploy_key::{DeployKeyRefusal, DeployKeyScope};
 use fgit_node::account_records::RepositoryAccessRefusal;
 use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
 use fgit_node::{
-    CreateAccountAgentCredentialRequest, CreateAccountTokenRequest, HttpMetricsConfig,
-    IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode,
+    CreateAccountAgentCredentialRequest, CreateAccountTokenRequest, HttpIngressPolicy,
+    HttpMetricsConfig, IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode,
     generate_account_session_token,
 };
 use fgit_ssh::AuthRefusal;
@@ -172,8 +172,15 @@ fn init_serving_node(
     metrics: Option<HttpMetricsConfig>,
     lfs_root: Option<PathBuf>,
 ) -> OneNode {
+    // These tests compare many refusals from one address, more than the default
+    // limit on refused credentials allows in a minute. That limit has its own
+    // tests in http_idle_connection_lockout.rs.
+    let ingress = HttpIngressPolicy::new()
+        .with_auth_failure_limit(10_000, Duration::from_secs(60))
+        .unwrap();
     let mut config = NodeConfig::new(root.to_path_buf(), TENANT, repo)
         .with_object_format(format)
+        .with_http_ingress_policy(ingress)
         .with_http_protection_admin();
     if let Some(m) = metrics {
         config = config.with_http_metrics(m);
