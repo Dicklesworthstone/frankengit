@@ -8,7 +8,11 @@ mod stream;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 
-use fgit_crypto::{GitObjectHasher, NativeObjectIdentity, Sha1, Sha256, git_object_id};
+use fgit_crypto::{
+    CollisionDefenseError, CollisionEvidence, ScreenedGitHashError, ScreenedGitObjectHasher,
+    screened_git_object_id,
+};
+use fgit_git_object::ObjectError;
 use fgit_pack::{
     PackError, ParsedDeltaBase, ResolutionBudget, StreamPackEntryEnd, StreamPackEntryStart,
     StreamPackEvent, apply_delta_to_charged_base_with_budget, delta_declared_sizes,
@@ -42,30 +46,40 @@ pub(super) struct Entry {
     pub(super) resolved: Option<Resolved>,
 }
 
-pub(super) enum NativeEntryHash {
-    Sha1(GitObjectHasher<Sha1>),
-    Sha256(GitObjectHasher<Sha256>),
+fn collision_to_bundle_error(error: CollisionDefenseError) -> BundleVerifyError {
+    let evidence = match error {
+        CollisionDefenseError::Suspected(evidence) => evidence,
+        CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+            block_index: 0,
+            disturbance_vector: None,
+            detail: "SHA-1 collision detector unavailable",
+        },
+    };
+    BundleVerifyError::Pack(PackError::ObjectParse(
+        ObjectError::CollisionAttackDetected(evidence),
+    ))
 }
+
+pub(super) struct NativeEntryHash(ScreenedGitObjectHasher);
 impl NativeEntryHash {
     pub(super) fn new(format: GitHashAlgorithm, kind: ObjectKind, length: usize) -> Self {
-        match format {
-            GitHashAlgorithm::Sha1 => Self::Sha1(GitObjectHasher::new(kind, length as u64)),
-            GitHashAlgorithm::Sha256 => Self::Sha256(GitObjectHasher::new(kind, length as u64)),
-        }
+        Self(ScreenedGitObjectHasher::new(format, kind, length as u64))
     }
     pub(super) fn update(&mut self, bytes: &[u8]) -> Result<(), BundleVerifyError> {
-        match self {
-            Self::Sha1(hash) => hash.update(bytes),
-            Self::Sha256(hash) => hash.update(bytes),
-        }
-        .map_err(|_| BundleVerifyError::Pack(PackError::NativeObjectIdMismatch))
+        self.0.update(bytes).map_err(|error| match error {
+            ScreenedGitHashError::Framing(_) => {
+                BundleVerifyError::Pack(PackError::NativeObjectIdMismatch)
+            }
+            ScreenedGitHashError::Collision(collision) => collision_to_bundle_error(collision),
+        })
     }
     pub(super) fn finish(self) -> Result<GitOid, BundleVerifyError> {
-        match self {
-            Self::Sha1(hash) => hash.finish().map(|id| id.erase()),
-            Self::Sha256(hash) => hash.finish().map(|id| id.erase()),
-        }
-        .map_err(|_| BundleVerifyError::Pack(PackError::NativeObjectIdMismatch))
+        self.0.finish().map_err(|error| match error {
+            ScreenedGitHashError::Framing(_) => {
+                BundleVerifyError::Pack(PackError::NativeObjectIdMismatch)
+            }
+            ScreenedGitHashError::Collision(collision) => collision_to_bundle_error(collision),
+        })
     }
 }
 
@@ -499,7 +513,8 @@ impl Inventory {
                         }));
                     }
                     let base_body = scratch.read(base.span, maximum, live)?;
-                    let actual = git_object_id(format, base.kind, &base_body);
+                    let actual = screened_git_object_id(format, base.kind, &base_body)
+                        .map_err(collision_to_bundle_error)?;
                     checkpoint(live)?;
                     if actual != base.id {
                         return Err(BundleVerifyError::ScratchChanged);
@@ -519,7 +534,8 @@ impl Inventory {
                     let result = result.map_err(BundleVerifyError::Pack)?;
                     drop(base_body);
                     self.charge_payload(result.len(), limits)?;
-                    let id = git_object_id(format, base.kind, &result);
+                    let id = screened_git_object_id(format, base.kind, &result)
+                        .map_err(collision_to_bundle_error)?;
                     checkpoint(live)?;
                     let span = scratch.append(&result, live)?;
                     Resolved {

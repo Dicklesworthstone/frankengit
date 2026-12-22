@@ -442,7 +442,22 @@ impl EstimateObjectReader {
         for dir_idx in 0..self.object_directories.len() {
             let dir = self.object_directories[dir_idx].clone();
             if let Some((kind, body)) = read_loose_full_structural(&dir, oid, control)? {
-                let actual = fgit_crypto::git_object_id(self.object_format, kind, &body);
+                let actual = fgit_crypto::screened_git_object_id(self.object_format, kind, &body)
+                    .map_err(|error| {
+                    let evidence = match error {
+                        fgit_crypto::CollisionDefenseError::Suspected(evidence) => evidence,
+                        fgit_crypto::CollisionDefenseError::DetectorUnavailable => {
+                            fgit_crypto::CollisionEvidence {
+                                block_index: 0,
+                                disturbance_vector: None,
+                                detail: "SHA-1 collision detector unavailable",
+                            }
+                        }
+                    };
+                    LooseGitImportRefusal::ObjectStructure(Box::new(
+                        fgit_git_object::ObjectError::CollisionAttackDetected(evidence),
+                    ))
+                })?;
                 if actual != oid {
                     return Err(LooseGitImportRefusal::ObjectIdentityMismatch {
                         expected: oid,
@@ -460,7 +475,25 @@ impl EstimateObjectReader {
                     self.packs[pack_idx].visited_offsets.insert(offset);
                     let (kind, body) =
                         self.resolve_pack_structural(pack_idx, offset, depth, control)?;
-                    let actual = fgit_crypto::git_object_id(self.object_format, kind, &body);
+                    let actual =
+                        fgit_crypto::screened_git_object_id(self.object_format, kind, &body)
+                            .map_err(|error| {
+                                let evidence = match error {
+                                    fgit_crypto::CollisionDefenseError::Suspected(evidence) => {
+                                        evidence
+                                    }
+                                    fgit_crypto::CollisionDefenseError::DetectorUnavailable => {
+                                        fgit_crypto::CollisionEvidence {
+                                            block_index: 0,
+                                            disturbance_vector: None,
+                                            detail: "SHA-1 collision detector unavailable",
+                                        }
+                                    }
+                                };
+                                LooseGitImportRefusal::ObjectStructure(Box::new(
+                                    fgit_git_object::ObjectError::CollisionAttackDetected(evidence),
+                                ))
+                            })?;
                     if actual != oid {
                         return Err(LooseGitImportRefusal::ObjectIdentityMismatch {
                             expected: oid,

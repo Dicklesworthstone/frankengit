@@ -220,10 +220,10 @@ pub use schemes::{
     XCHACHA20_POLY1305_CODE_POINT, is_allocatable, resolve_aead_scheme, resolve_signature_scheme,
 };
 pub use screened::{
-    ForensicGitObjectId, ScreenedGitHashError, ScreenedGitObjectHasher, Sha1IdentityProfile,
-    screened_git_object_id, screened_git_object_id_forensic, screened_git_object_id_with_detector,
-    screened_sha1_digest, screened_sha1_digest_default, screened_sha1_git_oid,
-    screened_sha1_git_oid_default, sha1_git_oid_with_profile,
+    ForensicGitObjectId, ScreenedGitHashError, ScreenedGitObjectHasher, ScreenedGitOid,
+    Sha1IdentityProfile, screened_git_object_id, screened_git_object_id_forensic,
+    screened_git_object_id_with_detector, screened_sha1_digest, screened_sha1_digest_default,
+    screened_sha1_git_oid, screened_sha1_git_oid_default, sha1_git_oid_with_profile,
 };
 pub use sha1dc::{
     DISTURBANCE_VECTORS, DV_MASKS, DisturbanceVectorSpec, ForensicSha1Result, Sha1DcDetector,

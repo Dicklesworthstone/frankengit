@@ -568,7 +568,7 @@ impl VerifiedObjectLookup for NodeVerifiedObjectLookup<'_, '_> {
         };
         let verified = self
             .node
-            .verified_git_object(object_type, body)
+            .verified_stored_git_object(object_type, body)
             .map_err(|_| AtpRefusal::ExistingObjectMismatch { identity })?;
         if verified.identity() != identity {
             return Err(AtpRefusal::ExistingObjectMismatch { identity });
@@ -2700,7 +2700,7 @@ impl OneNode {
                                 ObjectType::Blob,
                                 ObjectType::Tag,
                             ] {
-                                let oid = fgit_crypto::git_object_id(
+                                let oid = fgit_crypto::screened_git_object_id(
                                     self.object_format,
                                     match kind {
                                         ObjectType::Commit => fgit_crypto::GitObjectKind::Commit,
@@ -2709,7 +2709,12 @@ impl OneNode {
                                         ObjectType::Tag => fgit_crypto::GitObjectKind::Tag,
                                     },
                                     &raw,
-                                );
+                                )
+                                .map_err(|_| {
+                                    AtpTransferRefusal::InvalidQuery(
+                                        "SHA-1 collision detected in ATP repair payload",
+                                    )
+                                })?;
                                 repair_payloads_by_oid.insert(oid, (kind, raw.clone()));
                             }
                         }

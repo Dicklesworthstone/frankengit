@@ -488,6 +488,7 @@ pub struct IdentifiedGitObject {
     identity: AnyGitOid,
     kind: GitObjectKind,
     body: Vec<u8>,
+    screened: bool,
 }
 
 impl IdentifiedGitObject {
@@ -499,6 +500,7 @@ impl IdentifiedGitObject {
             identity,
             kind,
             body,
+            screened: false,
         }
     }
 
@@ -515,6 +517,7 @@ impl IdentifiedGitObject {
             identity,
             kind,
             body,
+            screened: true,
         })
     }
 
@@ -532,7 +535,26 @@ impl IdentifiedGitObject {
             identity,
             kind,
             body,
+            screened: true,
         })
+    }
+
+    /// Whether this object's identity passed SHA-1 collision screening (or
+    /// used SHA-256, which bypasses SHA-1 screening).
+    #[must_use]
+    pub const fn is_screened(&self) -> bool {
+        self.screened
+    }
+
+    /// Returns the typed [`crate::ScreenedGitOid`] proof if this object was
+    /// identified through a collision-screened constructor.
+    #[must_use]
+    pub const fn screened_identity(&self) -> Option<crate::ScreenedGitOid> {
+        if self.screened {
+            Some(crate::ScreenedGitOid::from_screened_internal(self.identity))
+        } else {
+            None
+        }
     }
 
     /// The native identity of [`Self::body`].

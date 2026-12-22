@@ -6319,6 +6319,9 @@ pub enum NodeRefusal {
     ObjectTooLarge { offered: u64, maximum: u64 },
     /// A platform-sized object length could not be represented canonically.
     ObjectLengthOverflow,
+    /// Incoming SHA-1 object bytes triggered clean-room collision detection
+    /// (`sha1dc`) and were refused fail-closed before object admission.
+    Sha1CollisionDetected(Box<fgit_crypto::CollisionEvidence>),
     /// Resource custody could not issue the bounded placement grant.
     Resource(Box<ResourceError>),
     /// A storage effect failed to settle its obligation region.
@@ -6396,6 +6399,11 @@ impl Display for NodeRefusal {
             Self::ObjectLengthOverflow => {
                 formatter.write_str("object length exceeds canonical range")
             }
+            Self::Sha1CollisionDetected(evidence) => write!(
+                formatter,
+                "SHA-1 collision attack detected at block {}: {}",
+                evidence.block_index, evidence.detail
+            ),
             Self::Resource(error) => Display::fmt(error, formatter),
             Self::ResourceContainment => {
                 formatter.write_str("object placement region did not reach quiescence")
@@ -6449,6 +6457,7 @@ impl Error for NodeRefusal {
             | Self::StoragePathEncoding
             | Self::ObjectTooLarge { .. }
             | Self::ObjectLengthOverflow
+            | Self::Sha1CollisionDetected(_)
             | Self::ResourceContainment
             | Self::PublicationBasisUnbound
             | Self::RuntimeContainment => None,
@@ -16309,8 +16318,9 @@ impl OneNode {
     }
 
     /// The verified fabric envelope [`Self::put_git_object`] places, built
-    /// without placing it: the size bound, native identity and payload
-    /// commitment of one Git object in this node's format and namespace.
+    /// without placing it: the size bound, SHA-1 collision-screened native
+    /// identity, and payload commitment of one Git object in this node's
+    /// format and namespace.
     pub(crate) fn verified_git_object(
         &self,
         object_type: ObjectType,
@@ -16319,9 +16329,42 @@ impl OneNode {
         self.verified_git_object_within(object_type, body, self.max_object_bytes)
     }
 
+    /// Reconstructs a [`VerifiedObject`] envelope for bytes ALREADY admitted
+    /// and read back from this node's canonical object fabric without paying
+    /// for SHA-1 collision screening a second time.
+    ///
+    /// Callers MUST NOT pass untrusted incoming bytes to this method; use
+    /// [`Self::verified_git_object`] or [`Self::verified_git_object_within`]
+    /// for every external admission path.
+    pub(crate) fn verified_stored_git_object(
+        &self,
+        object_type: ObjectType,
+        body: Vec<u8>,
+    ) -> Result<VerifiedObject, NodeRefusal> {
+        let offered = u64::try_from(body.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
+        if offered > self.max_object_bytes {
+            return Err(NodeRefusal::ObjectTooLarge {
+                offered,
+                maximum: self.max_object_bytes,
+            });
+        }
+        let crypto_kind = crypto_object_kind(object_type);
+        let identity = fgit_crypto::ScreenedGitOid::from_admitted_store(git_object_id(
+            self.object_format,
+            crypto_kind,
+            &body,
+        ));
+        self.build_verified_git_object(object_type, identity, body)
+    }
+
     /// [`Self::verified_git_object`] under an explicit size bound: a receive
     /// validator places blobs up to the operator's receive blob ceiling
     /// (frankengit-8llu). The fabric's own stored-object bound still applies.
+    ///
+    /// Every incoming SHA-1 object is screened through clean-room `sha1dc`
+    /// collision detection and fails closed with
+    /// [`NodeRefusal::Sha1CollisionDetected`] on suspected attacks; SHA-256
+    /// objects bypass SHA-1 screening.
     pub(crate) fn verified_git_object_within(
         &self,
         object_type: ObjectType,
@@ -16332,15 +16375,39 @@ impl OneNode {
         if offered > maximum {
             return Err(NodeRefusal::ObjectTooLarge { offered, maximum });
         }
+        let crypto_kind = crypto_object_kind(object_type);
+        let identity = fgit_crypto::ScreenedGitOid::screen(self.object_format, crypto_kind, &body)
+            .map_err(|error| {
+                let evidence = match error {
+                    fgit_crypto::CollisionDefenseError::Suspected(evidence) => evidence,
+                    fgit_crypto::CollisionDefenseError::DetectorUnavailable => {
+                        fgit_crypto::CollisionEvidence {
+                            block_index: 0,
+                            disturbance_vector: None,
+                            detail: "SHA-1 collision detector unavailable",
+                        }
+                    }
+                };
+                NodeRefusal::Sha1CollisionDetected(Box::new(evidence))
+            })?;
+        self.build_verified_git_object(object_type, identity, body)
+    }
+
+    fn build_verified_git_object(
+        &self,
+        object_type: ObjectType,
+        identity: fgit_crypto::ScreenedGitOid,
+        body: Vec<u8>,
+    ) -> Result<VerifiedObject, NodeRefusal> {
+        let offered = u64::try_from(body.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
         let object_kind = fabric_object_kind(object_type);
         let crypto_kind = crypto_object_kind(object_type);
-        let identity = git_object_id(self.object_format, crypto_kind, &body);
         let commitment = git_payload_commitment(crypto_kind, &body, CANONICAL_CODEC_VERSION);
         let mut commitment_bytes = [0_u8; 32];
         commitment_bytes.copy_from_slice(commitment.digest().as_bytes());
         let envelope = ObjectEnvelope::new(
             self.namespace.clone(),
-            identity,
+            identity.into_oid(),
             object_kind,
             offered,
             commitment_bytes,

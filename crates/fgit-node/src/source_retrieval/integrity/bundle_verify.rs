@@ -27,7 +27,12 @@ pub use recovery::{BundleRecoveryError, GitBundleRecovery, prepare_git_bundle_re
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use fgit_crypto::{git_object_id, sha256_digest};
+#[cfg(test)]
+use fgit_crypto::git_object_id;
+use fgit_crypto::{
+    CollisionDefenseError, CollisionEvidence, screened_git_object_id, sha256_digest,
+};
+use fgit_git_object::ObjectError;
 use fgit_pack::full_bundle::{FullBundleError, FullBundleInput, FullBundleLimits};
 use fgit_pack::{
     CachedResolver, DeltaObject, NativeChecksumVerifier, PackError, PackLimits, PackObject,
@@ -246,7 +251,19 @@ fn resolve(
         }
         for (index, kind, body) in newly_resolved {
             checkpoint(live)?;
-            let id = git_object_id(format, kind, &body);
+            let id = screened_git_object_id(format, kind, &body).map_err(|error| {
+                let evidence = match error {
+                    CollisionDefenseError::Suspected(evidence) => evidence,
+                    CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+                        block_index: 0,
+                        disturbance_vector: None,
+                        detail: "SHA-1 collision detector unavailable",
+                    },
+                };
+                BundleVerifyError::Pack(PackError::ObjectParse(
+                    ObjectError::CollisionAttackDetected(evidence),
+                ))
+            })?;
             checkpoint(live)?;
             if verified
                 .insert(id, (kind, body, offset(&objects[index])))

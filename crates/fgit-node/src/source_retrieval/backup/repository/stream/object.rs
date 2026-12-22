@@ -2,8 +2,8 @@
 use std::io::{self, Read};
 
 use fgit_crypto::{
-    DigestHasher, GitObjectHasher, GitObjectKind, IdentityDomain, NativeObjectIdentity, Sha1,
-    Sha256, Sha256Hasher,
+    DigestHasher, GitObjectHasher, GitObjectKind, IdentityDomain, NativeObjectIdentity,
+    ScreenedGitObjectHasher, Sha1, Sha256, Sha256Hasher,
 };
 use fgit_types::{GitHashAlgorithm, GitOid};
 
@@ -20,8 +20,9 @@ pub struct RecordHeader {
 }
 
 enum NativeHash {
-    Sha1(GitObjectHasher<Sha1>),
-    Sha256(GitObjectHasher<Sha256>),
+    UnscreenedSha1(GitObjectHasher<Sha1>),
+    UnscreenedSha256(GitObjectHasher<Sha256>),
+    Screened(ScreenedGitObjectHasher),
 }
 
 pub(super) struct ObjectVerifier {
@@ -31,15 +32,34 @@ pub(super) struct ObjectVerifier {
     consumed: u64,
 }
 impl ObjectVerifier {
+    /// Unscreened verifier for backup EXPORT of already-admitted local store
+    /// objects so stored reads do not pay for SHA-1 collision screening again.
     pub(super) fn new(header: RecordHeader) -> Result<Self, String> {
         let native = match header.oid.algorithm() {
             GitHashAlgorithm::Sha1 => {
-                NativeHash::Sha1(GitObjectHasher::new(header.kind, header.length))
+                NativeHash::UnscreenedSha1(GitObjectHasher::new(header.kind, header.length))
             }
             GitHashAlgorithm::Sha256 => {
-                NativeHash::Sha256(GitObjectHasher::new(header.kind, header.length))
+                NativeHash::UnscreenedSha256(GitObjectHasher::new(header.kind, header.length))
             }
         };
+        Self::with_native(header, native)
+    }
+
+    /// Collision-screened streaming verifier for backup RESTORE of untrusted
+    /// incoming archive streams (bounded O(1) memory).
+    pub(super) fn new_screened(header: RecordHeader) -> Result<Self, String> {
+        Self::with_native(
+            header,
+            NativeHash::Screened(ScreenedGitObjectHasher::new(
+                header.oid.algorithm(),
+                header.kind,
+                header.length,
+            )),
+        )
+    }
+
+    fn with_native(header: RecordHeader, native: NativeHash) -> Result<Self, String> {
         let git_header = format!("{} {}\0", header.kind.label(), header.length);
         let framed = header
             .length
@@ -70,10 +90,16 @@ impl ObjectVerifier {
             .as_mut()
             .ok_or("repository backup record already verified")?
         {
-            NativeHash::Sha1(hash) => hash.update(bytes),
-            NativeHash::Sha256(hash) => hash.update(bytes),
-        }
-        .map_err(|error| format!("repository backup native hash failed: {error}"))?;
+            NativeHash::UnscreenedSha1(hash) => hash
+                .update(bytes)
+                .map_err(|error| format!("repository backup native hash failed: {error}")),
+            NativeHash::UnscreenedSha256(hash) => hash
+                .update(bytes)
+                .map_err(|error| format!("repository backup native hash failed: {error}")),
+            NativeHash::Screened(hash) => hash
+                .update(bytes)
+                .map_err(|error| format!("repository backup screened hash failed: {error}")),
+        }?;
         self.strong
             .as_mut()
             .ok_or("repository backup record already verified")?
@@ -90,10 +116,18 @@ impl ObjectVerifier {
             .take()
             .ok_or("repository backup record already verified")?
         {
-            NativeHash::Sha1(hash) => hash.finish().map(|oid| oid.erase()),
-            NativeHash::Sha256(hash) => hash.finish().map(|oid| oid.erase()),
-        }
-        .map_err(|error| format!("repository backup native hash failed: {error}"))?;
+            NativeHash::UnscreenedSha1(hash) => hash
+                .finish()
+                .map(|oid| oid.erase())
+                .map_err(|error| format!("repository backup native hash failed: {error}")),
+            NativeHash::UnscreenedSha256(hash) => hash
+                .finish()
+                .map(|oid| oid.erase())
+                .map_err(|error| format!("repository backup native hash failed: {error}")),
+            NativeHash::Screened(hash) => hash
+                .finish()
+                .map_err(|error| format!("repository backup screened hash failed: {error}")),
+        }?;
         if actual != self.header.oid {
             return Err(format!(
                 "repository backup native object identity mismatch: {}",
@@ -130,7 +164,7 @@ impl<'a, R: Read, L: FnMut() -> Result<(), String>> RecordReader<'a, R, L> {
         Ok(Self {
             input,
             live,
-            verifier: ObjectVerifier::new(header)?,
+            verifier: ObjectVerifier::new_screened(header)?,
             verified: false,
             failed: None,
         })

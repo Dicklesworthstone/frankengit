@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use fgit_crypto::IdentifiedGitObject;
-use fgit_git_object::{LooseObject, ObjectType};
+use fgit_crypto::{CollisionDefenseError, CollisionEvidence, IdentifiedGitObject};
+use fgit_git_object::{LooseObject, ObjectError, ObjectType};
 use fgit_types::{GitOid, RefusalCode};
 
 use super::control::{IO_CHUNK_BYTES, ImportControl, interrupted};
@@ -169,7 +169,21 @@ impl Spool {
             })?;
         }
         control.checkpoint()?;
-        let identified = IdentifiedGitObject::identify(identity.algorithm(), entry.kind, body);
+        let identified =
+            IdentifiedGitObject::identify_screened(identity.algorithm(), entry.kind, body)
+                .map_err(|error| {
+                    let evidence = match error {
+                        CollisionDefenseError::Suspected(evidence) => evidence,
+                        CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+                            block_index: 0,
+                            disturbance_vector: None,
+                            detail: "SHA-1 collision detector unavailable",
+                        },
+                    };
+                    LooseGitImportRefusal::ObjectStructure(Box::new(
+                        ObjectError::CollisionAttackDetected(evidence),
+                    ))
+                })?;
         control.checkpoint()?;
         if identified.identity() != identity {
             return Err(LooseGitImportRefusal::ObjectIdentityMismatch {

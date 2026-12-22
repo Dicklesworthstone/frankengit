@@ -22,6 +22,80 @@ use crate::hashing::{DigestHasher, Sha1Hasher, Sha256Hasher};
 use crate::native::{GitHashError, GitObjectKind, NativeObjectIdentity, object_header};
 use crate::sha1dc::{Sha1DcHasher, sha1dc_digest};
 
+/// A native Git object identity whose bytes either passed SHA-1 collision
+/// screening (or used SHA-256, which bypasses SHA-1 screening) or were lifted
+/// from already-admitted canonical storage.
+///
+/// The inner [`AnyGitOid`] is private so staging and object-admission APIs
+/// that accept [`ScreenedGitOid`] cannot be called with an unscreened identity
+/// computed by a raw hasher.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ScreenedGitOid(AnyGitOid);
+
+impl ScreenedGitOid {
+    /// Compute and screen a native Git object identity for `content`.
+    ///
+    /// SHA-1 objects are screened through the default clean-room `sha1dc`
+    /// detector and fail closed on suspected collision attacks. SHA-256
+    /// objects bypass SHA-1 collision detection.
+    pub fn screen(
+        format: GitObjectFormat,
+        kind: GitObjectKind,
+        content: &[u8],
+    ) -> Result<Self, CollisionDefenseError> {
+        screened_git_object_id(format, kind, content).map(Self)
+    }
+
+    /// Compute and screen a native Git object identity with an explicit SHA-1
+    /// collision detector. SHA-256 bypasses the detector.
+    pub fn screen_with_detector(
+        format: GitObjectFormat,
+        kind: GitObjectKind,
+        content: &[u8],
+        detector: &mut dyn Sha1CollisionDetector,
+    ) -> Result<Self, CollisionDefenseError> {
+        screened_git_object_id_with_detector(format, kind, content, detector).map(Self)
+    }
+
+    /// Lift an identity that was already admitted into canonical storage.
+    ///
+    /// Callers MUST use this ONLY for bytes read back from canonical local
+    /// storage so stored-object reads do not pay for SHA-1 collision screening
+    /// a second time. Never call this on untrusted incoming bytes.
+    #[must_use]
+    pub const fn from_admitted_store(identity: AnyGitOid) -> Self {
+        Self(identity)
+    }
+
+    pub(crate) const fn from_screened_internal(identity: AnyGitOid) -> Self {
+        Self(identity)
+    }
+
+    /// Underlying native object identity.
+    #[must_use]
+    pub const fn as_oid(self) -> AnyGitOid {
+        self.0
+    }
+
+    /// Consume the proof wrapper and return the underlying [`AnyGitOid`].
+    #[must_use]
+    pub const fn into_oid(self) -> AnyGitOid {
+        self.0
+    }
+
+    /// Object hash domain of the screened identity.
+    #[must_use]
+    pub const fn algorithm(self) -> GitObjectFormat {
+        self.0.algorithm()
+    }
+}
+
+impl fmt::Display for ScreenedGitOid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
 /// Which SHA-1 identity path a caller is asking for.
 ///
 /// [`Self::Unscreened`] exists so that "no detector is installed" is a value a
@@ -267,6 +341,12 @@ impl ScreenedGitObjectHasher {
         }
         self.received = total;
         Ok(())
+    }
+
+    /// Finish the framed object, refusing length shortfalls and SHA-1
+    /// collision attacks fail-closed, and return a typed [`ScreenedGitOid`].
+    pub fn finish_screened(self) -> Result<ScreenedGitOid, ScreenedGitHashError> {
+        self.finish().map(ScreenedGitOid)
     }
 
     /// Finish the framed object, refusing length shortfalls and SHA-1

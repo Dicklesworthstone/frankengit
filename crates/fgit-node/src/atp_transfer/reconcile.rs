@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use fgit_crypto::{DigestHasher, GitObjectKind, Sha256Hasher, git_object_id, sha256_digest};
+use fgit_crypto::{
+    DigestHasher, GitObjectKind, Sha256Hasher, screened_git_object_id, sha256_digest,
+};
 use fgit_deflate::{DeflateLimits, DeflateProfile, InflateLimits, deflate_zlib, inflate_zlib};
 use fgit_git_object::ObjectType;
 use fgit_pack::{
@@ -727,8 +729,10 @@ pub fn decode_compact_delta_segment(
             ));
         }
 
-        // Mandatory native SHA-1/SHA-256 GitOid computation on every reconstructed object.
-        let computed = git_object_id(format, git_object_kind(obj_type), &body);
+        // Mandatory collision-screened SHA-1 / SHA-256 GitOid computation on
+        // every reconstructed object.
+        let computed = screened_git_object_id(format, git_object_kind(obj_type), &body)
+            .map_err(|_| AtpWireError::CorruptPayloadEncoding)?;
         if !seen_oids.insert(computed) {
             return Err(AtpWireError::InvalidObjectOrder);
         }

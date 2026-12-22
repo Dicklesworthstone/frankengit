@@ -165,7 +165,22 @@ pub(super) fn validate_typed_with_custody<T>(
         let loaded = load(identity);
         let (observed, object) = match control.after(loaded, |error| error)? {
             SourceObject::Unverified(object) => (
-                fgit_crypto::git_object_id(format, object.object_type, &object.body),
+                fgit_crypto::screened_git_object_id(format, object.object_type, &object.body)
+                    .map_err(|error| {
+                        let evidence = match error {
+                            fgit_crypto::CollisionDefenseError::Suspected(evidence) => evidence,
+                            fgit_crypto::CollisionDefenseError::DetectorUnavailable => {
+                                fgit_crypto::CollisionEvidence {
+                                    block_index: 0,
+                                    disturbance_vector: None,
+                                    detail: "SHA-1 collision detector unavailable",
+                                }
+                            }
+                        };
+                        LooseGitImportRefusal::ObjectStructure(Box::new(
+                            fgit_git_object::ObjectError::CollisionAttackDetected(evidence),
+                        ))
+                    })?,
                 object,
             ),
             SourceObject::Identified(identified) => (

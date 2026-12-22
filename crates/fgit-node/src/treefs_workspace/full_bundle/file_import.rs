@@ -16,9 +16,13 @@ use fgit_authority::{
     ExpectedOld, OutcomeLookup, ProposedNew, RECEIVE_ADMISSION_SCHEMA, RefCommand, SealAttempt,
     SemanticRequest,
 };
-use fgit_crypto::{DigestHasher, IdentityDomain, Sha256Hasher};
-use fgit_git_object::ObjectType;
+use fgit_crypto::{
+    CollisionDefenseError, CollisionEvidence, DigestHasher, IdentityDomain, ScreenedGitHashError,
+    ScreenedGitObjectHasher, ScreenedGitOid, Sha256Hasher,
+};
+use fgit_git_object::{ObjectError, ObjectType};
 use fgit_object_fabric::fabric::VerifiedObject;
+use fgit_pack::PackError;
 use fgit_pack::full_bundle::fetch::BundleRefMapping;
 use fgit_pack::full_bundle::{FullBundleHeader, StreamBundleHeaderError};
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
@@ -677,13 +681,14 @@ fn stage_selected<P: BundleImportObjectPlan>(
             .object(id)
             .ok_or(BundleVerifyError::ResolutionIncomplete)?;
         if object.kind == ObjectType::Blob {
-            let commitment = blob_commitment(plan, id, object.length, live)?;
+            let (screened_id, commitment) =
+                screened_blob_commitment(plan, id, object.length, live)?;
             let gate = RefCell::new(&mut *live);
             let mut reader_live = || (gate.borrow_mut())();
             let mut stage_live = || (gate.borrow_mut())();
             let mut reader = plan.open_blob(id, &mut reader_live)?;
             let staged = node.stage_synced_git_blob(
-                id,
+                screened_id,
                 object.length as u64,
                 commitment,
                 maximum_blob_bytes as u64,
@@ -723,12 +728,12 @@ fn stage_selected<P: BundleImportObjectPlan>(
     checkpoint(live)
 }
 
-fn blob_commitment<P: BundleImportObjectPlan>(
+fn screened_blob_commitment<P: BundleImportObjectPlan>(
     plan: &mut P,
     id: GitOid,
     length: usize,
     live: &mut impl FnMut() -> bool,
-) -> Result<[u8; 32], StreamBundleImportRefusal> {
+) -> Result<(ScreenedGitOid, [u8; 32]), StreamBundleImportRefusal> {
     checkpoint(live)?;
     let header = format!("blob {length}\0");
     let bytes = (length as u64).checked_add(header.len() as u64).ok_or(
@@ -741,6 +746,8 @@ fn blob_commitment<P: BundleImportObjectPlan>(
         bytes,
     ));
     strong.update(header.as_bytes());
+    let mut screened =
+        ScreenedGitObjectHasher::new(id.algorithm(), ObjectType::Blob, length as u64);
     let mut reader = plan.open_blob(id, live)?;
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(64 * 1024).map_err(|_| {
@@ -750,6 +757,25 @@ fn blob_commitment<P: BundleImportObjectPlan>(
         )
     })?;
     buffer.resize(64 * 1024, 0);
+    let map_screen_err = |error: ScreenedGitHashError| -> StreamBundleImportRefusal {
+        match error {
+            ScreenedGitHashError::Framing(_) => BundleVerifyError::SourceChanged.into(),
+            ScreenedGitHashError::Collision(collision) => {
+                let evidence = match collision {
+                    CollisionDefenseError::Suspected(evidence) => evidence,
+                    CollisionDefenseError::DetectorUnavailable => CollisionEvidence {
+                        block_index: 0,
+                        disturbance_vector: None,
+                        detail: "SHA-1 collision detector unavailable",
+                    },
+                };
+                BundleVerifyError::Pack(PackError::ObjectParse(
+                    ObjectError::CollisionAttackDetected(evidence),
+                ))
+                .into()
+            }
+        }
+    };
     loop {
         let count = match reader.read(&mut buffer) {
             Ok(count) => count,
@@ -759,9 +785,14 @@ fn blob_commitment<P: BundleImportObjectPlan>(
         if count == 0 {
             break;
         }
+        screened.update(&buffer[..count]).map_err(map_screen_err)?;
         strong.update(&buffer[..count]);
     }
     drop(reader);
     checkpoint(live)?;
-    Ok(strong.finish())
+    let screened_id = screened.finish_screened().map_err(map_screen_err)?;
+    if screened_id.as_oid() != id {
+        return Err(BundleVerifyError::SourceChanged.into());
+    }
+    Ok((screened_id, strong.finish()))
 }

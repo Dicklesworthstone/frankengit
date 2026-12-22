@@ -315,8 +315,11 @@ pub(super) fn require_updates<'m, E>(
             }
             let object = load(identity).map_err(AncestryFailure::Source)?;
             checkpoint(live)?;
-            if fgit_crypto::git_object_id(identity.algorithm(), object.object_type, &object.body)
-                != identity
+            if fgit_crypto::screened_git_object_id(
+                identity.algorithm(),
+                object.object_type,
+                &object.body,
+            ) != Ok(identity)
             {
                 return Err(Refusal::ObjectIdentity.into());
             }

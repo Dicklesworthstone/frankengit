@@ -511,16 +511,19 @@ where
 
 impl OneNode {
     /// Retain a streamed blob and its reservation in synced private custody.
-    /// The ordinary admission projection owns the later publication decision.
+    /// Requires a [`fgit_crypto::ScreenedGitOid`] so no streamed blob import
+    /// path can bypass SHA-1 collision screening. The ordinary admission
+    /// projection owns the later publication decision.
     pub(crate) fn stage_synced_git_blob(
         &self,
-        identity: GitOid,
+        identity: fgit_crypto::ScreenedGitOid,
         length: u64,
         commitment: [u8; 32],
         maximum_payload_bytes: u64,
         reader: &mut dyn std::io::Read,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(ObligationLedger, SyncedBlob), NodeRefusal> {
+        let identity = identity.into_oid();
         if identity.algorithm() != self.object_format {
             return Err(NodeRefusal::ObjectFormatMismatch {
                 stored: self.object_format,
