@@ -31,9 +31,9 @@ All commit metadata is explicit: `author`, `committer`, `timestamp` (an exact
 positive decimal string) and `message_hex`. These strings never authenticate a
 principal. An optional `expected_head` pins the returned native snapshot.
 
-`merge_profile` defaults to `path-merge-v1`. Explicit alternatives are
+`merge_profile` defaults to `builtin-attributes-v1`. Explicit alternatives are
 `exact-renames-v1` for unique exact-content regular-file moves,
-`builtin-attributes-v1` for the closed built-in attribute drivers,
+`path-merge-v1` for the legacy path comparison,
 `recursive-path-merge-v1` for clean recursive comparison trees, and
 [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md) for bounded compact Myers
 line alignment during exact-path merges. The selected profile is echoed in
@@ -43,8 +43,8 @@ preparation metadata. None executes external merge drivers or hooks.
 first records the ordered target/source parents; squash records exactly the
 target parent and keeps the merged tree. Empty, unknown or duplicate methods
 are rejected. Neither choice falls back to a fast-forward. Explicit conflict
-resolution accepts the same selector while retaining the PathMergeV1 conflict
-oracle. Carry the selected method into
+resolution accepts either method with `builtin-attributes-v1` or the legacy
+`path-merge-v1`. Carry the selected method into
 [`resolve_pull_merge`](MCP_PULL_RESOLUTION.md); its exact choices do not select
 a different merge profile.
 

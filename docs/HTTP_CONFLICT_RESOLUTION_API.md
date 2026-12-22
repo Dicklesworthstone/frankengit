@@ -58,8 +58,9 @@ An optional `method` selects `merge-commit` (the default) or `squash`. Preserve
 the method selected during conflict preparation. Merge-commit records target
 then source as its two parents; squash records only the exact target parent.
 The conflict oracle, resulting tree and source/base checks remain the same.
-Empty, unknown or duplicate methods are rejected. Resolution uses `PathMergeV1`
-and rejects a `profile` override, including `exact-renames-v1`.
+Empty, unknown or duplicate methods are rejected. Repeat the original `profile` to reconstruct
+the same conflict set. The default is `builtin-attributes-v1`. The legacy
+`path-merge-v1` is also supported. Other algorithms are refused.
 
 It additionally requires `merge_base`, the exact lowercase native OID returned
 by conflict discovery. All hash domains must match the repository. The node
@@ -97,10 +98,10 @@ NUL, non-UTF-8 content and exact line endings are preserved without normalizatio
 
 Use `application/x-www-form-urlencoded` with the required fields and repeated
 `resolution` fields. For a squash, append the following to the eleven required
-preparation fields listed above; include `method` only once and omit `profile`:
+preparation fields listed above. This example pins the legacy comparison.
 
 ```text
-&method=squash&merge_base=<exact-base-oid>&resolution=66696c65ff2e747874:ours
+&profile=path-merge-v1&method=squash&merge_base=<exact-base-oid>&resolution=66696c65ff2e747874:ours
 ```
 
 The example path is the raw Git name `file\xff.txt`. It is not opened as a local
@@ -118,7 +119,7 @@ exactly once: missing, reused, duplicate or unused attachments fail closed.
 Example command additions for an explicit executable-file replacement:
 
 ```text
-&method=squash&merge_base=<exact-base-oid>&resolution=66696c65ff2e747874:file:100755:file_0
+&profile=path-merge-v1&method=squash&merge_base=<exact-base-oid>&resolution=66696c65ff2e747874:file:100755:file_0
 ```
 
 With the complete command saved as URL-encoded `resolve.form` and intentionally

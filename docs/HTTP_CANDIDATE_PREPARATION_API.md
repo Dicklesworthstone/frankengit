@@ -121,15 +121,15 @@ subject decoder. The metadata open/update routes keep their separate grammar.
 Two optional fields select independent construction semantics. `method` accepts
 `merge-commit` (the default) or `squash`. A merge commit records the ordered
 target/source parents; a squash commit records only the exact target parent and
-keeps the merged tree. `profile` defaults to `path-merge-v1`; explicit alternatives
-are `exact-renames-v1`, `builtin-attributes-v1`, `recursive-path-merge-v1`, and
+keeps the merged tree. `profile` defaults to `builtin-attributes-v1`. Explicit alternatives
+are `exact-renames-v1`, `path-merge-v1`, `recursive-path-merge-v1`, and
 [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile uses
 bounded compact Myers line alignment for exact-path merges. Each tree profile
 supports either method, and the response retains the selected profile. Unknown methods,
 empty values and duplicate selectors are refused. Neither method silently
 becomes a fast-forward. The separate `/resolve` endpoint accepts the same
-optional `method` and retains the existing `PathMergeV1` conflict oracle;
-resolution still rejects a `profile` override. See
+optional `method`. Repeat the original `profile` for resolution. Only
+`builtin-attributes-v1` and `path-merge-v1` support this operation. See
 [explicit conflict resolution](HTTP_CONFLICT_RESOLUTION_API.md).
 
 Obtain the PR version and coordinates from the PR read API. The existing
@@ -308,7 +308,7 @@ both parts, with cancellation checkpoints during scanning.
 
 This does not implement rename heuristics, external attribute drivers,
 cross-repository PRs, disk-spooled candidates, or indefinitely retained
-preparation sessions. Remote explicit PathMergeV1 conflict resolution uses the
+preparation sessions. Remote explicit conflict resolution uses the
 separate `/resolve` endpoint. Construction retains the selected bounded native
 tree profile and typed unsupported/error behavior.
 

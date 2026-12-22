@@ -2,7 +2,7 @@
 
 `frankengit_source_candidate` accepts `operation: "resolve_pull_merge"` in the
 explicitly sponsored local MCP profile. This connects the existing native
-PathMergeV1 conflict-resolution engine to complete candidate inspection and the
+exact path resolution engine to complete candidate inspection and the
 existing separately authorized review/merge tools (FG-096 / x2mv.4.24). It does
 not create a new Git engine, source workspace, publication path or approval.
 The separate `resolve_pull_rebase` operation reconstructs an exact PR's linear
@@ -66,14 +66,15 @@ latest-tip refresh or automatic choice for a missing resolution.
 
 ## Merge candidate preparation followed by mandatory inspection
 
-The adapter calls `OneNode::prepare_resolved_pull_request_bundle_with_style_in`
-with the selected style as its final argument. The native owner validates the
+The adapter calls `OneNode::prepare_resolved_pull_request_bundle_with_options_in`
+with the selected style and algorithm. The native owner validates the
 exact open PR, tips, policy epoch and unique common base,
-reproduces PathMergeV1 conflicts, and requires every and only those conflicts to
+reproduces the selected comparison, and requires every and only those conflicts to
 be resolved. Non-conflict edits, missing choices, ambiguous ancestry and unsupported
 native cases fail without a candidate. An already clean merge is not a conflict
-resolution; use `prepare_pull_merge` instead. `merge_profile` is rejected here:
-this operation does not silently reinterpret an exact-renames conflict report.
+resolution; use `prepare_pull_merge` instead. Repeat `merge_profile` from preparation.
+The default is `builtin-attributes-v1`. Only that profile and `path-merge-v1`
+can resolve a stopped merge.
 
 Returned per-path receipts are checked against the submitted choices, including
 the exact blob identity and mode for file bytes. The adapter then passes the

@@ -4,8 +4,8 @@ FG-029's `OneNode::prepare_merge_bundle_with_profile_in` and
 `OneNode::prepare_pull_request_bundle_with_profile_in` expose the existing
 `fgit_forge::preparation::MergeProfile::ExactRenamesV1` through the real
 embedded-node object reader, native validator and Git bundle writer. Existing
-`prepare_merge_bundle_in` and `prepare_pull_request_bundle_in` retain the
-PathMergeV1 default; there is no automatic retry with different semantics.
+`prepare_merge_bundle_in` and `prepare_pull_request_bundle_in` default to
+`BuiltinAttributesV1`. An exact-rename request is always explicit.
 
 For a unique content-identical regular-file move on one side and a content
 or mode edit on the other, the candidate carries the edit at the destination.
@@ -48,8 +48,8 @@ connected to these same node methods, not a second merge implementation.
 
 The existing body-bearing read endpoint
 `POST /<repository>/api/v1/pulls/<number>/prepare` accepts the optional form
-field `profile`. Omit it or send `profile=path-merge-v1` for the unchanged
-legacy behavior. Add `profile=exact-renames-v1` to the existing explicit
+field `profile`. Omission selects `builtin-attributes-v1`. Send
+`profile=path-merge-v1` for the unchanged legacy behavior. Add `profile=exact-renames-v1` to the existing explicit
 subject/metadata form to select exact-content rename alignment. The original
 object format, PR version, policy epoch, source/target refs and tips, author,
 committer, timestamp and message remain required. Unknown values, empty values,

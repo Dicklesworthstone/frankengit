@@ -89,8 +89,8 @@ ordered parents. Explicit `method: "squash"` records only the exact target tip
 as parent and returns `frankengit_queue_land_squash` as its publication tool.
 Fast-forward and unknown method selectors are refused. Both methods retain
 the same exact subject, independent grants and required review/check rules.
-`merge_profile` defaults to `path-merge-v1`;
-the explicit alternatives are `exact-renames-v1`, `builtin-attributes-v1`,
+`merge_profile` defaults to `builtin-attributes-v1`.
+The explicit alternatives are `exact-renames-v1`, `path-merge-v1`,
 `recursive-path-merge-v1`, and
 [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile uses
 bounded compact Myers line alignment while preserving the exact queue and PR

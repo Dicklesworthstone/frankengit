@@ -76,17 +76,17 @@ Preparation and resolution optionally accept
 regular files while replaying edits onto the target, including an executable
 mode change at the moved destination. The accumulated result of each replay is
 the next step's parent, so later source edits follow the same moved file. The
-default remains `path-merge-v1`; selecting that value explicitly has the same
-construction behavior. Ambiguous correspondences, divergent destinations,
+default is `builtin-attributes-v1`. Select `path-merge-v1` to retain the
+legacy comparison. Ambiguous correspondences, divergent destinations,
 rename/delete and unsupported type or attribute interactions remain typed
 refusals. This is exact identity matching, not similarity-based rename detection.
 The existing finite preparation limits apply to correspondence discovery and
 resolution together; CLI callers can tighten `--max-tree-entries` as well as the
 existing commit, edge and output limits.
 
-The envelope still uses `--profile path-v1`. An explicit merge algorithm appears
+The envelope still uses `--profile path-v1`. The effective merge algorithm appears
 as `merge_profile` on every preparation receipt, including conflict and empty
-stops. Omission retains the previous receipt shape. Retain and repeat the exact
+stops. Retain and repeat the exact
 selection when resolving a stopped preparation; changing it reconstructs a
 different merge and cannot adopt the earlier choices implicitly. Inspection,
 review and publication consume the actual candidate bytes and accept no such
@@ -208,8 +208,8 @@ Imported candidate receipts always undergo native reinspection, and an uncertain
 review or merge retains the original method, command, bundle and recovery key.
 
 For rebases, **File matching → Follow exact file renames** selects
-`exact-renames-v1`. The default **Match unchanged file paths** preserves the
-original request shape. The selected behavior travels with every retained
+`exact-renames-v1`. The default **Built-in attribute rules** selects
+`builtin-attributes-v1`. The selected behavior travels with every retained
 original-commit resolution, including multipart replacement files. The browser
 requires the preparation response to echo an explicit selection exactly before
 inspecting a candidate or opening a conflict editor. Changing file matching
@@ -226,7 +226,7 @@ The [preparation](HTTP_CANDIDATE_PREPARATION_API.md),
 [inspection](HTTP_CANDIDATE_INSPECTION_API.md), and
 [review/merge](HTTP_REVIEW_MERGE_API.md) guides specify exact fields and receipts.
 HTTP preparation and resolution accept optional `merge_profile` with the closed
-values `path-merge-v1` and `exact-renames-v1`, and echo an explicit selection in
+values `builtin-attributes-v1`, `path-merge-v1` and `exact-renames-v1`, and echo the effective selection in
 the preparation metadata. A conflicted original
 commit opens the explicit resolution editor: **Original parent** selects base,
 **Current rebased parent** selects ours, and **Original commit** selects theirs.

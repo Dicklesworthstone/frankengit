@@ -39,7 +39,7 @@ nor the current wall clock supplies hidden metadata.
 
 `--trusted-local` acknowledges the local operator's authority to read the
 repository and create the artifact. It is not a remote authentication service
-or a hostile-filesystem sandbox. An explicit `--profile` is mandatory. Select
+or a hostile-filesystem sandbox. Omitting `--profile` selects `builtin-attributes-v1`. Select
 `path-v1` for the legacy path merge, `exact-renames-v1` for unique content-identical
 moves, or [`builtin-attributes-v1`](NATIVE_BUILTIN_ATTRIBUTES_MERGE.md) for bounded
 path-specific attribute rules. Select

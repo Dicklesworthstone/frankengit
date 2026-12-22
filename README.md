@@ -126,6 +126,44 @@ Everything lives in the trial directory. To start again later, remove the `stop`
 | Disk use | High. Every version of a file is stored whole for now. |
 | Several servers, several customers, package registry | Not available. |
 
+### Why an unrelated LFS rule can leave a text merge alone
+
+Suppose one branch edits the first line of `f.txt` and another edits the
+last. The repository also has this line in `.gitattributes` on all three
+snapshots.
+
+```gitattributes
+*.psd filter=lfs diff=lfs merge=lfs -text
+```
+
+With the default `builtin-attributes-v1` profile, the line merger sees the
+original bytes of `f.txt`. The pattern matches Photoshop files. It has no
+effect on this edit. Change the rule to `f.txt binary` and the same edits
+need a human choice. Change it to `f.txt merge=union` and automatic
+preparation stops with the path, rule and line that selected an unsupported
+driver. FrankenGit never starts a program named in an attribute file.
+
+The planner first reuses identical objects and one-sided changes. For a
+two-sided content edit it checks the attribute files along the path in the
+base, target and source trees. A closer directory takes precedence. Within
+one file the last matching assignment for each attribute wins. If the three
+trees disagree about the rules, the planner reports that difference. It
+cannot quietly choose the rules from whichever branch happens to be checked
+out. The [matcher and its limits](docs/NATIVE_BUILTIN_ATTRIBUTES_MERGE.md)
+explain which patterns it accepts and how it bounds the work.
+
+**Keep the preparation receipt with the bundle.** A receipt names the
+algorithm and exact inputs. To resolve a stopped merge, retain the target,
+source, base, method and profile. The resolver reconstructs that comparison
+and requires a choice for every reported path. An edit to a clean path is
+rejected. Review and application then use the resulting candidate commit.
+When repeating a publication, reuse its original key and candidate.
+
+For a worked command see [native merge preparation](docs/NATIVE_MERGE_PREPARATION.md).
+The [upgrade guide](docs/SINGLE_NODE_UPGRADE.md#keeping-a-merge-reproducible-across-the-default-change)
+lists the legacy spellings for automation. Rename detection still needs an
+explicit profile. The attribute matcher makes no similarity guesses.
+
 ## Where to go next
 
 | You want to | Read |

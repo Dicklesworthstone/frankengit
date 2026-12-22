@@ -12,6 +12,29 @@ contract for the single-node, single-tenant FrankenGit release profile
 swap as a guaranteed in-place downgrade once the new binary has written to the
 store.
 
+### Keeping a merge reproducible across the default change
+
+New preparations use `builtin-attributes-v1` when the algorithm is omitted.
+Pin it explicitly in clients, compare it with the response and retain it with
+the candidate. For a preparation made before the switch, use the following
+selectors to reconstruct the legacy comparison.
+
+| Caller | Legacy comparison |
+| --- | --- |
+| `fg merge prepare`, `fg merge resolve`, `fg queue prepare` | `--profile path-v1` |
+| Pull and queue HTTP preparation, queue prefix, pull resolution | `profile=path-merge-v1` |
+| MCP pull and queue preparation or pull resolution | `merge_profile: "path-merge-v1"` |
+| Workflow merge watcher | `--merge-profile path` |
+| Cherry-pick, revert and rebase | Keep the operation's required `profile`. Select `--merge-profile path-merge-v1` on the CLI or `merge_profile=path-merge-v1` over HTTP and MCP. |
+
+Preparation is a read with no publication key. Repeating an old unpinned read
+can select different rules. Reuse the original bundle for an existing review
+or publication and retain the exact candidate, subject and idempotency key
+for a retry. A lost reply leaves the outcome uncertain. Recover the original
+request before starting another publication. Queue-prefix preparation IDs
+and watcher configurations bind their profile, even when the resulting Git
+tree is identical. Preserve that setting when resuming an existing run.
+
 ### Which operations allow an in-place downgrade vs. require a backup restore
 
 Each repository tracks post-baseline on-disk file formats in an authenticated

@@ -56,8 +56,8 @@ them explicitly before inspection and publication.
 
 ## Resolve conflicts while retaining squash
 
-The native resolver supports squash using the same exact PathMergeV1 conflict
-set as a two-parent merge. Submit one choice for every conflict and preserve
+The native resolver supports squash using the same exact conflict set as a
+two-parent merge with the selected profile. Submit one choice for every conflict and preserve
 the selected input tips and unique base:
 
 ```bash
@@ -188,11 +188,11 @@ the actual commit parents, and reviews bind the actual commit identity.
 Reviewed publication independently validates and seals the selected method,
 then returns it in the terminal receipt.
 
-For a conflicted PathMergeV1 preparation, submit all exact path choices to
+For a stopped built-in or legacy path preparation, submit all exact path choices to
 `POST .../pulls/{number}/resolve` with `method=squash`, the same PR subject,
 merge base and metadata. The response reports `state: "resolved"` and
-`method: "squash"`. The resolver accepts the method but retains its existing
-PathMergeV1 tree profile; a profile override is rejected.
+`method: "squash"`. Supply the original `profile`, either `builtin-attributes-v1`
+(the default) or `path-merge-v1`.
 
 With MCP, call `frankengit_source_candidate` with
 `operation: "prepare_pull_merge"` and `method: "squash"`. A clean result includes:
@@ -268,7 +268,7 @@ idempotency key recovers that original transaction; it does not change its
 meaning or establish that an earlier uncertain attempt did not commit.
 
 Automatic squash uses the existing bounded merge rules and conflict behavior.
-Explicit conflict resolution supports both styles under PathMergeV1, including
+Explicit conflict resolution supports both styles under both path profiles, including
 manual binary content and whole-side choices. Its original entry points retain
 their default two-parent contract through wrappers.
 A squash candidate never claims Git `ort` equivalence or execution of project

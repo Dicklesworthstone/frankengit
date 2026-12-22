@@ -1,6 +1,6 @@
 # Native merges with built-in attributes
 
-The explicit `builtin-attributes-v1` preparation profile permits ordinary text
+The default `builtin-attributes-v1` preparation profile permits ordinary text
 merges in repositories containing `.gitattributes`. It evaluates supported rules
 for the particular path being merged. For example, an unchanged declaration
 
@@ -12,7 +12,7 @@ does not prevent a clean two-sided merge of `src/main.rs`. A two-sided content
 merge of a matching `.bin` file still reports `AttributesRequireDriver`: the
 native planner never executes the LFS merge driver or another external program.
 
-This is an additional bounded native profile. `path-v1` / `path-merge-v1` retain
+The comparison uses only the named snapshots. `path-v1` / `path-merge-v1` retain
 their conservative refusal when ancestor attributes affect a content merge;
 `exact-renames-v1` retains its existing content-identical rename semantics.
 The new profile does not combine rename detection with attribute evaluation,
@@ -36,25 +36,26 @@ apply the candidate through the existing native merge admission flow.
 `--method squash` selects the existing single-parent construction with the same
 attribute evaluation. Both SHA-1 and SHA-256 repositories are supported.
 
-The native CLI also accepts `--profile exact-renames-v1`, exposing the existing
-exact-rename engine through `fg merge prepare`. Profile selection remains
-mandatory. `fg merge resolve` continues to require `--profile path-v1`; it
-refuses the other profiles instead of silently resolving a different conflict
-set.
+Omitting the algorithm selects `builtin-attributes-v1` for merge, queue
+preparation, workflow watch, cherry-pick, revert and rebase. The browser sends
+its selection explicitly and checks the echo before inspection. Changing the
+selection invalidates the pending inspection and any prepared work. See the
+[upgrade notes](SINGLE_NODE_UPGRADE.md#keeping-a-merge-reproducible-across-the-default-change)
+for the precise CLI, HTTP and MCP fields. In particular, MCP uses
+`merge_profile` for pull and queue preparation.
 
-Existing HTTP pull-request/queue preparation forms and MCP candidate preparation
-accept `profile=builtin-attributes-v1`. Native queue preparation and workflow
-watchers accept the same token in their existing profile option. Defaults do
-not change. Receipts preserve the selected token, and queue-prefix artifacts and
-durable watcher configuration identities bind it distinctly from the older
-profiles. Queue preparation retains its existing two-parent-only restriction.
+Both the built-in and legacy path profiles support explicit resolution. Use
+the original algorithm again. The two passes share the same attribute context
+and limits. A path merged automatically in the first pass cannot be supplied
+as an override in the second. Exact rename matching remains a separate
+preparation choice.
 
-The browser pull-request and merge-queue preparation forms offer the same
-explicit profiles. A preparation response must report the profile requested
-before its candidate can enter inspection. Changing the selection invalidates
-prepared work and any pending inspection. Conflicts from the attributes or
-exact-rename profiles remain visible, but cannot enter the direct-path resolver;
-revise the source or explicitly prepare again with the direct-path profile.
+A blocked content merge retains the machine-readable
+`attributes_require_driver` kind over HTTP. An optional `attribute_message`
+explains which declaration changed or which rule selected the unsupported
+driver. The latter includes a one-based line number, counting blank lines
+and comments. The display escapes raw bytes and abbreviates long names.
+Use `path_hex` as the exact path in any subsequent request.
 
 ## Attribute selection
 
@@ -112,7 +113,7 @@ limits remain in force. Attribute evaluation adds these fixed ceilings:
 
 Matching uses bounded dynamic programming with cancellation checkpoints, never
 recursive wildcard backtracking. Parsed rules and work accounting are shared
-across paths and across candidates within one queue-prefix preparation. A limit
+across paths, candidates within one queue-prefix preparation and steps within a rebase. A limit
 failure returns the existing typed preparation budget error; it never silently
 ignores a rule or publishes a partial candidate.
 

@@ -2,7 +2,7 @@
 
 Cherry-pick, revert, and source linear rebase can follow a file that was moved
 on the other side of the replay. Select `exact-renames-v1` explicitly. The
-default remains the existing path merge, including its original result bytes.
+default is the [built-in attribute comparison](NATIVE_BUILTIN_ATTRIBUTES_MERGE.md).
 
 For example, the selected commit edits `src/config`, while the current target
 moved the unchanged base file to `lib/config`. Exact rename replay applies the
@@ -26,9 +26,8 @@ The existing `profile` identifies the request grammar. The separate optional
 | MCP `prepare_replay` / `resolve_replay` | `"profile":"path-v1"` | `"merge_profile":"exact-renames-v1"` |
 | MCP `prepare_rebase` / `resolve_rebase` | `"profile":"linear-v1"` | `"merge_profile":"exact-renames-v1"` |
 
-The only accepted replay algorithms are `path-merge-v1` and
-`exact-renames-v1`. Omission chooses path merge and omits the new response
-field. An explicit selection is echoed as `merge_profile` on clean,
+Replay accepts `builtin-attributes-v1` (default), `path-merge-v1` and
+`exact-renames-v1`. The effective algorithm is echoed as `merge_profile` on clean,
 conflicted, no-change, stopped, and resolved results. Clients must verify that
 echo before using a result.
 
