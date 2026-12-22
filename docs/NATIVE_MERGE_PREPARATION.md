@@ -39,18 +39,24 @@ nor the current wall clock supplies hidden metadata.
 
 `--trusted-local` acknowledges the local operator's authority to read the
 repository and create the artifact. It is not a remote authentication service
-or a hostile-filesystem sandbox. Omitting `--profile` selects `builtin-attributes-v1`. Select
-`path-v1` for the legacy path merge, `exact-renames-v1` for unique content-identical
-moves, or [`builtin-attributes-v1`](NATIVE_BUILTIN_ATTRIBUTES_MERGE.md) for bounded
-path-specific attribute rules. Select
+or a hostile-filesystem sandbox. Omitting `--profile` selects
+`builtin-attributes-v1` (while `frankengit-merge-gitattributes-default-jom8r`
+completes verification). Select `builtin-attributes-compact-v2` for built-in
+`.gitattributes` rules with common prefix/suffix trimming, 4-byte compact
+reachable-diagonal Myers traces (8,000,000 cells = 32 MB), and per-file /
+whole-merge ceilings of 16 MiB per file (base, target, and source combined),
+400,000 lines per diff pair, 100,000,000 per-file work steps, 64 MiB cumulative
+text bytes, 200,000,000 cumulative work steps, and a 128 MiB process-wide
+shared concurrent merge memory budget. Select `path-v1` for the legacy path
+merge, `exact-renames-v1` for unique content-identical moves,
 [`recursive-path-merge-v1`](NATIVE_RECURSIVE_MERGE.md) to combine multiple best
-ancestors when their recursive comparison merges are clean. These are separate
-profiles; none implies another engine's merge semantics.
-
-Select [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md) for exact-path merging
-with compact Myers traces. It admits larger sparse edits within the existing
-trace and work ceilings while retaining the unique-base requirement. The
-legacy path profile remains available with its original refinement threshold.
+ancestors when their recursive comparison merges are clean, or
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md) for legacy compact path
+merging. Legacy profile names keep their exact historical limits and tie-breaks
+so sealed candidates remain reproducible. When a merge hits a size, work, or
+shared-memory limit, the refusal stays distinct from a conflict and names the
+file path as readable text, the limit, the observed size, and the remedy:
+`merge locally and push`.
 
 The target and source must be distinct fully qualified branch names. Missing
 and hidden refs share one refusal, and caller visibility can only narrow the

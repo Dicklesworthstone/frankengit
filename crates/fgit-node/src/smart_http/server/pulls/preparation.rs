@@ -247,7 +247,10 @@ fn native_preparation_error(error: &PreparationError) -> ApiError {
         | PreparationError::InvalidLimits
         | PreparationError::InvalidMetadata
         | PreparationError::ObjectFormat => ApiError::bad("invalid_preparation_request"),
-        error if error.is_resource_limit() => ApiError::too_large(),
+        error if error.is_resource_limit() => match error.resource_limit_detail() {
+            Some(detail) => ApiError::too_large().with_detail(detail),
+            None => ApiError::too_large(),
+        },
         error if error.is_cancelled() => ApiError::from_status(Status::Timeout, false),
         _ => ApiError::unavailable(),
     }
@@ -352,6 +355,8 @@ mod tests {
                 path: b"private-pull-path".to_vec(),
                 error: content,
             };
+            let is_limit = cause.is_resource_limit();
+            let expected_detail = cause.resource_limit_detail();
             let direct = native_preparation_error(&cause);
             let resolved = resolution_error(&ResolutionError::Preparation(cause));
             for error in [direct, resolved] {
@@ -367,13 +372,27 @@ mod tests {
                     )
                     .unwrap();
                 let response = String::from_utf8(response).unwrap();
-                assert_eq!(
-                    response.split_once("\r\n\r\n").unwrap().1,
-                    format!(
-                        "{{\"type\":\"pull_request_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
-                        expected.code
-                    )
-                );
+                let body = response.split_once("\r\n\r\n").unwrap().1;
+                if is_limit {
+                    let detail = expected_detail.as_deref().unwrap();
+                    assert!(detail.contains("private-pull-path"), "{detail}");
+                    assert!(detail.contains("merge locally and push"), "{detail}");
+                    assert_eq!(
+                        body,
+                        format!(
+                            "{{\"type\":\"pull_request_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false,\"detail\":\"{}\"}}",
+                            expected.code, detail
+                        )
+                    );
+                } else {
+                    assert_eq!(
+                        body,
+                        format!(
+                            "{{\"type\":\"pull_request_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
+                            expected.code
+                        )
+                    );
+                }
             }
         }
     }

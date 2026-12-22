@@ -132,7 +132,7 @@
             <label>Author<input id="candidate-author" maxlength="1024" autocomplete="off" placeholder="Name &lt;email&gt;"></label>
             <label>Commit message format<select id="candidate-message-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
             <label>Explicit commit message<textarea id="candidate-message" rows="5" maxlength="131072" autocomplete="off" spellcheck="false"></textarea></label>
-            <label>Native merge profile<select id="candidate-profile"><option value="builtin-attributes-v1">Built-in attribute rules</option><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option><option value="recursive-path-merge-v1">Recursive path merge (multiple merge bases)</option><option value="compact-path-merge-v1">Compact Myers path merge</option></select></label>
+            <label>Native merge profile<select id="candidate-profile"><option value="builtin-attributes-v1">Built-in attribute rules</option><option value="builtin-attributes-compact-v2">Built-in attribute rules (compact large-file v2)</option><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option><option value="recursive-path-merge-v1">Recursive path merge (multiple merge bases)</option><option value="compact-path-merge-v1">Compact Myers path merge</option></select></label>
           </fieldset>
           <fieldset id="candidate-rebase-fields" hidden disabled>
             <legend>Complete rebase series</legend>

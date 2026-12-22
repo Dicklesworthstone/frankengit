@@ -697,6 +697,7 @@ mod tests {
                 MergeProfile::PathMergeV1,
                 MergeProfile::ExactRenamesV1,
                 MergeProfile::BuiltinAttributesV1,
+                MergeProfile::BuiltinAttributesCompactV2,
                 MergeProfile::CompactPathMergeV1,
             ] {
                 let mut legacy = String::from("original prefix");

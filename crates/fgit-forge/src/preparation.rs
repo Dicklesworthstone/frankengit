@@ -13,12 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_diff::{
     AncestryQueryWork, CommitGraph, ContentMergeError, ContentMergeOptions, ContentMergeOutcome,
-    DiffProfile, MergeBaseError, MergeBaseLimits, MergeBaseQueryResult, MergeBaseResult,
-    MergeCancellation, ParentSet, frontier_merge_bases_all, merge_content_with_cancellation,
+    DiffError, DiffProfile, MergeBaseError, MergeBaseLimits, MergeBaseQueryResult, MergeBaseResult,
+    MergeCancellation, ParentSet, frontier_merge_bases_all,
+    merge_content_with_cancellation_and_work,
 };
 use fgit_types::{GitHashAlgorithm, GitOid};
 
 mod attributes;
+pub mod memory_budget;
 pub mod queue_prefix;
 pub mod rebase;
 mod recursive_base;
@@ -27,7 +29,40 @@ pub mod replay;
 pub mod resolution;
 mod source;
 mod tree_entries;
+pub use memory_budget::{
+    DEFAULT_SHARED_MEMORY_BUDGET_BYTES, DEFAULT_SHARED_MEMORY_WAIT, MergeMemoryBudget,
+    MergeMemoryReservation, with_shared_memory_budget,
+};
 pub use source::{CommitInput, MergeEntry, MergeObjectSource, MergeSourceError};
+
+/// Legacy v1 per-file text byte cap (base + ours + theirs combined).
+pub const LEGACY_MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Legacy v1 per-file line cap across a diff pair.
+pub const LEGACY_MAX_DIFF_UNITS: usize = 16_384;
+/// Legacy v1 per-file diff/merge work cap.
+pub const LEGACY_MAX_DIFF_WORK: usize = 1_000_000;
+/// Legacy v1 per-file Myers trace cell cap.
+pub const LEGACY_MAX_TRACE_CELLS: usize = 262_144;
+/// Legacy v1 per-file hunk cap.
+pub const LEGACY_MAX_HUNKS: usize = 4096;
+
+/// `builtin-attributes-compact-v2` per-file byte cap (base + ours + theirs combined).
+pub const V2_MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// `builtin-attributes-compact-v2` per-file line cap across a diff pair.
+pub const V2_MAX_DIFF_UNITS: usize = 400_000;
+/// `builtin-attributes-compact-v2` per-file compact trace cell cap:
+/// 8,000,000 4-byte `i32` cells = 32,000,000 bytes (~30.5 MiB).
+pub const V2_MAX_TRACE_CELLS: usize = 8_000_000;
+/// `builtin-attributes-compact-v2` per-file diff work step cap.
+pub const V2_MAX_DIFF_WORK: usize = 100_000_000;
+/// `builtin-attributes-compact-v2` per-file merge assembly work step cap.
+pub const V2_MAX_WORK_STEPS: usize = 100_000_000;
+/// `builtin-attributes-compact-v2` per-file hunk cap.
+pub const V2_MAX_HUNKS: usize = 65_536;
+/// Whole-merge cumulative text byte cap across all content-merged files.
+pub const DEFAULT_MAX_TOTAL_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// Whole-merge cumulative content diff + merge work cap across all files.
+pub const DEFAULT_MAX_TOTAL_CONTENT_WORK: usize = 200_000_000;
 
 /// Tree construction semantics. Pin a profile when retrying earlier work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,8 +73,15 @@ pub enum MergeProfile {
     ExactRenamesV1,
     /// Exact-path merges using stable, repository-owned attribute rules and
     /// built-in text/binary decisions. Never runs filters or external drivers.
+    /// Keeps its original 1 MiB / 16,384-line / full-width Myers limits so
+    /// sealed candidates naming `builtin-attributes-v1` remain reproducible.
     #[default]
     BuiltinAttributesV1,
+    /// Built-in `.gitattributes` merging with common prefix/suffix trimming,
+    /// 4-byte compact reachable-diagonal Myers traces (8M cells = 32 MB), and
+    /// 16 MiB / 400,000-line / 100M-step per-file limits bounded by whole-merge
+    /// cumulative budgets and the shared concurrent memory budget.
+    BuiltinAttributesCompactV2,
     /// Exact-path merging with deterministic, conflict-free recursive synthesis
     /// of multiple best common ancestors. The other profiles keep their unique
     /// base requirement. Never uses an empty or arbitrarily chosen ancestor.
@@ -56,6 +98,7 @@ impl MergeProfile {
         match self {
             Self::PathMergeV1 => "path-merge-v1",
             Self::BuiltinAttributesV1 => "builtin-attributes-v1",
+            Self::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
             Self::ExactRenamesV1 => "exact-renames-v1",
             Self::RecursivePathMergeV1 => "recursive-path-merge-v1",
             Self::CompactPathMergeV1 => "compact-path-merge-v1",
@@ -65,7 +108,10 @@ impl MergeProfile {
     /// Only profiles whose exact comparison can be repeated by the resolver.
     #[must_use]
     pub const fn supports_resolution(self) -> bool {
-        matches!(self, Self::PathMergeV1 | Self::BuiltinAttributesV1)
+        matches!(
+            self,
+            Self::PathMergeV1 | Self::BuiltinAttributesV1 | Self::BuiltinAttributesCompactV2
+        )
     }
 
     /// Canonical wire names. Omission selects the default, empty text refuses.
@@ -75,6 +121,7 @@ impl MergeProfile {
             None => Some(Self::default()),
             Some("path-merge-v1") => Some(Self::PathMergeV1),
             Some("builtin-attributes-v1") => Some(Self::BuiltinAttributesV1),
+            Some("builtin-attributes-compact-v2") => Some(Self::BuiltinAttributesCompactV2),
             Some("exact-renames-v1") => Some(Self::ExactRenamesV1),
             Some("recursive-path-merge-v1") => Some(Self::RecursivePathMergeV1),
             Some("compact-path-merge-v1") => Some(Self::CompactPathMergeV1),
@@ -92,7 +139,10 @@ pub enum MergeCommitStyle {
     Squash,
 }
 
-/// Fixed ceilings for the v1 profile. Callers may narrow, but not exceed them.
+/// Fixed ceilings for bounded native merge preparation. Callers may narrow,
+/// but never exceed, these ceilings. Legacy v1 profiles keep their original
+/// 1 MiB / 16,384-line / 1M-step per-file caps even when `PreparationLimits`
+/// uses the v2 defaults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PreparationLimits {
     pub max_commits: usize,
@@ -102,6 +152,8 @@ pub struct PreparationLimits {
     pub max_path_bytes: usize,
     pub max_content_merges: usize,
     pub max_text_bytes: usize,
+    pub max_total_text_bytes: usize,
+    pub max_total_content_work: usize,
     pub max_conflicts: usize,
     pub max_objects: usize,
     pub max_output_bytes: usize,
@@ -116,10 +168,12 @@ impl Default for PreparationLimits {
             max_depth: 64,
             max_path_bytes: 4096,
             max_content_merges: 64,
-            max_text_bytes: 1024 * 1024,
+            max_text_bytes: V2_MAX_TEXT_BYTES,
+            max_total_text_bytes: DEFAULT_MAX_TOTAL_TEXT_BYTES,
+            max_total_content_work: DEFAULT_MAX_TOTAL_CONTENT_WORK,
             max_conflicts: 128,
             max_objects: 10_000,
-            max_output_bytes: 32 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -135,6 +189,8 @@ impl PreparationLimits {
             (self.max_path_bytes, maximum.max_path_bytes),
             (self.max_content_merges, maximum.max_content_merges),
             (self.max_text_bytes, maximum.max_text_bytes),
+            (self.max_total_text_bytes, maximum.max_total_text_bytes),
+            (self.max_total_content_work, maximum.max_total_content_work),
             (self.max_conflicts, maximum.max_conflicts),
             (self.max_objects, maximum.max_objects),
             (self.max_output_bytes, maximum.max_output_bytes),
@@ -277,6 +333,22 @@ pub enum PreparationError {
     },
     InvalidTree,
     Budget(&'static str),
+    TotalTextBytesExceeded {
+        path: Vec<u8>,
+        limit: usize,
+        observed: usize,
+    },
+    TotalWorkExceeded {
+        path: Vec<u8>,
+        limit: usize,
+        observed: usize,
+    },
+    SharedMemoryBudgetExhausted {
+        path: Vec<u8>,
+        requested_bytes: usize,
+        limit_bytes: usize,
+        active_bytes: usize,
+    },
     Content {
         path: Vec<u8>,
         error: ContentMergeError,
@@ -294,7 +366,7 @@ impl PreparationError {
                 | Self::Graph(MergeBaseError::Source(MergeSourceError::Cancelled))
                 | Self::Content {
                     error: ContentMergeError::Cancelled
-                        | ContentMergeError::Diff(fgit_diff::DiffError::Cancelled),
+                        | ContentMergeError::Diff(DiffError::Cancelled),
                     ..
                 }
         )
@@ -307,6 +379,9 @@ impl PreparationError {
         matches!(
             self,
             Self::Budget(_)
+                | Self::TotalTextBytesExceeded { .. }
+                | Self::TotalWorkExceeded { .. }
+                | Self::SharedMemoryBudgetExhausted { .. }
                 | Self::Source(MergeSourceError::BudgetExceeded)
                 | Self::Graph(
                     MergeBaseError::Source(MergeSourceError::BudgetExceeded)
@@ -321,19 +396,164 @@ impl PreparationError {
                         | ContentMergeError::WorkLimitExceeded { .. }
                         | ContentMergeError::DepthLimitExceeded { .. }
                         | ContentMergeError::Diff(
-                            fgit_diff::DiffError::InputBytesExceeded { .. }
-                                | fgit_diff::DiffError::UnitsExceeded { .. }
-                                | fgit_diff::DiffError::WorkExceeded { .. }
-                                | fgit_diff::DiffError::AllocationFailed { .. }
+                            DiffError::InputBytesExceeded { .. }
+                                | DiffError::UnitsExceeded { .. }
+                                | DiffError::WorkExceeded { .. }
+                                | DiffError::AllocationFailed { .. }
                         ),
                     ..
                 }
         )
     }
+
+    /// Bounded, printable-ASCII diagnostic for resource-limit refusals suitable
+    /// for CLI, HTTP, browser, and MCP error payloads. Always distinguishes a
+    /// limit refusal from a conflict, formats repository paths as safe text,
+    /// names the exceeded limit and observed size, and directs the caller to
+    /// merge locally and push.
+    #[must_use]
+    pub fn resource_limit_detail(&self) -> Option<String> {
+        if !self.is_resource_limit() {
+            return None;
+        }
+        let message = match self {
+            Self::Content { path, error } => {
+                let text_path = format_display_path(path);
+                match error {
+                    ContentMergeError::InputBytesExceeded { limit, actual } => format!(
+                        "merge limit exceeded for '{text_path}': input size {actual} bytes exceeds max_text_bytes limit {limit} bytes (base, target, and source combined); merge locally and push"
+                    ),
+                    ContentMergeError::OutputBytesExceeded { limit } => format!(
+                        "merge limit exceeded for '{text_path}': merged output size exceeds max_output_bytes limit {limit} bytes; merge locally and push"
+                    ),
+                    ContentMergeError::HunkLimitExceeded { limit } => format!(
+                        "merge limit exceeded for '{text_path}': hunk count exceeds max_hunks limit {limit}; merge locally and push"
+                    ),
+                    ContentMergeError::ConflictLimitExceeded { limit } => format!(
+                        "merge limit exceeded for '{text_path}': conflict region count exceeds max_conflicts limit {limit}; merge locally and push"
+                    ),
+                    ContentMergeError::WorkLimitExceeded { limit } => format!(
+                        "merge limit exceeded for '{text_path}': merge assembly work exceeds max_work_steps limit {limit} steps; merge locally and push"
+                    ),
+                    ContentMergeError::DepthLimitExceeded { limit } => format!(
+                        "merge limit exceeded for '{text_path}': recursive merge depth exceeds max_depth limit {limit}; merge locally and push"
+                    ),
+                    ContentMergeError::Diff(DiffError::InputBytesExceeded { limit, actual }) => {
+                        format!(
+                            "merge limit exceeded for '{text_path}': diff input size {actual} bytes exceeds max_input_bytes limit {limit} bytes; merge locally and push"
+                        )
+                    }
+                    ContentMergeError::Diff(DiffError::UnitsExceeded { limit, actual }) => format!(
+                        "merge limit exceeded for '{text_path}': line count {actual} exceeds max_units limit {limit} lines; merge locally and push"
+                    ),
+                    ContentMergeError::Diff(DiffError::WorkExceeded { limit }) => format!(
+                        "merge limit exceeded for '{text_path}': diff work exceeds max_work limit {limit} steps; merge locally and push"
+                    ),
+                    ContentMergeError::Diff(DiffError::AllocationFailed { requested }) => format!(
+                        "merge limit exceeded for '{text_path}': scratch allocation of {requested} elements exceeded available memory; merge locally and push"
+                    ),
+                    _ => return None,
+                }
+            }
+            Self::TotalTextBytesExceeded {
+                path,
+                limit,
+                observed,
+            } => format!(
+                "merge limit exceeded for '{}': cumulative text size {observed} bytes exceeds max_total_text_bytes limit {limit} bytes across this merge; merge locally and push",
+                format_display_path(path)
+            ),
+            Self::TotalWorkExceeded {
+                path,
+                limit,
+                observed,
+            } => format!(
+                "merge limit exceeded for '{}': cumulative content work {observed} steps exceeds max_total_content_work limit {limit} steps across this merge; merge locally and push",
+                format_display_path(path)
+            ),
+            Self::SharedMemoryBudgetExhausted {
+                path,
+                requested_bytes,
+                limit_bytes,
+                active_bytes,
+            } => format!(
+                "merge limit exceeded for '{}': requested working memory {requested_bytes} bytes cannot fit in shared merge memory budget (active {active_bytes} of {limit_bytes} bytes); retry later or merge locally and push",
+                format_display_path(path)
+            ),
+            Self::Budget(limit) => {
+                format!("merge limit exceeded: {limit} limit reached; merge locally and push")
+            }
+            Self::Source(MergeSourceError::BudgetExceeded)
+            | Self::Graph(MergeBaseError::Source(MergeSourceError::BudgetExceeded)) => {
+                "merge limit exceeded: repository object read budget reached; merge locally and push"
+                    .to_owned()
+            }
+            Self::Graph(MergeBaseError::CommitLimitExceeded { limit }) => format!(
+                "merge limit exceeded: merge-base traversal exceeded max_commits limit {limit} commits; merge locally and push"
+            ),
+            Self::Graph(MergeBaseError::EdgeLimitExceeded { limit }) => format!(
+                "merge limit exceeded: merge-base traversal exceeded max_edges limit {limit} parent edges; merge locally and push"
+            ),
+            _ => return None,
+        };
+        Some(sanitize_bounded_detail(&message))
+    }
+}
+
+fn format_display_path(path: &[u8]) -> String {
+    const MAX_DISPLAY_PATH_BYTES: usize = 200;
+    let truncated = path.len() > MAX_DISPLAY_PATH_BYTES;
+    let slice = if truncated {
+        &path[..MAX_DISPLAY_PATH_BYTES]
+    } else {
+        path
+    };
+    let lossy = String::from_utf8_lossy(slice);
+    let mut out = String::with_capacity(lossy.len() + 8);
+    for ch in lossy.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+fn sanitize_bounded_detail(text: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 512;
+    let mut out = String::with_capacity(text.len().min(MAX_DETAIL_BYTES));
+    for byte in text.bytes() {
+        let ch = if (0x20..=0x7e).contains(&byte) {
+            byte as char
+        } else {
+            '?'
+        };
+        if out.len() + 1 > MAX_DETAIL_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 impl std::fmt::Display for PreparationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(detail) = self.resource_limit_detail() {
+            return write!(f, "native merge preparation refused: {detail}");
+        }
+        if let Self::Content { path, error } = self {
+            return write!(
+                f,
+                "native merge preparation refused for '{}': {error:?}",
+                format_display_path(path)
+            );
+        }
         write!(f, "native merge preparation refused: {self:?}")
     }
 }
@@ -586,14 +806,15 @@ pub fn prepare_merge_with_options<S: MergeObjectSource>(
         MergeProfile::ExactRenamesV1 => {
             renames::merge(&mut planner, base_tree, our_tree, their_tree)?
         }
-        MergeProfile::BuiltinAttributesV1 => planner.directory_context(
-            Some(base_tree),
-            our_tree,
-            their_tree,
-            &[],
-            0,
-            &attributes::Context::builtin(),
-        )?,
+        MergeProfile::BuiltinAttributesV1 | MergeProfile::BuiltinAttributesCompactV2 => planner
+            .directory_context(
+                Some(base_tree),
+                our_tree,
+                their_tree,
+                &[],
+                0,
+                &attributes::Context::builtin(),
+            )?,
     };
     source.checkpoint()?;
     if !planner.conflicts.is_empty() {
@@ -691,13 +912,27 @@ fn emit_merge_commit<S: MergeObjectSource>(
     Ok(commit)
 }
 
+#[derive(Clone, Copy)]
+struct ContentProfileLimits {
+    diff_profile: DiffProfile,
+    max_text_bytes: usize,
+    max_units: usize,
+    max_work: usize,
+    max_trace_cells: usize,
+    max_hunks: usize,
+    max_work_steps: usize,
+    compact_trace: bool,
+}
+
 struct Planner<'a, S> {
     source: &'a S,
     format: GitHashAlgorithm,
     limits: PreparationLimits,
-    content_diff_profile: DiffProfile,
+    profile: MergeProfile,
     entries: usize,
     content_merges: usize,
+    total_text_bytes: usize,
+    total_content_work: usize,
     // Construction work is never refunded when rename alignment discards a
     // temporary comparison tree. A sequence spends one object-work budget.
     emitted_objects: usize,
@@ -726,18 +961,63 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
             source,
             format,
             limits,
-            content_diff_profile: match profile {
-                MergeProfile::CompactPathMergeV1 => DiffProfile::MyersCompact,
-                _ => DiffProfile::MyersMinimal,
-            },
+            profile,
             entries: 0,
             content_merges: 0,
+            total_text_bytes: 0,
+            total_content_work: 0,
             emitted_objects: 0,
             output_bytes: 0,
             objects: BTreeMap::new(),
             trees: BTreeMap::new(),
             conflicts: Vec::new(),
             resolutions: BTreeMap::new(),
+        }
+    }
+
+    const fn content_profile_limits(&self) -> ContentProfileLimits {
+        match self.profile {
+            MergeProfile::BuiltinAttributesCompactV2 => ContentProfileLimits {
+                diff_profile: DiffProfile::MyersCompactTrimmed,
+                max_text_bytes: self.limits.max_text_bytes,
+                max_units: V2_MAX_DIFF_UNITS,
+                max_work: V2_MAX_DIFF_WORK,
+                max_trace_cells: V2_MAX_TRACE_CELLS,
+                max_hunks: V2_MAX_HUNKS,
+                max_work_steps: V2_MAX_WORK_STEPS,
+                compact_trace: true,
+            },
+            MergeProfile::CompactPathMergeV1 => ContentProfileLimits {
+                diff_profile: DiffProfile::MyersCompact,
+                max_text_bytes: if self.limits.max_text_bytes < LEGACY_MAX_TEXT_BYTES {
+                    self.limits.max_text_bytes
+                } else {
+                    LEGACY_MAX_TEXT_BYTES
+                },
+                max_units: LEGACY_MAX_DIFF_UNITS,
+                max_work: LEGACY_MAX_DIFF_WORK,
+                max_trace_cells: LEGACY_MAX_TRACE_CELLS,
+                max_hunks: LEGACY_MAX_HUNKS,
+                max_work_steps: LEGACY_MAX_DIFF_WORK,
+                compact_trace: true,
+            },
+            MergeProfile::PathMergeV1
+            | MergeProfile::ExactRenamesV1
+            | MergeProfile::BuiltinAttributesV1
+            | MergeProfile::RecursivePathMergeV1 => ContentProfileLimits {
+                diff_profile: DiffProfile::MyersMinimal,
+                max_text_bytes: if self.limits.max_text_bytes < LEGACY_MAX_TEXT_BYTES {
+                    self.limits.max_text_bytes
+                } else {
+                    LEGACY_MAX_TEXT_BYTES
+                },
+                max_units: LEGACY_MAX_DIFF_UNITS,
+                max_work: LEGACY_MAX_DIFF_WORK,
+                max_trace_cells: LEGACY_MAX_TRACE_CELLS,
+                max_hunks: LEGACY_MAX_HUNKS,
+                max_work_steps: LEGACY_MAX_DIFF_WORK,
+                compact_trace: false,
+            },
         }
     }
 
@@ -1074,29 +1354,148 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
             {
                 return self.conflict(path, ConflictKind::Binary, base, ours, theirs);
             }
+            let profile_limits = self.content_profile_limits();
+            let file_text_bytes = b
+                .len()
+                .checked_add(o_bytes.len())
+                .and_then(|total| total.checked_add(t_bytes.len()))
+                .ok_or_else(|| PreparationError::Content {
+                    path: path.to_vec(),
+                    error: ContentMergeError::ArithmeticOverflow,
+                })?;
+            if file_text_bytes > profile_limits.max_text_bytes {
+                return Err(PreparationError::Content {
+                    path: path.to_vec(),
+                    error: ContentMergeError::InputBytesExceeded {
+                        limit: profile_limits.max_text_bytes,
+                        actual: file_text_bytes,
+                    },
+                });
+            }
+            let next_total_text_bytes = self
+                .total_text_bytes
+                .checked_add(file_text_bytes)
+                .ok_or_else(|| PreparationError::TotalTextBytesExceeded {
+                    path: path.to_vec(),
+                    limit: self.limits.max_total_text_bytes,
+                    observed: usize::MAX,
+                })?;
+            if next_total_text_bytes > self.limits.max_total_text_bytes {
+                return Err(PreparationError::TotalTextBytesExceeded {
+                    path: path.to_vec(),
+                    limit: self.limits.max_total_text_bytes,
+                    observed: next_total_text_bytes,
+                });
+            }
+            self.total_text_bytes = next_total_text_bytes;
+
+            let remaining_total_work = self
+                .limits
+                .max_total_content_work
+                .saturating_sub(self.total_content_work);
+            if remaining_total_work == 0 {
+                return Err(PreparationError::TotalWorkExceeded {
+                    path: path.to_vec(),
+                    limit: self.limits.max_total_content_work,
+                    observed: self.total_content_work,
+                });
+            }
+
+            let base_lines = memory_budget::line_count(&b);
+            let ours_lines = memory_budget::line_count(&o_bytes);
+            let theirs_lines = memory_budget::line_count(&t_bytes);
+            let max_pair_lines = base_lines.saturating_add(ours_lines.max(theirs_lines));
+            if max_pair_lines > profile_limits.max_units {
+                return Err(PreparationError::Content {
+                    path: path.to_vec(),
+                    error: ContentMergeError::Diff(DiffError::UnitsExceeded {
+                        limit: profile_limits.max_units,
+                        actual: max_pair_lines,
+                    }),
+                });
+            }
+
+            let work_clamped_by_total = remaining_total_work < profile_limits.max_work;
+            let assembly_clamped_by_total = remaining_total_work < profile_limits.max_work_steps;
             let mut options = ContentMergeOptions::default();
-            options.profile.diff_options.profile = self.content_diff_profile;
-            options.limits.max_input_bytes = self.limits.max_text_bytes;
-            options.limits.max_output_bytes = self.limits.max_text_bytes;
-            options.limits.max_hunks = 4096;
+            options.profile.diff_options.profile = profile_limits.diff_profile;
+            options.limits.max_input_bytes = profile_limits.max_text_bytes;
+            options.limits.max_output_bytes = profile_limits.max_text_bytes;
+            options.limits.max_hunks = profile_limits.max_hunks;
             options.limits.max_conflicts = self.limits.max_conflicts;
-            options.limits.max_work_steps = 1_000_000;
-            options.profile.diff_options.limits.max_input_bytes = self.limits.max_text_bytes;
-            options.profile.diff_options.limits.max_units = 16_384;
-            options.profile.diff_options.limits.max_work = 1_000_000;
-            options.profile.diff_options.limits.max_trace_cells = 262_144;
+            options.limits.max_work_steps = profile_limits.max_work_steps.min(remaining_total_work);
+            options.profile.diff_options.limits.max_input_bytes = profile_limits.max_text_bytes;
+            options.profile.diff_options.limits.max_units = profile_limits.max_units;
+            options.profile.diff_options.limits.max_work =
+                profile_limits.max_work.min(remaining_total_work);
+            options.profile.diff_options.limits.max_trace_cells = profile_limits.max_trace_cells;
+
+            let requested_memory = memory_budget::estimate_content_merge_bytes(
+                b.len(),
+                o_bytes.len(),
+                t_bytes.len(),
+                base_lines,
+                ours_lines,
+                theirs_lines,
+                profile_limits.max_trace_cells,
+                profile_limits.compact_trace,
+            );
+            let active_budget = memory_budget::ActiveBudget::current();
+            let mut checkpoint = || self.source.checkpoint();
+            let _reservation =
+                active_budget
+                    .as_budget()
+                    .acquire(requested_memory, path, &mut checkpoint)?;
+
             let cancellation = Cancellation::new(self.source);
-            let merged =
-                merge_content_with_cancellation(&b, &o_bytes, &t_bytes, options, &cancellation);
+            let merged = merge_content_with_cancellation_and_work(
+                &b,
+                &o_bytes,
+                &t_bytes,
+                options,
+                &cancellation,
+            );
+            drop(_reservation);
             cancellation.into_result()?;
             self.source.checkpoint()?;
-            match merged
-                .map_err(|error| PreparationError::Content {
+            let (merged, file_work) = merged.map_err(|error| match error {
+                ContentMergeError::Diff(DiffError::WorkExceeded { .. })
+                    if work_clamped_by_total =>
+                {
+                    PreparationError::TotalWorkExceeded {
+                        path: path.to_vec(),
+                        limit: self.limits.max_total_content_work,
+                        observed: self
+                            .total_content_work
+                            .saturating_add(remaining_total_work)
+                            .saturating_add(1),
+                    }
+                }
+                ContentMergeError::WorkLimitExceeded { .. } if assembly_clamped_by_total => {
+                    PreparationError::TotalWorkExceeded {
+                        path: path.to_vec(),
+                        limit: self.limits.max_total_content_work,
+                        observed: self
+                            .total_content_work
+                            .saturating_add(remaining_total_work)
+                            .saturating_add(1),
+                    }
+                }
+                error => PreparationError::Content {
                     path: path.to_vec(),
                     error,
-                })?
-                .outcome
-            {
+                },
+            })?;
+            let next_total_work = self.total_content_work.saturating_add(file_work);
+            if next_total_work > self.limits.max_total_content_work {
+                return Err(PreparationError::TotalWorkExceeded {
+                    path: path.to_vec(),
+                    limit: self.limits.max_total_content_work,
+                    observed: next_total_work,
+                });
+            }
+            self.total_content_work = next_total_work;
+            match merged.outcome {
                 ContentMergeOutcome::Clean { bytes } => {
                     if bytes == o_bytes {
                         o.oid

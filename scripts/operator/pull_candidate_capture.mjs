@@ -65,7 +65,7 @@ export function candidateInput(value) {
   const number = String(decimal(value.number, 'candidate PR number', 1));
   if (!['merge-commit', 'squash', 'rebase'].includes(value.method)) candidateFail('invalid_candidate_metadata_or_method');
   const rebase = value.method === 'rebase';
-  if (Object.hasOwn(value, 'profile') && !['path-merge-v1', 'builtin-attributes-v1'].includes(value.profile)) {
+  if (Object.hasOwn(value, 'profile') && !['path-merge-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2'].includes(value.profile)) {
     candidateFail('invalid_candidate_profile');
   }
   candidateKeys(value.metadata, rebase ? ['upstream', 'committer', 'timestamp', 'empty'] : ['author', 'committer', 'timestamp', 'message']);

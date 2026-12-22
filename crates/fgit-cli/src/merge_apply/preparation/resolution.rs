@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const USAGE: &str = "\
 usage: fg merge resolve <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle>
-  --trusted-local [--profile builtin-attributes-v1|path-v1] --source-ref <branch>
+  --trusted-local [--profile builtin-attributes-compact-v2|builtin-attributes-v1|path-v1] --source-ref <branch>
   [--method merge-commit|squash]
   --expected-target <oid> --expected-source <oid> --merge-base <oid>
   --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message>
@@ -231,7 +231,7 @@ fn parse_input(arguments: &[String]) -> Result<Input, String> {
     let options = parse(&normal)?;
     if !options.profile.supports_resolution() {
         return Err(
-            "unsupported resolution profile, select builtin-attributes-v1 or path-v1".into(),
+            "unsupported resolution profile, select builtin-attributes-compact-v2, builtin-attributes-v1 or path-v1".into(),
         );
     }
     Ok(Input {
@@ -463,7 +463,7 @@ mod tests {
             parse_input(&defaults).unwrap().options.profile,
             fgit_forge::preparation::MergeProfile::BuiltinAttributesV1
         );
-        defaults.extend(["--profile".into(), "builtin-attributes-v1".into()]);
+        defaults.extend(["--profile".into(), "builtin-attributes-compact-v2".into()]);
         assert!(parse_input(&defaults).is_ok());
         for profile in [
             "exact-renames-v1",

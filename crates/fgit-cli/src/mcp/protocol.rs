@@ -38,22 +38,32 @@ impl Tool {
         ])
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ToolError {
     pub code: &'static str,
     pub invalid: bool,
+    pub detail: Option<String>,
 }
 impl ToolError {
     pub const fn invalid(code: &'static str) -> Self {
         Self {
             code,
             invalid: true,
+            detail: None,
         }
     }
     pub const fn failed(code: &'static str) -> Self {
         Self {
             code,
             invalid: false,
+            detail: None,
+        }
+    }
+    pub fn failed_with_detail(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            invalid: false,
+            detail: Some(detail.into()),
         }
     }
     /// Use after crossing admission. The protocol retains uncertainty for any
@@ -270,9 +280,11 @@ impl Server {
                     Err(failure) if failure.invalid => {
                         return Some(error(id, -32602, failure.code));
                     }
-                    Err(failure) => {
-                        encode_tool_result(failure_body(failure.code, mutation), true, mutation)
-                    }
+                    Err(failure) => encode_tool_result(
+                        failure_body(failure.code, failure.detail.as_deref(), mutation),
+                        true,
+                        mutation,
+                    ),
                     Ok(value) => {
                         if value.object().is_none() {
                             if !mutation {
@@ -283,7 +295,7 @@ impl Server {
                                 ));
                             }
                             encode_tool_result(
-                                failure_body("invalid_mutation_result", true),
+                                failure_body("invalid_mutation_result", None, true),
                                 true,
                                 true,
                             )
@@ -340,10 +352,13 @@ fn initialize_params(params: &Object) -> bool {
                 })
             })
 }
-fn failure_body(code: &'static str, mutation: bool) -> Value {
+fn failure_body(code: &'static str, detail: Option<&str>, mutation: bool) -> Value {
     let mut body = Object::new();
     body.insert("code".into(), text(code));
     body.insert("complete".into(), Value::Bool(false));
+    if let Some(detail) = detail {
+        body.insert("detail".into(), text(detail));
+    }
     if mutation {
         body.insert("terminal".into(), Value::Bool(false));
         body.insert("outcome_unknown".into(), Value::Bool(true));
@@ -408,7 +423,7 @@ fn encode_tool_result(value: Value, failed: bool, mutation: bool) -> Value {
             } else {
                 None
             }
-            .unwrap_or_else(|| failure_body("response_limit", mutation));
+            .unwrap_or_else(|| failure_body("response_limit", None, mutation));
             let encoded = value
                 .encode(64 * 1024)
                 .expect("bounded compact failure record");

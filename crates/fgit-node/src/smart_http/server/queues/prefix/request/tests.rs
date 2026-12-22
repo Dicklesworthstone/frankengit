@@ -84,6 +84,10 @@ fn opt_in_profiles_apply_to_the_exact_ordered_prefix() {
             ("path-merge-v1", MergeProfile::PathMergeV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
             (
+                "builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
+            (
                 "recursive-path-merge-v1",
                 MergeProfile::RecursivePathMergeV1,
             ),

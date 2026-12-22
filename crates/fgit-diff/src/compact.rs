@@ -5,7 +5,9 @@
 //! in row d-1; its deletion predecessor is j-1. This is exactly the legacy
 //! frontier recurrence, including the deletion branch on equal endpoints.
 //! Retaining rows through D requires (D+1)(D+2)/2 cells, rather than one
-//! full input-width frontier per distance. The row descriptors add O(D) space.
+//! full input-width frontier per distance. Cells use 4-byte signed indices
+//! (`i32`), so 8,000,000 cells fit in 32,000,000 bytes (~30.5 MiB) instead of
+//! 64,000,000 bytes with pointer-width cells. The row descriptors add O(D) space.
 //!
 //! Work is charged before each row allocation and at every matched token.
 //! The same finite allowance includes any attempted trace and its fallback;
@@ -15,6 +17,9 @@
 use super::{
     AtomicEdit, DiffAlgorithm, DiffError, DiffLimits, TokenStream, WorkBudget, hirschberg_atoms,
 };
+
+/// Exact byte width of one compact Myers trace cell.
+pub const COMPACT_TRACE_CELL_BYTES: usize = std::mem::size_of::<i32>();
 
 pub fn minimal_atoms(
     old: &TokenStream<'_>,
@@ -41,6 +46,123 @@ pub fn minimal_atoms(
     }
 }
 
+/// Strip maximal common prefix and suffix tokens before running the bounded
+/// compact Myers trace on the narrowed changed middle.
+///
+/// Stripping the common prefix always preserves the exact Myers edit script.
+/// Stripping the common suffix always preserves the minimal edit distance `D`
+/// and exact output reconstruction, while anchoring identical trailing tokens
+/// (which can shift tie-breaks on repetitive suffix boundaries such as
+/// `[A, B, C, B, A]` vs `[B, A]`). This behavior is therefore versioned under
+/// `DiffProfile::MyersCompactTrimmed` rather than altering `MyersCompact`.
+pub fn minimal_atoms_trimmed(
+    old: &TokenStream<'_>,
+    old_start: usize,
+    old_end: usize,
+    new: &TokenStream<'_>,
+    new_start: usize,
+    new_end: usize,
+    limits: &DiffLimits,
+    budget: &mut WorkBudget<'_>,
+) -> Result<(Vec<AtomicEdit>, DiffAlgorithm), DiffError> {
+    let mut prefix = 0_usize;
+    while old_start + prefix < old_end
+        && new_start + prefix < new_end
+        && old.equal(old_start + prefix, new, new_start + prefix)
+    {
+        budget.consume(1)?;
+        prefix += 1;
+    }
+
+    let mid_old_start = old_start + prefix;
+    let mid_new_start = new_start + prefix;
+    let mut mid_old_end = old_end;
+    let mut mid_new_end = new_end;
+    while mid_old_end > mid_old_start
+        && mid_new_end > mid_new_start
+        && old.equal(mid_old_end - 1, new, mid_new_end - 1)
+    {
+        budget.consume(1)?;
+        mid_old_end -= 1;
+        mid_new_end -= 1;
+    }
+    let suffix = old_end - mid_old_end;
+
+    if mid_old_start == mid_old_end && mid_new_start == mid_new_end {
+        let total = prefix
+            .checked_add(suffix)
+            .ok_or(DiffError::ArithmeticOverflow)?;
+        let mut atoms = reserve(total)?;
+        for offset in 0..prefix {
+            budget.checkpoint()?;
+            atoms.push(AtomicEdit::Equal {
+                old: old_start + offset,
+                new: new_start + offset,
+            });
+        }
+        for offset in 0..suffix {
+            budget.checkpoint()?;
+            atoms.push(AtomicEdit::Equal {
+                old: mid_old_end + offset,
+                new: mid_new_end + offset,
+            });
+        }
+        return Ok((atoms, DiffAlgorithm::MyersCompactTrimmedTrace));
+    }
+
+    let (middle, algorithm) = match trace_atoms(
+        old,
+        mid_old_start,
+        mid_old_end,
+        new,
+        mid_new_start,
+        mid_new_end,
+        limits,
+        budget,
+    )? {
+        Some(atoms) => (atoms, DiffAlgorithm::MyersCompactTrimmedTrace),
+        None => {
+            let mut atoms = Vec::new();
+            hirschberg_atoms(
+                old,
+                mid_old_start,
+                mid_old_end,
+                new,
+                mid_new_start,
+                mid_new_end,
+                budget,
+                &mut atoms,
+            )?;
+            (atoms, DiffAlgorithm::MyersLinearRefinement)
+        }
+    };
+
+    if prefix == 0 && suffix == 0 {
+        return Ok((middle, algorithm));
+    }
+    let total = prefix
+        .checked_add(middle.len())
+        .and_then(|value| value.checked_add(suffix))
+        .ok_or(DiffError::ArithmeticOverflow)?;
+    let mut atoms = reserve(total)?;
+    for offset in 0..prefix {
+        budget.checkpoint()?;
+        atoms.push(AtomicEdit::Equal {
+            old: old_start + offset,
+            new: new_start + offset,
+        });
+    }
+    atoms.extend(middle);
+    for offset in 0..suffix {
+        budget.checkpoint()?;
+        atoms.push(AtomicEdit::Equal {
+            old: mid_old_end + offset,
+            new: mid_new_end + offset,
+        });
+    }
+    Ok((atoms, algorithm))
+}
+
 fn trace_atoms(
     old: &TokenStream<'_>,
     old_start: usize,
@@ -59,7 +181,7 @@ fn trace_atoms(
     let old_limit = signed(old_len)?;
     let new_limit = signed(new_len)?;
     signed(maximum)?;
-    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut trace: Vec<Vec<i32>> = Vec::new();
     let mut cells = 0_usize;
 
     for distance in 0..=maximum {
@@ -87,9 +209,12 @@ fn trace_atoms(
         let depth = signed(distance)?;
         for position in 0..width {
             budget.checkpoint()?;
-            let diagonal = signed(position)?
-                .checked_mul(2)
-                .and_then(|value| value.checked_sub(depth))
+            let signed_pos = signed(position)?;
+            // `position - depth <= 0` so `(position - depth) + position` stays
+            // in `[-depth, +depth]` without overflowing `i32` on large distances.
+            let diagonal = signed_pos
+                .checked_sub(depth)
+                .and_then(|value| value.checked_add(signed_pos))
                 .ok_or(DiffError::ArithmeticOverflow)?;
             let mut x = if distance == 0 {
                 0
@@ -132,7 +257,7 @@ fn trace_atoms(
 }
 
 fn backtrack(
-    trace: &[Vec<isize>],
+    trace: &[Vec<i32>],
     distance: usize,
     old_start: usize,
     new_start: usize,
@@ -159,12 +284,10 @@ fn backtrack(
         let previous = &trace[depth - 1];
         let diagonal = x.checked_sub(y).ok_or(DiffError::ArithmeticOverflow)?;
         let signed_depth = signed(depth)?;
-        let position = unsigned(
-            diagonal
-                .checked_add(signed_depth)
-                .ok_or(DiffError::ArithmeticOverflow)?
-                / 2,
-        )?;
+        let sum = i64::from(diagonal)
+            .checked_add(i64::from(signed_depth))
+            .ok_or(DiffError::ArithmeticOverflow)?;
+        let position = usize::try_from(sum / 2).map_err(|_| DiffError::ArithmeticOverflow)?;
         let insertion =
             position == 0 || (position != depth && previous[position - 1] < previous[position]);
         let previous_position = if insertion { position } else { position - 1 };
@@ -226,7 +349,7 @@ fn backtrack(
     Ok(reversed)
 }
 
-fn reserve<T>(count: usize) -> Result<Vec<T>, DiffError> {
+pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, DiffError> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
@@ -234,10 +357,10 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, DiffError> {
     Ok(values)
 }
 
-fn signed(value: usize) -> Result<isize, DiffError> {
-    isize::try_from(value).map_err(|_| DiffError::ArithmeticOverflow)
+fn signed(value: usize) -> Result<i32, DiffError> {
+    i32::try_from(value).map_err(|_| DiffError::ArithmeticOverflow)
 }
 
-fn unsigned(value: isize) -> Result<usize, DiffError> {
+fn unsigned(value: i32) -> Result<usize, DiffError> {
     usize::try_from(value).map_err(|_| DiffError::ArithmeticOverflow)
 }

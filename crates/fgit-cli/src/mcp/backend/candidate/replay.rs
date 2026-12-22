@@ -137,14 +137,17 @@ const fn source_error(error: &MergeSourceError) -> ToolError {
         _ => ToolError::failed("replay_preparation_failed"),
     }
 }
-const fn preparation_error(error: &PreparationError) -> ToolError {
+fn preparation_error(error: &PreparationError) -> ToolError {
     match error {
         PreparationError::InvalidLimits
         | PreparationError::InvalidMetadata
         | PreparationError::InvalidPrefix
         | PreparationError::ObjectFormat => ToolError::invalid("invalid_replay_inputs"),
-        PreparationError::Budget(_) => ToolError::failed("resource_limit"),
         PreparationError::Source(error) => source_error(error),
+        error if error.is_resource_limit() => match error.resource_limit_detail() {
+            Some(detail) => ToolError::failed_with_detail("resource_limit", detail),
+            None => ToolError::failed("resource_limit"),
+        },
         _ => ToolError::failed("replay_preparation_failed"),
     }
 }

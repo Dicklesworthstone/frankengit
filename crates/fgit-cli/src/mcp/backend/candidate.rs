@@ -32,26 +32,33 @@ fn preparation_work_refusal(
     use fgit_node::NodeWorkspaceRefusal;
     use fgit_types::RefusalCode;
 
-    let (resource, cancelled) = match error {
-        NodeWorkspaceRefusal::Cancelled { .. } => (false, true),
-        NodeWorkspaceRefusal::MergePreparation(error) => {
-            (error.is_resource_limit(), error.is_cancelled())
-        }
+    let (resource, detail, cancelled) = match error {
+        NodeWorkspaceRefusal::Cancelled { .. } => (false, None, true),
+        NodeWorkspaceRefusal::MergePreparation(error) => (
+            error.is_resource_limit(),
+            error.resource_limit_detail(),
+            error.is_cancelled(),
+        ),
         NodeWorkspaceRefusal::RebasePreparation(error) => {
-            (error.is_resource_refusal(), error.is_cancelled())
+            (error.is_resource_refusal(), None, error.is_cancelled())
         }
-        NodeWorkspaceRefusal::MergePack(error) => (error.is_resource_limit(), error.is_cancelled()),
+        NodeWorkspaceRefusal::MergePack(error) => {
+            (error.is_resource_limit(), None, error.is_cancelled())
+        }
         NodeWorkspaceRefusal::MergeValidation(
             ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
             | ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded),
-        ) => (true, false),
+        ) => (true, None, false),
         NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
             RefusalCode::CancellationInProgress,
-        )) => (false, true),
+        )) => (false, None, true),
         _ => return None,
     };
     if resource {
-        Some(ToolError::failed("resource_limit"))
+        Some(match detail {
+            Some(detail) => ToolError::failed_with_detail("resource_limit", detail),
+            None => ToolError::failed("resource_limit"),
+        })
     } else if cancelled {
         Some(ToolError::failed(cancelled_code))
     } else {

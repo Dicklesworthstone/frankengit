@@ -60,6 +60,10 @@ fn opt_in_profiles_keep_exact_queue_and_pull_coordinates() {
             ("path-merge-v1", MergeProfile::PathMergeV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
             (
+                "builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
+            (
                 "recursive-path-merge-v1",
                 MergeProfile::RecursivePathMergeV1,
             ),

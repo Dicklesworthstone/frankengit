@@ -14,7 +14,9 @@ use fgit_admission::merge::native::queue::{
 };
 use fgit_forge::QueueNumber;
 use fgit_forge::event::NativeMerge;
-use fgit_forge::preparation::{MergePreparation, MergeProfile};
+use fgit_forge::preparation::MergePreparation;
+#[cfg(test)]
+use fgit_forge::preparation::MergeProfile;
 use fgit_node::NodeWorkspaceRefusal;
 use fgit_types::RepositoryIncarnationId;
 
@@ -132,16 +134,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
             "snapshot_token".into(),
             text(head_token(prepared.source_head)),
         ),
-        (
-            "merge_profile".into(),
-            text(match preparation.profile {
-                MergeProfile::PathMergeV1 => "path-merge-v1",
-                MergeProfile::ExactRenamesV1 => "exact-renames-v1",
-                MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
-                MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
-                MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
-            }),
-        ),
+        ("merge_profile".into(), text(preparation.profile.as_str())),
         ("method".into(), text(merge_method_name(preparation.style))),
         ("complete".into(), Value::Bool(true)),
     ]);

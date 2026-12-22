@@ -18,7 +18,7 @@ use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 
 use super::super::publication_support::{quote, set_once};
 
-pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local [--profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1] --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
+pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local [--profile path-v1|exact-renames-v1|builtin-attributes-v1|builtin-attributes-compact-v2|recursive-path-merge-v1|compact-path-merge-v1] --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct Options {
@@ -40,7 +40,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     }
     if arguments == ["prepare", "--help"] {
         println!(
-            "{USAGE}\n\nThe default is builtin-attributes-v1. Select path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, or builtin-attributes-v1 for path merging with stable, bounded built-in .gitattributes rules. Applicable external drivers and unsupported attribute syntax refuse. Select recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses; conflicting ancestor merges refuse. Select compact-path-merge-v1 for exact-path merging with bounded compact Myers line alignment. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
+            "{USAGE}\n\nThe default is builtin-attributes-v1. Select builtin-attributes-compact-v2 for built-in .gitattributes rules with trimmed 4-byte compact Myers traces and 16 MiB / 400,000-line / 8M-cell limits (with whole-merge and shared concurrent memory budgets), path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses, or compact-path-merge-v1 for legacy compact Myers line alignment. Applicable external drivers and unsupported attribute syntax refuse. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
         );
         return Ok(());
     }
@@ -217,6 +217,7 @@ const fn profile_name(profile: MergeProfile) -> &'static str {
         MergeProfile::PathMergeV1 => "path-v1",
         MergeProfile::ExactRenamesV1 => "exact-renames-v1",
         MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
+        MergeProfile::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
         MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
         MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
     }
@@ -301,10 +302,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                         "path-v1" => MergeProfile::PathMergeV1,
                         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
                         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
+                        "builtin-attributes-compact-v2" => MergeProfile::BuiltinAttributesCompactV2,
                         "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
                         "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
                         _ => return Err(
-                            "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1"
+                            "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1"
                                 .to_owned(),
                         ),
                     };
@@ -548,6 +550,10 @@ mod tests {
             ("path-v1", MergeProfile::PathMergeV1),
             ("exact-renames-v1", MergeProfile::ExactRenamesV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
+            (
+                "builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
             (
                 "recursive-path-merge-v1",
                 MergeProfile::RecursivePathMergeV1,

@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     CommitGraph, DiffError, DiffOptions, DiffProfile, DiffResult, Edit, MergeBaseError,
-    MergeBaseLimits, MergeBaseResult, Span, TreeEntry, TreeMode, diff_with_cancellation,
+    MergeBaseLimits, MergeBaseResult, Span, TreeEntry, TreeMode, diff_with_cancellation_and_work,
     merge_bases_all,
 };
 
@@ -249,7 +249,25 @@ pub fn merge_content_with_cancellation<Cancellation>(
 where
     Cancellation: MergeCancellation,
 {
-    merge_content_with_base_count(base, ours, theirs, options, cancellation, 1)
+    merge_content_with_base_count_and_work(base, ours, theirs, options, cancellation, 1)
+        .map(|(result, _work)| result)
+}
+
+/// Cancellation-aware content merge that also returns total consumed work units
+/// across both input diffs and three-way hunk assembly. Callers composing
+/// multi-file merges can charge the returned count against one whole-merge
+/// work budget while keeping every per-file result identical.
+pub fn merge_content_with_cancellation_and_work<Cancellation>(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    options: ContentMergeOptions,
+    cancellation: &Cancellation,
+) -> Result<(ContentMergeResult, usize), ContentMergeError>
+where
+    Cancellation: MergeCancellation,
+{
+    merge_content_with_base_count_and_work(base, ours, theirs, options, cancellation, 1)
 }
 
 /// Merge a canonically ordered set of best common ancestors. The recursive
@@ -355,6 +373,21 @@ fn merge_content_with_base_count<Cancellation>(
 where
     Cancellation: MergeCancellation,
 {
+    merge_content_with_base_count_and_work(base, ours, theirs, options, cancellation, base_count)
+        .map(|(result, _work)| result)
+}
+
+fn merge_content_with_base_count_and_work<Cancellation>(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    options: ContentMergeOptions,
+    cancellation: &Cancellation,
+    base_count: usize,
+) -> Result<(ContentMergeResult, usize), ContentMergeError>
+where
+    Cancellation: MergeCancellation,
+{
     check_input_bytes(base, ours, theirs, options.limits.max_input_bytes)?;
     check_cancelled(cancellation)?;
     let receipt = ContentMergeReceipt {
@@ -365,26 +398,29 @@ where
         base_count,
     };
     if ours == theirs {
-        return clean_result(ours, options.limits.max_output_bytes, receipt);
+        return clean_result(ours, options.limits.max_output_bytes, receipt)
+            .map(|result| (result, 0));
     }
     if base == ours {
-        return clean_result(theirs, options.limits.max_output_bytes, receipt);
+        return clean_result(theirs, options.limits.max_output_bytes, receipt)
+            .map(|result| (result, 0));
     }
     if base == theirs {
-        return clean_result(ours, options.limits.max_output_bytes, receipt);
+        return clean_result(ours, options.limits.max_output_bytes, receipt)
+            .map(|result| (result, 0));
     }
     if is_binary(base) || is_binary(ours) || is_binary(theirs) {
-        return binary_conflict(base, ours, theirs, options, receipt);
+        return binary_conflict(base, ours, theirs, options, receipt).map(|result| (result, 0));
     }
 
     // Forward the same request probe into both expensive diff computations.
     // A check only between them cannot interrupt Myers/LCS/anchor work.
     let is_cancelled = || cancellation.is_cancelled();
-    let ours_diff =
-        diff_with_cancellation(base, ours, options.profile.diff_options, &is_cancelled)?;
+    let (ours_diff, ours_work) =
+        diff_with_cancellation_and_work(base, ours, options.profile.diff_options, &is_cancelled)?;
     check_cancelled(cancellation)?;
-    let theirs_diff =
-        diff_with_cancellation(base, theirs, options.profile.diff_options, &is_cancelled)?;
+    let (theirs_diff, theirs_work) =
+        diff_with_cancellation_and_work(base, theirs, options.profile.diff_options, &is_cancelled)?;
     check_cancelled(cancellation)?;
     let mut work = WorkBudget::new(options.limits.max_work_steps);
     let ours_changes =
@@ -395,7 +431,7 @@ where
         &mut work,
         cancellation,
     )?;
-    merge_change_lists(
+    let result = merge_change_lists(
         base,
         &ours_changes,
         &theirs_changes,
@@ -403,7 +439,12 @@ where
         cancellation,
         receipt,
         &mut work,
-    )
+    )?;
+    let assembly_work = work.limit - work.remaining;
+    let total_work = ours_work
+        .saturating_add(theirs_work)
+        .saturating_add(assembly_work);
+    Ok((result, total_work))
 }
 
 fn clean_result(

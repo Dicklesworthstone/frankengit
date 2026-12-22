@@ -191,12 +191,13 @@ pub fn encode_milestone_history_page_for_archive(
     )
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub(super) status: Status,
     pub(super) code: &'static str,
     pub(super) outcome_unknown: bool,
     pub(super) degradation: Option<(crate::degradation_runtime::FailureClass, bool)>,
+    pub(super) detail: Option<String>,
 }
 
 pub(in super::super) fn evaluate_hosted_degradation_receipt(
@@ -227,7 +228,12 @@ impl ApiError {
             code,
             outcome_unknown: false,
             degradation: None,
+            detail: None,
         }
+    }
+    pub(super) fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
     pub(super) const fn with_degradation(
         mut self,
@@ -271,6 +277,7 @@ impl ApiError {
                 crate::degradation_runtime::FailureClass::AuthorityUnavailable,
                 true,
             )),
+            detail: None,
         }
     }
 
@@ -304,6 +311,7 @@ impl ApiError {
             code,
             outcome_unknown: mutation && matches!(status, Status::Unavailable),
             degradation,
+            detail: None,
         }
     }
     pub(super) fn send(self, writer: &mut impl Write, version: HttpVersion) -> io::Result<()> {
@@ -318,10 +326,12 @@ impl ApiError {
         let evaluated = self
             .degradation
             .map(|(class, refused)| evaluate_hosted_degradation_receipt(class, refused));
-        let format_detail = if matches!(self.status, Status::UnauthorizedMalformedToken) {
-            ",\"detail\":\"token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>\""
+        let format_detail = if let Some(detail) = &self.detail {
+            format!(",\"detail\":{}", output::quote(detail))
+        } else if matches!(self.status, Status::UnauthorizedMalformedToken) {
+            ",\"detail\":\"token has an unsupported format; accepted token formats are 64 lowercase hexadecimal characters, fg_pat_<64 lowercase hex>, or fgagent_<64 lowercase hex>\"".to_owned()
         } else {
-            ""
+            String::new()
         };
         let body = match evaluated {
             Some(receipt) => format!(

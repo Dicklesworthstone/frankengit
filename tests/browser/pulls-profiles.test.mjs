@@ -11,7 +11,7 @@ import { token, reviewer, page, show, json, options, webcrypto, deferred } from 
 import { fakeDocument, until } from './helpers/pulls-workflow-fixture.mjs';
 
 const recursiveProfile = 'recursive-path-merge-v1';
-const profiles = ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', recursiveProfile, 'compact-path-merge-v1'];
+const profiles = ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2', recursiveProfile, 'compact-path-merge-v1'];
 const commitMetadata = { author: 'Test <test@example.invalid>', committer: 'Test <test@example.invalid>', timestamp: 1, message: 'Exact candidate\n' };
 const response = (f, metadata) => ({ status: 200, type: f.type, value: f.mixed(metadata) });
 function preparationMetadata(f, profile, singleton = false) {
@@ -20,7 +20,7 @@ function preparationMetadata(f, profile, singleton = false) {
   } } : {}) };
 }
 function conflictReport(f, profile) {
-  const note = profile === 'builtin-attributes-v1'
+  const note = ['builtin-attributes-v1', 'builtin-attributes-compact-v2'].includes(profile)
     ? { attribute_message: 'Cannot merge a because .gitattributes line 7 selects unsupported merge=union. No driver ran.' } : {};
   return { ...preparationMetadata(f, profile), state: 'conflicted', candidate: null, bundle: null, merge_base: f.fields.merge_base,
     conflicts: [{ ...note, path_hex: '61', kind: 'attributes_require_driver', base: null,
@@ -157,7 +157,7 @@ test('a substituted profile cannot install either a candidate or a resolver or t
 });
 
 test('non-path conflicts stay diagnostic and cannot enter direct-path resolution', async () => {
-  for (const profile of profiles.filter(name => !['path-merge-v1', 'builtin-attributes-v1'].includes(name))) {
+  for (const profile of profiles.filter(name => !['path-merge-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2'].includes(name))) {
     const f = fixture(), report = conflictReport(f, profile);
     const { client, calls } = await connected(f, () => json(report, 409));
     const result = await client.prepareAndInspect(1, f.selected, commitMetadata, 'merge-commit', profile);
@@ -196,6 +196,7 @@ async function mounted({ conflicted = false, inspection = null } = {}) {
 test('recursive profile is selectable in both served pages and retains preparation evidence for display and download', async () => {
   for (const name of ['pulls', 'queues']) {
     const html = await readFile(new URL(`../../crates/fgit-node/src/smart_http/server/browser/${name}.html`, import.meta.url), 'utf8');
+    assert.match(html, /<option value="builtin-attributes-compact-v2">Built-in attribute rules \(compact large-file v2\)<\/option>/);
     assert.match(html, /<option value="recursive-path-merge-v1">Recursive path merge \(multiple merge bases\)<\/option>/);
     assert.match(html, /<option value="compact-path-merge-v1">Compact Myers path merge<\/option>/);
   }
@@ -234,7 +235,7 @@ test('default preparation explains a blocked driver without granting publication
 });
 
 test('mounted selector sends the chosen profile and changing it invalidates inspected work', async () => {
-  for (const profile of ['builtin-attributes-v1', 'compact-path-merge-v1']) {
+  for (const profile of ['builtin-attributes-compact-v2', 'builtin-attributes-v1', 'compact-path-merge-v1']) {
     const h = await mounted(); assert.equal(h.node('candidate-profile').value, 'builtin-attributes-v1');
     h.select(profile); h.submit();
     await until(() => h.ui.client.candidate && !h.node('prepare-candidate').disabled);
@@ -244,6 +245,20 @@ test('mounted selector sends the chosen profile and changing it invalidates insp
     assert.equal(h.ui.client.candidate, null); assert.equal(h.node('review-stage').disabled, true);
     h.ui.disconnect();
   }
+});
+
+test('size limit refusals surface text file path, limit, and local-merge remedy clearly', async () => {
+  const f = fixture();
+  const detail = "merge limit exceeded for 'src/huge.rs': input size 16777217 bytes exceeds max_text_bytes limit 16777216 bytes (base, target, and source combined); merge locally and push";
+  const { client } = await connected(f, () => json({
+    type: 'pull_request_error', schema_version: 1, code: 'resource_limit', outcome_unknown: false, detail,
+  }, 413));
+  await assert.rejects(
+    client.prepareAndInspect(1, f.selected, commitMetadata),
+    error => error.status === 413 && error.code === 'resource_limit' && error.message === detail,
+  );
+  assert.equal(client.candidate, null); assert.equal(client.conflict, null);
+  client.disconnect();
 });
 
 test('mounted non-path conflicts hide resolution until a new direct-path preparation is requested', async () => {

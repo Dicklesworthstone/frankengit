@@ -186,11 +186,12 @@ pub fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
             "path" => MergeProfile::PathMergeV1,
             "exact-renames" => MergeProfile::ExactRenamesV1,
             "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
+            "builtin-attributes-compact-v2" => MergeProfile::BuiltinAttributesCompactV2,
             "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
             "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
             _ => {
                 return Err(
-                "--merge-profile must be path, exact-renames, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1".into(),
+                "--merge-profile must be path, exact-renames, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1".into(),
             );
             }
         };
@@ -422,6 +423,10 @@ mod tests {
     fn opt_in_profiles_reach_native_watch_without_changing_custody_or_metadata() {
         let baseline = parse(&fields()).unwrap().unwrap();
         for (name, profile) in [
+            (
+                "builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
             (
                 "recursive-path-merge-v1",
                 MergeProfile::RecursivePathMergeV1,

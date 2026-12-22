@@ -187,6 +187,7 @@ impl PullRequestMergeWatchConfig {
             MergeProfile::PathMergeV1 => "path",
             MergeProfile::ExactRenamesV1 => "exact-renames",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
+            MergeProfile::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
             MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
         }

@@ -119,6 +119,10 @@ fn closed_shapes_reject_authority_overrides_missing_fields_and_unsafe_or_partial
     for (name, expected) in [
         ("path-merge-v1", "path-merge-v1"),
         ("builtin-attributes-v1", "builtin-attributes-v1"),
+        (
+            "builtin-attributes-compact-v2",
+            "builtin-attributes-compact-v2",
+        ),
     ] {
         let mut selected = original.clone();
         selected.insert("merge_profile".into(), text(name));

@@ -250,7 +250,9 @@ pub fn prepare_resolved_merge_with_options<S: MergeObjectSource>(
     style: MergeCommitStyle,
 ) -> Result<ResolvedMerge, ResolutionError> {
     let attributes = match profile {
-        MergeProfile::BuiltinAttributesV1 => attributes::Context::builtin(),
+        MergeProfile::BuiltinAttributesCompactV2 | MergeProfile::BuiltinAttributesV1 => {
+            attributes::Context::builtin()
+        }
         MergeProfile::PathMergeV1 => attributes::Context::legacy(false),
         _ => return Err(ResolutionError::InvalidInputs),
     };

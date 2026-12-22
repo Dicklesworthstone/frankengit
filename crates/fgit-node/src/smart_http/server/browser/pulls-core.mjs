@@ -805,6 +805,24 @@ export class Transport {
       if (!statuses.includes(response.status)) {
         const error = apiError(response.status);
         if (this.#artifacts && response.status === 404) error.message = 'Artifact or repository unavailable.';
+        const mergeLimitRoute = /^(?:pulls|queues)\/[1-9][0-9]*\/(?:prepare(?:-prefix)?|resolve)$/.test(path);
+        if (mergeLimitRoute && response.status === 413
+            && /^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+          try {
+            check();
+            const bytes = await readBytes(response, controller.signal, 4096, check);
+            check();
+            const payload = json(bytes);
+            if (payload?.code === 'resource_limit' && typeof payload?.detail === 'string'
+                && /^[\x20-\x7e]{1,512}$/.test(payload.detail)) {
+              error.code = payload.code;
+              error.message = payload.detail;
+            }
+          } catch (cause) {
+            if (epoch !== this.#epoch) throw cause;
+          }
+          if (epoch !== this.#epoch) fail('Connection superseded.');
+        }
         // Only this closed read endpoint exposes a small diagnostic code. Never
         // render server prose, accept an error as a result, or broaden statuses.
         if (this.#search && ['source/search-index', 'source/search-symbols-index', 'source/search-initial', 'source/context-initial', 'source/search-progressive'].includes(path) && response.status === 409

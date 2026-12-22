@@ -87,12 +87,17 @@ fn opt_in_selection_is_advertised_and_preserves_pinned_input() {
     let Value::Array(choices) = &profile["enum"] else {
         panic!("merge profile schema must enumerate supported versions")
     };
+    assert!(choices.contains(&text("builtin-attributes-compact-v2")));
     assert!(choices.contains(&text("builtin-attributes-v1")));
     assert!(choices.contains(&text("compact-path-merge-v1")));
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut args = input(format);
         let baseline = parse(&args, format).unwrap();
         for (name, profile) in [
+            (
+                "builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
             ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
         ] {
@@ -281,6 +286,7 @@ fn explicit_profiles_and_native_work_limits_are_closed_before_io() {
         "path-merge-v1",
         "exact-renames-v1",
         "builtin-attributes-v1",
+        "builtin-attributes-compact-v2",
         "recursive-path-merge-v1",
         "compact-path-merge-v1",
     ] {

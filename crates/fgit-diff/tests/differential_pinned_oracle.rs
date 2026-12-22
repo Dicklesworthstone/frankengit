@@ -301,6 +301,7 @@ const fn profile_name(profile: DiffProfile) -> &'static str {
         DiffProfile::Patience => "patience",
         DiffProfile::Histogram => "histogram",
         DiffProfile::MyersCompact => "myers-compact",
+        DiffProfile::MyersCompactTrimmed => "myers-compact-trimmed",
     }
 }
 
@@ -353,6 +354,7 @@ fn run_diff_cases(corpus: &Path, artifact_directory: &Path) -> Result<usize, Dif
             DiffProfile::Patience,
             DiffProfile::Histogram,
             DiffProfile::MyersCompact,
+            DiffProfile::MyersCompactTrimmed,
         ] {
             let profile_label = profile_name(profile);
             let first = match diff(&old, &new, diff_options(profile)) {

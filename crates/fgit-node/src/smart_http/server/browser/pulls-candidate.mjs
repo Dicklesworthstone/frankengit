@@ -54,15 +54,16 @@ export function attributeMessage(row) {
   return message;
 }
 export const DEFAULT_MERGE_PROFILE = 'builtin-attributes-v1';
-export function replayProfile(value = DEFAULT_MERGE_PROFILE) {
+export const DEFAULT_REPLAY_PROFILE = 'builtin-attributes-v1';
+export function replayProfile(value = DEFAULT_REPLAY_PROFILE) {
   if (!['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1'].includes(value)) fail('Choose a supported replay merge profile.');
   return value;
 }
 export function supportsResolution(profile) {
-  return profile === DEFAULT_MERGE_PROFILE || profile === 'path-merge-v1';
+  return profile === DEFAULT_MERGE_PROFILE || profile === 'builtin-attributes-v1' || profile === 'path-merge-v1';
 }
 export function mergeProfile(value) {
-  if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
+  if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
   return value;
 }
 // Preparation evidence, not publication authority. The native inspector checks

@@ -228,7 +228,11 @@ pub(super) fn schema() -> Value {
             ("type", text("string")),
             (
                 "enum",
-                Value::Array(vec![text("builtin-attributes-v1"), text("path-merge-v1")]),
+                Value::Array(vec![
+                    text("builtin-attributes-compact-v2"),
+                    text("builtin-attributes-v1"),
+                    text("path-merge-v1"),
+                ]),
             ),
             ("default", text(MergeProfile::default().as_str())),
             (

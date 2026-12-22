@@ -2757,10 +2757,10 @@ fn serve_connection_with_ingress(
             });
         }
         let default_branch_request = if default_branch_api {
-            Some(default_branch::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?)
+            Some(
+                default_branch::Request::parse(&envelope)
+                    .map_err(|error| api_error.insert(error).status)?,
+            )
         } else {
             None
         };
@@ -2772,19 +2772,19 @@ fn serve_connection_with_ingress(
         }
         let graph_view_request = if default_branch_request.is_none() && graph_views_api {
             writer.preserve_request_deadline = true;
-            Some(graph_views::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?)
+            Some(
+                graph_views::Request::parse(&envelope)
+                    .map_err(|error| api_error.insert(error).status)?,
+            )
         } else {
             None
         };
         let protection_request =
             if default_branch_request.is_none() && graph_view_request.is_none() && protection_api {
-                Some(protection::Request::parse(&envelope).map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?)
+                Some(
+                    protection::Request::parse(&envelope)
+                        .map_err(|error| api_error.insert(error).status)?,
+                )
             } else {
                 None
             };
@@ -2796,10 +2796,10 @@ fn serve_connection_with_ingress(
             && protection_request.is_none()
             && queue_api
         {
-            Some(queues::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?)
+            Some(
+                queues::Request::parse(&envelope)
+                    .map_err(|error| api_error.insert(error).status)?,
+            )
         } else {
             None
         };
@@ -2812,10 +2812,10 @@ fn serve_connection_with_ingress(
             && queue_request.is_none()
             && source_api
         {
-            Some(source::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?)
+            Some(
+                source::Request::parse(&envelope)
+                    .map_err(|error| api_error.insert(error).status)?,
+            )
         } else {
             None
         };
@@ -2833,10 +2833,7 @@ fn serve_connection_with_ingress(
             && queue_request.is_none()
             && source_request.is_none()
         {
-            pulls::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?
+            pulls::Request::parse(&envelope).map_err(|error| api_error.insert(error).status)?
         } else {
             None
         };
@@ -2854,10 +2851,10 @@ fn serve_connection_with_ingress(
             && pull_request.is_none()
             && discussion_api
         {
-            Some(discussions::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?)
+            Some(
+                discussions::Request::parse(&envelope)
+                    .map_err(|error| api_error.insert(error).status)?,
+            )
         } else {
             None
         };
@@ -2872,10 +2869,7 @@ fn serve_connection_with_ingress(
             && pull_request.is_none()
             && discussion_request.is_none()
         {
-            issues::Request::parse(&envelope).map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?
+            issues::Request::parse(&envelope).map_err(|error| api_error.insert(error).status)?
         } else {
             None
         };
@@ -2904,59 +2898,32 @@ fn serve_connection_with_ingress(
         let mut source_read_grant = None;
         let session = if let Some(request) = &default_branch_request {
             default_branch::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
-                .map_err(|error| {
-                api_error = Some(error);
-                error.status
-            })?
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &graph_view_request {
             graph_views::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &protection_request {
             protection::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &queue_request {
-            queues::authenticate(request, &envelope, &bytes[..envelope.consumed], profile).map_err(
-                |error| {
-                    api_error = Some(error);
-                    error.status
-                },
-            )?
+            queues::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &source_request {
             source::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
                 .map(|(session, read)| {
                     source_read_grant = read;
                     session
                 })
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &pull_request {
-            pulls::authenticate(request, &envelope, &bytes[..envelope.consumed], profile).map_err(
-                |error| {
-                    api_error = Some(error);
-                    error.status
-                },
-            )?
+            pulls::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &discussion_request {
             discussions::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?
+                .map_err(|error| api_error.insert(error).status)?
         } else if let Some(request) = &issue_request {
-            issues::authenticate(request, &envelope, &bytes[..envelope.consumed], profile).map_err(
-                |error| {
-                    api_error = Some(error);
-                    error.status
-                },
-            )?
+            issues::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
+                .map_err(|error| api_error.insert(error).status)?
         } else {
             authenticated_session(
                 git_request.as_ref().ok_or(Status::BadRequest)?,
@@ -3096,10 +3063,7 @@ fn serve_connection_with_ingress(
                     profile.maximum_response_bytes,
                     &admission_deadline,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3111,10 +3075,7 @@ fn serve_connection_with_ingress(
                     profile.maximum_response_bytes,
                     &admission_deadline,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3128,10 +3089,7 @@ fn serve_connection_with_ingress(
                     profile.http,
                     profile.maximum_response_bytes,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3145,10 +3103,7 @@ fn serve_connection_with_ingress(
                     profile.http,
                     profile.maximum_response_bytes,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3166,10 +3121,7 @@ fn serve_connection_with_ingress(
                         &mut writer,
                         version,
                     )
-                    .map_err(|error| {
-                        api_error = Some(error);
-                        error.status
-                    })?;
+                    .map_err(|error| api_error.insert(error).status)?;
                 } else {
                     let reply = source::execute(
                         &node,
@@ -3183,10 +3135,7 @@ fn serve_connection_with_ingress(
                         profile.maximum_response_bytes,
                         &admission_deadline,
                     )
-                    .map_err(|error| {
-                        api_error = Some(error);
-                        error.status
-                    })?;
+                    .map_err(|error| api_error.insert(error).status)?;
                     reply
                         .send(&mut writer, version)
                         .map_err(|_| Status::Unavailable)?;
@@ -3202,10 +3151,7 @@ fn serve_connection_with_ingress(
                     profile.maximum_response_bytes,
                     &admission_deadline,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3219,10 +3165,7 @@ fn serve_connection_with_ingress(
                     profile.http,
                     profile.maximum_response_bytes,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;
@@ -3236,10 +3179,7 @@ fn serve_connection_with_ingress(
                     profile.http,
                     profile.maximum_response_bytes,
                 )
-                .map_err(|error| {
-                    api_error = Some(error);
-                    error.status
-                })?;
+                .map_err(|error| api_error.insert(error).status)?;
                 reply
                     .send(&mut writer, version)
                     .map_err(|_| Status::Unavailable)?;

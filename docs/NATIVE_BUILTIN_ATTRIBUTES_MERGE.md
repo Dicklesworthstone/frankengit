@@ -1,7 +1,8 @@
 # Native merges with built-in attributes
 
-The default `builtin-attributes-v1` preparation profile permits ordinary text
-merges in repositories containing `.gitattributes`. It evaluates supported rules
+The `builtin-attributes-v1` preparation profile and the large-file
+`builtin-attributes-compact-v2` profile permit ordinary text merges in
+repositories containing `.gitattributes`. They evaluate supported rules
 for the particular path being merged. For example, an unchanged declaration
 
 ```gitattributes
@@ -12,10 +13,19 @@ does not prevent a clean two-sided merge of `src/main.rs`. A two-sided content
 merge of a matching `.bin` file still reports `AttributesRequireDriver`: the
 native planner never executes the LFS merge driver or another external program.
 
+`builtin-attributes-compact-v2` builds on `builtin-attributes-v1` with common
+prefix/suffix trimming (`MyersCompactTrimmed`), 4-byte `i32` compact Myers
+traces (8,000,000 cells = 32 MB), per-file ceilings of 16 MiB (three versions
+combined), 400,000 lines, and 100,000,000 work steps, whole-merge cumulative
+ceilings of 64 MiB and 200,000,000 work steps, and a shared 128 MiB concurrent
+merge memory budget across CLI, HTTP, browser, queue, and MCP surfaces. Legacy
+`builtin-attributes-v1` retains its original 1 MiB / 16,384-line / 262,144-cell
+/ 1,000,000-step limits unchanged.
+
 The comparison uses only the named snapshots. `path-v1` / `path-merge-v1` retain
 their conservative refusal when ancestor attributes affect a content merge;
 `exact-renames-v1` retains its existing content-identical rename semantics.
-The new profile does not combine rename detection with attribute evaluation,
+The profile does not combine rename detection with attribute evaluation,
 and it does not claim Git `ort` equivalence.
 
 ## Prepare a candidate
@@ -23,7 +33,7 @@ and it does not claim Git `ort` equivalence.
 ```sh
 frankengit merge prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main /tmp/attributes-candidate.bundle \
-  --trusted-local --profile builtin-attributes-v1 \
+  --trusted-local --profile builtin-attributes-compact-v2 \
   --source-ref refs/heads/topic \
   --author 'Reviewer <reviewer@example.test>' \
   --timestamp 1788883200 --message 'Merge topic with native attribute rules'
@@ -37,18 +47,21 @@ apply the candidate through the existing native merge admission flow.
 attribute evaluation. Both SHA-1 and SHA-256 repositories are supported.
 
 Omitting the algorithm selects `builtin-attributes-v1` for merge, queue
-preparation, workflow watch, cherry-pick, revert and rebase. The browser sends
-its selection explicitly and checks the echo before inspection. Changing the
-selection invalidates the pending inspection and any prepared work. See the
+preparation, workflow watch, cherry-pick, revert and rebase; pass
+`builtin-attributes-compact-v2` to opt into the large-file compact trace and
+limits until `frankengit-merge-gitattributes-default-jom8r` completes. The
+browser sends its selection explicitly and checks the echo before inspection.
+Changing the selection invalidates the pending inspection and any prepared
+work. See the
 [upgrade notes](SINGLE_NODE_UPGRADE.md#keeping-a-merge-reproducible-across-the-default-change)
 for the precise CLI, HTTP and MCP fields. In particular, MCP uses
 `merge_profile` for pull and queue preparation.
 
-Both the built-in and legacy path profiles support explicit resolution. Use
-the original algorithm again. The two passes share the same attribute context
-and limits. A path merged automatically in the first pass cannot be supplied
-as an override in the second. Exact rename matching remains a separate
-preparation choice.
+`builtin-attributes-compact-v2`, `builtin-attributes-v1`, and the legacy path
+profile all support explicit resolution. Use the original algorithm again. The
+two passes share the same attribute context and limits. A path merged
+automatically in the first pass cannot be supplied as an override in the second.
+Exact rename matching remains a separate preparation choice.
 
 A blocked content merge retains the machine-readable
 `attributes_require_driver` kind over HTTP. An optional `attribute_message`

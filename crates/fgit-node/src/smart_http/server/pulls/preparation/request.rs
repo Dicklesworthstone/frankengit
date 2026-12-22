@@ -732,6 +732,10 @@ mod tests {
         for (suffix, expected) in [
             ("", MergeProfile::BuiltinAttributesV1),
             (
+                "&profile=builtin-attributes-compact-v2",
+                MergeProfile::BuiltinAttributesCompactV2,
+            ),
+            (
                 "&profile=builtin-attributes-v1",
                 MergeProfile::BuiltinAttributesV1,
             ),
@@ -780,6 +784,11 @@ mod tests {
                 for (profile, expected_profile) in [
                     ("path-merge-v1", MergeProfile::PathMergeV1),
                     ("exact-renames-v1", MergeProfile::ExactRenamesV1),
+                    ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
+                    (
+                        "builtin-attributes-compact-v2",
+                        MergeProfile::BuiltinAttributesCompactV2,
+                    ),
                     (
                         "recursive-path-merge-v1",
                         MergeProfile::RecursivePathMergeV1,

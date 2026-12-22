@@ -413,3 +413,213 @@ fn compact_profile_preserves_input_unit_and_work_limits() {
         Err(DiffError::Cancelled)
     );
 }
+
+#[test]
+fn compact_trace_uses_four_byte_cells_within_32_mib_at_eight_million_cells() {
+    assert_eq!(fgit_diff::COMPACT_TRACE_CELL_BYTES, 4);
+    assert_eq!(
+        8_000_000_usize * fgit_diff::COMPACT_TRACE_CELL_BYTES,
+        32_000_000
+    );
+}
+
+#[test]
+fn trimmed_compact_profile_preserves_minimal_distance_and_documents_suffix_tie_versioning() {
+    let corpus = binary_corpus(5);
+    for granularity in [SequenceGranularity::Bytes, SequenceGranularity::Lines] {
+        for old in &corpus {
+            for new in &corpus {
+                let (old_bytes, new_bytes) = if granularity == SequenceGranularity::Lines {
+                    (
+                        old.iter().flat_map(|byte| [*byte, b'\n']).collect(),
+                        new.iter().flat_map(|byte| [*byte, b'\n']).collect(),
+                    )
+                } else {
+                    (old.clone(), new.clone())
+                };
+                let mut trimmed_options = options(granularity);
+                trimmed_options.profile = DiffProfile::MyersCompactTrimmed;
+                let trimmed = diff(&old_bytes, &new_bytes, trimmed_options).unwrap();
+                let oracle = diff(&old_bytes, &new_bytes, options(granularity)).unwrap();
+                assert_eq!(trimmed.algorithm, DiffAlgorithm::MyersCompactTrimmedTrace);
+                assert_eq!(trimmed.apply_to(&old_bytes).unwrap(), new_bytes);
+                assert_eq!(
+                    edit_distance(&trimmed.edits),
+                    edit_distance(&oracle.edits),
+                    "trimmed profile must preserve minimal edit distance on old={old_bytes:?}, new={new_bytes:?}"
+                );
+            }
+        }
+    }
+
+    // Repetitive suffix tie counterexample proving why common-suffix trimming
+    // must be versioned as `MyersCompactTrimmed` rather than altering `MyersCompact`:
+    // `[A, B, C, B, A]` vs `[B, A]` has minimal distance D = 3 under both,
+    // while untrimmed Myers matches the earlier `B` and trimmed anchors the suffix `[B, A]`.
+    let old = b"A\nB\nC\nB\nA\n";
+    let new = b"B\nA\n";
+    let untrimmed = diff(old, new, options(SequenceGranularity::Lines)).unwrap();
+    let trimmed = diff(
+        old,
+        new,
+        DiffOptions {
+            profile: DiffProfile::MyersCompactTrimmed,
+            ..options(SequenceGranularity::Lines)
+        },
+    )
+    .unwrap();
+    assert_eq!(edit_distance(&untrimmed.edits), 3);
+    assert_eq!(edit_distance(&trimmed.edits), 3);
+    assert_eq!(trimmed.apply_to(old).unwrap(), new);
+    assert_ne!(
+        untrimmed.edits, trimmed.edits,
+        "suffix trimming shifts repetitive suffix ties and requires its own versioned profile"
+    );
+}
+
+#[test]
+fn trimmed_compact_profile_matches_untrimmed_on_random_and_repetitive_non_suffix_ambiguous_inputs()
+{
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    // Prefix-only sharing always produces the exact same edit script as untrimmed Myers.
+    for _ in 0..256 {
+        let prefix_len = (random.next() % 40) as usize;
+        let prefix: Vec<u8> = (0..prefix_len)
+            .flat_map(|index| format!("p-{index:04}\n").into_bytes())
+            .collect();
+        let mut old = prefix.clone();
+        let mut new = prefix;
+        for index in 0..((random.next() % 24) as usize) {
+            let symbol = if random.next() & 1 == 0 { "a" } else { "b" };
+            old.extend_from_slice(format!("{symbol}-{}\n", index % 4).as_bytes());
+        }
+        for index in 0..((random.next() % 24) as usize) {
+            let symbol = if random.next() & 1 == 0 { "a" } else { "b" };
+            new.extend_from_slice(format!("{symbol}-{}\n", index % 4).as_bytes());
+        }
+        old.extend_from_slice(b"old-tail-sentinel\n");
+        new.extend_from_slice(b"new-tail-sentinel\n");
+        let untrimmed = diff(&old, &new, options(SequenceGranularity::Lines)).unwrap();
+        let trimmed = diff(
+            &old,
+            &new,
+            DiffOptions {
+                profile: DiffProfile::MyersCompactTrimmed,
+                ..options(SequenceGranularity::Lines)
+            },
+        )
+        .unwrap();
+        assert_eq!(trimmed.edits, untrimmed.edits);
+        assert_eq!(trimmed.apply_to(&old).unwrap(), new);
+    }
+
+    // Disjoint unique prefix and unique suffix around repetitive changed middles
+    // also match untrimmed Myers verbatim while skipping both ends in O(N).
+    for repeat in [1_usize, 8, 64] {
+        let mut old = b"head-0\nhead-1\n".to_vec();
+        let mut new = b"head-0\nhead-1\n".to_vec();
+        for _ in 0..repeat {
+            old.extend_from_slice(b"rep\n");
+        }
+        old.extend_from_slice(b"mid-old\n");
+        for _ in 0..(repeat / 2) {
+            new.extend_from_slice(b"rep\n");
+        }
+        new.extend_from_slice(b"mid-new\n");
+        old.extend_from_slice(b"tail-0\ntail-1\n");
+        new.extend_from_slice(b"tail-0\ntail-1\n");
+        let untrimmed = diff(&old, &new, options(SequenceGranularity::Lines)).unwrap();
+        let trimmed = diff(
+            &old,
+            &new,
+            DiffOptions {
+                profile: DiffProfile::MyersCompactTrimmed,
+                ..options(SequenceGranularity::Lines)
+            },
+        )
+        .unwrap();
+        assert_eq!(trimmed.edits, untrimmed.edits);
+        assert_eq!(trimmed.apply_to(&old).unwrap(), new);
+    }
+}
+
+#[test]
+fn trimmed_compact_profile_handles_400k_repetitive_lines_and_stops_disjoint_hostiles_inside_work_limit()
+ {
+    let v2_limits = DiffLimits {
+        max_input_bytes: 16 * 1024 * 1024,
+        max_units: 400_000,
+        max_work: 100_000_000,
+        max_trace_cells: 8_000_000,
+    };
+    // 200,000 identical lines on each side = 400,000 lines total with one edit
+    // in the middle: prefix + suffix trimming finishes in linear time and 6 cells.
+    let mut old = Vec::with_capacity(400_000);
+    let mut new = Vec::with_capacity(400_000);
+    for index in 0..200_000_usize {
+        if index == 100_000 {
+            old.extend_from_slice(b"old\n");
+            new.extend_from_slice(b"new\n");
+        } else {
+            old.extend_from_slice(b"a\n");
+            new.extend_from_slice(b"a\n");
+        }
+    }
+    let (result, work) = diff_with_cancellation_and_work(
+        &old,
+        &new,
+        DiffOptions::myers_compact_trimmed_lines(v2_limits),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(result.algorithm, DiffAlgorithm::MyersCompactTrimmedTrace);
+    assert_eq!(result.apply_to(&old).unwrap(), new);
+    assert!(work < 1_000_000, "trimmed repetitive diff work={work}");
+
+    // Hostile: two large files with nothing in common exceed trace cells (32 MiB
+    // cap) and stop cleanly inside the work budget without panic or runaway time.
+    let disjoint_old: Vec<u8> = (0..100_000_usize)
+        .flat_map(|i| format!("o{i:06}\n").into_bytes())
+        .collect();
+    let disjoint_new: Vec<u8> = (0..100_000_usize)
+        .flat_map(|i| format!("n{i:06}\n").into_bytes())
+        .collect();
+    let hostile_err = diff(
+        &disjoint_old,
+        &disjoint_new,
+        DiffOptions::myers_compact_trimmed_lines(DiffLimits {
+            max_work: 20_000_000,
+            max_trace_cells: 8_000_000,
+            ..v2_limits
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(hostile_err, DiffError::WorkExceeded { limit: 20_000_000 });
+}
+
+#[test]
+fn trimmed_compact_profile_honors_every_cancellation_checkpoint() {
+    let old = b"same-head\nalpha\nbeta\nsame-tail\n";
+    let new = b"same-head\ngamma\nbeta\ndelta\nsame-tail\n";
+    for cells in [0, 6, 4096] {
+        let mut opts = options(SequenceGranularity::Lines);
+        opts.profile = DiffProfile::MyersCompactTrimmed;
+        opts.limits.max_trace_cells = cells;
+        let total = Cell::new(0);
+        let expected = diff_with_cancellation(old, new, opts, &|| {
+            total.set(total.get() + 1);
+            false
+        })
+        .unwrap();
+        for stop in 1..=total.get() {
+            let calls = Cell::new(0);
+            let actual = diff_with_cancellation_and_work(old, new, opts, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() == stop
+            });
+            assert_eq!(actual, Err(DiffError::Cancelled));
+            assert_eq!(calls.get(), stop);
+        }
+        assert_eq!(diff(old, new, opts).unwrap(), expected);
+    }
+}

@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod ancestry;
 pub use ancestry::{AncestryQueryScratch, AncestryQueryWork, CommitAncestryIndex};
 mod compact;
+pub use compact::COMPACT_TRACE_CELL_BYTES;
 mod frontier;
 pub use frontier::frontier_merge_bases_all;
 
@@ -50,6 +51,10 @@ pub enum DiffProfile {
     Histogram,
     /// Deletion-preferred minimal edits with a compact, bounded Myers trace.
     MyersCompact,
+    /// Common prefix/suffix trimming followed by the compact 4-byte Myers trace
+    /// on the narrowed changed middle. Always produces a minimal-distance edit
+    /// script while anchoring matching file ends in O(prefix + suffix) time.
+    MyersCompactTrimmed,
 }
 
 /// Whether bytes are compared independently or as newline-inclusive lines.
@@ -107,6 +112,15 @@ impl DiffOptions {
     }
 
     #[must_use]
+    pub const fn myers_compact_trimmed_lines(limits: DiffLimits) -> Self {
+        Self {
+            profile: DiffProfile::MyersCompactTrimmed,
+            granularity: SequenceGranularity::Lines,
+            limits,
+        }
+    }
+
+    #[must_use]
     pub const fn patience_lines(limits: DiffLimits) -> Self {
         Self {
             profile: DiffProfile::Patience,
@@ -134,6 +148,8 @@ pub enum DiffAlgorithm {
     HistogramAnchored,
     /// Only the D + 1 reachable parity diagonals are retained in trace row D.
     MyersCompactTrace,
+    /// Common prefix and suffix were trimmed before running the compact trace.
+    MyersCompactTrimmedTrace,
 }
 
 /// An exact byte and unit interval in one input sequence.
@@ -523,6 +539,16 @@ fn diff_inner(
             &options.limits,
             &mut budget,
         )?,
+        DiffProfile::MyersCompactTrimmed => compact::minimal_atoms_trimmed(
+            &old_tokens,
+            0,
+            old_tokens.tokens.len(),
+            &new_tokens,
+            0,
+            new_tokens.tokens.len(),
+            &options.limits,
+            &mut budget,
+        )?,
         DiffProfile::Patience => (
             patience_atoms(
                 &old_tokens,
@@ -848,9 +874,12 @@ fn lcs_prefix(
 ) -> Result<Vec<usize>, DiffError> {
     let width = new_end - new_start;
     let storage_len = width.checked_add(1).ok_or(DiffError::ArithmeticOverflow)?;
-    let mut previous = vec![0_usize; storage_len];
+    let mut previous = compact::reserve::<usize>(storage_len)?;
+    previous.resize(storage_len, 0);
+    let mut current = compact::reserve::<usize>(storage_len)?;
+    current.resize(storage_len, 0);
     for old_index in old_start..old_end {
-        let mut current = vec![0_usize; storage_len];
+        current[0] = 0;
         for new_offset in 0..width {
             budget.consume(1)?;
             let new_index = new_start + new_offset;
@@ -862,7 +891,7 @@ fn lcs_prefix(
                 previous[new_offset + 1].max(current[new_offset])
             };
         }
-        previous = current;
+        std::mem::swap(&mut previous, &mut current);
     }
     Ok(previous)
 }
@@ -878,9 +907,12 @@ fn lcs_suffix(
 ) -> Result<Vec<usize>, DiffError> {
     let width = new_end - new_start;
     let storage_len = width.checked_add(1).ok_or(DiffError::ArithmeticOverflow)?;
-    let mut previous = vec![0_usize; storage_len];
+    let mut previous = compact::reserve::<usize>(storage_len)?;
+    previous.resize(storage_len, 0);
+    let mut current = compact::reserve::<usize>(storage_len)?;
+    current.resize(storage_len, 0);
     for old_index in (old_start..old_end).rev() {
-        let mut current = vec![0_usize; storage_len];
+        current[width] = 0;
         for new_offset in (0..width).rev() {
             budget.consume(1)?;
             let new_index = new_start + new_offset;
@@ -892,7 +924,7 @@ fn lcs_suffix(
                 previous[new_offset].max(current[new_offset + 1])
             };
         }
-        previous = current;
+        std::mem::swap(&mut previous, &mut current);
     }
     Ok(previous)
 }
