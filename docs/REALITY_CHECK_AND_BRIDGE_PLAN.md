@@ -1,22 +1,22 @@
 # FrankenGit reality check and bridge plan
 
-## December 21, 2026 — assessment from `736b09a8c` to `bdb749db8`
+## December 21, 2026 — assessment from `736b09a8c` to `253d3fb27`
 
-**Do not release yet. FrankenGit works as a forge on one machine for people who already know it. It has no release to download, a newcomer cannot get started from the README, and its largest costs come from storing every version of every file whole.** Since December 18 the project closed 73 beads, created 84 and landed 272 commits. The number of release owners still open is the same as on December 14: 9 of 45.
+**Do not release yet. FrankenGit works as a forge on one machine for people who already know it. It has no release to download, nobody outside the project has tried it, and its largest costs come from storing every version of every file whole.** Since December 18 the project closed 73 beads, created 84 and landed 272 commits. The number of release owners still open is the same as on December 14: 9 of 45.
 
 This section replaces the December 18 decision, counts and work order. Older sections stay below for comparison. **Consumers:** the release owner, the batch verifier and implementers choosing work. **Gates:** the `single-node` release. **Delete when:** a clean candidate passes the gate and the public forges run it.
 
 ### The five questions
 
 1. **What works?** Over HTTP and SSH, stock Git can clone, fetch and push in both hash formats. Pull requests, issues, reviews, protected branches, HTTP webhooks, search, single-repository backup and restore, basic Git LFS and local repair exist and have real tests. A random sample of closed beads mostly holds up: 20 of 29 fully delivered, 9 partly, none empty.
-2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. A lone maintainer cannot merge a pull request over HTTP. An agent on the same machine can act as its own independent verifier.
-3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all 82 required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
-4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began and ten more turned up in the second pass. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
-5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The open beads cover 39 of them fully and 29 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19 and 22 in the bridge plan. Two goals work completely today, and 50 work in part.
+2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. An agent on the same machine can act as its own independent verifier.
+3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
+4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, and five while the live server was being moved and the required suites were run. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
+5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 34 in the bridge plan. Two goals work completely today, and 52 work in part.
 
 ### What FrankenGit already does that is worth showing
 
-The first version of this assessment listed only faults. These five things ran live on December 22, on throwaway repositories, with the debug build described below. The README's opening mentions none of them.
+The first version of this assessment listed only faults. These five things ran live on December 22, on throwaway repositories, with the debug build described below. Until that day the README's opening mentioned none of them.
 
 | Capability | What happened |
 | --- | --- |
@@ -26,22 +26,22 @@ The first version of this assessment listed only faults. These five things ran l
 | **Check the server instead of trusting it.** | `fg verify-read` accepted a file only with a proof up to a head the client already knew. A made-up head was refused. This needs a repository created with a Merkle layout. |
 | **Start with one binary.** | No root and no database server. `fg setup init`, `fg setup claim` and `fg serve-http` took 0.3 s together. A first push and clone took 0.4 s more. |
 
-This is the project's best argument, and nobody can find it. Gap 13 makes it the front page and a test.
+This is the project's best argument, and nobody could find it. It is now the README's front page (`795903fbe`), with a five-minute trial that a required suite runs exactly as printed (`4ede208aa`). Both await independent verification.
 
 ### Four causes behind the gaps
 
-Fixing 26 gaps one by one would repeat the same repair several times. Most come from four causes.
+Fixing 34 gaps one by one would repeat the same repair several times. Most come from four causes.
 
-**A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The runner states its own isolation. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
+**A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The receipt states an isolation that nobody measured. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
 
   | Fact | Who supplies it today | Who should |
   | --- | --- | --- |
   | Which key may verify an agent's change | The verifier, inside its own envelope | Canonical policy (`iwv2p`) |
   | That the agent's checks passed | A receipt the caller wrote | The repository's own check record (`iwv2p`, `ckw6`) |
-  | Who must review a merge | The merge request | Branch protection (`wupkt`) |
+  | Who must review a merge | The merge request names at least one person; branch protection is checked too | Branch protection alone (`wupkt`) |
   | Which commit outside evidence is about | Free text that nothing reads | A typed field compared with the candidate (`8d3np`) |
   | How strong outside evidence is | Its exporter | A limit per signer in policy (`8d3np`) |
-  | What contained a CI job | The runner's own receipt | What the substrate observed (`doa10`) |
+  | What contained a CI job | Fixed words in the receipt's decoder | What the substrate observed (`doa10`) |
   | Which objects are under a hold | A flag on one GC command† | Canonical hold records (`wdf0n`) |
 
   The test is the same each time: change only the caller's input, and the decision must not become more permissive.
@@ -63,15 +63,15 @@ The checkout is shared and held other agents' uncommitted edits. No result here 
 | `fgit-registry-check constitution` | Pass at `736b09a8c`. It fails if `CARGO_TARGET_DIR` points at a directory shared with other projects, because their `blake3` builds contain assembly. |
 | `cargo fmt --all -- --check` | Failed on 35 files at `736b09a8c`; reported fixed in `34c37c068`, not rechecked |
 | Web tests, run as `site.sh` runs them | Pass at `736b09a8c`: 151 viewer tests and 86 account tests |
-| Live `fg` suites | First clone 19 of 19, HTTP smoke 4 of 4, push verdicts 23 of 23, one-node bring-up. The binary is a December 21 debug build, SHA-256 `5993dcbe…`, of unknown revision. |
-| New live tests with the same binary | Idle connections lock HTTP. A rename plus an edit gives a false conflict in all four merge profiles. A criss-cross history is refused by three of the four. JSON request bodies get 415. `fg verify-read` gets 409 on a default repository. `fg token create` without `--label` fails with `CanonicalFramingInvalid`. |
+| Live `fg` suites | First clone 19 of 19, HTTP smoke 4 of 4, push verdicts 23 of 23, one-node bring-up. The first binary was a December 21 debug build of unknown revision, SHA-256 `5993dcbe…`. The faults found with it were repeated on December 22 with a debug build of `0aa6090db`, SHA-256 `869c78a8…`. |
+| New live tests | Idle connections lock HTTP. A rename plus an edit gives a false conflict in all four merge profiles. A criss-cross history is refused by three of the four. JSON request bodies get 415. `fg verify-read` gets 409 on a default repository. `fg token create` without `--label` fails with `CanonicalFramingInvalid`. |
 | Random sample of closed beads | 29 of 630 closed features, bugs and tasks, seed 20261221. 20 hold, 9 partly delivered, 0 hollow, 0 regressed. The 95% range for "partly" is about 17% to 49%. |
 | First start as an ordinary user | Works with three `fg` commands, a push and a clone, 0.7 s in all. Not documented for a laptop. |
 | `--help` on about 73 commands | 62 good, 7 print help but exit non-zero, 4 print the general text. `fg --help` itself prints one line of 2,074 characters, names 15 commands and exits 2. |
 | Verified reads | A correct head passes. An old head, a made-up head and an unsupported layout all give the same "HTTP 409" message. |
 | Storage of the live forge that hosts this repository | 16.9 GB in 88,921 files. One file, the issue tracker export, accounts for 15.72 GB as 1,365 whole copies. |
 | README claims | About 70 checked: 46 true, 4 outdated, 10 overstated, 4 understated, 1 wrong, 5 sections marked as future |
-| Public site | Home page and Git are up and current. Generated pages are stuck at December 14 (frankengit) and December 9 (asupersync). |
+| Public site before the switch | Home page and Git up and current. Generated pages stuck at December 14 (frankengit) and December 9 (asupersync). |
 
 Six read-only reviews covered separate areas. I repeated the findings that led to new beads, either live or in the code. Findings marked † come from a review and were not repeated.
 
@@ -82,35 +82,35 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | # | Outcome | Status | Severity | Covered | Evidence |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | Import, retry and export | PARTIAL | Major | Partly | Works for 717 refs†. An interrupted mixed import is open (`p1rs`). |
-| 2 | Clone, fetch and push | PARTIAL | Major | Yes | Works. Large clones were 22x to 26x stock Git when last measured (`jf3rs`, `zy8q.51`). |
-| 3 | Serve a team over SSH and HTTP | PARTIAL | Critical | Partly | Four idle connections stop HTTP (`sd5kt`). No TLS (`x2mv.4.30`). |
+| 2 | Clone, fetch and push | PARTIAL | Major | Yes | Works, except a push from a shallow clone (`7e4pl`). Large clones were 22x to 26x stock Git when last measured (`jf3rs`, `zy8q.51`). |
+| 3 | Serve a team over SSH and HTTP | PARTIAL | Critical | Partly | Four idle connections stop HTTP; a fix landed in `cc9ea032e` and is not verified (`sd5kt`). No TLS (`x2mv.4.30`). |
 | 4 | Attribute writes and revoke access | PARTIAL | Major | Yes | Command-line and MCP writers name themselves (`zy8q.15`). |
 | 5 | Enforce review and checks | PARTIAL | Major | Yes | Real suites replaced hollow ones; awaiting verification (`esdx`). |
-| 6 | Review, rebase and merge | PARTIAL | Major | Partly | False conflicts on renames, criss-cross refused, no solo merge over HTTP. |
+| 6 | Review, rebase and merge | PARTIAL | Major | Partly | False conflicts on renames, criss-cross refused, a merge commit over HTTP needs a second account. |
 | 7 | Keep issue and inbox history | PARTIAL | Major | Partly | Issues plus pull requests stop at 16,384 (`x2mv.4.7`). |
-| 8 | Events and webhooks | PARTIAL | Major | Yes | HTTP works, HTTPS refuses. `fg046b` is a release owner. |
+| 8 | Events and webhooks | PARTIAL | Major | Partly | HTTP works, HTTPS refuses. Compacting the outbox drops undelivered webhooks (`n0x85`). `fg046b` is a release owner. |
 | 9 | Browser and terminal UI | PARTIAL | Minor | Yes | Browser UI is real. No terminal UI (`fg094`). |
-| 10 | Search current, authorised state | PARTIAL | Major | Yes | A 6,650-file cold index took 62.3 s. The public server still spins (`br5r`). |
-| 11 | Untrusted CI | STUB | Critical | Partly | No isolation (`25cs`). Receipts claim some (`doa10`). |
+| 10 | Search current, authorised state | PARTIAL | Major | Yes | A 6,650-file cold index took 62.3 s. One of the two public servers still runs the build that spins (`br5r`). |
+| 11 | Untrusted CI | STUB | Critical | Partly | No isolation (`25cs`). Receipts claimed some; a fix landed in `864a130ae` and is not verified (`doa10`). |
 | 12 | Sponsored agent change | PARTIAL | Critical | Partly | Works locally. The verifier can be the author (`iwv2p`). |
 | 13 | Recover after losing a host | PARTIAL | Critical | Partly | One repository restores. The installation backup is incomplete. |
 | 14 | Object storage off the node | STUB | Major | Yes | No crate depends on `fgit-object-store`† (`x2mv.4.61`). |
 | 15 | Migrate an organisation | PARTIAL | Major | Partly | No archive import yet (`zy8q.29` onward). Members and teams have no owner. |
 | 16 | One terminal decision | PARTIAL | Major | Yes | Automatic checkpoints run in one server mode. |
-| 17 | Sustained writes | WRONG_APPROACH | Critical | Partly | One writer, no batching across sessions (`x2mv.4.9`). |
-| 18 | ATP transfer | PARTIAL | Minor | Yes | Encrypted by default. Skips collision screening (`k9a94`). |
+| 17 | Sustained writes | WRONG_APPROACH | Critical | Partly | One writer, no batching across sessions (`x2mv.4.9`). On slow storage every second push of a single client is refused (`ui81z`). |
+| 18 | ATP transfer | PARTIAL | Minor | Yes | Encrypted by default. Collision screening landed in `263c8377e`, not verified (`k9a94`). |
 | 19 | Shared workspaces | PARTIAL | Minor | Yes | Works on Linux. No sharing on macOS†. |
 | 20 | Explain graph decisions | PARTIAL | Minor | Yes | The agent graph view was repaired. |
 | 21 | Garbage collection | PARTIAL | Major | Partly | Runs only from the command line and never removes deleted history†. |
-| 22 | Repair | PARTIAL | Major | Yes | The default skips larger objects and keeps one local copy† (`fkbd4`). |
+| 22 | Repair | PARTIAL | Major | Yes | The default skipped larger objects, exited 0 and kept one local copy†. A new default landed in `0f24e2a60`; its tests have not run (`fkbd4`). |
 | 23 | Verified reads | PARTIAL | Major | Partly | Off on default repositories, with no explanation. |
 | 24 | History and bisection | PARTIAL | Minor | Yes | `fg038` in progress. |
 | 25 | Adapt from measurements | PARTIAL | Minor | Partly | Most controllers report and do not decide (`leoo5`). |
-| 26 | External evidence | PARTIAL | Major | **No** | Works from the command line. Old evidence satisfies a new commit. |
+| 26 | External evidence | PARTIAL | Major | **No** | Works from the command line. Old evidence satisfies a new commit, for merges and direct pushes. |
 | 27 | Reuse build results | PARTIAL | Minor | Yes | Reuse is still refused (`x2mv.4.69`). |
 | 28 | Proofs tied to production | PARTIAL | Major | Partly | Two "closed" history classes never run the production code. |
-| 29 | Diagnose a degraded system | PARTIAL | Major | Yes | The degradation decision has no effect (`leoo5`). |
-| 30 | Upgrade and recover | PARTIAL | Critical | Yes | Upgrade lane passed 28 of 28†, before a later storage change. Never used live. |
+| 29 | Diagnose a degraded system | PARTIAL | Major | Yes | The degradation decision shapes HTTP error replies and has no other effect (`leoo5`). |
+| 30 | Upgrade and recover | PARTIAL | Critical | Partly | Upgrade lane passed 28 of 28†, before a later storage change. Used live once, on December 22. Going back needs a copy of the store after one push of 64 objects or more (`015yy`). |
 | 31 | Ship with DSR | STUB | Critical | Partly | No publish path and no DSR entry (`fg035`). |
 | 32 | Performance and cost | WRONG_APPROACH | Critical | Partly | Every version of a file is stored whole. All ten registry targets are `specified`. |
 | 33 | Several regions | STUB | Minor | Partly | The clustered backend is only built in a test†. |
@@ -118,8 +118,8 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | 35 | Packages and containers | NOT_STARTED | Minor | Out of 1.0 | Generic artifacts only (ruling on `fjsz`). |
 | 36 | Collaborate across peers | PARTIAL | Minor | Yes | Bundles work. The federation module has no caller†. |
 | 37 | Queue and stack changes | PARTIAL | Major | Yes | Autonomous merge trusts its caller (`ckw6`). |
-| 38 | Host this project | REGRESSED | Critical | Partly | Pages stale for a week or more, one server spinning (`br5r`). |
-| 39 | An unaffiliated operator succeeds | UNPROVEN | Major | Yes | Never tried (`x2mv.4.65`). No quickstart exists. |
+| 38 | Host this project | PARTIAL | Critical | Yes | This repository's forge runs `0aa6090db` since December 22, and its pages are current again. The asupersync forge (`br5r`) and the site's Worker (`07dbk`) are still from December 9. |
+| 39 | An unaffiliated operator succeeds | UNPROVEN | Major | Yes | Never tried (`x2mv.4.65`). A quickstart exists since December 22 (`2mbus`, `0javs`). |
 | 40 | Construction and licensing rules | PARTIAL | Major | Partly | Checks pass. The strict native-link check runs in no lane. |
 | 41 | APIs and MCP | PARTIAL | Major | Partly | 79 MCP tools over stdio†. HTTP takes only form bodies. No OpenAPI. |
 | 42 | Git LFS | WORKING | Minor | Yes | Basic transfer over HTTP†. No locks. Outside the first release. |
@@ -138,19 +138,19 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | 4 | Durability and clean restore | PARTIAL | Critical | Partly | No restore on a second host (`zy8q.12`); incomplete backup |
 | 5 | Batching meets throughput goals | WRONG_APPROACH | Critical | Partly | `x2mv.4.9`, `x3lm` |
 | 6 | TreeFS end to end | PARTIAL | Minor | Partly | Two crash drills written today; no mount (`mwck`) |
-| 7 | ATP optional and identical | PARTIAL | Minor | Yes | `k9a94` |
+| 7 | ATP optional and identical | PARTIAL | Minor | Yes | `k9a94` landed, not verified |
 | 8 | GC, holds and deletion proven | PARTIAL | Major | Partly | Holds last for one call†. Deleted history stays. |
-| 9 | One RaptorQ class through loss drills | PARTIAL | Major | Yes | The striped profile works; the default does not (`fkbd4`) |
+| 9 | One RaptorQ class through loss drills | PARTIAL | Major | Yes | The striped profile works; it became the default in `0f24e2a60`, not verified (`fkbd4`) |
 | 10 | Declared product scope | PARTIAL | Major | Partly | Scope now settled: merge queue in, package registries out |
 | 11 | Agent flow end to end | PARTIAL | Critical | Yes | `iwv2p`, `p7sa`, `x2mv.4.24` |
 | 12 | Search generations safe | PARTIAL | Major | Yes | `fg032`; the head-floor guard is called only by tests |
 | 13 | Independent security assessment | NOT_STARTED | Major | Yes | `x2mv.4.66` |
-| 14 | Upgrade and rollback proven | PARTIAL | Critical | Partly | `zy8q.14`, `br5r` |
+| 14 | Upgrade and rollback proven | PARTIAL | Critical | Partly | `zy8q.14`, `br5r`, `015yy` |
 | 15 | DSR builds, signs and publishes | STUB | Critical | Partly | `fg035` |
 | 16 | Doctor and evidence help in incidents | PARTIAL | Major | Yes | `fg051b`, `rsrlf` |
 | 17 | Performance and unit cost | WRONG_APPROACH | Critical | Yes | `zy8q.13`, `x2mv.4.82` |
 | 18 | Licence stated consistently | WORKING | Minor | Yes | Licence gate passes |
-| 19 | Hosts and releases itself | REGRESSED | Critical | Partly | `x2mv.4.25`, `br5r` |
+| 19 | Hosts and releases itself | PARTIAL | Critical | Partly | Hosts itself on a current build again. Releases nothing yet. `x2mv.4.25`, `br5r` |
 | 20 | An outside organisation succeeds | NOT_STARTED | Major | Yes | `x2mv.4.65` |
 | 21 | No expired critical claims | PARTIAL | Major | Yes | `x2mv.4.82` |
 | 22 | No contradiction left as a detail | PARTIAL | Major | Partly | Two contradictions settled today |
@@ -163,12 +163,13 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | Smaller packs (`6tv6`) | Nothing by default. The better delta search needs a second flag that the bead does not name. | `jf3rs` |
 | Clustered authority (`rs36`) | A separate daemon. No `fg serve` command can use it. | `leoo5`, `fg036` |
 | Certified policy evaluation (`po3tr`) | A report. Push and merge checks do not use it. | `leoo5` |
-| Degradation policy (`blik`) | Every result is discarded. The refusals come from other checks. | `leoo5` |
+| Degradation policy (`blik`) | It shapes HTTP error replies. On six serving paths the result is discarded, and the refusals come from other checks. | `leoo5` |
+| Adaptive batch window (`x3lm`, landed but still open) | It calculates a batch size that only tests read. Its one effect on a server is to refuse pushes. | `ui81z` |
 | Forge projection refresh (`fqxs`) | Only tests call it. The separate read model for issues and pull requests is used. | `leoo5` |
-| Repair overhead (`738g`) | 1.413x only with a flag. Plain `fg repair protect` costs 2.186x and skips objects over 4.125 MiB with a warning. | `fkbd4` |
-| Automatic checkpoints (`sv9k`) | On for `serve-http` with a stop file | `31f2g` |
+| Repair overhead (`738g`) | 1.413x only with a flag and eight separate devices. At the measured commit, plain `fg repair protect` cost 2.186x, skipped objects over 4.125 MiB with a warning and exited 0. `0f24e2a60` changes the default; not measured yet. | `fkbd4` |
+| Automatic checkpoints (`sv9k`) | On for `serve-http` and `serve-ssh`, only with a stop file | `31f2g` |
 | Agent verification (`ig0k`) | The hardcoded approval is gone, but any key can still be the verifier. | `iwv2p` |
-| Search spin loop, page deployment (`btmb`, `85na`, `znx5`) | Merged. The public servers still run December 8 and 9 binaries. | `br5r` |
+| Search spin loop, page deployment (`btmb`, `85na`, `znx5`) | Merged, and live on one of the two public servers since December 22. The page job cannot run from a deployment slot. | `br5r`, `vdsvz` |
 
 ### Decisions
 
@@ -186,7 +187,7 @@ The owner approved six recommendations on December 21 and delegated the rest. Ea
 | `fg051b` waits for a superseded CLI design and the REST programme? | No. It tests the CLI that ships. That was the longest chain in front of the release. |
 | 1.0 scope | Merge queue in, package registries later (`fjsz`) |
 
-The last three cut the open beads in front of the release exit test (`zy8q.19`) from 29 to 24, and its longest chain from five to three. No acceptance line was dropped.
+The last three of these rulings cut the open beads in front of the release exit test (`zy8q.19`) from 29 to 24, and its longest chain from five to three. No acceptance line was dropped. Defects found later raised the count again; see the bridge plan.
 
 ### Bridge plan
 
@@ -196,45 +197,47 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 
 | Gap | Number | Today | Target | Change the plan if |
 | ---: | --- | --- | --- | --- |
-| 1 | Required suites passing at one commit | Unknown | 82 of 82 | More than 20 fail for product reasons |
+| 1 | Required suites passing at one commit | 31 of the 31 that need no build. Of the other 51, two ran and failed without a product fault | 83 of 83 | More than 20 fail for product reasons |
 | 2 | Release owners open | 9, unchanged since December 14 | 0 | Unchanged for one more week |
 | 3 | Idle connections that stop HTTP | 4 | More than 64 | |
 | 4 | Commands from a clean commit to a signed file | Not possible | 1, plus the owner's signature | |
-| 5 | Age of the public pages | 1 to 2 weeks | Under 1 hour | CPU stays above 20% after the switch |
+| 5 | Age of the public pages | Minutes for this repository, 13 days for asupersync | Under 1 hour | CPU stays above 20% after the switch |
 | 6, 17 | Ways to approve your own work | 3 known | 0 | |
 | 7 | Stored bytes over packed bytes, this project and asupersync | 109x and 500x (December 9) | 2x | Path-based deltas stay above 2x in the prototype |
 | 8 | Pushes per publication when 16 wait | 1 | More than 8 | Shared publication raises p99 for a single writer |
 | 11 | Kinds of data missing from the daily backup | 3 | 0 | |
 | 12 | Clean merges that differ from stock Git | None seen; 2 of 2 tried cases refuse or conflict wrongly | 0, with refusals listed | |
-| 13 | Commands a newcomer must find for themselves | 3 | 0 | |
+| 13 | Commands a newcomer must find for themselves | 3 before December 22, 0 with the new README | 0 | |
 | 14 | First-use commands without usable help | 5, `fg --help` included | 0 | |
 | 16 | Default repositories that can prove a read | None | All new ones | The Merkle layout fails the cost rule |
 | 21 | Engines without effect that look finished | At least 7 | 0 | |
 
-**The shortest road to a release.** The exit test `zy8q.19` has 26 open beads in front of it, and the longest chain is three. They split into five lanes that can run at the same time.
+**The shortest road to a release.** The exit test `zy8q.19` has 31 open beads in front of it. Some were added so that a release can be installed and started from its README, and three are defects found on December 22 (`015yy`, `ui81z`, `0tih0`). They split into six lanes that can run at the same time.
 
 | Lane | Work, in order | Who |
 | --- | --- | --- |
 | Verify what exists | `x2mv.1.1`, `x2mv.1.2`, `fg051b`, `fg088`, `fg083b`, `ivb5`, `x2mv.4.84` | A verifier. No code is expected. |
-| Know the distance | `olg41`, then `e7vsp`, then a bead for each failure | One implementer |
-| Safe to expose | `sd5kt`; `fg019c`; `fg046b`; `utb5q` (backup) | One implementer each |
-| Build and sign | `x2mv.4.81`, `0zjt`, `4x9ar`, `p8ei0`, then `fg035` | One implementer; the owner signs |
+| Know the distance | `0tih0` (the harness), `olg41`, then `e7vsp`, then a bead for each failure | One implementer, on a reserved build machine |
+| Safe to expose | `sd5kt` (landed, needs a verifier); `ui81z`; `015yy`; `fg019c`; `fg046b`; `utb5q` (backup) | One implementer each |
+| Build and sign | `x2mv.4.81`, `0zjt`, `4x9ar`, `p8ei0` (landed, needs a verifier), then `fg035` | One implementer; the owner signs |
+| Let a stranger start | `2mbus` (first screen of the README) and `0javs` (the quickstart as a test): both done, waiting for a verifier | A verifier |
 | Green fast lane | `x2mv.4.12`, `x2mv.4.82`, `x2mv.4.26`, then `zy8q.8` | The batch orchestrator |
 
 The first lane is the cheapest: seven beads need reading and running, not writing. The last complete run of all package tests was on December 12, with 46 of 49 packages green.
 
-**Capacity.** Between December 7 and 21 the project created 289 beads and closed 194, so open work grew by 95. This assessment added 32 more. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
+**Capacity.** Between December 7 and 22 the project created 308 beads and closed 194, so open work grew by 114. This assessment added 51 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
 
-**Order.** (a) What stops a release: 1 to 5. (b) What an outsider can exploit or lose: 6, 9, 11, 17, 20. (c) What a newcomer meets first: 12 to 16. (d) Proof: 18, 19, 25. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
+**Order.** (a) What stops a release: 1 to 5, 34. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
 
 #### Critical
 
 **Gap 1. The release gate cannot pass and nobody knows the distance** (outcomes 31, 44; DoD 15)
-- *Now:* `scripts/e2e/lib.sh` counts any `unsupported` cell as failure, and three required suites always report one. No record exists of all 82 suites on one commit.
+- *Now:* `scripts/e2e/lib.sh` counts any `unsupported` cell as failure, and three required suites always report one. No record exists of all required suites on one commit (82 when this check began, 83 now).
 - *Target:* every required suite can pass on a correct build, and one run lists what fails.
-- *Steps:* move five cells to optional suites and publish them as non-claims; turn three into real crash drills; run all 82 suites once and give each failure a cause and a bead.
+- *Steps:* move five cells to optional suites and publish them as non-claims; turn three into real crash drills; run every suite once and give each failure a cause and a bead.
+- *First run, December 22, all at `0aa6090db`:* the 31 suites that need no build all pass. Three failed at first: one because the export had no Git metadata, one because `/dev/shm` was full, and one because a debug build reached the 15 s database limit that the release build stays far below. All three passed when rerun unchanged with that corrected. Of the other 51, which compile tests, only two ran before the shared disk fell under the 25 GB that I leave free. Both failed without a product fault: in one a build never started, in the other all 21 tests passed and the harness did not see it (gap 34). This run needs a reserved build machine and that fix.
 - *Proof:* `test_verify_release_single_node.py` fails when a required suite has an unconditional non-pass cell. One receipt set carries one source SHA and one binary digest.
-- *Needs:* nothing. *Size:* M. *Closed by existing beads:* yes (`olg41`, `e7vsp`, `osol`).
+- *Needs:* gap 34, a reserved build machine and about 20 GB of free disk. *Size:* M. *Closed by existing beads:* yes (`olg41`, `e7vsp`, `osol`).
 
 **Gap 2. Nine release owners are open** (outcomes 2, 5, 8, 29, 37, 40; DoD 2, 16, 21)
 
@@ -257,7 +260,8 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Target:* with 64 idle connections, a valid clone starts in under 2 s.
 - *Steps:* a head deadline; a separate pool for connections without a request that drops its oldest member when full; transient accept errors do not end the listener.
 - *Proof:* the lockout test fails on the parent commit and passes on the fix, for HTTP and SSH, also behind a trusted proxy.
-- *Needs:* nothing. *Size:* M. *Closed by existing beads:* yes (`sd5kt`, in work now).
+- *State:* a fix landed in `cc9ea032e`. It is not in the build that the public forge runs, and nobody has verified it.
+- *Needs:* a verifier. *Size:* M. *Closed by existing beads:* yes (`sd5kt`).
 
 **Gap 4. No release can be built, signed or published** (outcome 31; DoD 15)
 - *Now:* `verify.sh release` and `publish()` always refuse. DSR has no entry for the project.
@@ -267,11 +271,13 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* gaps 1 to 3. *Size:* L. *Closed by existing beads:* yes, once `fg035` gets child beads.
 
 **Gap 5. The public servers run old code** (outcomes 10, 30, 38, 48; DoD 14, 19)
-- *Now:* binaries from December 8 and 9. One averages 91% of a CPU, and generated pages are one to two weeks old.
+- *Before:* binaries from December 8 and 9. One averaged 91% of a CPU, and generated pages were one to two weeks old.
+- *Now:* the forge of this repository runs a release build of `0aa6090db` since December 22, 04:58 UTC. The switch interrupted it for about 40 s, after a first attempt that stopped by itself and restarted the old server. Its generated pages show the commits of the same day again, from the generator that matches the site's older Worker (gap 33). The asupersync forge has not moved: its store is 81 GB and this machine has no room for a copy.
+- *What the rehearsal taught:* a request during the first warm-up can get HTTP 503. A forge from before repository ownership needs an owner record, and then its sync account needs a grant. A plain swap back to the old binary stops working after the first large push (gap 30).
 - *Target:* both forges run one immutable build with a rollback that has been used once.
-- *Steps:* build one candidate; rehearse upgrade and rollback on a copy of the store; switch frankengit, then asupersync, then the page builder; watch CPU and page age for a day.
-- *Proof:* before and after CPU, page timestamps, clone parity and one real rollback, all recorded on the bead.
-- *Needs:* a release build. *Size:* M. *Closed by existing beads:* yes (`br5r`).
+- *Steps left:* a snapshot or another disk for asupersync; switch it; let the page job run from a slot (`vdsvz`); watch CPU and page age for a day.
+- *Proof:* before and after CPU, page timestamps, clone parity and one rollback, all recorded on the bead. The rollback was rehearsed on small stores, not on the live forge.
+- *Needs:* disk space. *Size:* M. *Closed by existing beads:* yes (`br5r`).
 
 **Gap 6. An agent can approve its own change** (outcomes 12, 37; DoD 11)
 - *Now:* `fg agent execute-ecc` accepts any signing key as an independent verifier. Autonomous merge takes its policy and check results from the caller.
@@ -317,7 +323,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
      | frankengit, 16 MB | 235 ms | 10 ms | 784 MB |
 
      This was a Python test with line-based deltas on real versions, without decompression or hashing. The Rust figure must be measured.
-- *Steps:* first repeat the prototype offline with the cap, without it, and with combined deltas, then amend ADR-0004; the encoder, with the same path in the parent commit as first choice of base and the dense index the ADR requires; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
+- *Steps:* first repeat the prototype offline with the cap, without it, and with combined deltas, then amend ADR-0004; the encoder, with the next newer version of the same path as first choice of base (as in Git, so that current files stay quick to read; smaller in 125 of 126 sampled pairs) and the dense index the ADR requires; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
 - *Proof:* the acceptance on `zy8q.51` and exit test `zy8q.13`.
 - *Needs:* nothing. Its four prerequisites are closed. *Size:* XL. *Closed by existing beads:* **partly.** `zy8q.51` has no child beads.
 
@@ -342,7 +348,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 9. Untrusted CI has no isolation, and receipts say otherwise** (outcome 11)
 - *Now:* `ProcessSubstrate::launch` runs on the trusted host. Some receipts claim containment.
 - *Target:* receipts state exactly what contained the job; hostile code runs only inside a real boundary.
-- *Steps:* fix the receipts first (`doa10`); then the isolation boundary (`25cs`).
+- *Steps:* verify the receipt fix that landed in `864a130ae` (`doa10`); then the isolation boundary (`25cs`).
 - *Proof:* a job that tries to read a host file, reach the network and outlive its deadline fails at each, next to a permitted job.
 - *Needs:* a ruling on the CI boundary (`x2mv.4.14`, D5) for the second part only. *Size:* S, then XL. *Closed by existing beads:* yes, after the ruling.
 
@@ -358,7 +364,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 11. The daily backup is incomplete and does not say so** (outcomes 13, 44; DoD 4)
 - *Now:* `ops/packaging/single-node/frankengit-backup.sh` runs `fg backup export` with default options. That leaves out LFS files, release assets and attachments, and stops at 1 GiB. The receipt lists what it covers but not what it omits, and `/metrics` then reports a healthy backup.
 - *Target:* the shipped job saves everything the installation serves, or fails and names what is missing.
-- *Steps:* pass the LFS root; archive the artifact and attachment roots with digests; derive size limits from the store; add an `omitted` list to the receipt; let doctor and `/metrics` treat a non-empty list as unhealthy. Each run also restores one archive into a scratch directory, in rotation, and records the date of the last proven restore. A backup nobody has restored is only a hope.
+- *Steps:* pass the LFS root; archive release assets and attachments (`<storage root>/forge-custody`) with digests; derive size limits from the store, the 32 MiB limit for one file included; add an `omitted` list to the receipt; let doctor and `/metrics` treat a non-empty list as unhealthy. Each run also restores one archive into a scratch directory, in rotation, and records the date of the last proven restore. A backup nobody has restored is only a hope.
 - *Proof:* a drill with an LFS file, a release asset and an attachment restores all three on another path. A backup with a removed root fails and names it.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
 
@@ -370,25 +376,70 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* the Git oracle fix in `mey1`. *Size:* L. *Closed by existing beads:* **no.**
 
 **Gap 13. No way in for a newcomer** (outcomes 39, 44; DoD 20)
-- *Now:* the README has about 28,000 words, no quickstart, and its first usable block is at line 375. Ten claims are overstated. The path itself is short and works without root, but only the system-wide install guide describes `fg setup`, with about 30 `sudo` commands. `fg setup init` does not print what to run next.
+- *Done on December 22:* a new opening of 144 lines with a trial that works as printed in bash, zsh and dash; the integration history moved to `docs/INTEGRATION_LOG.md`; each main idea carries a status line; the overstated claims are corrected (`2mbus`). A required suite extracts the trial and runs it, and refuses 14 broken versions of it (`0javs`). Not tested: the build step on a clean machine.
+- *Before:* the README had about 28,000 words, no quickstart, and its first usable block was at line 375. Ten claims were overstated. The path itself is short and works without root, but only the system-wide install guide describes `fg setup`, with about 30 `sudo` commands. `fg setup init` does not print what to run next.
 - *Target:* the first screen says what works and what does not. One command starts a forge in a directory, prints the clone address and the token, and says how to stop it. Within five minutes the reader has pushed, cloned, and used the first three capabilities in the table above.
-- *Steps:* `fg setup start <directory>`, which runs the three existing steps and serves until interrupted; a new opening of about 150 lines; move the integration history to `docs/`; label each main idea "in use", "opt-in" or "planned"; correct the ten claims.
-- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`. It includes one read of the past, one outcome lookup and one repeated write. The website shows the recorded output of that suite as its demonstration, so the demonstration cannot show something that does not work.
+- *Steps left:* `fg setup start <directory>`, which runs the three existing steps and serves until interrupted (`m19d3`).
+- *Proof:* a suite extracts the quickstart from the README and runs it as written against a fresh `fg`. It includes one read of the past, one outcome lookup and one repeated write. The website should show the recorded output of that suite as its demonstration, so that the demonstration cannot show something that does not work.
 - *Needs:* nothing for a source build; gap 4 for a download. *Size:* M. *Closed by existing beads:* **no.**
 
 **Gap 14. First errors do not help** (outcomes 29, 39)
-- *Now:* `fg --help` prints one 2,074-character line, leaves out about 58 commands and exits 2. `fg init`, `fg export`, `fg at` and `fg reflog` print that same line for `--help`. Five more cases. `fg token create` without its documented-optional label fails with `CanonicalFramingInvalid`. A wrong scope name, or right names in the wrong order, makes a whole credentials file "invalid or exceeds its bounds", without line or name. A token in the wrong format starts the server and then fails every request. `fg verify-read` prints the same "HTTP 409" for an old head, a wrong head and an unsupported layout. Merge prints object IDs as byte arrays.
+- *Now:* `fg --help` prints one 2,074-character line, leaves out about 58 commands and exits 2. `fg init`, `fg export`, `fg at` and `fg reflog` print that same line for `--help`. Five more cases. `fg token create` without its documented-optional label fails with `CanonicalFramingInvalid`. A wrong scope name, or right names in the wrong order, makes a whole credentials file "invalid or exceeds its bounds", without line or name. A token in the wrong format starts the server and then fails every request. `fg verify-read` prints the same "HTTP 409" for an old head, a wrong head and an unsupported layout. Merge prints object IDs as byte arrays. The program's name is also a job-control command in every shell: 416 documented command lines start with a bare `fg` and fail as typed (`wu1kh`).
 - *Target:* each error names the input at fault and the next step.
-- *Steps:* a real `fg --help`, grouped by task, exit 0, generated from the command table so that it cannot omit a command; fix the five cases; add an error test for each first-use command.
+- *Steps:* a second name for the binary; a real `fg --help`, grouped by task, exit 0, generated from the command table so that it cannot omit a command; fix the five cases; add an error test for each first-use command.
 - *Proof:* one bad input per first-use command, checked for the field, the reason and the remedy, without leaking secrets.
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
-**Gap 15. A lone maintainer cannot merge over HTTP** (outcomes 6, 39)
-- *Now:* the HTTP merge requires at least one reviewer who is not the person merging (`ReviewRequirements::new`, `submitter_cannot_review_own_merge`). The local command line can merge.
+**Gap 15. A lone maintainer cannot make a merge commit over HTTP** (outcomes 6, 39)
+- *Now:* fast-forward works for one account, and so does the queue. `POST /pulls/N/merge`, which makes merge commits, squashes and rebases, requires at least one reviewer who is not the person merging (`ReviewRequirements::new`, `submitter_cannot_review_own_merge`). MCP does the same. The local command line can merge. An earlier version of this plan said that no merge was possible; running it showed otherwise.
 - *Target:* repository policy decides. Where no review is required, the maintainer merges. Where one is, nothing changes.
-- *Steps:* take the requirement from canonical protection policy; record "no review required by policy" in the merge evidence.
+- *Steps:* make the reviewer list optional and rely on the check of canonical protection that already runs on this route; record "no review required by policy" in the merge evidence.
 - *Proof:* the same merge succeeds without a review rule and is refused with one. A caller cannot turn a rule off.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
+
+**Gap 28. A push from a shallow clone is refused** (outcome 2)
+- *Now:* stock Git sends a `shallow` packet before its ref commands. `parse_command_line` (`crates/fgit-wire/src/receive/mod.rs:1227`) takes it for a malformed command and the client sees a bare HTTP 400. Stock Git's own server accepts the same push. `git fetch --unshallow` or a blobless clone avoids it.
+- *Target:* the push works whenever the repository already has the missing parents, and is refused with Git's own message when it does not.
+- *Steps:* accept and bound the packets; treat them as a hint and check history against the repository itself; never store a history with a hole (`7e4pl`).
+- *Proof:* depth 1 and depth 3, over HTTP and SSH, in both hash formats, compared with stock Git's server. A shallow clone of another repository is refused beside them.
+- *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
+
+**Gap 29. Compacting the outbox loses undelivered webhooks** (outcomes 7, 8, 48)
+- *Now:* a repository stops accepting changes at 16,384 outbox entries. The only command that makes room, `fg webhook compact --settle-projection`, also drops events that a registered webhook has not received, and exits 0. Reproduced twice on December 22. Without that flag nothing can be compacted, because a successful delivery is never recorded as settled. The command is not in the documentation.
+- *Target:* an entry leaves the outbox only after every registered reader has finished it or given it up.
+- *Steps:* make the command refuse while a webhook is behind; add a delivery record per webhook; only then compact automatically (`n0x85`, then `31f2g`).
+- *Proof:* with a receiver that is down, compaction keeps every event and says who is behind. After recovery all of them arrive.
+- *Needs:* nothing. *Size:* S for the refusal, M for the record. *Closed by existing beads:* **no.**
+
+**Gap 30. An older release cannot read a store after one large push** (outcome 30; DoD 14)
+- *Now:* a push of 64 objects or more is stored in a file format that builds before December 13 do not know. They then answer every clone with `MissingCanonicalObject`, which looks like data loss. Reproduced in both hash formats with the two builds that served the public forges. The upgrade campaign pushes one small commit and does not see it.
+- *Target:* an older release that meets a newer store says so, by name, and changes nothing.
+- *Steps:* a record per repository of the storage features in use; every command checks it first; the upgrade rules cover new kinds of file, not only new schemas (`015yy`).
+- *Proof:* two real binaries, both hash formats, a large push between them.
+- *Needs:* nothing. It must be in the first release, because a released program cannot learn it later. *Size:* M. *Closed by existing beads:* **no.** Found by the rehearsal.
+
+**Gap 31. A single client's pushes are refused as overload** (outcomes 2, 17)
+- *Now:* after 12 pushes whose commit takes longer than 250 ms, the default server refuses every second push with HTTP 429, even when nobody else is pushing. On a copy of this project's forge, 6 of 24 pushes failed. With `--combiner-window-mode static` none did, and the public forge now runs that way.
+- *Target:* a push that waits behind nobody is never refused for load.
+- *Steps:* change the rule or the default, and say in the refusal what happened (`ui81z`).
+- *Proof:* 30 serial pushes against a slowed store, all accepted; real overload is still refused.
+- *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.** Found by the switch.
+
+**Gap 32. The page job cannot run from a deployment slot** (outcome 38)
+- *Now:* a slot has no `wrangler` and allows no link to one, so the page unit in `ops/forge/systemd/` fails after minutes of rendering. The live unit runs from a pinned export instead.
+- *Steps and proof:* `vdsvz`. *Size:* S. *Closed by existing beads:* **no.**
+
+**Gap 33. The website cannot read the pages that the current generator publishes** (outcome 38; DoD 19)
+- *Now:* the Worker behind frankengit.com is from December 9. On December 16 to 18 the generator changed how it stores pages. A run on December 22 uploaded 9,497 entries and reported success, and visitors saw nothing new. The page job now uses the last generator that the Worker understands.
+- *Why the Worker was not updated:* the current one shows a repository only if its forge confirms that it is public. The old asupersync build cannot answer that, so its pages and its public clone address would stop working.
+- *Target:* forge, Worker and generator move in that order, and the generator refuses a layout that the Worker cannot read.
+- *Steps and proof:* `07dbk`. *Needs:* asupersync moved. *Size:* M. *Closed by existing beads:* **no.** Found by the switch.
+
+**Gap 34. Required suites fail although their tests passed** (outcomes 31, 44; DoD 15)
+- *Now:* remote builds are this project's default, and the build machine also runs the tests. It prints the results on stderr, and the harness shows a suite only the first 4 KB of each stream. 33 of the 40 required suites that run `cargo test` judge that text, about 13 of them on stdout alone. The build machine also lacks the suite's variables and files, which 15 suites use.
+- *Target:* the same verdict for a remote and a local build, and a missing result is an error with its own name.
+- *Steps and proof:* one harness function that builds remotely and runs the test program here, used by all of them (`0tih0`). Tried by hand on one program, and it works. No assertion gets weaker.
+- *Needs:* nothing. It comes before the next full run. *Size:* M. *Closed by existing beads:* **no.** Found by the first full run.
 
 **Gap 16. Verified reads are off by default** (outcome 23; DoD 12)
 - *Now:* `fg init` picks the `legacy` layout, which cannot prove a read (`extract_init_root_layout`). There is no migration. The guard against an older head is called only from tests, and nothing can prove that a path is absent.
@@ -412,9 +463,9 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* nothing. *Size:* S, then M. *Closed by existing beads:* **no.**
 
 **Gap 19. The strict native-link check runs in no lane** (outcome 40; DoD 1)
-- *Now:* `--require-observed-linkage` exists and is tested. No script passes it.
+- *Now:* `scripts/verify.sh:51` passes `--require-observed-linkage` when `FGIT_REQUIRE_OBSERVED_LINKAGE=1`, and that switch is tested. No lane sets it. An earlier version of this plan said that no script passes the flag.
 - *Target:* release lanes fail when a build script's output was not observed.
-- *Steps:* pass the flag in `release` and `release-single-node`, after a build in the lane's own target directory.
+- *Steps:* set the switch in `release` and `release-single-node`, after a build in the lane's own target directory.
 - *Proof:* the lane fails with an empty target directory and with a planted native link.
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
@@ -427,11 +478,12 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.** Found in the second ambition round.
 
 **Gap 20. Collision screening misses some import paths** (outcomes 2, 18)
-- *Target:* every path that admits a SHA-1 object screens it. *Proof:* the known colliding pair is refused on each path, next to a permitted object. *Size:* M. *Closed by existing beads:* yes (`k9a94`).
+- *Before:* pushes and packed imports were screened. File-backed bundles, loose import, ATP and backup restore were not. `263c8377e` says that it closes these paths; nobody has verified it.
+- *Target:* every path that admits a SHA-1 object screens it once. *Proof:* an object that trips the detector is refused on each path, next to a permitted object. No colliding pair in Git's framing is public, so the test needs a hook that a release build does not contain. *Size:* M. *Closed by existing beads:* yes (`k9a94`).
 
 **Gap 21. Defaults that do nothing** (outcomes 22, 25, 29, 32; DoD 9, 16)
 - *Target:* each engine is on, opt-in with a documented reason, or gone, and `fg doctor --engines` shows which.
-- *Steps:* the report first (`rsrlf`), because it proves the others; then `jf3rs`, `czma3`, `31f2g`, `fkbd4`, `leoo5`.
+- *Steps:* the report first (`rsrlf`), because it proves the others; then `jf3rs`, `czma3`, `31f2g` (after gap 29), `fkbd4`, `leoo5`.
 - *Proof:* a non-zero counter on a default server after normal use. *Size:* L. *Closed by existing beads:* yes.
 
 **Gap 22. Deleted history cannot be removed** (outcome 21; DoD 8)
@@ -518,7 +570,8 @@ flowchart LR
   G13["13: README and quickstart"]
   G25["25: outside operator, second host"]
   G12["12: merge like Git"]
-  G15["15: solo merge"]
+  G15["15: merge commit with one account"]
+  G28["28: push from a shallow clone"]
   G16["16: verified reads by default"]
   G21["21: defaults that work"]
   G7["7: stored deltas"]
@@ -542,7 +595,7 @@ flowchart LR
 | Each gap | The proof line above, through the real `fg`, with a permitted twin for each refusal | A verifier who did not write it |
 | Each "default" or "wired" claim | The production caller, the default, and a non-zero engine counter | Same |
 | Weekly until release | Rerun the failing suites from gap 1 at one commit and publish the count | Batch verifier |
-| Before release | All 82 suites at one clean commit and one binary | Release owner |
+| Before release | All 83 suites at one clean commit and one binary | Release owner |
 | After release | A stranger installs, clones, pushes, backs up and restores from the README alone | Outside operator |
 | Closures | Sample newly closed beads at random, one at a time, with the stopping rule in idea 5 | Batch verifier |
 
@@ -568,17 +621,42 @@ Three rounds revised it in place. Each is one commit.
 | G7 missing MCP tools | Present, in operator mode (`rtqa`). |
 | G8 portability gate | Passes. The bypass flag now appears only in the suite that tests for it. |
 | G9 diverged remotes | Resolved: `main` and `master` match on both sides at `2685b0f9b`. `ivb5` is still open and blocks `osol`. |
-| G10 spin loop, mutable deployment | Fixed in `main`, not deployed. |
+| G10 spin loop, mutable deployment | Fixed in `main`. Live for frankengit since December 22, not for asupersync. |
 | G11 stale blocking edges | Removed for `fg048c`, `fg088`, `fg090`, `fg051b`, `x2mv.4.84` and `osol`. |
-| G12 degradation without callers | Called now, with the result discarded (`leoo5`). |
+| G12 degradation without callers | Used now for HTTP error replies. On six serving paths the result is discarded (`leoo5`). |
 | G13 self-approval | Partly fixed (`iwv2p`). |
 | G14 proofs, nightly, performance checks | Performance beads closed. The nightly advance follows the release. Two proof classes need work (gap 18). |
+
+### How the beads were reviewed
+
+The first set had 13 beads. The set has 51 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times.
+
+| Round | How | What it changed |
+| --- | --- | --- |
+| 1 | Every bead read in full; every path, line and symbol looked up | 27 beads corrected |
+| 2 | A script checked each bead for tests, logs, a permitted twin and crash cases, and compared all with older beads | Missing tests and logs added, overlaps linked |
+| 3 | The claims were run again on a live server | Three claims were wrong and are corrected |
+| 4 | An independent reviewer tried to refute 14 beads | One was wrong as titled, several were corrected, two new defects filed (`7e4pl`, `n0x85`) |
+| 5 | Everything reread. The upgrade rehearsal, the README trial, the live switch and the first required suites were run | Six new defects filed (`015yy`, `wu1kh`, `ui81z`, `vdsvz`, `07dbk`, `0tih0`) |
+
+A final pass of the scripts found nothing to change except line numbers that moved because fixes landed. The dependency graph has no cycle, and `bv` ranks the set without a warning. The seven delta-storage beads and four others are deferred until the first release passes.
+
+**What this shows about the method.** Reading found wrong details. Running the program found the defects: all six of the last round came from doing what a user or an operator does. The next check should start there.
+
+**Already in work.** Other agents have landed code for five of the beads since they were filed: `sd5kt` (`cc9ea032e`), `k9a94` (`263c8377e`), `doa10` (`864a130ae`), `fkbd4` (`0f24e2a60`) and `p8ei0` (`253d3fb27`). None is verified yet.
+
+**My own mistakes in this pass, now corrected.**
+
+- The quickstart suite was made required with an invalid gate, and then without its row in the reviewed bindings table. The release driver refused the profile from `4ede208aa` until `1593b04e4`.
+- The first attempt at the live switch stopped on a sorting error in my backup script. It restarted the old server by itself after about ten seconds.
+- I first published the public pages with the current generator, which the site's Worker cannot read. For about 15 minutes the page header showed new counts above old content.
+- An earlier version of this plan said that no merge was possible for one person and that no script used the strict linkage switch. Both were wrong; see gaps 15 and 19.
 
 ### Limits of this assessment
 
 - The closure sample was judged by reviewers against the code. I did not repeat all 29 judgements.
 - Performance figures are the project's own recorded measurements, from several commits and machines. The storage breakdown was measured on December 22 on the live forge.
-- The live tests used a debug build of unknown revision. The code paths are the same at `2685b0f9b`, except where another agent has uncommitted work.
+- Most live tests used debug builds. The first had an unknown revision; the faults that led to beads were repeated with a build of `0aa6090db`.
 - The three edited recovery suites and the two new crash drills have not been run at a commit yet.
 - The storage table counts every object reachable from any ref in local clones on December 22. It estimates what whole-object storage would hold; only the first forge was measured on disk.
 - "No bead" means that searches of titles, descriptions and acceptance text found none.
