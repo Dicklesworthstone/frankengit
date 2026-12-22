@@ -18,7 +18,7 @@ Run a reviewed workflow with `fg workflow run`, `run-candidate`, or
 `attempt.json` SHA-256. Recover the saved history:
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
   --journal-id "$ORIGINAL_MARKER_SHA256"
 ```
 
@@ -38,7 +38,7 @@ prevent recovery of an already completed job or prove the entire run completed.
 ## Publish one exact observation
 
 ```sh
-fg workflow publish "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow publish "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/topic \
   --trusted-local --principal-id "$PRINCIPAL_ID" \
   --idempotency-key "$PUBLICATION_KEY" \
@@ -84,7 +84,7 @@ together. It does not mean delivery has been acknowledged or the job passed.
 Read a PR whose recorded source reference and commit match the observation:
 
 ```sh
-fg pr checks "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$PR_NUMBER" \
+frankengit pr checks "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$PR_NUMBER" \
   --trusted-local --object-format sha1
 ```
 

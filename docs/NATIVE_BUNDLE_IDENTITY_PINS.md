@@ -6,10 +6,10 @@ They do not replace pack reconstruction, object identity, graph connectivity,
 required target kinds, cancellation, or the operator's resource limits.
 
 ```sh
-fg bundle verify /backups/repository.bundle \
+frankengit bundle verify /backups/repository.bundle \
   --expect-sha256 "$TRUSTED_BUNDLE_SHA256"
 
-fg bundle verify /backups/repository.bundle \
+frankengit bundle verify /backups/repository.bundle \
   --expect-format sha256 \
   --expect-ref "refs/heads/main=$TRUSTED_MAIN_COMMIT" \
   --expect-ref "refs/tags/release=$TRUSTED_TAG_OBJECT"
@@ -34,7 +34,7 @@ require precisely the supplied direct-ref set. Omitted refs, extra refs, and
 changed tips refuse; exactness requires a nonempty pin set.
 
 ```sh
-fg bundle verify /backups/repository.bundle \
+frankengit bundle verify /backups/repository.bundle \
   --expect-format sha1 \
   --expect-ref "refs/heads/main=$TRUSTED_MAIN_COMMIT" \
   --expect-ref-hex "726566732f746167732fff=$TRUSTED_RAW_TAG_OBJECT" \

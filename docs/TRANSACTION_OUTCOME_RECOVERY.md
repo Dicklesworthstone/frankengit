@@ -15,7 +15,7 @@ review gate mandatory across other mutation paths.
 ## Command
 
 ```bash
-fg outcome "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit outcome "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ORIGINAL_PRINCIPAL_ID" \
   --idempotency-key "$ORIGINAL_KEY"
 ```

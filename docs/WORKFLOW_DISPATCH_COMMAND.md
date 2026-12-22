@@ -8,7 +8,7 @@ The operator must review and trust every selected script with host-user powers.
 ## Invoke one pinned batch
 
 ```sh
-fg workflow dispatch "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/topic \
+frankengit workflow dispatch "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/topic \
   --trusted-local --event push \
   --workflow .github/workflows --input .github --input src \
   --run-parent /absolute/private/runs --run-id "$BATCH_ID" \
@@ -47,7 +47,7 @@ For `--event workflow_dispatch`, declarations under
 Pass each value with its exact repository workflow path:
 
 ```sh
-fg workflow dispatch "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/main \
+frankengit workflow dispatch "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/main \
   --trusted-local --event workflow_dispatch \
   --workflow ci --input ci --input src \
   --dispatch-input 'ci/release.yml:version=1.2.3' \

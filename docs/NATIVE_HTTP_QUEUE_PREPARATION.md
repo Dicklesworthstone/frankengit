@@ -25,7 +25,7 @@ publication authority.
 Enable the existing PR and queue services:
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /secure/http-grants \
   --allow-pulls --allow-queues
 ```

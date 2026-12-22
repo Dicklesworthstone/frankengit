@@ -21,7 +21,7 @@ Create an absolute private run parent with mode 0700, then select the queue's
 fixed target and a separate CI branch:
 
 ```sh
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --merge-queue 1 --expected-incarnation INCARNATION \
   --workflow ci --input ci --input src --run-parent /private/queue-runs \
   --merge-candidate-ref refs/heads/ci-main --merge-principal CI_WRITER \
@@ -74,7 +74,7 @@ Select rebase explicitly and supply the original upstream commit, committer,
 timestamp and empty-commit policy:
 
 ```sh
-fg workflow watch NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --merge-queue 1 --expected-incarnation INCARNATION \
   --workflow ci --input ci --input src --run-parent /private/rebase-queue-runs \
   --merge-candidate-ref refs/heads/ci-rebase --merge-principal CI_WRITER \
@@ -404,7 +404,7 @@ classes remain separate functionality. It adds no hostile-code isolation.
 The same selection is available as an explicitly configured HTTP service sibling:
 
 ```sh
-fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
+frankengit serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --trusted-local --credentials-file /private/http-credentials \
   --continuous --stop-file /private/control/http.stop \
   --expected-incarnation INCARNATION \

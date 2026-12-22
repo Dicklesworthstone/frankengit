@@ -21,7 +21,7 @@ An index, generation checkpoint or cursor never replaces current source access.
 For an existing SHA-1 node:
 
 ```sh
-fg mcp "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
+frankengit mcp "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
   --trusted-local --allow-source \
   --expected-incarnation "$INCARNATION_HEX"
 ```

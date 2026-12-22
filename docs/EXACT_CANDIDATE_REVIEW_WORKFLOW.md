@@ -21,7 +21,7 @@ diff is insufficient for manual conflict resolution: the actual merge may
 contain bytes absent from both parents. Then record an explicit decision:
 
 ```bash
-fg pr review "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr review "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$REVIEWER_ID" --idempotency-key "review-17-v1" \
   --expected-version 1 --review-version 0 --decision approve \
   --source-ref refs/heads/topic --target-ref refs/heads/main \
@@ -79,7 +79,7 @@ contributes zero approval credit. The original review profiles and ordinary
 reviewer withdrawal retain their existing bytes and ownership.
 
 ```bash
-fg merge apply-reviewed "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit merge apply-reviewed "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$SUBMITTER_ID" --idempotency-key "merge-17-v1" \
   --expected-version 1 --source-ref refs/heads/topic --target-ref refs/heads/main \
   --source-tip "$SOURCE_COMMIT" --target-tip "$TARGET_BEFORE" \
@@ -112,7 +112,7 @@ matrix has been executed at this revision.
 ## Read decisions and recover outcomes
 
 ```bash
-fg pr reviews "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr reviews "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --limit 50
 ```
 

@@ -15,7 +15,7 @@ the complete REST/OpenAPI or GitHub-compatibility surface.
 Use an existing repository and operator-controlled credential file:
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /secure/http-grants --allow-issues
 ```
 
@@ -27,7 +27,7 @@ metadata authority implicitly.
 Generate the exact repository-incarnation header without opening a listener:
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:0 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:0 \
   --trusted-local --print-credentials-header
 ```
 

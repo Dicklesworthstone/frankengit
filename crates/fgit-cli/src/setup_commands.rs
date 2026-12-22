@@ -164,23 +164,23 @@ fn random_nonzero_16() -> [u8; 16] {
 /// Returns an actionable usage or operational error.
 pub fn run_setup(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
-        println!("{SETUP_USAGE}");
+        println!("{}", crate::program_name::format_usage(SETUP_USAGE));
         return Ok(0);
     }
     match args[0].as_str() {
         "init" => run_setup_init(&args[1..]),
         "claim" => run_setup_claim(&args[1..]),
-        _ => Err(SETUP_USAGE.to_owned()),
+        _ => Err(crate::program_name::format_usage(SETUP_USAGE)),
     }
 }
 
 fn run_setup_init(args: &[String]) -> Result<u8, String> {
     if args.len() < 2 || args[0] == "--help" {
         if args.first().map(String::as_str) == Some("--help") {
-            println!("{SETUP_USAGE}");
+            println!("{}", crate::program_name::format_usage(SETUP_USAGE));
             return Ok(0);
         }
-        return Err(SETUP_USAGE.to_owned());
+        return Err(crate::program_name::format_usage(SETUP_USAGE));
     }
     let started = Instant::now();
     let storage_root = abs_path_from_arg(&args[0], "storage-root")?;
@@ -189,9 +189,12 @@ fn run_setup_init(args: &[String]) -> Result<u8, String> {
     let mut idx = 2;
     while idx < args.len() {
         let flag = args[idx].as_str();
-        let value = args
-            .get(idx + 1)
-            .ok_or_else(|| format!("missing value for {flag}\n{SETUP_USAGE}"))?;
+        let value = args.get(idx + 1).ok_or_else(|| {
+            format!(
+                "missing value for {flag}\n{}",
+                crate::program_name::format_usage(SETUP_USAGE)
+            )
+        })?;
         idx += 2;
         match flag {
             "--tenant"
@@ -212,7 +215,12 @@ fn run_setup_init(args: &[String]) -> Result<u8, String> {
                     return Err(format!("duplicate {flag}"));
                 }
             }
-            _ => return Err(format!("unknown option {flag:?}\n{SETUP_USAGE}")),
+            _ => {
+                return Err(format!(
+                    "unknown option {flag:?}\n{}",
+                    crate::program_name::format_usage(SETUP_USAGE)
+                ));
+            }
         }
     }
 
@@ -330,10 +338,10 @@ fn run_setup_init(args: &[String]) -> Result<u8, String> {
 fn run_setup_claim(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args[0] == "--help" {
         if args.first().map(String::as_str) == Some("--help") {
-            println!("{SETUP_USAGE}");
+            println!("{}", crate::program_name::format_usage(SETUP_USAGE));
             return Ok(0);
         }
-        return Err(SETUP_USAGE.to_owned());
+        return Err(crate::program_name::format_usage(SETUP_USAGE));
     }
     let started = Instant::now();
     let config_dir = abs_path_from_arg(&args[0], "config-dir")?;
@@ -341,9 +349,12 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
     let mut idx = 1;
     while idx < args.len() {
         let flag = args[idx].as_str();
-        let value = args
-            .get(idx + 1)
-            .ok_or_else(|| format!("missing value for {flag}\n{SETUP_USAGE}"))?;
+        let value = args.get(idx + 1).ok_or_else(|| {
+            format!(
+                "missing value for {flag}\n{}",
+                crate::program_name::format_usage(SETUP_USAGE)
+            )
+        })?;
         idx += 2;
         match flag {
             "--token" | "--idempotency-key" | "--principal" | "--label" | "--now-unix" => {
@@ -351,15 +362,26 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
                     return Err(format!("duplicate {flag}"));
                 }
             }
-            _ => return Err(format!("unknown option {flag:?}\n{SETUP_USAGE}")),
+            _ => {
+                return Err(format!(
+                    "unknown option {flag:?}\n{}",
+                    crate::program_name::format_usage(SETUP_USAGE)
+                ));
+            }
         }
     }
-    let raw_token = *flags
-        .get("--token")
-        .ok_or_else(|| format!("--token is required\n{SETUP_USAGE}"))?;
-    let idempotency_key = *flags
-        .get("--idempotency-key")
-        .ok_or_else(|| format!("--idempotency-key is required\n{SETUP_USAGE}"))?;
+    let raw_token = *flags.get("--token").ok_or_else(|| {
+        format!(
+            "--token is required\n{}",
+            crate::program_name::format_usage(SETUP_USAGE)
+        )
+    })?;
+    let idempotency_key = *flags.get("--idempotency-key").ok_or_else(|| {
+        format!(
+            "--idempotency-key is required\n{}",
+            crate::program_name::format_usage(SETUP_USAGE)
+        )
+    })?;
     let principal = flags
         .get("--principal")
         .map(|v| PrincipalId::from_hex(v).map_err(|_| "invalid --principal hex".to_owned()))

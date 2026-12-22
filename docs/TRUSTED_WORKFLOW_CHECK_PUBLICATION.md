@@ -19,7 +19,7 @@ commit that ran. A trusted local operator can select `--allow-ancestor` to
 publish a saved job after that same branch advances:
 
 ```bash
-fg workflow publish NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow publish NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --allow-ancestor \
   --run-directory /private/runs/workflow-RUN \
   --journal-id ORIGINAL_MARKER_SHA256 --batch SAVED_BATCH_SHA256 --fact-index 0 \

@@ -34,7 +34,7 @@ echo before using a result.
 For example, prepare one historical cherry-pick:
 
 ```bash
-fg cherry-pick prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit cherry-pick prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./picked.bundle \
   --trusted-local --profile path-v1 --merge-profile exact-renames-v1 \
   --source-ref refs/heads/topic \
@@ -48,7 +48,7 @@ fg cherry-pick prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
 Or prepare the complete source suffix onto a branch that moved the file:
 
 ```bash
-fg rebase prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit rebase prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/topic ./rebased.bundle \
   --trusted-local --profile path-v1 --merge-profile exact-renames-v1 \
   --onto-ref refs/heads/main \

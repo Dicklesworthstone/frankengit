@@ -162,9 +162,10 @@ cmd_stage() {
   trap 'rm -rf -- "${staging_slot:-}"' ERR INT TERM
   mkdir -p "$staging_slot/bin" "$staging_slot/web"
 
-  # Stage fg binary with strict 0500 executable permissions.
+  # Stage fg binary with strict 0500 executable permissions and shell-safe second name.
   cp -- "$fg_bin" "$staging_slot/bin/fg"
   chmod 0500 "$staging_slot/bin/fg"
+  ln -sfn fg "$staging_slot/bin/frankengit"
 
   # Stage repository-owned slot-coupled forge.sh wrapper (0500).
   cp -- "$FORGE_SH" "$staging_slot/bin/forge.sh"

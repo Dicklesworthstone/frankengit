@@ -15,7 +15,7 @@ example permits a 512 MiB input, 1 GiB of expanded bodies, 256 MiB individual
 blobs and 1 MiB individual metadata bodies:
 
 ```bash
-fg init "$DESTINATION_ROOT" "$TENANT" "$REPOSITORY" sha256
+frankengit init "$DESTINATION_ROOT" "$TENANT" "$REPOSITORY" sha256
 printf '%s' 'full-transfer-001' | fg bundle import \
   "$DESTINATION_ROOT" "$TENANT" "$REPOSITORY" source.bundle \
   --file-backed --trusted-local --object-format sha256 \

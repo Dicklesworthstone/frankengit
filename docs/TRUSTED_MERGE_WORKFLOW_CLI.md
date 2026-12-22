@@ -7,7 +7,7 @@ The older `run` and `run-candidate` modes retain their existing contracts.
 ## Invocation
 
 ```sh
-fg workflow run-merge-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run-merge-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local \
   --expected-commit "$TARGET_BEFORE" \
   --source-ref refs/heads/topic \

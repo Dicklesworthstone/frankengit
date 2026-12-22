@@ -64,7 +64,7 @@ The same native reader is available through the explicit `fg search --regex`
 profile, separately from the default literal, indexed-current and symbol modes:
 
 ```sh
-fg search --regex ./fgit-data TENANT_ID REPOSITORY_ID refs/heads/main \
+frankengit search --regex ./fgit-data TENANT_ID REPOSITORY_ID refs/heads/main \
   --trusted-local --pattern '^(pub )?fn [a-z_]+' --path src --max-matches 20
 ```
 

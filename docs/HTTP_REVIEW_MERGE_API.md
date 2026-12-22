@@ -21,7 +21,7 @@ TLS, cross-repository PR or hosted deployment product.
 Use the existing PR service switch; existing grants do not gain new authority:
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /secure/http-grants \
   --allow-pulls --allow-outcomes
 ```

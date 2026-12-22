@@ -10,7 +10,7 @@ Supply the current positive PR version, the unchanged source branch, a different
 target branch, both explicit current tips, and the complete title/body:
 
 ```bash
-fg pr retarget "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
+frankengit pr retarget "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key 'pr-7-release-target' --expected-version 3 \
   --source-ref refs/heads/topic --expected-source "$SOURCE_COMMIT" \

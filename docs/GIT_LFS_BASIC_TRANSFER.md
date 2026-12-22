@@ -20,7 +20,7 @@ the service refuses unsafe custody roots before reporting readiness.
 
 ```sh
 mkdir -m 700 /srv/frankengit-lfs
-fg serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
+frankengit serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
   --trusted-local --print-credentials-header
 ```
 
@@ -39,7 +39,7 @@ Choose only the grants needed by the principal. Scope order is canonical: the
 existing scopes come first, then `lfs-read`, then `lfs-write`.
 
 ```sh
-fg serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
+frankengit serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
   --trusted-local --credentials-file /srv/frankengit-credentials \
   --lfs-root /srv/frankengit-lfs --allow-receive \
   --continuous --stop-file /srv/frankengit-stop

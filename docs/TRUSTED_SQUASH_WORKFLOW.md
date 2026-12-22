@@ -10,7 +10,7 @@ merge or that it is approved for publication.
 ## Explicit method, unchanged trust boundary
 
 ```bash
-fg workflow run-merge-candidate NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow run-merge-candidate NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --method squash --bundle /private/squash.bundle \
   --candidate-commit CANDIDATE --expected-commit TARGET \
   --source-ref refs/heads/topic --expected-source SOURCE --merge-base BASE \

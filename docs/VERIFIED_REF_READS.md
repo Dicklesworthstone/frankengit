@@ -34,7 +34,7 @@ The repository's authenticated configuration must select a Merkle ref layout.
 For a new repository, choose it explicitly:
 
 ```sh
-fg init "$STORAGE" "$TENANT" "$REPOSITORY" sha256 --root-layout ref-merkle-v2
+frankengit init "$STORAGE" "$TENANT" "$REPOSITORY" sha256 --root-layout ref-merkle-v2
 ```
 
 Native SHA-1 and SHA-256 object identities are preserved. Opening a legacy
@@ -169,10 +169,10 @@ The offline command verifies a retained HTTP envelope, or the original binary
 envelope reconstructed from MCP chunks:
 
 ```sh
-fg verify-ref --input retained-ref-proof.bin \
+frankengit verify-ref --input retained-ref-proof.bin \
   --trusted-head "$TRUSTED_HEAD" --ref refs/heads/main
 
-fg --timeout-secs 10 verify-ref --input retained-ref-proof.bin \
+frankengit --timeout-secs 10 verify-ref --input retained-ref-proof.bin \
   --trusted-head "$TRUSTED_HEAD" --ref-hex 726566732f68656164732f6d61696e
 ```
 

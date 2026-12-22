@@ -36,6 +36,7 @@ and backups):
 | Path | Mode | Owner | Purpose |
 | --- | --- | --- | --- |
 | `/usr/local/bin/fg` | `0755` | `root:root` | Verified single-node `fg` binary |
+| `/usr/local/bin/frankengit` | symlink (`fg`) | `root:root` | Shell-safe second name pointing at `/usr/local/bin/fg` |
 | `/usr/local/bin/frankengit-http-stop.sh` | `0755` | `root:root` | Graceful stop-file drain helper (`ExecStop`) |
 | `/usr/local/bin/frankengit-backup.sh` | `0755` | `root:root` | Whole-installation backup runner |
 | `/var/lib/frankengit` | `0700` | `frankengit:frankengit` | Dedicated data volume for canonical repository storage |
@@ -113,6 +114,7 @@ Install the verified binary, helper scripts, and signed manifest:
 
 ```bash
 sudo install -o root -g root -m 0755 "/tmp/fg-rc/${FG_ASSET}" /usr/local/bin/fg
+sudo ln -sfn fg /usr/local/bin/frankengit
 sudo install -o root -g root -m 0755 /tmp/fg-rc/packaging/frankengit-http-stop.sh /usr/local/bin/frankengit-http-stop.sh
 sudo install -o root -g root -m 0755 /tmp/fg-rc/packaging/frankengit-backup.sh /usr/local/bin/frankengit-backup.sh
 sudo install -o frankengit -g frankengit -m 0644 /tmp/fg-rc/manifest.signed /etc/frankengit/release/manifest.signed

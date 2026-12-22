@@ -12,7 +12,7 @@ Given an independently inspected single-parent candidate bundle, an existing
 node, and a private existing `0700` run directory:
 
 ```sh
-fg workflow run-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local \
   --expected-commit "$BASE_COMMIT" \
   --candidate-commit "$CANDIDATE_COMMIT" \

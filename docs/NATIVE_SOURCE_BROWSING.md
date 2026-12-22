@@ -9,13 +9,13 @@ their native identity domains.
 ## Commands
 
 ```sh
-fg tree /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit tree /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --limit 100
 
-fg tree /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit tree /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --path src --expected-head SNAPSHOT_TOKEN
 
-fg show /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit show /data/repository TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --path src/lib.rs --max-bytes 65536 \
   --expected-head SNAPSHOT_TOKEN --expected-commit NATIVE_COMMIT_ID
 ```

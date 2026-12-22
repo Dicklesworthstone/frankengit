@@ -4,7 +4,7 @@
 repository database, worktree, credential file, or network connection:
 
 ```sh
-fg bundle verify /backups/repository.bundle
+frankengit bundle verify /backups/repository.bundle
 ```
 
 The implementation is Rust throughout. It composes the existing `fgit-pack`
@@ -50,7 +50,7 @@ A broken stdout pipe is an I/O failure, not proof the report was delivered.
 ## Resource and local-file profile
 
 ```sh
-fg bundle verify repository.bundle \
+frankengit bundle verify repository.bundle \
   --max-input-mib 64 --max-expanded-mib 64 \
   --max-objects 50000 --max-refs 1000 --timeout-secs 600
 ```
@@ -90,7 +90,7 @@ retain the complete compressed input and complete resolved payload set in memory
 
 ```sh
 mkdir -m 700 /var/tmp/frankengit-bundle-scratch
-fg bundle verify /backups/repository.bundle \
+frankengit bundle verify /backups/repository.bundle \
   --file-backed --scratch-dir /var/tmp/frankengit-bundle-scratch \
   --max-input-mib 1024 --max-expanded-mib 2048 --max-blob-mib 512 \
   --expect-sha256 "$KNOWN_BUNDLE_SHA256" --timeout-secs 1800

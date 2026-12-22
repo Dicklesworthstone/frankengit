@@ -26,10 +26,11 @@ You need Linux on x86-64, stock Git and [rustup](https://rustup.rs). No root, no
 git clone https://github.com/Dicklesworthstone/frankengit
 cd frankengit
 cargo build --release --locked -p fgit-cli --bin fg
-mkdir ../fg-trial && cp target/release/fg ../fg-trial/ && cd ../fg-trial
+mkdir ../fg-trial && cp target/release/fg ../fg-trial/ && ln -sfn fg ../fg-trial/frankengit && cd ../fg-trial
+export PATH="$PWD:$PATH"
 ```
 
-`fg` is also a job-control command in every common shell. That is why the trial says `./fg`. With the program on your `PATH`, write `env fg`.
+`fg` is also a job-control builtin in every common shell (`bash`, `zsh`, `dash`, `fish`), so FrankenGit also installs the shell-safe second name `frankengit` (a symlink to the same `fg` binary). Both `frankengit` on `PATH` and `./fg` or `env fg` run the same binary; usage output shows whichever name you typed.
 
 <!-- quickstart:begin -->
 
@@ -39,9 +40,9 @@ mkdir ../fg-trial && cp target/release/fg ../fg-trial/ && cd ../fg-trial
 umask 077
 HERE="$PWD"
 value() { grep -o "\"$1\":\"[^\"]*\"" "$2" | head -n 1 | cut -d '"' -f 4; }
-./fg setup init "$HERE/store" "$HERE/config" --listen 127.0.0.1:8476 --stop-file "$HERE/stop" > init.json
-./fg setup claim "$HERE/config" --idempotency-key first --token "$(value setup_token init.json)" > claim.json
-./fg serve-http 127.0.0.1:8476 --trusted-local --repositories-file "$HERE/config/repositories.table" \
+frankengit setup init "$HERE/store" "$HERE/config" --listen 127.0.0.1:8476 --stop-file "$HERE/stop" > init.json
+frankengit setup claim "$HERE/config" --idempotency-key first --token "$(value setup_token init.json)" > claim.json
+frankengit serve-http 127.0.0.1:8476 --trusted-local --repositories-file "$HERE/config/repositories.table" \
   --continuous --stop-file "$HERE/stop" \
   --allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source > server.log 2>&1 &
 sleep 1
@@ -67,7 +68,7 @@ TENANT="$(value tenant_id init.json)"
 REPO="$(value repository_id init.json)"
 ME="$(value principal_id claim.json)"
 open_issue() {
-  ./fg issue open "$ROOT" "$TENANT" "$REPO" 1 --trusted-local --principal "$ME" \
+  frankengit issue open "$ROOT" "$TENANT" "$REPO" 1 --trusted-local --principal "$ME" \
     --idempotency-key issue-1 --expected-version 0 --title "Parser is slow" --body "Large files take a minute."
 }
 open_issue > first.json
@@ -81,7 +82,7 @@ Both lines show the same transaction. There is one issue.
 **4. Ask what became of that write.**
 
 ```bash
-./fg outcome "$ROOT" "$TENANT" "$REPO" --trusted-local --principal "$ME" --idempotency-key issue-1 > outcome.json
+frankengit outcome "$ROOT" "$TENANT" "$REPO" --trusted-local --principal "$ME" --idempotency-key issue-1 > outcome.json
 value state outcome.json
 ```
 
@@ -90,11 +91,11 @@ It prints `committed`. For a key it has never seen, the answer is `key_not_obser
 **5. Change the issue, then look back.**
 
 ```bash
-./fg issue edit "$ROOT" "$TENANT" "$REPO" 1 --trusted-local --principal "$ME" \
+frankengit issue edit "$ROOT" "$TENANT" "$REPO" 1 --trusted-local --principal "$ME" \
   --idempotency-key issue-1-title --expected-version 1 --title "Parser is slow on large files" > edit.json
-./fg at "$ROOT" "$TENANT" "$REPO" decision:3 issues
-./fg at "$ROOT" "$TENANT" "$REPO" latest issues
-./fg at "$ROOT" "$TENANT" "$REPO" decision:1 refs
+frankengit at "$ROOT" "$TENANT" "$REPO" decision:3 issues
+frankengit at "$ROOT" "$TENANT" "$REPO" latest issues
+frankengit at "$ROOT" "$TENANT" "$REPO" decision:1 refs
 ```
 
 Decision 3 shows the old title and the latest one shows the new title. At decision 1 the `main` branch does not exist yet.

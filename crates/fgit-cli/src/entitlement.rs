@@ -130,7 +130,7 @@ impl InstallationDoctorReport {
 /// Returns a usage or argument refusal if arguments are invalid.
 pub fn run_entitlement(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
-        println!("{ENTITLEMENT_USAGE}");
+        println!("{}", crate::program_name::format_usage(ENTITLEMENT_USAGE));
         return Ok(0);
     }
     if args[0] != "show" {
@@ -145,7 +145,7 @@ pub fn run_entitlement(args: &[String]) -> Result<u8, String> {
             }
             json = true;
         } else if arg == "--help" {
-            println!("{ENTITLEMENT_USAGE}");
+            println!("{}", crate::program_name::format_usage(ENTITLEMENT_USAGE));
             return Ok(0);
         } else if arg.starts_with('-') {
             return Err(format!("unknown option {arg:?}\n{ENTITLEMENT_USAGE}"));
@@ -184,7 +184,10 @@ pub fn run_installation_doctor(args: &[String]) -> Result<u8, String> {
         let arg = args[index].as_str();
         match arg {
             "--help" => {
-                println!("{INSTALLATION_DOCTOR_USAGE}");
+                println!(
+                    "{}",
+                    crate::program_name::format_usage(INSTALLATION_DOCTOR_USAGE)
+                );
                 return Ok(0);
             }
             "--json" => {

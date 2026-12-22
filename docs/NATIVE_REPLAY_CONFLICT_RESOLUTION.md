@@ -12,7 +12,7 @@ First run the existing `prepare` command to inspect the conflicts. Then supply
 one choice for every conflicted path using the same historical coordinates:
 
 ```bash
-fg cherry-pick resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit cherry-pick resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./resolved.bundle \
   --trusted-local --profile path-v1 \
   --source-ref refs/heads/topic \

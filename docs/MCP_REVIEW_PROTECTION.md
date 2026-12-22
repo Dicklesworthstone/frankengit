@@ -17,7 +17,7 @@ operator-principal boundary in `.4.13`. It does not complete either bead.
 ## Launch and independent grants
 
 ```sh
-fg mcp --protection-admin "$STORAGE" "$TENANT" "$REPOSITORY" \
+frankengit mcp --protection-admin "$STORAGE" "$TENANT" "$REPOSITORY" \
   --trusted-local --expected-incarnation "$INCARNATION" \
   --principal "$ADMIN" --allow-read --allow-write --allow-outcomes
 ```

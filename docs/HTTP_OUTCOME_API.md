@@ -15,7 +15,7 @@ cross-principal transaction browser.
 ## Enable recovery independently
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /secure/http-grants --allow-outcomes
 ```
 
@@ -164,7 +164,7 @@ mutation side effect.
 ## Local recovery with the same selector
 
 ```sh
-fg outcome "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit outcome "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --principal "$ORIGINAL_PRINCIPAL" --idempotency-key "$ORIGINAL_KEY" \
   --receive-command-index 1
 ```

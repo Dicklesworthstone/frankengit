@@ -19,7 +19,7 @@ The local operator generates the secret into a new private file. Neither command
 arguments nor JSON receipts carry the secret:
 
 ```sh
-fg agent-credential generate-token --output ./agent.token
+frankengit agent-credential generate-token --output ./agent.token
 ```
 
 Issue an immutable grant with explicit repository incarnation, agent, sponsor,
@@ -27,7 +27,7 @@ times, and scopes. Replace the example IDs and Unix timestamps with the intended
 values. Keep the timestamps, token and key unchanged on an exact retry.
 
 ```sh
-fg agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
+frankengit agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
   --trusted-local --incarnation INCARNATION_ID \
   --principal SPONSOR_ID --agent AGENT_ID --sponsor-kind human \
   --token-file ./agent.token --issued-at ISSUED_UNIX_SECONDS \
@@ -446,7 +446,7 @@ beneath `src`. The ref selector is the hex encoding of that slash-terminated
 namespace; the path is the hex encoding of native path bytes:
 
 ```sh
-fg agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
+frankengit agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
   --trusted-local --incarnation INCARNATION_ID \
   --principal SPONSOR_ID --agent AGENT_ID --sponsor-kind human \
   --token-file ./agent.token --issued-at ISSUED_UNIX_SECONDS \
@@ -524,7 +524,7 @@ Issue a credential with both creation and publication when the agent should
 start a branch and then edit it:
 
 ```sh
-fg agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
+frankengit agent-credential issue ./repository TENANT_ID REPOSITORY_ID \
   --trusted-local --incarnation INCARNATION_ID \
   --principal SPONSOR_ID --agent AGENT_ID --sponsor-kind human \
   --token-file ./agent.token --issued-at ISSUED_UNIX_SECONDS \
@@ -589,7 +589,7 @@ file and the exact repository incarnation. Select each desired tool ceiling
 explicitly:
 
 ```sh
-fg mcp ./repository TENANT_ID REPOSITORY_ID \
+frankengit mcp ./repository TENANT_ID REPOSITORY_ID \
   --agent-token-file ./agent.token --expected-incarnation INCARNATION_ID \
   --allow-issues --allow-issue-writes \
   --allow-pulls --allow-pull-writes --allow-outcomes
@@ -649,7 +649,7 @@ and select one or both independent source ceilings. Add `source-history-read`
 to the credential when historical analysis is required:
 
 ```sh
-fg mcp ./repository TENANT_ID REPOSITORY_ID \
+frankengit mcp ./repository TENANT_ID REPOSITORY_ID \
   --agent-token-file ./agent.token --expected-incarnation INCARNATION_ID \
   --allow-source --allow-agent-context
 ```
@@ -732,10 +732,10 @@ response never proves that a submitted mutation did not commit.
 ## Inspect, revoke and rotate
 
 ```sh
-fg agent-credential show ./repository TENANT_ID REPOSITORY_ID \
+frankengit agent-credential show ./repository TENANT_ID REPOSITORY_ID \
   --trusted-local --incarnation INCARNATION_ID
 
-fg agent-credential revoke ./repository TENANT_ID REPOSITORY_ID \
+frankengit agent-credential revoke ./repository TENANT_ID REPOSITORY_ID \
   --trusted-local --incarnation INCARNATION_ID --principal ADMINISTRATOR_ID \
   --credential-id CREDENTIAL_SHA256_HEX --expected-version 1 \
   --idempotency-key revoke-agent-credential-1

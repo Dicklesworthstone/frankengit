@@ -68,14 +68,22 @@ mod workspace_apply;
 
 use std::process::ExitCode;
 
+fn eprintln_cli_error(error: &impl std::fmt::Display) {
+    let prog = fgit_cli::program_name::program_name();
+    let rendered = fgit_cli::program_name::format_usage(&error.to_string());
+    eprintln!("{prog}: {rendered}");
+}
+
 fn main() -> ExitCode {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut raw_args = std::env::args();
+    let _ = fgit_cli::program_name::init_program_name(raw_args.next().as_deref());
+    let arguments = raw_args.collect::<Vec<_>>();
     // One operator time policy for every command: `fg --timeout-secs <s> ...`
     // (frankengit-root-doctrine-x2mv.4.50).
     let arguments = match fgit_cli::take_global_command_timeout(arguments) {
         Ok(arguments) => arguments,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             return ExitCode::from(2);
         }
     };
@@ -754,7 +762,10 @@ fn cmd_doctor(arguments: &[String]) -> ExitCode {
         .iter()
         .any(|argument| argument == "--help" || argument == "-h")
     {
-        println!("{}", fgit_cli::doctor_json::REPO_DOCTOR_USAGE);
+        println!(
+            "{}",
+            fgit_cli::program_name::format_usage(fgit_cli::doctor_json::REPO_DOCTOR_USAGE)
+        );
         return ExitCode::SUCCESS;
     }
     if arguments[1..]
@@ -853,7 +864,9 @@ fn cmd_doctor(arguments: &[String]) -> ExitCode {
         return ExitCode::from(code);
     }
     let outcome = fgit_cli::run(arguments).map_err(|error| match error {
-        fgit_cli::CliRefusal::Usage => fgit_cli::doctor_json::REPO_DOCTOR_USAGE.to_owned(),
+        fgit_cli::CliRefusal::Usage => {
+            fgit_cli::program_name::format_usage(fgit_cli::doctor_json::REPO_DOCTOR_USAGE)
+        }
         other => other.to_string(),
     });
     render_cli_outcome(arguments, outcome)
@@ -1357,7 +1370,7 @@ fn cmd_estimate(arguments: &[String]) -> ExitCode {
     match estimate_command::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1367,7 +1380,7 @@ fn cmd_import(arguments: &[String]) -> ExitCode {
     match import_command::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1559,7 +1572,7 @@ fn cmd_mcp(arguments: &[String]) -> ExitCode {
     match fgit_cli::mcp::run(&arguments[1..]) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1615,7 +1628,7 @@ fn cmd_protection(arguments: &[String]) -> ExitCode {
     match protection::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1629,7 +1642,11 @@ fn cmd_compat_ledger(arguments: &[String]) -> ExitCode {
     let exit_u8 = match compat_ledger::run(&cleaned_args[1..]) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("fg: compat_ledger_refused: {error}");
+            eprintln!(
+                "{}: compat_ledger_refused: {}",
+                fgit_cli::program_name::program_name(),
+                fgit_cli::program_name::format_usage(&error.to_string())
+            );
             2
         }
     };
@@ -1660,7 +1677,7 @@ fn cmd_evidence(arguments: &[String]) -> ExitCode {
     match evidence_commands::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1670,7 +1687,7 @@ fn cmd_mfa_proof(arguments: &[String]) -> ExitCode {
     match mfa_proof::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1680,7 +1697,7 @@ fn cmd_queue(arguments: &[String]) -> ExitCode {
     match queue::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1690,7 +1707,7 @@ fn cmd_discussion(arguments: &[String]) -> ExitCode {
     match discussions::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1700,7 +1717,7 @@ fn cmd_milestone(arguments: &[String]) -> ExitCode {
     match milestones::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1710,7 +1727,7 @@ fn cmd_inbox(arguments: &[String]) -> ExitCode {
     match notification_commands::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1720,7 +1737,7 @@ fn cmd_issue(arguments: &[String]) -> ExitCode {
     match issues::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1730,7 +1747,7 @@ fn cmd_patch(arguments: &[String]) -> ExitCode {
     match patch_command::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1745,7 +1762,7 @@ fn cmd_commit_replay(arguments: &[String]) -> ExitCode {
     match commit_replay::run(&arguments[1..], direction) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1755,7 +1772,7 @@ fn cmd_outcome(arguments: &[String]) -> ExitCode {
     match transaction_outcome::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1765,7 +1782,7 @@ fn cmd_related(arguments: &[String]) -> ExitCode {
     match source_related::run(&arguments[1..]) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1775,7 +1792,7 @@ fn cmd_log_or_blame(arguments: &[String]) -> ExitCode {
     match source_history::run(&arguments[1..], arguments[0] == "blame") {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1785,7 +1802,7 @@ fn cmd_diff(arguments: &[String]) -> ExitCode {
     match source_review::run(&arguments[1..], false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1797,7 +1814,7 @@ fn cmd_pr(arguments: &[String]) -> ExitCode {
         {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         },
@@ -1805,7 +1822,7 @@ fn cmd_pr(arguments: &[String]) -> ExitCode {
             match review_commands::run(&arguments[2..], review_commands::Mode::Dismiss) {
                 Ok(code) => ExitCode::from(code),
                 Err(error) => {
-                    eprintln!("fg: {error}");
+                    eprintln_cli_error(&error);
                     ExitCode::from(2)
                 }
             }
@@ -1814,7 +1831,7 @@ fn cmd_pr(arguments: &[String]) -> ExitCode {
             match review_commands::run(&arguments[2..], review_commands::Mode::Reviews) {
                 Ok(code) => ExitCode::from(code),
                 Err(error) => {
-                    eprintln!("fg: {error}");
+                    eprintln_cli_error(&error);
                     ExitCode::from(2)
                 }
             }
@@ -1822,14 +1839,14 @@ fn cmd_pr(arguments: &[String]) -> ExitCode {
         Some("diff") => match source_review::run(&arguments[2..], true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         },
         _ => match pull_request::run(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         },
@@ -1840,7 +1857,7 @@ fn cmd_search(arguments: &[String]) -> ExitCode {
     match source_search::run(&arguments[1..]) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1851,7 +1868,7 @@ fn cmd_merge(arguments: &[String]) -> ExitCode {
         return match review_commands::run(&arguments[2..], review_commands::Mode::Apply) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         };
@@ -1860,7 +1877,7 @@ fn cmd_merge(arguments: &[String]) -> ExitCode {
         return match source_review::inspect_bundle(&arguments[2..], true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         };
@@ -1868,7 +1885,7 @@ fn cmd_merge(arguments: &[String]) -> ExitCode {
     match merge_apply::run(&arguments[1..]) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }
@@ -1879,7 +1896,7 @@ fn cmd_workspace(arguments: &[String]) -> ExitCode {
         return match source_review::inspect_bundle(&arguments[2..], false) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         };
@@ -1894,7 +1911,7 @@ fn cmd_workspace(arguments: &[String]) -> ExitCode {
         match outcome {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("fg: {error}");
+                eprintln_cli_error(&error);
                 ExitCode::from(2)
             }
         }
@@ -1902,10 +1919,15 @@ fn cmd_workspace(arguments: &[String]) -> ExitCode {
     #[cfg(not(target_os = "linux"))]
     {
         if is_help_flag(arguments) {
-            println!("usage: fg workspace <run|run-batch|bench-shared|recover|inspect|apply> ... (host adapter supported on Linux; fg workspace inspect works everywhere)");
+            println!(
+                "{}",
+                fgit_cli::program_name::format_usage(
+                    "usage: fg workspace <run|run-batch|bench-shared|recover|inspect|apply> ... (host adapter supported on Linux; fg workspace inspect works everywhere)"
+                )
+            );
             return ExitCode::SUCCESS;
         }
-        eprintln!("fg: the trusted sparse workspace host adapter is supported only on Linux");
+        eprintln_cli_error(&"the trusted sparse workspace host adapter is supported only on Linux");
         ExitCode::from(2)
     }
 }
@@ -2335,7 +2357,7 @@ fn render_cli_outcome(
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("fg: {error}");
+            eprintln_cli_error(&error);
             ExitCode::from(2)
         }
     }

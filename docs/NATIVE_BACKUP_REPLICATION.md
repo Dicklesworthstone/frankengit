@@ -16,7 +16,7 @@ original authority-store instance. Supply the checksum, public trust key,
 repository identity, and minimum generation independently:
 
 ```sh
-fg backup replicate /private/replicas \
+frankengit backup replicate /private/replicas \
   --candidate /source/repository.fgit /source/repository.approval.json \
   --candidate /other-copy/repository.fgit /other-copy/repository.approval.json \
   --verification-root /private/replica-verification \

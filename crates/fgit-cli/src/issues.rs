@@ -98,7 +98,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     | "show"
             ))
     {
-        return write_read(&mut std::io::stdout().lock(), USAGE).map(|()| 0);
+        let rendered = fgit_cli::program_name::format_usage(USAGE);
+        return write_read(&mut std::io::stdout().lock(), &rendered).map(|()| 0);
     }
     let mut options = options::parse(arguments)?;
     match &mut options.operation {

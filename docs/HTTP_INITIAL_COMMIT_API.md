@@ -14,7 +14,7 @@ TLS termination, hosted IAM and the complete generated API surface are separate.
 ## Deployment and independent permissions
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /secure/http-grants \
   --allow-source --allow-receive --allow-outcomes
 ```

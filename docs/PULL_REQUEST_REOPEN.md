@@ -6,7 +6,7 @@ native node API, `fg pr` commands and authenticated HTTP PR metadata routes.
 ## Command and HTTP route
 
 ```
-fg pr reopen ./fgit-data TENANT_ID REPOSITORY_ID NUMBER \
+frankengit pr reopen ./fgit-data TENANT_ID REPOSITORY_ID NUMBER \
   --trusted-local --principal PRINCIPAL_ID --idempotency-key RETRY_KEY \
   --source-ref refs/heads/topic --expected-source SOURCE_OID \
   --target-ref refs/heads/main --expected-target TARGET_OID \

@@ -65,7 +65,7 @@ node scripts/fg_source_refactor.mjs compile \
   --plan-file /private/edit/refactor.json --output /private/edit/refactor.patch \
   --profile exact-tree-binary-v1 --binary delta
 
-fg patch prepare NODE TENANT REPOSITORY refs/heads/main \
+frankengit patch prepare NODE TENANT REPOSITORY refs/heads/main \
   /private/edit/refactor.patch /private/edit/candidate.bundle \
   --trusted-local --profile exact-tree-binary-v1 --workspace-id WORKSPACE_ID \
   --expected-base BASE_OID --expected-result-tree INDEPENDENT_RESULT_TREE \

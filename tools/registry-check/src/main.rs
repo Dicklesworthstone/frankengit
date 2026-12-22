@@ -2324,6 +2324,7 @@ fn check_markdown(root: &Path, report: &mut Report) {
             }
         };
         check_fences(&display, &text, report);
+        check_shell_fg_invocations(&display, &text, report);
         check_links(root, &root_canonical, path, &display, &text, report);
 
         for (line_number, line) in text.lines().enumerate() {
@@ -2449,6 +2450,89 @@ fn check_fences(display: &str, text: &str, report: &mut Report) {
     }
     if let Some((_, _, line)) = tracker.open {
         report.error(format!("unbalanced code fence at {display}:{line}"));
+    }
+}
+
+/// Historical logs and point-in-time audit records whose quoted shell snippets
+/// are preserved verbatim (`frankengit-fg-shell-builtin-second-name-wu1kh`).
+const HISTORICAL_SHELL_FG_FILES: &[&str] = &[
+    "docs/FRESH_EYES_AUDIT_2026-08-19.md",
+    "docs/FRANKENSUITE_DEEP_AUDIT_2026-08-19.md",
+    "docs/REALITY_CHECK_AND_BRIDGE_PLAN.md",
+];
+
+const HISTORICAL_SHELL_FG_PREFIXES: &[&str] = &["docs/changes/", "docs/evidence/"];
+
+fn is_historical_shell_fg_allowlisted(display: &str) -> bool {
+    HISTORICAL_SHELL_FG_FILES.contains(&display)
+        || HISTORICAL_SHELL_FG_PREFIXES
+            .iter()
+            .any(|prefix| display.starts_with(prefix))
+}
+
+fn is_shell_fence_language(info: &str) -> bool {
+    let lang = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        lang.as_str(),
+        "" | "sh" | "bash" | "shell" | "zsh" | "dash" | "fish" | "console"
+    )
+}
+
+fn line_starts_with_bare_fg_command(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let command = if let Some(rest) = trimmed.strip_prefix('$') {
+        if rest.starts_with([' ', '\t']) {
+            rest.trim_start_matches([' ', '\t'])
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    command == "fg" || command.starts_with("fg ") || command.starts_with("fg\t")
+}
+
+/// Refuses shell code blocks whose command line begins with bare `fg `,
+/// because POSIX/interactive shells (`bash`, `zsh`, `dash`, `fish`) treat `fg`
+/// as job control (`frankengit-fg-shell-builtin-second-name-wu1kh`).
+fn check_shell_fg_invocations(display: &str, text: &str, report: &mut Report) {
+    if is_historical_shell_fg_allowlisted(display) {
+        return;
+    }
+    let mut open: Option<(char, usize, bool)> = None;
+    for (index, line) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent <= 3
+            && let Some(family) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')
+        {
+            let run = trimmed.chars().take_while(|c| *c == family).count();
+            if run >= 3 {
+                match open {
+                    None => {
+                        let info = trimmed[run..].trim();
+                        open = Some((family, run, is_shell_fence_language(info)));
+                        continue;
+                    }
+                    Some((current, length, _)) if current == family && run >= length => {
+                        open = None;
+                        continue;
+                    }
+                    Some(_) => continue,
+                }
+            }
+        }
+        if matches!(open, Some((_, _, true))) && line_starts_with_bare_fg_command(line) {
+            report.error(format!(
+                "bare `fg` shell command at {display}:{line_number} \
+                 (`fg` is a job-control builtin in bash/zsh/dash/fish; use `frankengit`, `./fg`, an explicit path, or `env fg`)"
+            ));
+        }
     }
 }
 
@@ -12556,5 +12640,40 @@ impl CanonicalBody for EvidenceRecordBody {
         let mut clean = Report::new();
         check_attack_matrix(&workspace.root, &mut clean);
         assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+    }
+
+    #[test]
+    fn shell_fg_doc_guard_refuses_bare_fg_and_accepts_env_fg_frankengit_prose_and_history() {
+        // 1. Planted bare `fg ` in a bash block fails and names exact file:line.
+        let bad = "# Guide\n\nRun `fg doctor` in prose.\n\n```bash\n# fg comment ok\nfg setup init /a /b\n```\n";
+        let mut bad_report = Report::new();
+        check_shell_fg_invocations("docs/GUIDE.md", bad, &mut bad_report);
+        assert_error(&bad_report, "docs/GUIDE.md:7");
+
+        // 2. Permitted twins (`env fg`, `frankengit`, `./fg`, `/usr/local/bin/fg`, output sample `fg:`) pass.
+        let good = concat!(
+            "# Guide\n\n",
+            "Run `fg doctor` in prose.\n\n",
+            "```bash\n",
+            "env fg setup init /a /b\n",
+            "frankengit setup init /a /b\n",
+            "./fg setup init /a /b\n",
+            "/usr/local/bin/fg setup init /a /b\n",
+            "```\n\n",
+            "```text\n",
+            "fg setup init /a /b\n",
+            "```\n\n",
+            "```\n",
+            "fg: unknown command\n",
+            "```\n",
+        );
+        let mut good_report = Report::new();
+        check_shell_fg_invocations("docs/GUIDE.md", good, &mut good_report);
+        assert!(good_report.errors.is_empty(), "{:?}", good_report.errors);
+
+        // 3. Historical log in allowlist is exempted.
+        let mut hist_report = Report::new();
+        check_shell_fg_invocations("docs/changes/2026-09-01-example.md", bad, &mut hist_report);
+        assert!(hist_report.errors.is_empty(), "{:?}", hist_report.errors);
     }
 }

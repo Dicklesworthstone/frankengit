@@ -14,7 +14,7 @@ private run parent, and paths with the actual values for the repository. Select
 all source and configuration files the component needs.
 
 ```sh
-fg workflow run "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/main \
+frankengit workflow run "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/main \
   --trusted-local \
   --workflow .github/workflows/component.yml \
   --input .github/workflows/component.yml \

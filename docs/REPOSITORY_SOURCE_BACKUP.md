@@ -122,7 +122,7 @@ LFS custody store for the source tenant, repository and incarnation. Both output
 files must be new, distinct paths under trusted, stable parents:
 
 ```sh
-fg backup export ./fgit-data ./source-backup.fg \
+frankengit backup export ./fgit-data ./source-backup.fg \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha1 \
   --lfs-root "$EXISTING_LFS_ROOT" --lfs-output ./source-backup.lfs
@@ -162,13 +162,13 @@ the companion path and its checksum together, in addition to the unchanged
 source checksum:
 
 ```sh
-fg backup verify ./source-backup.fg ./new-verification-scratch \
+frankengit backup verify ./source-backup.fg ./new-verification-scratch \
   --trusted-local --expected-sha256 "$INDEPENDENTLY_TRUSTED_SHA256" \
   --verification-instance "$UNUSED_VERIFICATION_INSTANCE" \
   --lfs-archive ./source-backup.lfs \
   --expected-lfs-sha256 "$INDEPENDENTLY_TRUSTED_LFS_SHA256"
 
-fg backup restore ./source-backup.fg ./recovered-node \
+frankengit backup restore ./source-backup.fg ./recovered-node \
   --trusted-local --expected-sha256 "$INDEPENDENTLY_TRUSTED_SHA256" \
   --destination-instance "$UNUSED_DESTINATION_INSTANCE" \
   --lfs-archive ./source-backup.lfs \

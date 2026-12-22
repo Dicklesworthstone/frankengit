@@ -62,7 +62,7 @@ both supplied tips, and an explicit format must agree.
 ## Open a PR
 
 ```bash
-fg pr open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local \
   --principal "$PRINCIPAL_ID" \
   --idempotency-key "open-pr-17" \
@@ -98,7 +98,7 @@ retargeted by an update. Compared tips may be explicitly refreshed through a
 new update; metadata is never refreshed during retry.
 
 ```bash
-fg pr update "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr update "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key "update-pr-17-v1" --expected-version 1 \
   --source-ref refs/heads/topic --target-ref refs/heads/main \
@@ -116,10 +116,10 @@ reviewed `fg merge apply` operation.
 ## List and show
 
 ```bash
-fg pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --limit 50
 
-fg pr show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local
 ```
 
@@ -134,7 +134,7 @@ and the selected `source_head`. Use `snapshot_token`, not the display spelling
 of `source_head`, as the next page's equality precondition:
 
 ```bash
-fg pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --limit 50 \
   --after "$NEXT_AFTER" --expected-head "$SNAPSHOT_TOKEN"
 ```

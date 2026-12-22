@@ -17,7 +17,7 @@ dependencies.
 For an existing imported node with `main` and `topic` branches:
 
 ```bash
-fg merge prepare ./fgit-data \
+frankengit merge prepare ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   refs/heads/main \
@@ -149,7 +149,7 @@ After review, supply the exact receipt coordinates explicitly to the existing
 mutation command:
 
 ```bash
-fg merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./candidate.bundle \
   --trusted-local \
   --principal "$PRINCIPAL_ID" \

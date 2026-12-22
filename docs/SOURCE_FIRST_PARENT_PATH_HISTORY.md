@@ -10,10 +10,10 @@ the full-DAG profile's requirement that all reachable history fit inside the
 ## Use the profile
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --first-parent --path src/lib.rs --limit 20
 
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --first-parent --path src/lib.rs --limit 20 \
   --cursor "$NEXT_CURSOR"
 ```

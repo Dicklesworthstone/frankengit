@@ -9,7 +9,7 @@ its configured request count or idle window. A continuously running service is
 an explicit choice:
 
 ```sh
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file /run/frankengit/http-credentials \
   --allow-receive --max-in-flight 4 \
   --continuous --stop-file /run/frankengit/http.stop

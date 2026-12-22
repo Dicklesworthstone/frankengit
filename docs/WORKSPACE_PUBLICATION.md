@@ -17,7 +17,7 @@ After reviewing a candidate, retain its bundle and the source/candidate native
 commit identities. Supply those identities independently of the bundle header:
 
 ```bash
-fg workspace apply ./fgit-data \
+frankengit workspace apply ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   refs/heads/main \

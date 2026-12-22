@@ -4,10 +4,10 @@ Full and incremental streaming exports can preserve eligible native pack
 compression and deltas already held by the node. This is an explicit option:
 
 ```sh
-fg bundle export STORAGE TENANT REPOSITORY source.bundle \
+frankengit bundle export STORAGE TENANT REPOSITORY source.bundle \
   --streaming --trusted-local --reuse-verified-packs
 
-fg bundle sync-export STORAGE TENANT REPOSITORY next.bundle \
+frankengit bundle sync-export STORAGE TENANT REPOSITORY next.bundle \
   --streaming --trusted-local --reuse-verified-packs \
   --ref refs/heads/main --prerequisite BASE_COMMIT
 ```

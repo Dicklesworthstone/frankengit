@@ -68,7 +68,7 @@ The original run must explicitly include both `read_canonical_object` and
 use the combined grant and budget below:
 
 ```sh
-fg agent task native prepare-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native prepare-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --expected-tail-entries "$TASK_ENTRIES" --expected-tail-bytes "$TASK_BYTES" \
@@ -135,7 +135,7 @@ Set `TASK_REQUEST_FILE`, `TASK_REQUEST_ID`, and `TASK_RUN` from the independentl
 retained preparation response, then run:
 
 ```sh
-fg agent task native context "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native context "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN"

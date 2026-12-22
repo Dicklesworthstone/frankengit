@@ -4,7 +4,7 @@
 can explicitly connect its durable ref-event runs to ordinary check admission:
 
 ```bash
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --workflow ci --input ci --run-parent /private/runs \
   --publish-checks --principal-id PUBLISHER --expected-incarnation INCARNATION \
   --polls 100 --interval-ms 1000
@@ -89,7 +89,7 @@ Select `--allow-ancestor-checks` when configuring check publication for an
 ordered plain branch or one explicit PR source-head watch:
 
 ```bash
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --workflow ci --input ci --run-parent /private/runs \
   --ordered-branch-updates --allow-ancestor-checks \
   --publish-checks --principal-id PUBLISHER --expected-incarnation INCARNATION \

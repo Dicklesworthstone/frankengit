@@ -12,11 +12,11 @@ Use the same explicit storage directory, tenant, repository and object format
 as the existing node:
 
 ```sh
-fg branch default ./fgit-data \
+frankengit branch default ./fgit-data \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha1
 
-fg branch list ./fgit-data \
+frankengit branch list ./fgit-data \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha1
 ```
@@ -32,7 +32,7 @@ example, when the current target is `refs/heads/main` and `TOPIC_TIP` is the exa
 listed commit ID of `refs/heads/topic`:
 
 ```sh
-fg branch set-default ./fgit-data \
+frankengit branch set-default ./fgit-data \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha1 \
   --principal 33333333333333333333333333333333 \

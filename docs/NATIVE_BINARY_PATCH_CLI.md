@@ -8,7 +8,7 @@ accepts rename/copy records, non-regular modes, fuzzy offsets or an external Git
 fallback. Mixed ordinary text and binary changes are accepted by the new profile.
 
 ```sh
-fg patch prepare NODE TENANT REPOSITORY refs/heads/main edit.patch candidate.bundle \
+frankengit patch prepare NODE TENANT REPOSITORY refs/heads/main edit.patch candidate.bundle \
   --trusted-local --profile exact-binary-v1 --workspace-id WORKSPACE_ID \
   --expected-base BASE_OID --author 'Author <author@example.invalid>' \
   --timestamp TIMESTAMP --message 'Reviewed binary edits'

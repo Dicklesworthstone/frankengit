@@ -22,7 +22,7 @@ bundle without moving `main`:
 ```bash
 workspace_parent=$(mktemp -d)
 
-fg workspace run ./fgit-data \
+frankengit workspace run ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   refs/heads/main \

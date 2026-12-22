@@ -19,7 +19,7 @@ was prepared here. Repository-wide mandatory protection remains unfinished.
 ## Prepare one selected change
 
 ```bash
-fg cherry-pick prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit cherry-pick prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./picked.bundle \
   --trusted-local --profile path-v1 \
   --source-ref refs/heads/topic \
@@ -50,7 +50,7 @@ visibility may narrow, but never override, canonical hidden-ref policy.
 ## Revert without rewriting history
 
 ```bash
-fg revert prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit revert prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./reverted.bundle \
   --trusted-local --profile path-v1 \
   --source-ref refs/heads/main \
@@ -133,11 +133,11 @@ Use the candidate ID returned in the preparation receipt, after independently
 checking that receipt and artifact against the intended operation:
 
 ```bash
-fg workspace inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workspace inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./picked.bundle --trusted-local \
   --expected-base "$TARGET_BEFORE" --expected-commit "$CANDIDATE_COMMIT"
 
-fg workspace apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workspace apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./picked.bundle --trusted-local \
   --principal "$PRINCIPAL_ID" --idempotency-key "$PUBLICATION_KEY" \
   --expected-base "$TARGET_BEFORE" --expected-commit "$CANDIDATE_COMMIT"

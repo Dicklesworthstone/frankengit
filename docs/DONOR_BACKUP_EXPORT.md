@@ -20,7 +20,7 @@ approved. A checksum supplied beside an untrusted archive does not establish
 provenance. The source, donor, output and scratch paths below are separate.
 
 ```sh
-fg backup export ./fgit-data ./current-recovery.fg \
+frankengit backup export ./fgit-data ./current-recovery.fg \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha256 \
   --donor-backup ./old-source-backup.fg \
@@ -39,7 +39,7 @@ The current backup's receipt reports its own SHA-256. Retain that checksum
 independently, then use the ordinary restore command with a fresh destination:
 
 ```sh
-fg backup restore ./current-recovery.fg ./recovered-current-node \
+frankengit backup restore ./current-recovery.fg ./recovered-current-node \
   --trusted-local --expected-sha256 "$INDEPENDENTLY_RETAINED_CURRENT_SHA256" \
   --destination-instance "$UNUSED_DESTINATION_INSTANCE"
 ```
@@ -58,7 +58,7 @@ a complete current source/LFS pair when historical Git pointer storage is
 damaged. For example:
 
 ```sh
-fg backup export ./fgit-data ./current-recovery.fg \
+frankengit backup export ./fgit-data ./current-recovery.fg \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   --trusted-local --object-format sha256 \
   --donor-backup ./old-source-backup.fg \
@@ -94,7 +94,7 @@ neither is the donor checksum. Verify or restore the resulting pair using both
 new pins, for example:
 
 ```sh
-fg backup restore ./current-recovery.fg ./recovered-current-node \
+frankengit backup restore ./current-recovery.fg ./recovered-current-node \
   --trusted-local --expected-sha256 "$INDEPENDENTLY_RETAINED_CURRENT_SHA256" \
   --destination-instance "$UNUSED_DESTINATION_INSTANCE" \
   --lfs-archive ./current-recovery.fglf \

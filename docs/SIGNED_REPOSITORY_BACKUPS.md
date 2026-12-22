@@ -43,7 +43,7 @@ paths must be new. Supply the archive checksum and repository declarations from
 independently reviewed information:
 
 ```sh
-fg backup attest backup.fgit backup.approval.json verify-scratch \
+frankengit backup attest backup.fgit backup.approval.json verify-scratch \
   --trusted-local --private-key /private/backup-signing.pem \
   --expected-sha256 "$BACKUP_SHA256" --verification-instance 990 \
   --tenant-id "$TENANT" --repository-id "$REPOSITORY" \
@@ -330,14 +330,14 @@ JavaScript issuer, a wrapper, Git, or another executable. The archive format and
 the native authority, object-graph and payload-commitment checks stay the same.
 
 ```sh
-fg backup verify backup.fgit /private/new-verification-root --trusted-local \
+frankengit backup verify backup.fgit /private/new-verification-root --trusted-local \
   --expected-sha256 "$INDEPENDENT_ARCHIVE_SHA256" --verification-instance 900000001 \
   --approval backup.approval.json --trust-key /independent/backup-public.pem \
   --tenant-id "$TENANT_HEX" --repository-id "$REPOSITORY_HEX" \
   --incarnation-id "$INCARNATION_HEX" --object-format sha256 \
   --minimum-head-generation "$EXTERNALLY_RETAINED_FLOOR"
 
-fg backup restore backup.fgit /private/new-restored-node --trusted-local \
+frankengit backup restore backup.fgit /private/new-restored-node --trusted-local \
   --expected-sha256 "$INDEPENDENT_ARCHIVE_SHA256" --destination-instance 900000002 \
   --approval backup.approval.json --trust-key /independent/backup-public.pem \
   --tenant-id "$TENANT_HEX" --repository-id "$REPOSITORY_HEX" \

@@ -21,7 +21,7 @@ and [§20.2.2 for version-independent appends](NORMATIVE_PROTOCOL_CONTRACTS.md#2
 Read the discussion and its version:
 
 ```sh
-fg pr comments "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local --limit 20
+frankengit pr comments "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local --limit 20
 ```
 
 An available PR with no comments returns `found: true` and
@@ -32,7 +32,7 @@ errors; they are never represented as an empty conversation.
 Append an independent comment without selecting a discussion predecessor:
 
 ```sh
-fg pr append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
+frankengit pr append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
   --principal "$PRINCIPAL" --idempotency-key 'pr-7-append-1' \
   --body-file ./comment.md
 ```
@@ -50,7 +50,7 @@ The existing `comment` command remains available when the caller deliberately
 requires the returned **discussion** version:
 
 ```sh
-fg pr comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
+frankengit pr comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
   --principal "$PRINCIPAL" --idempotency-key 'pr-7-comment-1' \
   --expected-version 0 --body-file ./comment.md
 ```
@@ -96,7 +96,7 @@ remains explicit even if node shutdown or stdout subsequently fails.
 Inspect the PR's recorded comparison before constructing an anchor:
 
 ```sh
-fg pr diff "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
+frankengit pr diff "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
   --expected-version "$PR_VERSION" --comparison direct
 ```
 
@@ -156,7 +156,7 @@ hyphens. For example, after inspecting a regular `src/lib.rs` whose selected
 after-side first line is exactly `reviewed\n` (nine original bytes):
 
 ```sh
-fg pr append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
+frankengit pr append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local \
   --principal "$PRINCIPAL" --idempotency-key 'pr-7-source-comment-1' \
   --body-file ./comment.md \
   --anchor-pull-request-version "$PR_VERSION" \

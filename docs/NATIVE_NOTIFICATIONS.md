@@ -67,7 +67,7 @@ prefixes and stale preference predecessors are refused. Own comments can
 advance `activity_version` without advancing `latest_other_version`.
 
 ```sh
-fg inbox read "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit inbox read "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --kind pull_request --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --expected-version 0 --read-through 3 \
@@ -147,7 +147,7 @@ For example, after observing discussion 7 at version 4 with no explicit
 preference stream:
 
 ```sh
-fg inbox read "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit inbox read "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --kind discussion --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --expected-version 0 --read-through 4 \
@@ -398,20 +398,20 @@ principal is an explicit operator assertion, not a remote login mechanism.
 `--object-format sha256` selects a SHA-256 repository.
 
 ```sh
-fg inbox list "$ROOT" "$TENANT" "$REPOSITORY" \
+frankengit inbox list "$ROOT" "$TENANT" "$REPOSITORY" \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" --limit 20 --unread-only
 
-fg inbox show "$ROOT" "$TENANT" "$REPOSITORY" 42 \
+frankengit inbox show "$ROOT" "$TENANT" "$REPOSITORY" 42 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION"
 
-fg inbox subscribe "$ROOT" "$TENANT" "$REPOSITORY" 42 \
+frankengit inbox subscribe "$ROOT" "$TENANT" "$REPOSITORY" 42 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --expected-version 0 --idempotency-key issue-42-subscribe
 
-fg inbox read "$ROOT" "$TENANT" "$REPOSITORY" 42 \
+frankengit inbox read "$ROOT" "$TENANT" "$REPOSITORY" 42 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --expected-version 1 --read-through 7 \

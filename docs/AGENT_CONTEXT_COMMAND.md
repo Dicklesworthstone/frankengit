@@ -13,7 +13,7 @@ an agent action, persist a run, claim a task, or grant publication authority.
 ## Run a query
 
 ```sh
-fg agent context /srv/frankengit/repository \
+frankengit agent context /srv/frankengit/repository \
   31313131313131313131313131313131 \
   32323232323232323232323232323232 \
   refs/heads/main \
@@ -37,7 +37,7 @@ Add `--index-source current-native-v1` when existing indexes should remain usabl
 after an issue comment, credential rotation, or another metadata-only change:
 
 ```sh
-fg agent context /srv/frankengit/repository \
+frankengit agent context /srv/frankengit/repository \
   TENANT_ID REPOSITORY_ID refs/heads/main \
   --trusted-local --sponsor SPONSOR_ID --term cancellation \
   --index-source current-native-v1 --max-files 8
@@ -75,7 +75,7 @@ retrieval selection and do not define a separate authorization boundary.
 Optional symbol retrieval uses the existing Rust symbol channel:
 
 ```sh
-fg agent context /srv/frankengit/repository \
+frankengit agent context /srv/frankengit/repository \
   31313131313131313131313131313131 \
   32323232323232323232323232323232 \
   refs/heads/main \
@@ -99,7 +99,7 @@ appear in several returned content, path and symbol channels when `--max-files`
 cannot include every candidate:
 
 ```sh
-fg agent context /srv/frankengit/repository \
+frankengit agent context /srv/frankengit/repository \
   TENANT_ID REPOSITORY_ID refs/heads/main \
   --trusted-local --sponsor SPONSOR_ID --term cancellation \
   --symbol Cancel --symbol-match prefix --symbol-policy optional \

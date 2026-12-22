@@ -13,7 +13,7 @@ exact old-target/new-tip preconditions and current administrator authorization.
 It supports whole-body and both V2 profiles; it does not migrate V1 data.
 
 ```sh
-fg init ./fgit-data 11111111111111111111111111111111 \
+frankengit init ./fgit-data 11111111111111111111111111111111 \
   22222222222222222222222222222222 --root-layout ref-merkle-v2 \
   --initial-branch main
 ```

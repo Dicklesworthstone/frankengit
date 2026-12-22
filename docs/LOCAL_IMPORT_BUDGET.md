@@ -95,7 +95,7 @@ flag or source pathname participates in transaction identity.
 Recover without re-reading or re-importing the source:
 
 ```sh
-fg outcome <storage-root> <tenant-id> <repository-id> --trusted-local \
+frankengit outcome <storage-root> <tenant-id> <repository-id> --trusted-local \
   --principal <original-principal-id> --idempotency-key <original-key> \
   --object-format sha1
 ```

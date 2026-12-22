@@ -66,7 +66,7 @@ files above must already be present in `refs/heads/main`:
 ```sh
 # NODE, TENANT_ID, REPOSITORY_ID, and RUN_PARENT are operator-supplied values.
 mkdir -m 700 -- "$RUN_PARENT"
-fg workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local \
   --workflow ci/local.yml \
   --input ci --input src \

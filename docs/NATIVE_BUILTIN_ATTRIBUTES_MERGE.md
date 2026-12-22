@@ -21,7 +21,7 @@ and it does not claim Git `ort` equivalence.
 ## Prepare a candidate
 
 ```sh
-fg merge prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main /tmp/attributes-candidate.bundle \
   --trusted-local --profile builtin-attributes-v1 \
   --source-ref refs/heads/topic \

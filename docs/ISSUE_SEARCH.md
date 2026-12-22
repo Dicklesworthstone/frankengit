@@ -3,7 +3,7 @@
 `fg issue search` filters authority-selected native issue snapshots. It uses the existing retained-head issue reader. The forge predicate and bounded pagination engine are shared by the local CLI, authenticated repository HTTP adapter, and `frankengit_issue_search` MCP tool.
 
 ```sh
-fg issue search "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit issue search "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --state open --label bug --query 'timeout' --limit 25 --max-scan 1000
 ```
 

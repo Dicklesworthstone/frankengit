@@ -7,7 +7,7 @@ native branch bootstrap surface for coordinated branch creation, advancement
 and removal; it is not multi-repository publication or a new authority model.
 
 ```sh
-fg branch transaction ./fgit-data "$TENANT" "$REPOSITORY" \
+frankengit branch transaction ./fgit-data "$TENANT" "$REPOSITORY" \
   --trusted-local --principal "$PRINCIPAL" --idempotency-key release-branches-1 \
   --update refs/heads/release "$OLD_RELEASE" "$NEW_COMMIT" \
   --create refs/heads/release-copy "$NEW_COMMIT" \

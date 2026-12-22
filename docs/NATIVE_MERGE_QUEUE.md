@@ -100,7 +100,7 @@ Obtain the current PR version, source branch and source/target commit IDs from
 the native PR view. Then submit the exact observation:
 
 ```bash
-fg queue enqueue "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue enqueue "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --idempotency-key queue-pr-42-v1 \
@@ -130,8 +130,8 @@ most 1,024 entries. Replacement remains possible when the queue is full.
 ## Read and paginate
 
 ```bash
-fg queue show "$STORAGE" "$TENANT" "$REPOSITORY" 1 --trusted-local
-fg queue list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local --limit 20
+frankengit queue show "$STORAGE" "$TENANT" "$REPOSITORY" 1 --trusted-local
+frankengit queue list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local --limit 20
 ```
 
 Responses include `source_head`, an opaque `snapshot_token`, queue versions,
@@ -141,7 +141,7 @@ bytes so a non-UTF-8 Git ref is not silently replaced by a lossy display string.
 Use the first page's token when continuing:
 
 ```bash
-fg queue list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit queue list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --after "$NEXT_AFTER" --limit 20 --expected-head "$SNAPSHOT_TOKEN"
 ```
 
@@ -179,7 +179,7 @@ Reorder supplies the complete set of current PR numbers, exactly once, in the
 desired order. It persists that order without changing their priority fields:
 
 ```bash
-fg queue reorder "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue reorder "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --idempotency-key queue-order-v3 \
@@ -194,7 +194,7 @@ complete order so the operator's intended membership is explicit.
 Removal records its reason and actor:
 
 ```bash
-fg queue dequeue "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue dequeue "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --idempotency-key queue-remove-42-v4 \
@@ -215,7 +215,7 @@ requires a positive queue version, the actual current PR version, current policy
 epoch, and the exact source and target tips:
 
 ```bash
-fg queue land "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue land "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --idempotency-key land-queue-1-pr-42-observation-1 \
@@ -278,7 +278,7 @@ Read the current queue, PR and live refs, then explicitly update only that PR's
 recorded target. Retain the exact current title and body from the PR view:
 
 ```bash
-fg queue refresh "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue refresh "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" \
   --idempotency-key refresh-queue-1-pr-43-observation-1 \
@@ -331,7 +331,7 @@ refresh guards merely to recover an earlier request.
 The queue's first entry then supplies the exact preparation subject:
 
 ```bash
-fg queue prepare "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue prepare "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --expected-incarnation "$INCARNATION" \
   --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
   --pull-request 43 --expected-pull-version "$PR_VERSION" \
@@ -375,7 +375,7 @@ candidate's required checks. The CI branch must still select that candidate.
 Submit the reviewed bundle with the candidate coordinates from preparation:
 
 ```bash
-fg queue land-candidate "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue land-candidate "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" --idempotency-key land-queue-1-pr-43-candidate-1 \
   --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
@@ -424,7 +424,7 @@ A queue-required protected branch can land a reviewed squash candidate through
 the same canonical queue-head admission. Select the method during preparation:
 
 ```bash
-fg queue prepare "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue prepare "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --expected-incarnation "$INCARNATION" \
   --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
   --pull-request 43 --expected-pull-version "$PR_VERSION" \
@@ -445,7 +445,7 @@ exact coordinates and candidate bytes.
 Publish that candidate with the distinct command:
 
 ```bash
-fg queue land-squash "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+frankengit queue land-squash "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" --idempotency-key queue-1-pr-43-squash-1 \
   --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
@@ -500,7 +500,7 @@ and policy at the same snapshot. A later reorder requires a fresh observation.
 Inspect the returned series with the ordinary PR rebase command.
 
 ```bash
-fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
+frankengit pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
   --trusted-local --profile path-v1 --expected-version "$PR_VERSION" \
   --queue "$QUEUE" --expected-queue-version "$QUEUE_VERSION" --expected-incarnation "$INCARNATION" \
   --source-ref "$SOURCE_REF" --expected-source "$SOURCE_COMMIT" \
@@ -509,7 +509,7 @@ fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundl
   --committer 'Queue integrator <queue@example.invalid>' --timestamp "$TIMESTAMP" \
   --empty stop
 
-fg pr inspect-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
+frankengit pr inspect-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
   --trusted-local --expected-version "$PR_VERSION" \
   --source-ref "$SOURCE_REF" --expected-source "$SOURCE_COMMIT" \
   --target-ref "$TARGET_REF" --expected-target "$TARGET_COMMIT" \
@@ -528,7 +528,7 @@ publication or approval of another candidate does not satisfy these guards.
 Land the inspected series with its fixed method and the exact queue predecessor:
 
 ```bash
-fg queue land-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$QUEUE" \
+frankengit queue land-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$QUEUE" \
   --trusted-local --principal "$PRINCIPAL" \
   --expected-incarnation "$INCARNATION" --idempotency-key "$ORIGINAL_LANDING_KEY" \
   --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \

@@ -16,7 +16,7 @@ binding remain unchanged.
 The same retained-observation profile is available directly in `fg`:
 
 ```sh
-fg backup witness init /private/recovery-witness --trusted-local \
+frankengit backup witness init /private/recovery-witness --trusted-local \
   --trust-key /private/public.pem \
   --tenant-id 11111111111111111111111111111111 \
   --repository-id 22222222222222222222222222222222 \

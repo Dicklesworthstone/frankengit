@@ -10,7 +10,7 @@ authenticated HTTP and MCP producers, disclosure restrictions, and complete
 proof reconstruction before offline verification.
 
 ```bash
-fg verify-object \
+frankengit verify-object \
   --input object-proof.bin \
   --trusted-head 'alg:1:<independently-trusted-head-digest>' \
   --oid 'sha256:<exact-64-character-lowercase-object-id>'

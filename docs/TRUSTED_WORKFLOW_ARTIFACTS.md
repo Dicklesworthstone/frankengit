@@ -26,7 +26,7 @@ For a trusted `ci/build.yml` whose `build` job writes `dist/program`:
 ```sh
 # These are operator-supplied paths and the existing node's scope identities.
 mkdir -m 700 -- "$RUN_PARENT" "$ARTIFACT_ROOT"
-fg workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --run-parent "$RUN_PARENT" --run-id 95c2b893f2af47cba2f89bdd9ec9e220 \
   --artifact-root "$ARTIFACT_ROOT" \
@@ -69,7 +69,7 @@ Use the valueless `--artifact-logs` flag with the private artifact root to retai
 logs without selecting any output files:
 
 ```sh
-fg workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --run-parent "$RUN_PARENT" --run-id "$RUN_ID" \
   --artifact-root "$ARTIFACT_ROOT" --artifact-logs
@@ -135,7 +135,7 @@ under the same repository-incarnation grant as other workflow artifacts.
 ## Retain an unpublished candidate's build output
 
 ```sh
-fg workflow run-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run-candidate "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --expected-commit "$BASE_COMMIT" --candidate-commit "$CANDIDATE_COMMIT" \
   --bundle "$CANDIDATE_BUNDLE" --run-parent "$RUN_PARENT" --run-id "$RUN_ID" \
@@ -188,7 +188,7 @@ jobs:
 Run this reviewed workflow with both the output selection and delivery selection:
 
 ```sh
-fg workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --run-parent "$RUN_PARENT" --run-id "$RUN_ID" \
   --artifact-root "$ARTIFACT_ROOT" \
@@ -274,7 +274,7 @@ For an original `dist/program` output, a reviewed `ci/package.yml` workflow can
 read `.fgit-artifacts/bin/program` using:
 
 ```sh
-fg workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit workflow run "$NODE" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --workflow ci/package.yml --input ci --input packaging \
   --run-parent "$RUN_PARENT" --run-id "$NEW_RUN_ID" \
   --artifact-root "$ARTIFACT_ROOT" \
@@ -516,11 +516,11 @@ the fixed trust domain `trusted-workflow-local-owner`. Both payload and manifest
 IDs use the same store and scope:
 
 ```sh
-fg artifact inspect "$ARTIFACT_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$INCARNATION_ID" \
+frankengit artifact inspect "$ARTIFACT_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$INCARNATION_ID" \
   --trusted-local --trust-domain trusted-workflow-local-owner \
   --id "$ARTIFACT_ID"
 
-fg artifact export "$ARTIFACT_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$INCARNATION_ID" \
+frankengit artifact export "$ARTIFACT_ROOT" "$TENANT_ID" "$REPOSITORY_ID" "$INCARNATION_ID" \
   --trusted-local --trust-domain trusted-workflow-local-owner \
   --id "$ARTIFACT_ID" --output "$EXPORT_PARENT/program"
 ```

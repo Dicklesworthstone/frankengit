@@ -52,9 +52,9 @@ error. Limits are 32 rules per branch, 256 rules per repository policy and
 Read the actual policy version and epoch first:
 
 ```sh
-fg protection show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local
+frankengit protection show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local
 
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key require-source-owners-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \

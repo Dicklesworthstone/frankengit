@@ -21,7 +21,7 @@ Prepare and inspect the exact PR rebase bundle, retain its original subject and
 independent SHA-256, and then run:
 
 ```sh
-fg workflow run-rebase-candidate "$STORAGE" "$TENANT" "$REPOSITORY" \
+frankengit workflow run-rebase-candidate "$STORAGE" "$TENANT" "$REPOSITORY" \
   refs/heads/main \
   --trusted-local --object-format "$OBJECT_FORMAT" \
   --expected-incarnation "$INCARNATION" \
@@ -87,7 +87,7 @@ that no script ran; retained completed jobs can be recovered without it.
 Retain the original journal ID from the trusted run and inspect its batches:
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT" "$REPOSITORY" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT" "$REPOSITORY" \
   --journal-id "$JOURNAL_ID"
 ```
 
@@ -102,7 +102,7 @@ not grant cache reuse, publication or an independent runner attestation.
 Publish the selected job using the original exact PR subject and artifact pin:
 
 ```sh
-fg workflow publish-candidate "$STORAGE" "$TENANT" "$REPOSITORY" \
+frankengit workflow publish-candidate "$STORAGE" "$TENANT" "$REPOSITORY" \
   refs/heads/main \
   --trusted-local --method rebase --object-format "$OBJECT_FORMAT" \
   --expected-incarnation "$INCARNATION" \

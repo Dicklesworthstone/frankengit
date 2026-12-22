@@ -238,7 +238,7 @@ observation in the original host's logical-time domain. Omission of `--action`
 or explicit `--action acknowledge` selects canonical acknowledgement:
 
 ```bash
-fg agent settle ./node TENANT_ID REPOSITORY_ID /absolute/journal-directory \
+frankengit agent settle ./node TENANT_ID REPOSITORY_ID /absolute/journal-directory \
   --trusted-local --principal ORIGINAL_PRINCIPAL_ID \
   --run-id ORIGINAL_RUN_ID --effect-id ORIGINAL_EFFECT_ID \
   --expected-run ORIGINAL_RUN_COMMITMENT \
@@ -309,7 +309,7 @@ Acknowledgement remains the default action; an undecided transaction never
 automatically selects abort.
 
 ```bash
-fg agent settle ./node TENANT_ID REPOSITORY_ID /absolute/journal-directory \
+frankengit agent settle ./node TENANT_ID REPOSITORY_ID /absolute/journal-directory \
   --trusted-local --principal ORIGINAL_PRINCIPAL_ID \
   --run-id ORIGINAL_RUN_ID --effect-id ORIGINAL_EFFECT_ID \
   --expected-run ORIGINAL_RUN_COMMITMENT \

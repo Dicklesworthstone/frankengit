@@ -20,7 +20,7 @@ parents, and the reviewed candidate is a two-parent native Git commit. Add
 PR; see [native squash merges](NATIVE_SQUASH_MERGES.md).
 
 ```bash
-fg merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main "$REVIEWED_BUNDLE" \
   --trusted-local \
   --principal "$PRINCIPAL_ID" \

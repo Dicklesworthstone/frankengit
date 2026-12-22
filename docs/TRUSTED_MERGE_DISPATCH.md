@@ -41,7 +41,7 @@ the manual unpublished-candidate command described here retains its behavior.
 ## Native command
 
 ```
-fg workflow dispatch-merge-candidate NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow dispatch-merge-candidate NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --event pull_request --method merge-commit \
   --bundle reviewed.bundle --candidate-commit CANDIDATE \
   --expected-commit TARGET_TIP --source-ref refs/heads/topic \

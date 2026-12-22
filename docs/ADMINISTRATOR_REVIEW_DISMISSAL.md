@@ -70,7 +70,7 @@ replacement cannot be imported as a dismissal, or conversely.
 For a candidate-bound old review:
 
 ```sh
-fg pr dismiss-review "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr dismiss-review "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$ADMINISTRATOR_ID" \
   --reviewer "$REVIEWER_ID" --idempotency-key "dismiss-pr17-review3" \
   --review-version 3 --expected-version 2 \

@@ -8,13 +8,13 @@ It never overwrites an existing branch or changes the configured default HEAD.
 ## Prepare, independently review, then publish
 
 ```sh
-fg init /data/new-node TENANT_ID REPOSITORY_ID sha1
-fg patch prepare-initial /data/new-node TENANT_ID REPOSITORY_ID \
+frankengit init /data/new-node TENANT_ID REPOSITORY_ID sha1
+frankengit patch prepare-initial /data/new-node TENANT_ID REPOSITORY_ID \
   refs/heads/main initial.patch initial.bundle \
   --trusted-local --profile exact-v1 \
   --author 'Author <author@example.invalid>' --timestamp 1 --message 'Initial commit'
 
-fg patch apply-initial /data/new-node TENANT_ID REPOSITORY_ID \
+frankengit patch apply-initial /data/new-node TENANT_ID REPOSITORY_ID \
   refs/heads/main initial.bundle --trusted-local --principal PRINCIPAL_ID \
   --key-stdin --expected-commit INDEPENDENTLY_REVIEWED_COMMIT_ID
 ```

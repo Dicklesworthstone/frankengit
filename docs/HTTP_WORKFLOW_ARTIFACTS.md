@@ -11,7 +11,7 @@ mutation is involved.
 Start the existing repository with its existing absolute private artifact root:
 
 ```sh
-fg serve-http "$NODE" "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:9419 \
+frankengit serve-http "$NODE" "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:9419 \
   --trusted-local --credentials-file "$CREDENTIALS_FILE" \
   --artifact-root "$ARTIFACT_ROOT" --expected-incarnation "$INCARNATION_ID"
 ```
@@ -27,7 +27,7 @@ Provision the existing incarnation-bound credential table with an explicit
 `artifact-read` scope. The header can be obtained without opening a listener:
 
 ```sh
-fg serve-http "$NODE" "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:0 \
+frankengit serve-http "$NODE" "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:0 \
   --trusted-local --print-credentials-header --expected-incarnation "$INCARNATION_ID"
 ```
 

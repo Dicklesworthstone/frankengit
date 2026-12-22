@@ -15,7 +15,7 @@ activate agent work or publish repository state.
 ## Inspect a real task
 
 ```bash
-fg agent task show /absolute/node-storage TENANT_HEX REPOSITORY_HEX fg-123 \
+frankengit agent task show /absolute/node-storage TENANT_HEX REPOSITORY_HEX fg-123 \
   --trusted-local --sponsor PRINCIPAL_HEX \
   --beads-root /absolute/project/.beads \
   --br /absolute/tools/br

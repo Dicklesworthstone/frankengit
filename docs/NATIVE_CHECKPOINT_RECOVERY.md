@@ -23,7 +23,7 @@ Supply each archive and its detached approval together. Candidate order does not
 outrank signed generation:
 
 ```sh
-fg backup verify-selected selected-check \
+frankengit backup verify-selected selected-check \
   --candidate older.fgit older.approval.json \
   --candidate newer.fgit newer.approval.json \
   --trusted-local --expected-sha256 "$NEWER_SHA256" \
@@ -46,7 +46,7 @@ outcome evidence. The node closes and its scratch is removed before success.
 Use the same candidate and independent trust inputs with a new destination:
 
 ```sh
-fg backup recover recovered-node \
+frankengit backup recover recovered-node \
   --candidate older.fgit older.approval.json \
   --candidate newer.fgit newer.approval.json \
   --trusted-local --expected-sha256 "$NEWER_SHA256" \
@@ -113,7 +113,7 @@ Add `--replica-failover` when the selected signed checkpoint has multiple explic
 copies and one may be missing, damaged or unreadable:
 
 ```sh
-fg backup recover /fresh/restored-node \
+frankengit backup recover /fresh/restored-node \
   --candidate /media-a/repository.fgit /controls/original.approval.json \
   --candidate /media-b/repository.fgit /controls/replica.approval.json \
   --destination-instance 9002 --trusted-local \
@@ -179,7 +179,7 @@ private input root. This uses the same highest-checkpoint selection and native
 recovery command:
 
 ```sh
-fg backup recover /fresh/restored-node \
+frankengit backup recover /fresh/restored-node \
   --candidate /media-a/repository.fgit /controls/original.approval.json \
   --candidate /media-b/repository.fgit /controls/replica.approval.json \
   --reconstruct-catalog /controls/repository.chunks \
@@ -278,7 +278,7 @@ Create the witness once under an existing owner-private directory, independently
 of the repository and all recovery inputs:
 
 ```sh
-fg backup witness init /private/recovery-witness --trusted-local \
+frankengit backup witness init /private/recovery-witness --trusted-local \
   --trust-key /independent/backup-public.pem \
   --tenant-id "$TENANT" --repository-id "$REPOSITORY" \
   --incarnation-id "$INCARNATION" --object-format sha256 \

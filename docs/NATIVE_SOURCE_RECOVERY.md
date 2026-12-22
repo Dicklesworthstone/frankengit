@@ -7,12 +7,12 @@ forge events, credentials, a complete capsule, or a currentness assertion.
 ## Recover directly with `fg`
 
 ```sh
-fg bundle recover backup.bundle recovered.git \
+frankengit bundle recover backup.bundle recovered.git \
   --trusted-local --head-ref refs/heads/main \
   --expect-sha256 "$INDEPENDENT_BUNDLE_SHA256"
 
 # After interruption or a lost result, keep the same input and destination.
-fg bundle recover backup.bundle recovered.git \
+frankengit bundle recover backup.bundle recovered.git \
   --trusted-local --head-ref refs/heads/main \
   --expect-sha256 "$INDEPENDENT_BUNDLE_SHA256" --resume
 ```
@@ -44,7 +44,7 @@ limits while preserving the native verifier's other bounds.
 
 ```sh
 mkdir -m 700 recovery-scratch
-fg bundle recover backup.bundle recovered.git \
+frankengit bundle recover backup.bundle recovered.git \
   --trusted-local --head-ref refs/heads/main \
   --file-backed --scratch-dir recovery-scratch \
   --max-input-mib 1024 --max-expanded-mib 2048 \

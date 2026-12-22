@@ -40,7 +40,7 @@ For example, a worktree created by `git worktree add ../feature-checkout feature
 can be imported directly:
 
 ```sh
-fg import ./fgit-data \
+frankengit import ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   33333333333333333333333333333333 \
@@ -161,7 +161,7 @@ The default reachable-body ceiling remains **512 MiB**. A trusted local operator
 may explicitly choose a ceiling from 1 to 16,384 MiB:
 
 ```sh
-fg import ./fgit-data \
+frankengit import ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   33333333333333333333333333333333 \
@@ -268,7 +268,7 @@ source whose default branch is not `main` should therefore be imported into a
 repository initialized with that branch, or clones of it check nothing out:
 
 ```sh
-fg init ./fgit-data 11111111111111111111111111111111 22222222222222222222222222222222 \
+frankengit init ./fgit-data 11111111111111111111111111111111 22222222222222222222222222222222 \
   --initial-branch trunk
 ```
 

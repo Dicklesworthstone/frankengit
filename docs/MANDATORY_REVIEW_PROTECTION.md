@@ -44,10 +44,10 @@ boundary, not by a newly introduced remote administrator service.
 ## Read and replace the policy
 
 ```sh
-fg protection show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local
 
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key protection-install-1 \
   --expected-version 0 --expected-epoch 1 \
@@ -77,7 +77,7 @@ branch needs no reviewers or workflow checks and has zero required approvals.
 For example, after inspecting the actual current version and epoch:
 
 ```sh
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key require-queue-main-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \
@@ -124,7 +124,7 @@ policy release_tags {
 Pass the policy file to the same exact-version command:
 
 ```sh
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key install-reference-policy-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \
@@ -142,7 +142,7 @@ removes both branch requirements and the DSL, while preserving ownership.
 Disabling is explicit and retains administrative ownership:
 
 ```sh
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key protection-disable-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \

@@ -13,7 +13,7 @@ Supply the independently selected target/source commit identities and their
 unique best merge base, plus exactly one choice for every conflicted path:
 
 ```bash
-fg merge resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./resolved.bundle \
   --trusted-local --profile path-v1 --source-ref refs/heads/topic \
   --method squash \

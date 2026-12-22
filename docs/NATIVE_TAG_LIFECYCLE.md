@@ -7,19 +7,19 @@ is no tag database, external Git subprocess, force fallback or new dependency.
 ## Commands
 
 ```sh
-fg tag create ROOT TENANT REPOSITORY --trusted-local \
+frankengit tag create ROOT TENANT REPOSITORY --trusted-local \
   --ref refs/tags/v1 --target NATIVE_COMMIT \
   --principal PRINCIPAL --key-stdin
 
-fg tag annotate ROOT TENANT REPOSITORY --trusted-local \
+frankengit tag annotate ROOT TENANT REPOSITORY --trusted-local \
   --ref refs/tags/v1-annotated --target NATIVE_COMMIT --target-kind commit \
   --tagger 'Release Author <release@example.invalid>' --timestamp 7 \
   --message-file release-message.txt --principal PRINCIPAL --key-stdin
 
-fg tag show ROOT TENANT REPOSITORY --trusted-local --ref refs/tags/v1-annotated
-fg tag list ROOT TENANT REPOSITORY --trusted-local --limit 50
+frankengit tag show ROOT TENANT REPOSITORY --trusted-local --ref refs/tags/v1-annotated
+frankengit tag list ROOT TENANT REPOSITORY --trusted-local --limit 50
 
-fg tag delete ROOT TENANT REPOSITORY --trusted-local \
+frankengit tag delete ROOT TENANT REPOSITORY --trusted-local \
   --ref refs/tags/v1-annotated --expected-tip NATIVE_TAG_OBJECT \
   --principal PRINCIPAL --key-stdin
 ```

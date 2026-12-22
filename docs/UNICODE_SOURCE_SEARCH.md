@@ -53,7 +53,7 @@ preserve those original spans.
 Use the normal trusted-local index command with a trailing profile selector:
 
 ```bash
-fg index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
+frankengit index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
   build genesis --token-profile unicode-word-postings-v1
 ```
 
@@ -61,7 +61,7 @@ fg index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
 ASCII index to Unicode, supply the exact preceding generation token instead:
 
 ```bash
-fg index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
+frankengit index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
   build "$PREVIOUS_INDEX_TOKEN" --token-profile unicode-word-postings-v1
 ```
 
@@ -89,13 +89,13 @@ belong to that path union alone.
 ## Query from the CLI
 
 ```bash
-fg search --indexed-current "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" refs/heads/main \
+frankengit search --indexed-current "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" refs/heads/main \
   --trusted-local --token-profile unicode-word-postings-v1 --term 'İSTANBUL'
 
-fg search --ranked --indexed-current "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" refs/heads/main \
+frankengit search --ranked --indexed-current "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" refs/heads/main \
   --trusted-local --token-profile unicode-word-postings-v1 --term '東京' --term 'naïve'
 
-fg index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
+frankengit index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main \
   query path 'İstanbul' --token-profile unicode-word-postings-v1
 ```
 

@@ -20,7 +20,7 @@ installing its immutable name; an existing name is accepted only after full
 verification. A corrupt existing object is never overwritten by a retry.
 
 ```sh
-fg --timeout-secs 120 artifact put /srv/fg-artifacts \
+frankengit --timeout-secs 120 artifact put /srv/fg-artifacts \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   33333333333333333333333333333333 \

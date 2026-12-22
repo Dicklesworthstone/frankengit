@@ -202,7 +202,7 @@ Merge candidates, queues and tags cannot select ordered replay.
 #### Ordered PR source changes
 
 ```sh
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
   --trusted-local --pull-request 7 --workflow ci --input ci \
   --run-parent /private/pr-runs --ordered-branch-updates \
   --polls 100 --interval-ms 1000
@@ -237,7 +237,7 @@ checks. Existing current-tip publishers cannot change policy on restart.
 Use an explicit service lifetime for sustained trusted CI:
 
 ```sh
-fg workflow watch NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --workflow ci --input ci --run-parent /private/runs \
   --continuous --stop-file /private/control/workflow.stop \
   --attempt-timeout-secs 300 --interval-ms 1000

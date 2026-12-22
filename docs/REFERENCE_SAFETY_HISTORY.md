@@ -10,7 +10,7 @@ canonical decisions. It can answer which tip a branch had before an update or
 deletion, even when the branch no longer exists.
 
 ```bash
-fg reflog /srv/frankengit <tenant-id> <repository-id> \
+frankengit reflog /srv/frankengit <tenant-id> <repository-id> \
   --trusted-local --ref refs/heads/topic --limit 25
 ```
 
@@ -69,7 +69,7 @@ If `next_before_decision` is non-null, retain that value and the exact
 `snapshot_token`, then repeat the same repository and reference query:
 
 ```bash
-fg reflog /srv/frankengit <tenant-id> <repository-id> \
+frankengit reflog /srv/frankengit <tenant-id> <repository-id> \
   --trusted-local --ref refs/heads/topic --limit 25 \
   --before-decision <next-before-decision> \
   --expected-head <snapshot-token>

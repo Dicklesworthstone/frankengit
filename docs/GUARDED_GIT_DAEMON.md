@@ -15,7 +15,7 @@ acceptance result. Compilation and the focused tests below remain required.
 The existing command shape is retained:
 
 ```sh
-fg serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
+frankengit serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
   --receive-principal "$PRINCIPAL" \
   --max-sessions 100 --max-in-flight 4 \
   --session-timeout-secs 30

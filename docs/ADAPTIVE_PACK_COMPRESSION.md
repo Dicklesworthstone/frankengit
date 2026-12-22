@@ -4,10 +4,10 @@ FrankenGit can encode newly constructed Git packs with frequency-derived
 Huffman trees. Select it explicitly for an export or a Git serving process:
 
 ```sh
-fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> \
+frankengit export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> \
   --expected-incarnation <id> --pack-compression adaptive
 
-fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> \
+frankengit serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> \
   --expected-incarnation <id> --pack-compression adaptive
 ```
 

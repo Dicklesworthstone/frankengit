@@ -7,7 +7,7 @@ be authorized for whole-repository reads and explicitly pass `--trusted-local`.
 Path, name, kind and source-pin options narrow a read; they do not grant access.
 
 ```sh
-fg search --symbols "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
+frankengit search --symbols "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
   --trusted-local --name Repository --match prefix --kind struct --path crates
 ```
 
@@ -36,7 +36,7 @@ and a byte offset, rather than silently becoming an empty answer.
 ## Existing persisted declaration tables
 
 ```sh
-fg search --symbols --indexed-current "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
+frankengit search --symbols --indexed-current "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
   --trusted-local --name Repository --match prefix --kind struct \
   --max-index-bytes 33554432
 ```

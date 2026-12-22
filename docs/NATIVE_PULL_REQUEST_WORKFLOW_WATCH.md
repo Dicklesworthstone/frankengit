@@ -15,7 +15,7 @@ deterministic commit metadata, and can publish candidate-bound canonical checks.
 The source-head behavior described here remains the default.
 
 ```bash
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
   --trusted-local --pull-request 7 --workflow ci --input ci --input src \
   --run-parent /private/runs --polls 100 --interval-ms 1000
 ```

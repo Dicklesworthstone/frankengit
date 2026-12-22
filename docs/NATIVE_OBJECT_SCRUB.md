@@ -19,7 +19,7 @@ authority; it is not a remote disclosure endpoint.
 ## Use and continuation
 
 ```sh
-fg scrub ./fgit-data \
+frankengit scrub ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   --trusted-local --max-page-objects 1000 --max-findings 100
@@ -99,7 +99,7 @@ widens another. For example, permit objects up to 4 GiB, pages up to 8 GiB,
 and at most 16 GiB of verified payload across the complete sweep:
 
 ```sh
-fg scrub ./fgit-data \
+frankengit scrub ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   --trusted-local --all \
@@ -134,7 +134,7 @@ audit a repository containing blobs up to 4 GiB while retaining the default
 metadata bound and allowing up to 8 GiB of verified payload:
 
 ```sh
-fg fsck ./fgit-data \
+frankengit fsck ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   --trusted-local \
@@ -200,7 +200,7 @@ accounting and successful shutdown permit the terminal receipt.
 LFS payloads in one bounded operation:
 
 ```sh
-fg scrub lfs /srv/node "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit scrub lfs /srv/node "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --lfs-root /srv/lfs \
   --object-format sha256 --max-findings 100
 ```

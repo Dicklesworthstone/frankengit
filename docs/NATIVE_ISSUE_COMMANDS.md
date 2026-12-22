@@ -18,27 +18,27 @@ Numbers are supplied by the caller; this interface does not allocate one by a
 racy read of the current maximum.
 
 ```sh
-fg issue open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-open --expected-version 0 \
   --title 'Fetch fails after reconnect' --body-file ./report.md \
   --label bug --label transport
 
-fg issue comment "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue comment "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-comment-1 --expected-version 1 \
   --body 'Reproduced using the exact supplied repository.'
 
-fg issue edit "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue edit "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-title-1 --expected-version 2 \
   --title 'Reconnect discards the negotiated fetch state'
 
-fg issue close "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue close "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-close-1 --expected-version 3
 
-fg issue reopen "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue reopen "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-reopen-1 --expected-version 4
 ```
@@ -63,7 +63,7 @@ closed issue and reopening an open issue do not create invented transitions.
 ## Append discussion independently of issue edits
 
 ```sh
-fg issue append-comment "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue append-comment "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-append-1 \
   --body 'Additional reproduction details, independent of the title edit.'
@@ -106,7 +106,7 @@ updates. Admission selects the current predecessor and preserves other
 assignments; it still refuses a final set larger than 16 principals.
 
 ```sh
-fg issue add-assignees "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue add-assignees "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-add-assignees-1 \
   --assignee "$ASSIGNEE_PRINCIPAL_ID"
@@ -122,12 +122,12 @@ For changes that must depend on a specific observed issue version, retain the
 existing `assign` and `unassign` commands:
 
 ```sh
-fg issue assign "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue assign "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-assign-1 --expected-version 5 \
   --assignee "$ASSIGNEE_PRINCIPAL_ID"
 
-fg issue unassign "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue unassign "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-unassign-1 --expected-version 6 \
   --assignee "$ASSIGNEE_PRINCIPAL_ID"
@@ -163,11 +163,11 @@ same-snapshot progress counts, history and milestone-filtered issue search.
 ## Lock and unlock discussion
 
 ```sh
-fg issue lock "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue lock "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-lock-1 --expected-version "$ISSUE_VERSION"
 
-fg issue unlock "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue unlock "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-unlock-1 --expected-version "$LOCKED_ISSUE_VERSION"
 ```
@@ -195,10 +195,10 @@ unlocking. A new comment attempt needs a new key.
 ## Read current state and the exact discussion history
 
 ```sh
-fg issue list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit issue list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --limit 25
 
-fg issue show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --limit 25
 ```
 
@@ -250,7 +250,7 @@ When the command body/file is no longer available, use the existing read-only
 key recovery interface:
 
 ```sh
-fg outcome "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit outcome "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-open
 ```

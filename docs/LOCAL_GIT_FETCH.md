@@ -22,10 +22,10 @@ repository=22222222222222222222222222222222
 principal=33333333333333333333333333333333
 source=../upstream-checkout
 
-fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-first "$source" \
+frankengit import "$storage" "$tenant" "$repository" "$principal" fetch-origin-first "$source" \
   --map refs/heads/main refs/remotes/origin/main absent --json
 
-fg refs "$storage" "$tenant" "$repository" --trusted-local \
+frankengit refs "$storage" "$tenant" "$repository" --trusted-local \
   --ref refs/remotes/origin/main
 ```
 
@@ -33,7 +33,7 @@ Copy the exact native tip from the inventory receipt into `old_tip`. After the
 source advances, fetch again with a new operation key and that observed tip:
 
 ```sh
-fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-next "$source" \
+frankengit import "$storage" "$tenant" "$repository" "$principal" fetch-origin-next "$source" \
   --map refs/heads/main refs/remotes/origin/main "$old_tip" --json
 ```
 
@@ -51,7 +51,7 @@ must have the same native object format; fetch does not translate identities.
 Repeat `--map` to update several destinations in one atomic transaction:
 
 ```sh
-fg import "$storage" "$tenant" "$repository" "$principal" fetch-release "$source" \
+frankengit import "$storage" "$tenant" "$repository" "$principal" fetch-release "$source" \
   --map refs/heads/main refs/remotes/origin/main "$old_tip" \
   --map refs/heads/main refs/heads/review absent \
   --map refs/tags/v1 refs/tags/upstream-v1 absent --json
@@ -85,7 +85,7 @@ When an upstream branch disappears, pass `--prune` with the same explicit
 mapping and the independently observed tracking tip:
 
 ```sh
-fg import "$storage" "$tenant" "$repository" "$principal" fetch-prune-topic "$source" \
+frankengit import "$storage" "$tenant" "$repository" "$principal" fetch-prune-topic "$source" \
   --map refs/heads/topic refs/remotes/origin/topic "$old_topic_tip" --prune --json
 ```
 
@@ -118,7 +118,7 @@ tag was replaced. Supply the destination's independently observed old ID just
 as for a fast-forward fetch:
 
 ```sh
-fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-rewrite "$source" \
+frankengit import "$storage" "$tenant" "$repository" "$principal" fetch-origin-rewrite "$source" \
   --map refs/heads/main refs/remotes/origin/main "$old_tip" --force --json
 ```
 
@@ -193,7 +193,7 @@ under a previously sealed key is a different request and is refused.
 If the source has moved or is unavailable, recover without reading it:
 
 ```sh
-fg outcome "$storage" "$tenant" "$repository" --trusted-local \
+frankengit outcome "$storage" "$tenant" "$repository" --trusted-local \
   --principal "$principal" --idempotency-key fetch-origin-next
 ```
 

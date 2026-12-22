@@ -15,7 +15,7 @@ PR merge service.
 ## Select a fixed CI branch and explicit identity
 
 ```sh
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
   --trusted-local --pull-request 7 --expected-incarnation INCARNATION \
   --workflow ci --input ci --input src --run-parent /private/merge-runs \
   --merge-candidate-ref refs/heads/ci-main --merge-principal CI_WRITER \

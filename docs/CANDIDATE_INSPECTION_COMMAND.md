@@ -14,11 +14,11 @@ unsigned derived report, not a capability or an authorization receipt.
 ## Commands
 
 ```bash
-fg workspace inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workspace inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./candidate.bundle --trusted-local \
   --expected-base "$PARENT_COMMIT" --expected-commit "$CANDIDATE_COMMIT"
 
-fg merge inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge inspect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./merge.bundle --trusted-local \
   --expected-target "$TARGET_BEFORE" --expected-commit "$MERGE_COMMIT" \
   --source-ref refs/heads/topic --expected-source "$SOURCE_COMMIT" \

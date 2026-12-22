@@ -36,7 +36,7 @@ checked again before copying. Protect these paths and their parents against host
 replacement throughout the operation, as for the existing local artifact store.
 
 ```sh
-fg lfs inventory /srv/restored-node "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit lfs inventory /srv/restored-node "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --object-format sha256
 ```
 
@@ -76,7 +76,7 @@ After restoring native repository state and its LFS companion, or when checking
 an existing node's stored data, run:
 
 ```sh
-fg lfs verify /srv/restored-node /srv/restored-lfs \
+frankengit lfs verify /srv/restored-node /srv/restored-lfs \
   "$TENANT_ID" "$REPOSITORY_ID" --trusted-local --object-format sha256 \
   --expected-incarnation "$INCARNATION_ID" \
   --expected-head-sha256 "$HEAD_BODY_SHA256"
@@ -126,7 +126,7 @@ its existing receipt and refusal behavior.
 
 ```sh
 mkdir -m 700 /srv/lfs-exports
-fg lfs export /srv/source-node /srv/source-lfs \
+frankengit lfs export /srv/source-node /srv/source-lfs \
   /srv/lfs-exports/repository.lfs "$SOURCE_TENANT_ID" "$SOURCE_REPOSITORY_ID" \
   --trusted-local --object-format sha256
 ```
@@ -161,7 +161,7 @@ with `fg lfs inventory`, and use its exact incarnation and head body checksum:
 
 ```sh
 mkdir -m 700 /srv/restored-lfs
-fg lfs import /srv/restored-node /srv/restored-lfs \
+frankengit lfs import /srv/restored-node /srv/restored-lfs \
   /srv/lfs-exports/repository.lfs "$TARGET_TENANT_ID" "$TARGET_REPOSITORY_ID" \
   --trusted-local --object-format sha256 \
   --expected-sha256 "$INDEPENDENT_ARCHIVE_SHA256" \

@@ -27,7 +27,7 @@ absolute run parent with mode `0700`; the stop file must be absent in an
 operator-owned directory.
 
 ```sh
-fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
+frankengit serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --trusted-local --credentials-file /private/http-credentials \
   --continuous --stop-file /private/control/http.stop \
   --expected-incarnation INCARNATION \

@@ -62,7 +62,7 @@ remain.
 The CLI adds a repeated four-part selector:
 
 ```sh
-fg protection set "$STORAGE" "$TENANT" "$REPOSITORY" \
+frankengit protection set "$STORAGE" "$TENANT" "$REPOSITORY" \
   --trusted-local --principal "$ADMIN" \
   --idempotency-key "$POLICY_KEY" \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \
@@ -157,7 +157,7 @@ The Linux trusted-local CLI accepts a complete original subject and an
 independent bundle pin:
 
 ```sh
-fg workflow publish-candidate "$STORAGE" "$TENANT" "$REPOSITORY" "$TARGET_REF" \
+frankengit workflow publish-candidate "$STORAGE" "$TENANT" "$REPOSITORY" "$TARGET_REF" \
   --trusted-local --expected-incarnation "$INCARNATION" \
   --object-format "$OBJECT_FORMAT" \
   --run-directory "$RUN_DIRECTORY" --journal-id "$JOURNAL_ID" \

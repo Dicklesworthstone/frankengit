@@ -10,16 +10,16 @@ canonical authority, issues, reviews, policy, accounts, credentials or outbox.
 For an existing SHA-256 source node, export to an absent output path:
 
 ```bash
-fg bundle export "$SOURCE_ROOT" "$SOURCE_TENANT" "$SOURCE_REPOSITORY" repo.bundle \
+frankengit bundle export "$SOURCE_ROOT" "$SOURCE_TENANT" "$SOURCE_REPOSITORY" repo.bundle \
   --trusted-local --object-format sha256
 ```
 
 Initialize a destination with the matching native object format, then import:
 
 ```bash
-fg init "$DESTINATION_ROOT" "$DESTINATION_TENANT" "$DESTINATION_REPOSITORY" sha256
+frankengit init "$DESTINATION_ROOT" "$DESTINATION_TENANT" "$DESTINATION_REPOSITORY" sha256
 printf '%s' 'offline-transfer-001' | \
-  fg bundle import "$DESTINATION_ROOT" "$DESTINATION_TENANT" "$DESTINATION_REPOSITORY" repo.bundle \
+  frankengit bundle import "$DESTINATION_ROOT" "$DESTINATION_TENANT" "$DESTINATION_REPOSITORY" repo.bundle \
     --trusted-local --object-format sha256 --principal "$PRINCIPAL" --key-stdin
 ```
 

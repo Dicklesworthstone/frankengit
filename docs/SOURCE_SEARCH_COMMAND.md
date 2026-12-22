@@ -15,7 +15,7 @@ The executed checks below are not a passing production conformance gate.
 For an existing local node and known repository coordinates:
 
 ```bash
-fg search "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit search "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main \
   --trusted-local \
   --literal 'admit_merge' \
@@ -38,7 +38,7 @@ and no LF byte. Other byte values, including NUL, are supported by the explicit
 hexadecimal form:
 
 ```bash
-fg search "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit search "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main --trusted-local --literal-hex 00ff
 ```
 

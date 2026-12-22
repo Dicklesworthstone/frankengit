@@ -22,7 +22,7 @@ journal held by a producer is locked and cannot be inspected concurrently.
 Nothing is recreated when a file is absent, corrupt, truncated or mismatched.
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
   --journal-id "$ORIGINAL_MARKER_SHA256" \
   --limit 16 --page-bytes 1048576
 ```
@@ -44,7 +44,7 @@ record is checked again. An index entry is not substituted for on-disk bytes.
 Continue with **both** the returned snapshot token and batch cursor:
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
   --journal-id "$ORIGINAL_MARKER_SHA256" \
   --at-pin "$SNAPSHOT" --after-batch "$NEXT_AFTER" \
   --limit 16 --page-bytes 1048576
@@ -68,7 +68,7 @@ not the whole history. Existing journal total/evidence/record bounds still apply
 Export a retained encoded proposal batch, regardless of its delivery status:
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
   --journal-id "$ORIGINAL_MARKER_SHA256" \
   --batch "$BATCH_SHA256" --output "$PRIVATE_OUTPUT_DIRECTORY/batch.bin"
 ```
@@ -76,7 +76,7 @@ fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
 Export one evidence body **referenced by that exact batch**:
 
 ```sh
-fg workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit workflow recover "$RUN_DIRECTORY" "$TENANT_ID" "$REPOSITORY_ID" \
   --journal-id "$ORIGINAL_MARKER_SHA256" \
   --batch "$BATCH_SHA256" --evidence "$EVIDENCE_SHA256" \
   --output "$PRIVATE_OUTPUT_DIRECTORY/evidence.bin"

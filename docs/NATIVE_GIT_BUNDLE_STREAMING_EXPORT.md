@@ -149,7 +149,7 @@ The explicit streaming command exports the current visible refs and their
 complete native object graph from one authority-selected repository snapshot:
 
 ```sh
-fg bundle export /srv/frankengit TENANT_ID REPOSITORY_ID /srv/backups/source.bundle \
+frankengit bundle export /srv/frankengit TENANT_ID REPOSITORY_ID /srv/backups/source.bundle \
   --streaming --trusted-local --object-format sha256 \
   --max-output-mib 256 --max-expanded-mib 256 \
   --max-compression-work 4000000000 --timeout-secs 600

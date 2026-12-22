@@ -16,7 +16,7 @@ policy version and epoch, and retain every administrator, protected branch and
 workflow-check selector that should remain configured:
 
 ```sh
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key require-main-two-approvals-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \

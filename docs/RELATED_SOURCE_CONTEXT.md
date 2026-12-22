@@ -45,7 +45,7 @@ effect. A shorter history window can exclude the import when appropriate.
 ### Local CLI
 
 ```sh
-fg related ./node-storage "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit related ./node-storage "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --ref refs/heads/main --path src/parser.rs \
   --max-commits 64 --limit 10
 ```

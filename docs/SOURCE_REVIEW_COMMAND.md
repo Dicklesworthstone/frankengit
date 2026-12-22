@@ -9,7 +9,7 @@ No new dependency or lockfile entry is required.
 ## Compare two current refs
 
 ```bash
-fg diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main refs/heads/topic --trusted-local
 ```
 
@@ -18,7 +18,7 @@ second commit's tree. Both tips are selected from the same authenticated head.
 This includes work present only on the first side as a deletion or reversal.
 
 ```bash
-fg diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main refs/heads/topic --trusted-local \
   --comparison merge-base --path crates --context-lines 3
 ```
@@ -32,7 +32,7 @@ annotated tags or accept arbitrary caller-supplied object IDs.
 ## Review a native pull request
 
 ```bash
-fg pr diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit pr diff "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --expected-version 2 --context-lines 5
 ```
 

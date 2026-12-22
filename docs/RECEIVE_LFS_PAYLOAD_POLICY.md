@@ -18,7 +18,7 @@ the repository's LFS payloads. The current storage profile requires Unix and
 mode `0700`. The CLI validates custody before reporting listener readiness.
 
 ```sh
-fg serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
+frankengit serve-http /srv/frankengit-state "$TENANT_ID" "$REPOSITORY_ID" 127.0.0.1:8080 \
   --trusted-local --credentials-file /srv/frankengit-credentials \
   --lfs-root /srv/frankengit-lfs --allow-receive \
   --require-lfs-payloads /srv/frankengit-lfs \

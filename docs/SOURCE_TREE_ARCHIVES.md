@@ -9,15 +9,15 @@ creation target in [the compatibility matrix](GIT_COMPATIBILITY_MATRIX.md), not
 a Git bundle, repository capsule, backup, or canonical repository mutation.
 
 ```sh
-fg tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --output ./source.tar
 
 # ZIP is an explicit CLI format choice; extensions never select a format.
-fg tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --archive-format zip --output ./source.zip
 
 # Export only this directory, with independently reviewed native identity.
-fg tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit tree ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --ref refs/heads/main --path crates --expected-commit NATIVE_OID \
   --object-format sha256 --output ./crates.tar
 ```

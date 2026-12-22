@@ -6,7 +6,7 @@ reader, FrankenSQLite portable-import verifier, authority materializer and nativ
 object graph audit. It does not substitute a second parser or a mock store.
 
 ```sh
-fg backup verify source.fg /trusted/parent/new-verification-scratch \
+frankengit backup verify source.fg /trusted/parent/new-verification-scratch \
   --trusted-local \
   --expected-sha256 <independently-saved-64-character-lowercase-checksum> \
   --verification-instance 991 \

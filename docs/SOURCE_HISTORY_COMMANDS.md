@@ -8,7 +8,7 @@ staging, ref update, forge event or outbox mutation is part of these operations.
 ## Commit history
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --limit 50
 ```
 
@@ -24,7 +24,7 @@ exact commit bodies, trees and parents, total reachable commit count, and
 returned numeric offset, and the first page's `snapshot_token`:
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --after 50 --limit 50 --expected-head "$SNAPSHOT_TOKEN"
 ```
 
@@ -37,7 +37,7 @@ does not pretend to make an otherwise over-budget history complete.
 ### Search commit messages
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --message-contains 'fix parser' --limit 20
 ```
 
@@ -69,7 +69,7 @@ MCP. The message selector and the path selector are mutually exclusive.
 ### Recent first-parent history on larger repositories
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --first-parent --limit 50
 ```
 
@@ -88,7 +88,7 @@ later page is guaranteed to succeed. Missing or corrupt objects encountered
 on the visited chain still refuse instead of truncating the page.
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --first-parent --limit 50 --cursor "$NEXT_CURSOR"
 ```
 
@@ -121,7 +121,7 @@ metadata ceilings; a cursor never enlarges a receiving interface's budget.
 ### Search recent first-parent messages
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --first-parent --message-contains 'fix parser' --limit 10 --scan-limit 100
 ```
 
@@ -153,7 +153,7 @@ cancellation, or an exceeded metadata or parent-edge budget fails as a whole.
 ### History of one exact path
 
 ```bash
-fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --path src/lib.rs
 ```
 
@@ -172,7 +172,7 @@ exercises unchanged, changed and absent paths through the binary.
 ## Line attribution through merges
 
 ```bash
-fg blame "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+frankengit blame "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
   --trusted-local --path crates/example/src/lib.rs \
   --line-start 20 --line-end 40
 ```

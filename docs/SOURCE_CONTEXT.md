@@ -442,7 +442,7 @@ unrelated metadata update while retaining original index generations.
 For example, to search the indexed SHA-256 branch for `Thing`, run
 
 ```sh
-fg search --progressive "$storage" "$tenant" "$repository" --trusted-local \
+frankengit search --progressive "$storage" "$tenant" "$repository" --trusted-local \
   --object-format sha256 ref=refs/heads/main term_hex=5468696e67
 ```
 

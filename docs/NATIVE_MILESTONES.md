@@ -10,22 +10,22 @@ counter competing with that history.
 ## Create and maintain a milestone
 
 ```sh
-fg milestone open "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit milestone open "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key release-7-open --expected-version 0 \
   --title 'Release 1.0' --body-file ./release-goals.md \
   --due-at 1798761600
 
-fg milestone edit "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit milestone edit "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key release-7-edit --expected-version 1 \
   --title 'Release 1.0 acceptance' --clear-due-at
 
-fg milestone close "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit milestone close "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key release-7-close --expected-version 2
 
-fg milestone reopen "$ROOT" "$TENANT" "$REPOSITORY" 7 \
+frankengit milestone reopen "$ROOT" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key release-7-reopen --expected-version 3
 ```
@@ -56,19 +56,19 @@ recover their original decision.
 Read the issue and milestone versions, then submit both explicitly:
 
 ```sh
-fg issue set-milestone "$ROOT" "$TENANT" "$REPOSITORY" 42 \
+frankengit issue set-milestone "$ROOT" "$TENANT" "$REPOSITORY" 42 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key issue-42-release-7 --expected-version 5 \
   --milestone 7 --expected-milestone-version 4
 
-fg issue clear-milestone "$ROOT" "$TENANT" "$REPOSITORY" 42 \
+frankengit issue clear-milestone "$ROOT" "$TENANT" "$REPOSITORY" 42 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key issue-42-clear-release --expected-version 6
 
-fg issue search "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit issue search "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local \
   --milestone 7 --state open --limit 50
 
-fg issue search "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit issue search "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local \
   --milestone none
 ```
 
@@ -93,8 +93,8 @@ requires continuation with the original filters and snapshot token.
 ## Read history and progress consistently
 
 ```sh
-fg milestone list "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local --limit 20
-fg milestone show "$ROOT" "$TENANT" "$REPOSITORY" 7 --trusted-local --limit 20
+frankengit milestone list "$ROOT" "$TENANT" "$REPOSITORY" --trusted-local --limit 20
+frankengit milestone show "$ROOT" "$TENANT" "$REPOSITORY" 7 --trusted-local --limit 20
 ```
 
 List rows include `number`, `version`, `title`, `body`, `due_at`, `state`,

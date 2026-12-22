@@ -52,7 +52,7 @@ queries whose terms occur across several files, and prevents an early raw-path
 prefix from hiding a later file that matches more of the query.
 
 ```bash
-fg search --ranked --indexed-current "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
+frankengit search --ranked --indexed-current "$STORE" "$TENANT" "$REPOSITORY" refs/heads/main \
   --trusted-local --term admission --term retry --term budget \
   --path crates --max-results 20
 ```

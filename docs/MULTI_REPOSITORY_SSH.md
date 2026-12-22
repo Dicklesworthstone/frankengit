@@ -58,7 +58,7 @@ All three IDs use their canonical 32-character lowercase hex encoding. Inspect
 each repository locally before configuring its route:
 
 ```sh
-fg doctor /srv/frankengit/core <tenant-id> <repository-id>
+frankengit doctor /srv/frankengit/core <tenant-id> <repository-id>
 ```
 
 The authenticated report includes `repository_incarnation=<32-character-id>`
@@ -117,7 +117,7 @@ startup before listener bind. A valid first row cannot hide a later failure.
 ## Start the listener
 
 ```sh
-fg serve-ssh 127.0.0.1:2222 \
+frankengit serve-ssh 127.0.0.1:2222 \
   --repositories-file /etc/frankengit/repositories \
   --host-key-file /etc/frankengit/ssh-host-key \
   --identity-storage-root "$IDENTITY_STORAGE" \

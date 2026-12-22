@@ -26,19 +26,19 @@ repository and operator principal to the values used when creating that node.
 `--trusted-local` explicitly acknowledges operator-asserted local identity.
 
 ```bash
-fg discussion open "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
+frankengit discussion open "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key discussion-7-open --expected-version 0 \
   --title 'How should we document upgrades?' --body-file question.md
 
-fg discussion show "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local
+frankengit discussion show "$STORAGE" "$TENANT" "$REPOSITORY" 7 --trusted-local
 
-fg discussion comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
+frankengit discussion comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key discussion-7-comment-1 --expected-version 1 \
   --body 'Keep a tested example for each supported upgrade path.'
 
-fg discussion list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local
+frankengit discussion list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local
 ```
 
 Opening requires an unused positive discussion number and version zero. Strict
@@ -52,7 +52,7 @@ Use `append-comment` when a reply should survive another writer adding a comment
 or editing the discussion first:
 
 ```bash
-fg discussion append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
+frankengit discussion append-comment "$STORAGE" "$TENANT" "$REPOSITORY" 7 \
   --trusted-local --principal "$PRINCIPAL" \
   --idempotency-key discussion-7-independent-reply \
   --body 'Include the recovery steps alongside the upgrade example.'

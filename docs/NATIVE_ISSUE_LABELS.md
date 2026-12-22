@@ -6,7 +6,7 @@ labels and preserves the title, body, state, discussion lock, assignments,
 milestone and comments. It selects the issue version at publication time.
 
 ```sh
-fg issue add-labels "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
+frankengit issue add-labels "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$PRINCIPAL_ID" \
   --idempotency-key issue-17-triage-1 \
   --label bug --label transport

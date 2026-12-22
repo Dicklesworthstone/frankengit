@@ -95,7 +95,7 @@ Use the original pins from
 [native task candidate preparation](NATIVE_AGENT_TASK_PATCHES.md):
 
 ~~~sh
-fg --timeout-secs 300 agent task native check-patch \
+frankengit --timeout-secs 300 agent task native check-patch \
   "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" \
   --expected-incarnation "$TASK_INCARNATION" \

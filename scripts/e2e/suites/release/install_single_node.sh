@@ -82,9 +82,13 @@ elif [[ -d /lib/systemd/system ]]; then
   ln -s /lib/systemd/system "${STAGE_ROOT}/usr/lib/systemd/system"
 fi
 cp "$FG_BIN" "${STAGE_ROOT}/usr/local/bin/fg"
+ln -sfn fg "${STAGE_ROOT}/usr/local/bin/frankengit"
 cp "${REPO_ROOT}/ops/packaging/single-node/frankengit-http-stop.sh" "${STAGE_ROOT}/usr/local/bin/frankengit-http-stop.sh"
 cp "${REPO_ROOT}/ops/packaging/single-node/frankengit-backup.sh" "${STAGE_ROOT}/usr/local/bin/frankengit-backup.sh"
 chmod 0755 "${STAGE_ROOT}/usr/local/bin/fg" "${STAGE_ROOT}/usr/local/bin/frankengit-http-stop.sh" "${STAGE_ROOT}/usr/local/bin/frankengit-backup.sh"
+fge_assert_cmd PKG-003B "installed fg and frankengit resolve to the exact same inode" \
+  bash -c 'test -L "$1" && test "$(readlink "$1")" = "fg" && test "$(stat -L -c "%d:%i" "$1")" = "$(stat -L -c "%d:%i" "$2")"' \
+  _ "${STAGE_ROOT}/usr/local/bin/frankengit" "${STAGE_ROOT}/usr/local/bin/fg"
 cp "${REPO_ROOT}/ops/packaging/single-node/frankengit-http.service" "${STAGE_ROOT}/etc/systemd/system/"
 cp "${REPO_ROOT}/ops/packaging/single-node/frankengit-backup.service" "${STAGE_ROOT}/etc/systemd/system/"
 cp "${REPO_ROOT}/ops/packaging/single-node/frankengit-backup.timer" "${STAGE_ROOT}/etc/systemd/system/"

@@ -49,26 +49,29 @@ pub(crate) struct CommandSpec {
     pub(crate) handler: fn(&[String]) -> ExitCode,
 }
 
-pub(crate) fn render_short_help() -> String {
-    concat!(
-        "FrankenGit (fg) — pure-Rust, Git-compatible forge\n",
-        "\n",
-        "Start here:\n",
-        "  fg setup        Interactive first-time repository and service setup\n",
-        "  fg import       Import refs and objects from a local Git directory\n",
-        "  fg serve-http   Serve Smart HTTP Git and native forge REST APIs\n",
-        "\n",
-        "Run 'fg --help' to list all commands, or 'fg <command> --help' for command options.\n",
+pub(crate) fn render_short_help_for(prog: &str) -> String {
+    format!(
+        "FrankenGit ({prog}) — pure-Rust, Git-compatible forge\n\
+         \n\
+         Start here:\n\
+           {prog} setup        Interactive first-time repository and service setup\n\
+           {prog} import       Import refs and objects from a local Git directory\n\
+           {prog} serve-http   Serve Smart HTTP Git and native forge REST APIs\n\
+         \n\
+         Run '{prog} --help' to list all commands, or '{prog} <command> --help' for command options.\n"
     )
-    .to_owned()
 }
 
 pub(crate) fn render_full_help(commands: &[CommandSpec]) -> String {
-    let mut out = String::from(
-        "FrankenGit (fg) — pure-Rust, Git-compatible forge\n\
+    render_full_help_for(commands, fgit_cli::program_name::program_name())
+}
+
+pub(crate) fn render_full_help_for(commands: &[CommandSpec], prog: &str) -> String {
+    let mut out = format!(
+        "FrankenGit ({prog}) — pure-Rust, Git-compatible forge\n\
          \n\
-         Usage: fg [--timeout-secs <seconds>] <command> [args...]\n\
-         Run 'fg <command> --help' for full options on any command.\n",
+         Usage: {prog} [--timeout-secs <seconds>] <command> [args...]\n\
+         Run '{prog} <command> --help' for full options on any command.\n"
     );
     for group in CommandGroup::ALL {
         let mut has_any = false;
@@ -78,7 +81,7 @@ pub(crate) fn render_full_help(commands: &[CommandSpec]) -> String {
                     let _ = write!(out, "\n{}:\n", group.heading());
                     has_any = true;
                 }
-                let _ = writeln!(out, "  fg {:<24} {}", spec.name, spec.summary);
+                let _ = writeln!(out, "  {prog} {:<24} {}", spec.name, spec.summary);
             }
         }
     }
@@ -101,17 +104,18 @@ pub(crate) fn safe_command_label(raw: &str) -> String {
 }
 
 pub(crate) fn dispatch(commands: &[CommandSpec], arguments: &[String]) -> ExitCode {
+    let prog = fgit_cli::program_name::program_name();
     let Some(first) = arguments.first().map(String::as_str) else {
-        print!("{}", render_short_help());
+        print!("{}", render_short_help_for(prog));
         return ExitCode::SUCCESS;
     };
     if matches!(first, "--help" | "-h") && arguments.len() == 1 {
-        print!("{}", render_full_help(commands));
+        print!("{}", render_full_help_for(commands, prog));
         return ExitCode::SUCCESS;
     }
     if first == "help" {
         if arguments.len() == 1 {
-            print!("{}", render_full_help(commands));
+            print!("{}", render_full_help_for(commands, prog));
             return ExitCode::SUCCESS;
         }
         if arguments.len() == 2 {
@@ -121,19 +125,21 @@ pub(crate) fn dispatch(commands: &[CommandSpec], arguments: &[String]) -> ExitCo
                 return (spec.handler)(&forwarded);
             }
             eprintln!(
-                "fg: unknown command '{}'; run 'fg --help' to list all commands",
+                "{prog}: unknown command '{}'; run '{prog} --help' to list all commands",
                 safe_command_label(target)
             );
             return ExitCode::from(2);
         }
-        eprintln!("fg: too many arguments for 'fg help'; use 'fg --help' or 'fg <command> --help'");
+        eprintln!(
+            "{prog}: too many arguments for '{prog} help'; use '{prog} --help' or '{prog} <command> --help'"
+        );
         return ExitCode::from(2);
     }
     if let Some(spec) = commands.iter().find(|spec| spec.name == first) {
         return (spec.handler)(arguments);
     }
     eprintln!(
-        "fg: unknown command '{}'; run 'fg --help' to list all commands",
+        "{prog}: unknown command '{}'; run '{prog} --help' to list all commands",
         safe_command_label(first)
     );
     ExitCode::from(2)
@@ -271,6 +277,38 @@ mod tests {
         let err = verify_dispatch_table(&broken_table).unwrap_err();
         assert!(err.contains("undocumented-cmd"), "{err}");
         assert!(err.contains("--help"), "{err}");
+    }
+
+    #[test]
+    fn help_renders_with_invoked_program_name() {
+        let table = [
+            CommandSpec {
+                name: "setup",
+                group: CommandGroup::Start,
+                summary: "Set up repository",
+                handler: ok_help,
+            },
+            CommandSpec {
+                name: "issue",
+                group: CommandGroup::ReviewAndMerge,
+                summary: "Manage issues",
+                handler: ok_help,
+            },
+        ];
+        for prog in ["fg", "frankengit", "my-forge"] {
+            let short = render_short_help_for(prog);
+            assert!(short.contains(&format!("FrankenGit ({prog})")), "{short}");
+            assert!(short.contains(&format!("  {prog} setup")), "{short}");
+            assert!(short.contains(&format!("Run '{prog} --help'")), "{short}");
+
+            let full = render_full_help_for(&table, prog);
+            assert!(
+                full.contains(&format!("Usage: {prog} [--timeout-secs")),
+                "{full}"
+            );
+            assert!(full.contains(&format!("  {prog} setup")), "{full}");
+            assert!(full.contains(&format!("  {prog} issue")), "{full}");
+        }
     }
 
     impl CommandSpec {

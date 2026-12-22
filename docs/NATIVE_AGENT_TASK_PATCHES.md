@@ -63,7 +63,7 @@ and all three `journal_position` values from `show`. With real operator-selected
 repository coordinates, prepare and retain the request before claiming:
 
 ```sh
-fg agent task native prepare-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native prepare-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --expected-tail-entries "$TASK_ENTRIES" --expected-tail-bytes "$TASK_BYTES" \
@@ -72,7 +72,7 @@ fg agent task native prepare-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSIT
   --budget-bytes 402653184 --budget-cpu-micros 30000000 --lease-secs 3600 \
   --approval-root "$TASK_APPROVAL_ROOT" --request-file "$TASK_NEW_REQUEST_FILE"
 
-fg agent task native claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN"
@@ -145,7 +145,7 @@ diff --git a/src/target.txt b/src/target.txt
 Then start the one bounded attempt:
 
 ```sh
-fg agent task native prepare-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native prepare-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN" \
@@ -228,7 +228,7 @@ Retain those two independent facts from the response. Set the three
 `TASK_EFFECT_RECEIPT` from the live `effect_receipt`:
 
 ```sh
-fg agent task native reconcile-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native reconcile-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN" \
@@ -288,7 +288,7 @@ Choose a new absolute output file in an existing private parent directory,
 outside both task and node storage custody:
 
 ```sh
-fg agent task native recover-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+frankengit agent task native recover-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
   --object-format "$TASK_OBJECT_FORMAT" \
   --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN" \
@@ -312,7 +312,7 @@ The recovered bundle is an ordinary untrusted input to the existing review
 boundary. Use the exact source and candidate commits to inspect it:
 
 ```sh
-fg workspace inspect "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" \
+frankengit workspace inspect "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" \
   "$TASK_REFERENCE" "$TASK_RECOVERED_BUNDLE" --trusted-local \
   --expected-base "$TASK_SOURCE_COMMIT" --expected-commit "$TASK_CANDIDATE_COMMIT"
 ```
@@ -323,7 +323,7 @@ If the candidate is approved for publication, a separately authorized
 `fg workspace apply` can submit the exact bundle through ordinary admission:
 
 ```sh
-fg workspace apply "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" \
+frankengit workspace apply "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" \
   "$TASK_REFERENCE" "$TASK_RECOVERED_BUNDLE" --trusted-local --principal "$TASK_SPONSOR" \
   --idempotency-key "$TASK_PUBLICATION_KEY" \
   --expected-base "$TASK_SOURCE_COMMIT" --expected-commit "$TASK_CANDIDATE_COMMIT"

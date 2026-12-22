@@ -180,7 +180,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
 
 pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
     if arguments == ["--help"] {
-        return super::write_read(&mut std::io::stdout().lock(), USAGE).map(|()| 0);
+        let rendered = fgit_cli::program_name::format_usage(USAGE);
+        return super::write_read(&mut std::io::stdout().lock(), &rendered).map(|()| 0);
     }
     let options = parse(arguments)?;
     let Operation::Read(read) = &options.base.operation else {

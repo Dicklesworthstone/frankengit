@@ -27,7 +27,7 @@ Provision the ordinary incarnation-bound scoped credentials described by
 The stop file must be absent in an existing operator-owned directory.
 
 ```sh
-fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
+frankengit serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --trusted-local --credentials-file /private/http-credentials \
   --continuous --stop-file /private/control/http.stop \
   --expected-incarnation INCARNATION \
@@ -188,7 +188,7 @@ commands, current visibility, recovery and the bounded retention profile.
 Add the explicit merge-candidate option group to test the combined PR tree:
 
 ```sh
-fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
+frankengit serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --trusted-local --credentials-file /private/http-credentials \
   --continuous --stop-file /private/control/http.stop \
   --expected-incarnation INCARNATION \
@@ -299,7 +299,7 @@ Configure the producer output, consumer input and optional tested output when
 starting the service:
 
 ```sh
-fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
+frankengit serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --trusted-local --credentials-file /private/http-credentials \
   --continuous --stop-file /private/control/http.stop \
   --expected-incarnation INCARNATION \

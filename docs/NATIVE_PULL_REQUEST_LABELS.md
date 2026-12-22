@@ -86,14 +86,14 @@ The CLI is a trusted local operator interface over an existing repository. The
 tenant, repository, format and principal are explicit local bindings. Read first:
 
 ```sh
-fg pr labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
+frankengit pr labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
   --trusted-local --object-format "$OBJECT_FORMAT"
 ```
 
 Replace an unset set with two labels:
 
 ```sh
-fg pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
+frankengit pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
   --trusted-local --object-format "$OBJECT_FORMAT" \
   --principal "$PRINCIPAL" --idempotency-key pr-41-labels-first \
   --expected-version 0 --label bug --label 'needs review'
@@ -102,7 +102,7 @@ fg pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
 Explicitly clear the set observed at label version 1:
 
 ```sh
-fg pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
+frankengit pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
   --trusted-local --object-format "$OBJECT_FORMAT" \
   --principal "$PRINCIPAL" --idempotency-key pr-41-labels-clear \
   --expected-version 1 --clear-labels
@@ -111,7 +111,7 @@ fg pr set-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
 Add labels while preserving other labels, without first reading a version:
 
 ```sh
-fg pr add-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
+frankengit pr add-labels "$STORAGE" "$TENANT" "$REPOSITORY" 41 \
   --trusted-local --object-format "$OBJECT_FORMAT" \
   --principal "$PRINCIPAL" --idempotency-key pr-41-add-labels \
   --label bug --label 'needs review'
@@ -124,7 +124,7 @@ The replacement parser requires either one or more `--label` arguments or
 `labels`, `labels_version` and `labels_actor`. A list can require several labels:
 
 ```sh
-fg pr list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit pr list "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --object-format "$OBJECT_FORMAT" --limit 20 \
   --label bug --label 'needs review'
 ```

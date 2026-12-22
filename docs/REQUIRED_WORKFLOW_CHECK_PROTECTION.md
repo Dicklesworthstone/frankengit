@@ -93,7 +93,7 @@ command with a new key after resolving the refusal.
 `refs/heads/main` can be installed or replaced with the actual predecessor:
 
 ```sh
-fg protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit protection set "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --principal "$ADMIN_ID" \
   --idempotency-key require-main-build-1 \
   --expected-version "$POLICY_VERSION" --expected-epoch "$POLICY_EPOCH" \

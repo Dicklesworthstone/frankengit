@@ -19,8 +19,8 @@ session's own deadline.
 ## Choosing a timeout
 
 ```sh
-fg --timeout-secs 30 pr open <storage-root> <tenant-id> <repository-id> ...
-fg --timeout-secs 0.5 branch list <storage-root> <tenant-id> <repository-id> --trusted-local
+frankengit --timeout-secs 30 pr open <storage-root> <tenant-id> <repository-id> ...
+frankengit --timeout-secs 0.5 branch list <storage-root> <tenant-id> <repository-id> --trusted-local
 ```
 
 - **Position:** `--timeout-secs` is a global option and must come before the

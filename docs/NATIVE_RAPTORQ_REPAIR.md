@@ -48,7 +48,7 @@ Run `fg repair protect` with `k + m` `--domain-store` directories and
 `--migrate-from-unstriped`:
 
 ```sh
-fg repair protect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local \
+frankengit repair protect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local \
   --domain-store /mnt/dom0 --domain-store /mnt/dom1 --domain-store /mnt/dom2 \
   --domain-store /mnt/dom3 --domain-store /mnt/dom4 --domain-store /mnt/dom5 \
   --domain-store /mnt/dom6 --domain-store /mnt/dom7 \
@@ -74,11 +74,11 @@ With it, a successful call processes at most that many worker pages and returns
 `next_cursor` when more selected targets remain. For example:
 
 ```sh
-fg repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --apply --max-targets 64 --max-pages 2
 
 # Copy next_cursor from the JSON report, preserving its complete value.
-fg repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --apply --max-targets 128 --max-pages 2 \
   --cursor "$NEXT_CURSOR"
 ```

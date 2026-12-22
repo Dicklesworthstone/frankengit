@@ -113,7 +113,7 @@ Use the original selectors from [candidate preparation](NATIVE_AGENT_TASK_PATCHE
 and [native checking](NATIVE_AGENT_TASK_CHECKS.md), plus the separate approval:
 
 ~~~sh
-fg agent task native publish-patch \
+frankengit agent task native publish-patch \
   "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" \
   --expected-incarnation "$TASK_INCARNATION" \
@@ -145,7 +145,7 @@ ceiling; a smaller global timeout shortens it.
 Use the same base identities and independently retained publication selection:
 
 ~~~sh
-fg agent task native recover-publication \
+frankengit agent task native recover-publication \
   "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
   --trusted-local --sponsor "$TASK_SPONSOR" \
   --expected-incarnation "$TASK_INCARNATION" \

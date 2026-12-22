@@ -54,7 +54,7 @@ native profile.
 For example, allow a five-minute command within a fifteen-minute workflow:
 
 ```sh
-fg --timeout-secs 1200 workflow run NODE TENANT REPOSITORY refs/heads/main \
+frankengit --timeout-secs 1200 workflow run NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --run-parent /private/workflow-runs \
   --run-id 00112233445566778899aabbccddeeff00 \

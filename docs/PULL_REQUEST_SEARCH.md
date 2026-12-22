@@ -27,7 +27,7 @@ filtering; malformed state and source failures never become successful nonmatche
 ## Local CLI
 
 ```sh
-fg pr search "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit pr search "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --state open --target-ref refs/heads/main --query "storage" \
   --limit 20 --max-scan 200
 ```

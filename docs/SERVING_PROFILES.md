@@ -125,7 +125,7 @@ read-only mirror (`web/worker.js:4-7`).
    [`docs/MULTI_REPOSITORY_HTTP.md`](MULTI_REPOSITORY_HTTP.md)):
 
    ```bash
-   fg serve-http /var/lib/frankengit/node \
+   frankengit serve-http /var/lib/frankengit/node \
      11111111111111111111111111111111 \
      22222222222222222222222222222222 \
      127.0.0.1:8787 \

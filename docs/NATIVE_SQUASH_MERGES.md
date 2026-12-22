@@ -21,7 +21,7 @@ repository authority. Publication requires an existing open PR at an exact
 positive version, with the same source and target coordinates.
 
 ```bash
-fg merge prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./squash.bundle \
   --trusted-local \
   --profile path-v1 \
@@ -61,7 +61,7 @@ two-parent merge with the selected profile. Submit one choice for every conflict
 the selected input tips and unique base:
 
 ```bash
-fg merge resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge resolve "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./resolved-squash.bundle \
   --trusted-local --profile path-v1 --method squash \
   --source-ref refs/heads/topic \
@@ -90,7 +90,7 @@ complete path grammar, limits and create-only artifact rules.
 After inspecting and reviewing the artifact, use its coordinates unchanged:
 
 ```bash
-fg merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main ./squash.bundle \
   --trusted-local \
   --method squash \
@@ -135,7 +135,7 @@ even if their resulting trees match.
 To require named reviewers in addition to current mandatory protection:
 
 ```bash
-fg merge apply-reviewed "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit merge apply-reviewed "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   "$PULL_REQUEST_NUMBER" \
   --trusted-local \
   --method squash \

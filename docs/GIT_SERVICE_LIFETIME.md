@@ -49,10 +49,10 @@ Both native Git transports can remain available across an arbitrary number of
 sessions and idle periods. Select continuous operation explicitly:
 
 ```sh
-fg serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
+frankengit serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
   --continuous --stop-file /run/frankengit/git.stop --max-in-flight 4
 
-fg serve-ssh "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:2222 \
+frankengit serve-ssh "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:2222 \
   --host-key-file /run/frankengit/host-key \
   --deploy-keys-file /run/frankengit/deploy-keys \
   --identity-storage-root "$IDENTITY_STORAGE" \

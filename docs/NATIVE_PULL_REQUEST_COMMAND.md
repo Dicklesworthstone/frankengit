@@ -15,7 +15,7 @@ environment; this guide is not a passing build or production-conformance report.
 For an existing imported node, with independently selected source/target tips:
 
 ```bash
-fg pr open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
+frankengit pr open "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
   --trusted-local \
   --principal "$PRINCIPAL_ID" \
   --idempotency-key 'pr-7-open' \
@@ -78,10 +78,10 @@ field, interpret Markdown as options, or obtain credentials from repository text
 ## Read and paginate
 
 ```bash
-fg pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --limit 20
 
-fg pr show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
+frankengit pr show "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 7 \
   --trusted-local
 ```
 
@@ -95,7 +95,7 @@ The list result carries the exact `source_head`, an algorithm-qualified
 with both returned fields:
 
 ```bash
-fg pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit pr list "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   --trusted-local --limit 20 \
   --after "$NEXT_AFTER" --expected-head "$SNAPSHOT_TOKEN"
 ```

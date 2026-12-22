@@ -57,7 +57,7 @@ physical power-loss or hostile-runner isolation claims.
 parsing a report or running one subprocess per job:
 
 ```bash
-fg workflow publish-run /node TENANT REPOSITORY refs/heads/topic \
+frankengit workflow publish-run /node TENANT REPOSITORY refs/heads/topic \
   --trusted-local --run-directory /private/workflow-RUN_ID \
   --journal-id ORIGINAL_ATTEMPT_SHA256 --at-pin BYTES:TAIL_SHA256 \
   --principal-id PUBLISHER --expected-incarnation INCARNATION --plan-only

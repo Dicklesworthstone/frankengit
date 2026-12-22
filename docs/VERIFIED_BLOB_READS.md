@@ -22,10 +22,10 @@ The inclusion proof requires a Merkle ref layout. Choose it explicitly when
 creating a **new** repository:
 
 ```sh
-fg init "$STORAGE" "$TENANT" "$REPOSITORY" sha256 \
+frankengit init "$STORAGE" "$TENANT" "$REPOSITORY" sha256 \
   --root-layout ref-merkle-v2
 
-fg import "$STORAGE" "$TENANT" "$REPOSITORY" "$PRINCIPAL" \
+frankengit import "$STORAGE" "$TENANT" "$REPOSITORY" "$PRINCIPAL" \
   initial-source "$SOURCE_GIT_DIRECTORY"
 ```
 
@@ -58,7 +58,7 @@ source read can supply the pin. This example assumes the imported ref contains
 `README.md` and uses the repository's actual object format:
 
 ```sh
-fg show "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
+frankengit show "$STORAGE" "$TENANT" "$REPOSITORY" --trusted-local \
   --object-format sha256 --ref refs/heads/main --path README.md \
   --max-bytes 1 > trusted-source.json
 
@@ -96,7 +96,7 @@ already be controlled by the operator, and the token file must not exist:
 
 ```sh
 umask 077
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --print-credentials-header > "$CREDENTIALS"
 
 python3 - "$READER_TOKEN" "$CREDENTIALS" "$PRINCIPAL" <<'PY'
@@ -108,7 +108,7 @@ with pathlib.Path(sys.argv[2]).open("a") as output:
     output.write(f"{hashlib.sha256(token.encode()).hexdigest()} {sys.argv[3]} read\n")
 PY
 
-fg serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
+frankengit serve-http "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:8080 \
   --trusted-local --credentials-file "$CREDENTIALS" --allow-source \
   --continuous --stop-file "$STOP_FILE"
 ```
@@ -128,7 +128,7 @@ proofs.
 ## Fetch and verify exact bytes
 
 ```sh
-fg --timeout-secs 60 verify-read --url "$REPO_URL" \
+frankengit --timeout-secs 60 verify-read --url "$REPO_URL" \
   --token-file "$READER_TOKEN" --trusted-head "$PIN" \
   --ref refs/heads/main --path README.md --output README.verified
 ```
@@ -185,7 +185,7 @@ provide a trusted head or be mistaken for a proof.
 A client can preserve the canonical response body and verify it later:
 
 ```sh
-fg verify-read --input source.proof --trusted-head "$PIN" \
+frankengit verify-read --input source.proof --trusted-head "$PIN" \
   --ref refs/heads/main --path README.md --output README.offline
 ```
 

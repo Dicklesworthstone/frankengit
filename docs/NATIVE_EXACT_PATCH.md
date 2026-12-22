@@ -12,7 +12,7 @@ separate, explicit publication can move the branch.
 Prepare a new bundle against the independently chosen current branch tip:
 
 ```bash
-fg patch prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit patch prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main input.patch reviewed.bundle \
   --trusted-local --profile exact-v1 \
   --workspace-id "$WORKSPACE_ID" --expected-base "$BASE_COMMIT" \
@@ -37,7 +37,7 @@ Review the saved bundle independently, including with the existing
 `fg workspace inspect` command. Then publish that exact saved artifact:
 
 ```bash
-fg patch apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit patch apply "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/main reviewed.bundle --trusted-local \
   --principal "$PRINCIPAL_ID" --key-stdin \
   --expected-base "$BASE_COMMIT" --expected-commit "$REVIEWED_COMMIT" \

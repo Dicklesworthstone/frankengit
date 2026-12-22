@@ -162,7 +162,7 @@ with open(sys.argv[2], "xb") as output:
     output.write(proof)
 PY
 
-fg verify-read --input source.proof --trusted-head "$TRUSTED_HEAD" \
+frankengit verify-read --input source.proof --trusted-head "$TRUSTED_HEAD" \
   --ref-hex "$REQUESTED_REF_HEX" --path-hex "$REQUESTED_PATH_HEX" \
   --output source.verified
 ```

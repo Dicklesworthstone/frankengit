@@ -111,6 +111,8 @@ def run_session(blocks, fg, git, work, shell, limit):
     for directory in (work, trial, probe, home, tools):
         directory.mkdir(mode=0o700, parents=True)
     shutil.copy(fg, trial / "fg")
+    (trial / "frankengit").symlink_to("fg")
+    (tools / "frankengit").symlink_to(trial / "fg")
     for tool in TOOLS:
         (tools / tool).symlink_to(shutil.which(tool, path="/usr/bin:/bin"))
     (tools / "git").write_text(f'#!/bin/sh\nexec "{Path(git).resolve()}" "$@"\n')
@@ -183,7 +185,12 @@ def judge(blocks, output, trial, probe, home, shell):
          "the outcome lookup does not name the committed write")
     past = [part for part in re.split(r"(?m)^(?=(?:issues|references) at )", output) if part.startswith(("issues at ", "references at "))]
     need(len(past) == 3, f"expected three reads of a position, saw {len(past)}")
-    reads = [line for body in blocks for line in commands(body) if line.startswith("./fg at ")]
+    reads = [
+        line
+        for body in blocks
+        for line in commands(body)
+        if line.startswith(("frankengit at ", "./fg at "))
+    ]
     need(len(reads) == 3, f"expected three `fg at` commands, saw {len(reads)}")
     need(f'"{titles[0]}"' in past[0] and titles[1] not in past[0], f"the past read does not show the old title alone, at: {reads[0]}")
     need(f'"{titles[1]}"' in past[1] and past[1].startswith("issues at latest"), f"the present read does not show the new title, at: {reads[1]}")
@@ -218,10 +225,10 @@ def check(path, fg, readme):
 
 # One character changed in one command of each block. The refusal must name the changed command.
 TYPOS = (
-    ("block 1, server", "./fg serve-http 127", "./fg serve-htpp 127"),
+    ("block 1, server", "frankengit serve-http 127", "frankengit serve-htpp 127"),
     ("block 2, push", "git -C work push origin", "git -C work pusj origin"),
-    ("block 3, repeated write", "  ./fg issue open", "  ./fg issue opem"),
-    ("block 4, outcome", './fg outcome "$ROOT"', './fg outcme "$ROOT"'),
+    ("block 3, repeated write", "  frankengit issue open", "  frankengit issue opem"),
+    ("block 4, outcome", 'frankengit outcome "$ROOT"', 'frankengit outcme "$ROOT"'),
     ("block 5, past read", "decision:3 issues", "decision:4 issues"),
     ("block 6, stop", "touch stop", "touch stpo"),
 )

@@ -11,7 +11,7 @@ canonical outbox obligation**.
 ## Canonical dispatch with an explicit route intent
 
 ```sh
-fg webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --destination CANONICAL_DESTINATION --at-least-once \
   --canonical-principal PRINCIPAL_ID
 ```
@@ -75,7 +75,7 @@ required before full .4.55 capability credit.
 ## Run one sweep
 
 ```sh
-fg webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --destination CANONICAL_DESTINATION --at-least-once
 ```
 
@@ -102,7 +102,7 @@ by this local dispatcher, including after process restart or lost stdout.
 ## Continuous lifetime
 
 ```sh
-fg webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dispatch ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --destination CANONICAL_DESTINATION --at-least-once \
   --continuous --stop-file /run/frankengit/webhook.stop --poll-millis 1000
 ```
@@ -232,7 +232,7 @@ slot for the original subscription, not a new empty path.
 First inspect the stopped file without changing it:
 
 ```sh
-fg webhook dispatch-migrate /path/to/dispatch-7-DESTINATION_HASH.journal --trusted-local
+frankengit webhook dispatch-migrate /path/to/dispatch-7-DESTINATION_HASH.journal --trusted-local
 ```
 
 The preview validates the entire original v1 checksum chain and legal lifecycle,
@@ -245,7 +245,7 @@ node runtime or network, and it cannot change the retained repository binding.
 Apply only to the exact previewed bytes:
 
 ```sh
-fg webhook dispatch-migrate /path/to/dispatch-7-DESTINATION_HASH.journal --trusted-local \
+frankengit webhook dispatch-migrate /path/to/dispatch-7-DESTINATION_HASH.journal --trusted-local \
   --apply --expected-sha256 ORIGINAL_SHA256_FROM_PREVIEW
 ```
 
@@ -283,7 +283,7 @@ on an untested filesystem.
 ## Inspect status without pausing a worker
 
 ```sh
-fg webhook dispatch-status ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dispatch-status ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --destination CANONICAL_DESTINATION --limit 20
 ```
 

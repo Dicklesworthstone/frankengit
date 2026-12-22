@@ -74,7 +74,7 @@ Inspect a saved candidate without opening the repository database or executing
 any source or tool:
 
 ```bash
-fg workspace recover /absolute/invocation-directory --trusted-local \
+frankengit workspace recover /absolute/invocation-directory --trusted-local \
   --request-id <original-request-sha256>
 ```
 

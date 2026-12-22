@@ -27,7 +27,7 @@ If `maintenance/joint-budget.v1` is truncated, corrupt, or undecodable, admissio
 ### Inspecting Live Joint-Budget Diagnostics
 
 ```bash
-fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --joint-budget
+frankengit doctor <storage-root> <tenant-id-hex> <repository-id-hex> --joint-budget
 ```
 
 Reports `pool_conserved`, `closed`, total/available/granted slots, outstanding permits, queued waiters, per-class completions, total refusals, and queue ages. When the ledger is unreadable or closed (`closed=true` or `pool_conserved=false`), `fg doctor --joint-budget` also prints a `joint_budget_recovery_hint:` line naming the exact repair command below.
@@ -35,7 +35,7 @@ Reports `pool_conserved`, `closed`, total/available/granted slots, outstanding p
 ### Quarantining and Rebuilding an Undecodable Ledger
 
 ```bash
-fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget
+frankengit doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget
 ```
 
 (May also be combined with `--joint-budget` to print full post-recovery diagnostics.)

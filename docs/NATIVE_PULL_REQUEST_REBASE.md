@@ -51,7 +51,7 @@ explicitly; preparation refuses if they no longer describe the same current
 subject. For example, with the named shell variables set to those values:
 
 ```bash
-fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" "$BUNDLE" \
+frankengit pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" "$BUNDLE" \
   --trusted-local --profile path-v1 --expected-version "$VERSION" \
   --source-ref "$SOURCE_REF" --expected-source "$SOURCE_TIP" \
   --target-ref "$TARGET_REF" --expected-target "$TARGET_TIP" \
@@ -59,7 +59,7 @@ fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" "$BUNDLE" \
   --committer 'Maintainer <maintainer@example.invalid>' --timestamp "$TIMESTAMP" \
   --empty stop
 
-fg pr inspect-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" "$BUNDLE" \
+frankengit pr inspect-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" "$BUNDLE" \
   --trusted-local --expected-version "$VERSION" \
   --source-ref "$SOURCE_REF" --expected-source "$SOURCE_TIP" \
   --target-ref "$TARGET_REF" --expected-target "$TARGET_TIP" \

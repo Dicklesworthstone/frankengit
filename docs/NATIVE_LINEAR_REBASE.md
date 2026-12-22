@@ -17,7 +17,7 @@ Conflicts stop the whole preparation without returning a partial bundle.
 ## Exact-input command
 
 ```sh
-fg rebase prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+frankengit rebase prepare "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
   refs/heads/topic ./rebased.bundle \
   --trusted-local --profile path-v1 \
   --onto-ref refs/heads/main \

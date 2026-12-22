@@ -39,7 +39,7 @@ from an authenticated local report, such as `fg doctor`, or provision each
 credential-table header through the existing single-repository command:
 
 ```sh
-fg serve-http /srv/frankengit/core \
+frankengit serve-http /srv/frankengit/core \
   11111111111111111111111111111111 22222222222222222222222222222222 \
   127.0.0.1:0 --trusted-local --print-credentials-header
 ```
@@ -98,7 +98,7 @@ cannot conceal an invalid later row.
 ## Start the listener
 
 ```sh
-fg serve-http 127.0.0.1:8080 \
+frankengit serve-http 127.0.0.1:8080 \
   --trusted-local --repositories-file /etc/frankengit/http-repositories \
   --allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source \
   --max-in-flight 8 \

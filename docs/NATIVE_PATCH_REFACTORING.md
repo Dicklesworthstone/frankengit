@@ -9,7 +9,7 @@ It does not infer renames from equal content or similarity scores and never runs
 Git, a source script, a host tool or an external merge driver.
 
 ```sh
-fg patch prepare NODE TENANT REPOSITORY refs/heads/main refactor.patch candidate.bundle \
+frankengit patch prepare NODE TENANT REPOSITORY refs/heads/main refactor.patch candidate.bundle \
   --trusted-local --profile exact-tree-v1 --workspace-id WORKSPACE_ID \
   --expected-base BASE_OID --author 'Author <author@example.invalid>' \
   --timestamp TIMESTAMP --message 'Reviewed refactoring'

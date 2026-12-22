@@ -251,7 +251,7 @@ larger repositories remain exportable and verifiable by `fg account export` and
 
 ```sh
 # 1. Export every repository owned by account #1 (read-only).
-fg account export <identity-storage-root> <tenant-id> <identity-repo-id> \
+frankengit account export <identity-storage-root> <tenant-id> <identity-repo-id> \
   --account 1 \
   --token-file /srv/operator/read.pat \
   --out /srv/exports/account-1 \
@@ -261,7 +261,7 @@ fg account export <identity-storage-root> <tenant-id> <identity-repo-id> \
 
 # 2. Verify offline custody + SHA-256s AND re-import into a fresh node,
 #    comparing every Git ref byte-for-byte and every forge record field-by-field.
-fg account verify-export /srv/exports/account-1 \
+frankengit account verify-export /srv/exports/account-1 \
   --confirm <manifest-sha256> \
   --fresh-storage-root /tmp/verify-fresh-node \
   --principal <import-principal-32hex> \

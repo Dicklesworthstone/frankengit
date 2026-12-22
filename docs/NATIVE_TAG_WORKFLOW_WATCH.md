@@ -63,7 +63,7 @@ mapping instead of silently ignoring tag selection.
 ## Run a native watcher
 
 ```sh
-fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/tags/v1.2.3 \
+frankengit --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/tags/v1.2.3 \
   --trusted-local --workflow ci --input ci --input release.sh \
   --run-parent /private/runs
 ```
@@ -76,7 +76,7 @@ budgets, and finite polling flags apply. `--ref-hex` preserves raw reference byt
 For continued observation of that same explicit tag, use:
 
 ```sh
-fg workflow watch NODE TENANT REPOSITORY refs/tags/v1.2.3 \
+frankengit workflow watch NODE TENANT REPOSITORY refs/tags/v1.2.3 \
   --trusted-local --workflow ci --input ci --input release.sh \
   --run-parent /private/runs --continuous \
   --stop-file /private/control/release.stop --attempt-timeout-secs 300

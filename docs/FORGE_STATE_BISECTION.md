@@ -5,7 +5,7 @@ out source, running tests, executing a predicate command, or changing repository
 state. It is not a replacement for source-code `git bisect`.
 
 ```sh
-fg --timeout-secs 120 bisect ./fgit-data \
+frankengit --timeout-secs 120 bisect ./fgit-data \
   11111111111111111111111111111111 \
   22222222222222222222222222222222 \
   --trusted-local --issue 17 --state closed

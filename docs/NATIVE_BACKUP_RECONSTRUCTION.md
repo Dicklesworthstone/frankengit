@@ -20,7 +20,7 @@ public key, namespace and minimum acceptable generation independently. Create
 the catalog beneath a stable, owner-private directory:
 
 ```sh
-fg backup catalog backup.fgit backup.chunks \
+frankengit backup catalog backup.fgit backup.chunks \
   --verification-root catalog-verify --verification-instance 990 \
   --trusted-local --expected-sha256 "$BACKUP_SHA256" \
   --approval backup.approval.json --trust-key /independent/backup-public.pem \
@@ -48,7 +48,7 @@ Supply each candidate copy explicitly. The output and verification scratch must
 be new, and the output parent must satisfy the same private filesystem profile:
 
 ```sh
-fg backup reconstruct backup.chunks recovered.fgit \
+frankengit backup reconstruct backup.chunks recovered.fgit \
   --replica /recovery/copy-a.fgit --replica /recovery/copy-b.fgit \
   --verification-root recovery-verify --verification-instance 991 \
   --trusted-local --expected-sha256 "$BACKUP_SHA256" \

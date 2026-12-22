@@ -54,7 +54,7 @@ A sponsored agent can use a canonical repository credential instead of the
 trusted-local operator profile:
 
 ```sh
-fg mcp /absolute/path/to/existing-node TENANT_HEX REPOSITORY_HEX \
+frankengit mcp /absolute/path/to/existing-node TENANT_HEX REPOSITORY_HEX \
   --agent-token-file /private/agent.token \
   --expected-incarnation INCARNATION_HEX \
   --allow-source --allow-agent-context
@@ -139,7 +139,7 @@ and launch with both profiles:
 
 ```sh
 mkdir -m 700 "$LEXICAL_PROGRESS_DIR" "$SYMBOL_PROGRESS_DIR"
-fg mcp "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
+frankengit mcp "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
   --agent-token-file "$AGENT_TOKEN_FILE" \
   --expected-incarnation "$INCARNATION_HEX" \
   --allow-source --allow-agent-context --object-format sha1 \

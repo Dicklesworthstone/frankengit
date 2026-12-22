@@ -6,9 +6,9 @@ history. `sync-import` applies every advertised direct ref in one atomic
 transaction using an explicit expected-old value for each destination.
 
 ```sh
-fg bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
+frankengit bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
   --trusted-local --ref refs/heads/main --prerequisite "$BASE_COMMIT"
-fg bundle sync-import "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
+frankengit bundle sync-import "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
   --trusted-local --principal "$PRINCIPAL" --key-stdin \
   --allow-ref-updates --expect "refs/heads/main=$DESTINATION_OLD_TIP"
 ```
@@ -45,7 +45,7 @@ Add `--streaming` to select the incremental writer without a payload-bearing
 pack plan or whole-bundle output buffer:
 
 ```sh
-fg bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
+frankengit bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
   --streaming --trusted-local --object-format sha256 \
   --ref refs/heads/main --prerequisite "$BASE_COMMIT" \
   --max-output-mib 256 --max-expanded-mib 256 \
@@ -123,7 +123,7 @@ Add `--file-backed` to receive an incremental bundle without buffering the whole
 input or its prerequisite blob bodies:
 
 ```sh
-fg bundle sync-import "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
+frankengit bundle sync-import "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
   --file-backed --trusted-local --object-format sha256 \
   --principal "$PRINCIPAL" --key-stdin --allow-ref-updates \
   --expect "refs/heads/main=$DESTINATION_OLD_TIP" \
@@ -235,7 +235,7 @@ refs. This profile supports the same native prerequisites and chunked original
 verification as file-backed sync-import, with the stricter mapped-fetch policy:
 
 ```sh
-fg bundle fetch "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
+frankengit bundle fetch "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
   --file-backed --incremental --trusted-local --object-format sha256 \
   --principal "$PRINCIPAL" --key-stdin \
   --map refs/heads/main refs/remotes/upstream/main "$DESTINATION_OLD_TIP" \

@@ -6,7 +6,7 @@ new repository authority or an automatically running webhook service.
 ## Find a committed delivery
 
 ```
-fg webhook outbox ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local --limit 20
+frankengit webhook outbox ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local --limit 20
 ```
 
 The command opens the existing repository using the supplied tenant/repository
@@ -24,7 +24,7 @@ refuses instead of mixing snapshots. SHA-256 repositories require
 ## Inspect exact native event bytes
 
 ```
-fg webhook inspect ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook inspect ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
   --expected-head SNAPSHOT_TOKEN
 ```
@@ -50,9 +50,9 @@ If publication reaches that limit, inspect the retained entries and the
 intended readers before reclaiming space.
 
 ```sh
-fg webhook outbox ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
-fg webhook list ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
-fg webhook compact ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook outbox ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
+frankengit webhook list ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local
+frankengit webhook compact ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --principal PRINCIPAL_ID --max-entries 1024
 ```
 
@@ -105,7 +105,7 @@ as notification or event-feed consumers.
 ## Read canonical route progress
 
 ```sh
-fg webhook progress ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook progress ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
   --object-format sha256 --expected-head SNAPSHOT_TOKEN
 ```
@@ -144,7 +144,7 @@ for replay apply here.
 ## Recover a retired delivery receipt
 
 ```
-fg webhook receipt ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook receipt ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
   --object-format sha256
 ```
@@ -173,7 +173,7 @@ use this receipt reader; legacy observation-only commands do not settle state.
 ## Send a selected delivery
 
 ```
-fg webhook deliver ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook deliver ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
   --at-least-once --expected-head SNAPSHOT_TOKEN
 ```
@@ -214,7 +214,7 @@ exit 3 or lost stdout as proof that the receiver did nothing.
 ## Canonical replay with a new sealed intent
 
 ```sh
-fg webhook dead-letter replay ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dead-letter replay ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --delivery-id ORIGINAL_DELIVERY_ID --destination CANONICAL_DESTINATION \
   --at-least-once --canonical-principal PRINCIPAL_ID --replay-key STABLE_NEW_REQUEST_KEY
 ```
@@ -269,7 +269,7 @@ this profile does not change the legacy commands below.
 ## Legacy replay of an actual dead letter
 
 ```
-fg webhook dead-letter replay ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+frankengit webhook dead-letter replay ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
   --id WEBHOOK_ID --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
   --at-least-once
 ```

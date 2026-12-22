@@ -185,7 +185,7 @@ Save the binary HTTP response, or reconstruct the binary frame from MCP
 chunks, and supply the original independent selection:
 
 ```sh
-fg verify-object \
+frankengit verify-object \
   --input object-proof.bin \
   --trusted-head 'alg:1:<trusted-head-digest>' \
   --oid 'sha256:<64-lowercase-hex>'
