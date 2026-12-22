@@ -40,6 +40,7 @@ import dataclasses
 import hashlib
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -157,7 +158,8 @@ class FgServer:
             row = f"{hashlib.sha256(token.encode()).hexdigest()} {PRINCIPAL} read,receive"
             credentials = self._private("credentials", f"frankengit-http-credentials-v1 {' '.join(head[1:4])}\n{row}\n")
             self.command = [fg, "serve-http", *scope, address, "--trusted-local", "--credentials-file", credentials, "--allow-receive", *common]
-            self.url = f"http://{address}/{REPOSITORY}.git"
+            # Git sends its first request without the token and signs in after the 401, as it does for users.
+            self.url = f"http://agent:{token}@{address}/{REPOSITORY}.git"
         elif transport == "git":
             self.command = [fg, "serve", *scope, address, "--receive-principal", PRINCIPAL, *common]
             self.url = f"git://{address}/{REPOSITORY}.git"
@@ -266,8 +268,7 @@ class Session:
         self.step_log: dict[str, Any] = {}
         self.pool = ThreadPoolExecutor(2)
         token = secrets.token_hex(32)
-        settings = {"http.extraHeader": f"Authorization: Bearer {token}", "gc.auto": "0", "maintenance.auto": "false",
-                    "advice.detachedHead": "false", "advice.objectNameWarning": "false", "core.quotepath": "false"}
+        settings = {"gc.auto": "0", "maintenance.auto": "false", "advice.detachedHead": "false", "advice.objectNameWarning": "false", "core.quotepath": "false"}
         self.env = {key: os.environ[key] for key in ("PATH", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") if key in os.environ}
         self.env |= {"HOME": str(work), "LC_ALL": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                      "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_CONFIG_COUNT": str(len(settings))}
@@ -1128,16 +1129,21 @@ def judge(kind: str, transport: str, intended: list[Intended]) -> str | None:
     return next((rule.name for rule in intended if rule.transport in ("any", transport) and re.fullmatch(rule.pattern, kind)), None)
 
 
-def shrink(steps: list[Step], still_fails: Callable[[list[list[Step]]], list[bool]]) -> list[Step]:
-    """Remove halves, then quarters, then single steps, as long as the same kind of difference remains."""
+def shrink(steps: list[Step], still_fails: Callable[[list[list[Step]]], list[bool]], deadline: float = math.inf) -> tuple[list[Step], bool]:
+    """Remove halves, then quarters, then single steps, as long as the same kind of difference remains.
+
+    Returns the steps and whether it finished before the deadline (on the clock of time.monotonic).
+    """
     size = max(1, len(steps) // 2)
     while True:
+        if time.monotonic() >= deadline:
+            return steps, False
         shorter = [part for part in (steps[:at] + steps[at + size:] for at in range(0, len(steps), size)) if part]
         hit = next((part for part, fails in zip(shorter, still_fails(shorter)) if fails), None)
         if hit is not None:
             steps, size = hit, min(size, max(1, len(hit) // 2))
         elif size == 1:
-            return steps
+            return steps, True
         else:
             size = max(1, size // 2)
 
@@ -1172,15 +1178,16 @@ class Campaign:
                 for record in result.records:
                     log.write(json.dumps(self.identity | record, sort_keys=True, ensure_ascii=False) + "\n")
 
-    def explain(self, kind: str, result: Result) -> str:
-        """Shrink the first session of a kind to one line."""
+    def explain(self, kind: str, result: Result, deadline: float) -> str:
+        """Shrink the first session of a kind to one line, or as far as the time allows."""
         number = next(at for at, found, _, _ in result.differences if found == kind)
 
         def still_fails(candidates: list[list[Step]]) -> list[bool]:
             runs = [self.submit(result.object_format, result.transport, steps) for steps in candidates]
             return [any(found == kind for _, found, _, _ in run.result().differences) for run in runs]
 
-        return replay_line(result.object_format, result.transport, shrink(result.steps[: number + 1], still_fails))
+        steps, finished = shrink(result.steps[: number + 1], still_fails, deadline)
+        return ("" if finished else "(not fully shrunk, out of time) ") + replay_line(result.object_format, result.transport, steps)
 
     def report(self, results: list[Result]) -> int:
         """Print every difference and every broken session. Returns the exit code."""
@@ -1194,10 +1201,11 @@ class Campaign:
             if not rule:
                 code = 1
         unexpected = [(kind, found) for (kind, rule), found in kinds.items() if not rule]
+        deadline = time.monotonic() + self.args.explain_seconds
         for kind, found in unexpected[: self.args.explain]:
             shortest = min(found, key=lambda result: next(at for at, name, _, _ in result.differences if name == kind))
             _, _, expected, actual = next(entry for entry in shortest.differences if entry[1] == kind)
-            print(f"  {kind}\n    stock {json.dumps(expected, ensure_ascii=False)[:500]}\n    fg    {json.dumps(actual, ensure_ascii=False)[:500]}\n    {self.explain(kind, shortest)}")
+            print(f"  {kind}\n    stock {json.dumps(expected, ensure_ascii=False)[:500]}\n    fg    {json.dumps(actual, ensure_ascii=False)[:500]}\n    {self.explain(kind, shortest, deadline)}")
         broken = [result for result in results if result.broken]
         for result in broken[:10]:
             print(f"HARNESS ERROR in seed {result.seed} ({result.object_format}, {result.transport}) after step {len(result.records)}: {result.broken}")
@@ -1360,7 +1368,7 @@ def history(args: argparse.Namespace, object_format: str) -> dict[str, Any]:
     base, tree = (session.git(session.source, "rev-parse", what).strip() for what in ("HEAD", "HEAD^{tree}"))
     log: list[tuple[str, str, str, str | None, float, float]] = []
     lock = threading.Lock()
-    state: dict[str, Any] = {"end": False, "problem": None, "kills": 0, "restart_s": []}
+    state: dict[str, Any] = {"end": False, "problem": None, "kills": 0, "restart_s": [], "rejected": []}
     url = session.url["fg"]
 
     def read(clone: Path) -> dict[str, str] | None:
@@ -1398,6 +1406,8 @@ def history(args: argparse.Namespace, object_format: str) -> dict[str, Any]:
             kind = "ok" if code == 0 and row else "stale" if row.startswith("!") and "stale info" in row else "rejected" if "remote rejected" in row else "unknown"
             with lock:
                 log.append((kind, name, known[name], new, began, ended))
+                if kind == "rejected":
+                    state["rejected"].append(masked(row)[-200:])
             if kind == "ok":
                 known[name] = new
             elif kind != "unknown" or chance.random() < 0.5:
@@ -1432,8 +1442,8 @@ def history(args: argparse.Namespace, object_format: str) -> dict[str, Any]:
     record: dict[str, Any] = {
         "object_format": object_format, "clients": args.clients, "branches": len(names), "kills": state["kills"],
         "restart_s": [min(state["restart_s"]), max(state["restart_s"])] if state["restart_s"] else None,
-        "operations": dict(collections.Counter(entry[0] for entry in log)), "final_read": final is not None,
-        "final_clone_exit": cloned, "fsck_exit": checked, "problem": state["problem"] or stopped, "histories": {},
+        "operations": dict(collections.Counter(entry[0] for entry in log)), "rejected": dict(collections.Counter(state["rejected"])),
+        "final_read": final is not None, "final_clone_exit": cloned, "fsck_exit": checked, "problem": state["problem"] or stopped, "histories": {},
     }
     good = not record["problem"] and final is not None and cloned == 0 and checked == 0 and state["kills"] >= args.kills
     for name in names:
@@ -1479,6 +1489,7 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--first-seed", type=int, default=1)
     parser.add_argument("--explain", type=int, default=10, help="shrink at most this many kinds of difference")
+    parser.add_argument("--explain-seconds", type=float, default=180, help="stop shrinking after this time and print what is left")
     commands = parser.add_subparsers(dest="command", required=True)
     campaign = commands.add_parser("campaign")
     campaign.add_argument("--per-format", type=int, default=300)

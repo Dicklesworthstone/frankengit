@@ -77,6 +77,17 @@ ceiling pressure, the server returns `HTTP 429 Too Many Requests` with a
 `Retry-After` header and a plain-text body stating that the server is busy,
 that the push changed nothing, and when to retry.
 
+`--auth-failure-limit` (default `32`) and `--auth-failure-window-secs` (default
+`60`) bound refused credentials per client address. Only a request that presents
+a credential and has it refused counts. A request without one is answered `401`
+and never counted, because Git sends its first request that way and signs in
+after the `401` (`frankengit-normal-sign-in-hits-limit-77i0x`). Above the limit
+every request with credentials from that address gets `429` with `Retry-After`
+until the window has passed. That includes a correct token: one badly configured
+client can lock out others that share its address, for example behind one office
+router. Raise the limit there. Behind a trusted proxy the limit does not apply,
+since all clients share the proxy's address; limit sign-ins at the proxy.
+
 ## One lifetime, not repeating bounded windows
 
 The two modes enter the same accept loop. Continuous mode does not simulate an

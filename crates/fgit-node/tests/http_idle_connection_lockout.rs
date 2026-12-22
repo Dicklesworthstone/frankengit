@@ -12,6 +12,7 @@
 //!    close cleanly, and increment `frankengit_http_head_timeouts_total` +
 //!    `frankengit_http_pre_request_refusals_total` in `/metrics`.
 //! 5. Per-peer failed authentication rate limiting returns `429 Too Many Requests`
+//!    for refused credentials, and requests without credentials never count
 //!    after the configured failure ceiling and increments
 //!    `frankengit_http_auth_rate_limited_total`.
 
@@ -33,7 +34,7 @@ use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
 const TENANT: TenantId = TenantId::from_bytes([0x61; 16]);
 const REPO: RepositoryId = RepositoryId::from_bytes([0x62; 16]);
 const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0x63; 16]);
-const TOKEN: &str = "sd5kt-valid-secret-token-0123456789abcdef";
+const TOKEN: &str = "5d5a7f0e5d5a7f0e5d5a7f0e5d5a7f0e5d5a7f0e5d5a7f0e5d5a7f0e5d5a7f0e";
 
 struct TempDir(PathBuf);
 
@@ -267,6 +268,59 @@ fn fragmented_honest_head_and_slow_body_beyond_head_timeout_both_succeed_without
     stop.store(true, Ordering::Release);
     let receipt = handle.join().unwrap();
     assert_eq!(receipt.completed_sessions(), 2);
+}
+
+/// Git sends its first request without credentials and repeats it with them
+/// after the 401, so every normal command brings one such request
+/// (frankengit-normal-sign-in-hits-limit-77i0x).
+#[test]
+fn requests_without_credentials_never_use_up_the_failed_sign_in_limit() {
+    let tmp = TempDir::new("normal-sign-in");
+    let policy = HttpIngressPolicy::new()
+        .with_auth_failure_limit(3, Duration::from_secs(60))
+        .unwrap();
+    let (addr, metrics_addr, stop, handle) =
+        start_server(tmp.path(), policy, Duration::from_secs(10));
+    let status = |authorization: &str| {
+        let reply = send_http(
+            addr,
+            format!(
+                "GET /{REPO}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\n{authorization}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        reply.lines().next().unwrap_or_default().to_owned()
+    };
+    let correct = format!("Authorization: Bearer {TOKEN}\r\n");
+    let wrong = format!("Authorization: Bearer {}\r\n", "0".repeat(64));
+
+    for command in 1..=10 {
+        assert_eq!(status(""), "HTTP/1.1 401 Unauthorized", "command {command}");
+        assert_eq!(status(&correct), "HTTP/1.1 200 OK", "command {command}");
+    }
+    // The limit is still there, and all of it is left for refused credentials.
+    for attempt in 1..=3 {
+        assert_eq!(
+            status(&wrong),
+            "HTTP/1.1 401 Unauthorized",
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(status(&wrong), "HTTP/1.1 429 Too Many Requests");
+    // A client that has not signed in yet still learns how to.
+    assert_eq!(status(""), "HTTP/1.1 401 Unauthorized");
+
+    let metrics = send_http(
+        metrics_addr,
+        format!("GET /metrics HTTP/1.1\r\nHost: {metrics_addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(
+        metrics.contains("frankengit_http_auth_rate_limited_total 1\n"),
+        "only the refused credential is limited: {metrics}"
+    );
+    stop.store(true, Ordering::Release);
+    let _ = handle.join().unwrap();
 }
 
 #[test]

@@ -22,12 +22,16 @@ class Shrinking(unittest.TestCase):
             tried.extend(candidates)
             return [needed <= set(candidate) for candidate in candidates]
 
-        self.assertEqual(sessions.shrink(steps, still_fails), sorted(needed))
+        self.assertEqual(sessions.shrink(steps, still_fails), (sorted(needed), True))
         self.assertLess(len(tried), 150)
 
     def test_leaves_a_session_that_only_fails_whole(self) -> None:
         steps = [("commit", number, 0, 0) for number in range(5)]
-        self.assertEqual(sessions.shrink(steps, lambda candidates: [False] * len(candidates)), steps)
+        self.assertEqual(sessions.shrink(steps, lambda candidates: [False] * len(candidates)), (steps, True))
+
+    def test_stops_at_the_deadline_and_says_so(self) -> None:
+        steps = [("commit", number, 0, 0) for number in range(5)]
+        self.assertEqual(sessions.shrink(steps, lambda candidates: self.fail("nothing may run after the deadline"), 0.0), (steps, False))
 
 
 class Generator(unittest.TestCase):
