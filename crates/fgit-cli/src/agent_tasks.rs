@@ -8,6 +8,9 @@ mod native;
 mod options;
 pub mod process;
 
+#[cfg(target_os = "linux")]
+pub(crate) use native::default_execute_ecc_request_binding;
+
 use fgit_agent::beads::{
     BEADS_PROFILE, BeadsReadSource, BeadsRefusal, BeadsTaskRecord, BeadsTransport,
 };

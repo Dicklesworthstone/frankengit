@@ -104,6 +104,7 @@ pub(super) enum Action {
         candidate_manifest: Option<PathBuf>,
         producer_pubkey: Option<[u8; 32]>,
         sponsor_pubkey: Option<[u8; 32]>,
+        asymmetric_capability: Option<AsymmetricCapabilitySubmissionOptions>,
     },
     RecoverEcc {
         journal_dir: PathBuf,
@@ -181,6 +182,17 @@ pub(super) struct PublicationRequest {
     pub spec: PathBuf,
     pub expected_spec: [u8; 32],
     pub approval: [u8; 32],
+}
+
+/// Biscuit-style asymmetric Ed25519 capability submission options for
+/// zero-shared-secret `execute-ecc` admission (`frankengit-8259`).
+pub(super) struct AsymmetricCapabilitySubmissionOptions {
+    pub submission: PathBuf,
+    pub issuer_pubkey: [u8; 32],
+    pub revocation_proof: Option<PathBuf>,
+    pub request_binding: Option<[u8; 32]>,
+    pub current_epoch: Option<u64>,
+    pub ecc_commitment: Option<[u8; 32]>,
 }
 
 pub(super) fn parse(args: &[String]) -> Result<Options, String> {
@@ -476,12 +488,15 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 .transpose()?,
             producer_pubkey: flags
                 .get("--producer-pubkey")
-                .map(|h| commitment(h))
+                .copied()
+                .map(commitment)
                 .transpose()?,
             sponsor_pubkey: flags
                 .get("--sponsor-pubkey")
-                .map(|h| commitment(h))
+                .copied()
+                .map(commitment)
                 .transpose()?,
+            asymmetric_capability: asymmetric_capability(&flags)?,
         },
         "recover-ecc" => Action::RecoverEcc {
             journal_dir: absolute(required("--journal-dir")?, "execution journal directory")?,
@@ -670,6 +685,12 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--candidate-manifest",
             "--producer-pubkey",
             "--sponsor-pubkey",
+            "--capability-submission",
+            "--issuer-pubkey",
+            "--capability-revocation-proof",
+            "--capability-request-binding",
+            "--capability-current-epoch",
+            "--capability-ecc-commitment",
         ]),
         "recover-ecc" => Ok(&["--journal-dir"]),
         "abort-reservation" => Ok(&["--journal-dir", "--observed-at"]),
@@ -681,6 +702,50 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
         ]),
         _ => Err(super::USAGE.into()),
     }
+}
+
+fn asymmetric_capability(
+    flags: &BTreeMap<&str, &str>,
+) -> Result<Option<AsymmetricCapabilitySubmissionOptions>, String> {
+    let auxiliary = [
+        "--issuer-pubkey",
+        "--capability-revocation-proof",
+        "--capability-request-binding",
+        "--capability-current-epoch",
+        "--capability-ecc-commitment",
+    ];
+    let Some(submission_raw) = flags.get("--capability-submission").copied() else {
+        if let Some(flag) = auxiliary.into_iter().find(|f| flags.contains_key(f)) {
+            return Err(format!("{flag} requires --capability-submission"));
+        }
+        return Ok(None);
+    };
+    let issuer_raw = flags
+        .get("--issuer-pubkey")
+        .copied()
+        .ok_or("--issuer-pubkey is required with --capability-submission")?;
+    Ok(Some(AsymmetricCapabilitySubmissionOptions {
+        submission: absolute(submission_raw, "capability submission")?,
+        issuer_pubkey: commitment(issuer_raw)?,
+        revocation_proof: flags
+            .get("--capability-revocation-proof")
+            .map(|p| absolute(p, "capability revocation proof"))
+            .transpose()?,
+        request_binding: flags
+            .get("--capability-request-binding")
+            .copied()
+            .map(commitment)
+            .transpose()?,
+        current_epoch: flags
+            .get("--capability-current-epoch")
+            .map(|raw| integer_value(raw, "--capability-current-epoch", 1, u64::MAX))
+            .transpose()?,
+        ecc_commitment: flags
+            .get("--capability-ecc-commitment")
+            .copied()
+            .map(commitment)
+            .transpose()?,
+    }))
 }
 
 fn situation_journal(flags: &BTreeMap<&str, &str>) -> Result<Option<EffectObservation>, String> {

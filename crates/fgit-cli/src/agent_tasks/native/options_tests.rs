@@ -1065,3 +1065,100 @@ fn source_context_is_explicit_at_preparation_and_read_only_at_recovery() {
         assert!(parse(&changed).is_err(), "{flag}");
     }
 }
+
+#[test]
+fn execute_ecc_asymmetric_capability_options_parse_and_refuse_incomplete_pairs() {
+    let mut args = base("execute-ecc");
+    add(
+        &mut args,
+        &[
+            "--execution-spec",
+            "/private/spec.json",
+            "--patch-file",
+            "/private/change.patch",
+            "--journal-dir",
+            "/private/journal",
+            "--verifier-attestation",
+            "/private/verifier.json",
+            "--capability-submission",
+            "/private/cap.sub",
+            "--issuer-pubkey",
+            &"aa".repeat(32),
+            "--capability-revocation-proof",
+            "/private/rev.proof",
+            "--capability-request-binding",
+            &"bb".repeat(32),
+            "--capability-current-epoch",
+            "42",
+            "--capability-ecc-commitment",
+            &"cc".repeat(32),
+        ],
+    );
+    let Action::ExecuteEcc {
+        asymmetric_capability: Some(cap),
+        ..
+    } = parse(&args).unwrap().action
+    else {
+        panic!("expected ExecuteEcc with asymmetric capability options");
+    };
+    assert_eq!(cap.submission, PathBuf::from("/private/cap.sub"));
+    assert_eq!(cap.issuer_pubkey, [0xaa; 32]);
+    assert_eq!(
+        cap.revocation_proof,
+        Some(PathBuf::from("/private/rev.proof"))
+    );
+    assert_eq!(cap.request_binding, Some([0xbb; 32]));
+    assert_eq!(cap.current_epoch, Some(42));
+    assert_eq!(cap.ecc_commitment, Some([0xcc; 32]));
+
+    // Minimal asymmetric pair without optional proof/binding/epoch/ecc succeeds.
+    let mut minimal = base("execute-ecc");
+    add(
+        &mut minimal,
+        &[
+            "--execution-spec",
+            "/private/spec.json",
+            "--patch-file",
+            "/private/change.patch",
+            "--journal-dir",
+            "/private/journal",
+            "--capability-submission",
+            "/private/cap.sub",
+            "--issuer-pubkey",
+            &"aa".repeat(32),
+        ],
+    );
+    assert!(matches!(
+        parse(&minimal).unwrap().action,
+        Action::ExecuteEcc {
+            asymmetric_capability: Some(_),
+            ..
+        }
+    ));
+
+    // Refusal twins: --capability-submission without --issuer-pubkey, or auxiliary
+    // flags without --capability-submission, or invalid paths/zero keys.
+    assert!(parse(&without(&minimal, "--issuer-pubkey")).is_err());
+    assert!(parse(&without(&minimal, "--capability-submission")).is_err());
+    assert!(
+        parse(&replace(
+            &minimal,
+            "--capability-submission",
+            "relative.sub"
+        ))
+        .is_err()
+    );
+    assert!(parse(&replace(&minimal, "--issuer-pubkey", &"00".repeat(32))).is_err());
+    assert!(parse(&replace(&args, "--capability-current-epoch", "0")).is_err());
+    for aux in [
+        ("--capability-revocation-proof", "/private/rev.proof"),
+        ("--capability-request-binding", &"bb".repeat(32)),
+        ("--capability-current-epoch", "42"),
+        ("--capability-ecc-commitment", &"cc".repeat(32)),
+    ] {
+        let mut dangling = without(&minimal, "--capability-submission");
+        dangling = without(&dangling, "--issuer-pubkey");
+        add(&mut dangling, &[aux.0, aux.1]);
+        assert!(parse(&dangling).is_err(), "{}", aux.0);
+    }
+}

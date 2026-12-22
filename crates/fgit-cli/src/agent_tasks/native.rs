@@ -9,6 +9,9 @@ mod recovery;
 mod situation;
 mod transfer;
 
+#[cfg(target_os = "linux")]
+pub(crate) use execution::default_execute_ecc_request_binding;
+
 use super::Clock;
 use fgit_agent::native_tasks::{
     MAX_DEFINITION_BYTES, MAX_REQUEST_BYTES, NativeTaskClaimRequest, NativeTaskDefinition,
@@ -79,6 +82,9 @@ Operations:
     --expected-publication-spec HEX --publication-approval-root HEX
   execute-ecc --execution-spec <absolute-private-json-file>
     --patch-file <absolute-patch-file> --journal-dir <absolute-private-directory>
+    [--capability-submission <absolute-file> --issuer-pubkey HEX
+     [--capability-revocation-proof <absolute-file>] [--capability-request-binding HEX]
+     [--capability-current-epoch N] [--capability-ecc-commitment HEX]]
     (--stage-candidate-only --candidate-manifest-out <absolute-file>
      | --verifier-attestation <absolute-file> [--verifier-attestation <absolute-file>...]
        [--candidate-manifest <absolute-file>] [--producer-pubkey HEX] [--sponsor-pubkey HEX])
@@ -712,6 +718,7 @@ fn perform(
             candidate_manifest,
             producer_pubkey,
             sponsor_pubkey,
+            asymmetric_capability,
         } => {
             execution::execute(
                 node,
@@ -728,6 +735,7 @@ fn perform(
                     candidate_manifest: candidate_manifest.as_deref(),
                     producer_pubkey: *producer_pubkey,
                     sponsor_pubkey: *sponsor_pubkey,
+                    asymmetric_capability: asymmetric_capability.as_ref(),
                 },
                 report,
             )?;

@@ -1,8 +1,12 @@
 //! Public CLI consumer for end-to-end trusted-local agent execution, verifiable
 //! ECC assembly, ordinary canonical CAS publication, and passive recovery
-//! (`frankengit-audit-agent-execution-p7sa`).
+//! (`frankengit-audit-agent-execution-p7sa`, `frankengit-8259`).
 //!
-//! Consumes [`OneNode::execute_agent_run_trusted_local_in`] and
+//! Consumes [`OneNode::execute_agent_run_with_attenuated_capability_in`] (when
+//! `--capability-submission` is supplied for zero-shared-secret Biscuit-style
+//! asymmetric Ed25519 capability verification),
+//! [`OneNode::verify_attenuated_capability_submission_in`],
+//! [`OneNode::execute_agent_run_trusted_local_in`], and
 //! [`OneNode::recover_agent_execution_in`] directly — zero duplicated logic,
 //! zero demo-only shortcuts.
 
@@ -13,18 +17,25 @@ use std::time::Duration;
 use fgit_agent::LogicalTime;
 #[cfg(target_os = "linux")]
 use fgit_agent::{
-    Capability, CapabilityId, ClassSet, EccPolicy, EvidenceClass, IndependenceDimension,
-    MAX_VERIFIER_ATTESTATION_BYTES, OperationClass, PartyFacts, PlanApproval, RunId,
-    VerifiedCapabilityChain, VerifierAttestationEnvelope,
+    Capability, CapabilityGrantPolicyMode, CapabilityId, ClassSet, EccPolicy, EvidenceClass,
+    IndependenceDimension, MAX_VERIFIER_ATTESTATION_BYTES, OperationClass, PartyFacts,
+    PlanApproval, RunId, VerifiedCapabilityChain, VerifierAttestationEnvelope,
+    revocation_id_to_capability_id,
 };
 #[cfg(target_os = "linux")]
 use fgit_authority::{IdempotencyKey, outcome_index_root};
 #[cfg(target_os = "linux")]
-use fgit_crypto::{Sha1, Sha256, sha256_digest};
+use fgit_crypto::{
+    DelegationChainRevocationProof, MAX_ENCODED_CAPABILITY_CHAIN_BYTES,
+    MAX_ENCODED_REVOCATION_PROOF_BYTES, SealedCapabilitySubmission, Sha1, Sha256,
+    VerifiedAttenuatedCapability, sha256_digest,
+};
 #[cfg(target_os = "linux")]
 use fgit_forge::patch::PatchLimits;
 #[cfg(target_os = "linux")]
 use fgit_forge::preparation::MergeMetadata;
+#[cfg(target_os = "linux")]
+use fgit_node::NodeCapabilityAdmissionExpectation;
 #[cfg(target_os = "linux")]
 use fgit_node::agent_execution::{
     AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, ContainmentEvidence,
@@ -44,7 +55,7 @@ use fgit_types::{Digest, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOi
 
 #[cfg(target_os = "linux")]
 use super::files;
-use super::options::Options;
+use super::options::{AsymmetricCapabilitySubmissionOptions, Options};
 use super::{Clock, Report};
 use crate::agent_tasks::hex;
 
@@ -71,6 +82,43 @@ pub(super) struct ExecuteEccArgs<'a> {
     pub candidate_manifest: Option<&'a Path>,
     pub producer_pubkey: Option<[u8; 32]>,
     pub sponsor_pubkey: Option<[u8; 32]>,
+    pub asymmetric_capability: Option<&'a AsymmetricCapabilitySubmissionOptions>,
+}
+
+/// Deterministic request binding digest used when `--capability-request-binding`
+/// is omitted in `execute-ecc --capability-submission` mode.
+#[cfg(target_os = "linux")]
+pub fn default_execute_ecc_request_binding(
+    tenant: fgit_types::TenantId,
+    repository: fgit_types::RepositoryId,
+    format: GitHashAlgorithm,
+    target_ref: &RefName,
+    expected_commit: &GitOid,
+    run_id: RunId,
+    idempotency_key: &[u8],
+) -> [u8; 32] {
+    let mut preimage = b"frankengit/execute-ecc-capability-binding/v1\0".to_vec();
+    preimage.extend_from_slice(tenant.as_bytes());
+    preimage.extend_from_slice(repository.as_bytes());
+    preimage.push(match format {
+        GitHashAlgorithm::Sha1 => 1,
+        GitHashAlgorithm::Sha256 => 2,
+    });
+    preimage.extend_from_slice(
+        &u64::try_from(target_ref.as_bytes().len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    preimage.extend_from_slice(target_ref.as_bytes());
+    preimage.extend_from_slice(expected_commit.as_bytes());
+    preimage.extend_from_slice(&run_id.value().to_be_bytes());
+    preimage.extend_from_slice(
+        &u64::try_from(idempotency_key.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    preimage.extend_from_slice(idempotency_key);
+    sha256_digest(&preimage)
 }
 
 #[cfg(target_os = "linux")]
@@ -121,9 +169,9 @@ pub(super) fn execute(
         message: req_str(spec, "message")?.as_bytes().to_vec(),
     };
 
-    let idempotency_key =
-        IdempotencyKey::new(req_str(spec, "idempotency_key")?.as_bytes().to_vec())
-            .map_err(|err| err.to_string())?;
+    let idempotency_key_str = req_str(spec, "idempotency_key")?;
+    let idempotency_key = IdempotencyKey::new(idempotency_key_str.as_bytes().to_vec())
+        .map_err(|err| err.to_string())?;
     let run_id_num = req_u64(spec, "run_id")?;
     let run_id = RunId::new(u128::from(run_id_num));
     let approval_hex = req_str(spec, "approval_root")?;
@@ -140,17 +188,14 @@ pub(super) fn execute(
 
     let budget_bytes = opt_u64(spec, "budget_bytes")?.unwrap_or(1 << 28);
     let budget_cpu = opt_u64(spec, "budget_cpu_micros")?.unwrap_or(60_000_000);
-    let budget = ResourceVector::from_grades(&[
+    let requested_budget = ResourceVector::from_grades(&[
         (Grade::Bytes, budget_bytes),
         (Grade::Objects, 65_536),
         (Grade::CpuMicros, budget_cpu),
         (Grade::MemoryBytes, budget_bytes),
     ]);
     let lease_secs = opt_u64(spec, "lease_secs")?.unwrap_or(3_600);
-    let logical_now = LogicalTime::new(10);
-    let run_expiry = LogicalTime::new(10_u64.saturating_add(lease_secs.max(10)));
-
-    let issuer_key = parse_hex_vec(req_str(spec, "issuer_key_hex")?, "issuer_key_hex")?;
+    let default_logical_now = LogicalTime::new(10);
     let allowed_ops = ClassSet::from_classes(&[
         OperationClass::ReadCanonicalObject,
         OperationClass::ReadDerivedGeneration,
@@ -159,20 +204,6 @@ pub(super) fn execute(
         OperationClass::PreparePublication,
         OperationClass::PublishRefTransaction,
     ]);
-    let cap_id_val = opt_u64(spec, "capability_id")?
-        .map(u128::from)
-        .unwrap_or_else(|| u128::from(run_id_num).saturating_add(1));
-    let cap = Capability::issue(
-        CapabilityId::new(cap_id_val),
-        allowed_ops,
-        budget,
-        logical_now,
-        run_expiry,
-    )
-    .map_err(|err| err.to_string())?;
-    let sealed = cap.seal(&issuer_key, None).map_err(|err| err.to_string())?;
-    let chain =
-        VerifiedCapabilityChain::verify(&[sealed], &issuer_key).map_err(|err| err.to_string())?;
 
     let producer_pubkey = match args.producer_pubkey {
         Some(k) => Some(k),
@@ -185,6 +216,151 @@ pub(super) fn execute(
         None => opt_str(spec, "sponsor_pubkey_hex")?
             .map(|h| parse_hex_32(h, "sponsor_pubkey_hex"))
             .transpose()?,
+    };
+
+    let manifest_receipt = if args.stage_candidate_only {
+        None
+    } else {
+        args.candidate_manifest
+            .map(load_check_evidence_from_manifest)
+            .transpose()?
+    };
+
+    let mut asymmetric_submission: Option<SealedCapabilitySubmission> = None;
+    let mut asymmetric_revocation_proof: Option<DelegationChainRevocationProof> = None;
+    let mut asymmetric_verified: Option<VerifiedAttenuatedCapability> = None;
+    let mut asymmetric_binding_digest = [0_u8; 32];
+    let mut asymmetric_ecc_commitment: Option<[u8; 32]> = None;
+
+    let (budget, logical_now, run_expiry, chain) = if let Some(cap_opts) =
+        args.asymmetric_capability
+    {
+        if opt_str(spec, "issuer_key_hex")?.is_some() {
+            return Err(
+                "execution spec must not include symmetric 'issuer_key_hex' when --capability-submission is supplied (asymmetric mode forbids symmetric key downgrade)"
+                    .into(),
+            );
+        }
+        let sub_bytes = files::read(
+            &cap_opts.submission,
+            MAX_ENCODED_CAPABILITY_CHAIN_BYTES,
+            false,
+        )?;
+        let submission = SealedCapabilitySubmission::decode(&sub_bytes)
+            .map_err(|err| format!("invalid capability submission: {err}"))?;
+        let supplied_proof = match cap_opts.revocation_proof.as_deref() {
+            Some(proof_path) => {
+                let proof_bytes =
+                    files::read(proof_path, MAX_ENCODED_REVOCATION_PROOF_BYTES, false)?;
+                Some(
+                    DelegationChainRevocationProof::decode(&proof_bytes)
+                        .map_err(|err| format!("invalid capability revocation proof: {err}"))?,
+                )
+            }
+            None => None,
+        };
+        let target_ref_name = match &target {
+            AgentTargetBranch::CreateNewBranch {
+                destination_reference,
+                ..
+            } => destination_reference,
+            AgentTargetBranch::UpdateExisting { reference, .. } => reference,
+        };
+        let request_binding_digest = cap_opts.request_binding.unwrap_or_else(|| {
+            default_execute_ecc_request_binding(
+                options.tenant,
+                options.repository,
+                options.format,
+                target_ref_name,
+                &expected_commit,
+                run_id,
+                idempotency_key_str.as_bytes(),
+            )
+        });
+        let cap_logical_now = cap_opts
+            .current_epoch
+            .map_or(default_logical_now, LogicalTime::new);
+        let cap_ecc_commitment = cap_opts
+            .ecc_commitment
+            .or_else(|| manifest_receipt.as_ref().map(|r| r.subject_id));
+        let expectation = NodeCapabilityAdmissionExpectation {
+            trusted_issuer_pubkey: cap_opts.issuer_pubkey,
+            producer_pubkey,
+            target_ref: Some(target_ref_name),
+            requested_quota: requested_budget,
+            requested_operations: allowed_ops,
+            logical_now: cap_logical_now,
+            request_binding_digest,
+            ecc_commitment: cap_ecc_commitment,
+            supplied_revocation_proof: supplied_proof.as_ref(),
+        };
+        let verified = node
+            .runtime()
+            .block_on(node.verify_attenuated_capability_submission_in(
+                request,
+                Some(&submission),
+                CapabilityGrantPolicyMode::RequireAsymmetricChain,
+                &expectation,
+            ))
+            .map_err(|err| err.to_string())?
+            .ok_or("asymmetric capability verification returned no verified grant")?;
+
+        let exec_budget_bytes = budget_bytes.min(verified.effective_scope.max_bytes);
+        let exec_budget = ResourceVector::from_grades(&[
+            (Grade::Bytes, exec_budget_bytes),
+            (Grade::Objects, 65_536),
+            (Grade::CpuMicros, budget_cpu),
+            (Grade::MemoryBytes, exec_budget_bytes),
+        ]);
+        let exec_expiry = LogicalTime::new(
+            cap_logical_now
+                .value()
+                .saturating_add(lease_secs.max(10))
+                .min(verified.effective_scope.expires_at_epoch),
+        );
+        let exec_cap_id = revocation_id_to_capability_id(verified.root_token_id);
+        let mut ephemeral_seal_preimage =
+            b"frankengit/execute-ecc-verified-asymmetric/v1\0".to_vec();
+        ephemeral_seal_preimage.extend_from_slice(&verified.final_chain_transcript_digest);
+        let ephemeral_seal_key = sha256_digest(&ephemeral_seal_preimage);
+        let cap = Capability::issue(
+            exec_cap_id,
+            allowed_ops,
+            exec_budget,
+            cap_logical_now,
+            exec_expiry,
+        )
+        .map_err(|err| err.to_string())?;
+        let sealed = cap
+            .seal(&ephemeral_seal_key, None)
+            .map_err(|err| err.to_string())?;
+        let chain = VerifiedCapabilityChain::verify(&[sealed], &ephemeral_seal_key)
+            .map_err(|err| err.to_string())?;
+
+        asymmetric_submission = Some(submission);
+        asymmetric_revocation_proof = supplied_proof;
+        asymmetric_verified = Some(verified);
+        asymmetric_binding_digest = request_binding_digest;
+        asymmetric_ecc_commitment = cap_ecc_commitment;
+        (exec_budget, cap_logical_now, exec_expiry, chain)
+    } else {
+        let run_expiry = LogicalTime::new(10_u64.saturating_add(lease_secs.max(10)));
+        let issuer_key = parse_hex_vec(req_str(spec, "issuer_key_hex")?, "issuer_key_hex")?;
+        let cap_id_val = opt_u64(spec, "capability_id")?
+            .map(u128::from)
+            .unwrap_or_else(|| u128::from(run_id_num).saturating_add(1));
+        let cap = Capability::issue(
+            CapabilityId::new(cap_id_val),
+            allowed_ops,
+            requested_budget,
+            default_logical_now,
+            run_expiry,
+        )
+        .map_err(|err| err.to_string())?;
+        let sealed = cap.seal(&issuer_key, None).map_err(|err| err.to_string())?;
+        let chain = VerifiedCapabilityChain::verify(&[sealed], &issuer_key)
+            .map_err(|err| err.to_string())?;
+        (requested_budget, default_logical_now, run_expiry, chain)
     };
     let prod_seed = match opt_u64(spec, "producer_facts_seed")? {
         Some(seed) => u128::from(seed),
@@ -299,6 +475,9 @@ pub(super) fn execute(
             "candidate_manifest_path",
             text(manifest_out.to_string_lossy()),
         );
+        if let Some(verified) = &asymmetric_verified {
+            populate_asymmetric_capability_report(report, verified);
+        }
         report.finish("ecc_candidate_staged", 0);
         return Ok(());
     }
@@ -317,9 +496,8 @@ pub(super) fn execute(
         signed_verifiers.push(env);
     }
 
-    let check_strategy = match args.candidate_manifest {
-        Some(mpath) => {
-            let receipt = load_check_evidence_from_manifest(mpath)?;
+    let check_strategy = match manifest_receipt {
+        Some(receipt) => {
             let expected_sha = receipt.report_sha256;
             AgentCheckStrategy::VerifiedExternalReceipt {
                 receipt,
@@ -331,6 +509,14 @@ pub(super) fn execute(
             read_prefixes,
             limits: wf_limits,
         },
+    };
+
+    let target_ref_for_cap = match &target {
+        AgentTargetBranch::CreateNewBranch {
+            destination_reference,
+            ..
+        } => destination_reference.clone(),
+        AgentTargetBranch::UpdateExisting { reference, .. } => reference.clone(),
     };
 
     let exec_req = AgentExecutionRequest {
@@ -366,18 +552,65 @@ pub(super) fn execute(
         explicit_plan_override: None,
     };
 
-    let receipt = match options.format {
-        GitHashAlgorithm::Sha1 => node
-            .runtime()
-            .block_on(node.execute_agent_run_trusted_local_in::<Sha1>(request, &exec_req))
-            .map_err(|err| err.to_string())?,
-        GitHashAlgorithm::Sha256 => node
-            .runtime()
-            .block_on(node.execute_agent_run_trusted_local_in::<Sha256>(request, &exec_req))
-            .map_err(|err| err.to_string())?,
+    let (receipt, final_verified) = if let (Some(cap_opts), Some(submission)) =
+        (args.asymmetric_capability, asymmetric_submission.as_ref())
+    {
+        let expectation = NodeCapabilityAdmissionExpectation {
+            trusted_issuer_pubkey: cap_opts.issuer_pubkey,
+            producer_pubkey,
+            target_ref: Some(&target_ref_for_cap),
+            requested_quota: requested_budget,
+            requested_operations: allowed_ops,
+            logical_now,
+            request_binding_digest: asymmetric_binding_digest,
+            ecc_commitment: asymmetric_ecc_commitment,
+            supplied_revocation_proof: asymmetric_revocation_proof.as_ref(),
+        };
+        let (receipt, verified_opt) = match options.format {
+            GitHashAlgorithm::Sha1 => node
+                .runtime()
+                .block_on(
+                    node.execute_agent_run_with_attenuated_capability_in::<Sha1>(
+                        request,
+                        &exec_req,
+                        Some(submission),
+                        CapabilityGrantPolicyMode::RequireAsymmetricChain,
+                        &expectation,
+                    ),
+                )
+                .map_err(|err| err.to_string())?,
+            GitHashAlgorithm::Sha256 => node
+                .runtime()
+                .block_on(
+                    node.execute_agent_run_with_attenuated_capability_in::<Sha256>(
+                        request,
+                        &exec_req,
+                        Some(submission),
+                        CapabilityGrantPolicyMode::RequireAsymmetricChain,
+                        &expectation,
+                    ),
+                )
+                .map_err(|err| err.to_string())?,
+        };
+        (receipt, verified_opt.or(asymmetric_verified))
+    } else {
+        let receipt = match options.format {
+            GitHashAlgorithm::Sha1 => node
+                .runtime()
+                .block_on(node.execute_agent_run_trusted_local_in::<Sha1>(request, &exec_req))
+                .map_err(|err| err.to_string())?,
+            GitHashAlgorithm::Sha256 => node
+                .runtime()
+                .block_on(node.execute_agent_run_trusted_local_in::<Sha256>(request, &exec_req))
+                .map_err(|err| err.to_string())?,
+        };
+        (receipt, None)
     };
 
     populate_execution_report(report, journal_dir, &receipt.log, false);
+    if let Some(verified) = &final_verified {
+        populate_asymmetric_capability_report(report, verified);
+    }
     report.finish("ecc_executed_and_published", 0);
     Ok(())
 }
@@ -464,6 +697,38 @@ pub(super) fn recover(
     );
     report.finish("ecc_execution_recovered", 0);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn populate_asymmetric_capability_report(
+    report: &mut Report,
+    verified: &VerifiedAttenuatedCapability,
+) {
+    report.put("capability_auth_mode", text("asymmetric_ed25519_chain"));
+    report.put(
+        "capability_root_token_id",
+        text(hex(&verified.root_token_id)),
+    );
+    report.put(
+        "capability_chain_hop_count",
+        number(u64::try_from(verified.hop_count).unwrap_or(u64::MAX)),
+    );
+    report.put(
+        "capability_transcript_digest",
+        text(hex(&verified.final_chain_transcript_digest)),
+    );
+    report.put(
+        "capability_effective_max_bytes",
+        number(verified.effective_scope.max_bytes),
+    );
+    report.put(
+        "capability_revocation_epoch",
+        number(verified.verified_revocation_epoch),
+    );
+    report.put(
+        "capability_verified_verifier_count",
+        number(u64::try_from(verified.verified_verifier_key_ids.len()).unwrap_or(u64::MAX)),
+    );
 }
 
 fn populate_execution_report(
