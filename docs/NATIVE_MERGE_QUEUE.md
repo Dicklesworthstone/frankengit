@@ -61,7 +61,7 @@ entirely dropped series stop before CI publication. It inspects every rewritten
 commit before CI intake and retains the original native bundle, commit parents
 and metadata digests through recovery. See the
 [queue watcher configuration](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) for explicit
-CI/check/landing/refresh principals and the supported path/exact-rename profiles.
+CI/check/landing/refresh principals and the watcher's merge profile options.
 Standalone MCP callers retain the exact queue-head guards separately.
 
 Writes also require the repository's exact incarnation, an original client
@@ -348,13 +348,25 @@ between these selections refuses instead of combining observations. The
 operation leaves repository authority unchanged. It never reserves a canonical
 batch, updates a ref, writes a check or seals a landing request.
 
-Both supported profiles are explicit: `path-v1` uses the existing bounded path
-merge; `exact-renames-v1` additionally handles unique content-identical regular
-file moves. Neither implies Git `ort` equivalence or ambient merge drivers.
-Author, timestamp and message are required; the committer defaults to the author
-unless `--committer` is supplied. Identical object inputs and metadata produce
-the same native candidate identity. The default commit style is two-parent;
-`--method squash` explicitly selects one parent, the exact target tip.
+The example pins the legacy path comparison. Omit `--profile` to use the
+default [built-in attribute rules](NATIVE_BUILTIN_ATTRIBUTES_MERGE.md).
+For example, a stable `* text=auto` declaration allows independent edits to
+the first and last lines of a text file to merge. With `--profile path-v1`,
+the same file can stop with `AttributesRequireDriver`. To reproduce the
+original attribute-aware comparison across upgrades, specify
+`--profile builtin-attributes-v1`. Use `--profile exact-renames-v1` for
+unique content-identical regular file moves. These profiles run without
+ambient drivers and make no claim of full Git `ort` parity.
+
+Record the receipt's `profile` alongside the bundle. Repeating preparation
+with an omitted profile after an upgrade uses the installed default. To
+retry a landing, keep the reviewed bytes, original guards and idempotency
+key. See the [upgrade procedure](SINGLE_NODE_UPGRADE.md).
+
+Author, timestamp and message are required. The committer defaults to the author
+unless `--committer` is supplied. Identical trees, parents and commit metadata
+produce the same native candidate identity. The default commit has two parents.
+`--method squash` selects one parent, the exact target tip.
 
 A clean result returns `candidate_commit`, `merge_base`, `root_tree`, exact queue
 and PR guards, source/target tips and the selected snapshot token. The complete
