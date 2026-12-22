@@ -325,6 +325,19 @@ def executable(path):
     return binary, sha.hexdigest()
 
 
+def replay_args(operation, node, path, history, target):
+    # path-v1 names the operation grammar. Leave --merge-profile absent so
+    # each independent command has to select the default tree comparison.
+    rebase = operation == "rebase"
+    args = [operation, "prepare", node, TENANT, REPOSITORY, SOURCE if rebase else TARGET, path,
+            "--trusted-local", "--profile", "path-v1", "--timestamp", "1", "--expected-source", history["source"]]
+    if rebase:
+        return args + ["--onto-ref", TARGET, "--expected-onto", target, "--upstream", history["base"],
+                       "--committer", IDENTITY]
+    return args + ["--source-ref", SOURCE, "--expected-target", target, "--commit", history["source"],
+                   "--author", IDENTITY, "--message", "source\n"]
+
+
 def attribute_case(current, algorithm, case, log, revision, previous=None):
     rule, edit, kind = case
     with tempfile.TemporaryDirectory(prefix="fg-attributes-") as tmp:
@@ -423,10 +436,32 @@ def attribute_case(current, algorithm, case, log, revision, previous=None):
         actual, objects = inspect_bundle(bundle.read_bytes(), algorithm, history["target"], history["source"])
         require(result["root_tree"] == expected_tree and result["candidate_commit"] == candidate == actual
                 and candidate in objects, "wrong tree or native commit")
+
+        def replay(operation, parent, tree_id):
+            path = root / f"{operation}.bundle"
+            row = step(operation, replay_args(operation, node, path, history, parent), "prepared")
+            # The source and our explicit replay metadata are byte-identical.
+            # Pick and rebase must therefore produce the same one-parent commit.
+            expected_id = oid(algorithm, "commit", commit(tree_id, [parent], b"source\n"))
+            require(row["merge_profile"] == BUILTIN and row["root_tree"] == tree_id
+                    and row["candidate_commit"] == expected_id, f"{operation} comparison changed")
+            require(row["published_to_repository"] is False and row["objects_staged"] is False
+                    and row["bundle_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest(),
+                    f"{operation} artifact or effects")
+
+        exercise_replay = rule == "* text=auto" and edit == "disjoint"
+        if exercise_replay:
+            replay("cherry-pick", history["target"], expected_tree)
+            replay("rebase", history["target"], expected_tree)
         arguments = apply_args(node, bundle, result, "reviewed-attribute-merge", 1)
         accepted = step("apply", arguments, "committed")
         require(accepted["candidate_commit"] == candidate and accepted["published_to_repository"], "wrong publication")
         require(step("retry", arguments, "committed") == accepted, "terminal decision changed")
+        if exercise_replay:
+            # Undo only the topic patch on the published merge. This must
+            # preserve the independent target edit and remove the added file.
+            original = history["objects"][history["target"]][1]
+            replay("revert", candidate, original.splitlines()[0].split()[1].decode("ascii"))
 
 
 def self_test():
