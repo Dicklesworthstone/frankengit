@@ -1619,15 +1619,15 @@ def run_lane(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # 1. Prerequisite lanes (license_gate, docs, constitution).
+    # 1. Prerequisite lanes (license_gate, docs). Strict observed-linkage
+    #    constitution runs in release mode immediately after the lane builds fg
+    #    in its own isolated target directory and before any suite starts, so a
+    #    shared ambient CARGO_TARGET_DIR cannot poison the check and an unbuilt
+    #    target fails closed with IncompleteObservedLinkage.
     if not args.skip_prereqs and not args.graph_only:
         prereqs = [
             ("license_gate", [str(repo_root / "scripts" / "license_gate.sh")]),
             ("docs", [str(repo_root / "scripts" / "verify.sh"), "--no-artifact", "docs"]),
-            (
-                "constitution",
-                [str(repo_root / "scripts" / "verify.sh"), "--no-artifact", "constitution"],
-            ),
         ]
         for name, cmd in prereqs:
             proc = subprocess.run(cmd, cwd=str(repo_root), check=False)

@@ -230,6 +230,35 @@ run_full() {
   refuse_dormant "Full conformance/lab/fault/fuzz/corpus lane is not implemented yet"
 }
 
+run_release_observed_linkage_check() {
+  local lane_target_dir="$1"
+  local lane_target="$2"
+  local lane_profile="$3"
+  local linkage_log_path="${4:-}"
+  local started_ns finished_ns observed_linkage_ms
+  echo_step "Checking strict observed native-linkage constitution (${lane_target}/${lane_profile})"
+  started_ns="$(now_epoch_ns)"
+  (
+    export CARGO_TARGET_DIR="${lane_target_dir}"
+    export CARGO_BUILD_TARGET="${lane_target}"
+    export FGIT_LINKAGE_PROFILE="${lane_profile}"
+    export FGIT_REQUIRE_OBSERVED_LINKAGE=1
+    if [[ -n "${linkage_log_path}" ]]; then
+      export FGIT_LINKAGE_LOG_PATH="${linkage_log_path}"
+    fi
+    VERIFY_NATIVE_HOST=''
+    VERIFY_TARGET_DIRECTORY=''
+    run_constitution
+  )
+  finished_ns="$(now_epoch_ns)"
+  observed_linkage_ms=$(((finished_ns - started_ns) / 1000000))
+  printf '{"type":"release_lane_observed_linkage","lane":"release","target_dir":"%s","target":"%s","profile":"%s","observed_linkage_ms":%s}\n' \
+    "$(json_escape "${lane_target_dir}")" \
+    "$(json_escape "${lane_target}")" \
+    "$(json_escape "${lane_profile}")" \
+    "${observed_linkage_ms}" >&2
+}
+
 run_release() {
   # D14 (license model) is launch-blocking, and it is checked FIRST and on its
   # own. The dormancy refusal below is TEMPORARY: FG-035/FG-091 remove it the
@@ -240,6 +269,14 @@ run_release() {
   echo_step "Checking the D14 license gate"
   "$ROOT/scripts/license_gate.sh"
 
+  # Build in the release lane's own isolated target directory so stale build-
+  # script outputs from other projects sharing a caller CARGO_TARGET_DIR cannot
+  # poison or mask observed native-linkage checks.
+  prepare_native_tools
+  local caller_target_dir="${VERIFY_TARGET_DIRECTORY}"
+  local lane_target_dir="${FGIT_RELEASE_LANE_TARGET_DIR:-${caller_target_dir}/release-lane-target}"
+  mkdir -p "${lane_target_dir}"
+
   # The runner probe establishes that the L2 attempt-runner vocabulary is wired
   # into repository-owned tooling. When FGIT_RELEASE_TARGETS is unset, the full
   # multi-platform matrix remains a typed exit-3 refusal naming the missing
@@ -249,10 +286,17 @@ run_release() {
   # receipt, emits and verifies the root-last signed ReleaseManifest (exit 0),
   # or exits 3 naming any unsupported requested target with no manifest emitted.
   echo_step "Checking DSR release-attempt runner wiring"
-  run_native_tool fgit-release fgit-release-attempt --release-gate-probe
+  (
+    export CARGO_TARGET_DIR="${lane_target_dir}"
+    VERIFY_NATIVE_HOST=''
+    VERIFY_TARGET_DIRECTORY=''
+    run_native_tool fgit-release fgit-release-attempt --release-gate-probe
+  )
 
   local requested_targets="${FGIT_RELEASE_TARGETS:-}"
   if [[ -z "${requested_targets}" ]]; then
+    run_release_observed_linkage_check "${lane_target_dir}" "${VERIFY_NATIVE_HOST}" "debug" \
+      "${lane_target_dir}/native_linkage.ndjson"
     refuse_dormant "Complete native target matrix unavailable on host (missing targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin); set FGIT_RELEASE_TARGETS=<host-triple> for host-only matrix execution"
   fi
 
@@ -270,19 +314,37 @@ run_release() {
     return 2
   fi
 
+  local release_profile="${FGIT_RELEASE_PROFILE:-debug}"
+  local linkage_profile="debug"
   local fg_binary="${FG_BIN:-}"
   if [[ -z "${fg_binary}" || ! -x "${fg_binary}" ]]; then
     echo_step "Building fg for DSR release-attempt execution"
-    prepare_native_tools
-    build_native_tools -p fgit-cli --bin fg
-    fg_binary="$(native_binary_path fg)"
+    local -a fg_build_args=(-p fgit-cli --bin fg)
+    if [[ "${release_profile}" == "release" ]]; then
+      linkage_profile="release"
+      fg_build_args+=(--release)
+    fi
+    fg_binary="$(
+      export CARGO_TARGET_DIR="${lane_target_dir}"
+      VERIFY_NATIVE_HOST=''
+      VERIFY_TARGET_DIRECTORY=''
+      prepare_native_tools
+      build_native_tools "${fg_build_args[@]}" >&2
+      native_binary_path fg "${linkage_profile}"
+    )"
     [[ -x "${fg_binary}" ]] || {
       printf 'verify: no returned native executable at %s\n' "${fg_binary}" >&2
       return 1
     }
-  else
-    prepare_native_tools
   fi
+
+  local attempt_root="${FGIT_RELEASE_ATTEMPT_ROOT:-${caller_target_dir}/release-attempt-$$}"
+  mkdir -p "${attempt_root}"
+
+  # Run strict observed native-linkage constitution right after the lane build
+  # and before any release-attempt target execution, so a failure is cheap.
+  run_release_observed_linkage_check "${lane_target_dir}" "${VERIFY_NATIVE_HOST}" "${linkage_profile}" \
+    "${attempt_root}/native_linkage.ndjson"
 
   local release_repo="${FGIT_RELEASE_REPO_ROOT:-$ROOT}"
   local release_commit="${FGIT_RELEASE_COMMIT:-}"
@@ -293,9 +355,7 @@ run_release() {
     }
   fi
 
-  local attempt_root="${FGIT_RELEASE_ATTEMPT_ROOT:-${VERIFY_TARGET_DIRECTORY}/release-attempt-$$}"
-  mkdir -p "${attempt_root}"
-  local release_cargo_target="${FGIT_RELEASE_CARGO_TARGET_DIR:-${VERIFY_TARGET_DIRECTORY}/release-cargo-target}"
+  local release_cargo_target="${FGIT_RELEASE_CARGO_TARGET_DIR:-${lane_target_dir}}"
   local key_file="${FGIT_RELEASE_KEY_FILE:-}"
   if [[ -z "${key_file}" ]]; then
     key_file="${attempt_root}/ephemeral-test-release.key"
@@ -310,7 +370,6 @@ run_release() {
     fi
   fi
   local pubkey_file="${attempt_root}/release-verifying.pub"
-  local release_profile="${FGIT_RELEASE_PROFILE:-debug}"
   local release_bin="${FGIT_RELEASE_BIN:-fg}"
   local -a extra_flags=(--profile "${release_profile}" --bin "${release_bin}")
   if [[ -n "${FGIT_RELEASE_PACKAGE:-}" ]]; then

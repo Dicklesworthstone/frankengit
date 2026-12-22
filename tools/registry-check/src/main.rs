@@ -153,6 +153,7 @@ fn parse_invocation(arguments: impl IntoIterator<Item = String>) -> Result<Invoc
 struct Report {
     errors: Vec<String>,
     notes: Vec<String>,
+    linkage_log: Vec<String>,
     markdown_files: usize,
     registry_rows: usize,
     rust_files: usize,
@@ -163,6 +164,7 @@ impl Report {
         Self {
             errors: Vec::new(),
             notes: Vec::new(),
+            linkage_log: Vec::new(),
             markdown_files: 0,
             registry_rows: 0,
             rust_files: 0,
@@ -299,6 +301,23 @@ fn main() -> ExitCode {
             let _ = sheaf_overlap::check_sheaf_overlap(&root, &mut report);
         }
         check_forbidden_artifacts(&root, &mut report);
+    }
+
+    if let Some(log_path) = env::var_os("FGIT_LINKAGE_LOG_PATH")
+        && !log_path.is_empty()
+        && invocation.check_set.includes_constitution()
+    {
+        let mut payload = String::new();
+        for line in &report.linkage_log {
+            payload.push_str(line);
+            payload.push('\n');
+        }
+        if let Err(error) = fs::write(&log_path, payload) {
+            report.error(format!(
+                "cannot write FGIT_LINKAGE_LOG_PATH `{}`: {error}",
+                Path::new(&log_path).display()
+            ));
+        }
     }
 
     report.errors.sort();
@@ -8640,6 +8659,9 @@ fn print_human(report: &Report) {
     for note in &report.notes {
         eprintln!("note: {note}");
     }
+    for line in &report.linkage_log {
+        eprintln!("{line}");
+    }
 }
 
 fn print_json(report: &Report) {
@@ -8655,14 +8677,16 @@ fn print_json(report: &Report) {
         .map(|value| format!("\"{}\"", json_escape(value)))
         .collect::<Vec<_>>()
         .join(",");
+    let linkage_log = report.linkage_log.join(",");
     println!(
-        "{{\"ok\":{},\"markdown_files\":{},\"registry_rows\":{},\"rust_files\":{},\"errors\":[{}],\"notes\":[{}]}}",
+        "{{\"ok\":{},\"markdown_files\":{},\"registry_rows\":{},\"rust_files\":{},\"errors\":[{}],\"notes\":[{}],\"linkage_log\":[{}]}}",
         report.errors.is_empty(),
         report.markdown_files,
         report.registry_rows,
         report.rust_files,
         errors,
-        notes
+        notes,
+        linkage_log
     );
 }
 

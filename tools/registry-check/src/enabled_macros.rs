@@ -218,6 +218,8 @@ fn is_documented_os_abi_lib(name: &str) -> bool {
 pub struct EnabledSurface {
     pub(crate) triple: String,
     pub(crate) build_scripts: BTreeSet<String>,
+    /// Exact Cargo package versions for each enabled build script.
+    pub(crate) build_script_versions: BTreeMap<String, BTreeSet<String>>,
     /// Exact custom-build source paths from the enabled Cargo package IDs.
     pub(crate) build_script_sources: BTreeMap<String, BTreeSet<String>>,
     pub(crate) proc_macros: BTreeSet<String>,
@@ -302,15 +304,24 @@ pub fn resolve_enabled_surface(root: &Path) -> Result<EnabledSurface, String> {
     let text = String::from_utf8(output.stdout)
         .map_err(|error| format!("cargo metadata emitted non-UTF-8 JSON: {error}"))?;
     let mut surface = parse_enabled_surface(&text, triple)?;
-    let build_root = linkage_build_root(
-        &cargo_target_root(root),
-        configured_target.as_deref(),
-        &profile,
-    )?;
+    let target_root = cargo_target_root(root);
+    let build_root = linkage_build_root(&target_root, configured_target.as_deref(), &profile)?;
+    // When Cargo builds with an explicit `--target <triple>`, target crates'
+    // build-script execution outputs (`run/stdout`, run fingerprints) live under
+    // `<target_root>/<triple>/<profile>/build`, while the compiled host
+    // `build-script-build` binary, `.d` dep-info, and compile fingerprint live
+    // under `<target_root>/debug/build`. Pass the host compile root ONLY for
+    // verifying compiled-script source hashes — never for harvesting run outputs.
+    let host_compile_root = if configured_target.is_some() {
+        Some(linkage_build_root(&target_root, None, "debug")?)
+    } else {
+        None
+    };
     let linkage = collect_native_linkage(&build_root, &surface.build_scripts)?;
     let mut incomplete_observations = Vec::new();
     let linkage = bind_linkage_instances_with_diagnostics(
         &build_root,
+        host_compile_root.as_deref(),
         &surface.build_script_sources,
         linkage,
         &mut incomplete_observations,
@@ -435,11 +446,12 @@ fn bind_linkage_instances(
     candidates: BTreeMap<String, BTreeSet<String>>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut incomplete = Vec::new();
-    bind_linkage_instances_with_diagnostics(build_root, sources, candidates, &mut incomplete)
+    bind_linkage_instances_with_diagnostics(build_root, None, sources, candidates, &mut incomplete)
 }
 
 fn bind_linkage_instances_with_diagnostics(
     build_root: &Path,
+    host_compile_root: Option<&Path>,
     sources: &BTreeMap<String, BTreeSet<String>>,
     candidates: BTreeMap<String, BTreeSet<String>>,
     incomplete: &mut Vec<String>,
@@ -450,8 +462,14 @@ fn bind_linkage_instances_with_diagnostics(
             continue;
         }
         let instances = package_cache_instances(build_root, package)?;
+        let mut compile_instances = instances.clone();
+        if let Some(host_root) = host_compile_root
+            && host_root != build_root
+        {
+            compile_instances.extend(package_cache_instances(host_root, package)?);
+        }
         let mut compiled = BTreeSet::new();
-        for (instance, fingerprint) in &instances {
+        for (instance, fingerprint) in &compile_instances {
             let hash_path = fingerprint.join("build-script-build-script-build");
             let Some(hash) = read_linkage_text(&hash_path)? else {
                 continue;
@@ -712,6 +730,7 @@ pub fn parse_enabled_surface(text: &str, triple: String) -> Result<EnabledSurfac
     let mut has_build_script = BTreeMap::new();
     let mut has_proc_macro = BTreeMap::new();
     let mut name_of = BTreeMap::new();
+    let mut version_of = BTreeMap::new();
     let mut script_source_of = BTreeMap::new();
 
     for package in json_array_objects(text, "packages")? {
@@ -719,6 +738,8 @@ pub fn parse_enabled_surface(text: &str, triple: String) -> Result<EnabledSurfac
             .ok_or_else(|| "cargo metadata package lacks name".to_owned())?;
         let id = json_string_field(package, "id")
             .ok_or_else(|| format!("cargo metadata package `{name}` lacks id"))?;
+        let version = json_string_field(package, "version")
+            .or_else(|| id.rsplit_once('@').map(|(_, ver)| ver.to_owned()));
         let mut build_script = false;
         let mut proc_macro = false;
         for target in json_array_objects(package, "targets")? {
@@ -733,6 +754,9 @@ pub fn parse_enabled_surface(text: &str, triple: String) -> Result<EnabledSurfac
         }
         has_build_script.insert(id.clone(), build_script);
         has_proc_macro.insert(id.clone(), proc_macro);
+        if let Some(version) = version {
+            version_of.insert(id.clone(), version);
+        }
         name_of.insert(id, name);
     }
 
@@ -784,6 +808,13 @@ pub fn parse_enabled_surface(text: &str, triple: String) -> Result<EnabledSurfac
         };
         if has_build_script.get(id).copied().unwrap_or(false) {
             surface.build_scripts.insert(name.clone());
+            if let Some(version) = version_of.get(id) {
+                surface
+                    .build_script_versions
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(version.clone());
+            }
             if let Some(source) = script_source_of.get(id) {
                 surface
                     .build_script_sources
@@ -1035,6 +1066,36 @@ pub fn check_macro_surface(root: &Path, require_observed_linkage: bool, report: 
     check_first_party_derive_acquisition(root, &surface, report);
 }
 
+fn format_linkage_ndjson(
+    package: &str,
+    version: &str,
+    linked_items: &[String],
+    policy_row: &str,
+    ffi_policy: &str,
+    verdict: &str,
+) -> String {
+    let linked_item = if linked_items.is_empty() {
+        "none".to_owned()
+    } else {
+        linked_items.join(", ")
+    };
+    let items_json = linked_items
+        .iter()
+        .map(|item| format!("\"{}\"", crate::json_escape(item)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"type\":\"native_linkage_build_script\",\"crate\":\"{}\",\"version\":\"{}\",\"linked_item\":\"{}\",\"linked_items\":[{}],\"policy_row\":\"{}\",\"ffi_policy\":\"{}\",\"verdict\":\"{}\"}}",
+        crate::json_escape(package),
+        crate::json_escape(version),
+        crate::json_escape(&linked_item),
+        items_json,
+        crate::json_escape(policy_row),
+        crate::json_escape(ffi_policy),
+        crate::json_escape(verdict),
+    )
+}
+
 /// `GoldLotus` ruling 3: linking native object code is a property of the build,
 /// not of the manifest, so a manifest cannot be the oracle for it. A build
 /// script that emits `cargo:rustc-link-lib` or `rustc-link-search` for a package
@@ -1073,47 +1134,94 @@ fn check_native_linkage_policy(
         "native-linkage policy evaluated against cached build-script observations for {}; these do not attest the current package instances, features, source revision or release build",
         surface.triple,
     ));
-    for (package, libraries) in &surface.native_linkage {
-        if libraries.is_empty() {
+    // Emit one deterministic NDJSON record per enabled build script in our own
+    // resolved graph, ignoring foreign packages that may sit in a shared target
+    // directory.
+    for package in &surface.build_scripts {
+        let version = surface
+            .build_script_versions
+            .get(package)
+            .filter(|versions| !versions.is_empty())
+            .map(|versions| versions.iter().cloned().collect::<Vec<_>>().join(","))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let row = governing_row(rows, package);
+        let policy_row = row.map_or("unregistered", |r| r.id.as_str());
+        let ffi_policy = row.map_or("none", |r| r.ffi_policy.as_str());
+
+        let Some(libraries) = surface.native_linkage.get(package) else {
+            report.linkage_log.push(format_linkage_ndjson(
+                package,
+                &version,
+                &[],
+                policy_row,
+                ffi_policy,
+                "not_observed",
+            ));
+            continue;
+        };
+
+        let linked_items: Vec<String> = libraries.iter().cloned().collect();
+        if linked_items.is_empty() {
+            report.linkage_log.push(format_linkage_ndjson(
+                package,
+                &version,
+                &linked_items,
+                policy_row,
+                ffi_policy,
+                "allowed",
+            ));
             continue;
         }
-        // Only a build script can emit link directives, so a package without an
-        // ENABLED build script in our own resolved graph cannot have produced
-        // this output for us.
-        if !surface.build_scripts.contains(package) {
-            continue;
-        }
-        let Some(row) = governing_row(rows, package) else {
+
+        let Some(row) = row else {
             report.error(format!(
                 "package `{package}` links native object code ({}) with no governing active dependency-registry row [UNREGISTERED_NATIVE_LINKAGE]",
-                libraries.iter().cloned().collect::<Vec<_>>().join(", "),
+                linked_items.join(", "),
+            ));
+            report.linkage_log.push(format_linkage_ndjson(
+                package,
+                &version,
+                &linked_items,
+                policy_row,
+                ffi_policy,
+                "refused",
             ));
             continue;
         };
         let Some(policy) = FfiPolicy::parse(&row.ffi_policy) else {
             report.error(format!(
                 "package `{package}` links native object code ({}) under unrecognized ffi_policy `{}` on row `{}` [UNKNOWN_FFI_POLICY]",
-                libraries.iter().cloned().collect::<Vec<_>>().join(", "),
+                linked_items.join(", "),
                 row.ffi_policy,
                 row.id,
             ));
+            report.linkage_log.push(format_linkage_ndjson(
+                package,
+                &version,
+                &linked_items,
+                policy_row,
+                ffi_policy,
+                "refused",
+            ));
             continue;
         };
+        let mut refused = false;
         match policy {
             FfiPolicy::NoForeignEngine
             | FfiPolicy::NoForeignRuntime
             | FfiPolicy::PureRustForcedWorkspaceOverride
             | FfiPolicy::HostCToolchainDriverOnly
             | FfiPolicy::ExternalProcessOrPlaneOnly => {
+                refused = true;
                 report.error(format!(
                     "package `{package}` links native object code ({}) but dependency registry row `{}` declares ffi_policy `{}` [FORBIDDEN_NATIVE_LINKAGE]",
-                    libraries.iter().cloned().collect::<Vec<_>>().join(", "),
+                    linked_items.join(", "),
                     row.id,
                     row.ffi_policy,
                 ));
             }
             FfiPolicy::HostAssembledStackStubPsmOnly => {
-                let unauthorized: Vec<String> = libraries
+                let unauthorized: Vec<String> = linked_items
                     .iter()
                     .filter(|directive| {
                         package != "psm"
@@ -1125,6 +1233,7 @@ fn check_native_linkage_policy(
                     .cloned()
                     .collect();
                 if !unauthorized.is_empty() {
+                    refused = true;
                     report.error(format!(
                         "package `{package}` links native object code outside Owner Decision D4 `psm_s` stack-probe stub ({}) under row `{}` (`{}`) [FORBIDDEN_NATIVE_LINKAGE]",
                         unauthorized.join(", "),
@@ -1134,12 +1243,13 @@ fn check_native_linkage_policy(
                 }
             }
             FfiPolicy::OsAbiShimOnly => {
-                let unauthorized: Vec<String> = libraries
+                let unauthorized: Vec<String> = linked_items
                     .iter()
                     .filter(|directive| !is_allowed_os_abi_directive(directive))
                     .cloned()
                     .collect();
                 if !unauthorized.is_empty() {
+                    refused = true;
                     report.error(format!(
                         "package `{package}` links native object code outside documented OS ABI shims ({}) under row `{}` (`{}`) [FORBIDDEN_NATIVE_LINKAGE]",
                         unauthorized.join(", "),
@@ -1149,6 +1259,14 @@ fn check_native_linkage_policy(
                 }
             }
         }
+        report.linkage_log.push(format_linkage_ndjson(
+            package,
+            &version,
+            &linked_items,
+            policy_row,
+            ffi_policy,
+            if refused { "refused" } else { "allowed" },
+        ));
     }
 }
 
@@ -2130,6 +2248,7 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
         let mut incomplete = Vec::new();
         let bound = bind_linkage_instances_with_diagnostics(
             &fp_build_root,
+            None,
             &sources,
             cached,
             &mut incomplete,
@@ -2155,6 +2274,9 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
             ..EnabledSurface::default()
         };
         surface.build_scripts.insert("psm".to_owned());
+        surface
+            .build_script_versions
+            .insert("psm".to_owned(), BTreeSet::from(["0.1.32".to_owned()]));
         surface.native_linkage.insert(
             "psm".to_owned(),
             parse_linkage_lines(
@@ -2165,6 +2287,32 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
         let mut report = Report::new();
         check_native_linkage_policy(&surface, &rows, true, &mut report);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.linkage_log.len(), 1, "{:?}", report.linkage_log);
+        assert!(
+            report.linkage_log[0].contains("\"crate\":\"psm\""),
+            "{}",
+            report.linkage_log[0]
+        );
+        assert!(
+            report.linkage_log[0].contains("\"version\":\"0.1.32\""),
+            "{}",
+            report.linkage_log[0]
+        );
+        assert!(
+            report.linkage_log[0].contains("rustc-link-lib=static=psm_s"),
+            "{}",
+            report.linkage_log[0]
+        );
+        assert!(
+            report.linkage_log[0].contains("\"policy_row\":\"DEP-262\""),
+            "{}",
+            report.linkage_log[0]
+        );
+        assert!(
+            report.linkage_log[0].contains("\"verdict\":\"allowed\""),
+            "{}",
+            report.linkage_log[0]
+        );
 
         surface.native_linkage.insert(
             "psm".to_owned(),
@@ -2176,6 +2324,147 @@ cargo:rustc-link-lib=static=blake3_avx512_assembly
         check_native_linkage_policy(&surface, &rows, true, &mut report);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(report.errors[0].contains("outside Owner Decision D4 `psm_s`"));
+        assert_eq!(report.linkage_log.len(), 1, "{:?}", report.linkage_log);
+        assert!(
+            report.linkage_log[0].contains("\"verdict\":\"refused\""),
+            "{}",
+            report.linkage_log[0]
+        );
+        assert!(
+            report.linkage_log[0].contains("rustc-link-lib=static=sqlite3"),
+            "{}",
+            report.linkage_log[0]
+        );
+    }
+
+    #[test]
+    fn explicit_target_layout_binds_host_compiled_script_to_target_run_output() {
+        let tree = LinkageTree::new();
+        let source = tree.0.join("registry/psm-0.1.32/build.rs");
+        let target_build_root =
+            linkage_build_root(&tree.0, Some("x86_64-unknown-linux-gnu"), "release").unwrap();
+        let host_compile_root = linkage_build_root(&tree.0, None, "debug").unwrap();
+        let sources = BTreeMap::from([(
+            "psm".to_owned(),
+            BTreeSet::from([source.display().to_string()]),
+        )]);
+        let version_hash = 77_u64;
+        let hash_hex = version_hash
+            .to_le_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        // Compiled build-script binary + .d + compile fingerprint live in host debug/build.
+        tree.output(
+            "debug/build/psm/0000000000000001/fingerprint/build-script-build-script-build",
+            hash_hex.as_bytes(),
+        );
+        tree.output(
+            "debug/build/psm/0000000000000001/out/build_script_build.d",
+            format!("{}:\n", source.display()).as_bytes(),
+        );
+        // Target execution stdout + run fingerprint live in <triple>/release/build.
+        tree.output(
+            "x86_64-unknown-linux-gnu/release/build/psm/0000000000000002/fingerprint/run-build-script-build-script-build.json",
+            format!("{{\"deps\":[[123,\"build_script_build\",false,{version_hash}]]}}").as_bytes(),
+        );
+        tree.output(
+            "x86_64-unknown-linux-gnu/release/build/psm/0000000000000002/run/stdout",
+            b"cargo:rustc-link-lib=static=psm_s\n",
+        );
+        // A decoy output sitting in host debug/build MUST NOT bleed into target/release.
+        tree.output(
+            "debug/build/psm/0000000000000003/fingerprint/run-build-script-build-script-build.json",
+            format!("{{\"deps\":[[123,\"build_script_build\",false,{version_hash}]]}}").as_bytes(),
+        );
+        tree.output(
+            "debug/build/psm/0000000000000003/run/stdout",
+            b"cargo:rustc-link-lib=static=decoy_host_lib\n",
+        );
+
+        let enabled = BTreeSet::from(["psm".to_owned()]);
+        let candidates = collect_native_linkage(&target_build_root, &enabled).unwrap();
+        let mut incomplete = Vec::new();
+        let bound = bind_linkage_instances_with_diagnostics(
+            &target_build_root,
+            Some(&host_compile_root),
+            &sources,
+            candidates,
+            &mut incomplete,
+        )
+        .unwrap();
+        assert!(incomplete.is_empty(), "{incomplete:?}");
+        assert_eq!(
+            bound["psm"],
+            BTreeSet::from(["rustc-link-lib=static=psm_s".to_owned()])
+        );
+    }
+
+    #[test]
+    fn linkage_ndjson_logs_every_enabled_build_script_including_unregistered_and_clean() {
+        let rows = vec![
+            SurfaceRow {
+                id: "DEP-181".to_owned(),
+                crate_pattern: "blake3".to_owned(),
+                ffi_policy: "host_assembled_native_default;_pure_rust_forced_workspace_override"
+                    .to_owned(),
+                build_script: SurfaceState::Enabled,
+                proc_macro: SurfaceState::Absent,
+            },
+            SurfaceRow {
+                id: "DEP-262".to_owned(),
+                crate_pattern: "psm".to_owned(),
+                ffi_policy: "host_assembled_stack_stub_no_foreign_engine".to_owned(),
+                build_script: SurfaceState::Enabled,
+                proc_macro: SurfaceState::Absent,
+            },
+        ];
+        let mut surface = EnabledSurface {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            build_scripts: BTreeSet::from([
+                "blake3".to_owned(),
+                "psm".to_owned(),
+                "mystery-native".to_owned(),
+            ]),
+            build_script_versions: BTreeMap::from([
+                ("blake3".to_owned(), BTreeSet::from(["1.8.7".to_owned()])),
+                ("psm".to_owned(), BTreeSet::from(["0.1.32".to_owned()])),
+                (
+                    "mystery-native".to_owned(),
+                    BTreeSet::from(["0.9.0".to_owned()]),
+                ),
+            ]),
+            linkage_is_observed: true,
+            ..EnabledSurface::default()
+        };
+        surface
+            .native_linkage
+            .insert("blake3".to_owned(), BTreeSet::new());
+        surface.native_linkage.insert(
+            "psm".to_owned(),
+            parse_linkage_lines("cargo:rustc-link-lib=static=psm_s\n"),
+        );
+        surface.native_linkage.insert(
+            "mystery-native".to_owned(),
+            parse_linkage_lines("cargo:rustc-link-lib=static=secret_c_engine\n"),
+        );
+
+        let mut report = Report::new();
+        check_native_linkage_policy(&surface, &rows, true, &mut report);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("mystery-native"));
+        assert!(report.errors[0].contains("UNREGISTERED_NATIVE_LINKAGE"));
+        assert_eq!(report.linkage_log.len(), 3, "{:?}", report.linkage_log);
+        assert!(report.linkage_log[0].contains("\"crate\":\"blake3\""));
+        assert!(report.linkage_log[0].contains("\"linked_item\":\"none\""));
+        assert!(report.linkage_log[0].contains("\"policy_row\":\"DEP-181\""));
+        assert!(report.linkage_log[0].contains("\"verdict\":\"allowed\""));
+        assert!(report.linkage_log[1].contains("\"crate\":\"mystery-native\""));
+        assert!(report.linkage_log[1].contains("\"policy_row\":\"unregistered\""));
+        assert!(report.linkage_log[1].contains("\"verdict\":\"refused\""));
+        assert!(report.linkage_log[2].contains("\"crate\":\"psm\""));
+        assert!(report.linkage_log[2].contains("\"policy_row\":\"DEP-262\""));
+        assert!(report.linkage_log[2].contains("\"verdict\":\"allowed\""));
     }
 
     #[test]

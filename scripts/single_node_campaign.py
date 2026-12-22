@@ -358,10 +358,30 @@ def verify_source(root, sha):
     require(head == sha and not changes, "candidate_source_changed")
 
 
-def build_candidate(root, sha):
-    # Use the same caller-host Cargo/RCH build and private snapshot as operator.
+def resolve_lane_target_dir(root):
+    """Allocate a lane-private Cargo target directory under caller CARGO_TARGET_DIR."""
+    caller_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    require(bool(caller_target), "candidate_build_failed")
+    base = Path(caller_target).expanduser()
+    if not base.is_absolute():
+        base = root / base
+    lane_target = (base / "release-single-node-lane").resolve()
+    try:
+        lane_target.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise CampaignError("candidate_build_failed") from error
+    return lane_target
+
+
+def build_candidate(root, sha, lane_target_dir=None):
+    # Use the same caller-host Cargo/RCH build and private snapshot as operator,
+    # isolated in the single-node lane's own target directory so shared project
+    # build outputs never leak into observed native-linkage checks.
     verify_source(root, sha)
     started = time.monotonic()
+    build_env = os.environ.copy()
+    if lane_target_dir is not None:
+        build_env["CARGO_TARGET_DIR"] = str(lane_target_dir)
     result = subprocess.run(["bash", "-c", """
         set -euo pipefail
         . scripts/verify_native_tools.sh
@@ -369,13 +389,49 @@ def build_candidate(root, sha):
         build_native_tools -p fgit-cli --bin fg --release >&2
         printf '%s\\n' "$VERIFY_NATIVE_HOST" "$VERIFY_TARGET_DIRECTORY"
         native_binary_path fg release
-    """], cwd=root, stdout=subprocess.PIPE, text=True, check=False)
+    """], cwd=root, env=build_env, stdout=subprocess.PIPE, text=True, check=False)
     build_ms = int((time.monotonic() - started) * 1000)
     require(result.returncode == 0, "candidate_build_failed")
     target, directory, returned = result.stdout.splitlines()
     binary = prepare(returned, directory)
     verify_source(root, sha)
     return target, binary, build_ms
+
+
+def check_strict_observed_linkage(root, lane_target_dir, target, *, profile="release", log_path=None):
+    """Run strict observed native-linkage constitution against the lane's own target dir."""
+    check_env = os.environ.copy()
+    check_env["CARGO_TARGET_DIR"] = str(lane_target_dir)
+    check_env["CARGO_BUILD_TARGET"] = target
+    check_env["FGIT_LINKAGE_PROFILE"] = profile
+    check_env["FGIT_REQUIRE_OBSERVED_LINKAGE"] = "1"
+    if log_path is not None:
+        check_env["FGIT_LINKAGE_LOG_PATH"] = str(log_path)
+    started = time.monotonic()
+    proc = subprocess.run(
+        [str(root / "scripts" / "verify.sh"), "--no-artifact", "constitution"],
+        cwd=root,
+        env=check_env,
+        check=False,
+    )
+    observed_linkage_ms = int((time.monotonic() - started) * 1000)
+    print(
+        json.dumps(
+            {
+                "type": "release_lane_observed_linkage",
+                "lane": "release-single-node",
+                "target_dir": str(lane_target_dir),
+                "target": target,
+                "profile": profile,
+                "observed_linkage_ms": observed_linkage_ms,
+                "exit_code": proc.returncode,
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+    require(proc.returncode == 0, "prerequisite_constitution_failed")
+    return observed_linkage_ms
 
 
 def candidate_identity(binary):
@@ -443,12 +499,27 @@ def execute(
         if cancel_ctrl is not None and cancel_ctrl.cancelled:
             details["cancelled_stage"] = cancel_ctrl.stage or "pre_execution"
             raise CampaignError("campaign_cancelled")
-        target, binary, build_ms = build_candidate(root, sha)
+        lane_target_dir = resolve_lane_target_dir(root)
+        details["lane_target_dir"] = str(lane_target_dir)
+        target, binary, build_ms = build_candidate(root, sha, lane_target_dir=lane_target_dir)
         details["build_ms"] = build_ms
         if target_check is not None:
             require(target == target_check.host_target, "incompatible_host_target")
             if target_check.is_triple:
                 require(target == target_check.declared_target, "incompatible_host_target")
+        # Run strict observed-linkage constitution right after the lane build
+        # and BEFORE starting any suite, so an unobserved or forbidden native
+        # link fails cheaply.
+        linkage_log_path = out / "native_linkage.ndjson"
+        details["linkage_log"] = str(linkage_log_path)
+        observed_linkage_ms = check_strict_observed_linkage(
+            root,
+            lane_target_dir,
+            target,
+            profile="release",
+            log_path=linkage_log_path,
+        )
+        details["observed_linkage_ms"] = observed_linkage_ms
         details.update(source=sha, target=target, profile="release")
         env.update(FGE_PROFILE="release", FGE_TARGET=target, FGE_REVISION_DIRTY="false")
     if binary:

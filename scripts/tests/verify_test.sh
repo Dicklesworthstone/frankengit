@@ -45,17 +45,21 @@ class NativeVerificationTools(unittest.TestCase):
         self.command("cargo", '''
 record = {"kind": "cargo", "args": sys.argv[1:], "cwd": os.getcwd(),
           "bypass": os.environ.get("RCH_CARGO_WRAPPER_BYPASS"),
-          "build_target": os.environ.get("CARGO_BUILD_TARGET")}
+          "target_dir": os.environ.get("CARGO_TARGET_DIR"),
+          "build_target": os.environ.get("CARGO_BUILD_TARGET"),
+          "linkage_profile": os.environ.get("FGIT_LINKAGE_PROFILE"),
+          "require_observed_linkage": os.environ.get("FGIT_REQUIRE_OBSERVED_LINKAGE")}
 with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
 args = sys.argv[1:]
+effective_target = os.environ.get("CARGO_TARGET_DIR") or os.environ["TEST_TARGET"]
 if args[0] == "metadata":
     if os.environ.get("TEST_METADATA_EXIT"): sys.exit(int(os.environ["TEST_METADATA_EXIT"]))
-    print(os.environ.get("TEST_METADATA", json.dumps({"target_directory": os.environ["TEST_TARGET"]})))
+    print(os.environ.get("TEST_METADATA", json.dumps({"target_directory": effective_target})))
 elif args[0] == "build":
     if os.environ.get("TEST_BUILD_EXIT"): sys.exit(int(os.environ["TEST_BUILD_EXIT"]))
     if os.environ.get("TEST_MISSING_BINARY"): sys.exit(0)
     profile = "release" if "--release" in args else "debug"
-    directory = Path(os.environ["TEST_TARGET"]) / args[args.index("--target") + 1] / profile
+    directory = Path(effective_target) / args[args.index("--target") + 1] / profile
     directory.mkdir(parents=True, exist_ok=True)
     for i, arg in enumerate(args):
         if arg != "--bin": continue
@@ -73,7 +77,11 @@ elif args[0] not in ["fmt", "check", "test", "clippy"]:
 import json, os, sys
 from pathlib import Path
 record = {"kind": "native", "binary": Path(sys.argv[0]).name, "args": sys.argv[1:],
-          "cwd": os.getcwd(), "build_target": os.environ.get("CARGO_BUILD_TARGET")}
+          "cwd": os.getcwd(), "target_dir": os.environ.get("CARGO_TARGET_DIR"),
+          "build_target": os.environ.get("CARGO_BUILD_TARGET"),
+          "linkage_profile": os.environ.get("FGIT_LINKAGE_PROFILE"),
+          "require_observed_linkage": os.environ.get("FGIT_REQUIRE_OBSERVED_LINKAGE"),
+          "linkage_log_path": os.environ.get("FGIT_LINKAGE_LOG_PATH")}
 with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
 print("caller tool executed")
 sys.exit(int(os.environ.get("TEST_NATIVE_EXIT", "0")))
@@ -556,21 +564,41 @@ OPERATOR_DISPATCH
 
     def test_release_runs_probe_and_stays_dormant(self):
         result, rows = self.invoke("release", 3)
-        native = next(r for r in rows if r["kind"] == "native")
-        self.assertEqual(native["binary"], "fgit-release-attempt")
-        self.assertEqual(native["args"], ["--release-gate-probe"])
+        natives = [r for r in rows if r["kind"] == "native"]
+        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fgit-registry-check"])
+        self.assertEqual(natives[0]["args"], ["--release-gate-probe"])
+        self.assertEqual(
+            natives[1]["args"],
+            ["constitution", "--require-observed-linkage", "--root", str(self.root)],
+        )
+        lane_target = str(self.target / "release-lane-target")
+        self.assertEqual(natives[0]["target_dir"], lane_target)
+        self.assertEqual(natives[1]["target_dir"], lane_target)
+        self.assertEqual(natives[1]["build_target"], HOST)
+        self.assertEqual(natives[1]["linkage_profile"], "debug")
+        self.assertIn("observed_linkage_ms", result.stderr)
         self.assertIn("aarch64-apple-darwin", result.stderr)
 
     def test_release_host_only_matrix_invokes_run_and_verify(self):
-        _, rows = self.invoke("release", 0, {
+        result, rows = self.invoke("release", 0, {
             "FGIT_RELEASE_TARGETS": HOST,
             "FGIT_RELEASE_COMMIT": "1111111111111111111111111111111111111111",
         })
         natives = [r for r in rows if r["kind"] == "native"]
-        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fg", "fg"])
-        self.assertEqual(natives[1]["args"][:2], ["release-attempt", "run"])
-        self.assertIn(HOST, natives[1]["args"])
-        self.assertEqual(natives[2]["args"][:2], ["release-attempt", "verify"])
+        self.assertEqual(
+            [n["binary"] for n in natives],
+            ["fgit-release-attempt", "fgit-registry-check", "fg", "fg"],
+        )
+        self.assertEqual(
+            natives[1]["args"],
+            ["constitution", "--require-observed-linkage", "--root", str(self.root)],
+        )
+        lane_target = str(self.target / "release-lane-target")
+        self.assertEqual(natives[1]["target_dir"], lane_target)
+        self.assertIn("observed_linkage_ms", result.stderr)
+        self.assertEqual(natives[2]["args"][:2], ["release-attempt", "run"])
+        self.assertIn(HOST, natives[2]["args"])
+        self.assertEqual(natives[3]["args"][:2], ["release-attempt", "verify"])
 
     def test_release_unsupported_target_preserves_exit_3(self):
         body = '''
@@ -578,7 +606,8 @@ import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 record = {"kind": "native", "binary": name, "args": sys.argv[1:],
-          "cwd": os.getcwd(), "build_target": os.environ.get("CARGO_BUILD_TARGET")}
+          "cwd": os.getcwd(), "target_dir": os.environ.get("CARGO_TARGET_DIR"),
+          "build_target": os.environ.get("CARGO_BUILD_TARGET")}
 with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
 if name == "fg" and "aarch64-apple-darwin" in sys.argv[1:]:
     print('{"type":"release_attempt_unavailable","missing_target":"aarch64-apple-darwin"}', file=sys.stderr)
@@ -591,8 +620,217 @@ print("caller tool executed")
             "TEST_NATIVE_BODY": body,
         })
         natives = [r for r in rows if r["kind"] == "native"]
-        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fg"])
+        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fgit-registry-check", "fg"])
         self.assertIn("aarch64-apple-darwin", result.stderr)
+
+    def test_release_lane_strict_linkage_switch_failure_precedes_attempt_and_mutation_breaks_gate(self):
+        # 1. If strict constitution fails (e.g., IncompleteObservedLinkage), fg release-attempt never runs.
+        fail_body = '''
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+record = {"kind": "native", "binary": name, "args": sys.argv[1:],
+          "cwd": os.getcwd(), "target_dir": os.environ.get("CARGO_TARGET_DIR")}
+with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
+if name == "fgit-registry-check" and "--require-observed-linkage" in sys.argv[1:]:
+    print("IncompleteObservedLinkage", file=sys.stderr)
+    sys.exit(1)
+print("caller tool executed")
+'''
+        result, rows = self.invoke("release", 1, {
+            "FGIT_RELEASE_TARGETS": HOST,
+            "FGIT_RELEASE_COMMIT": "1111111111111111111111111111111111111111",
+            "TEST_NATIVE_BODY": fail_body,
+        })
+        natives = [r for r in rows if r["kind"] == "native"]
+        self.assertEqual([n["binary"] for n in natives], ["fgit-release-attempt", "fgit-registry-check"])
+        self.assertIn("IncompleteObservedLinkage", result.stderr)
+
+        # 2. Removing FGIT_REQUIRE_OBSERVED_LINKAGE from scripts/verify.sh drops --require-observed-linkage
+        #    and fails the release-lane switch assertion (AC 3 negative control).
+        verify_path = self.root / "scripts/verify.sh"
+        original = verify_path.read_text()
+        self.assertIn("export FGIT_REQUIRE_OBSERVED_LINKAGE=1", original)
+        mutated = original.replace("export FGIT_REQUIRE_OBSERVED_LINKAGE=1", "export FGIT_REQUIRE_OBSERVED_LINKAGE=0")
+        verify_path.write_text(mutated)
+        self.log.unlink(missing_ok=True)
+        _, mutated_rows = self.invoke("release", 3)
+        mutated_check = next(r for r in mutated_rows if r["kind"] == "native" and r["binary"] == "fgit-registry-check")
+        self.assertNotIn("--require-observed-linkage", mutated_check["args"])
+        verify_path.write_text(original)
+
+    def test_single_node_driver_isolates_target_sets_strict_linkage_before_suites_and_mutation_breaks_gate(self):
+        # Build a clean mini git repo containing the real single-node driver and verify.sh.
+        sn_root = self.base / "single-node-release-fixture"
+        sn_root.mkdir()
+        for rel in [
+            "scripts/verify.sh",
+            "scripts/verify_native_tools.sh",
+            "scripts/prepare_operator_native.py",
+            "scripts/check_toolchain_bootstrap_links.sh",
+            "scripts/verify_release_single_node.py",
+            "scripts/single_node_campaign.py",
+            "rust-toolchain.toml",
+            "tooling-rust-bootstrap-links.md",
+        ]:
+            dst = sn_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        (sn_root / "scripts/license_gate.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sn_root / "scripts/license_gate.sh").chmod(0o755)
+        (sn_root / "registries").mkdir(parents=True, exist_ok=True)
+        (sn_root / "registries/release_profiles.tsv").write_text(
+            "# franken-registry-v1\nprofile\towner_bead\tdisposition\tnon_claim\n"
+            "single-node\tfrankengit-owner-a\tkept\t-\n"
+        )
+        (sn_root / ".beads").mkdir(parents=True, exist_ok=True)
+        (sn_root / ".beads/issues.jsonl").write_text(
+            json.dumps({
+                "id": "frankengit-fg091-release-gate-vem2",
+                "title": "FG-091 release gate",
+                "status": "open",
+                "dependencies": [{"issue_id": "frankengit-fg091-release-gate-vem2", "depends_on_id": "frankengit-owner-a", "type": "blocks"}],
+            }) + "\n"
+            + json.dumps({"id": "frankengit-owner-a", "title": "Owner A", "status": "closed"}) + "\n"
+        )
+        suite_path = sn_root / "scripts/e2e/suites/alpha/check_a.sh"
+        suite_path.parent.mkdir(parents=True, exist_ok=True)
+        suite_path.write_text("#!/usr/bin/env bash\nfge_kind e2e-binary\n")
+        suite_path.chmod(0o755)
+        manifests_dir = sn_root / "scripts/e2e/manifests"
+        manifests_dir.mkdir(parents=True, exist_ok=True)
+        (manifests_dir / "single-node.tsv").write_text(
+            "# fixture manifest\n"
+            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tscripts/e2e/suites/alpha/check_a.sh\tany\trequired\tmechanism\tpass\n"
+        )
+        (manifests_dir / "single-node.bindings.tsv").write_text(
+            "# franken-suite-bindings-v1\n"
+            "suite_id\towning_bead\tgate\ttargets\tproof_class\texpected_evidence_kind\tscript_bead\tattribution_kind\tattribution_reason\tconsumer\n"
+            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary\t-\tdirect_script_unannotated\t-\t-\n"
+        )
+        run_all_path = sn_root / "scripts/e2e/run_all.sh"
+        run_all_path.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--list' in args:\n"
+            "    print('suites-alpha-check_a\\tscripts/e2e/suites/alpha/check_a.sh')\n"
+            "    sys.exit(0)\n"
+            "with open(os.environ['TEST_LOG'], 'a') as f:\n"
+            "    f.write(json.dumps({'kind': 'run_all', 'args': args, 'fg_bin': os.environ.get('FG_BIN')}) + '\\n')\n"
+            "sys.exit(0)\n"
+        )
+        run_all_path.chmod(0o755)
+        for git_args in (
+            ["init", "-q"],
+            ["config", "user.email", "test@frankengit.invalid"],
+            ["config", "user.name", "Test"],
+            ["add", "."],
+            ["commit", "-q", "-m", "fixture"],
+        ):
+            subprocess.run(["git", *git_args], cwd=sn_root, check=True, capture_output=True)
+
+        sn_artifact_dir = self.base / "sn-artifacts"
+        sn_log = self.base / "sn-commands.jsonl"
+        sn_env = {
+            **self.env,
+            "TEST_LOG": str(sn_log),
+            "VERIFY_ARTIFACT_DIR": str(sn_artifact_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        # 1. Release mode builds fg --release in its own isolated lane target dir, runs
+        #    strict constitution (--require-observed-linkage) against THAT dir BEFORE run_all,
+        #    and records observed_linkage_ms.
+        proc = subprocess.run(
+            [sys.executable, "-B", str(sn_root / "scripts/verify_release_single_node.py"), "--repo-root", str(sn_root)],
+            cwd=sn_root,
+            env=sn_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        rows = [json.loads(line) for line in sn_log.read_text().splitlines()] if sn_log.exists() else []
+        lane_target = str((self.target / "release-single-node-lane").resolve())
+        fg_build_indices = [
+            i for i, r in enumerate(rows)
+            if r["kind"] == "cargo" and r["args"][0] == "build" and "fg" in r["args"]
+        ]
+        self.assertTrue(fg_build_indices, f"missing fg build: stdout={proc.stdout}\nstderr={proc.stderr}\nrows={rows}")
+        fg_build_idx = fg_build_indices[0]
+        self.assertEqual(rows[fg_build_idx]["target_dir"], lane_target)
+        const_idx = next(
+            i for i, r in enumerate(rows)
+            if r["kind"] == "native" and r["binary"] == "fgit-registry-check" and r["args"][0] == "constitution"
+        )
+        run_all_idx = next(i for i, r in enumerate(rows) if r["kind"] == "run_all")
+        self.assertLess(fg_build_idx, const_idx)
+        self.assertLess(const_idx, run_all_idx)
+        self.assertEqual(
+            rows[const_idx]["args"],
+            ["constitution", "--require-observed-linkage", "--root", str(sn_root)],
+        )
+        self.assertEqual(rows[const_idx]["target_dir"], lane_target)
+        self.assertEqual(rows[const_idx]["build_target"], HOST)
+        self.assertEqual(rows[const_idx]["linkage_profile"], "release")
+        rec = json.loads(proc.stdout.splitlines()[-1])
+        self.assertIn("observed_linkage_ms", rec["campaign"])
+        self.assertIn("observed_linkage_ms", proc.stderr)
+
+        # 2. AC 5: When strict constitution fails, NO suite (run_all.sh) starts.
+        sn_log.unlink(missing_ok=True)
+        fail_body = '''
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+record = {"kind": "native", "binary": name, "args": sys.argv[1:],
+          "cwd": os.getcwd(), "target_dir": os.environ.get("CARGO_TARGET_DIR")}
+with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps(record) + "\\n")
+if name == "fgit-registry-check" and "--require-observed-linkage" in sys.argv[1:]:
+    print("IncompleteObservedLinkage", file=sys.stderr)
+    sys.exit(1)
+print("caller tool executed")
+'''
+        proc_fail = subprocess.run(
+            [sys.executable, "-B", str(sn_root / "scripts/verify_release_single_node.py"), "--repo-root", str(sn_root)],
+            cwd=sn_root,
+            env={**sn_env, "TEST_NATIVE_BODY": fail_body},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc_fail.returncode, 1, proc_fail.stderr + proc_fail.stdout)
+        fail_rows = [json.loads(line) for line in sn_log.read_text().splitlines()]
+        self.assertFalse(any(r["kind"] == "run_all" for r in fail_rows))
+        fail_rec = json.loads(proc_fail.stdout.splitlines()[-1])
+        self.assertEqual(fail_rec["refusal_cause"], "prerequisite_constitution_failed")
+        self.assertIn("IncompleteObservedLinkage", proc_fail.stderr)
+
+        # 3. AC 3 negative control: stripping FGIT_REQUIRE_OBSERVED_LINKAGE from single_node_campaign.py
+        #    drops --require-observed-linkage from the checker invocation.
+        camp_path = sn_root / "scripts/single_node_campaign.py"
+        orig_camp = camp_path.read_text()
+        self.assertIn('check_env["FGIT_REQUIRE_OBSERVED_LINKAGE"] = "1"', orig_camp)
+        camp_path.write_text(
+            orig_camp.replace('check_env["FGIT_REQUIRE_OBSERVED_LINKAGE"] = "1"',
+                              'check_env["FGIT_REQUIRE_OBSERVED_LINKAGE"] = "0"')
+        )
+        subprocess.run(["git", "commit", "-am", "mutate switch"], cwd=sn_root, check=True, capture_output=True)
+        sn_log.unlink(missing_ok=True)
+        subprocess.run(
+            [sys.executable, "-B", str(sn_root / "scripts/verify_release_single_node.py"), "--repo-root", str(sn_root)],
+            cwd=sn_root,
+            env=sn_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        mut_rows = [json.loads(line) for line in sn_log.read_text().splitlines()]
+        mut_const = next(
+            r for r in mut_rows
+            if r["kind"] == "native" and r["binary"] == "fgit-registry-check" and r["args"][0] == "constitution"
+        )
+        self.assertNotIn("--require-observed-linkage", mut_const["args"])
 
     def test_license_refusal_precedes_any_cargo(self):
         _, rows = self.invoke("release", 3, {"TEST_LICENSE_EXIT": "3"})
