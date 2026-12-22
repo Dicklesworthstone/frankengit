@@ -9,10 +9,10 @@ This section replaces the December 18 decision, counts and work order. Older sec
 ### The five questions
 
 1. **What works?** Over HTTP and SSH, stock Git can clone, fetch and push in both hash formats. Pull requests, issues, reviews, protected branches, HTTP webhooks, search, single-repository backup and restore, basic Git LFS and local repair exist and have real tests. A random sample of closed beads mostly holds up: 20 of 29 fully delivered, 9 partly, none empty.
-2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. Two rarer fetches give a wrong result without an error (gap 28). An agent on the same machine can act as its own independent verifier.
+2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. Two rarer fetches give a wrong result without an error (gap 28). A power cut can undo a push that was acknowledged, or leave a repository unreadable (gap 36). In a repository with a `.gitattributes` file, the default merge reports a conflict for every file that both sides changed (gap 12). An agent on the same machine can act as its own independent verifier.
 3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
-4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, five while the live server was being moved and the required suites were run, one in the final code scan and two from generated Git sessions. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
-5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 35 in the bridge plan. Two goals work completely today, and 52 work in part.
+4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, five while the live server was being moved and the required suites were run, one in the final code scan, two from generated Git sessions and one from simulated power cuts. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
+5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 36 in the bridge plan. Two goals work completely today, and 52 work in part.
 
 ### What FrankenGit already does that is worth showing
 
@@ -30,7 +30,7 @@ This is the project's best argument, and nobody could find it. It is now the REA
 
 ### Four causes behind the gaps
 
-Fixing 35 gaps one by one would repeat the same repair several times. Most come from four causes.
+Fixing 36 gaps one by one would repeat the same repair several times. Most come from four causes.
 
 **A. The caller supplies a fact that the repository should supply** (gaps 6, 9, 15, 17). The agent's verifier brings its own key. The evidence exporter picks its own rank. The merge request names its own reviewers. The receipt states an isolation that nobody measured. *The right design is already in the code.* A required check (`RequiredWorkflowCheck`, `crates/fgit-forge/src/event/protection.rs:91`) names an administrator-chosen publisher, must match the exact commit, and only the newest result counts. Apply those three rules to verifiers, outside evidence and reviews, and do not invent four more designs.
 
@@ -89,7 +89,7 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | 3 | Serve a team over SSH and HTTP | PARTIAL | Critical | Partly | Four idle connections stop HTTP; a fix landed in `cc9ea032e` and is not verified (`sd5kt`). No TLS (`x2mv.4.30`). |
 | 4 | Attribute writes and revoke access | PARTIAL | Major | Yes | Command-line and MCP writers name themselves (`zy8q.15`). |
 | 5 | Enforce review and checks | PARTIAL | Major | Yes | Real suites replaced hollow ones; awaiting verification (`esdx`). |
-| 6 | Review, rebase and merge | PARTIAL | Major | Partly | False conflicts on renames, criss-cross refused, a merge commit over HTTP needs a second account. |
+| 6 | Review, rebase and merge | PARTIAL | Major | Partly | Of 122 real merges that stock Git makes cleanly, `fg` makes 95 (`euhq1`, `jom8r`). Criss-cross refused, a merge commit over HTTP needs a second account. |
 | 7 | Keep issue and inbox history | PARTIAL | Major | Partly | Issues plus pull requests stop at 16,384 (`x2mv.4.7`). |
 | 8 | Events and webhooks | PARTIAL | Major | Partly | HTTP works, HTTPS refuses. Compacting the outbox drops undelivered webhooks (`n0x85`). `fg046b` is a release owner. |
 | 9 | Browser and terminal UI | PARTIAL | Minor | Yes | Browser UI is real. No terminal UI (`fg094`). |
@@ -99,7 +99,7 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | 13 | Recover after losing a host | PARTIAL | Critical | Partly | One repository restores. The installation backup is incomplete. |
 | 14 | Object storage off the node | STUB | Major | Yes | No crate depends on `fgit-object-store`† (`x2mv.4.61`). |
 | 15 | Migrate an organisation | PARTIAL | Major | Partly | No archive import yet (`zy8q.29` onward). Members and teams have no owner. |
-| 16 | One terminal decision | PARTIAL | Major | Yes | Automatic checkpoints run in one server mode. |
+| 16 | One terminal decision | PARTIAL | Critical | Partly | Holds under `kill -9`. A power cut can undo an acknowledged decision (`9kt0k`, `owayu`). Automatic checkpoints run in one server mode. |
 | 17 | Sustained writes | WRONG_APPROACH | Critical | Partly | One writer, no batching across sessions (`x2mv.4.9`). On slow storage every second push of a single client is refused (`ui81z`). |
 | 18 | ATP transfer | PARTIAL | Minor | Yes | Encrypted by default. Collision screening landed in `263c8377e`, not verified (`k9a94`). |
 | 19 | Shared workspaces | PARTIAL | Minor | Yes | Works on Linux. No sharing on macOS†. |
@@ -138,7 +138,7 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | 1 | Pure Rust, no unsafe, one runtime | PARTIAL | Major | Partly | Holds, with one recorded exception. The strict link check is off. |
 | 2 | Tier-A Git matrix | PARTIAL | Critical | Yes | `fg019c`, `fg090`, `erh3` |
 | 3 | Transaction invariants under faults | PARTIAL | Major | Yes | `x2mv.4.81`, plus gap 18 |
-| 4 | Durability and clean restore | PARTIAL | Critical | Partly | No restore on a second host (`zy8q.12`); incomplete backup |
+| 4 | Durability and clean restore | PARTIAL | Critical | Partly | The new head is never synced (`9kt0k`, `iq68j`); no restore on a second host (`zy8q.12`); incomplete backup |
 | 5 | Batching meets throughput goals | WRONG_APPROACH | Critical | Partly | `x2mv.4.9`, `x3lm` |
 | 6 | TreeFS end to end | PARTIAL | Minor | Partly | Two crash drills written today; no mount (`mwck`) |
 | 7 | ATP optional and identical | PARTIAL | Minor | Yes | `k9a94` landed, not verified |
@@ -210,18 +210,20 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 | 7 | Stored bytes over packed bytes, this project and asupersync | 109x and 500x (December 9) | 2x | Path-based deltas stay above 2x in the prototype |
 | 8 | Pushes per publication when 16 wait | 1 | More than 8 | Shared publication raises p99 for a single writer |
 | 11 | Kinds of data missing from the daily backup | 3 | 0 | |
-| 12 | Clean merges that differ from stock Git | None seen; 2 of 2 tried cases refuse or conflict wrongly | 0, with refusals listed | |
+| 12 | Real merges with stock Git's result, of those it makes cleanly | 95 of 122 (42 of 44 on Flask and Requests, 53 of 78 on projects with large files). No wrong clean tree. | 98%, and never a wrong clean tree | A wrong clean tree appears |
 | 13 | Commands a newcomer must find for themselves | 3 before December 22, 0 with the new README | 0 | |
 | 14 | First-use commands without usable help | 5, `fg --help` included | 0 | |
 | 16 | Default repositories that can prove a read | None | All new ones | The Merkle layout fails the cost rule |
 | 21 | Finished parts without effect | At least 12, and two crates | 0 | |
+| 36 | Disk states after a simulated power cut that lose an acknowledged push or do not open | Every state without the unsynced log; 18 of 20 with a half-finished checkpoint | 0 | The fix costs a single push more than 10% |
 
-**The shortest road to a release.** The exit test `zy8q.19` has 31 open beads in front of it. Some were added so that a release can be installed and started from its README, and three are defects found on December 22 (`015yy`, `ui81z`, `0tih0`). They split into six lanes that can run at the same time.
+**The shortest road to a release.** The exit test `zy8q.19` has 34 open beads in front of it. Some were added so that a release can be installed and started from its README, and six are defects found on December 22 (`015yy`, `ui81z`, `0tih0`, `iq68j`, `9kt0k`, `owayu`). They split into seven lanes that can run at the same time.
 
 | Lane | Work, in order | Who |
 | --- | --- | --- |
 | Verify what exists | `x2mv.1.1`, `x2mv.1.2`, `fg051b`, `fg088`, `fg083b`, `ivb5`, `x2mv.4.84` | A verifier. No code is expected. |
 | Know the distance | `0tih0` (the harness), `olg41`, then `e7vsp`, then a bead for each failure | One implementer, on a reserved build machine |
+| Keep what was acknowledged | `iq68j` (a newer `fsqlite`), then `owayu`, then `9kt0k`; prove them with `i3dqf` | One implementer who knows the authority store |
 | Safe to expose | `sd5kt` (landed, needs a verifier); `ui81z`; `015yy`; `fg019c`; `fg046b`; `utb5q` (backup) | One implementer each |
 | Build and sign | `x2mv.4.81`, `0zjt`, `4x9ar`, `p8ei0` (landed, needs a verifier), then `fg035` | One implementer; the owner signs |
 | Let a stranger start | `2mbus` (first screen of the README) and `0javs` (the quickstart as a test): both done, waiting for a verifier | A verifier |
@@ -229,9 +231,9 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 
 The first lane is the cheapest: seven beads need reading and running, not writing. The last complete run of all package tests was on December 12, with 46 of 49 packages green.
 
-**Capacity.** Between December 7 and 22 the project created 309 beads and closed 194, so open work grew by 115. This assessment added 55 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
+**Capacity.** Between December 7 and 22 the project created 320 beads and closed 194, so open work grew by 126. This assessment added 63 of them, and the last eight make that worse: seven are defects or their proof, one is deferred. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
 
-**Order.** (a) What stops a release: 1 to 5, 34. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31, 35. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
+**Order.** (a) What stops a release: 1 to 5, 34, 36. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31, 35. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
 
 #### Critical
 
@@ -373,6 +375,22 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Proof:* interoperability with stock Git and curl, certificate errors, slow handshakes.
 - *Needs:* the dependency decision in `x2mv.4.14`. *Size:* L. *Closed by existing beads:* yes.
 
+**Gap 36. A power cut can undo an acknowledged push or damage the repository** (outcomes 13, 16; DoD 3, 4)
+- *Now:* the server syncs every object and then answers "ok" without ever syncing the log that holds the new repository head. Process kills cannot show this, and all our crash tests kill processes. On copies built to match what a disk may hold after a power cut, in both hash formats:
+
+  | What the disk kept | Result |
+  | --- | --- |
+  | Objects, but not the log | The branch is back at the commit before the push. `fg doctor` exits 0. (`9kt0k`) |
+  | The complete log and an old `-shm` index | The same. So syncing the log alone does not fix it. (`owayu`) |
+  | Half of a checkpoint and only the header of the log | 12 of 20 stores do not open. In 6 more `fg doctor` exits 0 and the refs cannot be read. (`iq68j`, `00ziy`) |
+  | Half of a checkpoint and the complete log | 6 of 6 open at the newest commit. |
+
+- *Cause:* `fgit-authority-fsqlite` never sets `PRAGMA synchronous`, and the library's default does not sync commits. The contract (section 9) puts durability before visibility. If a sync at commit did fail, today's code would tell the client that nothing was applied, although the record may be in the log.
+- *Target:* whatever was acknowledged is there after any power cut that POSIX allows, or the store refuses in words.
+- *Steps:* in this order: `fsqlite` 0.4.13, which syncs the log before a checkpoint and fits our runtime (`iq68j`); have the first process that opens a store rebuild the index, where I found no published version that does this for a store opened for writing (`owayu`); sync every authority commit, then exempt only staging, and report a failed sync as an unknown outcome (`9kt0k`). Independent of these, make `fg doctor` follow the head (`00ziy`).
+- *Proof:* a suite that records the server's real writes and syncs, builds the possible disk states and opens each one (`i3dqf`). It must find all three defects on the old commit.
+- *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
+
 #### Major
 
 **Gap 11. The daily backup is incomplete and does not say so** (outcomes 13, 44; DoD 4)
@@ -383,10 +401,19 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
 
 **Gap 12. Merge reports conflicts that stock Git does not** (outcome 6)
-- *Now:* only identical files count as renamed (`crates/fgit-diff/src/lib.rs`, `exact_object_renames`), so a branch that renames and edits a file conflicts with any edit on the other side. The default profile refuses histories with two merge bases and prints a raw debug value.
+- *Now, measured on 144 real merges from six repositories:* stock Git makes 122 cleanly, and `fg` gives the same tree for 95. The other 27 fail for these reasons, and none for a rename:
+
+  | Cause | Merges | Where |
+  | --- | ---: | --- |
+  | Limits: 1 MiB for three versions of a file together, 16,384 lines for two, a diff that runs out after a few dozen changed lines in a long file | 20 | `crates/fgit-forge/src/preparation.rs` near line 1028 (`euhq1`) |
+  | Any `.gitattributes` file at all. 78 of the 198 projects on this machine have one. | 5 | `preparation/attributes.rs`, `Legacy(true)` (`jom8r`) |
+  | `merge=union`, which no profile supports | 2 | `t1hi7`, deferred |
+
+- *First steps, before any rename work:* make the finished `builtin-attributes-v1` profile the default; raise the limits and use the finished compact diff. The compact diff without new limits recovers only 3 of the 20.
+- *Also:* only identical files count as renamed (`crates/fgit-diff/src/lib.rs`, `exact_object_renames`), so a branch that renames and edits a file conflicts with any edit on the other side. The default profile refuses histories with two merge bases and prints a raw debug value.
 - *Target:* the default merge agrees with pinned Git on a declared corpus, and every difference is listed. The two kinds of error are not equal: an unnecessary conflict costs minutes, a wrong clean merge costs trust. The second must be zero at every step.
 - *Steps:* an exact similarity search in pure Rust (idea 3 below); a default profile with rename detection and recursive bases; directory renames refused with a clear message; readable errors.
-- *Proof:* a differential corpus against pinned Git 2.54.0 covers rename plus edit on either side, rename/rename, rename/delete, criss-cross and directory renames, in both hash formats.
+- *Proof:* a differential corpus against pinned Git 2.54.0 covers rename plus edit on either side, rename/rename, rename/delete, criss-cross and directory renames, in both hash formats. A second part replays real merges (`lzcdj`), because the invented cases would not have shown the two main causes.
 - *Needs:* the Git oracle fix in `mey1`. *Size:* L. *Closed by existing beads:* **no.**
 
 **Gap 13. No way in for a newcomer** (outcomes 39, 44; DoD 20)
@@ -416,7 +443,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Target:* the push works whenever the repository already has the missing parents, and is refused with Git's own message when it does not.
 - *Steps:* accept and bound the packets; treat them as a hint and check history against the repository itself; never store a history with a hole (`7e4pl`).
 - *Proof:* depth 1 and depth 3, over HTTP and SSH, in both hash formats, compared with stock Git's server. A shallow clone of another repository is refused beside them.
-- *Also here, found by generated sessions:* `git fetch --deepen` on a complete clone hides its history (`kv3ag`), and over protocol 0 and 1 a plain fetch can miss a new tag (`nmozk`). Both exit 0. Both have a known cause in `crates/fgit-node/src/upload_visibility/`. The generator itself becomes a suite (`2zmpv`).
+- *Also here, found by generated sessions:* `git fetch --deepen` on a complete clone hides its history (`kv3ag`), and over protocol 0 and 1 a plain fetch can miss a new tag (`nmozk`). Both exit 0. The first was copied faithfully from the pinned Git 2.54.0, which has the same fault as a server; Git corrected it in 2.55.0. Matching the pin is therefore not always right, and `docs/SHALLOW_FETCH_SERVING.md` has to name the departure. Both have a known cause in `crates/fgit-node/src/upload_visibility/`. The generator itself becomes a suite (`2zmpv`).
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
 **Gap 29. Compacting the outbox loses undelivered webhooks** (outcomes 7, 8, 48)
@@ -577,6 +604,7 @@ flowchart LR
   subgraph now["Start now, nothing blocks these"]
     G1["1: gate and first full run"]
     G3["3: HTTP lockout"]
+    G36["36: acknowledged means on disk"]
     G5["5: deploy current build"]
     G6["6: verifier trust"]
     G11["11: complete backup"]
@@ -599,6 +627,8 @@ flowchart LR
   G8["8: shared publication"]
   G1 --> G2 --> G4 --> REL
   G3 --> REL
+  G36 --> REL
+  G36 --> G8
   G5 --> REL
   G13 --> G25
   G11 --> G25
@@ -622,7 +652,7 @@ flowchart LR
 
 ### How the plan changed
 
-Four rounds revised it in place.
+Five rounds revised it in place.
 
 | Round | What changed | What it corrected |
 | --- | --- | --- |
@@ -630,6 +660,7 @@ Four rounds revised it in place.
 | 2, `1596b9a4f` | Where each trusted fact comes from, batching without a tuned window, results that expire only when an input changes, backups that prove a restore, ways the plan could fail | The plan relied on a controller that nothing had shown to be necessary |
 | 3 | Combined deltas, a limit in bytes, exact rename search, proof of absence, a stopping rule for samples | The plan and an earlier comment on `zy8q.51` asked for an explanation that `docs/DELTA_STORAGE_PROTOTYPE.md` §4 already gives. The accepted storage profile contains a cap that misses its own target. |
 | 4 | Every idea had to pass a short experiment first. Three contracts, two new defects, five ideas dropped, seven beads deferred | The first three rounds cited known results but gave no scores, no comparison with a plain alternative and no fallback rule. The December 18 rounds gave all of that on paper and measured little of it. |
+| 5 | Three questions that nobody had asked the running program. Gap 36 is new, gap 12 has another order, eight beads | The plan fixed merges in the order that seemed likely, not the order that real merges need. It took crash safety for granted, because every crash test passed. |
 
 #### Round 4: ideas that had to pass an experiment
 
@@ -671,7 +702,7 @@ A score multiplies guesses. None of these guesses was tested before the code was
 
 **The two new defects.** Both were repeated by hand with plain Git commands.
 
-- `git fetch --deepen=1` on a complete clone of four commits leaves one visible commit and exits 0. Stock Git leaves all four (`kv3ag`).
+- `git fetch --deepen=1` on a complete clone of four commits leaves one visible commit and exits 0. Stock Git 2.56.1 leaves all four; the pinned 2.54.0 has the same fault (`kv3ag`).
 - Over protocol 0 and 1, a plain `git fetch` misses a new tag `v1` when `v1.0` also exists, and exits 0. Current Git clients use protocol 2 and are not affected (`nmozk`).
 
 The sessions covered 45 kinds of clone, fetch, push and `ls-remote` over HTTP. Apart from the known shallow push and these two, `fg` gave stock Git's result, with no wrong object, no lost ref and no crash. After the first two kinds were set aside, 113 sessions with more commands showed one more difference, an intended one. This says something about those commands only: not about SSH, two clients at once, or a server that stops in the middle.
@@ -687,6 +718,45 @@ The sessions covered 45 kinds of clone, fetch, push and `ls-remote` over HTTP. A
 | Campaigns that test several controllers together | Most of them are not in use. Seven beads are deferred until their parts have callers (`x3lm`, `5a6t`, `3a9ci`, `gbvi9`, `64zbq`, `8wmnz`, `l6r7w`). |
 
 The rest of the graveyard's own top-ten list is either already here (S3-FIFO caches, RaptorQ, leapfrog joins, the evidence ledger, and the fast hash table that Rust's standard library uses), needs unsafe code that this project forbids (epoch reclamation, sequence locks), or solves a problem that one machine does not have (SWIM membership).
+
+#### Round 5: ask the running program
+
+Round 4 let ideas compete. Round 5 started from three questions, each with an experiment that takes about a minute: what is on disk when the client hears "ok", what happens to real merges, and what is true when several clients push while the server is killed.
+
+| | 1. Acknowledged means on disk | 2. Disk states from real traces | 3. Real merges decide the merge work |
+| --- | --- | --- | --- |
+| Problem, measured | The log with the new head is synced 0 times in a server's life | All crash tests kill a process, so a missing sync is invisible | 27 of 122 clean merges fail, none for the reason the plan put first |
+| Method | Write-ahead rule and group commit (graveyard, storage sections) | Record writes and syncs, then build the states a file system may leave (ALICE, 2014; CrashMonkey, 2018) | Differential testing on histories instead of invented cases; Myers' diff storing only reachable cells |
+| Experiment | System-call traces, one with `io_uring` off; copies with single files left behind | The same, plus half-finished checkpoints with random halves | 144 merges rebuilt from six repositories |
+| Result | Three defects | They were found within an hour; `fg005b` with 14 kill sites could not see them | Two causes explain all 27; one fix already exists and is not the default |
+| Plain alternative | One sync of the log: tried on copies, still loses pushes when the index is old | More kill tests: 36 random kills, 281 acknowledged pushes, nothing lost | Only switch to the compact diff: recovers 3 of 20 |
+| Score | 5×5×4 / (2×1) = 50, tier S | 5×5×4 / (3×1) = 33, tier S | 4×5×3 / (2×1) = 30, tier S |
+| Relevance, of 5 | 4.9 | 4.7 | 4.5 |
+| Way in | Newer library first, then the safe setting everywhere, then exemptions | Optional suite, required once the three defects are fixed | New default profile; old names keep their behaviour |
+| Budget and what happens at the limit | One sync costs 2.5 ms (p90 5.1 ms); eight per push about 11% | One minute per shard and a disk cap; stops and says so | Memory and work limits per merge and in total; above them a refusal that is not called a conflict |
+| Cost of being wrong | Too few syncs: work is lost. Too many: milliseconds. So sync unless exempted. | A missed state: false confidence. So it prints what it does not cover. | A wrong clean tree costs trust, a refusal minutes |
+| Calibration and trigger | None needed; the exemptions go if a new disk state loses data | The plain `kill -9` control must pass in every run | The target share is measured per release |
+| Fallback | Sync every commit | Reports `unsupported` without a tracer | The profile can still be named |
+| Proof that behaviour is unchanged | Same decisions, same bytes; only the moment of the sync moves | Test only | Same trees for every merge that works today |
+| Target | 0 lost pushes; a single push at most 10% slower | Finds all three defects on the old commit | 98% of clean merges |
+| Main risk | Declared finished after the first of the three fixes | A state that cannot happen raises a false alarm | Hostile input at the larger limits |
+| Interference | With batching: one sync for many pushes. Measure batching only after this fix. | None | With the queue: many merges at once share one budget |
+| To repeat it | Tables and steps in the beads | Same | Method and figures in `lzcdj` and `euhq1` |
+| Existing code | `fsqlite` 0.4.13; `asupersync` stays at 0.5.0 | None that fits; the tracer is `strace` | `MyersCompact` and `builtin-attributes-v1` in this workspace |
+| Papers | Known results, not reread for this round | Same | Same |
+| Undo | One setting; the library version | Remove one manifest row | Old profile names stay valid; the bead lists each place that picks the default |
+| Owner | `iq68j`, `9kt0k`, `owayu`, `00ziy` | `i3dqf` | `jom8r`, `euhq1`, then `lzcdj` |
+
+**What held up.** Five clients pushed to three branches while the server was killed and restarted at random. In 36 kills and 281 acknowledged pushes nothing was lost, every branch history had a valid order, and the server was back within 0.6 s each time. The checker was tested by hiding one acknowledged push, and it noticed 6 of 6 times. This now belongs to the generated sessions (`2zmpv`).
+
+**What was dropped.**
+
+| Idea | Why |
+| --- | --- |
+| Make a single push faster | It takes as long as a push to stock Git over HTTP: 179 and 174 ms in SHA-1, 139 and 137 ms in SHA-256, inside the spread of the controls |
+| A diff that needs only linear memory | No measured file needs more than 4.8 million cells; the compact form is enough |
+| Rename detection as the first merge step | None of the 27 failures is a rename. The bead stays, at P2. |
+| Sync the `-shm` index as well | A sync per commit, and a torn index would still be trusted |
 
 ### The December 18 defects G1–G14
 
@@ -708,7 +778,7 @@ The rest of the graveyard's own top-ten list is either already here (S3-FIFO cac
 
 ### How the beads were reviewed
 
-The first set had 13 beads. The set has 55 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times to the first 51. The last four were each checked once against the code after filing.
+The first set had 13 beads. The set has 63 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times to the first 51, once to the next four, and four times to the eight of ambition round 5. An independent reviewer did the second of those four and found 12 errors. The worst: the fix for the lost push would have looked finished while the push was still lost, one criterion asked for something that no version can do, and the merge change missed nine places that choose the default.
 
 | Round | How | What it changed |
 | --- | --- | --- |
@@ -741,6 +811,8 @@ After the fifth round, a scan of the code for unused parts and dropped errors le
 - The two new crash drills passed at `86395967d`. None of the three edited suites has a passing run yet: two failed because of gap 34, and the third was stopped when the shared temporary disk was full.
 - The scan for unused parts compares names in the text of the code. It can miss an unused part whose name is common, and I searched by hand only the ones listed.
 - MCP tools were not called one by one.
+- The power-cut states were built by hand on copies, for `fsqlite` 0.4.10 and small repositories. No machine was switched off, and nothing here says how often such a state occurs. A file system that writes in order, as ZFS does, is less exposed.
+- The merge sample is 24 random merges from each of six repositories. Four are by one author and have unusually large files. Histories with several merge bases and merges where one side changed nothing were left out. The issue tracker's folder was removed from the trees.
 - The generated sessions ran over HTTP with one client at a time, mostly on tiny repositories, against stock Git 2.56.1 and not the pinned 2.54.0. They ended when the disk was nearly full.
 - The storage table counts every object reachable from any ref in local clones on December 22. It estimates what whole-object storage would hold; only the first forge was measured on disk.
 - "No bead" means that searches of titles, descriptions and acceptance text found none.
