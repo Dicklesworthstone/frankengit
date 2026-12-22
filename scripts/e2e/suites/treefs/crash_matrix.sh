@@ -22,11 +22,10 @@
 set -euo pipefail
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/e2e/lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
-REPOSITORY_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
-
-fge_init
+fge_init suites-treefs-crash_matrix
 fge_context helper_runtime python3
 fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
@@ -35,8 +34,6 @@ fge_phase setup
 work=$(fge_tempdir crash-matrix)
 probe_dir="$work/containment-probe"
 mkdir -p "$probe_dir"
-
-procs_before=$(pgrep -c -u "$(id -u)" -f 'fgit-treefs' 2>/dev/null || printf '0')
 
 fge_context suite_scope 'GIT_TREE_FS §14 eleven-point interruption matrix; eight points exercised against real code; durable journal, lazy fetch and FUSE do not exist'
 
@@ -49,7 +46,7 @@ fge_phase action
 # runner's own captures belong outside the directory checked for residue.
 # Preserve the exit code through set -e so the assertion records failures.
 fge_cargo_test FG-076-MATRIX-001-run TMPDIR="$probe_dir" \
-  -p fgit-treefs --test crash_matrix -- --nocapture || true
+  -p fgit-treefs --test crash_matrix --isolate-process-group -- --nocapture || true
 matrix_exit=$FGE_LAST_EXIT
 
 fge_phase assert
@@ -64,9 +61,27 @@ fge_assert_exit FG-076-MATRIX-001 0 "$matrix_exit" \
 # no I/O and issues no fetch -- so those two are vacuous here and are NOT claimed
 # as passes. The two that are real properties of the run are checked.
 # ---------------------------------------------------------------------------
-procs_after=$(pgrep -c -u "$(id -u)" -f 'fgit-treefs' 2>/dev/null || printf '0')
-fge_assert_eq FG-076-MATRIX-002 "$procs_before" "$procs_after" \
-  'the matrix leaves no fgit-treefs process behind after closure'
+group_state=$(python3 -IB - "${FGE_TEST_LOG%/*}/test.pgid" <<'PY'
+import os, pathlib, sys
+try:
+    group = int(pathlib.Path(sys.argv[1]).read_text())
+    if group <= 1:
+        raise ValueError("invalid test process group")
+except (OSError, ValueError) as error:
+    print(f"unavailable: {error}")
+else:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        print("empty")
+    except OSError as error:
+        print(f"unavailable: {error}")
+    else:
+        print(f"surviving process in group {group}")
+PY
+)
+fge_assert_eq FG-076-MATRIX-002 empty "$group_state" \
+  'the matrix leaves no process in its private host test group after closure'
 
 leftover=$(find "$probe_dir" -mindepth 1 -print -quit)
 fge_assert_eq FG-076-MATRIX-003 '' "$leftover" \
@@ -91,7 +106,7 @@ rm -f -- "$probe_dir/planted-artifact"
 # and still exit 0.
 # ---------------------------------------------------------------------------
 fge_phase action
-fge_cargo_test FG-076-MATRIX-005-run \
+fge_cargo_test FG-076-MATRIX-005-run TMPDIR="$work" \
   -p fgit-runner --test sparse_workspace process_death_ -- --nocapture || true
 host_exit=$FGE_LAST_EXIT
 host_passed=no

@@ -34,12 +34,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let base = if Path::new("/dev/shm").is_dir() {
-            PathBuf::from("/dev/shm")
-        } else {
-            std::env::temp_dir()
-        };
-        let workspace_plan = base.join(format!(
+        // Keep host writes and crash recovery on the suite's scratch filesystem.
+        let workspace_plan = std::env::temp_dir().join(format!(
             "fgit-host-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ assert Path.cwd().name == "fgit-identity"
 assert Path(os.environ["CORPUS"]).read_text() == "caller input"
 assert sys.argv[1:] == ["chosen", "--nocapture"]
 mode = os.environ["MODE"]
+if mode == "group":
+    assert os.getpgrp() == os.getppid()
 stream = sys.stderr if mode == "stderr" else sys.stdout
 if mode in ("stderr", "split"):
     print("x" * 20480, file=sys.stderr)
@@ -75,6 +78,23 @@ assert "CORPUS" not in os.environ
 assert "chosen" not in args and "--nocapture" not in args
 if mode in ("103", "120"):
     sys.exit(int(mode))
+if mode.startswith("busy"):
+    counter = target / "builds"
+    with counter.open("a") as file:
+        print("attempt", file=file)
+    if counter.read_text().count("attempt") == 1:
+        started = mode == "busy-started"
+        marker = "RCH_EXTERNAL_DEADLINE:8198a7ff-1fb2-4a59-afe5-dfe7e4b04b70_CPU_BUDGET:"
+        print(marker + json.dumps(dict(reason="capacity_busy", started=started)), file=sys.stderr)
+        if mode == "busy-uncertain":
+            print("[RCH] remote test-worker completion unconfirmed; ownership retained for recovery",
+                  file=sys.stderr)
+            sys.exit(1)
+        if mode == "busy-output":
+            print("compiler output")
+        print("[RCH] remote test-worker did not start: remote worker CPU admission refused: capacity_busy",
+              file=sys.stderr)
+        sys.exit(101 if mode == "busy-failed" else 120)
 host = args[args.index("--target") + 1]
 local = mode == "local"
 if "--all-targets" in args or "--lib" in args:
@@ -171,6 +191,46 @@ class CargoHarness(unittest.TestCase):
         if absent_failed:
             self.assertIn(b"absent: forbidden diagnostic", run.stderr)
         return status, host, (int(passed), int(failed), int(ignored)), Path(log), run.stderr
+
+    def test_retry_requires_a_confirmed_pre_start_refusal(self):
+        status, host, counts, log, _ = self.run_case("busy")
+        self.assertEqual((status, host, counts), ("ok", "remote", (1, 0, 0)))
+        diagnostics = (log.parent / "build.stderr").read_text()
+        self.assertIn("capacity_busy", diagnostics)
+        self.assertIn("test-worker", diagnostics)
+        self.assertIn("worker diagnostics", diagnostics)
+        self.assertNotIn("capacity_busy", log.read_text())
+        for mode, rc in (("busy-started", 120), ("busy-output", 120),
+                         ("busy-uncertain", 1), ("busy-failed", 101)):
+            with self.subTest(mode=mode):
+                status, _, counts, log, _ = self.run_case(mode, expected=rc)
+                self.assertEqual(counts, (0, 0, 0))
+                self.assertEqual(log.read_bytes(), b"")
+                self.assertEqual(status, "build_failed" if rc == 101 else "environment")
+
+    def test_disk_prelaunch_requires_matching_terminal_and_no_conflicting_evidence(self):
+        classify = runpy.run_path(str(E2E / "helpers/cargo_test.py"))["prelaunch_refusal"]
+        marker = ('RCH_EXTERNAL_DEADLINE:cd54391b-d173-487c-8139-964506f8b252_DISK_BUDGET:'
+                  '{"reason":"admission","growth_bytes":0,"started":false}\n')
+        terminal = ('[RCH] remote node-a stopped [RCH-E330]: '
+                    'remote_build_disk_budget_exceeded: admission (growth 0 bytes)\n')
+        self.assertEqual(classify(marker * 2 + terminal), "node-a")
+        for log in (terminal, marker, marker + terminal + "completion unconfirmed",
+                    marker.replace("false", "0") + terminal,
+                    marker.replace('bytes":0', 'bytes":1') + terminal,
+                    marker + marker.replace("false", "true") + terminal,
+                    marker + '{"reason":"compiler-artifact"}\n' + terminal):
+            with self.subTest(log=log):
+                self.assertIsNone(classify(log))
+
+    def test_only_the_host_test_joins_the_private_process_group(self):
+        status, _, counts, log, _ = self.run_case(
+            "group", "--test", "account_security", "--isolate-process-group")
+        self.assertEqual((status, counts), ("ok", (1, 0, 0)))
+        pgid = int((log.parent / "test.pgid").read_text())
+        self.assertGreater(pgid, 1)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pgid, 0)
 
     def test_both_streams_and_negative_checks(self):
         for mode in ("local", "stdout", "stderr", "split"):

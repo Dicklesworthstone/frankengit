@@ -85,6 +85,79 @@ def project_worker_path(row, directory, native, target):
     return True
 
 
+class UnconfirmedBuild(subprocess.CalledProcessError):
+    """RCH retained ownership for recovery. No replay is safe."""
+
+
+def prelaunch_refusal(stderr):
+    """Match only RCH's confirmed no-start outcomes, never a marker alone."""
+    if "unconfirmed" in stderr or "automatic replay is unsafe" in stderr:
+        return None
+    notices = [line for line in stderr.splitlines() if line.startswith("[RCH]")]
+    markers = {line for line in stderr.splitlines() if line.startswith("RCH_EXTERNAL_DEADLINE:")}
+    if len(notices) != 1 or len(markers) != 1:
+        return None
+    marker = re.fullmatch(
+        r"RCH_EXTERNAL_DEADLINE:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}_(CPU|DISK)_BUDGET:(.*)",
+        markers.pop())
+    if not marker or any(line.lstrip().startswith("{") for line in stderr.splitlines()):
+        return None
+    try:
+        data = json.loads(marker[2])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("started") is not False:
+        return None
+    if marker[1] == "CPU" and data.get("reason") == "capacity_busy":
+        terminal = r"did not start: remote worker CPU admission refused: capacity_busy\b"
+    elif marker[1] == "DISK" and data.get("reason") == "admission" and data.get("growth_bytes") == 0:
+        terminal = r"stopped \[RCH-E330\]: remote_build_disk_budget_exceeded: admission\b"
+    else:
+        return None
+    match = re.match(r"\[RCH\] remote ([\w.-]+) " + terminal, notices[0])
+    return match[1] if match else None
+
+
+def capture_build(command, dest, env):
+    """Only the build can be retried. Run each selected test exactly once."""
+    stdout, stderr = dest / "build.stdout", dest / "build.stderr"
+    deadline = time.monotonic() + 900
+    for attempt, delay in enumerate((1, 10, 30, 60, None), 1):
+        with stderr.open("ab") as err:
+            offset = err.tell()
+            start = time.time_ns()
+            try:
+                host.capture(command, stdout, env, stderr=err)
+                return start
+            except subprocess.CalledProcessError as error:
+                if error.returncode not in (1, 120) or stdout.stat().st_size:
+                    raise
+                with stderr.open("rb") as source:
+                    source.seek(offset)
+                    diagnostics = source.read(65537)
+                if len(diagnostics) > 65536:
+                    raise
+                text = diagnostics.decode(errors="replace")
+                if re.search(r"^\[RCH\] remote [\w.-]+ completion unconfirmed;", text, re.M):
+                    print("environment: RCH completion unconfirmed, inspect build.stderr before recovery",
+                          file=sys.stderr)
+                    raise UnconfirmedBuild(error.returncode, error.cmd) from error
+                worker = prelaunch_refusal(text) if error.returncode == 120 else None
+                if not worker:
+                    raise
+                message = f"environment: build refused by {worker} before launch (attempt {attempt})"
+                if delay is None or time.monotonic() + delay >= deadline:
+                    print(message, file=sys.stderr)
+                    raise
+                print(f"{message}, retrying in {delay}s", file=sys.stderr)
+                err.write(f"\n{message}, retrying in {delay}s\n".encode())
+        wake = time.monotonic() + delay
+        while (remaining := wake - time.monotonic()) > 0:
+            if host.STOP_SIGNAL is not None:
+                raise host.Cancelled(host.STOP_SIGNAL)
+            time.sleep(min(remaining, 0.25))
+
+
 def build(args, dest, scratch):
     target = host.absolute_path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     host.require(target != (host.ROOT / "target").resolve(), "expected a private target")
@@ -113,9 +186,7 @@ def build(args, dest, scratch):
         env.pop("RCH_CARGO_JSON_STDOUT", None)
     else:
         env["RCH_CARGO_JSON_STDOUT"] = "1"
-    with (dest / "build.stderr").open("wb") as err:
-        start = time.time_ns()
-        host.capture(command, dest / "build.stdout", env, stderr=err)
+    start = capture_build(command, dest, env)
     records = read_receipt([dest / "build.stdout", dest / "build.stderr"])
     remote = False
     for row in records:
@@ -228,6 +299,7 @@ def main(argv):
     parser.add_argument("dest", type=Path)
     parser.add_argument("--input", action="append", default=[])
     parser.add_argument("--reuse", nargs=2)
+    parser.add_argument("--isolate-process-group", action="store_true")
     parser.add_argument("-p", "--package", required=True)
     parser.add_argument("--test", action="append", default=[])
     parser.add_argument("--lib", action="store_true")
@@ -247,13 +319,19 @@ def main(argv):
         with tempfile.TemporaryDirectory(prefix="fg-suite-") as tmp:
             scratch = Path(tmp)
             directory, programs, machine, pin = prepare(args, dest, scratch)
+            if args.isolate_process_group:
+                # Only the host execution and its descendants inherit this
+                # group. The suite can still find them after reparenting.
+                if os.getpgrp() != os.getpid():
+                    os.setpgid(0, 0)
+                (dest / "test.pgid").write_text(f"{os.getpgrp()}\n")
             run = "local"
             status, rc = execute(programs, directory, test_args, dest, scratch, counts, locations, args.input)
     except host.Cancelled as error:
         status, rc = "cancelled", 128 + error.args[0]
     except subprocess.CalledProcessError as error:
         rc = error.returncode
-        if rc not in (103, 120):
+        if rc not in (103, 120) and not isinstance(error, UnconfirmedBuild):
             status = "build_failed"
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError) as error:
         print(f"host-test: refused: {error}", file=sys.stderr)
