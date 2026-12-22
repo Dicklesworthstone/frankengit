@@ -143,6 +143,15 @@ impl QueueFixture {
             landings,
         )
     }
+    #[must_use]
+    pub fn with_text_edits(format: GitHashAlgorithm, attributes: Option<&[u8]>) -> Self {
+        Self::from_native(
+            native::Fixture::with_text_edits(format, attributes),
+            true,
+            true,
+            true,
+        )
+    }
     fn from_native(
         mut native: native::Fixture,
         reviewed: bool,

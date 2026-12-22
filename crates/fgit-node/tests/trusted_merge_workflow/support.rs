@@ -27,16 +27,27 @@ pub struct Fixture {
     pub workflow: GitOid,
     pub genesis: RepositoryAuthorityHeadId,
 }
+enum History<'a> {
+    Single,
+    Series,
+    TwoSidedText { attributes: Option<&'a [u8]> },
+}
+
 impl Fixture {
     #[must_use]
     pub fn new(format: GitHashAlgorithm, workflow_text: &str) -> Self {
-        Self::with_source_series(format, workflow_text, false)
+        Self::with_history(format, workflow_text, History::Single)
     }
     #[must_use]
     pub fn new_rebase(format: GitHashAlgorithm, workflow_text: &str) -> Self {
-        Self::with_source_series(format, workflow_text, true)
+        Self::with_history(format, workflow_text, History::Series)
     }
-    fn with_source_series(format: GitHashAlgorithm, workflow_text: &str, two_steps: bool) -> Self {
+    #[must_use]
+    pub fn with_text_edits(format: GitHashAlgorithm, attributes: Option<&[u8]>) -> Self {
+        Self::with_history(format, WORKFLOW, History::TwoSidedText { attributes })
+    }
+    fn with_history(format: GitHashAlgorithm, workflow_text: &str, history: History<'_>) -> Self {
+        let two_steps = matches!(history, History::Series);
         let root = loop {
             let path = std::env::temp_dir().join(format!(
                 "fg-merge-workflow-{}-{}",
@@ -62,12 +73,31 @@ impl Fixture {
         let tree = |left: &[u8], right: &[u8]| {
             let a = loose(&path, format, GitObjectKind::Blob, left);
             let b = loose(&path, format, GitObjectKind::Blob, right);
-            loose(
-                &path,
-                format,
-                GitObjectKind::Tree,
-                &tree_bytes(a, b, workflow),
-            )
+            let mut entries = Vec::new();
+            if let History::TwoSidedText { attributes } = history {
+                if let Some(rules) = attributes {
+                    let oid = loose(&path, format, GitObjectKind::Blob, rules);
+                    entries.extend_from_slice(b"100644 .gitattributes\0");
+                    entries.extend_from_slice(oid.as_bytes());
+                }
+                let mut lines: Vec<_> = (1..=40).map(|n| format!("line {n}\n")).collect();
+                if left == b"target\n" {
+                    lines[0] = "target\n".into();
+                }
+                if right == b"source\n" {
+                    lines[39] = "source\n".into();
+                }
+                let oid = loose(
+                    &path,
+                    format,
+                    GitObjectKind::Blob,
+                    lines.concat().as_bytes(),
+                );
+                entries.extend_from_slice(b"100644 f.txt\0");
+                entries.extend_from_slice(oid.as_bytes());
+            }
+            entries.extend_from_slice(&tree_bytes(a, b, workflow));
+            loose(&path, format, GitObjectKind::Tree, &entries)
         };
         let base = loose(
             &path,

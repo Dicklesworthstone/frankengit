@@ -17,6 +17,110 @@ use fgit_forge::{
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, PolicyEpoch};
 
 #[test]
+fn default_attributes_cover_pull_and_queue_preparation_and_reviewed_landing() {
+    const BUILTIN: &str = "builtin-attributes-v1";
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for rule in [
+            "",
+            "* text=auto",
+            "* text=auto eol=lf",
+            "*.sh text eol=lf",
+            "*.png binary",
+            "*.lock linguist-generated=true",
+            "docs export-ignore",
+            "*.rs diff=rust",
+            "*.psd filter=lfs diff=lfs merge=lfs -text",
+            "f.txt merge=union",
+            "f.txt binary",
+        ] {
+            let attributes = (!rule.is_empty()).then_some(rule.as_bytes());
+            let mut f = QueueFixture::with_text_edits(format, attributes);
+            let queue = f.form(MESSAGE);
+            let pull = preparation_form(&f.data, f.epoch);
+            let server = f.start(6, true);
+            let default = queue_prepare(&server.client, &queue, false);
+            let direct = prepare(&server.client, 1, 'd', &pull, false);
+            for (profile, expected_status) in [
+                (BUILTIN, default.status),
+                ("path-merge-v1", if rule.is_empty() { 200 } else { 409 }),
+            ] {
+                let suffix = format!("&profile={profile}");
+                let queued = queue_prepare(&server.client, &(queue.clone() + &suffix), true);
+                let prepared = prepare(&server.client, 1, 'd', &(pull.clone() + &suffix), true);
+                assert_eq!(queued.status, expected_status, "{rule} {profile}");
+                assert_eq!(prepared.status, expected_status, "{rule} {profile}");
+                if profile == BUILTIN {
+                    assert_eq!(default, queued, "{rule}");
+                    assert_eq!(direct, prepared, "{rule}");
+                } else if rule.is_empty() {
+                    for (implicit, explicit) in [(&default, &queued), (&direct, &prepared)] {
+                        assert_eq!(
+                            extract(implicit, f.data.clone()).0.bundle,
+                            extract(explicit, f.data.clone()).0.bundle
+                        );
+                    }
+                } else {
+                    for reply in [queued, prepared] {
+                        assert!(
+                            std::str::from_utf8(&reply.body)
+                                .unwrap()
+                                .contains("attributes_require_driver")
+                        );
+                    }
+                }
+            }
+            assert_eq!(server.finish().accepted_sessions(), 6);
+            f.reopen();
+            if rule.starts_with("f.txt ") {
+                for reply in [direct, default] {
+                    assert_eq!(reply.status, 409);
+                    let report = std::str::from_utf8(&reply.body).unwrap();
+                    assert!(report.contains("\"bundle\":null") && report.contains("662e747874"));
+                    if rule.ends_with("binary") {
+                        assert!(report.contains("\"kind\":\"binary\""));
+                    } else {
+                        assert!(
+                            report.contains("f.txt")
+                                && report.contains(".gitattributes line 1")
+                                && report.contains("merge=union")
+                        );
+                    }
+                }
+                continue;
+            }
+            // Derive the expected tree from the exact merged bytes, independently
+            // of both preparation endpoints and the planner's candidate.
+            use fgit_crypto::{GitObjectKind, git_object_id};
+            let blob = |bytes| git_object_id(format, GitObjectKind::Blob, bytes);
+            let mut tree = Vec::new();
+            if let Some(bytes) = attributes {
+                tree.extend_from_slice(b"100644 .gitattributes\0");
+                tree.extend_from_slice(blob(bytes).as_bytes());
+            }
+            let middle: String = (2..40).map(|n| format!("line {n}\n")).collect();
+            tree.extend_from_slice(b"100644 f.txt\0");
+            tree.extend_from_slice(blob(format!("target\n{middle}source\n").as_bytes()).as_bytes());
+            tree.extend_from_slice(&native::tree_bytes(
+                blob(b"target\n"),
+                blob(b"source\n"),
+                f.native.workflow,
+            ));
+            let expected = git_object_id(format, GitObjectKind::Tree, &tree);
+            for reply in [default, direct] {
+                let (_, metadata) = extract(&reply, f.data.clone());
+                let value = document(metadata.as_bytes());
+                assert_eq!(text_field(&value, "profile"), BUILTIN);
+                assert_eq!(
+                    text_field(field(&value, "candidate"), "tree"),
+                    expected.to_string()
+                );
+            }
+            check_reviewed_landing(f, BUILTIN, expected);
+        }
+    }
+}
+
+#[test]
 fn remote_exact_queue_head_yields_large_unstaged_artifact_then_reviewed_atomic_landing() {
     for (format, profile) in [
         (GitHashAlgorithm::Sha1, "path-merge-v1"),
@@ -24,192 +128,199 @@ fn remote_exact_queue_head_yields_large_unstaged_artifact_then_reviewed_atomic_l
         (GitHashAlgorithm::Sha1, "compact-path-merge-v1"),
         (GitHashAlgorithm::Sha256, "compact-path-merge-v1"),
     ] {
-        let mut f = QueueFixture::new(format, true, true, true);
-        let original_generation = generation(f.node());
-        let original = f
-            .node()
-            .runtime()
-            .block_on(f.node().materialize_admission())
-            .unwrap();
-        let original_refs = original.snapshot().refs.clone();
-        let original_outbox = original.snapshot().outbox.len();
-        let original_objects = original.selected_closure().closure().objects().clone();
+        let f = QueueFixture::new(format, true, true, true);
         let expected_tree = f.expected_tree();
-        let command = f.form(&large_message()) + &format!("&profile={profile}");
-        let server = f.start(4, true);
-        let selected = get(&server.client, "/api/v1/queues/1", 'a');
-        status(&selected, 200);
-        assert!(selected.body.contains("\"order\":[1,2]"));
-        let nonhead = queue_prepare(
-            &server.client,
-            &replace_field(&command, "pull_request", "2"),
-            false,
-        );
-        assert_eq!(nonhead.status, 409);
-        assert!(!nonhead.head.contains("multipart/mixed"));
-        let first = queue_prepare(&server.client, &command, false);
-        let (candidate, metadata) = extract(&first, f.data.clone());
-        assert!(
-            candidate.bundle.len() > 24 * 1024,
-            "exercise the binary path beyond MCP inline capacity"
-        );
-        assert_ne!(candidate.binding.commit, f.data.source_tip);
-        assert_ne!(candidate.binding.commit, f.data.target_tip);
-        assert_eq!(candidate.binding.merge_base, f.native.base);
-        let value = document(metadata.as_bytes());
-        assert_eq!(text_field(&value, "profile"), profile);
-        assert_eq!(
-            text_field(field(&value, "candidate"), "tree"),
-            expected_tree.to_string()
-        );
-        assert_eq!(text_field(&value, "snapshot_token"), token(&selected));
-        let (path, landing_command) = landing(&metadata);
-        assert!(landing_command.contains(&format!("expected_commit={}", candidate.binding.commit)));
-        assert_eq!(queue_prepare(&server.client, &command, true), first);
-        assert_eq!(server.finish().accepted_sessions(), 4);
+        check_reviewed_landing(f, profile, expected_tree);
+    }
+}
 
-        f.reopen();
-        assert_eq!(generation(f.node()), original_generation);
-        let after = f
-            .node()
+fn check_reviewed_landing(mut f: QueueFixture, profile: &str, expected_tree: fgit_types::GitOid) {
+    let original_generation = generation(f.node());
+    let original = f
+        .node()
+        .runtime()
+        .block_on(f.node().materialize_admission())
+        .unwrap();
+    let original_refs = original.snapshot().refs.clone();
+    let original_outbox = original.snapshot().outbox.len();
+    let original_objects = original.selected_closure().closure().objects().clone();
+    let mut command = f.form(&large_message());
+    if profile != "builtin-attributes-v1" {
+        command.push_str(&format!("&profile={profile}"));
+    }
+    let server = f.start(4, true);
+    let selected = get(&server.client, "/api/v1/queues/1", 'a');
+    status(&selected, 200);
+    assert!(selected.body.contains("\"order\":[1,2]"));
+    let nonhead = queue_prepare(
+        &server.client,
+        &replace_field(&command, "pull_request", "2"),
+        false,
+    );
+    assert_eq!(nonhead.status, 409);
+    assert!(!nonhead.head.contains("multipart/mixed"));
+    let first = queue_prepare(&server.client, &command, false);
+    let (candidate, metadata) = extract(&first, f.data.clone());
+    assert!(
+        candidate.bundle.len() > 24 * 1024,
+        "exercise the binary path beyond MCP inline capacity"
+    );
+    assert_ne!(candidate.binding.commit, f.data.source_tip);
+    assert_ne!(candidate.binding.commit, f.data.target_tip);
+    assert_eq!(candidate.binding.merge_base, f.native.base);
+    let value = document(metadata.as_bytes());
+    assert_eq!(text_field(&value, "profile"), profile);
+    assert_eq!(
+        text_field(field(&value, "candidate"), "tree"),
+        expected_tree.to_string()
+    );
+    assert_eq!(text_field(&value, "snapshot_token"), token(&selected));
+    let (path, landing_command) = landing(&metadata);
+    assert!(landing_command.contains(&format!("expected_commit={}", candidate.binding.commit)));
+    assert_eq!(queue_prepare(&server.client, &command, true), first);
+    assert_eq!(server.finish().accepted_sessions(), 4);
+
+    f.reopen();
+    assert_eq!(generation(f.node()), original_generation);
+    let after = f
+        .node()
+        .runtime()
+        .block_on(f.node().materialize_admission())
+        .unwrap();
+    assert_eq!(after.snapshot().refs, original_refs);
+    assert_eq!(after.snapshot().outbox.len(), original_outbox);
+    assert_eq!(
+        after.selected_closure().closure().objects(),
+        &original_objects
+    );
+    assert!(
+        f.node().read_git_object(candidate.binding.commit).is_err(),
+        "download did not stage native objects"
+    );
+    assert!(matches!(
+        f.node()
             .runtime()
-            .block_on(f.node().materialize_admission())
-            .unwrap();
-        assert_eq!(after.snapshot().refs, original_refs);
-        assert_eq!(after.snapshot().outbox.len(), original_outbox);
-        assert_eq!(
-            after.selected_closure().closure().objects(),
-            &original_objects
-        );
-        assert!(
-            f.node().read_git_object(candidate.binding.commit).is_err(),
-            "download did not stage native objects"
-        );
-        assert!(matches!(
-            f.node()
-                .runtime()
-                .block_on(f.node().recover_transaction_in(
-                    &f.node().request_context(),
-                    &session(FOREIGN, "queue-read-no-publication")
-                ))
-                .unwrap(),
-            RequestRecovery::KeyNotObserved
-        ));
+            .block_on(f.node().recover_transaction_in(
+                &f.node().request_context(),
+                &session(FOREIGN, "queue-read-no-publication")
+            ))
+            .unwrap(),
+        RequestRecovery::KeyNotObserved
+    ));
 
-        // The same exact request is deterministic across server and node restart.
-        let server = f.start(7, true);
-        assert_eq!(queue_prepare(&server.client, &command, false), first);
-        let unreviewed = land(
-            &server.client,
-            &path,
-            "unreviewed-remote-queue",
-            &landing_command,
-            Some(&candidate.bundle),
-            false,
-        );
-        refused(&unreviewed);
-        assert!(unreviewed.body.contains("\"refs_changed\":false"));
-        accepted(&send(
-            &server.client,
-            "reviews/approve",
-            'b',
-            "review-remote-queue",
-            &review_form(&candidate, 0),
-            Some(&candidate.bundle),
-            true,
-        ));
-        let published = land(
+    // The same exact request is deterministic across server and node restart.
+    let server = f.start(7, true);
+    assert_eq!(queue_prepare(&server.client, &command, false), first);
+    let unreviewed = land(
+        &server.client,
+        &path,
+        "unreviewed-remote-queue",
+        &landing_command,
+        Some(&candidate.bundle),
+        false,
+    );
+    refused(&unreviewed);
+    assert!(unreviewed.body.contains("\"refs_changed\":false"));
+    accepted(&send(
+        &server.client,
+        "reviews/approve",
+        'b',
+        "review-remote-queue",
+        &review_form(&candidate, 0),
+        Some(&candidate.bundle),
+        true,
+    ));
+    let published = land(
+        &server.client,
+        &path,
+        "land-remote-queue",
+        &landing_command,
+        Some(&candidate.bundle),
+        true,
+    );
+    accepted(&published);
+    assert!(
+        published
+            .body
+            .contains("\"name\":\"land-candidate\",\"method\":\"merge-commit\"")
+    );
+    assert!(published.body.contains("\"refs_changed\":true"));
+    assert_eq!(
+        land(
             &server.client,
             &path,
             "land-remote-queue",
             &landing_command,
-            Some(&candidate.bundle),
-            true,
-        );
-        accepted(&published);
-        assert!(
-            published
-                .body
-                .contains("\"name\":\"land-candidate\",\"method\":\"merge-commit\"")
-        );
-        assert!(published.body.contains("\"refs_changed\":true"));
-        assert_eq!(
-            land(
-                &server.client,
-                &path,
-                "land-remote-queue",
-                &landing_command,
-                None,
-                false
-            ),
-            published
-        );
-        let queue = get(&server.client, "/api/v1/queues/1", 'a');
-        status(&queue, 200);
-        assert!(queue.body.contains("\"version\":4"));
-        assert!(queue.body.contains("\"order\":[2]"));
-        let stale = queue_prepare(&server.client, &command, false);
-        assert_eq!(stale.status, 409);
-        assert!(!stale.head.contains("multipart/mixed"));
-        assert_eq!(server.finish().accepted_sessions(), 7);
+            None,
+            false
+        ),
+        published
+    );
+    let queue = get(&server.client, "/api/v1/queues/1", 'a');
+    status(&queue, 200);
+    assert!(queue.body.contains("\"version\":4"));
+    assert!(queue.body.contains("\"order\":[2]"));
+    let stale = queue_prepare(&server.client, &command, false);
+    assert_eq!(stale.status, 409);
+    assert!(!stale.head.contains("multipart/mixed"));
+    assert_eq!(server.finish().accepted_sessions(), 7);
 
-        f.reopen();
-        assert_eq!(
-            generation(f.node()),
-            original_generation + 3,
-            "one refusal, one review, one queue landing"
-        );
-        let after = f
-            .node()
-            .runtime()
-            .block_on(f.node().materialize_admission())
-            .unwrap();
-        let mut expected_refs = original_refs;
-        expected_refs.insert(f.data.target_ref.clone(), candidate.binding.commit);
-        assert_eq!(after.snapshot().refs, expected_refs);
-        let commit = f.node().read_git_object(candidate.binding.commit).unwrap();
-        let commit = std::str::from_utf8(commit.payload()).unwrap();
-        assert!(commit.starts_with(&format!(
-            "tree {expected_tree}\nparent {}\nparent {}\n",
-            f.data.target_tip, f.data.source_tip,
-        )));
-        let history = f
-            .node()
-            .runtime()
-            .block_on(f.node().snapshot_history_in(&f.node().request_context()))
-            .unwrap();
-        let landed = history.last().unwrap();
-        assert_eq!(landed.batch.decisions.len(), 1);
-        assert_eq!(landed.batch.committed_rcrs.len(), 1);
-        assert_eq!(landed.forge_events.len(), 3);
-        assert!(matches!(&landed.forge_events[0].payload,
+    f.reopen();
+    assert_eq!(
+        generation(f.node()),
+        original_generation + 3,
+        "one refusal, one review, one queue landing"
+    );
+    let after = f
+        .node()
+        .runtime()
+        .block_on(f.node().materialize_admission())
+        .unwrap();
+    let mut expected_refs = original_refs;
+    expected_refs.insert(f.data.target_ref.clone(), candidate.binding.commit);
+    assert_eq!(after.snapshot().refs, expected_refs);
+    let commit = f.node().read_git_object(candidate.binding.commit).unwrap();
+    let commit = std::str::from_utf8(commit.payload()).unwrap();
+    assert!(commit.starts_with(&format!(
+        "tree {expected_tree}\nparent {}\nparent {}\n",
+        f.data.target_tip, f.data.source_tip,
+    )));
+    let history = f
+        .node()
+        .runtime()
+        .block_on(f.node().snapshot_history_in(&f.node().request_context()))
+        .unwrap();
+    let landed = history.last().unwrap();
+    assert_eq!(landed.batch.decisions.len(), 1);
+    assert_eq!(landed.batch.committed_rcrs.len(), 1);
+    assert_eq!(landed.forge_events.len(), 3);
+    assert!(matches!(&landed.forge_events[0].payload,
             ForgeEventPayload::MergeQueueChangedNative(change)
                 if matches!(&change.action, QueueAction::BatchFormed { entries, .. } if entries == &[PullRequestNumber::FIRST])));
-        assert!(
-            matches!(&landed.forge_events[1].payload, ForgeEventPayload::MergeCommittedNative(merge)
+    assert!(
+        matches!(&landed.forge_events[1].payload, ForgeEventPayload::MergeCommittedNative(merge)
             if merge.merge_commit == candidate.binding.commit && merge.source_tip == f.data.source_tip && merge.target_tip_before == f.data.target_tip)
-        );
-        assert!(matches!(&landed.forge_events[2].payload,
+    );
+    assert!(matches!(&landed.forge_events[2].payload,
             ForgeEventPayload::MergeQueueChangedNative(change)
                 if matches!(&change.action, QueueAction::BatchLanded { entries, target_tip, .. }
                     if entries == &[PullRequestNumber::FIRST] && *target_tip == candidate.binding.commit)));
 
-        let server = f.start(1, true);
-        assert_eq!(
-            land(
-                &server.client,
-                &path,
-                "land-remote-queue",
-                &landing_command,
-                None,
-                false
-            ),
-            published
-        );
-        let _ = server.finish();
-        f.reopen();
-        assert_eq!(generation(f.node()), original_generation + 3);
-    }
+    let server = f.start(1, true);
+    assert_eq!(
+        land(
+            &server.client,
+            &path,
+            "land-remote-queue",
+            &landing_command,
+            None,
+            false
+        ),
+        published
+    );
+    let _ = server.finish();
+    f.reopen();
+    assert_eq!(generation(f.node()), original_generation + 3);
 }
 
 #[test]
