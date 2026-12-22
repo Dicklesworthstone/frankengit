@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 TENANT, REPOSITORY, PRINCIPAL = "1" * 32, "2" * 32, "3" * 32
 SECRET = b"0123456789abcdef0123456789abcdef"
@@ -70,7 +71,8 @@ class Receiver:
         self.server.shutdown()
         self.server.server_close()
         self.worker.join(timeout=5)
-        assert not self.worker.is_alive(), "receiver did not drain"
+        if self.worker.is_alive():
+            raise RuntimeError("receiver did not drain")
 
     def check(self, index, secret, inspected, attempt, delivery_id=None):
         record = self.records[index]
@@ -94,6 +96,8 @@ class Receiver:
 
 class Campaign:
     def __init__(self, fg, root):
+        if not __debug__:
+            raise RuntimeError("the webhook campaign requires Python assertions enabled")
         self.fg, self.root = str(pathlib.Path(fg).resolve(strict=True)), root
         self.counter, self.facts, self.last_stderr = 0, {}, ""
 
@@ -836,17 +840,32 @@ def main():
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=False)
     campaign, complete = Campaign(args.fg, args.work), False
+    failed = []
     try:
         for fmt in ("sha1", "sha256"):
-            campaign.exercise_filtered_resume(fmt)
-            campaign.exercise(fmt)
-            for count in (1, 3):
-                campaign.exercise_compaction(fmt, count)
-            campaign.exercise_projection_only(fmt)
+            # Each case owns a fresh store and closes its receivers on return.
+            # Preserve independent mismatches, but stop on infrastructure or
+            # cleanup errors. Never publish a complete run after any failure.
+            for name, case, params in (
+                ("filtered-resume", campaign.exercise_filtered_resume, ()),
+                ("compact-1", campaign.exercise_compaction, (1,)),
+                ("compact-3", campaign.exercise_compaction, (3,)),
+                ("projection-only", campaign.exercise_projection_only, ()),
+                ("delivery", campaign.exercise, ()),
+            ):
+                try:
+                    case(fmt, *params)
+                except AssertionError:
+                    failed.append({"format": fmt, "case": name, "last_command": campaign.counter})
+                    print(f"webhook case failed: {fmt}/{name}", file=sys.stderr)
+                    traceback.print_exc()
+        if failed:
+            raise SystemExit(f"{len(failed)} webhook cases failed")
         complete = True
     finally:
         args.summary.write_text(json.dumps({"complete": complete, "facts": campaign.facts,
-                                           "commands": campaign.counter}, indent=2) + "\n",
+                                           "commands": campaign.counter, "failed_cases": failed},
+                                          indent=2) + "\n",
                                 encoding="utf-8")
 
 

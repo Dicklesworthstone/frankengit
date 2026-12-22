@@ -134,6 +134,7 @@ Everything lives in the trial directory. To start again later, remove the `stop`
 | Install it as a service on a Linux server | [Single-node installation](docs/INSTALL_SINGLE_NODE.md) |
 | See what is promised for the first release | [Single-node release profile](docs/SINGLE_NODE_RELEASE_PROFILE.md) |
 | Check a Git feature | [Compatibility matrix](docs/GIT_COMPATIBILITY_MATRIX.md) |
+| Find out which receiver still needs a webhook | [Resuming an interrupted delivery](#resuming-an-interrupted-delivery) |
 | Understand the design | [The sections below](#tldr), then [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Read what was built when, feature by feature | [Integration log](docs/INTEGRATION_LOG.md) |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) |
@@ -673,6 +674,51 @@ Append-only immutable objects, evidence, and some social events can propagate wi
 Every side effect that acquires responsibility creates an obligation: object placement, authority-CAS attempt, secret lease, runner allocation, outbox delivery, workspace output, repair, context fetch, or billing reserve. An obligation must commit, abort, transfer, or drain before its Asupersync region closes. “Fire and forget” is not a valid state.
 
 See [`docs/CALM_AND_OBLIGATIONS.md`](docs/CALM_AND_OBLIGATIONS.md).
+
+#### Resuming an interrupted delivery
+
+Imagine three registrations for the same destination. Route 7 subscribes to
+issues, 8 to discussions and 9 to all public events. An issue arrives. The
+operator runs [canonical fanout](docs/WEBHOOK_DISPATCHER.md#canonical-dispatch-with-an-explicit-route-intent)
+with all three routes and a budget of one send. Route 7 acknowledges the
+request. The worker stops before contacting route 9.
+
+How does the next worker know where to start? Before the first send,
+FrankenGit records the matching routes in the repository decision history.
+The plan for this issue contains 7 and 9. Route 8 has no obligation for this
+batch. On restart, the dispatcher checks the filtered plan against the saved
+principal, route identities, endpoint bindings and retry schedules. With
+the same command it can finish route 9 without sending to 7 again. Dropping
+9 or adding a newly eligible recipient would change the plan and is refused.
+
+To inspect a delivery on a trusted local node, first list the retained
+entries. These commands use the variables from the quickstart and the
+default SHA-1 format.
+
+```sh
+./fg webhook outbox "$ROOT" "$TENANT" "$REPO" --trusted-local
+```
+
+Set `DELIVERY_ID` and `DESTINATION` from the same entry. For an event
+already claimed by canonical dispatch, read the matching routes.
+
+```sh
+./fg webhook progress "$ROOT" "$TENANT" "$REPO" --trusted-local \
+  --delivery-id "$DELIVERY_ID" --destination "$DESTINATION"
+```
+
+For SHA-256 repositories, include `--object-format sha256` in both commands.
+Add `--expected-head` with
+the page's `snapshot_token` to require that exact view. A saved ID and
+destination also let you read canonical progress after the entry leaves the
+active outbox, subject to the [history limits](docs/WEBHOOK_OPERATOR_DELIVERY.md#recover-a-retired-delivery-receipt).
+
+An `in_flight` marker means a send was reserved. If the worker disappears
+before recording a reply, the receiver may already have processed the event.
+HTTP recovery records that uncertainty as `indeterminate` and keeps the entry.
+Check [the individual route states](docs/WEBHOOK_OPERATOR_DELIVERY.md#read-canonical-route-progress)
+before considering explicit replay. A finished plan can still contain an
+unknown outcome. A legacy local journal cannot establish canonical completion.
 
 ### 8. Repair is an authority-governed mutation
 

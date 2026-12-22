@@ -87,6 +87,45 @@ is no automatic migration or forced discard in this command. The local
 registration check does not establish completion for other readers such
 as notification or event-feed consumers.
 
+## Read canonical route progress
+
+```sh
+fg webhook progress ./fgit-data TENANT_ID REPOSITORY_ID --trusted-local \
+  --delivery-id DELIVERY_ID --destination CANONICAL_DESTINATION \
+  --object-format sha256 --expected-head SNAPSHOT_TOKEN
+```
+
+Use the original pair from `outbox` or a saved receipt. Omit the
+optional head pin to read the current view. The response includes the exact
+source head, its snapshot token and the same `progress_root` that a canonical
+sweep reports for that plan revision. An intervening send, settlement or
+unrelated repository publication can invalidate an old head pin.
+
+This operation reads the authority-selected dispatch history for active and
+retired deliveries. It has no sender and requires no live registration.
+The route IDs identify the original plan members. Changing a filter or
+rotating a secret cannot change that history. The result omits URLs, signing
+material, event bodies, response bytes and raw delivery evidence. The local
+`dispatch-status` command separately describes the legacy journal.
+
+| Route state | Interpretation |
+| --- | --- |
+| `pending` | The ordinal names the next attempt. A nonzero `not_before_millis` gives its earliest time in Unix milliseconds. |
+| `in_flight` | The send marker was published. The outcome may already be observable at the receiver. |
+| `probing` | The worker needs to reconcile a prior attempt before another send can be considered. |
+| `delivered` | Acceptance or duplicate suppression was recorded at the indicated attempt. |
+| `undeliverable` | The destination refused permanently or the attempt allowance ran out. |
+| `indeterminate` | The outcome remains unknown. Automatic sending has stopped. |
+
+`route_id` and `not_before_millis` are decimal strings to preserve all 64 bits.
+`attempt_ordinal` and `attempt_limit` are bounded integers. A pending ordinal
+of 1 can describe a route with zero sends. `finished` records publication of
+the final decision, which can include escalation. Use `receipt` to confirm
+retirement. An unclaimed entry, legacy observation or missing plan grants no
+retry rights. Missing plans, mismatched destinations, stale pins and
+unverifiable history return a refusal. The same bounded history walks used
+for replay apply here.
+
 ## Recover a retired delivery receipt
 
 ```

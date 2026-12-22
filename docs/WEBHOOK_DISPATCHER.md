@@ -27,6 +27,17 @@ removing a member, changing an endpoint or ceiling, and narrowing an owed member
 filter refuse without dropping that responsibility. Secret rotation is observed
 before each send. All route fences remain held through node shutdown.
 
+The dispatcher applies each subscription to the complete event batch before
+comparing plans. For example, an issue-only route and a discussion-only route
+may appear in the same command. Only the issue route belongs to a plan for an
+issue event. Repeating that command after a pause keeps the discussion route
+filtered out. If the issue route stops matching, even an empty result must
+fail the comparison. Restoring the original subscription permits a retry
+under the original schedule. The sweep's `filtered_routes` counts excluded
+route and batch pairs, so one subscription can contribute several exclusions.
+Use [canonical progress](WEBHOOK_OPERATOR_DELIVERY.md#read-canonical-route-progress)
+to see the routes that actually belong to a particular plan.
+
 Authority history owns markers, observations, backoff and terminal outcomes.
 The local journal supplies the stable process fence and detects legacy attempts;
 it does not decide retries or canonical completion. A legacy observation without
