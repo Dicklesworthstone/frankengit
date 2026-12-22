@@ -328,7 +328,9 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     }
     if (!result.candidate) {
       const stopped = result.metadata, rebasing = stopped.method === 'rebase';
-      target.append(text('h3', stopped.state === 'conflicted' ? 'Conflicts stop candidate preparation'
+      target.append(text('p', 'Merge profile: ' + (stopped.merge_profile ?? stopped.profile)));
+      target.append(text('h3', stopped.conflicts.some(c => c.attribute_message) ? 'Automatic preparation stopped'
+        : stopped.state === 'conflicted' ? 'Conflicts stop candidate preparation'
         : stopped.state === 'became_empty' ? 'Rebase stopped at an empty commit' : 'Already up to date — no candidate'));
       if (rebasing) {
         target.append(text('pre', `Stopped source commit: ${stopped.stopped_commit}\nUpstream boundary: ${stopped.merge_base}\nEmpty policy: ${stopped.empty_policy}`),
@@ -336,7 +338,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
         for (const step of stopped.steps) target.append(text('pre', `${step.kind}: ${step.original} → ${step.rewritten}\nTree: ${step.tree}`));
       }
       for (const conflict of result.metadata.conflicts) target.append(text('pre',
-        `${conflict.kind}: ${nativeBytes(conflict.path_hex)}\nPath bytes: ${conflict.path_hex}\n${JSON.stringify({ base: conflict.base, ours: conflict.ours, theirs: conflict.theirs }, null, 2)}`));
+        `${conflict.attribute_message ?? (conflict.kind + ': ' + nativeBytes(conflict.path_hex))}\nPath bytes: ${conflict.path_hex}\n${JSON.stringify({ base: conflict.base, ours: conflict.ours, theirs: conflict.theirs }, null, 2)}`));
       status(stopped.state === 'became_empty'
         ? 'Rebase stopped without a complete candidate. Choose an explicit empty-commit policy and prepare again; no transaction or publication occurred.'
         : rebasing ? 'Rebase stopped without a complete candidate. Resolve it on the Pull requests page and import the completed artifact for this exact subject, or update the source and reload the queue.'
@@ -451,8 +453,8 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
       for (const [index, step] of steps.entries()) report.append(text('pre',
         `PR #${subjects[index].pull_request} · ${step.commit}\nParents: ${step.projected_target_tip}, ${step.source_tip}\nTree: ${step.tree}`));
       if (stop) {
-        report.append(text('h3', `Stopped at PR #${stop.pull_request}: ${stop.reason}`));
-        for (const conflict of stop.conflicts) report.append(text('pre', `${conflict.kind}: ${nativeBytes(conflict.path_hex)}`));
+        report.append(text('h3', `Stopped at PR #${stop.pull_request}: ${stop.conflicts.some(c => c.attribute_message) ? 'check attribute rules' : stop.reason}`));
+        for (const conflict of stop.conflicts) report.append(text('pre', conflict.attribute_message ?? `${conflict.kind}: ${nativeBytes(conflict.path_hex)}`));
       } else report.append(text('p', `Bundle ${result.metadata.bundle.bytes} bytes · SHA-256 ${result.metadata.bundle.sha256}`));
       nodes['prefix-section'].hidden = false;
       status(stop ? 'Prefix stopped. Download the report for the completed steps and stop details.' : 'Queue prefix prepared. The bundle is available for local testing.');

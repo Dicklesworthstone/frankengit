@@ -1,7 +1,7 @@
 // One-commit replay is preparation, not authorization or a history rewrite.
 // The existing source publisher admits the resulting single-parent candidate.
 import { fail, keys, record, copy, integer, oid, format, branch, pinned, reference, utf8, hex, unhex, form, json } from './pulls-core.mjs';
-import { replayProfile, digest, joinBytes, findBytes, comparisonEntries } from './pulls-candidate.mjs';
+import { attributeMessage, replayProfile, digest, joinBytes, findBytes, comparisonEntries } from './pulls-candidate.mjs';
 import { commitMetadata, noEffects, sourceEnvelope, objectHash, matchReference, PREPARE_LIMIT, METADATA_LIMIT } from './source-edit-protocol.mjs';
 import { sourcePath, fileMode, FILE_LIMIT } from './source-edit-patch.mjs';
 export { PREPARE_LIMIT, FILE_LIMIT };
@@ -103,6 +103,7 @@ export async function replayPrepared(response, direction, command, scope, crypto
   if (previous && (metadata.selected_parent !== previous.selected_parent || metadata.selected_mainline !== previous.selected_mainline)) fail('Resolved replay changed its original parent.');
   if (!Array.isArray(metadata.conflicts) || metadata.conflicts.length > CONFLICT_LIMIT) fail('Invalid replay conflicts.');
   let last = '';
+  metadata.attribute_messages = metadata.conflicts.map(attributeMessage);
   metadata.conflicts = metadata.conflicts.map(c => {
     const normalized = conflict(c, algorithm);
     if (normalized.path_hex <= last) fail('Unordered or duplicate replay conflicts.'); last = normalized.path_hex;

@@ -62,7 +62,10 @@ fn exact_moves_are_opt_in_for_cherry_pick_and_revert_and_use_ordinary_publicatio
             let legacy = post_form(&server.client, &action, 'a', &base, false); // 1
             status(&legacy, 409);
             assert_eq!(field(json(&legacy), "state"), "conflicted");
-            assert!(!json(&legacy).contains("merge_profile"));
+            assert_eq!(
+                field(json(&legacy), "merge_profile"),
+                "builtin-attributes-v1"
+            );
             let path = post_form(
                 &server.client,
                 &action,
@@ -72,7 +75,10 @@ fn exact_moves_are_opt_in_for_cherry_pick_and_revert_and_use_ordinary_publicatio
             ); // 2
             status(&path, 409);
             assert_eq!(
-                json(&path).replace("\"merge_profile\":\"path-merge-v1\",", ""),
+                json(&path).replace(
+                    "\"merge_profile\":\"path-merge-v1\",",
+                    "\"merge_profile\":\"builtin-attributes-v1\","
+                ),
                 json(&legacy)
             );
             let prepared = post_form(&server.client, &action, 'a', &explicit, false); // 3
@@ -223,7 +229,10 @@ fn whole_series_and_original_bound_resolution_keep_the_explicit_rename_profile()
                 field(json(&legacy), "stopped_commit"),
                 history.first.to_string()
             );
-            assert!(!json(&legacy).contains("merge_profile"));
+            assert_eq!(
+                field(json(&legacy), "merge_profile"),
+                "builtin-attributes-v1"
+            );
             let first = post_form(&server.client, "rebase/prepare", 'a', &explicit, true); // 2
             status(
                 &post_form(
@@ -240,7 +249,7 @@ fn whole_series_and_original_bound_resolution_keep_the_explicit_rename_profile()
                     &server.client,
                     "rebase/prepare",
                     'a',
-                    &format!("{base}&merge_profile=builtin-attributes-v1"),
+                    &format!("{base}&merge_profile=builtin-attributes-v2"),
                     false,
                 ),
                 400,

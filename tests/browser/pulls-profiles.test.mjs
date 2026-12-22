@@ -20,8 +20,10 @@ function preparationMetadata(f, profile, singleton = false) {
   } } : {}) };
 }
 function conflictReport(f, profile) {
+  const note = profile === 'builtin-attributes-v1'
+    ? { attribute_message: 'Cannot merge a because .gitattributes line 7 selects unsupported merge=union. No driver ran.' } : {};
   return { ...preparationMetadata(f, profile), state: 'conflicted', candidate: null, bundle: null, merge_base: f.fields.merge_base,
-    conflicts: [{ path_hex: '61', kind: 'attributes_require_driver', base: null,
+    conflicts: [{ ...note, path_hex: '61', kind: 'attributes_require_driver', base: null,
       ours: { mode: 0o100644, oid: f.selected.target_tip }, theirs: { mode: 0o100644, oid: f.selected.source_tip } }] };
 }
 async function connected(f, prepare) {
@@ -210,6 +212,25 @@ test('recursive profile is selectable in both served pages and retains preparati
   assert.equal(JSON.parse(h.ui.client.exportCandidate()).schema, 'frankengit-browser-candidate-v1');
   h.select('path-merge-v1');
   assert.equal(h.ui.client.candidate, null); assert.equal(h.node('review-stage').disabled, true); h.ui.disconnect();
+});
+
+test('default preparation explains a blocked driver without granting publication', async () => {
+  const h = await mounted({ conflicted: true }); h.submit();
+  await until(() => h.ui.client.conflict && !h.node('prepare-candidate').disabled);
+  assert.match(h.node('candidate').textContent, /builtin-attributes-v1/);
+  assert.match(h.node('candidate').textContent, /\.gitattributes line 7 selects unsupported merge=union/);
+  assert.doesNotMatch(h.node('candidate').textContent, /Preparation: conflicted/);
+  assert.equal(h.ui.client.candidate, null);
+  assert.equal(h.node('review-stage').disabled, true);
+  h.ui.disconnect();
+  for (const [kind, message] of [['content', 'unexpected'], ['attributes_require_driver', 'a'.repeat(2049)],
+    ['attributes_require_driver', 'bad\nline'], ['attributes_require_driver', null]]) {
+    const row = conflictReport(h.f, 'builtin-attributes-v1');
+    Object.assign(row.conflicts[0], { kind, attribute_message: message });
+    const { client } = await connected(h.f, () => json(row, 409));
+    await assert.rejects(client.prepareAndInspect(1, h.f.selected, commitMetadata), /attribute explanation/);
+    assert.equal(client.conflict, null); client.disconnect();
+  }
 });
 
 test('mounted selector sends the chosen profile and changing it invalidates inspected work', async () => {

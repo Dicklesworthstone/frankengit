@@ -22,11 +22,37 @@ const PATTERN_BYTES: usize = 1024;
 const ASSIGNMENTS: usize = 64;
 const MATCH_STEPS: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Escape raw Git bytes and cap both the driver token and paths. The separate
+// path_hex field remains authoritative even if a diagnostic is shortened.
+fn label(bytes: &[u8]) -> String {
+    const MAX: usize = 96;
+    if bytes.len() <= MAX {
+        bytes.escape_ascii().to_string()
+    } else {
+        format!(
+            "{}...{}",
+            bytes[..MAX / 2].escape_ascii(),
+            bytes[bytes.len() - MAX / 2..].escape_ascii()
+        )
+    }
+}
+
+fn attribute_file(path: &[u8], directory_bytes: usize) -> Result<String, PreparationError> {
+    if directory_bytes == 0 {
+        Ok(".gitattributes".to_owned())
+    } else {
+        let dir = path
+            .get(..directory_bytes)
+            .ok_or(PreparationError::InvalidTree)?;
+        Ok(format!("{}/.gitattributes", label(dir)))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Driver {
     Text,
     Binary,
-    Unsupported,
+    Unsupported(Option<String>),
 }
 
 #[derive(Clone)]
@@ -34,7 +60,7 @@ pub(super) enum Context {
     Legacy(bool),
     Builtin {
         layers: Option<Rc<Layer>>,
-        blocked: bool,
+        blocked: Option<usize>,
         state: Rc<RefCell<State>>,
     },
 }
@@ -61,7 +87,7 @@ impl Context {
     pub(super) fn builtin() -> Self {
         Self::Builtin {
             layers: None,
-            blocked: false,
+            blocked: None,
             state: Rc::new(RefCell::new(State::default())),
         }
     }
@@ -94,7 +120,8 @@ impl Context {
                             }))
                         },
                     ),
-                    blocked: *blocked || (present && stable.is_none()),
+                    blocked: blocked
+                        .or_else(|| (present && stable.is_none()).then_some(path.len())),
                     state: Rc::clone(state),
                 }
             }
@@ -108,8 +135,16 @@ impl Context {
     ) -> Result<Driver, PreparationError> {
         let (layers, shared) = match self {
             Self::Legacy(false) => return Ok(Driver::Text),
-            Self::Legacy(true) | Self::Builtin { blocked: true, .. } => {
-                return Ok(Driver::Unsupported);
+            Self::Legacy(true) => return Ok(Driver::Unsupported(None)),
+            Self::Builtin {
+                blocked: Some(directory),
+                ..
+            } => {
+                return Ok(Driver::Unsupported(Some(format!(
+                    "Cannot merge {} because {} changed between snapshots or is not a regular file. Use the same rules in base, target and source.",
+                    label(path),
+                    attribute_file(path, *directory)?
+                ))));
             }
             Self::Builtin { layers, state, .. } => (layers, state),
         };
@@ -123,8 +158,16 @@ impl Context {
         while let Some(current) = layer {
             planner.source.checkpoint()?;
             let rules = state.load(planner, current.oid)?;
-            let Rules::Parsed(rules) = &*rules else {
-                return Ok(Driver::Unsupported);
+            let rules = match &*rules {
+                Rules::Parsed(rules) => rules,
+                Rules::Unsupported(line) => {
+                    return Ok(Driver::Unsupported(Some(format!(
+                        "Cannot merge {} because {} line {} uses unsupported attribute syntax.",
+                        label(path),
+                        attribute_file(path, current.directory_bytes)?,
+                        line
+                    ))));
+                }
             };
             let relative = if current.directory_bytes == 0 {
                 path
@@ -138,7 +181,16 @@ impl Context {
                         for assignment in rule.assignments.iter().rev() {
                             match assignment {
                                 Assignment::Merge(driver) if selected.is_none() => {
-                                    selected = Some(*driver);
+                                    selected = Some(driver.clone());
+                                }
+                                Assignment::External(name) if selected.is_none() => {
+                                    selected = Some(Driver::Unsupported(Some(format!(
+                                        "Cannot merge {} because {} line {} selects unsupported {}. No driver ran.",
+                                        label(path),
+                                        attribute_file(path, current.directory_bytes)?,
+                                        rule.line,
+                                        label(name)
+                                    ))));
                                 }
                                 Assignment::Binary(value) if binary.is_none() => {
                                     binary = Some(*value);
@@ -206,17 +258,18 @@ impl State {
 
 enum Rules {
     Parsed(Vec<Rule>),
-    Unsupported,
+    Unsupported(usize),
 }
 
 struct Rule {
+    line: usize,
     pattern: Pattern,
     assignments: Vec<Assignment>,
 }
 
-#[derive(Clone, Copy)]
 enum Assignment {
     Merge(Driver),
+    External(Vec<u8>),
     Binary(bool),
 }
 
@@ -228,14 +281,16 @@ fn parse<S: MergeObjectSource>(
     // Git ignores one UTF-8 signature at the beginning of the file. Treating
     // it as part of the first pattern could miss a binary/custom-driver rule.
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if bytes
+    if let Some(index) = bytes
         .iter()
-        .any(|byte| byte.is_ascii_control() && !b"\t\r\n".contains(byte))
+        .position(|byte| byte.is_ascii_control() && !b"\t\r\n".contains(byte))
     {
-        return Ok(Rules::Unsupported);
+        let line = bytes[..index].iter().filter(|byte| **byte == b'\n').count() + 1;
+        return Ok(Rules::Unsupported(line));
     }
     let mut rules = Vec::new();
-    for line in bytes.split(|byte| *byte == b'\n') {
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        let line_number = index + 1;
         source.checkpoint()?;
         let mut words = line
             .split(|byte| b" \t\r".contains(byte))
@@ -254,7 +309,7 @@ fn parse<S: MergeObjectSource>(
             return Err(PreparationError::Budget("attribute pattern bytes"));
         }
         let Some(pattern) = Pattern::parse(pattern) else {
-            return Ok(Rules::Unsupported);
+            return Ok(Rules::Unsupported(line_number));
         };
         let mut assignments = Vec::new();
         for (index, word) in words.enumerate() {
@@ -262,12 +317,13 @@ fn parse<S: MergeObjectSource>(
                 return Err(PreparationError::Budget("attribute assignments"));
             }
             match assignment(word) {
-                ParsedAssignment::Unsupported => return Ok(Rules::Unsupported),
+                ParsedAssignment::Unsupported => return Ok(Rules::Unsupported(line_number)),
                 ParsedAssignment::Metadata => {}
                 ParsedAssignment::Supported(assignment) => assignments.push(assignment),
             }
         }
         rules.push(Rule {
+            line: line_number,
             pattern,
             assignments,
         });
@@ -307,7 +363,7 @@ fn assignment(word: &[u8]) -> ParsedAssignment {
         let driver = match (prefix, value) {
             (Some(b'-'), None) | (None, Some(b"binary")) => Driver::Binary,
             (Some(b'!'), None) | (None, None | Some(b"text")) => Driver::Text,
-            _ => Driver::Unsupported,
+            _ => return ParsedAssignment::Supported(Assignment::External(word.to_vec())),
         };
         ParsedAssignment::Supported(Assignment::Merge(driver))
     } else if name == b"binary" {

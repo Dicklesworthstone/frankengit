@@ -474,13 +474,17 @@ fn build_inner(
                 append(
                     &mut metadata,
                     &format!(
-                        "{}{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+                        "{}{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}{}}}",
                         if index == 0 { "" } else { "," },
                         quote(&hex(&conflict.path)),
                         quote(kind(conflict.kind)),
                         entry(conflict.base.as_ref()),
                         entry(conflict.ours.as_ref()),
-                        entry(conflict.theirs.as_ref())
+                        entry(conflict.theirs.as_ref()),
+                        conflict.attribute_message.as_deref().map_or_else(
+                            String::new,
+                            |message| format!(",\"attribute_message\":{}", quote(message))
+                        )
                     ),
                 )?;
             }
@@ -822,6 +826,7 @@ mod tests {
     fn resolution_receipts_are_byte_exact_non_authorizing_and_complete() {
         let path = ResolvedPath {
             conflict: fgit_forge::preparation::MergeConflict {
+                attribute_message: None,
                 path: vec![255],
                 kind: ConflictKind::Binary,
                 base: None,

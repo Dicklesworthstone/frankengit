@@ -44,6 +44,15 @@ export function mergeMethod(value) {
   if (!['merge-commit', 'squash', 'rebase'].includes(value)) fail('Choose merge-commit, squash or rebase explicitly.');
   return value;
 }
+// Attribute diagnostics are display-only. The exact path and side identities
+// are the inputs to a resolution, regardless of diagnostic text.
+export function attributeMessage(row) {
+  if (!Object.hasOwn(row, 'attribute_message')) return undefined;
+  const message = row.attribute_message;
+  if (row.kind !== 'attributes_require_driver' || typeof message !== 'string' ||
+      !message.length || message.length > 2048 || /[^\x20-\x7e]/.test(message)) fail('Invalid attribute explanation.');
+  return message;
+}
 export const DEFAULT_MERGE_PROFILE = 'builtin-attributes-v1';
 export function replayProfile(value = DEFAULT_MERGE_PROFILE) {
   if (!['builtin-attributes-v1', 'path-merge-v1', 'exact-renames-v1'].includes(value)) fail('Choose a supported replay merge profile.');
@@ -194,7 +203,7 @@ export async function preparationReply(response, number, expected, scope, crypto
     if (response.status !== 409 || !metadata.conflicts.length || metadata.conflicts.length > 128) fail('Invalid conflict result.');
     oid(metadata.merge_base, scope.format); let previous = '';
     for (const conflict of metadata.conflicts) {
-      checkedPath(conflict.path_hex);
+      checkedPath(conflict.path_hex); attributeMessage(conflict);
       if (conflict.path_hex <= previous || !['content', 'binary', 'modify_delete', 'type_change', 'mode', 'opaque', 'attributes_require_driver'].includes(conflict.kind)) fail('Invalid conflict paths or type.');
       previous = conflict.path_hex;
       for (const side of ['base', 'ours', 'theirs']) entryIdentity(conflict[side], scope.format);

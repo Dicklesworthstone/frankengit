@@ -352,6 +352,7 @@ fn complete_resolution_receipts_check_original_sides_uploaded_hashes_and_raw_pat
             oid: git_object_id(format, GitObjectKind::Blob, bytes),
         };
         let conflict = MergeConflict {
+            attribute_message: None,
             path: b"dir/\xff".to_vec(),
             kind: ConflictKind::Binary,
             base: Some(side(b"base")),

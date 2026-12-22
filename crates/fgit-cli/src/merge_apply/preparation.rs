@@ -234,12 +234,19 @@ fn render_entry(entry: Option<&MergeEntry>) -> String {
 }
 pub fn render_conflict(conflict: &MergeConflict) -> String {
     format!(
-        "{{\"path_hex\":\"{}\",\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+        "{{\"path_hex\":\"{}\",\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}{}}}",
         hex(&conflict.path),
         quote(&format!("{:?}", conflict.kind)),
         render_entry(conflict.base.as_ref()),
         render_entry(conflict.ours.as_ref()),
-        render_entry(conflict.theirs.as_ref())
+        render_entry(conflict.theirs.as_ref()),
+        conflict
+            .attribute_message
+            .as_deref()
+            .map_or_else(String::new, |message| format!(
+                ",\"attribute_message\":{}",
+                quote(message)
+            ))
     )
 }
 

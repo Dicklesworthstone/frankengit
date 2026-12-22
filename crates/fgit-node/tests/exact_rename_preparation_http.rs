@@ -261,20 +261,20 @@ fn http_exact_rename_preserves_cross_directory_edits_modes_review_and_retry_afte
         let _ = configure(&node, &path);
         let server = Server::start(node, &path, 6, true, true);
         let command = open_and_command(&server, &data); // 1, 2
-        let legacy = prepare(&server.client, 1, 'd', &command, false); // 3
-        assert_eq!(legacy.status, 409);
-        let legacy_json = std::str::from_utf8(&legacy.body).unwrap();
-        assert!(legacy_json.contains("\"profile\":\"path-merge-v1\""));
-        assert!(legacy_json.contains("\"candidate\":null,\"bundle\":null"));
+        let default_reply = prepare(&server.client, 1, 'd', &command, false); // 3
+        assert_eq!(default_reply.status, 409);
+        let default_reply_json = std::str::from_utf8(&default_reply.body).unwrap();
+        assert!(default_reply_json.contains("\"profile\":\"builtin-attributes-v1\""));
+        assert!(default_reply_json.contains("\"candidate\":null,\"bundle\":null"));
         assert_eq!(
             prepare(
                 &server.client,
                 1,
                 'd',
-                &(command.clone() + "&profile=path-merge-v1"),
+                &(command.clone() + "&profile=builtin-attributes-v1"),
                 true
             ),
-            legacy
+            default_reply
         ); // 4
         let exact_command = command + "&profile=exact-renames-v1";
         let original = prepare(&server.client, 1, 'd', &exact_command, false); // 5

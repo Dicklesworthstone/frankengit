@@ -2,7 +2,7 @@
 // cannot disclose intermediate changes or establish the reviewed candidate.
 import { keys, record, integer, text, oid, subject, SUBJECT_FIELDS, form, pinned, matchSubject,
   fail, unhex, hex, utf8 } from './pulls-core.mjs';
-import { replayProfile, preparationEnvelope, digest, checkedPath, comparisonEntries, joinBytes } from './pulls-candidate.mjs';
+import { attributeMessage, replayProfile, preparationEnvelope, digest, checkedPath, comparisonEntries, joinBytes } from './pulls-candidate.mjs';
 
 export const REBASE_MAX_COMMITS = 256;
 const COMMIT_BYTES = 2 * 1024 * 1024;
@@ -81,7 +81,7 @@ export async function rebasePreparationReply(response, number, command, scope, c
     if (!metadata.conflicts.length || metadata.conflicts.length > 128) fail('Invalid rebase conflicts.');
     let previousPath = '';
     for (const conflict of metadata.conflicts) {
-      checkedPath(conflict.path_hex);
+      checkedPath(conflict.path_hex); attributeMessage(conflict);
       if (conflict.path_hex <= previousPath || !['content', 'binary', 'modify_delete', 'type_change', 'mode', 'opaque', 'attributes_require_driver'].includes(conflict.kind)) fail('Invalid rebase conflict path or kind.');
       previousPath = conflict.path_hex;
       for (const side of ['base', 'ours', 'theirs']) if (conflict[side] !== null) {

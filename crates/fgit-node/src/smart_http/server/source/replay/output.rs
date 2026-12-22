@@ -85,12 +85,19 @@ pub(super) fn conflict(
         return Err(ApiError::unavailable());
     }
     Ok(format!(
-        "{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+        "{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}{}}}",
         quote(&hex(&value.path)),
         quote(kind(value.kind)),
         entry(value.base.as_ref(), &value.path, format)?,
         entry(value.ours.as_ref(), &value.path, format)?,
-        entry(value.theirs.as_ref(), &value.path, format)?
+        entry(value.theirs.as_ref(), &value.path, format)?,
+        value
+            .attribute_message
+            .as_deref()
+            .map_or_else(String::new, |message| format!(
+                ",\"attribute_message\":{}",
+                quote(message)
+            ))
     ))
 }
 
@@ -309,6 +316,7 @@ mod tests {
             oid: id(),
         };
         let mut value = MergeConflict {
+            attribute_message: None,
             path: b"dir/\xff".to_vec(),
             kind: ConflictKind::Content,
             base: None,
@@ -320,6 +328,11 @@ mod tests {
                 .unwrap()
                 .contains("6469722fff")
         );
+        value.kind = ConflictKind::AttributesRequireDriver;
+        value.attribute_message = Some(r"dir/\xff requires merge=external".to_owned());
+        let json = conflict(&value, GitHashAlgorithm::Sha1, 4096).unwrap();
+        assert!(json.contains(r#""attribute_message":"dir/\\xff requires merge=external""#));
+        assert!(json.contains("6469722fff"));
         value.path = b"dir/other".to_vec();
         assert!(conflict(&value, GitHashAlgorithm::Sha1, 4096).is_err());
         value.path = b"../\xff".to_vec();

@@ -520,6 +520,7 @@ mod tests {
             original: id(4),
             paths: vec![ResolvedPath {
                 conflict: MergeConflict {
+                    attribute_message: None,
                     path: b"a".to_vec(),
                     kind: ConflictKind::Content,
                     base: None,

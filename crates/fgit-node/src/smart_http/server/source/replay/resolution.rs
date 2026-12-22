@@ -332,6 +332,7 @@ mod tests {
         };
         let mut receipt = ResolvedPath {
             conflict: fgit_forge::preparation::MergeConflict {
+                attribute_message: None,
                 path: b"a".to_vec(),
                 kind: fgit_forge::preparation::ConflictKind::Content,
                 base: None,

@@ -100,7 +100,10 @@ function identity(value, algorithm) {
   exactOid(value.oid, algorithm);
 }
 function conflict(row, algorithm) {
-  candidateKeys(row, ['path_hex', 'kind', 'base', 'ours', 'theirs']);
+  const hasMessage = Object.hasOwn(row, 'attribute_message');
+  candidateKeys(row, ['path_hex', 'kind', 'base', 'ours', 'theirs', ...(hasMessage ? ['attribute_message'] : [])]);
+  if (hasMessage && (row.kind !== 'attributes_require_driver' || typeof row.attribute_message !== 'string' ||
+      !row.attribute_message.length || row.attribute_message.length > 2048 || /[^\x20-\x7e]/.test(row.attribute_message))) candidateFail('candidate_rebase_attribute_message');
   resolutionPath(row.path_hex);
   if (!KINDS.includes(row.kind)) candidateFail('candidate_rebase_conflict_kind');
   for (const side of ['base', 'ours', 'theirs']) identity(row[side], algorithm);

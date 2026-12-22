@@ -437,7 +437,7 @@ fn exact_rename_pr_rebase_http_carries_both_source_steps_and_resolves_at_the_ori
             assert_eq!(stopped.status, 409);
             let old = std::str::from_utf8(&stopped.body).unwrap();
             assert_eq!(field(old, "stopped_commit"), f.first.to_string());
-            assert!(!old.contains("merge_profile"));
+            assert_eq!(field(old, "merge_profile"), "builtin-attributes-v1");
             let path_profile = read_request(
                 &server.client,
                 "prepare-rebase",
@@ -448,9 +448,10 @@ fn exact_rename_pr_rebase_http_carries_both_source_steps_and_resolves_at_the_ori
             );
             assert_eq!(path_profile.status, 409);
             assert_eq!(
-                std::str::from_utf8(&path_profile.body)
-                    .unwrap()
-                    .replace("\"merge_profile\":\"path-merge-v1\",", ""),
+                std::str::from_utf8(&path_profile.body).unwrap().replace(
+                    "\"merge_profile\":\"path-merge-v1\",",
+                    "\"merge_profile\":\"builtin-attributes-v1\","
+                ),
                 old
             );
             let mut selected = legacy.clone() + "&merge_profile=exact-renames-v1";
@@ -501,7 +502,7 @@ fn exact_rename_pr_rebase_http_carries_both_source_steps_and_resolves_at_the_ori
                     &server.client,
                     "prepare-rebase",
                     'd',
-                    &(legacy + "&merge_profile=builtin-attributes-v1"),
+                    &(legacy + "&merge_profile=builtin-attributes-v2"),
                     None,
                     false
                 )

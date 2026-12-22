@@ -98,13 +98,19 @@ pub(in super::super) fn conflict(
     {
         return Err(invalid_report());
     }
-    Ok(object([
+    let Value::Object(mut row) = object([
         ("path_hex", text(hex(&value.path))),
         ("kind", text(kind(value.kind))),
         ("base", entry(value.base.as_ref(), &value.path, format)?),
         ("ours", entry(value.ours.as_ref(), &value.path, format)?),
         ("theirs", entry(value.theirs.as_ref(), &value.path, format)?),
-    ]))
+    ]) else {
+        return Err(invalid_report());
+    };
+    if let Some(message) = &value.attribute_message {
+        row.insert("attribute_message".into(), text(message.as_str()));
+    }
+    Ok(Value::Object(row))
 }
 const fn choice_name(choice: ResolutionKind) -> &'static str {
     match choice {

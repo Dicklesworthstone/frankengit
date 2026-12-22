@@ -253,6 +253,7 @@ fn every_later_stop_is_conflict_json_without_an_artifact_or_shortened_success() 
                         base: oid(format, 1),
                         recursive_base: None,
                         conflicts: vec![MergeConflict {
+                            attribute_message: None,
                             path: b"src/\xff".to_vec(),
                             kind: ConflictKind::Content,
                             base: None,

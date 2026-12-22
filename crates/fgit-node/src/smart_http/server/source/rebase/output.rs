@@ -305,12 +305,19 @@ pub(super) fn append_conflict_with_limits(
     append(
         out,
         &format!(
-            "{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+            "{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}{}}}",
             quote(&hex(path)),
             quote(kind),
             entry(conflict.base.as_ref(), format)?,
             entry(conflict.ours.as_ref(), format)?,
-            entry(conflict.theirs.as_ref(), format)?
+            entry(conflict.theirs.as_ref(), format)?,
+            conflict
+                .attribute_message
+                .as_deref()
+                .map_or_else(String::new, |message| format!(
+                    ",\"attribute_message\":{}",
+                    quote(message)
+                ))
         ),
     )
 }
@@ -430,6 +437,7 @@ mod tests {
     fn conflict_disclosure_preserves_raw_paths_and_refuses_invalid_side_domains() {
         let command = command();
         let mut conflict = MergeConflict {
+            attribute_message: None,
             path: b"file\xff".to_vec(),
             kind: ConflictKind::ModifyDelete,
             base: None,

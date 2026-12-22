@@ -1,7 +1,7 @@
 // Exact queue preparation, native full inspection and retained landing bytes.
 // Queue selection is a guard; only the native coupled decision grants landing.
 import { FORM_LIMIT, SUBJECT_FIELDS, commandReference, copy, fail, form, integer, keys, oid, pinned, record, subject as pullSubject, text, unhex, utf8 } from './pulls-core.mjs';
-import { checkedBundle, checkedPath, digest, inspectionReply, DEFAULT_MERGE_PROFILE, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
+import { attributeMessage, checkedBundle, checkedPath, digest, inspectionReply, DEFAULT_MERGE_PROFILE, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
 import { fromBase64 } from './pulls-actions.mjs';
 import { rebasePreparationCommand, rebasePreparationReply, rebaseInspectionReply } from './pulls-rebase.mjs';
 import { CANDIDATE_RECEIPT_LIMIT, COMMAND_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
@@ -183,7 +183,7 @@ export function queueCandidateSummary(artifact, metadata, inspection) {
 function checkConflicts(conflicts, algorithm) {
   let previous = '';
   for (const conflict of conflicts) {
-    closed(conflict, ['path_hex', 'kind', 'base', 'ours', 'theirs']); checkedPath(conflict.path_hex);
+    closed(conflict, ['path_hex', 'kind', 'base', 'ours', 'theirs', ...(attributeMessage(conflict) ? ['attribute_message'] : [])]); checkedPath(conflict.path_hex);
     if (conflict.path_hex <= previous || !['content', 'binary', 'modify_delete', 'type_change', 'mode', 'opaque', 'attributes_require_driver'].includes(conflict.kind)) fail('Invalid queue conflict paths or type.');
     previous = conflict.path_hex;
     for (const side of ['base', 'ours', 'theirs']) if (conflict[side] !== null) {

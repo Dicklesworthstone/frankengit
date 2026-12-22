@@ -143,6 +143,7 @@ fn recursive_receipts_keep_real_ancestry_and_refuse_missing_or_mismatched_eviden
             tree,
         };
         let conflict = fgit_forge::preparation::MergeConflict {
+            attribute_message: None,
             path: b"file".to_vec(),
             kind: ConflictKind::Content,
             base: Some(MergeEntry {
@@ -332,6 +333,7 @@ fn conflicts_and_up_to_date_results_cannot_smuggle_a_publishable_artifact() {
     let parsed = parse(&input(format), format).unwrap();
     let base = GitOid::from_hex(format, &"33".repeat(format.digest_len())).unwrap();
     let conflict = fgit_forge::preparation::MergeConflict {
+        attribute_message: None,
         path: b"file".to_vec(),
         kind: ConflictKind::Content,
         base: None,

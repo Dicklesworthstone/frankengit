@@ -179,6 +179,7 @@ fn receipt_fixture() -> (ConflictResolution, ResolvedPath) {
     };
     let actual = ResolvedPath {
         conflict: MergeConflict {
+            attribute_message: None,
             path: b"file".to_vec(),
             kind: ConflictKind::Content,
             base: Some(entry(b"base")),

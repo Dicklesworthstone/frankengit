@@ -371,7 +371,7 @@ pub(super) fn render_with_publication(
                 {
                     return Err(invalid_report());
                 }
-                rows.push(object([
+                let Value::Object(mut row) = object([
                     ("path_hex", text(hex(&conflict.path))),
                     ("root_path", Value::Bool(conflict.path.is_empty())),
                     (
@@ -389,7 +389,13 @@ pub(super) fn render_with_publication(
                     ("base", entry(conflict.base.as_ref(), format)?),
                     ("ours", entry(conflict.ours.as_ref(), format)?),
                     ("theirs", entry(conflict.theirs.as_ref(), format)?),
-                ]));
+                ]) else {
+                    return Err(invalid_report());
+                };
+                if let Some(message) = &conflict.attribute_message {
+                    row.insert("attribute_message".into(), text(message.as_str()));
+                }
+                rows.push(Value::Object(row));
             }
             result.insert("state".into(), text("conflicted"));
             result.insert("merge_base".into(), text(raw_oid(*base)));

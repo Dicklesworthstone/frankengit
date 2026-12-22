@@ -203,6 +203,8 @@ pub enum ConflictKind {
 pub struct MergeConflict {
     pub path: Vec<u8>,
     pub kind: ConflictKind,
+    /// Bounded, escaped explanation for unsupported in-tree attribute decisions.
+    pub attribute_message: Option<String>,
     pub base: Option<MergeEntry>,
     pub ours: Option<MergeEntry>,
     pub theirs: Option<MergeEntry>,
@@ -946,6 +948,18 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
         ours: Option<&MergeEntry>,
         theirs: Option<&MergeEntry>,
     ) -> Result<Option<MergeEntry>, PreparationError> {
+        self.record_conflict(path, kind, base, ours, theirs, None)
+    }
+
+    fn record_conflict(
+        &mut self,
+        path: &[u8],
+        kind: ConflictKind,
+        base: Option<&MergeEntry>,
+        ours: Option<&MergeEntry>,
+        theirs: Option<&MergeEntry>,
+        attribute_message: Option<String>,
+    ) -> Result<Option<MergeEntry>, PreparationError> {
         if let Some(bound) = self.resolutions.remove(path) {
             // Only the explicit-resolution constructor can install this map.
             // The second pass must reproduce the exact first-pass conflict.
@@ -964,6 +978,7 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
         self.conflicts.push(MergeConflict {
             path: path.to_vec(),
             kind,
+            attribute_message,
             base: base.cloned(),
             ours: ours.cloned(),
             theirs: theirs.cloned(),
@@ -1031,13 +1046,14 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
                 attributes::Driver::Binary => {
                     return self.conflict(path, ConflictKind::Binary, base, ours, theirs);
                 }
-                attributes::Driver::Unsupported => {
-                    return self.conflict(
+                attributes::Driver::Unsupported(message) => {
+                    return self.record_conflict(
                         path,
                         ConflictKind::AttributesRequireDriver,
                         base,
                         ours,
                         theirs,
+                        message,
                     );
                 }
             }

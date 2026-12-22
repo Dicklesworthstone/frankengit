@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 struct Source {
     format: GitHashAlgorithm,
     commits: BTreeMap<GitOid, CommitInput>,
+    messages: BTreeMap<GitOid, Vec<u8>>,
     trees: BTreeMap<GitOid, Vec<MergeEntry>>,
     blobs: BTreeMap<GitOid, Vec<u8>>,
     read_commits: RefCell<Vec<GitOid>>,
@@ -16,6 +17,7 @@ impl Source {
         Self {
             format,
             commits: BTreeMap::new(),
+            messages: BTreeMap::new(),
             trees: BTreeMap::new(),
             blobs: BTreeMap::new(),
             read_commits: RefCell::new(Vec::new()),
@@ -58,6 +60,7 @@ impl Source {
             "author T <t@x> 1 +0000\ncommitter T <t@x> 1 +0000\n\n{label}"
         );
         let id = git_object_id(self.format, GitObjectKind::Commit, bytes.as_bytes());
+        self.messages.insert(id, format!("{label}\n").into_bytes());
         self.commits.insert(
             id,
             CommitInput {
@@ -203,7 +206,11 @@ impl super::super::rebase::RebaseObjectSource for Source {
         Ok(super::super::rebase::RebaseCommitMetadata {
             author: b"T <t@x> 1 +0000".to_vec(),
             encoding: None,
-            message: b"picked\n".to_vec(),
+            message: self
+                .messages
+                .get(&id)
+                .cloned()
+                .ok_or(MergeSourceError::Unavailable(id))?,
         })
     }
 }

@@ -412,7 +412,7 @@ fn nested_precedence_last_assignment_reset_and_binary_macro_suppression_are_per_
             (b"* binary\n* !merge\n".as_slice(), Driver::Text),
             (
                 b"* merge=custom\n* binary\n* -binary\n".as_slice(),
-                Driver::Unsupported,
+                Driver::Unsupported(None),
             ),
         ] {
             let (source, pair) = changed(format, &[(b".gitattributes", rules)], b"main.txt");
@@ -427,7 +427,7 @@ fn nested_precedence_last_assignment_reset_and_binary_macro_suppression_are_per_
                     ConflictKind::Binary,
                     b"main.txt",
                 ),
-                Driver::Unsupported => conflict(
+                Driver::Unsupported(_) => conflict(
                     &source,
                     pair,
                     MergeProfile::BuiltinAttributesV1,
@@ -517,6 +517,57 @@ fn built_in_binary_and_unsupported_drivers_preserve_explicit_conflict_evidence()
             MergeProfile::BuiltinAttributesV1,
             ConflictKind::Binary,
             b"opaque",
+        );
+    }
+}
+
+#[test]
+fn attribute_refusals_name_the_effective_declaration_without_running_it() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (s, pair) = changed(
+            format,
+            &[
+                (b".gitattributes", b"* merge=text\n"),
+                (
+                    b"src/.gitattributes",
+                    b"# comment\r\n\n*.txt merge=union merge=lfs\r\n",
+                ),
+            ],
+            b"src/f.txt",
+        );
+        let MergePreparation::Conflicted { conflicts, .. } =
+            prepare(&s, pair, MergeProfile::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(conflicts[0].kind, ConflictKind::AttributesRequireDriver);
+        let note = conflicts[0].attribute_message.as_deref().unwrap();
+        for expected in ["src/f.txt", "src/.gitattributes", "line 3", "merge=lfs"] {
+            assert!(note.contains(expected), "{note}");
+        }
+        assert!(!note.contains("union") && !note.contains("conflict"));
+        let (s, pair) = changed(
+            format,
+            &[(b"src/.gitattributes", b"*.txt merge=lfs merge=text\n")],
+            b"src/f.txt",
+        );
+        clean(&s, pair);
+
+        let mut s = Source::new(format);
+        let attr: FileInput<'_> = (b".gitattributes", b"* text=auto\n");
+        let pair = s.pair(
+            &[attr, (b"f.txt", BASE)],
+            &[attr, (b"f.txt", OURS)],
+            &[(b".gitattributes", b"* text\n"), (b"f.txt", THEIRS)],
+        );
+        let MergePreparation::Conflicted { conflicts, .. } =
+            prepare(&s, pair, MergeProfile::default()).unwrap()
+        else {
+            panic!()
+        };
+        let note = conflicts[0].attribute_message.as_deref().unwrap();
+        assert!(
+            note.contains(".gitattributes") && note.contains("changed") && note.contains("f.txt")
         );
     }
 }

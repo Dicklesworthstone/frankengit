@@ -236,6 +236,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       item(doc, nodes.candidate, 'h4', 'Recursive merge preparation');
       item(doc, nodes.candidate, 'pre', `Real best bases (${metadata.recursive_base.bases.length}):\n${metadata.recursive_base.bases.join('\n')}\nEffective base tree: ${metadata.recursive_base.tree}`);
     };
+    item(doc, nodes.candidate, 'p', 'Merge profile: ' + (metadata.merge_profile ?? metadata.profile));
     if (result.inspection) {
       const rendered = renderInspection(doc, nodes.candidate, result.inspection);
       renderRecursiveBase();
@@ -244,14 +245,15 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
         (rendered.clipped ? ' Display clipped: download the full report before reviewing.' : ''));
       return;
     }
-    item(doc, nodes.candidate, 'h3', 'Preparation: ' + metadata.state);
+    const blocked = metadata.conflicts.some(c => c.attribute_message);
+    item(doc, nodes.candidate, 'h3', blocked ? 'Automatic preparation stopped' : 'Preparation: ' + metadata.state);
     renderRecursiveBase();
     if (rebasing) item(doc, nodes.candidate, 'pre', 'Stopped at original commit ' + metadata.stopped_commit + '. No candidate bundle was produced.');
     for (const conflict of metadata.conflicts) item(doc, nodes.candidate, 'pre',
-      displayBytes(conflict.path_hex) + ' · ' + conflict.kind + '\nPath bytes: ' + conflict.path_hex);
+      (conflict.attribute_message ?? (displayBytes(conflict.path_hex) + ' · ' + conflict.kind)) + '\nPath bytes: ' + conflict.path_hex);
     if (metadata.state === 'conflicted' && client.conflict) {
       resolution.show(metadata);
-      status(rebasing
+      status(blocked ? 'Check the attribute rules or select each path explicitly before review.' : rebasing
         ? (resolved ? 'Earlier resolutions are retained. ' : '') +
           'Choose every conflict for this original commit. The complete series will be reconstructed and inspected before review or publication becomes available.'
         : 'Choose every conflict explicitly below. Resolution constructs and inspects a new ' +

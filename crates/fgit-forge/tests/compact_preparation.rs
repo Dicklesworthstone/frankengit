@@ -118,8 +118,8 @@ fn sparse_four_thousand_line_edits_complete_with_the_existing_native_limits() {
 }
 
 #[test]
-fn small_native_candidates_keep_the_legacy_object_bytes_and_defaults() {
-    assert_eq!(MergeProfile::default(), MergeProfile::PathMergeV1);
+fn small_native_candidates_keep_the_legacy_object_bytes_under_the_new_default() {
+    assert_eq!(MergeProfile::default(), MergeProfile::BuiltinAttributesV1);
     for format in FORMATS {
         let (source, _, target, tips) = fixture(format);
         for style in [MergeCommitStyle::TwoParent, MergeCommitStyle::Squash] {

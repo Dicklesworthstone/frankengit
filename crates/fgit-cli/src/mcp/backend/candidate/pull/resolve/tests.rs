@@ -322,6 +322,7 @@ fn receipts_require_the_exact_set_and_matching_side_or_verified_file_bytes() {
             oid: git_object_id(format, GitObjectKind::Blob, bytes),
         };
         let conflict = MergeConflict {
+            attribute_message: None,
             path: b"src/file".to_vec(),
             kind: ConflictKind::Content,
             base: Some(entry(b"base")),

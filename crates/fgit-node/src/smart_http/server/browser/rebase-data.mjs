@@ -1,7 +1,7 @@
 // Native linear rebase contracts. An explained prefix is never a candidate.
 import { fail, record, keys, copy, integer, text, oid, branch, format, hex, unhex, utf8,
   pinned, binding, principal, opaque, form, json } from './pulls-core.mjs';
-import { replayProfile, digest, joinBytes, findBytes } from './pulls-candidate.mjs';
+import { attributeMessage, replayProfile, digest, joinBytes, findBytes } from './pulls-candidate.mjs';
 import { sourceEnvelope, sourceUpload, objectHash } from './source-edit-protocol.mjs';
 import { sourcePath } from './source-edit-patch.mjs';
 export { sourceUpload, objectHash };
@@ -92,6 +92,7 @@ export async function prepared(response, selection, command, recipes, crypto, ch
   const sequence = steps(r, command, selection.onto.tree);
   if (!Array.isArray(r.conflicts) || r.conflicts.length > MAX_CHOICES) fail('Invalid conflict list.');
   let previous = '';
+  r.attribute_messages = r.conflicts.map(attributeMessage);
   r.conflicts = r.conflicts.map(row => {
     const c = conflict(row, command.object_format);
     if (c.path_hex <= previous) fail('Duplicate or unordered conflict paths.');

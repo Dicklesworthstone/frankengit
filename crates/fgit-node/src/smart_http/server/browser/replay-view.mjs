@@ -144,12 +144,12 @@ export function mountReplay(doc, options = {}) {
     if (report?.state === 'conflicted') {
       const names = report.direction === 'revert' ? { base: 'Base: selected commit', theirs: 'Theirs: selected parent (undo side)' }
         : { base: 'Base: selected parent', theirs: 'Theirs: selected commit (apply side)' };
-      for (const c of report.conflicts) {
+      for (const [index, c] of report.conflicts.entries()) {
         const section = node('section'), choice = select([['', 'Choose deliberately'], ['base', names.base], ['ours', 'Ours: current destination'], ['theirs', names.theirs], ['delete', 'Delete path'], ['file', 'Resolved regular file']]);
         const mode = select([['100644', 'Regular file'], ['100755', 'Executable file']]), inputKind = select([['upload', 'Exact byte upload'], ['lf', 'UTF-8 text with LF'], ['crlf', 'UTF-8 text with CRLF']]);
         const file = node('input'); file.type = 'file'; const textarea = node('textarea'); textarea.maxLength = FILE_LIMIT;
         const row = { path: c.path_hex, choice, mode, inputKind, file, text: textarea }; rows.push(row);
-        section.append(node('h3', `${c.kind}: ${byteLabel(c.path_hex)} [hex:${c.path_hex}]`));
+        section.append(node('h3', report.attribute_messages?.[index] ?? `${c.kind}: ${byteLabel(c.path_hex)} [hex:${c.path_hex}]`));
         for (const [key, title] of [['base', names.base], ['ours', 'Ours: current destination'], ['theirs', names.theirs]]) {
           const side = c[key]; section.append(node('p', `${title}: ${side ? `${side.oid} (mode ${side.mode.toString(8)})` : 'absent; cannot select as deletion'}`));
         }

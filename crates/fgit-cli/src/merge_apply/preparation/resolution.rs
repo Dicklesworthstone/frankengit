@@ -625,6 +625,7 @@ mod tests {
                     },
                     resolutions: vec![ResolvedPath {
                         conflict: MergeConflict {
+                            attribute_message: None,
                             path: b"file".to_vec(),
                             kind: ConflictKind::Content,
                             base: Some(MergeEntry {

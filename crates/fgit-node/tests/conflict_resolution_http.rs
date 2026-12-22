@@ -163,7 +163,7 @@ fn binary_resolution_survives_restart_and_only_the_reviewed_candidate_can_publis
             );
             assert!(metadata.contains("\"state\":\"resolved\""));
             assert_eq!(text(&metadata, "method"), method);
-            assert_eq!(text(&metadata, "profile"), "path-merge-v1");
+            assert_eq!(text(&metadata, "profile"), "builtin-attributes-v1");
             let inspected = inspect(&server.client, &candidate, 'd', false);
             status(&inspected, 200);
             let parents = if method == "squash" {

@@ -139,14 +139,14 @@ export function mountRebase(doc, options = {}) {
     }
     if(!s.report){sync();return;}
     const r=s.report;
-    c.report.append(element('h2',r.state==='clean'?'Complete rebased series':`Stopped: ${r.state}`),element('pre',JSON.stringify(s.command,null,2)));
+    c.report.append(element('h2',r.state==='clean'?'Complete rebased series':r.attribute_messages?.some(Boolean)?'Check attribute rules':`Stopped: ${r.state}`),element('pre',JSON.stringify(s.command,null,2)));
     c.report.append(element('p',`${s.resolutionCommits.length} original commit(s), ${s.resolutionPaths} paths explicitly resolved. ${r.step_count} completed ${r.provisional_steps?'provisional ':''}steps.`));
     const steps=element('ol');for(const step of r.steps)steps.append(element('li',`${step.kind}: ${step.original} → ${step.rewritten}; tree ${step.tree}`));c.report.append(steps);
     if(r.state!=='clean')c.report.append(element('p',`Original commit ${r.stopped_commit}. Nothing in this stopped prefix can be published.`));
-    if(r.state==='conflicted')for(const conflict of r.conflicts) {
+    if(r.state==='conflicted')for(const [index,conflict] of r.conflicts.entries()) {
       const section=element('section'),choice=element('select'),mode=element('select'),content=element('textarea'),file=element('input'),endings=element('select');
       const wrap=(label,control)=>{const l=element('label',label);l.append(control);return l;};
-      section.append(element('h3',`${display(unhex(conflict.path_hex))} [${conflict.path_hex}]`),element('pre',JSON.stringify(conflict,null,2)));
+      section.append(element('h3',r.attribute_messages?.[index]??`${display(unhex(conflict.path_hex))} [${conflict.path_hex}]`),element('pre',JSON.stringify(conflict,null,2)));
       option(choice,'','Choose a resolution');
       for(const [v,label] of [['base','Base: original parent'],['ours','Ours: onto plus already replayed commits'],['theirs','Theirs: original commit being replayed'],['delete','Delete this path'],['text','Resolved UTF-8 text'],['hex','Resolved hexadecimal bytes'],['file','Upload exact resolved file']])option(choice,v,label,['base','ours','theirs'].includes(v)&&conflict[v]===null);
       option(mode,'100644','Regular (100644)');option(mode,'100755','Executable (100755)');mode.value='100644';

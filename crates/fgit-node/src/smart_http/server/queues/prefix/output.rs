@@ -253,13 +253,17 @@ fn build_bound(
                         append(
                             &mut metadata,
                             &format!(
-                                "{}{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+                                "{}{{\"path_hex\":{},\"kind\":{},\"base\":{},\"ours\":{},\"theirs\":{}{}}}",
                                 comma(index),
                                 quote(&hex(&conflict.path)),
                                 quote(conflict_kind(conflict.kind)),
                                 merge_entry(conflict.base.as_ref()),
                                 merge_entry(conflict.ours.as_ref()),
                                 merge_entry(conflict.theirs.as_ref()),
+                                conflict.attribute_message.as_deref().map_or_else(
+                                    String::new,
+                                    |message| format!(",\"attribute_message\":{}", quote(message))
+                                )
                             ),
                         )?;
                     }
