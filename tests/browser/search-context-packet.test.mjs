@@ -7,8 +7,9 @@ import { mount } from '../../crates/fgit-node/src/smart_http/server/browser/sear
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
 import { input, report, peer, json as send, withReadLabels } from '../operator/source_context_fixtures.mjs';
 import { assemble } from '../operator/source_context_symbols_fixtures.mjs';
+import { packetDigest } from '../operator/source_context_ranking_fixtures.mjs';
 import { withRevalidatedSources } from '../operator/source_context_revalidated_fixtures.mjs';
-import { connected, hex, initial, refined, streamReply, TOKEN, turn, webcrypto } from './search-progressive-fixtures.mjs';
+import { connected, deferred, hex, initial, refined, streamReply, TOKEN, turn, webcrypto } from './search-progressive-fixtures.mjs';
 import { dom } from './search-dom-fixture.mjs';
 
 const selection = 'context-celf-v1', winner = hex('src/run');
@@ -31,12 +32,51 @@ function packet(format = 'sha1', current = false, budget = 4) {
     celf_packet: { mode: 'deterministic_topk_fallback', fallback_reason: 'below_candidate_threshold',
       candidate_count: 2, token_budget: budget, total_tokens: 4 * paths.length, selected_paths_hex: paths,
       achieved_ppm: 2425500 * paths.length, upper_bound_ppm: budget * 606375, guarantee_ratio_ppm: 1000000 * paths.length,
-      submodularity_checks: 0, submodularity_violations: 0, certificate_digest: '3'.repeat(64), trace: [] } };
+      submodularity_checks: 0, submodularity_violations: 0, trace: [] } };
+  wire.refinement.celf_packet.certificate_digest = packetDigest(wire.refinement.celf_packet);
   return { wire: (current ? withRevalidatedSources : withReadLabels)(wire),
     request: { mode: 'initial', termsHex: [hex('recover')], ...(current ? { indexSource: 'current-native-v1' } : {}),
       context: { maxFiles: 1, selection, celfTokenBudget: budget } } };
 }
 const json = value => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+
+test('a well-formed certificate for a different budget withholds buffered and progressive context', async t => {
+  const { wire, request } = packet();
+  const p = wire.refinement.celf_packet;
+  p.certificate_digest = packetDigest({ ...p, token_budget: p.token_budget + 1 });
+  const { client, stream } = await connected(t, { fetchImpl: url =>
+    String(url).endsWith('/search-progressive') ? stream.response : json(wire) });
+  const mismatch = /context_packet_certificate_changed/;
+  await assert.rejects(client.search(request), mismatch);
+  assert.equal(client.state.result, null);
+  const task = client.search(request, { progressive: true });
+  stream.record(initial(wire)); stream.record(refined(wire)); stream.close();
+  await assert.rejects(task, mismatch);
+  assert.equal(client.state.result.progressive.phase, 'Incomplete');
+  assert.equal(client.state.result.context, undefined);
+});
+
+test('disconnect during packet hashing cannot install the checked result', async t => {
+  const { wire, request } = packet();
+  const started = deferred(), resume = deferred();
+  let hold = false;
+  const cryptoImpl = { subtle: { async digest(algorithm, bytes) {
+    if (hold) { started.resolve(); await resume.promise; }
+    return webcrypto.subtle.digest(algorithm, bytes);
+  } } };
+  const client = new CodeSearch({ href: 'http://localhost/team/repo.git/ui/search/', cryptoImpl,
+    fetchImpl: async () => json(wire) });
+  t.after(() => client.disconnect());
+  await client.connect(TOKEN, 'refs/heads/main', 'sha1');
+  hold = true;
+  const task = client.search(request);
+  await Promise.race([started.promise, task.then(() => assert.fail('published before digest'))]);
+  assert.equal(client.state.result, null);
+  client.disconnect();
+  resume.resolve();
+  await assert.rejects(task, /disconnected/);
+  assert.equal(client.state.result, null);
+});
 
 test('budget fields are explicit, bounded and exclusive to packets', () => {
   const form = options => new URLSearchParams(contextCommand('term_hex=61', options));
@@ -141,7 +181,8 @@ test('zero time preserves raw non-UTF-8 directories and folds only ASCII feature
     celf_packet: { mode: 'deterministic_topk_fallback', fallback_reason: 'zero_time_budget',
       candidate_count: 2, token_budget: 2, total_tokens: 2, selected_paths_hex: paths,
       achieved_ppm: achieved, upper_bound_ppm: upper, guarantee_ratio_ppm: Math.floor(achieved * 1000000 / upper),
-      submodularity_checks: 0, submodularity_violations: 0, certificate_digest: '3'.repeat(64), trace: [] } };
+      submodularity_checks: 0, submodularity_violations: 0, trace: [] } };
+  wire.refinement.celf_packet.certificate_digest = packetDigest(wire.refinement.celf_packet);
   const { client } = await connected(t, { fetchImpl: () => json(wire) });
   const { context } = await client.search({ mode: 'initial', termsHex: [hex('recover')],
     context: { selection, maxFiles: 2, celfTokenBudget: 2, refineBudgetMs: 0 } });
@@ -170,6 +211,7 @@ test('the first 32 of 33 competitors enter CELF and a changed marginal gain inva
     achieved_ppm: 1732500, upper_bound_ppm: 1732500, trace: paths.map((path_hex, i) => ({
       step: i + 1, path_hex, token_cost: 1, marginal_gain_ppm: 866250, gain_per_token_ppm: 866250000000,
       cumulative_value_ppm: (i + 1) * 866250, lazy_reevaluations: i })) });
+  wire.refinement.celf_packet.certificate_digest = packetDigest(wire.refinement.celf_packet);
   const { client } = await connected(t, { fetchImpl: () => json(wire) });
   const query = { mode: 'initial', termsHex: [hex('recover')], context: { maxFiles: 2, selection, celfTokenBudget: 2 } };
   const { context } = await client.search(query);

@@ -209,6 +209,58 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
   }
 }
 
+// Encode only after validatePacket has replayed every value and matched both
+// path lists against the bounded candidate pool. Mirror compute_certificate_digest
+// in fgit-graph, refinement_digest and fgit-crypto's internal_id_preimage_header.
+export function packetCertificateBytes(packet, check) {
+  const utf8 = new TextEncoder(), chunks = [];
+  let length = 0;
+  function append(bytes) { chunks.push(bytes); length += bytes.length; }
+  function reserve(size) {
+    const bytes = new Uint8Array(size);
+    append(bytes);
+    return new DataView(bytes.buffer);
+  }
+  const u32 = n => reserve(4).setUint32(0, n);
+  const u64 = n => reserve(8).setBigUint64(0, BigInt(n));
+  // The native codec writes u128 scores as length-prefixed big-endian
+  // bytes. Replayed scores fit in safe JS integers, so the high half is zero.
+  function score(n) { u32(16); reserve(16).setBigUint64(8, BigInt(n)); }
+  function path(hex) {
+    check();
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+    u32(bytes.length); append(bytes);
+  }
+  for (const tag of ['frankengit/merkle-leaf/v1', 'search-refinement']) {
+    const bytes = utf8.encode(tag);
+    reserve(1).setUint8(0, bytes.length); append(bytes);
+  }
+  const version = reserve(4);
+  version.setUint16(0, 1); version.setUint16(2, 0);
+  const bodyLength = reserve(8), bodyStart = length;
+  const label = utf8.encode('celf-context-packet-v1');
+  u32(label.length); append(label);
+  const payloadLength = reserve(4), payloadStart = length;
+  const mode = utf8.encode(packet.mode);
+  u32(mode.length); append(mode);
+  u64(packet.candidate_count); u64(packet.token_budget); u64(packet.total_tokens);
+  score(packet.achieved_ppm); score(packet.upper_bound_ppm); u64(packet.submodularity_violations);
+  u32(packet.selected_paths_hex.length);
+  for (const selected of packet.selected_paths_hex) path(selected);
+  u32(packet.trace.length);
+  for (const step of packet.trace) {
+    u64(step.step); path(step.path_hex); u64(step.token_cost);
+    score(step.marginal_gain_ppm); score(step.gain_per_token_ppm); score(step.cumulative_value_ppm);
+  }
+  payloadLength.setUint32(0, length - payloadStart);
+  bodyLength.setBigUint64(0, BigInt(length - bodyStart));
+  const result = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
+  return result;
+}
+
 export function validatePacket(refinement, priority, limits, fail, check) {
   const r = refinement;
   if (!fields(r, ['profile', 'mode', 'refine_budget_ms', 'semantic_refinement', 'advisory_only', 'terminal_phase',

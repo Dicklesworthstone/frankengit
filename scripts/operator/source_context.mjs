@@ -5,7 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isDeepStrictEqual } from 'node:util';
 import { isCredentialToken } from './credential_token.mjs';
-import { PACKET_DEFAULTS, PACKET_PROFILE, validatePacket } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE, packetCertificateBytes, validatePacket } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance,
   initialProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
@@ -671,6 +671,11 @@ export function validate(reply, input, check = () => {}) {
   if (q.selection === PACKET_PROFILE && !labelled) fail('undeclared_context_read_labels');
   const ranked = q.selection === RANKING_PROFILE ? ranking(reply.ranking, priority, q.scope.object_format, check) : null;
   const packet = q.selection === PACKET_PROFILE ? validatePacket(reply.refinement, priority, limits, fail, check) : null;
+  if (packet) {
+    const digest = sha256(packetCertificateBytes(reply.refinement.celf_packet, check));
+    check();
+    if (digest !== packet.certificate_digest) fail('context_packet_certificate_changed');
+  }
   const paths = packet ? packet.selected_paths_hex.slice().sort() : ranked ? ranked.selected.map(row => row.path_hex).sort()
     : [...candidates.keys()].sort().slice(0, limits.context_max_files);
   const plans = new Map(); let lineageBytes = 0, maximumWindows = 0;

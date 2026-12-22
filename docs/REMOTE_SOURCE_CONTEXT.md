@@ -168,12 +168,16 @@ For top-K fallback it checks which ranked candidates fit in order.
 See [native packet selection](SOURCE_CONTEXT.md#packet-selection-and-read-limits)
 for the file and read rules.
 
-The reader also checks the exact number of lazy reevaluations in each
-greedy step. The graph and semantic boosts, native digest values and
-total refinement work remain server claims. The client checks score
-arithmetic and selection consistency. It does not authenticate the
-certificate, grade relevance or verify search completeness. A follow-up
-can opt into this profile.
+Capture and offline inspection both recompute `certificate_digest` from
+the native selection fields, ordered raw paths and greedy trace. A mismatch
+returns `context_packet_certificate_changed` even when the bundle matches
+its manifest pin. The digest excludes the count of lazy reevaluations,
+which the reader checks separately at each step.
+
+The graph and semantic boosts, Initial frame and generation vector digests,
+and total refinement work remain server claims. The client checks score
+arithmetic and selection consistency. It cannot authenticate the certificate,
+grade relevance or verify search completeness. A follow-up can opt into this profile.
 Once selected, the chain retains the profile and both budget ceilings
 so a later step cannot reset them. Start a new capture to switch back.
 

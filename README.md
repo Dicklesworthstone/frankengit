@@ -2258,6 +2258,31 @@ can be discarded without rescoring. The reader counts these cases and
 checks the reported `lazy_reevaluations` even when the winning paths
 and token totals look right.
 
+#### Why the packet has two path orders
+
+Suppose the search ranks `z` ahead of `a/a` and both fit. The native
+`files` array still lists `a/a` first so readers can join excerpts to
+the sorted source inventory. The packet records `z` first so a reader
+with room for only one excerpt knows which one to show. Sorting both
+arrays would preserve every file and lose that decision.
+
+The browser and remote operator rebuild the
+[native selection digest](crates/fgit-graph/src/refinement/celf_context.rs)
+using the paths in priority order. They decode each hexadecimal path
+back to its original bytes, preserving even names that are invalid UTF-8.
+The SHA-256 input also includes the selection mode, candidate count,
+token budget and spend, objective, upper bound, violation count and
+greedy trace. If the best single file beats the greedy set, the trace
+still describes the losing run. Both decisions matter when replaying
+the comparison.
+
+This check catches a receipt copied from another budget even if that
+budget happened to select the same files. It cannot tell you who
+produced the receipt or whether the semantic scores were good. The
+[offline reader](docs/REMOTE_SOURCE_CONTEXT.md#select-excerpts-with-a-path-feature-budget)
+checks the digest again from the full capture. The compact browser report
+omits the trace, so save a capture if you need to repeat the check later.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins

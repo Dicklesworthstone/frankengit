@@ -566,7 +566,7 @@ export function renderSourceContext(document, value, { display, urlApi = globalT
     rankingByPath = new Map(packet.selected_paths_hex.map((path, i) => [path, { position: i + 1 }]));
     section.append(make('h3', 'Token-budgeted selection'),
       make('p', `${packet.candidate_count} candidates · ${packet.total_tokens} of ${packet.token_budget} path feature tokens used. ${packet.mode}${packet.fallback_reason ? ' (' + packet.fallback_reason + ')' : ''}.`),
-      make('p', `The node reported ${packet.terminal_phase}${packet.refinement_fallback_reason ? ' (' + packet.refinement_fallback_reason + ')' : ''}. The browser replayed selection using server-reported scores. The certificate and semantic scores remain unverified.`));
+      make('p', `The node reported ${packet.terminal_phase}${packet.refinement_fallback_reason ? ' (' + packet.refinement_fallback_reason + ')' : ''}. The browser replayed selection using server-reported scores and checked the packet digest. This check cannot authenticate the node or verify its semantic scores.`));
     if (packet.candidate_count && !packet.selected_paths_hex.length) section.append(make('p', 'No candidate fit the token budget. Increase it to include an excerpt.'));
   } else section.append(make('p', 'Selection: raw-path prefix. Alphabetical truncation, not relevance ranking.'));
   const download = make('button', 'Download exact source-context report'); download.type = 'button';

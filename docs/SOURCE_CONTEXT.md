@@ -354,11 +354,17 @@ path to the same blob fails these checks.
 Read `packet.refinement_fallback_reason` for the node's scoring decision
 and `packet.fallback_reason` for the selection algorithm. A small pool
 can have semantic scores and still use deterministic top-K selection.
+The browser recomputes the native packet digest before displaying excerpts.
+If the digest differs, a buffered search returns no result. A progressive
+search keeps only the incomplete Initial preview. Even a matching terminal
+record must wait for the stream to end cleanly.
+
 The report includes both reasons, the ordered paths and the feature cost.
-It omits the full trace and leaves `certificate_verified` false. Replay
-uses the node's reported score adjustments. It cannot authenticate those
-adjustments, the certificate digest or search coverage. Full-blob
-verification separately checks bytes at the selected paths and snapshot.
+It omits the full trace and leaves `certificate_verified` false. The digest
+checks internal consistency. Anyone able to replace the entire response
+could also recompute it. The check cannot authenticate the node, confirm
+its score adjustments or establish search coverage. Full-blob verification
+separately checks bytes at the selected paths and snapshot.
 
 ### Candidate filtering in native refinement
 

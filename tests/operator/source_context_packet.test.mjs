@@ -2,11 +2,13 @@
 // use disjoint single-letter feature buckets, independent of the operator.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../../scripts/fg_source_context.mjs';
+import { packetCertificateBytes } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 import { acquire, command, query, validate } from '../../scripts/operator/source_context.mjs';
 import { continuationQuery } from '../../scripts/operator/source_context_continue.mjs';
 import { assembleSessionContext, createSession, runSessionStep } from '../../scripts/operator/source_context_session.mjs';
@@ -14,7 +16,7 @@ import { contextProvenance } from '../../scripts/operator/source_context_provena
 import { publishBundle, loadBundle, renderText } from '../../scripts/operator/source_context_export.mjs';
 import { input, peer, report, TOKEN, withReadLabels } from './source_context_fixtures.mjs';
 import { assemble, hex } from './source_context_symbols_fixtures.mjs';
-import { oracle, PROFILE } from './source_context_ranking_fixtures.mjs';
+import { oracle, packetDigest, PROFILE } from './source_context_ranking_fixtures.mjs';
 import { withRevalidatedSources } from './source_context_revalidated_fixtures.mjs';
 
 const selection = 'context-celf-v1', first = hex('a/a'), last = hex('z');
@@ -48,12 +50,74 @@ function example(format = 'sha1', current = false, limits = {}, dense) {
       fallback_reason: dense ? null : time ? 'below_candidate_threshold' : 'zero_time_budget',
       candidate_count: pool.length, token_budget: budget, total_tokens: paths.length + Number(paths.includes(first)),
       achieved_ppm: achieved, upper_bound_ppm: upper, guarantee_ratio_ppm: Math.floor(achieved * 1000000 / upper),
-      submodularity_checks: dense ? 16 : 0, submodularity_violations: 0, certificate_digest: '3'.repeat(64),
+      submodularity_checks: dense ? 16 : 0, submodularity_violations: 0,
       selected_paths_hex: paths, trace: dense ? paths.map((path_hex, i) => ({ step: i + 1, path_hex, token_cost: 1,
         marginal_gain_ppm: 866250, gain_per_token_ppm: 866250000000, cumulative_value_ppm: (i + 1) * 866250,
         lazy_reevaluations: dense.refreshes[i] })) : [] } };
+  r.refinement.celf_packet.certificate_digest = packetDigest(r.refinement.celf_packet);
   return { q, response: (current ? withRevalidatedSources : withReadLabels)(r), unlabelled: r };
 }
+
+test('packet framing matches a native density step including a gain per token above u32', () => {
+  // Captured from fgit-graph via native weighted refinement with a five-token budget.
+  const path_hex = hex('bb_aca_11.rs');
+  const p = { mode: 'knapsack_celf_density', candidate_count: 32, token_budget: 5, total_tokens: 5,
+    achieved_ppm: 8229375, upper_bound_ppm: 8229375, submodularity_violations: 0, selected_paths_hex: [path_hex],
+    trace: [{ step: 1, path_hex, token_cost: 5, marginal_gain_ppm: 8229375, gain_per_token_ppm: 1645875000000,
+      cumulative_value_ppm: 8229375, lazy_reevaluations: 0 }] };
+  const expected = 'd644c09940375a48e62c5256499ca1068ced2d1847a16347f4ef41ab588ddd2c';
+  assert.equal(packetDigest(p), expected);
+  assert.equal(createHash('sha256').update(packetCertificateBytes(p, () => {})).digest('hex'), expected);
+});
+
+test('a certificate for storage order cannot attest to the priority order in either capture mode', async t => {
+  const { response, q } = example();
+  const p = response.refinement.celf_packet;
+  assert.deepEqual(p.selected_paths_hex, [last, first]);
+  p.certificate_digest = packetDigest({ ...p, selected_paths_hex: [first, last] });
+  const server = await peer(t, (_, res, call) => {
+    if (call.url.endsWith('/search-progressive')) {
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write(JSON.stringify({ phase: 'Initial', answer: response.retrieval }) + '\n');
+      res.end(JSON.stringify({ phase: 'Refined', answer: response }) + '\n');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(response));
+    }
+  });
+  let previews = 0;
+  const mismatch = /context_packet_certificate_changed/;
+  await assert.rejects(acquire(server.endpoint, TOKEN, q), mismatch);
+  await assert.rejects(acquire(server.endpoint, TOKEN, q, { onInitial: () => { previews++; } }), mismatch);
+  assert.equal(previews, 1);
+});
+
+test('offline inspection rechecks the selection even when the export pins agree', async t => {
+  const { response, q } = example();
+  const server = await peer(t, (_, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response));
+  });
+  const capture = await acquire(server.endpoint, TOKEN, q);
+  const root = await mkdtemp(join(tmpdir(), 'fg-packet-inspect-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await publishBundle(join(root, 'capture'), capture);
+  const manifestPath = join(bundle, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  const digest = capture.summary.packet.certificate_digest;
+  for (const entry of manifest.files) {
+    const file = join(bundle, entry.name), original = await readFile(file, 'utf8');
+    assert.ok(original.includes(digest));
+    const changed = original.replaceAll(digest, '0'.repeat(64));
+    await writeFile(file, changed);
+    entry.sha256 = sha(changed);
+  }
+  const bytes = JSON.stringify(manifest);
+  await writeFile(manifestPath, bytes);
+  await assert.rejects(loadBundle(bundle, sha(bytes)), /context_packet_certificate_changed/);
+  assert.equal(server.calls.length, 1);
+});
 
 test('only explicit packet selection sends the two bounded refinement budgets', () => {
   const params = q => new URLSearchParams(command(q).body);
@@ -129,6 +193,7 @@ test('one expensive singleton can beat the first greedy choice under a file cap'
     fallback_reason: null, selected_paths_hex: [path], total_tokens: 2, achieved_ppm: 1444500, guarantee_ratio_ppm: 1000000,
     submodularity_checks: 16, trace: [{ step: 1, path_hex: hex('0'), token_cost: 1, marginal_gain_ppm: 866250,
       gain_per_token_ppm: 866250000000, cumulative_value_ppm: 866250, lazy_reevaluations: 0 }] });
+  r.refinement.celf_packet.certificate_digest = packetDigest(r.refinement.celf_packet);
   const reply = withReadLabels(r);
   assert.deepEqual(validate(reply, q).packet.selected_paths_hex, [path]);
   reply.refinement.celf_packet.mode = 'knapsack_celf_density';
@@ -159,6 +224,7 @@ test('CLI checks shared-directory coverage, skips an expensive first path and re
     Object.assign(r.refinement.celf_packet, { token_budget: budget, total_tokens: selected.length * 4,
       selected_paths_hex: selected, achieved_ppm: selected.length * 2425500, upper_bound_ppm: budget * 606375,
       guarantee_ratio_ppm: selected.length * 1000000 });
+    r.refinement.celf_packet.certificate_digest = packetDigest(r.refinement.celf_packet);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(withReadLabels(r)));
   });

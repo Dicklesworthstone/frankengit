@@ -6,6 +6,7 @@ import { filePageRequest, filePage, query, searchCommand, searchReply, selection
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
 import { rankedSelection, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
+import { packetCertificateBytes } from './search-context-packet.mjs';
 import { UNICODE_WORDS, checkSymbolBytes, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
 import { acquireContextMembership } from './search-context-membership.mjs';
 import { acquireContextPackage } from './search-context-package.mjs';
@@ -164,6 +165,19 @@ export class CodeSearch {
     check();
     return symbolReply(response.value, selected, q, this.#scope, this.#pin, minimum);
   }
+  async #joinContext(reply, validate, context, check) {
+    const value = joinInitialContext(reply, validate, context, check);
+    if (value.context.packet) {
+      const bytes = packetCertificateBytes(reply.refinement.celf_packet, check);
+      check();
+      const digest = await this.#transport.crypto.subtle.digest('SHA-256', bytes);
+      check();
+      if (hex(new Uint8Array(digest)) !== value.context.packet.certificate_digest) {
+        fail('Invalid source context packet (context_packet_certificate_changed).');
+      }
+    }
+    return value;
+  }
   async #initial(q, check, context = null) {
     const selected = this.#selection, minimum = { lexical: this.#indexMinimum, symbols: this.#symbolMinimum };
     const body = initialCommand(selected, this.#pin, q, minimum);
@@ -171,7 +185,7 @@ export class CodeSearch {
       { method: 'POST', body: context ? contextCommand(body, context) : body });
     check();
     const validate = value => initialReply(value, selected, q, this.#scope, this.#pin, minimum, check);
-    return context ? joinInitialContext(response.value, validate, context, check) : validate(response.value);
+    return context ? this.#joinContext(response.value, validate, context, check) : validate(response.value);
   }
   async #progressive(q, check, context, onInitial) {
     const selected = this.#selection, minimum = { lexical: this.#indexMinimum, symbols: this.#symbolMinimum };
@@ -195,7 +209,7 @@ export class CodeSearch {
           if (row?.phase === 'Refined') {
             keys(row, ['phase', 'answer']);
             if (!Object.hasOwn(row, 'answer')) fail('Progressive refinement has no answer.');
-            const value = joinInitialContext(row.answer, raw => {
+            const value = await this.#joinContext(row.answer, raw => {
               if (!sameInitial(raw, original, check)) fail('Progressive refinement changed its original Initial receipt.');
               return initialReply(raw, selected, q, initial.scope, initial.pin, minimum, check);
             }, context, check);
