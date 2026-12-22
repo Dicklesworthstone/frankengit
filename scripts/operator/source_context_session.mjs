@@ -258,6 +258,7 @@ export async function assembleSessionContext(root, sessionHash, throughTip, requ
       symbols: s.symbols ?? { state: 'not_requested' },
       symbol_omissions: r.symbols.result?.omissions ?? [],
       selection: capture.native_response.selection, ranking: s.ranking ?? null,
+      ...(s.packet ? { packet: s.packet } : {}),
       ...(s.index_source ? { index_source: s.index_source,
         current_source: s.current_source, index_sources: s.index_sources } : {}) };
     metadataBytes += Buffer.byteLength(JSON.stringify({ query: s.query, evidence }));

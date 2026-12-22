@@ -2,7 +2,7 @@
 import { CodeSearch } from './search.mjs';
 import { byteInput } from './search-data.mjs';
 import { CURRENT_INDEX_SOURCE, sourceMode } from './search-current.mjs';
-import { CONTEXT_RANKED_PROFILE, mountContextControls, readContextQuery, renderSourceContext } from './search-context.mjs';
+import { rankedSelection, mountContextControls, readContextQuery, renderSourceContext } from './search-context.mjs';
 import { mountContextVerification, UNICODE_WORDS } from './search-context-verify.mjs';
 import { mountContextMembership } from './search-context-membership.mjs';
 import { mountContextPackage } from './search-context-package-view.mjs';
@@ -116,7 +116,7 @@ export function mount(document, location, options = {}) {
     contextControls.sync(combined);
     const progressive = get('progressive-enabled'), progressiveControls = get('progressive-controls');
     const progressiveAllowed = combined && get('context-enabled').checked &&
-      get('context-selection').value === CONTEXT_RANKED_PROFILE;
+      rankedSelection(get('context-selection').value);
     if (progressiveControls) progressiveControls.hidden = !progressiveAllowed;
     if (progressive) { progressive.disabled = !progressiveAllowed; if (!progressiveAllowed) progressive.checked = false; }
     const symbolEnabled = symbols || (combined && get('initial-symbol-name').value !== '');
@@ -316,8 +316,8 @@ export function mount(document, location, options = {}) {
       element('p', `${value.stats.retainedBytes}/${value.query.maxResultBytes} retained result bytes · ${value.stats.payloadBytes}/${value.query.maxPayloadBytes} successful-channel payload bytes · ${value.stats.work}/${value.query.maxWork} successful-channel work units. These counters exclude partial work from an unavailable channel.`),
       element('p', value.complete ? 'Native server reports all requested channels available and complete.'
         : 'Combined answer is incomplete: at least one channel is unavailable, truncated or has omitted source files. See each channel below.'),
-      element('p', value.progressive || value.context?.selection === CONTEXT_RANKED_PROFILE
-        ? 'Initial channel matches keep their original order. Ranked excerpts use only these returned hits. There is no combined continuation, scan, rebuild, semantic refinement or automatic retry.'
+      element('p', value.progressive || rankedSelection(value.context?.selection)
+        ? 'Initial channel matches keep their original order. Ranked excerpts use only these returned hits. There is no combined continuation, scan, rebuild or automatic retry.'
         : 'This Initial response has no combined continuation. Narrow the query or increase its bounded per-channel limit. No scans, rebuilds, ranking, semantic refinement or automatic retries occur.'));
     for (const channel of ['content', 'path']) {
       const section = element('section'); section.setAttribute('aria-label', `Combined ${channel} results`);
@@ -471,7 +471,7 @@ export function mount(document, location, options = {}) {
       busy = false; clearResults(); result = value; renderSearch(value); showPin(); sync();
       status(value.progressive ? progressiveStatus(value) : value.context ? (value.context.complete
         ? 'Source context retrieved at one pinned snapshot. Partial excerpts are server-reported bytes, not independently verified blobs.'
-        : 'Source context is incomplete. Hydration omissions and retrieval coverage are labeled separately; no fallback or retry was attempted.') : value.query.mode === 'initial' ? (value.complete ? 'Combined query complete according to the native server. Open any channel result to verify file bytes.' : 'Combined answer is incomplete. Unavailable channels, match truncation and omitted files are labeled separately; no fallback or retry was attempted.') : value.query.mode === 'symbols' ? (!value.coverageComplete ? `Declaration source coverage is incomplete: ${value.omissions.length} Rust files omitted.${value.complete ? ' Matching declarations from indexed files are complete.' : ' Matching declarations are also truncated.'}` : value.complete ? 'Declaration query complete according to the native server. Open a result to verify its full name and file bytes.' : 'Declaration results are truncated. Narrow the query; no automatic continuation or scan was attempted.') : value.query.mode === 'indexed' ? indexedStatus(value) : value.groups.every(g => g.complete) ? 'Server scan complete. Open a result to verify its file bytes.' : 'Search returned limited results. See each query’s completion status.');
+        : 'Source context is incomplete. Hydration omissions and retrieval coverage are labeled separately. No automatic retry was attempted.') : value.query.mode === 'initial' ? (value.complete ? 'Combined query complete according to the native server. Open any channel result to verify file bytes.' : 'Combined answer is incomplete. Unavailable channels, match truncation and omitted files are labeled separately; no fallback or retry was attempted.') : value.query.mode === 'symbols' ? (!value.coverageComplete ? `Declaration source coverage is incomplete: ${value.omissions.length} Rust files omitted.${value.complete ? ' Matching declarations from indexed files are complete.' : ' Matching declarations are also truncated.'}` : value.complete ? 'Declaration query complete according to the native server. Open a result to verify its full name and file bytes.' : 'Declaration results are truncated. Narrow the query; no automatic continuation or scan was attempted.') : value.query.mode === 'indexed' ? indexedStatus(value) : value.groups.every(g => g.complete) ? 'Server scan complete. Open a result to verify its file bytes.' : 'Search returned limited results. See each query’s completion status.');
     } catch (error) {
       if (id === work && client.connected) {
         const retained = client.state.result;

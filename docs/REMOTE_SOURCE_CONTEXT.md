@@ -12,6 +12,8 @@ remain in Rust. The client validates the returned coordinates, query, coverage,
 budgets, and excerpt layout in that one response. The default selection is
 `raw-path-prefix`. Both strict and current-source queries can opt into ranking
 with `"selection": "context-weighted-rrf-q16-v1"`.
+For a set chosen under both a file limit and a path feature budget, use
+[`context-celf-v1`](#select-excerpts-with-a-path-feature-budget).
 
 The saved `capture.json` and its retained `capture_sha256` can feed the existing
 [source package command](SELECTED_SOURCE_PACKAGE_OPERATOR.md) directly. It
@@ -113,6 +115,66 @@ new explicit capture needs a different output directory and may select a newer
 source unless the original pins are supplied. Repeating a capture is a new read,
 not resumption of a prior snapshot.
 
+## Select excerpts with a path feature budget
+
+Keep the same scope, reference and terms as in the capture example. Merge
+the following fields into the query file. Both strict and
+`current-native-v1` reads accept this selection.
+
+```json
+{
+  "selection": "context-celf-v1",
+  "limits": {
+    "context_max_files": 2,
+    "celf_token_budget": 128,
+    "refine_budget_ms": 50,
+    "context_max_source_bytes": 16777216,
+    "context_max_excerpt_bytes": 32768
+  }
+}
+```
+
+The node considers up to 32 distinct authorized paths from weighted
+content, path and optional symbol hits. Only the selected paths consume
+the hydration allowance. The client sends both refinement limits explicitly.
+
+| Limit | Default | Accepted values | Meaning |
+| --- | --- | --- | --- |
+| `celf_token_budget` | 8192 | 1–1048576 | Sum of the selected paths' word and trigram feature counts |
+| `refine_budget_ms` | 50 | 0–60000 | Native refinement work allowance. Zero requests deterministic lexical selection |
+
+These limits apply only to `context-celf-v1`. Keep the source and excerpt
+byte caps as well. A path with few features can name a large blob, and
+the feature count cannot predict the size of a language model prompt.
+The HTTP timeout covers the whole read independently.
+
+With `--progressive`, the first record identifies the weighted preview
+in `selection` and the pending packet in `requested_selection`. The final
+files can differ. The second record's `packet` gives the actual mode,
+feature cost, budget and fallback reasons. A completed read can contain
+a deterministic fallback after the node ran out of refinement work.
+An outer `RefinementFailed` record ends the request without a bundle.
+If hits exist but no file fits, expect an empty partial result and exit 3.
+Use `--require-complete` to keep such a result off disk.
+
+In `capture.json`, `summary.packet.selected_paths_hex` gives priority
+order. The native `files` array remains in raw path order. Read
+`context.txt` for the prioritized excerpts. Inspection recalculates
+weighted candidates from the returned hits, checks rank and blob joins,
+and rebuilds the path features and neighborhood coverage. For greedy
+selection it scores every remaining alternative, checks the trace and
+the best singleton, then recomputes the integer upper bound and ratio.
+For top-K fallback it checks which ranked candidates fit in order.
+See [native packet selection](SOURCE_CONTEXT.md#packet-selection-and-read-limits)
+for the file and read rules.
+
+The graph and semantic boosts, native digest values and work counters
+remain server claims. The client checks score arithmetic and selection
+consistency. It does not authenticate the certificate, grade relevance
+or verify search completeness. A follow-up can opt into this profile.
+Once selected, the chain retains the profile and both budget ceilings
+so a later step cannot reset them. Start a new capture to switch back.
+
 ## See ranked hits while excerpts are loading
 
 Append `--progressive` to the capture command above or to `continue`. This
@@ -182,7 +244,7 @@ the returned channel hits and checks the winners against the file limit.
 raw-path inventory and the separate ranking receipt. Omitted files and
 partial channel coverage still count against completeness.
 
-Continuation inherits both settings. A follow-up may explicitly change
+Continuation inherits both settings. A raw or weighted follow-up may change
 `selection` while retaining the original index mode. It pins the **current source
 observed by the saved capture** together with its strongest observed generation
 floors. It cannot replace that pin with an index's older head or move to a
@@ -358,6 +420,7 @@ No mutation outcome, merge approval, workflow success or policy authority is cla
 ```sh
 node --test tests/operator/source_context.test.mjs \
   tests/operator/source_context_progressive.test.mjs \
+  tests/operator/source_context_packet.test.mjs \
   tests/operator/source_context_export.test.mjs
 ```
 
@@ -369,3 +432,14 @@ deployment security, hardware-power-loss durability, or a full-workspace pass.
 Separate native cases in `scripts/tests/source_package_native.test.mjs`
 exercise progressive capture, inspection and source-budget refusal against
 the supplied `fg` executable for both Git object formats.
+To check packet selection specifically, use a build with native
+`context-celf-v1` support and the pinned Node version.
+
+```sh
+FG_NATIVE_BIN=/absolute/path/to/fg node --test \
+  --test-name-pattern='remote packet skips' scripts/tests/source_package_native.test.mjs
+```
+
+The case uses two paths with one shared blob. Only the second fits
+the four-token budget. It checks ordinary and progressive capture and
+compares the selected excerpt with a fresh pinned read.

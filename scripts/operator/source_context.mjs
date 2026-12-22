@@ -5,6 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isDeepStrictEqual } from 'node:util';
 import { isCredentialToken } from './credential_token.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE, validatePacket } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance,
   initialProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
@@ -183,9 +184,14 @@ export function query(input) {
   }
   if (!symbols && input.minimum_symbol != null) fail('context_symbol_floor_without_query');
   if (Object.hasOwn(input, 'index_source') && input.index_source !== CURRENT_INDEX_SOURCE) fail('unsupported_index_source');
-  if (Object.hasOwn(input, 'selection') && !['raw-path-prefix', RANKING_PROFILE].includes(input.selection)) fail('unsupported_context_selection');
+  if (Object.hasOwn(input, 'selection') && !['raw-path-prefix', RANKING_PROFILE, PACKET_PROFILE].includes(input.selection)) fail('unsupported_context_selection');
+  if (input.selection === PACKET_PROFILE) Object.assign(defaults, PACKET_DEFAULTS);
   const limits = input.limits ?? {}; keys(limits, Object.keys(defaults), []);
   const selected = { ...defaults, ...limits };
+  if (input.selection === PACKET_PROFILE) {
+    count(selected.refine_budget_ms, 60000);
+    count(selected.celf_token_budget, 1048576, 1);
+  }
   for (const [name, maximum, minimum] of [['max_results_per_channel', 100, 1], ['max_work', LIMITS.work, symbols ? 3 : 2],
     ['max_payload_bytes', LIMITS.payload, symbols ? 3 : 2], ['max_result_bytes', 2 * 1024 * 1024, 1], ['context_max_files', 32, 1],
     ['context_radius_bytes', 4096, 0], ['context_max_source_bytes', LIMITS.source, 1], ['context_max_excerpt_bytes', LIMITS.excerpts, 1]]) count(selected[name], maximum, minimum);
@@ -482,7 +488,8 @@ function rankedFiles(q, candidates, channels, check) {
   }
   return [...scores.values()].sort((a, b) => {
     check(); return b.score_q16 - a.score_q16 || (a.path_hex < b.path_hex ? -1 : a.path_hex > b.path_hex ? 1 : 0);
-  }).slice(0, q.limits.context_max_files).map((row, ordinal) => ({ position: ordinal + 1, ...row }));
+  }).slice(0, q.selection === PACKET_PROFILE ? LIMITS.files : q.limits.context_max_files)
+    .map((row, ordinal) => ({ position: ordinal + 1, ...row }));
 }
 
 function ranking(value, selected, format, check) {
@@ -606,7 +613,7 @@ function initialCandidates(r, q, provenance, check) {
     symbolSourceBytes += row.size ?? row.minimum;
     if (symbolSourceBytes > r.symbols.result.indexed_source_bytes) fail('context_symbol_source_accounting');
   }
-  const priority = q.selection === RANKING_PROFILE
+  const priority = q.selection === RANKING_PROFILE || q.selection === PACKET_PROFILE
     ? rankedFiles(q, candidates, [['content', r.content.hits], ['path', r.path.hits], ['symbol', symbol.matches]], check) : null;
   return { selected, generation, checkpoint, candidates, evidence, labelled, retained, symbol, symbolSourceBytes, priority };
 }
@@ -635,7 +642,7 @@ function preview(r, q, check) {
   const provenance = initialProvenance(r, fail, check);
   const { selected, generation, checkpoint, candidates, labelled, symbol, priority } = initialCandidates(r, q, provenance, check);
   if (!labelled) fail('undeclared_context_read_labels');
-  const hits = priority.map(row => {
+  const hits = priority.slice(0, q.limits.context_max_files).map(row => {
     check();
     const first = candidates.get(row.path_hex).witnesses[0];
     return { ...row, first_match: { channel: first.channel, byte_offset: first.offset, byte_length: first.length,
@@ -646,7 +653,8 @@ function preview(r, q, check) {
     lexical_generation: generation, lexical_checkpoint: checkpoint, symbol_generation: symbol.generation,
     ...(provenance ? { index_source: provenance.mode, current_source: provenance.current,
       index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}),
-    selection: RANKING_PROFILE, retrieval_complete: r.complete, candidate_files: candidates.size,
+    selection: RANKING_PROFILE, ...(q.selection === PACKET_PROFILE ? { requested_selection: PACKET_PROFILE } : {}),
+    retrieval_complete: r.complete, candidate_files: candidates.size,
     coverage: previewCoverage(r, symbol, check), hits, source_material_untrusted: true, authority_verified: false };
 }
 
@@ -660,8 +668,11 @@ export function validate(reply, input, check = () => {}) {
   const { selected, generation, checkpoint, candidates, evidence, labelled, retained, symbol, priority,
     symbolSourceBytes: initialBytes } = initialCandidates(r, q, provenance, check);
   let anchorCount = 0, symbolSourceBytes = initialBytes;
-  const ranked = priority ? ranking(reply.ranking, priority, q.scope.object_format, check) : null;
-  const paths = ranked ? ranked.selected.map(row => row.path_hex).sort() : [...candidates.keys()].sort().slice(0, limits.context_max_files);
+  if (q.selection === PACKET_PROFILE && !labelled) fail('undeclared_context_read_labels');
+  const ranked = q.selection === RANKING_PROFILE ? ranking(reply.ranking, priority, q.scope.object_format, check) : null;
+  const packet = q.selection === PACKET_PROFILE ? validatePacket(reply.refinement, priority, limits, fail, check) : null;
+  const paths = packet ? packet.selected_paths_hex.slice().sort() : ranked ? ranked.selected.map(row => row.path_hex).sort()
+    : [...candidates.keys()].sort().slice(0, limits.context_max_files);
   const plans = new Map(); let lineageBytes = 0, maximumWindows = 0;
   for (const p of paths) {
     check(); const row = candidates.get(p);
@@ -757,6 +768,7 @@ export function validate(reply, input, check = () => {}) {
     ...(q.symbols ? { symbols: { state: symbol.state, ...(symbol.reason ? { reason: symbol.reason } : {}),
       generation: symbol.generation, coverage_complete: symbol.coverage, complete: symbol.complete } } : {}),
     ...(ranked ? { ranking: ranked } : {}),
+    ...(packet ? { packet } : {}),
     ...(provenance ? { index_source: provenance.mode, current_source: provenance.current,
       index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}) };
 }
@@ -785,7 +797,7 @@ export async function acquire(address, credential, input, options = {}) {
   if (onInitial !== undefined && typeof onInitial !== 'function') fail('invalid_context_initial_consumer');
   const base = endpoint(address);
   const prepared = command(onInitial && !Object.hasOwn(record(input), 'selection') ? { ...input, selection: RANKING_PROFILE } : input);
-  if (onInitial && prepared.query.selection !== RANKING_PROFILE) fail('unsupported_context_selection');
+  if (onInitial && ![RANKING_PROFILE, PACKET_PROFILE].includes(prepared.query.selection)) fail('unsupported_context_selection');
   if (!isCredentialToken(credential)) fail('invalid_source_read_token');
   const timeout = count(options.timeoutMs ?? 30000, 300000, 1), signal = options.signal;
   if (signal !== undefined && !(signal instanceof AbortSignal)) fail('invalid_context_signal');

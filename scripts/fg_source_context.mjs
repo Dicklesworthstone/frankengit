@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Remote model-free source context for scripts/agents; no repository execution.
+// Remote source context for scripts/agents. No repository execution.
 import { pathToFileURL } from 'node:url';
 import { sep } from 'node:path';
 import { continueCapture } from './operator/source_context_continue.mjs';
@@ -23,8 +23,10 @@ const USAGE = `usage: node scripts/fg_source_context.mjs capture
 
 One native content/path query, with optional explicit symbols, supplies excerpts
 under the original scope, source pins, independent index checkpoints and budgets.
-An explicit fixed document-fusion profile may select ranked context. No fallback,
-automatic retry, semantic ranking, workflow execution or remote write is allowed.
+Use context-weighted-rrf-q16-v1 for document fusion or context-celf-v1 for
+token-bounded coverage. Only the latter accepts limits.celf_token_budget
+and limits.refine_budget_ms. Its receipt reports any native ranking fallback.
+No automatic retry, workflow execution or remote write is allowed.
 --progressive selects ranked context and emits a bounded Initial hit preview
 then Refined or RefinementFailed as JSON lines. Only Refined can publish a bundle.
 Tokens are read from 0600 files in private 0700 directories, never argv or output.
@@ -99,8 +101,8 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
       const options = { timeoutMs: Number(timeoutText), ca, signal: stop.signal };
       progressive = fields.has('--progressive');
       if (progressive) options.onInitial = preview => {
-        // Bound stdout even for maximum-length paths. The remainder of this
-        // prefix is still checked in the final ranking and saved capture.
+        // Bound stdout even for maximum-length paths. The final packet
+        // may select different files from the same weighted candidates.
         const hits = preview.hits.slice(0, 4);
         return emit(stdout, { ...preview, hits, omitted_preview_files: preview.candidate_files - hits.length });
       };

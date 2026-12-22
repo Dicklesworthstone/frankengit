@@ -2,6 +2,7 @@
 // packages. These are checked server claims, not authority or index verification.
 // Original index coordinates never become a replacement current-source receipt.
 import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
+import { PACKET_PROFILE, checkPacketInventory } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 export const CURRENT_INDEX_SOURCE = 'current-native-v1';
 export const RANKING_HEADER = Object.freeze({
   profile: 'context-weighted-rrf-q16-v1', rank_constant: 60, score_scale: 65536,
@@ -96,6 +97,7 @@ function sourcePositions(r, context, fail, check) {
   if (r.type !== 'source_search_initial' || ![1, 2].includes(r.schema_version) || !matchesProfile(r)) fail('unsupported_native_context');
   if (context) {
     read(context);
+    if (context.selection === PACKET_PROFILE) checkPacketInventory(context, fail, check);
     if (context.type !== 'source_context_initial' || context.schema_version !== r.schema_version ||
         context.profile !== (current ? 'source-initial-context-revalidated-v1' : 'source-initial-context-v1') ||
         context.source_material_untrusted !== true || !matchesProfile(context)) fail('unsupported_native_context');
@@ -177,7 +179,7 @@ function sourcePositions(r, context, fail, check) {
           remaining.get(row.path_hex) !== objectId(row.blob, selected.object_format)) fail('context_ranking_selection_changed');
       remaining.delete(row.path_hex);
     }
-  } else if (context && (context.selection !== 'raw-path-prefix' || Object.hasOwn(context, 'ranking'))) fail('unsupported_context_selection');
+  } else if (context && (!['raw-path-prefix', PACKET_PROFILE].includes(context.selection) || Object.hasOwn(context, 'ranking'))) fail('unsupported_context_selection');
   sameFields(r, selected, JOIN_FIELDS);
   for (const k of ['source_head', 'forge_position_root']) {
     if (Object.hasOwn(r, k) && r[k] !== selected[k]) fail('context_provenance_source_changed');

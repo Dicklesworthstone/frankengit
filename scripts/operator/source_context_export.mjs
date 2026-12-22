@@ -107,10 +107,12 @@ export function renderText(value, check = () => {}) {
   if (summary.symbols) append({ symbol_query: summary.query.symbols, symbols: summary.symbols,
     symbol_omissions: capture.native_response.retrieval.symbols.result?.omissions ?? [] });
   if (summary.ranking) append({ selection: summary.ranking.profile, ranking: summary.ranking });
+  if (summary.packet) append({ selection: summary.packet.profile, packet: summary.packet });
   // Preserve the native raw-path file inventory in capture.json, but present
   // checked priority order to the context consumer. Inspection recomputes it.
-  const files = summary.ranking ? summary.ranking.selected.map(row => {
-    const file = capture.native_response.files.find(file => file.path_hex === row.path_hex);
+  const priority = summary.packet?.selected_paths_hex ?? summary.ranking?.selected.map(row => row.path_hex);
+  const files = priority ? priority.map(path => {
+    const file = capture.native_response.files.find(file => file.path_hex === path);
     if (!file) fail('context_ranked_export_file_missing');
     return file;
   }) : capture.native_response.files;
@@ -134,7 +136,14 @@ function receipt(path, manifest, manifestBytes, summary) {
     ...(summary.index_source ? { index_source: summary.index_source,
       current_source: summary.current_source, index_sources: summary.index_sources } : {}),
     ...(summary.symbols ? { symbols: summary.symbols } : {}),
-    ...(summary.ranking ? { selection: summary.ranking.profile } : {}) };
+    ...(summary.ranking ? { selection: summary.ranking.profile } : {}),
+    // The path list can exceed the CLI's 64 KiB record limit. Keep it in
+    // both projections of the pinned bundle.
+    ...(summary.packet ? { selection: summary.packet.profile, packet: {
+      mode: summary.packet.mode, fallback_reason: summary.packet.fallback_reason,
+      token_budget: summary.packet.token_budget, total_tokens: summary.packet.total_tokens,
+      semantic_refinement: summary.packet.semantic_refinement,
+      refinement_fallback_reason: summary.packet.refinement_fallback_reason } } : {}) };
 }
 function material(value, check = () => {}) {
   const capture = checkedCapture(structuredClone(value), check), bytes = encoded(capture), text = renderText(capture, check);

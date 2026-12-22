@@ -224,5 +224,5 @@ test('HTML controls and source-gated import graph match the mounted module witho
   }
   await walk('search-view.mjs');
   assert.deepEqual([...visited].sort(), ['pulls-core.mjs', 'search-context.mjs', 'search-context-verify.mjs', 'search-context-membership.mjs',
-    'search-context-package.mjs', 'search-context-package-view.mjs', 'search-current.mjs', 'search-data.mjs', 'search-index.mjs', 'search-view.mjs', 'search.mjs', 'source-reference.mjs'].sort());
+    'search-context-packet.mjs', 'search-context-package.mjs', 'search-context-package-view.mjs', 'search-current.mjs', 'search-data.mjs', 'search-index.mjs', 'search-view.mjs', 'search.mjs', 'source-reference.mjs'].sort());
 });

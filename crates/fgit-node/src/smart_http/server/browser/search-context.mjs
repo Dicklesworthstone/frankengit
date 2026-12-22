@@ -4,6 +4,7 @@
 import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, hasEarlierWord, verifyUnicodeExcerpt } from './search-context-verify.mjs';
 import { unhex } from './pulls-core.mjs';
 import { CURRENT_INDEX_SOURCE } from './search-current.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE, checkPacketInventory, validatePacket } from './search-context-packet.mjs';
 export const CONTEXT_PROFILE = 'source-initial-context-v1';
 export const CONTEXT_RANKED_PROFILE = 'context-weighted-rrf-q16-v1';
 const PATH_SELECTION = 'raw-path-prefix';
@@ -16,6 +17,9 @@ const LABEL_PROFILE = 'source-read-result-labels-v1';
 const positionDomain = channel => channel === 'path' ? 'raw-path-bytes' : 'source-blob-bytes';
 const limitNames = ['maxFiles', 'radiusBytes', 'maxSourceBytes', 'maxExcerptBytes'];
 const optionNames = [...limitNames, 'selection'];
+const packetOptions = [...optionNames, 'celfTokenBudget', 'refineBudgetMs'];
+const packetDefaults = { celfTokenBudget: PACKET_DEFAULTS.celf_token_budget, refineBudgetMs: PACKET_DEFAULTS.refine_budget_ms };
+export const rankedSelection = value => value === CONTEXT_RANKED_PROFILE || value === PACKET_PROFILE;
 const wireNames = ['context_max_files', 'context_radius_bytes', 'context_max_source_bytes', 'context_max_excerpt_bytes'];
 const reject = message => { throw new Error(`Source context: ${message}`); };
 function object(value, names, all = true) {
@@ -62,11 +66,13 @@ function labelledRetrieval(retrieval) {
 }
 
 export function contextLimits(input = {}) {
-  object(input, optionNames, false);
-  const read = (name, min, max) => count(Object.hasOwn(input, name) ? input[name] : CONTEXT_DEFAULTS[name], name, min, max);
-  const selection = Object.hasOwn(input, 'selection') ? input.selection : PATH_SELECTION;
-  if (![PATH_SELECTION, CONTEXT_RANKED_PROFILE].includes(selection)) reject('unsupported context selection.');
-  return { selection, maxFiles: read('maxFiles', 1, 32), radiusBytes: read('radiusBytes', 0, 4096),
+  const selection = input && Object.hasOwn(input, 'selection') ? input.selection : PATH_SELECTION;
+  object(input, selection === PACKET_PROFILE ? packetOptions : optionNames, false);
+  const read = (name, min, max) => count(Object.hasOwn(input, name) ? input[name] : CONTEXT_DEFAULTS[name] ?? packetDefaults[name], name, min, max);
+  if (selection !== PATH_SELECTION && !rankedSelection(selection)) reject('unsupported context selection.');
+  return { selection, ...(selection === PACKET_PROFILE ? {
+    celfTokenBudget: read('celfTokenBudget', 1, 1048576), refineBudgetMs: read('refineBudgetMs', 0, 60000) } : {}),
+    maxFiles: read('maxFiles', 1, 32), radiusBytes: read('radiusBytes', 0, 4096),
     maxSourceBytes: read('maxSourceBytes', 1, 64 * 1024 * 1024), maxExcerptBytes: read('maxExcerptBytes', 1, 1024 * 1024) };
 }
 // Hydration must be explicit. Other search modes keep their closed grammar.
@@ -74,7 +80,7 @@ export function splitContextQuery(input) {
   if (!input || !Object.hasOwn(input, 'context')) return { input, limits: null };
   if (input.mode !== 'initial') reject('source hydration requires combined Initial search.');
   const { context, ...query } = input;
-  object(context, optionNames, false);
+  if (context === undefined) reject('invalid or unsupported fields.');
   return { input: query, limits: contextLimits(context) };
 }
 export function contextCommand(initialBody, input) {
@@ -82,18 +88,25 @@ export function contextCommand(initialBody, input) {
   if (typeof initialBody !== 'string' || initialBody.length > 1024 * 1024) reject('invalid Initial request.');
   const body = new URLSearchParams(initialBody);
   if (body.has('context_selection')) reject('duplicate context selection.');
+  if (['refine_mode', 'celf_token_budget', 'refine_budget_ms'].some(key => body.has(key))) reject('duplicate refinement option.');
   for (let i = 0; i < limitNames.length; i++) {
     if (body.has(wireNames[i])) reject('duplicate context option.');
     body.append(wireNames[i], String(limits[limitNames[i]]));
   }
   // Preserve the default endpoint grammar byte-for-byte; ranked is explicit.
-  if (limits.selection === CONTEXT_RANKED_PROFILE) body.append('context_selection', CONTEXT_RANKED_PROFILE);
+  if (rankedSelection(limits.selection)) body.append('context_selection', limits.selection);
+  if (limits.selection === PACKET_PROFILE) {
+    body.append('refine_budget_ms', String(limits.refineBudgetMs));
+    body.append('celf_token_budget', String(limits.celfTokenBudget));
+  }
   return body.toString();
 }
 
-function plan(retrieval, limits, checkpoint) {
+function plan(reply, retrieval, limits, labelled, checkpoint) {
   if (retrieval?.query?.mode !== 'initial' || typeof retrieval.complete !== 'boolean') reject('validate the Initial receipt first.');
-  const files = new Map(), ranked = limits.selection === CONTEXT_RANKED_PROFILE, labelled = labelledRetrieval(retrieval);
+  const files = new Map(), ranked = rankedSelection(limits.selection);
+  const packetRequested = limits.selection === PACKET_PROFILE;
+  if (packetRequested && !labelled) reject('packet selection requires labelled Initial hits.');
   function select(hit, size, channel) {
     checkpoint();
     if (labelled) {
@@ -125,7 +138,7 @@ function plan(retrieval, limits, checkpoint) {
   if (!Array.isArray(symbolHits) || symbolHits.length > 100) reject('invalid selected symbols.');
   for (const hit of symbolHits) select(hit, hit.contentBytes ?? null, 'symbol');
   const candidateFiles = files.size;
-  let ranking = null;
+  let ranking = null, packet = null;
   if (ranked) {
     // Reproduce the fixed native document fusion over ALL returned candidates,
     // not merely the response's claimed winners. Repeated symbol declarations
@@ -145,15 +158,20 @@ function plan(retrieval, limits, checkpoint) {
     }
     checkpoint();
     const winners = [...files.values()].sort((a, b) => b.score - a.score || (a.pathHex < b.pathHex ? -1 : a.pathHex > b.pathHex ? 1 : 0))
-      .slice(0, limits.maxFiles);
+      .slice(0, packetRequested ? 32 : limits.maxFiles);
     checkpoint();
-    ranking = { profile: CONTEXT_RANKED_PROFILE, rank_constant: RANK_CONSTANT, score_scale: SCORE_SCALE,
+    const selected = winners.map((file, i) => ({ position: i + 1, path_hex: file.pathHex, blob: file.blob,
+      score_q16: file.score, contributions: file.contributions }));
+    if (packetRequested) {
+      // The file cap constrains the final packet, never its competition pool.
+      checkPacketInventory(reply, reject, checkpoint);
+      packet = validatePacket(reply.refinement, selected, { context_max_files: limits.maxFiles,
+        celf_token_budget: limits.celfTokenBudget, refine_budget_ms: limits.refineBudgetMs }, reject, checkpoint);
+    } else ranking = { profile: CONTEXT_RANKED_PROFILE, rank_constant: RANK_CONSTANT, score_scale: SCORE_SCALE,
       input_order: 'raw-path-distinct-documents', tie_break: 'raw-path-ascending',
-      ranked_over: 'returned-channel-hits', semantic_relevance: false,
-      selected: winners.map((file, i) => ({ position: i + 1, path_hex: file.pathHex, blob: file.blob,
-        score_q16: file.score, contributions: file.contributions })) };
+      ranked_over: 'returned-channel-hits', semantic_relevance: false, selected };
   }
-  const selectedPaths = ranked ? new Set(ranking.selected.map(file => file.path_hex)) : null;
+  const selectedPaths = ranked ? new Set(packet?.selected_paths_hex ?? ranking.selected.map(file => file.path_hex)) : null;
   // Relevance decides membership only. Hydration/excerpt/file traversal remains
   // raw-path sorted, including when the highest-scoring path sorts last.
   const selected = new Map([...files].filter(([path]) => !selectedPaths || selectedPaths.has(path))
@@ -185,7 +203,7 @@ function plan(retrieval, limits, checkpoint) {
     file.witnesses = file.witnesses.filter((value, i, values) => !i ||
       ['channel', 'offset', 'length', 'expected', 'raw'].some(key => value[key] !== values[i - 1][key]));
   }
-  return { files: [...selected.values()], candidateFiles, ranking };
+  return { files: [...selected.values()], candidateFiles, ranking, packet };
 }
 // Never accept a server-selected ordering, rounded score or omitted origin just
 // because the totals are plausible. The entire closed receipt must match the
@@ -261,13 +279,14 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   object(reply, ['type', 'schema_version', 'profile', 'read_only', 'transaction_created', 'source_material_untrusted',
     'complete', 'candidate_files', 'returned_files', 'omitted_files', 'selection', 'source_blobs_read', 'source_bytes_read',
     'excerpt_bytes', 'source_file_limit', ...wireNames, 'retrieval', 'files', ...(unicode ? ['token_profile'] : []), ...(current ? ['index_source'] : []),
-    ...(limits.selection === CONTEXT_RANKED_PROFILE ? ['ranking'] : []), ...(labelled ? ['lineage_metadata_bytes'] : [])]);
+    ...(limits.selection === CONTEXT_RANKED_PROFILE ? ['ranking'] : []),
+    ...(limits.selection === PACKET_PROFILE ? ['semantic_refinement', 'refinement'] : []), ...(labelled ? ['lineage_metadata_bytes'] : [])]);
   if (reply.type !== 'source_context_initial' || reply.schema_version !== (unicode ? 2 : 1) ||
       (unicode && reply.token_profile !== UNICODE_WORDS) || reply.profile !== profile ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_material_untrusted !== true ||
       reply.selection !== limits.selection || typeof reply.complete !== 'boolean') reject('unsupported hydration profile.');
   for (let i = 0; i < limitNames.length; i++) if (reply[wireNames[i]] !== limits[limitNames[i]]) reject('context limit echo changed.');
-  const selected = plan(retrieval, limits, checkpoint), number = selected.files.length;
+  const selected = plan(reply, retrieval, limits, labelled, checkpoint), number = selected.files.length;
   let lineageMetadataBytes = 0;
   if (labelled) {
     let maximumWindows = 0;
@@ -343,7 +362,8 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   if (reply.source_bytes_read !== sourceBytes || reply.excerpt_bytes !== excerptBytes) reject('aggregate byte accounting changed.');
   if (retrieval.symbols.state === 'available') checkSymbolBytes(retrieval.symbols.result, files, checkpoint);
   checkpoint();
-  return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
+  return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}),
+    ...(selected.packet ? { packet: selected.packet } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
     omittedFiles: selected.candidateFiles - number, sourceBlobsRead: number, sourceBytesRead: sourceBytes,
     excerptBytes, sourceFileLimit: perFile, limits, files, sourceMaterialUntrusted: true,
     authorization: labelled ? { ...retrieval.authorization } : { state: 'legacy-unlabelled' }, ...(labelled ? { lineageMetadataBytes } : {}) };
@@ -368,15 +388,19 @@ const controlRows = [
   ['maxSourceBytes', 'context-source-bytes', 'Total source-decode byte budget', 1, 64 * 1024 * 1024],
   ['maxExcerptBytes', 'context-excerpt-bytes', 'Retained excerpt byte budget', 1, 1024 * 1024],
 ];
+const packetRows = [
+  ['celfTokenBudget', 'context-celf-tokens', 'Path feature token budget', 1, 1048576],
+  ['refineBudgetMs', 'context-refine-ms', 'Refinement budget in ms (0 uses weighted order)', 0, 60000],
+];
 export function readContextQuery(document) {
   if (!document.getElementById('context-enabled')?.checked) return {};
-  const values = {};
-  for (const [key, id] of controlRows) {
+  const values = { selection: document.getElementById('context-selection')?.value };
+  const rows = values.selection === PACKET_PROFILE ? [...controlRows, ...packetRows] : controlRows;
+  for (const [key, id] of rows) {
     const text = document.getElementById(id)?.value;
     if (typeof text !== 'string' || !/^(?:0|[1-9][0-9]{0,8})$/u.test(text)) reject('enter canonical decimal context limits.');
     values[key] = Number(text);
   }
-  values.selection = document.getElementById('context-selection')?.value;
   return { context: contextLimits(values) };
 }
 export function mountContextControls(document, parent, invalidate) {
@@ -391,29 +415,40 @@ export function mountContextControls(document, parent, invalidate) {
   const selectionLabel = make('label', 'Which matched files to hydrate first');
   const selection = make('select'); selection.id = 'context-selection';
   for (const [value, text] of [[PATH_SELECTION, 'Raw-path prefix (compatibility default)'],
-    [CONTEXT_RANKED_PROFILE, 'Corroborated documents (fixed integer fusion)']]) {
+    [CONTEXT_RANKED_PROFILE, 'Corroborated documents (fixed integer fusion)'],
+    [PACKET_PROFILE, 'Token-budgeted packet (CELF)']]) {
     const option = make('option', text); option.value = value; selection.append(option);
   }
   selection.value = PATH_SELECTION; selection.disabled = true;
   selectionLabel.append(selection); section.append(selectionLabel);
   section.append(make('p', 'Ranked selection rewards agreement between returned content, path and declaration channels. It uses fixed weights and raw-path document ranks, not semantic relevance, authorization or a broader search. The file display remains raw-path sorted.'));
   for (const event of ['input', 'change']) selection.addEventListener(event, invalidate);
-  const inputs = [selection];
-  for (const [key, id, name, min, max] of controlRows) {
+  const inputs = [selection], packetInputs = [];
+  const budgets = make('div'); budgets.hidden = true;
+  budgets.append(make('p', 'Choose among up to 32 ranked files. Tokens count path features. Source bytes and excerpt bytes have separate limits. A small budget can leave every file out.'));
+  for (const [key, id, name, min, max] of [...controlRows, ...packetRows]) {
     const label = make('label', name), input = make('input');
     input.id = id; input.type = 'number'; input.min = String(min); input.max = String(max); input.step = '1';
-    input.value = String(CONTEXT_DEFAULTS[key]); input.required = true; input.disabled = true;
-    label.append(input); section.append(label); inputs.push(input);
+    input.value = String(CONTEXT_DEFAULTS[key] ?? packetDefaults[key]); input.required = true; input.disabled = true;
+    label.append(input);
+    if (Object.hasOwn(packetDefaults, key)) { budgets.append(label); packetInputs.push(input); }
+    else { section.append(label); inputs.push(input); }
     for (const event of ['input', 'change']) input.addEventListener(event, invalidate);
   }
+  section.append(budgets);
   for (const event of ['input', 'change']) enabled.addEventListener(event, invalidate);
   parent.append(section);
   return {
     sync(combined) {
       section.hidden = !combined; enabled.disabled = !combined;
       for (const input of inputs) input.disabled = !combined || !enabled.checked;
+      budgets.hidden = selection.disabled || selection.value !== PACKET_PROFILE;
+      for (const input of packetInputs) input.disabled = budgets.hidden;
     },
-    reset() { enabled.checked = false; selection.value = PATH_SELECTION; for (const input of inputs) input.disabled = true; },
+    reset() {
+      enabled.checked = false; selection.value = PATH_SELECTION; budgets.hidden = true;
+      for (const input of [...inputs, ...packetInputs]) input.disabled = true;
+    },
   };
 }
 function pick(value, names) {
@@ -445,7 +480,8 @@ export function contextReport(value) {
       symbols: { state: symbols.state, ...(symbols.state === 'unavailable' ? { reason: symbols.reason } : {}),
         ...(symbols.state === 'available' ? coverage(symbols.result) : {}) } },
     context: { ...pick(context, ['profile', 'selection', 'complete', 'candidateFiles', 'omittedFiles', 'sourceBlobsRead',
-      'sourceBytesRead', 'excerptBytes', 'sourceFileLimit']), limits: pick(context.limits, optionNames),
+      'sourceBytesRead', 'excerptBytes', 'sourceFileLimit']),
+      limits: pick(context.limits, context.selection === PACKET_PROFILE ? packetOptions : optionNames),
       files: context.files.map(file => ({ ...pick(file, ['pathHex', 'blob', 'sourceBytes',
         ...(labelled ? ['authorizationLabels', 'lineageCommitment', 'positionDomain'] : [])]),
         anchors: file.anchors.map(anchor => pick(anchor, ['channel', 'offset', 'length',
@@ -471,10 +507,16 @@ export function contextReport(value) {
       'input_order', 'tie_break', 'ranked_over', 'semantic_relevance']),
       selected: context.ranking.selected.map(row => ({ ...pick(row, ['position', 'path_hex', 'blob', 'score_q16']),
         contributions: row.contributions.map(part => pick(part, ['channel', 'document_rank', 'weight', 'score_q16'])) })) };
-    // Include every returned channel's identity/order, not only hydrated winners.
-    // This is enough to reproduce the bounded selection after export, including
-    // duplicate declaration suppression and competition with omitted paths.
-    // These are server-reported inputs; this does not authenticate source data.
+  } else if (context.selection === PACKET_PROFILE) {
+    if (!context.packet) reject('packet receipt required for export.');
+    report.context.packet = pick(context.packet, ['profile', 'mode', 'fallback_reason', 'candidate_count',
+      'token_budget', 'total_tokens', 'selected_paths_hex', 'achieved_ppm', 'upper_bound_ppm', 'guarantee_ratio_ppm',
+      'submodularity_checks', 'submodularity_violations', 'certificate_digest', 'semantic_refinement',
+      'terminal_phase', 'refinement_fallback_reason', 'advisory_only', 'certificate_verified']);
+  }
+  if (rankedSelection(context.selection)) {
+    // Include even the omitted competitors for replay of weighted fusion.
+    // The compact packet summary does not include the server's rank changes.
     report.context.rankingInputs = { content: value.content.hits.map(hit => pick(hit, ['pathHex', 'blob'])),
       path: value.path.hits.map(hit => pick(hit, ['pathHex', 'blob'])),
       symbols: { state: symbols.state, hits: symbols.state === 'available'
@@ -518,6 +560,14 @@ export function renderSourceContext(document, value, { display, urlApi = globalT
       body.append(tr);
     }
     ranked.append(table); section.append(ranked);
+  } else if (context.selection === PACKET_PROFILE) {
+    const packet = context.packet;
+    if (!packet) reject('packet receipt required for display.');
+    rankingByPath = new Map(packet.selected_paths_hex.map((path, i) => [path, { position: i + 1 }]));
+    section.append(make('h3', 'Token-budgeted selection'),
+      make('p', `${packet.candidate_count} candidates · ${packet.total_tokens} of ${packet.token_budget} path feature tokens used. ${packet.mode}${packet.fallback_reason ? ' (' + packet.fallback_reason + ')' : ''}.`),
+      make('p', `The node reported ${packet.terminal_phase}${packet.refinement_fallback_reason ? ' (' + packet.refinement_fallback_reason + ')' : ''}. The browser replayed selection using server-reported scores. The certificate and semantic scores remain unverified.`));
+    if (packet.candidate_count && !packet.selected_paths_hex.length) section.append(make('p', 'No candidate fit the token budget. Increase it to include an excerpt.'));
   } else section.append(make('p', 'Selection: raw-path prefix. Alphabetical truncation, not relevance ranking.'));
   const download = make('button', 'Download exact source-context report'); download.type = 'button';
   const status = make('p'); status.setAttribute('role', 'status'); section.append(download, status);

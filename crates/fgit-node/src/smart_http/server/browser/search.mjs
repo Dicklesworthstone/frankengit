@@ -5,7 +5,7 @@ import { filePageRequest, filePage, query, searchCommand, searchReply, selection
 
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
-import { CONTEXT_RANKED_PROFILE, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
+import { rankedSelection, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
 import { UNICODE_WORDS, checkSymbolBytes, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
 import { acquireContextMembership } from './search-context-membership.mjs';
 import { acquireContextPackage } from './search-context-package.mjs';
@@ -126,7 +126,7 @@ export class CodeSearch {
         (!progressive && onInitial !== null)) fail('Invalid progressive search options.');
     const hydration = splitContextQuery(input); input = hydration.input;
     const q = input?.mode === 'indexed' ? indexQuery(input) : input?.mode === 'symbols' ? symbolQuery(input) : input?.mode === 'initial' ? initialQuery(input) : query(input); // Copies caller arrays before the first await.
-    if (progressive && (q.mode !== 'initial' || hydration.limits?.selection !== CONTEXT_RANKED_PROFILE)) {
+    if (progressive && (q.mode !== 'initial' || !rankedSelection(hydration.limits?.selection))) {
       fail('Progressive search requires combined search with explicitly ranked source excerpts.');
     }
     return this.#run(async check => {

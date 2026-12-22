@@ -307,6 +307,59 @@ features independently of decoded source bytes, excerpt sizes and model
 tokenization. If none fit, the node still validates the source and returns
 zero files and zero blob reads. Any omitted hits make `complete` false.
 
+### Checking a packet in the browser
+
+Open the repository's `/ui/search/` page, connect with read access and
+choose **Combined indexed search**. Check **Include source excerpts**
+and select **Token-budgeted packet (CELF)**. The path feature allowance
+and refinement work allowance appear only for this selection. Switching
+back to raw paths or weighted fusion clears the result and leaves both
+allowances out of the request. The ordinary default still reads only
+the indexes.
+
+For a connected `CodeSearch` client, this asks for the word `recover`,
+shows matches as soon as the Initial record arrives and limits the final
+selection to two files.
+
+```js
+const result = await client.search({
+  mode: 'initial',
+  termsHex: ['7265636f766572'],
+  context: {
+    selection: 'context-celf-v1',
+    maxFiles: 2,
+    celfTokenBudget: 128,
+    refineBudgetMs: 50,
+  },
+}, { progressive: true, onInitial: initial => console.log(initial.content.hits.length) });
+if (result.context) console.log(result.context.packet.selected_paths_hex);
+```
+
+The first record has no selected excerpts. A terminal refusal leaves the
+Initial matches available. Even a successful terminal record stays private
+until the stream ends cleanly. A buffered read uses the same validation.
+Both delivery modes support the explicit current-source option described
+[above](#reuse-after-metadata-only-changes).
+
+The browser rebuilds the weighted candidate pool from the labeled hits.
+It checks each rank change against that pool, then uses the
+[same verifier as the remote operator](../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs)
+to score every remaining path after each choice. With at most 32 candidates
+the client can afford this simple independent check on the node's lazy
+priority queue. It replays the budget, tie breaks, singleton comparison,
+objective and upper bound. It also checks the exact files, labels, byte
+anchors and omitted count. A response that silently substitutes another
+path to the same blob fails these checks.
+
+Read `packet.refinement_fallback_reason` for the node's scoring decision
+and `packet.fallback_reason` for the selection algorithm. A small pool
+can have semantic scores and still use deterministic top-K selection.
+The report includes both reasons, the ordered paths and the feature cost.
+It omits the full trace and leaves `certificate_verified` false. Replay
+uses the node's reported score adjustments. It cannot authenticate those
+adjustments, the certificate digest or search coverage. Full-blob
+verification separately checks bytes at the selected paths and snapshot.
+
 ### Candidate filtering in native refinement
 
 The local `OneNode::refine_source_initial_local_in` API first checks the

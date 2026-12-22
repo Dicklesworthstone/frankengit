@@ -287,6 +287,94 @@ for (const format of ['sha1', 'sha256']) test(format + ': real native proofs cap
     assert.equal(replay.verified.authorityVerified, false);
   });
 
+for (const format of ['sha1', 'sha256']) test(format + ': remote packet skips the first Unicode match and proves only the selected bytes',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true });
+    const { endpoint, ref, expected_commit, expected_head, ...scope } = p.selected;
+    const cli = join(ROOT, 'scripts/fg_source_context.mjs');
+    // The two paths share a blob. src/a.txt costs five path features and
+    // src/run costs four. A one-file prefix would omit the only feasible hit.
+    const [prefix, winner] = p.f.expected.files.slice(1, 3);
+    assert.equal(prefix.blob, winner.blob);
+    assert.equal(winner.pathHex, Buffer.from('src/run').toString('hex'));
+    for (const current of [false, true]) {
+      const label = current ? 'packet-current' : 'packet-strict';
+      const queryFile = join(p.dir, label + '.json'), bundle = join(p.dir, label);
+      const request = { schema: 'frankengit-source-context-query-v1', scope, reference: ref, expected_commit, expected_head,
+        token_profile: 'unicode-word-postings-v1', terms: ['İSTANBUL'], selection: 'context-celf-v1',
+        ...(current ? { index_source: 'current-native-v1' } : {}),
+        limits: { context_max_files: 1, celf_token_budget: 4, context_radius_bytes: 0 } };
+      await writeFile(queryFile, JSON.stringify(request), { flag: 'wx', mode: 0o600 });
+      const { stdout } = await run(p.dir, label + '-capture', process.execPath, [cli, 'capture', '--endpoint', endpoint,
+        '--query-file', queryFile, '--token-file', p.tokenFile, '--output', bundle, ...(current ? ['--progressive'] : [])], 3);
+      const stages = stdout.toString().trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(stages.length, current ? 2 : 1);
+      if (current) {
+        assert.deepEqual(stages.map(row => row.phase), ['Initial', 'Refined']);
+        assert.deepEqual(stages[0].hits.map(h => h.path_hex), [prefix.pathHex]);
+      }
+      const receipt = stages.at(-1);
+      assert.equal(receipt.selection, request.selection);
+      assert.equal(receipt.packet.total_tokens, 4);
+      assert.equal(receipt.packet.fallback_reason, 'below_candidate_threshold');
+      const context = await readFile(join(bundle, 'capture.json'));
+      const { native_response: reply, summary } = JSON.parse(context);
+      assert.deepEqual(summary.packet.selected_paths_hex, [winner.pathHex]);
+      assert.deepEqual(reply.files.map(row => row.path_hex), [winner.pathHex]);
+      assert.equal(reply.source_blobs_read, 1);
+      assert.equal(reply.omitted_files, 1);
+      const proof = await captureContextProof(context, receipt.capture_sha256, p.selected, TOKEN);
+      const replay = inspectContextProof(proof.bytes, sha256(proof.bytes), context, receipt.capture_sha256, p.selected);
+      assert.equal(replay.excerpt_bytes_verified, true);
+      assert.equal(replay.search_evidence_verified, false);
+    }
+  });
+
+for (const format of ['sha1', 'sha256']) test(format + ': browser packet uses the selected path for full-blob verification',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true });
+    const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
+    const href = p.selected.endpoint + '/ui/search/', calls = [];
+    const agent = 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)';
+    const client = new CodeSearch({ href, fetchImpl: (url, options) => {
+      const headers = new Headers(options.headers);
+      headers.set('user-agent', agent);
+      calls.push({ path: url.pathname.split('/').pop(), form: new URLSearchParams(options.body) });
+      return fetch(url, { ...options, headers });
+    } });
+    t.after(() => client.disconnect());
+    const winner = Buffer.from('src/run').toString('hex');
+    for (const current of [false, true]) {
+      const start = calls.length;
+      await client.connect(TOKEN, p.selected.ref, format);
+      const result = await client.search({ mode: 'initial', tokenProfile: 'unicode-word-postings-v1',
+        termsHex: [Buffer.from('İSTANBUL').toString('hex')], ...(current ? { indexSource: 'current-native-v1' } : {}),
+        context: { selection: 'context-celf-v1', maxFiles: 1, celfTokenBudget: 4, radiusBytes: 0 } },
+      { progressive: current });
+      assert.equal(calls.length, start + 1);
+      assert.equal(calls[start].path, current ? 'search-progressive' : 'context-initial');
+      assert.equal(result.pin.head, p.selected.expected_head);
+      assert.deepEqual(result.context.packet.selected_paths_hex, [winner]);
+      assert.equal(result.context.packet.total_tokens, 4);
+      assert.equal(result.context.omittedFiles, 1);
+      assert.equal(result.context.complete, false);
+      const proof = await client.verifyContext();
+      assert.equal(proof.completeSelectedContext, true);
+      assert.equal(proof.searchCoverageVerified, false);
+      assert.ok(calls.length > start + 1);
+      for (const read of calls.slice(start + 1)) {
+        assert.equal(read.path, 'blob');
+        assert.equal(read.form.get('path_hex'), winner);
+        assert.equal(read.form.get('expected_head'), p.selected.expected_head);
+      }
+      client.disconnect();
+    }
+    const asset = await fetch(href + 'search-context-packet.mjs', { headers: { 'user-agent': agent }, redirect: 'error' });
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type'), /^text\/javascript/);
+    assert.equal(await asset.text(), await readFile(join(ROOT, 'crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs'), 'utf8'));
+  });
+
 async function remoteUnicode(p, expected, { current = false, ranked = false }) {
   const { endpoint, ref, expected_commit, expected_head, ...scope } = p.selected;
   const cli = join(ROOT, 'scripts/fg_source_context.mjs');

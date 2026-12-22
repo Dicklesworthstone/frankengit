@@ -18,6 +18,10 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("search-context.mjs"),
         )),
+        b"/ui/search/search-context-packet.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("search-context-packet.mjs"),
+        )),
         b"/ui/search/search-context-verify.mjs" => Some((
             "text/javascript; charset=utf-8",
             include_str!("search-context-verify.mjs"),
@@ -133,6 +137,10 @@ mod tests {
             ("search-view.mjs", include_str!("search-view.mjs")),
             ("source-reference.mjs", include_str!("source-reference.mjs")),
             (
+                "search-context-packet.mjs",
+                include_str!("search-context-packet.mjs"),
+            ),
+            (
                 "search-context-package.mjs",
                 include_str!("search-context-package.mjs"),
             ),
@@ -170,6 +178,7 @@ mod tests {
             "search-index.mjs",
             "search-current.mjs",
             "search-context.mjs",
+            "search-context-packet.mjs",
             "search-context-verify.mjs",
             "search-context-membership.mjs",
             "search-context-package.mjs",
@@ -233,6 +242,7 @@ mod tests {
             include_str!("search-index.mjs"),
             include_str!("search-current.mjs"),
             include_str!("search-context.mjs"),
+            include_str!("search-context-packet.mjs"),
             include_str!("search-context-verify.mjs"),
             include_str!("search-context-membership.mjs"),
             include_str!("search-context-package.mjs"),

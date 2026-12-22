@@ -1,6 +1,7 @@
 // Explicit same-source follow-up, not an automatic retry, moving workspace,
 // server cursor, authorization grant, or cross-query completeness claim.
 import { acquire, query, endpoint, fail, validContextTerm } from './source_context.mjs';
+import { PACKET_DEFAULTS, PACKET_PROFILE } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-packet.mjs';
 import { loadBundle } from './source_context_export.mjs';
 import { isCredentialToken } from './credential_token.mjs';
 
@@ -37,7 +38,7 @@ export function normalizeFollowup(value) {
     }
   }
   if (Object.hasOwn(value, 'limits')) {
-    fields(value.limits, LIMIT_NAMES);
+    fields(value.limits, [...LIMIT_NAMES, ...Object.keys(PACKET_DEFAULTS)]);
     for (const n of Object.values(value.limits)) if (!Number.isSafeInteger(n) || n < 0 || n > 67108864) fail('invalid_context_followup_limits');
   }
   if (Object.hasOwn(value, 'selection') && (typeof value.selection !== 'string' || value.selection.length > 64)) fail('invalid_context_followup_selection');
@@ -45,6 +46,10 @@ export function normalizeFollowup(value) {
 }
 function nextQuery(summary, delta) {
   const before = summary.query;
+  // Dropping packet limits and opting back in would reset tightened
+  // ceilings on a later step in the same pinned chain.
+  if (before.selection === PACKET_PROFILE && Object.hasOwn(delta, 'selection') &&
+      delta.selection !== PACKET_PROFILE) fail('context_followup_budget_widened');
   const proposed = { ...before, ...delta, limits: { ...before.limits, ...delta.limits },
     expected_head: summary.source.snapshot_token, expected_commit: summary.source.source_commit,
     minimum_lexical: summary.lexical_checkpoint };
@@ -57,7 +62,7 @@ function nextQuery(summary, delta) {
   const next = query(proposed);
   if (before.prefixes_hex.length && (!next.prefixes_hex.length || next.prefixes_hex.some(p =>
       !before.prefixes_hex.some(parent => p === parent || p.startsWith(`${parent}2f`))))) fail('context_followup_scope_widened');
-  for (const name of LIMIT_NAMES) if (next.limits[name] > before.limits[name]) fail('context_followup_budget_widened');
+  for (const name of Object.keys(before.limits)) if (next.limits[name] > before.limits[name]) fail('context_followup_budget_widened');
   if (before.symbols?.policy === 'required' && next.symbols?.policy !== 'required') fail('context_followup_symbols_weakened');
   return next;
 }

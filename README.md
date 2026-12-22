@@ -2207,6 +2207,47 @@ Exit status 3 flags incomplete coverage, including deliberate omissions.
 See [packet selection and read limits](docs/SOURCE_CONTEXT.md#packet-selection-and-read-limits)
 for the same option over HTTP and MCP.
 
+You can try this on the repository's **Combined indexed search** page at
+`/ui/search/`. Enable source excerpts and choose **Token-budgeted packet
+(CELF)**. Keep the original hits visible while the excerpts load by
+enabling progressive delivery. A priority beside each filename tells you
+when it was selected, even though the display stays in raw path order.
+
+The downloaded report keeps the ordered paths, feature cost and
+fallback reasons. It becomes available only after the terminal answer
+has been checked and the stream has ended. The
+[browser walkthrough](docs/SOURCE_CONTEXT.md#checking-a-packet-in-the-browser)
+shows how to request that answer from JavaScript and explains what
+the client checks before displaying it.
+
+#### Why the first match can disappear from the final excerpts
+
+Suppose `src/a.txt` and `src/run` contain the same matching blob. The
+content channel sees both paths. With equal evidence, raw byte order
+puts `src/a.txt` first. Set a four-token budget and a one-file limit,
+and the only file that fits is `src/run`.
+
+| Path | Word features | Three-byte features | Total cost |
+| --- | --- | --- | --- |
+| `src/a.txt` | `src`, `a`, `txt` | `src`, `txt` | 5 |
+| `src/run` | `src`, `run` | `src`, `run` | 4 |
+
+This small pool uses deterministic top-K selection. It skips a file
+that would exceed the remaining budget and continues through the ranks.
+Taking the first file and then checking its cost would lose both hits.
+The two paths also explain why a consumer must join on the raw path
+as well as the blob ID. The executable and the text file share bytes.
+
+The [remote capture tool](docs/REMOTE_SOURCE_CONTEXT.md#select-excerpts-with-a-path-feature-budget)
+can replay the selection when you inspect a saved bundle offline.
+For a full 32-file pool, the server uses a priority queue to avoid
+rescoring every candidate after every pick. The reader has a different
+job. It can afford to recalculate every remaining gain, check the
+winning path and compare the finished greedy set with the best single
+file. That independent calculation can catch a stale priority or a
+tie broken in the wrong order. It cannot tell you whether the search
+index omitted an authorized match.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins

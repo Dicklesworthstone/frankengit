@@ -59,7 +59,7 @@ export async function setup(t, dispatch, timeoutMs = 30000) {
   const dir = await mkdtemp(join(tmpdir(), 'fgit-context-controller-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const name of ['source-reference.mjs', 'search-current.mjs', 'search.mjs', 'search-context.mjs', 'search-context-verify.mjs', 'search-context-membership.mjs',
-    'search-context-package.mjs', 'search-context-package-view.mjs', 'search-view.mjs']) await copyFile(new URL(name, root), join(dir, name));
+    'search-context-packet.mjs', 'search-context-package.mjs', 'search-context-package-view.mjs', 'search-view.mjs']) await copyFile(new URL(name, root), join(dir, name));
   for (const [name, bytes] of [['pulls-core.mjs', core], ['search-data.mjs', data], ['search-index.mjs', index]]) await writeFile(join(dir, name), bytes);
   const { CodeSearch } = await import(pathToFileURL(join(dir, 'search.mjs')).href);
   const calls = [];
