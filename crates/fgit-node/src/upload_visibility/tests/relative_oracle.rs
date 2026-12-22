@@ -3,8 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires source/binary-verified Git 2.54.0 and Bubblewrap via FGIT_ORACLE_ROOT"]
 fn pinned_git_relative_deepening_progresses_existing_full_and_partial_clones() {
-    let oracle =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/oracle/oracle.sh");
+    let oracle = oracle_dir().join("oracle.sh");
     let output = Command::new(&oracle)
         .args(["create-run", "git-2.54.0", "relative-native"])
         .output()
