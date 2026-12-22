@@ -366,6 +366,16 @@ product.
   comment, mail, or commit message MUST name the commit SHA it was observed
   at; unbound claims are unsupported. `.beads/policy.yaml` refuses every other close
   path, self-closes, and stale gate results.
+- A bead that says "wired", "default" or "enabled" closes only when the verifier
+  names the production caller (file and line), states whether the feature is on
+  without a flag, and shows its effect through the `fg` binary. Passing library
+  tests are not enough. (Owner ruling 2026-12-21, on
+  `frankengit-epic-zy8q.19`: several closed features had no caller.)
+- Until `frankengit-epic-zy8q.19` (the first release) passes, start no new
+  capability beads; file new ideas as `deferred`. Release owners get the first
+  free implementer and verifier. Defects, proof of existing work, work already
+  in progress, documentation and first-use experience are not restricted.
+  Delete this item when that bead closes. (Owner ruling 2026-12-21.)
 - `batch_pending` earns no capability credit; it frees claim capacity.
   Commit rate is a saturation signal, never a KPI (SM-1/RH-4).
 - Builds OFFLOAD by default: do **not** set `RCH_CARGO_WRAPPER_BYPASS=1`.

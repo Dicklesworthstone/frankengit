@@ -1,6 +1,6 @@
 # ADR-0010: The Toolchain Advances on Evidence, on a Fixed Cadence, Never on Convenience
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1103)**; **Amendment 1 (`frankengit-root-doctrine-x2mv.4.84`, `2026-12-18`): proposed** (reconciles Clauses 1, 2, and the Supersession Rule with `AGENTS.md` Standing Policy: Always on `main`, Never Git Worktrees)
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1103)**; **Amendment 1 (`frankengit-root-doctrine-x2mv.4.84`, `2026-12-18`): accepted 2026-12-21 by the repository owner's ruling, recorded by WildLeopard (frankengit-root-doctrine-x2mv.4.84 comment 7543)** (reconciles Clauses 1, 2, and the Supersession Rule with `AGENTS.md` Standing Policy: Always on `main`, Never Git Worktrees)
 - **Date:** 2026-08-21
 - **Clarified:** 2026-09-04, pin/transport-metadata coupling; cadence and advancement evidence requirements unchanged; 2026-12-18 Amendment 1 reconciles candidate evaluation with `AGENTS.md` Standing Policy (Always on `main`, Never Git Worktrees)
 - **Decision owners:** FrankenGit architecture (toolchain, release)
@@ -68,7 +68,7 @@ A future ADR may change the cadence. It may not remove the determinism gate on c
 
 ## Amendment 1 (`2026-12-18`, `frankengit-root-doctrine-x2mv.4.84`): Always-on-`main`, Zero-Branch Isolated Qualification
 
-- **Amendment status:** proposed by `TanBluff` (`frankengit-root-doctrine-x2mv.4.84`, `2026-12-18`) to resolve the direct contradiction between the original `2026-08-21` Clause 1/Clause 2/Supersession wording and `AGENTS.md` Standing Policy (*Always on `main`, Never Git Worktrees*, enforced in `a841b3ce`).
+- **Amendment status:** accepted by the repository owner on `2026-12-21` (`frankengit-root-doctrine-x2mv.4.84` comment 7543), which also accepts `NEG-059` and `NEG-060` as the result of this cycle and keeps `nightly-2026-08-31` for the first release; proposed by `TanBluff` (`frankengit-root-doctrine-x2mv.4.84`, `2026-12-18`) to resolve the direct contradiction between the original `2026-08-21` Clause 1/Clause 2/Supersession wording and `AGENTS.md` Standing Policy (*Always on `main`, Never Git Worktrees*, enforced in `a841b3ce`).
 - **Historical provenance:** The original `2026-08-21` text required evaluating candidate toolchains on a git branch prior to `AGENTS.md` adopting the single-checkout `main`-only Standing Policy. That Standing Policy explicitly overrides older branch and worktree guidance across the repository; this amendment reconciles `ADR-0010` cleanly without weakening its isolation, determinism, rollback, or negative-evidence guarantees.
 - **Zero-branch isolated qualification procedure:**
   1. Never create a git branch or `git worktree` and never switch `rust-toolchain.toml` to a floating `"nightly"` channel.
