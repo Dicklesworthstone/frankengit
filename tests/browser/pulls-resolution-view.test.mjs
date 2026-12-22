@@ -5,8 +5,8 @@ import { readFileSync } from 'node:fs';
 import { ResolutionEditor } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-resolution-view.mjs';
 import { mountPulls, displayBytes } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-view.mjs';
 import { resolutionUpload } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-resolution.mjs';
-import { fixture } from './pulls-candidate-fixtures.mjs';
-import { token, page, show, json, webcrypto, deferred } from './pulls-fixtures.mjs';
+import { fixture, terminal } from './pulls-candidate-fixtures.mjs';
+import { token, reviewer, page, show, json, webcrypto, deferred } from './pulls-fixtures.mjs';
 const html = readFileSync(new URL('../../crates/fgit-node/src/smart_http/server/browser/pulls.html', import.meta.url), 'utf8');
 const f = fixture(), meta = { author: 'Test <test@example.invalid>', committer: 'Test <test@example.invalid>', timestamp: 1, message: 'Exact candidate\n' };
 const report = () => ({ ...structuredClone(f.metadata), state: 'conflicted', candidate: null, bundle: null, merge_base: f.fields.merge_base,
@@ -133,6 +133,46 @@ test('mounted resolution is an explicit read-only operation and enables review o
   assert.ok(h.calls.every(call => !call.headers['Idempotency-Key']));
   assert.match(h.nodes.status.textContent, /No vote or publication exists/);
 });
+// The controlled HTTP peer verifies UI dispatch. Native object and publication
+// checks belong to the CLI smoke suite and queue_preparation_http.
+for (const [name, kind, absent] of [
+  ['overlapping text', 'content'], ['edit against deletion', 'modify_delete', 'theirs'],
+  ['two additions', 'content', 'base'], ['binary by attribute', 'binary'],
+  ['different executable modes on add', 'mode', 'base'],
+]) test(`default merge resolves ${name} and sends only the inspected candidate after confirmation`, async () => {
+  const stopped = report(), row = stopped.conflicts[0];
+  row.kind = kind;
+  if (kind !== 'mode') row.theirs.mode = row.ours.mode;
+  row.base = { mode: 0o100644, oid: '3'.repeat(40) };
+  if (absent) row[absent] = null;
+  const receipt = { ...f.metadata, state: 'resolved', resolution_profile: 'exact-path-resolutions-v1',
+    resolutions: [{ ...row, choice: 'ours', result: row.ours }] };
+  const h = await mounted(call => {
+    if (call.path.endsWith('/prepare')) return json(stopped, 409);
+    if (call.path.endsWith('/resolve')) return new Response(f.mixed(receipt), { headers: { 'Content-Type': f.type } });
+    if (call.headers['Idempotency-Key']) return json(terminal(h.app.client.pending));
+    return null;
+  });
+  assert.equal(h.nodes['merge-stage'].disabled, true);
+  const choice = h.controls()[0];
+  if (absent) assert.equal(choice.children.find(option => option.value === absent).disabled, true);
+  select(choice, 'ours'); h.nodes.resolution.fire('submit'); await settle();
+  assert.equal(h.nodes['merge-stage'].disabled, false, h.nodes.status.textContent);
+  const resolve = h.calls.find(call => call.path.endsWith('/resolve'));
+  const form = new URLSearchParams(await resolve.body.text());
+  assert.equal(form.get('profile'), 'builtin-attributes-v1');
+  assert.deepEqual(form.getAll('resolution'), ['61ff:ours']);
+  assert.ok(h.calls.at(-1).path.endsWith('/inspect'));
+  h.nodes['required-reviewers'].value = reviewer; h.nodes.merge.fire('submit'); await settle();
+  assert.equal(h.app.client.pending.fields.candidate_commit, f.fields.candidate_commit);
+  assert.ok(h.calls.every(call => !call.headers['Idempotency-Key']));
+  h.nodes.confirm.checked = true; h.nodes.confirm.fire('change'); h.nodes.send.fire('click'); await settle();
+  assert.equal(h.calls.filter(call => call.headers['Idempotency-Key']).length, 1);
+  assert.match(h.nodes.status.textContent, /Canonical committed/);
+  assert.equal(h.app.client.pending, null);
+  h.app.disconnect();
+});
+
 test('mounted custom text produces a native file descriptor and exact result verification', async () => {
   const bytes = new TextEncoder().encode('<b>resolved</b>\n');
   const metadata = await resolved([{ path_hex: '61ff', choice: 'file', mode: '100644', bytes }]);
