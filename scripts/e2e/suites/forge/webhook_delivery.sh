@@ -66,6 +66,9 @@ if [ -f "$summary" ]; then fge_artifact "$summary" native-webhook-summary; fi
 if [ -f "$work/campaign/commands.jsonl" ]; then
     fge_artifact "$work/campaign/commands.jsonl" native-command-journal
 fi
+if [ -f "$work/campaign/compaction.ndjson" ]; then
+    fge_artifact "$work/campaign/compaction.ndjson" webhook-compaction
+fi
 for format in sha1 sha256; do
     if [ -f "$work/campaign/$format-receiver.jsonl" ]; then
         fge_artifact "$work/campaign/$format-receiver.jsonl" actual-http-requests

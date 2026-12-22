@@ -62,6 +62,10 @@ history. It keeps unfinished work. A successful reply with
 also retire a completed delivery in the same publication that records its
 receipt. In that case the slot is already free.
 
+The snapshot token from `outbox` can pin a subsequent `inspect` read.
+`compact` can retry against a new authority head and rejects
+`--expected-head`. A prior inspection cannot pin a compaction decision.
+
 Use `--settle-projection` only when the built-in projection is the sole
 remaining reader of those forge events. Reading an event into the projection
 does not establish that a webhook received it. While a local webhook is

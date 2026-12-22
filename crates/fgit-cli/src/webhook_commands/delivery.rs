@@ -350,7 +350,10 @@ fn parse(action: &str, args: &[String]) -> Result<Options, String> {
     let mut flags = BTreeMap::new();
     while index < args.len() {
         let flag = args[index].as_str();
-        let permitted = matches!(flag, "--object-format" | "--expected-head")
+        // Compaction can replan a CAS. A CLI preflight cannot enforce a
+        // caller-supplied predecessor across retries.
+        let permitted = flag == "--object-format"
+            || (action != "compact" && flag == "--expected-head")
             || (action == "outbox" && matches!(flag, "--after" | "--limit"))
             || (action == "compact"
                 && matches!(
@@ -544,6 +547,21 @@ mod tests {
             assert!(parse("outbox", &args(&extra)).is_err(), "{extra:?}");
         }
         assert!(parse("outbox", &args(&["--limit", "1", "--limit", "2"])).is_err());
+    }
+
+    #[test]
+    fn compact_never_accepts_an_unenforced_head_condition() {
+        let principal = "33333333333333333333333333333333";
+        for projection in [false, true] {
+            let mut input = args(&["--principal", principal]);
+            if projection {
+                input.push("--settle-projection".to_owned());
+            }
+            assert!(parse("compact", &input).is_ok());
+            input.extend(["--expected-head".to_owned(), "alg:1:deadbeef".to_owned()]);
+            assert!(parse("compact", &input).is_err());
+        }
+        assert!(parse("outbox", &args(&["--expected-head", "alg:1:deadbeef"])).is_ok());
     }
 
     #[test]

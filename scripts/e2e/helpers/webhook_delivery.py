@@ -135,11 +135,15 @@ class Campaign:
         def snapshot():
             return json.loads(self.run(label + "-outbox", ["webhook", "outbox", *scope, *fmt_args]))
 
-        # An identical store with no registration can still reclaim capacity.
+        # The same store with no registration can still reclaim capacity.
         if count == 1:
             self.run(label + "-projection", ["issue", "open", *scope[:3], "99", "--trusted-local",
                      "--principal", PRINCIPAL, "--idempotency-key", f"{label}-projection",
                      "--expected-version", "0", "--title", "Projection only", "--body", "Control", *fmt_args])
+            pinned = snapshot()
+            self.run(label + "-unsupported-pin", [*compact, "--settle-projection",
+                     "--expected-head", "alg:1:deadbeef"], 2)
+            assert "--expected-head" in self.last_stderr and snapshot() == pinned
             projected = json.loads(self.run(label + "-unregistered", [*compact, "--settle-projection"]))
             assert projected["compacted_entries"] == 1 and not snapshot()["entries"]
 
@@ -155,7 +159,7 @@ class Campaign:
                 before = snapshot()
                 entry, = [e for e in before["entries"] if e["delivery_id"] not in expected]
                 expected.append(entry["delivery_id"])
-                if number == (1 if count == 1 else 2):
+                if number == (count + 1) // 2:
                     plain = json.loads(self.run(label + "-plain", compact))
                     assert plain["compacted"] is False and snapshot() == before
                     code, output = self.run_status(label + "-settle", [*compact, "--settle-projection"], (0, 2))
@@ -171,9 +175,20 @@ class Campaign:
                 assert hmac.compare_digest(headers["x-frankengit-signature-256"], "sha256=" + signature)
                 assert headers["x-frankengit-attempt"] == "1"
                 delivered.append(headers["x-frankengit-delivery"])
+            retained = {row["delivery_id"] for row in snapshot()["entries"]}
+            with (self.root / "compaction.ndjson").open("a", encoding="utf-8") as evidence:
+                for sequence, key in enumerate(expected, start=1):
+                    evidence.write(json.dumps({
+                        "schema": "frankengit.e2e.v1", "kind": "webhook_compaction",
+                        "format": fmt, "scenario": label, "fixture_sequence": sequence,
+                        "webhook": 74, "attempts_observed": delivered.count(key),
+                        "state": "retained" if key in retained else "absent",
+                        "compact_exit": code, "head_and_entries_unchanged": unchanged,
+                    }) + "\n")
             assert delivered == expected, (label, len(delivered), "received of", count)
+            assert retained == set(expected)
             assert code == 2 and not output and unchanged
-            assert "webhook 74" in refusal and f"retained={1 if count == 1 else 2}" in refusal
+            assert "webhook 74" in refusal and f"retained={(count + 1) // 2} " in refusal
             assert not any(key in refusal for key in expected)
             assert SECRET.hex() not in refusal and "Private fixture text" not in refusal
         self.facts[f"{fmt}_compact_preserves_{count}"] = True
