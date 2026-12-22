@@ -28,9 +28,7 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 # shellcheck source=../../lib.sh
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
-readonly TEST_NAME='receivepack_adversarial'
-
-# The two corpora and the probe count each must run. Pinned as numbers so a
+# The corpora and the probe count each must run. Pinned as numbers so a
 # corpus that silently stopped emitting probes fails this lane instead of
 # quietly shrinking it.
 readonly WIRE_PROBES=9
@@ -46,11 +44,16 @@ readonly ADMISSION_PROBES=4
 # the target output.
 readonly RACE_PROBES=21
 readonly PROPAGATION_PROBES=3
+readonly NODE_HIDDEN_PROBES=12
+readonly NODE_RACE_PROBES=3
 
 main() {
   local wire_exit=0 admission_exit=0 race_exit=0 propagation_exit=0
+  local hidden_exit=0 node_race_exit=0
   local wire_out='' admission_out='' race_out='' propagation_out=''
+  local hidden_out='' node_race_out=''
   local wire_passed=0 admission_passed=0 race_passed=0 propagation_passed=0
+  local hidden_passed=0 node_race_passed=0
 
   fge_phase setup
   local artifacts=''
@@ -86,6 +89,20 @@ main() {
   propagation_exit=${propagation_exit:-0}
   propagation_out="${FGE_LAST_STDOUT:-}"
 
+  # ---- production node: stored hidden-ref & hidden-object closure enforcement
+  fge_capture node-hidden-ref-probes env \
+    cargo test --locked -p fgit-node --test hidden_ref_policy_end_to_end \
+    || hidden_exit=$?
+  hidden_exit=${hidden_exit:-0}
+  hidden_out="${FGE_LAST_STDOUT:-}"
+
+  # ---- production node: seeded non-delete object-bearing pack races & retry
+  fge_capture node-non-delete-race-probes env \
+    cargo test --locked -p fgit-node --test receivepack_adversarial_races \
+    || node_race_exit=$?
+  node_race_exit=${node_race_exit:-0}
+  node_race_out="${FGE_LAST_STDOUT:-}"
+
   fge_phase assert
   fge_assert_exit 'FG-019C-E2E-001' 0 "${wire_exit}" \
     'the wire-layer adversarial corpus passes'
@@ -95,6 +112,10 @@ main() {
     'the disconnect-matrix and race corpus passes'
   fge_assert_exit 'FG-019C-E2E-004' 0 "${propagation_exit}" \
     'the pack-limit propagation corpus passes'
+  fge_assert_exit 'FG-019C-E2E-005' 0 "${hidden_exit}" \
+    'the production hidden-ref and hidden-object closure suite passes'
+  fge_assert_exit 'FG-019C-E2E-006' 0 "${node_race_exit}" \
+    'the production seeded non-delete pack race and disconnect suite passes'
 
   # Counts, not just exits. A corpus that stopped running probes would exit 0
   # and satisfy the two assertions above while proving nothing.
@@ -102,6 +123,8 @@ main() {
   admission_passed="$(printf '%s' "${admission_out}" | grep -c '^test .* ok$' || printf '0')"
   race_passed="$(printf '%s' "${race_out}" | grep -c '^test .* ok$' || printf '0')"
   propagation_passed="$(printf '%s' "${propagation_out}" | grep -c '^test .* ok$' || printf '0')"
+  hidden_passed="$(printf '%s' "${hidden_out}" | grep -c '^test .* ok$' || printf '0')"
+  node_race_passed="$(printf '%s' "${node_race_out}" | grep -c '^test .* ok$' || printf '0')"
 
   fge_assert_eq 'FG-019C-E2E-010' "${WIRE_PROBES}" "${wire_passed}" \
     'every wire-layer probe ran and passed, so the corpus did not shrink'
@@ -111,6 +134,11 @@ main() {
     'every disconnect-matrix and race probe ran and passed'
   fge_assert_eq 'FG-019C-E2E-013' "${PROPAGATION_PROBES}" "${propagation_passed}" \
     'every pack-limit propagation probe ran and passed'
+  fge_assert_cmd 'FG-019C-E2E-014' \
+    'every production hidden-ref and hidden-object closure probe ran and passed' \
+    test "${hidden_passed}" -ge "${NODE_HIDDEN_PROBES}"
+  fge_assert_eq 'FG-019C-E2E-015' "${NODE_RACE_PROBES}" "${node_race_passed}" \
+    'every production seeded non-delete pack race and disconnect probe ran and passed'
 
   # The two load-bearing probes named explicitly, so a rename or deletion is a
   # failure rather than a silent reduction in what this lane covers.
@@ -164,17 +192,36 @@ main() {
   fge_assert_contains 'FG-019C-E2E-028' "${propagation_out}" \
     'each_probed_bound_is_refused_on_its_own_terms' \
     'the distinct-discriminant probe proving bounds are separately consulted is present'
+  fge_assert_contains 'FG-019C-E2E-040' "${hidden_out}" \
+    'a_stored_policy_excludes_hidden_only_objects_from_streamed_bundles_even_if_caller_unhides' \
+    'the production hidden-object closure exclusion probe ran in both hash formats'
+  fge_assert_contains 'FG-019C-E2E-041' "${hidden_out}" \
+    'a_stored_policy_refuses_a_push_beneath_the_hidden_prefix_and_admits_its_twin' \
+    'the production hidden-ref push refusal and permitted twin probe ran in both hash formats'
+  fge_assert_contains 'FG-019C-E2E-042' "${node_race_out}" \
+    'seeded_concurrent_non_delete_update_races_yield_one_winner_and_typed_loser_in_both_formats' \
+    'the production seeded concurrent non-delete update race probe ran in both hash formats'
+  fge_assert_contains 'FG-019C-E2E-043' "${node_race_out}" \
+    'seeded_three_way_non_delete_branch_creation_race_yields_one_winner_and_two_losers' \
+    'the production seeded three-way non-delete creation race probe ran in both hash formats'
+  fge_assert_contains 'FG-019C-E2E-044' "${node_race_out}" \
+    'non_delete_pack_disconnect_cancellation_leaves_resolvable_state_and_clean_retry' \
+    'the production non-delete disconnect cancellation and retry probe ran in both hash formats'
 
-  # Preserve both outputs whatever happened, so a failure is diagnosable from
+  # Preserve all outputs whatever happened, so a failure is diagnosable from
   # the run's artifacts alone rather than needing a re-run.
   printf '%s\n' "${wire_out}" > "${artifacts}/wire-probes.txt"
   printf '%s\n' "${admission_out}" > "${artifacts}/admission-probes.txt"
   printf '%s\n' "${race_out}" > "${artifacts}/race-probes.txt"
   printf '%s\n' "${propagation_out}" > "${artifacts}/propagation-probes.txt"
+  printf '%s\n' "${hidden_out}" > "${artifacts}/hidden-ref-probes.txt"
+  printf '%s\n' "${node_race_out}" > "${artifacts}/node-race-probes.txt"
   fge_artifact "${artifacts}/wire-probes.txt" receivepack-wire-probes
   fge_artifact "${artifacts}/admission-probes.txt" receivepack-admission-probes
   fge_artifact "${artifacts}/race-probes.txt" receivepack-race-probes
   fge_artifact "${artifacts}/propagation-probes.txt" receivepack-propagation-probes
+  fge_artifact "${artifacts}/hidden-ref-probes.txt" receivepack-hidden-ref-probes
+  fge_artifact "${artifacts}/node-race-probes.txt" receivepack-node-race-probes
 }
 
 fge_init fg019c-receivepack-adversarial
@@ -190,5 +237,5 @@ fge_context projection_bound 'RETRACTION, ProudJaguar 9209: the test adapters ar
 fge_context stuck_state_is_detectable 'the forbidden stuck-intermediate class is proven reachable and recognised by driving the exported reconcile_outcome to its fail-closed accelerator-conflict arm, with an agreeing-reads twin, so the matrix assertion can fail in the direction that matters'
 fge_context bomb_packs_through_the_push_path 'covered as a COMPOSITION question rather than by re-testing fgit-pack: the same real pack is pushed twice through ReceivePack, changing only one field of ReceiveLimits.pack, and must be refused when tightened and accepted when permissive, with the reader error naming the CONFIGURED value. A receive path that validated with PackLimits::default() would leave every fgit-pack bomb test green while silently ignoring every operator-configured bound. Three bounds probed (max_entries, max_object_bytes, max_total_expanded_bytes); delta and inflate-work bounds are NOT covered'
 fge_context line3_schedules 'acceptance line 3 (exactly-one-winner over ref state with correct per-loser statuses) is covered by FOUR probes, and this line has been wrong twice before -- first claiming a head-bound projection was missing after it existed, then claiming concurrency was impossible on an Rc-bound fixture after that double was converted. Both are dead. Covered now: sequential exact-winner with a typed ExpectedOldRefMismatch loser (f8d5055); a real-thread concurrent race whose interleaving was measured, first 50 second 14 of 64 (544285a); an fgit-lab scheduled race that forces the stale-CAS window by construction and pins the canonical schedule bytes (6cd6196); and the PRODUCTION basis-bound entrypoint, whose stale loser is AuthorityReceiptStale rather than the generic path ExpectedOldRefMismatch (70a155c). What remains open is line 1, not line 3: object-bearing hidden-ref disclosure and retention await the owner policy ruling'
-fge_context non_claim 'in-process probes of two state machines; nothing here is differential evidence against upstream Git, and nothing speaks for a real network peer'
+fge_context non_claim 'in-process and loopback durable FsqliteAuthorityStore probes across fgit-wire, fgit-admission, and fgit-node (SHA-1 and SHA-256); nothing here is differential evidence against upstream Git, and nothing speaks for a multi-host network peer'
 main
