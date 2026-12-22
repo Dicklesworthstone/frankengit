@@ -12,5 +12,13 @@
     "migrate-forward": "Upgraded storage contains forward-migrated canonical bodies; old binary must refuse newer bodies with a typed error (exit 2) without misreading, and downgrade requires an explicit backup restore.",
     "refuse-older": "Upgraded storage contains a breaking schema major change; old binary must refuse newer bodies with a typed error (exit 2) naming the unsupported format/version and never misread."
   },
-  "major_transitions": []
+  "major_transitions": [
+    {
+      "family": "outbox-state",
+      "from_major": 1,
+      "to_major": 2,
+      "upgrade_class": "compatible",
+      "rationale": "CanonicalOutboxState (frankengit-root-doctrine-x2mv.4.7) preserves exact outbox-state v1.0 encoding and roots for all uncompacted states (settled_checkpoint == None), so older binaries open upgraded repositories in place without misreading. Schema v2.0 (CanonicalOutboxStateV2 with an MMR compaction checkpoint) is emitted only after settled-outbox compaction, where older binaries fail closed with schema_major_unsupported."
+    }
+  ]
 }
