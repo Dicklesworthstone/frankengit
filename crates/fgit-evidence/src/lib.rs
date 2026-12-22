@@ -641,7 +641,7 @@ struct EvidenceRecordBodyV2(EvidenceRecordBody);
 
 impl CanonicalBody for EvidenceRecordBodyV2 {
     const DOMAIN: DomainTag = EvidenceRecordBody::DOMAIN;
-    const SCHEMA_FAMILY: SchemaFamily = EvidenceRecordBody::SCHEMA_FAMILY;
+    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("evidence-record");
     const SCHEMA_MAJOR: u16 = 1;
     const SCHEMA_MINOR: u16 = 1;
 
