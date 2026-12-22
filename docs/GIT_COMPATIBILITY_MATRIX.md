@@ -430,6 +430,17 @@ Upload-pack's visible-object boundary has an additional deliberate divergence:
   upstream's v0 unreachable-commit diagnostic. Stored-but-unreachable and
   never-stored objects have identical diagnostics; reachable twins still
   succeed. This boundary does not change when the visible advertisement is empty.
+- DIV-TA-007: a clone with a filter that leaves trees out (`tree:0`,
+  `object:type=commit`, `object:type=tag`, `object:type=blob`) when a
+  lightweight tag names the root tree of a commit in the same clone. The client
+  asks for that tree by its ID. Stock Git's server leaves it out, so the clone
+  ends with `bad revision` and `remote
+  did not send all necessary objects` (`tree:0` measured with 2.54.0 and 2.56.1,
+  the others with 2.56.1, SHA-1 and SHA-256, no `fg` involved). `fg` sends every
+  object that was asked for by its ID, whatever the filter, and the clone
+  succeeds. Eight filters were tried with lightweight and annotated tags on a
+  commit, its root tree, a subfolder's tree and a blob; only these combinations
+  fail in stock Git.
 
 Report-status must match byte for byte except for the following explicitly
 scoped divergences. DIV-TA-003 changes reason wording only; its accept/refuse

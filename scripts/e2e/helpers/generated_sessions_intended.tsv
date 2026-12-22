@@ -1,0 +1,5 @@
+# Differences from stock Git that fg promises on purpose. Anything else fails the generated sessions.
+# Remove a line and the suite fails, because generated_sessions_regressions.tsv shows each of them.
+# columns, tab-separated: name, transport or "any", pattern for the whole kind of difference, document, reason
+unreachable-want	any	fetch( --depth)? of one commit id, protocol 2 \| not our ref	docs/GIT_COMPATIBILITY_MATRIX.md DIV-TA-005	fg does not give out a stored commit that no visible ref reaches; stock Git does over protocol 2
+tree-tag-without-trees	any	clone --filter=(tree:0|object:type=(commit|tag|blob)) \| succeeded	docs/GIT_COMPATIBILITY_MATRIX.md DIV-TA-007	stock Git cannot clone without trees when a lightweight tag names a commit's root tree; fg sends the tree the client asked for

@@ -1,0 +1,16 @@
+# Shrunk sessions of every defect that the generator found, and one session for each intended difference.
+# They run first and take seconds. A step is [name, a, b, c]; see generated_sessions.py.
+# columns, tab-separated: name, bead, object formats or "both", transport, "same" or the intended difference, steps
+push-from-shallow-clone	frankengit-7e4pl	both	http	same	[["commit",0,1,1],["commit",1,2,2],["push",0,0,0],["push-from-shallow-clone",0,0,0],["clone",0,1,0]]
+deepen-a-complete-clone	frankengit-deepen-hides-history-kv3ag	both	git	same	[["commit",0,1,1],["commit",1,2,2],["commit",0,4,2],["push",0,0,0],["fetch",0,0,0],["fetch-deepen",0,0,0]]
+fetch-a-tag-with-a-prefix-name	frankengit-peeled-tag-order-nmozk	both	git	same	[["commit",0,1,1],["push",0,0,0],["fetch",0,0,1],["tag",0,0,1],["tag",1,0,1],["push-tags",0,0,0],["ls-remote",0,0,1],["fetch",0,0,1]]
+create-delete-create-ssh	frankengit-repeated-push-ignored-aep8k	both	ssh	same	[["commit",0,1,1],["tag",0,0,1],["push-one-tag",0,0,0],["push-delete-tag",0,0,0],["push-one-tag",0,0,0]]
+create-delete-create-git	frankengit-repeated-push-ignored-aep8k	both	git	same	[["commit",0,1,1],["tag",0,0,1],["push-one-tag",0,0,0],["push-delete-tag",0,0,0],["push-one-tag",0,0,0]]
+create-delete-create-http	frankengit-repeated-push-ignored-aep8k	both	http	same	[["commit",0,1,1],["tag",0,0,1],["push-one-tag",0,0,0],["push-delete-tag",0,0,0],["push-one-tag",0,0,0]]
+back-and-forth-ssh	frankengit-repeated-push-ignored-aep8k	both	ssh	same	[["commit",0,1,1],["branch",1,0,1],["commit",1,2,2],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1]]
+back-and-forth-git	frankengit-repeated-push-ignored-aep8k	both	git	same	[["commit",0,1,1],["branch",1,0,1],["commit",1,2,2],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1],["push-two-names",0,0,0],["branch",0,0,1],["push-two-names",0,0,0],["branch",1,0,1]]
+exclude-a-tree-tag-ssh	frankengit-shallow-exclude-tree-tag-ryqxr	both	ssh	same	[["commit",0,1,1],["tag",0,0,5],["push-mirror",0,0,0],["clone-exclude",1,0,0],["clone-exclude",1,0,1]]
+exclude-a-tree-tag-git	frankengit-shallow-exclude-tree-tag-ryqxr	both	git	same	[["commit",0,1,1],["tag",0,0,5],["push-mirror",0,0,0],["clone-exclude",1,0,0],["clone-exclude",1,0,1]]
+exclude-a-tree-tag-http	frankengit-shallow-exclude-tree-tag-ryqxr	both	http	same	[["commit",0,1,1],["tag",0,0,5],["push-mirror",0,0,0],["clone-exclude",1,0,0],["clone-exclude",1,0,1]]
+unreachable-commit-id	DIV-TA-005	both	http	unreachable-want	[["commit",0,1,1],["branch",1,0,1],["commit",1,2,2],["push",0,0,0],["branch",0,0,1],["push",0,0,0],["push-delete",0,0,0],["fetch",0,0,0],["fetch-one-id",0,0,0]]
+tree-zero-clone-with-a-tree-tag	DIV-TA-007	both	http	tree-tag-without-trees	[["commit",563777,692079,996855],["tag",653603,904564,234310],["push-tags",446007,562709,701767],["push-no-thin",103227,542544,549790],["clone-filter",695291,754887,678636]]

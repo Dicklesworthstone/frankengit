@@ -5,8 +5,8 @@
    (frankengit-deepen-hides-history-kv3ag). It must change nothing.
 2. Automatic tag following over protocol 0 and 1 when tag names extend each
    other, such as v1 and v1.0 (frankengit-peeled-tag-order-nmozk). The pinned
-   Git runs this case as well, over git:// inside the repository's sandbox; it
-   is built without HTTP.
+   Git runs this case as well, over git:// inside the repository's sandbox,
+   whose closed list of commands offers no HTTP server.
 
 Every case runs the same stock client commands against a real `fg` and against
 stock `git http-backend` with the same history, then compares exit code, refs,
