@@ -24,7 +24,7 @@
 #     a third push rather than avoided by a narrower corpus.
 #
 # Oracle unavailability is a FAILURE, never a skip.
-# No jq/python/perl/awk anywhere (FG-000A-PORT-019); coreutils only.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 
 set -euo pipefail
 
@@ -174,9 +174,9 @@ main() {
   write_oids "${corpus}" "${first}" "${second}"
 
   # Phase 1: Rust writes the payloads, because a NUL cannot survive the shell.
-  fge_capture bridge-emit env \
+  fge_cargo_test bridge-emit \
     "${CORPUS_ENV}=${corpus}" "${OUTPUT_ENV}=${output}" \
-    cargo test --locked -p fgit-wire --test receivepack_push_differential \
+    -p fgit-wire --test receivepack_push_differential \
     -- --ignored --exact emit_push_payloads_for_the_oracle || emit_exit=$?
   emit_exit=${emit_exit:-0}
   fge_assert_exit FG-019C-PUSH-006 0 "${emit_exit}" \
@@ -200,9 +200,9 @@ main() {
   fi
 
   # Phase 2: compare.
-  fge_capture bridge-compare env \
+  fge_cargo_test bridge-compare \
     "${CORPUS_ENV}=${corpus}" "${OUTPUT_ENV}=${output}" \
-    cargo test --locked -p fgit-wire --test receivepack_push_differential \
+    -p fgit-wire --test receivepack_push_differential \
     -- --ignored --exact our_report_status_frames_what_git_frames || compare_exit=$?
   compare_exit=${compare_exit:-0}
   fge_assert_exit FG-019C-PUSH-008 0 "${compare_exit}" \
@@ -274,7 +274,8 @@ main() {
 }
 
 fge_init fg019c-receivepack-push-differential
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class differential

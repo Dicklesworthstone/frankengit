@@ -23,6 +23,8 @@ fge_assert_cmd SNP-001 'release_profiles.tsv, single-node.tsv, and verify_releas
 
 fge_phase action
 # 1. Run unit + planted-defect + fixture integration test suite.
+fge_capture cargo-host-controls python3 -IB "$E2E_ROOT/selftests/test_cargo_test.py" -v || true
+fge_assert_exit SNP-008 0 "$FGE_LAST_EXIT" 'controlled Cargo deliveries preserve complete host results and refuse missing evidence'
 UNIT_LOG="$WORK/unit.log"
 set +e
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "$REPO_ROOT/scripts" -p 'test_verify_release_single_node.py' -v >"$UNIT_LOG" 2>&1

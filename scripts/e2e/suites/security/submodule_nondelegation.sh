@@ -77,7 +77,8 @@ prepare_oracle_repositories() {
 
 export FGE_SEED="${CORPUS_SEED}"
 fge_init fg085b-submodule-nondelegation
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg085b-submodule-nondelegation-s87u
 fge_context evidence_class 'E1 differential oracle + E3 pure-Rust negative control'
@@ -151,15 +152,12 @@ fge_assert_eq FG-085B-E2E-006 "${expected_clone_index}" "${clone_index}" \
   'the no-recurse checkout retains the exact mode-160000 gitlink index entry'
 
 treefs_exit=0
-fge_capture pure-rust-nondelegation \
-  env \
-  cargo test --locked -p fgit-treefs --test submodule_nondelegation -- --nocapture || treefs_exit=$?
+fge_cargo_test pure-rust-nondelegation \
+  -p fgit-treefs --test submodule_nondelegation -- --nocapture || treefs_exit=$?
 fge_assert_exit FG-085B-E2E-007 0 "${treefs_exit}" \
   'the pure-Rust TreeFS corpus passes without Git, a transport client, or credential delegation'
 
-treefs_stdout="$(<"${FGE_LAST_STDOUT_FILE}")"
-treefs_stderr="$(<"${FGE_LAST_STDERR_FILE}")"
-treefs_output="${treefs_stdout}"$'\n'"${treefs_stderr}"
+treefs_output=$(<"$FGE_TEST_LOG")
 fge_assert_contains FG-085B-E2E-008 "${treefs_output}" gitlink_oid_round_trips_as_parent_tree_data \
   'the corpus proves byte-exact gitlink identity stays parent-tree data'
 fge_assert_contains FG-085B-E2E-009 "${treefs_output}" recursive_submodule_path_is_refused_without_reading_the_gitlink_oid \

@@ -23,16 +23,15 @@ main() {
 
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
-  fge_capture agent-adversarial-tests \
-    env \
-    cargo test --locked -p fgit-agent --test "$TEST_NAME" -- --nocapture || test_exit=$?
+  fge_cargo_test agent-adversarial-tests \
+    -p fgit-agent --test "$TEST_NAME" -- --nocapture || test_exit=$?
   fge_obligation_close "$RUN_OBLIGATION"
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" agent-adversarial-stdout
-    output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" agent-adversarial-stdout
+    output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" agent-adversarial-stderr
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" agent-adversarial-stderr
   fi
 
   fge_phase assert
@@ -50,6 +49,7 @@ main() {
 }
 
 fge_init fg030c-agent-adversarial
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 main

@@ -27,7 +27,8 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPOSITORY_ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 
 fge_init
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -44,15 +45,14 @@ fge_context suite_scope 'GIT_TREE_FS §14 eleven-point interruption matrix; eigh
 # ---------------------------------------------------------------------------
 fge_phase action
 
-# `|| true` is load-bearing here, exactly as it is in export_crash.sh. fge_run
+# `|| true` is load-bearing here, exactly as it is in export_crash.sh. fge_cargo_test
 # RETURNS the command's exit status and this script runs under `set -euo
 # pipefail`, so an unguarded failing run would kill the script ON THIS LINE --
 # before matrix_exit is read and before the assertion below could record the
 # failure. The run would then report far fewer assertions than it discovered,
 # which is a truncated record rather than a damning one.
-fge_run FG-076-MATRIX-001-run \
-  env \
-  cargo test --locked -p fgit-treefs --test crash_matrix -- --nocapture || true
+fge_cargo_test FG-076-MATRIX-001-run TMPDIR="$probe_dir" \
+  -p fgit-treefs --test crash_matrix -- --nocapture || true
 matrix_exit=$FGE_LAST_EXIT
 
 fge_phase assert
@@ -71,7 +71,7 @@ procs_after=$(pgrep -c -u "$(id -u)" -f 'fgit-treefs' 2>/dev/null || printf '0')
 fge_assert_eq FG-076-MATRIX-002 "$procs_before" "$procs_after" \
   'the matrix leaves no fgit-treefs process behind after closure'
 
-leftover=$(find "$probe_dir" -mindepth 1 -print -quit 2>/dev/null || true)
+leftover=$(find "$probe_dir" -mindepth 1 -print -quit)
 fge_assert_eq FG-076-MATRIX-003 '' "$leftover" \
   'the matrix writes no temporary output; a crate that performs no I/O must leave the probe directory empty'
 
@@ -79,7 +79,7 @@ fge_assert_eq FG-076-MATRIX-003 '' "$leftover" \
 # Without this, an empty directory proves nothing about the code under test --
 # it would read identically if the probe directory were simply never used.
 printf 'planted\n' >"$probe_dir/planted-artifact"
-planted=$(find "$probe_dir" -mindepth 1 -print -quit 2>/dev/null || true)
+planted=$(find "$probe_dir" -mindepth 1 -print -quit)
 fge_assert_cmd FG-076-MATRIX-004 'the containment probe detects a file when one exists' \
   test -n "$planted"
 rm -f -- "$probe_dir/planted-artifact"
@@ -94,12 +94,11 @@ rm -f -- "$probe_dir/planted-artifact"
 # and still exit 0.
 # ---------------------------------------------------------------------------
 fge_phase action
-fge_capture FG-076-MATRIX-005-run \
-  cargo test --locked -p fgit-runner --test sparse_workspace process_death_ -- --nocapture || true
+fge_cargo_test FG-076-MATRIX-005-run \
+  -p fgit-runner --test sparse_workspace process_death_ -- --nocapture || true
 host_exit=$FGE_LAST_EXIT
 host_passed=no
-# A remote build host sends the test program's output to stderr, a local build to stdout.
-grep -qh '^test result: ok\. 2 passed; 0 failed' "$FGE_LAST_STDOUT_FILE" "$FGE_LAST_STDERR_FILE" && host_passed=yes
+grep -q '^test result: ok\. 2 passed; 0 failed' "$FGE_TEST_LOG" && host_passed=yes
 
 fge_phase assert
 fge_assert_exit FG-076-MATRIX-005 0 "$host_exit" \

@@ -20,12 +20,11 @@ main() {
   fge_context runner_corpus_seed "$(fge_seed)"
 
   fge_phase action
-  fge_capture runner-hostile-worker env \
-    cargo test --locked -p fgit-runner --test "$TEST_NAME" -- --nocapture \
+  fge_cargo_test runner-hostile-worker -p fgit-runner --test "$TEST_NAME" -- --nocapture \
     || worker_exit=$?
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" runner-hostile-worker-stdout
-    output="$(<"$FGE_LAST_STDOUT_FILE")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" runner-hostile-worker-stdout
+    output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_phase assert
@@ -59,7 +58,8 @@ main() {
 }
 
 fge_init
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg034b-ci-corpus-kzi
 fge_context evidence_class adversarial_public_surface_corpus

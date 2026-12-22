@@ -7,7 +7,7 @@
 # strength floor, expiry), session revocation & rotation walls, and live `fg`
 # principal deprovision/idempotent-replay/reactivation controls.
 #
-# Pure bash plus coreutils, per FG-000A-PORT-019.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 set -euo pipefail
 
 AR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -16,7 +16,8 @@ AR_REPO=$(cd "$AR_DIR/../../../.." && pwd)
 . "$AR_REPO/scripts/e2e/lib.sh"
 
 fge_init fg042c-auth-recovery-races
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg042c-account-security-evidence-9xq9
 fge_context crate fgit-identity
@@ -112,34 +113,30 @@ fge_phase action
 
 recovery_rc=0
 recovery_out=""
-fge_capture "recovery-races" \
-  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-identity --test auth_adversarial_recovery -- --nocapture || recovery_rc=$?
-recovery_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test "recovery-races" \
+  -p fgit-identity --test auth_adversarial_recovery -- --nocapture || recovery_rc=$?
+recovery_out=$(<"$FGE_TEST_LOG")
 recovery_passed="$(printf '%s\n' "$recovery_out" | grep -c '^test .* ok$' || true)"
 
 reauth_rc=0
 reauth_out=""
-fge_capture "reauth-elevation" \
-  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-identity --test account_security -- privilege_elevation_lifecycle_and_strength_bounds --nocapture || reauth_rc=$?
-reauth_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test "reauth-elevation" \
+  -p fgit-identity --test account_security -- privilege_elevation_lifecycle_and_strength_bounds --nocapture || reauth_rc=$?
+reauth_out=$(<"$FGE_TEST_LOG")
 reauth_passed="$(printf '%s\n' "$reauth_out" | grep -c '^test .* ok$' || true)"
 
 elevation_rc=0
 elevation_out=""
-fge_capture "reauth-lifecycle" \
-  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-identity --test auth_adversarial_rate_limit -- elevation --nocapture || elevation_rc=$?
-elevation_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test "reauth-lifecycle" \
+  -p fgit-identity --test auth_adversarial_rate_limit -- elevation --nocapture || elevation_rc=$?
+elevation_out=$(<"$FGE_TEST_LOG")
 elevation_passed="$(printf '%s\n' "$elevation_out" | grep -c '^test .* ok$' || true)"
 
 sessions_rc=0
 sessions_out=""
-fge_capture "session-revocation-races" \
-  env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-identity --test auth_adversarial_sessions -- --nocapture || sessions_rc=$?
-sessions_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test "session-revocation-races" \
+  -p fgit-identity --test auth_adversarial_sessions -- --nocapture || sessions_rc=$?
+sessions_out=$(<"$FGE_TEST_LOG")
 sessions_passed="$(printf '%s\n' "$sessions_out" | grep -c '^test .* ok$' || true)"
 
 fge_phase assert

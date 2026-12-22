@@ -21,7 +21,7 @@ WF_REPO="$(cd "$WF_DIR/../../../.." && pwd -P)"
 
 fge_init fg095c-workflow-lowering
 fge_context helper_runtime python3
-fge_cargo_target
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg095c-workflow-evidence-6opd
 fge_context crate fgit-schema
@@ -128,8 +128,8 @@ fi
 
 # Run the schema and workflow lowering test suites
 local_test_exit=0
-fge_capture 'workflow-schema-tests' \
-  cargo test --locked -p fgit-schema --test workflow --test workflow_spans --test workflow_literal_scripts --test workflow_conditions || local_test_exit=$?
+fge_cargo_test 'workflow-schema-tests' \
+  -p fgit-schema --test workflow --test workflow_spans --test workflow_literal_scripts --test workflow_conditions || local_test_exit=$?
 fge_assert_exit FG-095A-E2E-050 0 "$local_test_exit" \
   'in-process workflow schema and lowering unit test suites pass cleanly'
 

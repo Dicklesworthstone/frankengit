@@ -45,7 +45,8 @@ readonly PIN_ID="${FGIT_TREEFS_ORACLE_PIN:-git-2.54.0}"
 readonly CORPUS_SCHEMA="frankengit.treefs-export-corpus.v1"
 
 fge_init
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 
 fge_phase setup
@@ -396,7 +397,7 @@ else
   fge_assert_eq FG-026D-DIFF-002 "$expected_cases" "$corpus_cases" \
     'every declared case is present in the corpus, so the differential is not vacuous'
 
-  # `|| true` is load-bearing, not sloppiness. fge_run RETURNS the command's
+  # `|| true` is load-bearing. fge_cargo_test returns the command's
   # exit status, so under `set -euo pipefail` a failing differential killed the
   # script on this line -- before differential_exit was read and before
   # FG-026D-DIFF-003 could record the failure. The run then reported 2
@@ -407,9 +408,9 @@ else
   #
   # Capturing the exit and asserting on it is the whole point; letting `set -e`
   # pre-empt that turns a reportable failure into a missing report.
-  fge_run FG-026D-DIFF-003-run \
-    env FGIT_TREEFS_EXPORT_CORPUS="$CORPUS" \
-    cargo test --locked -p fgit-treefs --test export_differential -- --ignored --nocapture || true
+  fge_cargo_test FG-026D-DIFF-003-run \
+    FGIT_TREEFS_EXPORT_CORPUS="$CORPUS" \
+    -p fgit-treefs --test export_differential -- --ignored --nocapture || true
   differential_exit=$FGE_LAST_EXIT
 
   fge_assert_eq FG-026D-DIFF-003 0 "$differential_exit" \
@@ -434,20 +435,20 @@ fi
 # ---------------------------------------------------------------------------
 CRASH_DIR="$(fge_artifact_path crash)"
 mkdir -p "$CRASH_DIR"
+ulimit -c 0
 
 crash_driver() {
   local phase=$1 out=$2
-  env \
+  shift 2
+  fge_cargo_test "crash-${out##*/}" \
     FGIT_TREEFS_CRASH_AT="$phase" \
-    FGIT_TREEFS_CRASH_OUT="$out" \
-    cargo test --locked -p fgit-treefs --test export_crash_driver -- --ignored >/dev/null 2>&1
+    FGIT_TREEFS_CRASH_OUT="$out" "$@" \
+    -p fgit-treefs --test export_crash_driver -- --ignored
 }
 
 baseline="$CRASH_DIR/baseline.fingerprint"
-crash_driver "" "$baseline" || true
-
 baseline_ok=absent
-[ -s "$baseline" ] && baseline_ok=present
+if crash_driver "" "$baseline" && [ -s "$baseline" ]; then baseline_ok=present; fi
 fge_assert_eq FG-026D-CRASH-001 present "$baseline_ok" \
   'the uninterrupted driver produces an export fingerprint to compare against'
 
@@ -462,27 +463,30 @@ CRASH_PHASES="unstarted reserved planned staged proposed settled"
 crash_survived=""
 crash_mismatch=""
 crash_leaked=""
+wrong_exit=""
 for phase in $CRASH_PHASES; do
   killed_out="$CRASH_DIR/killed-$phase.fingerprint"
-  # The aborted run must NOT produce a fingerprint: it dies before the write.
-  crash_driver "$phase" "$killed_out" || true
-  if [ -s "$killed_out" ]; then
-    if [ "$phase" != settled ]; then
-      crash_leaked="$crash_leaked$phase "
-    fi
+  # A missing executable or a normal exit with status 134 is not SIGABRT.
+  if crash_driver "$phase" "$killed_out" || [ "$FGE_TEST_STATUS" != signal_6 ] || [ "$FGE_LAST_EXIT" -ne 134 ]; then
+    wrong_exit="$wrong_exit$phase "
+  fi
+  if [ -e "$killed_out" ]; then
+    crash_leaked="$crash_leaked$phase "
   fi
 
   # Re-run to completion after the crash and require the identical plan.
   rerun_out="$CRASH_DIR/rerun-$phase.fingerprint"
-  crash_driver "" "$rerun_out" || true
-  if [ ! -s "$rerun_out" ]; then
+  if ! crash_driver "" "$rerun_out" || [ ! -s "$rerun_out" ]; then
     crash_survived="$crash_survived$phase "
   elif [ -n "$baseline_digest" ] && [ "$(fge_digest_file "$rerun_out")" != "$baseline_digest" ]; then
     crash_mismatch="$crash_mismatch$phase "
   fi
 done
 
-fge_artifact crash/baseline.fingerprint text 2>/dev/null || true
+if [ -s "$baseline" ]; then fge_artifact crash/baseline.fingerprint text; fi
+
+fge_assert_eq FG-026D-CRASH-005 '' "$wrong_exit" \
+  'the host driver terminates by SIGABRT at every requested journal phase'
 
 fge_assert_eq FG-026D-CRASH-002 '' "$crash_survived" \
   'after a real process abort at every journal phase, a fresh process still completes the export'
@@ -508,24 +512,16 @@ fge_assert_eq FG-026D-CRASH-004 '' "$crash_leaked" \
 fge_obligation_open fs-probe probe-directory
 probe_dir="$(fge_tempdir treefs-fs-probe)"
 probe_out="$CRASH_DIR/probe.fingerprint"
-# The driver chdirs into $probe_dir itself. Launching cargo from there would not
-# work: cargo runs test binaries with the current directory set to the package
-# root, so the export would run in crates/fgit-treefs while this checked an
-# empty directory nothing was going to touch -- an assertion that cannot fail.
-env \
-  FGIT_TREEFS_CRASH_AT="" \
-  FGIT_TREEFS_CRASH_OUT="$probe_out" \
-  FGIT_TREEFS_PROBE_DIR="$probe_dir" \
-  cargo test --locked -p fgit-treefs --test export_crash_driver -- --ignored >/dev/null 2>&1 || true
-
-# The probe only means something if the export actually ran; an empty directory
-# is otherwise indistinguishable from a run that never happened.
+# The driver starts in the package root and changes to the probe directory.
+# Require a completed export before treating the empty directory as evidence.
 probe_ran=absent
-[ -s "$probe_out" ] && probe_ran=present
+if crash_driver "" "$probe_out" FGIT_TREEFS_PROBE_DIR="$probe_dir" && [ -s "$probe_out" ]; then
+  probe_ran=present
+fi
 fge_assert_eq FG-026D-CONTAIN-002 present "$probe_ran" \
   'the containment probe actually completed an export, so an empty probe directory is evidence'
 
-probe_residue="$(find "$probe_dir" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+probe_residue="$(find "$probe_dir" -mindepth 1 | wc -l | tr -d ' ')"
 fge_assert_eq FG-026D-CONTAIN-001 0 "$probe_residue" \
   'exporting creates no file in its working directory; the crate performs no filesystem effect'
 fge_obligation_close fs-probe
@@ -554,6 +550,7 @@ overlap="$(fge_artifact_path fg076-overlap.tsv)"
   printf 'FG-026D-CRASH-002\tpotential\tFG-076 is the TreeFS crash matrix; it may also restart after abort, but over overlay/session state rather than the export plan\n'
   printf 'FG-026D-CRASH-003\tpotential\tcross-process determinism could be claimed by either bead; this one scopes it to the export plan\n'
   printf 'FG-026D-CRASH-004\tnone\tabort-point fidelity is internal to this driver\n'
+  printf 'FG-026D-CRASH-005\tnone\tSIGABRT is observed directly for every export phase\n'
   printf 'FG-026D-CONTAIN-001\tpotential\tFG-076 may assert containment over workspace materialization; this asserts it over the export path only\n'
   printf 'FG-026D-SPEC-VISIBLE\toverlap\tthe durable-journal gap belongs to FG-076 to close; recorded here so the gap is visible from the export side too\n'
   printf 'FG-026D-SPEC-FUSE\toverlap\tFUSE adapter is out of scope for both; listed so neither bead is read as covering it\n'

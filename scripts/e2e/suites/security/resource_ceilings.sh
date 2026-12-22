@@ -156,17 +156,17 @@ run_corpus() {
   local status=0 output='' passed=0
 
   if [ -n "$filter" ]; then
-    fge_capture "$id" env \
+    fge_cargo_test "$id" \
       FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
-      cargo test --locked -p "$package" --test "$target" -- "$filter" \
+      -p "$package" --test "$target" -- "$filter" \
       || status=$?
   else
-    fge_capture "$id" env \
+    fge_cargo_test "$id" \
       FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
-      cargo test --locked -p "$package" --test "$target" \
+      -p "$package" --test "$target" \
       || status=$?
   fi
-  output="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+  output=$(<"$FGE_TEST_LOG")
 
   fge_assert_exit "${id}-exit" 0 "$status" \
     "$package/$target completes its resource-ceiling corpus"
@@ -181,11 +181,11 @@ run_lib_corpus() {
   local id=$1 package=$2 filter=$3 expected=$4 required_test=$5
   local status=0 output='' passed=0
 
-  fge_capture "$id" env \
+  fge_cargo_test "$id" \
     FGIT_RESOURCE_CEILINGS_SEED="$SEED" \
-    cargo test --locked -p "$package" --lib -- "$filter" \
+    -p "$package" --lib -- "$filter" \
     || status=$?
-  output="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+  output=$(<"$FGE_TEST_LOG")
 
   fge_assert_exit "${id}-exit" 0 "$status" \
     "$package/lib ($filter) completes its resource-ceiling corpus"
@@ -197,7 +197,8 @@ run_lib_corpus() {
 }
 
 fge_init fg066b-resource-ceilings
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg066b-resource-ceilings-n221
 fge_context evidence_class E1+E4

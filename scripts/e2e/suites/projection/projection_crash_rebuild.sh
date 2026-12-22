@@ -23,7 +23,8 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init fg093c-projection-crash-rebuild
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 
 constellation_version() {
@@ -78,17 +79,6 @@ fge_context non_claim 'Verifies OS SIGKILL crash/reopen, disposable wipe/rebuild
 
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
-read_captured_output() {
-  local out=""
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    out+="$(<"${FGE_LAST_STDOUT_FILE}")"$'\n'
-  fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    out+="$(<"${FGE_LAST_STDERR_FILE}")"$'\n'
-  fi
-  printf '%s' "$out"
-}
-
 main() {
   local crash_exit=0
   local crash_output="" crash_stdout_file="" crash_stderr_file=""
@@ -99,12 +89,12 @@ main() {
 
   fge_phase action
   fge_step action-crash 'running real OS SIGKILL, wipe/rebuild, cancellation, and panic suite'
-  fge_capture 'projection-crash-rebuild' \
-    cargo test --locked -p fgit-projection --test projection_crash_rebuild -- --nocapture \
+  fge_cargo_test 'projection-crash-rebuild' \
+    -p fgit-projection --test projection_crash_rebuild -- --nocapture \
     || crash_exit=$?
-  crash_stdout_file="${FGE_LAST_STDOUT_FILE:-}"
-  crash_stderr_file="${FGE_LAST_STDERR_FILE:-}"
-  crash_output="$(read_captured_output)"
+  crash_stdout_file="${FGE_TEST_STDOUT_FILE:-}"
+  crash_stderr_file="${FGE_TEST_STDERR_FILE:-}"
+  crash_output="$(<"$FGE_TEST_LOG")"
 
   crash_line="$(printf '%s\n' "$crash_output" | grep '^CRASH_METRICS ' | head -n 1 || true)"
   cancel_line="$(printf '%s\n' "$crash_output" | grep '^CANCEL_METRICS ' | head -n 1 || true)"

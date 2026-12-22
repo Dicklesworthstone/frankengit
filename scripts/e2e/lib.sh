@@ -78,12 +78,12 @@
 #
 #   >>> IF YOU INTEND TO ASSERT ON THE EXIT CODE, WRITE `|| true`. <<<
 #
-#   fge_run and fge_capture RETURN the command's exit status, and every suite
+#   fge_run, fge_capture and fge_cargo_test return the command's exit status. Every suite
 #   runs under `set -euo pipefail`. So a bare call whose command fails kills the
 #   script ON THAT LINE -- before FGE_LAST_EXIT is read and before the assertion
 #   meant to report the failure can run:
 #
-#       fge_run build cargo test ...        # <-- dies here on failure
+#       fge_cargo_test build -p pkg --test name   # dies here on failure
 #       rc=$FGE_LAST_EXIT                   # never reached
 #       fge_assert_eq FG-X-001 0 "$rc" ...  # never reached
 #
@@ -92,7 +92,7 @@
 #   the operator learns the suite died, not which check broke, and one early
 #   failure masks every later assertion. Write it as:
 #
-#       fge_run build cargo test ... || true
+#       fge_cargo_test build -p pkg --test name || true
 #       rc=$FGE_LAST_EXIT
 #       fge_assert_eq FG-X-001 0 "$rc" ...
 #
@@ -431,6 +431,9 @@ declare -A FGE_NEXT_FIELDS=()
 declare -A FGE_ARTIFACT_DIGESTS=()
 declare -A FGE_OBLIGATIONS=()
 declare -A FGE__DIGEST_CACHE=()
+declare -A FGE__TEST_DIR=()
+declare -A FGE__TEST_PIN=()
+declare -a FGE__TEST_RUNNER=()
 declare -A FGE_JSON=()
 declare -a FGE_JSON_ARRAY=()
 
@@ -1732,7 +1735,13 @@ fge_count_libtest_successes() {
 
 # Suites inherit the caller's offload policy. A standalone suite gets a
 # private target owned by this run, with the usual evidence retention rules.
+# A suite grading tests supplies its declared runner here. Core harness
+# operations and suites that only build a binary need no extra runtime.
 fge_cargo_target() {
+  if (( $# )); then
+    [[ $1 == "${FGE_CONTEXT_FIELDS[helper_runtime]:-}" ]] || fge_die 'declare the test helper runtime'
+    FGE__TEST_RUNNER=("$@")
+  fi
   if [[ -z ${CARGO_TARGET_DIR:-} ]]; then
     CARGO_TARGET_DIR=$(fge_tempdir cargo-target) || fge_die 'cannot allocate a private Cargo target'
   fi
@@ -2198,6 +2207,58 @@ fge_capture() {
   [ "$rc" -eq 0 ] || status=fail
   fge__emit step "$FGE_PHASE" "$step" "$status" "$rc" "$FGE_LAST_DURATION_MS" \
     '' '' "$FGE_LAST_STDOUT" "$cmdjson"
+  return "$rc"
+}
+
+# fge_cargo_test STEP [NAME=value ...] -p PACKAGE (--test NAME ... | --lib | --all-targets) [FILTER] [-- ARGS...]
+# Build with the caller's Cargo policy. Only host test output is graded. The
+# original streams and compiler output remain separate retained artifacts.
+fge_cargo_test() {
+  local step=$1 dir rc=0 offsets file key='' pin='' run=none
+  local -a vars=()
+  shift
+  while [[ ${1-} =~ ^[[:alpha:]_][[:alnum:]_]*= ]]; do
+    vars+=(--input "$1")
+    shift
+  done
+  (( ${#FGE__TEST_RUNNER[@]} )) || fge_die 'configure the test runner with fge_cargo_target'
+  dir=$(fge_artifact_path "capture/$step.cargo") || return 2
+  # Only this shell can nominate a previous build. The runner checks its
+  # selector, receipt and executable bytes again before each fresh process.
+  if [[ ${1-} == -p && ${2-} =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    if [[ ${3-} == --test && ${4-} =~ ^[a-zA-Z0-9_-]+$ && ${5-} != --test ]]; then
+      key="$2/test/$4"
+    elif [[ ${3-} == --lib && ${4-} != --test ]]; then
+      key="$2/lib"
+    fi
+  fi
+  if [[ -n $key && -n ${FGE__TEST_PIN[$key]:-} ]]; then
+    vars+=(--reuse "${FGE__TEST_DIR[$key]}" "${FGE__TEST_PIN[$key]}")
+  fi
+  FGE_TEST_LOG="$dir/combined"
+  FGE_TEST_STDOUT_FILE="$dir/test.stdout"
+  FGE_TEST_STDERR_FILE="$dir/test.stderr"
+  FGE_TEST_STATUS=environment FGE_TEST_HOST=unknown
+  FGE_TEST_PASSED=0 FGE_TEST_FAILED=0 FGE_TEST_IGNORED=0
+  fge_capture "$step" "${FGE__TEST_RUNNER[@]}" "$dir" "${vars[@]}" "$@" || rc=$?
+  if ! read -r FGE_TEST_STATUS FGE_TEST_HOST FGE_TEST_PASSED FGE_TEST_FAILED FGE_TEST_IGNORED offsets run pin <"$FGE_LAST_STDOUT_FILE" ||
+    { (( rc == 0 )) && [[ $FGE_TEST_STATUS != ok || $run != local || $FGE_TEST_FAILED != 0 ||
+                          ! $FGE_TEST_PASSED =~ ^[1-9][0-9]*$ || ! $offsets =~ ^(stdout|stderr)@[0-9]+ ]]; }; then
+    FGE_TEST_STATUS=environment FGE_TEST_HOST=unknown offsets=- run=none
+    FGE_TEST_PASSED=0 FGE_TEST_FAILED=0 FGE_TEST_IGNORED=0
+    if (( rc == 0 )); then rc=2; fi
+  fi
+  if [[ $rc == 0 && -n $key && $pin =~ ^[0-9a-f]{64}$ ]]; then
+    FGE__TEST_DIR[$key]=$dir
+    FGE__TEST_PIN[$key]=$pin
+    fge_artifact "$dir/program.json" cargo-test || rc=2
+  fi
+  for file in build.stdout build.stderr test.stdout test.stderr combined; do
+    fge_artifact "$dir/$file" cargo-test || rc=2
+  done
+  fge_note "$step-result" \
+    "status=$FGE_TEST_STATUS build=$FGE_TEST_HOST run=$run passed=$FGE_TEST_PASSED failed=$FGE_TEST_FAILED ignored=$FGE_TEST_IGNORED results=$offsets"
+  FGE_LAST_EXIT=$rc
   return "$rc"
 }
 

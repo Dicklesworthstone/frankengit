@@ -19,7 +19,8 @@ DSR_REPO=$(cd "$DSR_DIR/../../../.." && pwd)
 . "$DSR_REPO/scripts/e2e/lib.sh"
 
 fge_init fg035b-dsr-release-contract
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg035b-dsr-evidence-c6l
 fge_context crate fgit-release
@@ -94,14 +95,12 @@ dsr_discovery=$(<"$FGE_LAST_STDOUT_FILE")
 # cancellation, and root-last manifest behavior.  The captured test artifact
 # makes every named fixture and the cargo result reviewable from the NDJSON
 # receipt without reimplementing the release runner in shell.
-fge_capture dsr-release-attempt-runner \
-  cargo test --locked -p fgit-release --test release_attempt_runner || true
+fge_cargo_test dsr-release-attempt-runner -p fgit-release --test release_attempt_runner || true
 dsr_campaign_exit=$FGE_LAST_EXIT
-dsr_campaign_output=$(<"$FGE_LAST_STDOUT_FILE")
-fge_capture dsr-release-source-key \
-  cargo test --locked -p fgit-release --test source_and_key_boundary || true
+dsr_campaign_output=$(<"$FGE_TEST_LOG")
+fge_cargo_test dsr-release-source-key -p fgit-release --test source_and_key_boundary || true
 dsr_source_key_exit=$FGE_LAST_EXIT
-dsr_source_key_output=$(<"$FGE_LAST_STDOUT_FILE")
+dsr_source_key_output=$(<"$FGE_TEST_LOG")
 
 fge_phase assert
 

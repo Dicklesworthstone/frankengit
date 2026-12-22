@@ -14,7 +14,7 @@
 #    refuse unauthorized clears and stale overrides, and permit authenticated admin changes
 #    while preserving immutable policy history.
 #
-# Pure bash plus coreutils, per FG-000A-PORT-019.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 set -euo pipefail
 
 POLICY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,7 +23,8 @@ POLICY_REPO=$(cd "$POLICY_DIR/../../../.." && pwd)
 . "$POLICY_REPO/scripts/e2e/lib.sh"
 
 fge_init suites-policy-protected_refs_breakglass
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg043c-policy-evidence-vfrn
 fge_context crate fgit-policy
@@ -143,23 +144,23 @@ fge_phase action
 
 vocab_rc=0
 vocab_out=""
-fge_capture vocab-matrix-tests env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-policy --test vocabulary_matrix -- --nocapture || vocab_rc=$?
-vocab_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test vocab-matrix-tests \
+  -p fgit-policy --test vocabulary_matrix -- --nocapture || vocab_rc=$?
+vocab_out=$(<"$FGE_TEST_LOG")
 vocab_passed="$(printf '%s\n' "$vocab_out" | grep -c '^test .* ok$' || true)"
 
 bg_rc=0
 bg_out=""
-fge_capture break-glass-tests env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-policy --test break_glass_evidence -- --nocapture || bg_rc=$?
-bg_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test break-glass-tests \
+  -p fgit-policy --test break_glass_evidence -- --nocapture || bg_rc=$?
+bg_out=$(<"$FGE_TEST_LOG")
 bg_passed="$(printf '%s\n' "$bg_out" | grep -c '^test .* ok$' || true)"
 
 bypass_rc=0
 bypass_out=""
-fge_capture planted-bypass-tests env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-admission --test planted_bypasses -- --nocapture || bypass_rc=$?
-bypass_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test planted-bypass-tests \
+  -p fgit-admission --test planted_bypasses -- --nocapture || bypass_rc=$?
+bypass_out=$(<"$FGE_TEST_LOG")
 bypass_passed="$(printf '%s\n' "$bypass_out" | grep -c '^test .* ok$' || true)"
 
 fge_phase assert

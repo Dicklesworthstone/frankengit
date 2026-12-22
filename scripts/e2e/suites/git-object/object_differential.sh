@@ -78,11 +78,10 @@ run_algorithm() {
   fge_assert_match "FG-015B-E2E-${algorithm}-010" "${expected_denominator}" '^[1-9][0-9]*$' \
     "the ${algorithm} corpus receipt declares a positive denominator"
 
-  fge_capture "${algorithm}-differential" \
-    env \
+  fge_cargo_test "${algorithm}-differential" \
     "FGIT_OBJECT_DIFFERENTIAL_CORPUS=${corpus_directory}" \
     "FGIT_OBJECT_DIFFERENTIAL_ARTIFACT_DIR=${finding_root}" \
-    cargo test --locked -p fgit-git-object --test differential_oracle -- --ignored || \
+    -p fgit-git-object --test differential_oracle -- --ignored || \
     differential_exit=$?
   fge_assert_exit "FG-015B-E2E-${algorithm}-004" 0 "${differential_exit}" \
     "FrankenGit byte-round-trips every declared ${algorithm} oracle object"
@@ -106,7 +105,8 @@ run_algorithm() {
 }
 
 fge_init fg015b-object-differential
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg015b-object-differential-nsf
 fge_context evidence_class E3

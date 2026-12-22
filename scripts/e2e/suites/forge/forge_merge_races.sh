@@ -24,10 +24,10 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
 fge_init fg029b-forge-merge-races
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 seed=$(fge_seed)
-fg029b_target_dir="${CARGO_TARGET_DIR}"
 fge_context bead frankengit-fg029b-forge-evidence-bkk
 fge_context evidence_class E1
 fge_context composed_merge_race crates/fgit-admission/tests/forge_merge_races.rs
@@ -57,33 +57,29 @@ fge_assert_file FG-029B-E2E-004 \
   'the independent planted-double-winner checker campaign is present'
 
 fge_phase action
-fge_capture forge-composed-merge-race \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" \
-  cargo test --locked -p fgit-admission --test forge_merge_races -- --nocapture || true
+fge_cargo_test forge-composed-merge-race \
+  -p fgit-admission --test forge_merge_races -- --nocapture || true
 merge_exit=$FGE_LAST_EXIT
-merge_output=$(<"$FGE_LAST_STDOUT_FILE")
+merge_output=$(<"$FGE_TEST_LOG")
 
-fge_capture forge-lab-cas-schedules \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" \
-  cargo test --locked -p fgit-lab --test dpor_authority -- --nocapture || true
+fge_cargo_test forge-lab-cas-schedules \
+  -p fgit-lab --test dpor_authority -- --nocapture || true
 lab_exit=$FGE_LAST_EXIT
-lab_output=$(<"$FGE_LAST_STDOUT_FILE")
+lab_output=$(<"$FGE_TEST_LOG")
 
-fge_capture forge-mixed-generation-admission \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" \
-  cargo test --locked -p fgit-admission --test pinned_snapshot_toctou -- --nocapture || true
+fge_cargo_test forge-mixed-generation-admission \
+  -p fgit-admission --test pinned_snapshot_toctou -- --nocapture || true
 admission_exit=$FGE_LAST_EXIT
-admission_output=$(<"$FGE_LAST_STDOUT_FILE")
+admission_output=$(<"$FGE_TEST_LOG")
 
-fge_capture forge-planted-double-winner-checker \
-  env CARGO_TARGET_DIR="$fg029b_target_dir" \
+fge_cargo_test forge-planted-double-winner-checker \
   "FG_AUTHORITY_FAULT_SEED=0x$seed" \
-  cargo test --locked -p fgit-authority --test fault_campaign \
+  -p fgit-authority --test fault_campaign \
     seeded_double_success_bug_is_caught_by_the_same_checker -- --nocapture || true
 checker_exit=$FGE_LAST_EXIT
-checker_output=$(<"$FGE_LAST_STDOUT_FILE")
+checker_output=$(<"$FGE_TEST_LOG")
 checker_receipt="$FGE_ARTIFACT_DIR/seeded-double-winner.ndjson"
-rg '^\{"schema":"fgit.authority.fault-campaign.v1"' "$FGE_LAST_STDOUT_FILE" >"$checker_receipt" || true
+rg '^\{"schema":"fgit.authority.fault-campaign.v1"' "$FGE_TEST_LOG" >"$checker_receipt" || true
 
 fge_phase assert
 fge_assert_exit FG-029B-E2E-005 0 "$merge_exit" \

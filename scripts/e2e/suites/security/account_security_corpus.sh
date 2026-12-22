@@ -25,17 +25,16 @@ main() {
 
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
-  fge_capture account-security-corpus-tests \
-    env \
-    cargo test --locked -p fgit-identity --test "$TEST_NAME" -- --nocapture || test_exit=$?
+  fge_cargo_test account-security-corpus-tests \
+    -p fgit-identity --test "$TEST_NAME" -- --nocapture || test_exit=$?
   fge_obligation_close "$RUN_OBLIGATION"
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" account-security-corpus-stdout
-    output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" account-security-corpus-stdout
+    output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" account-security-corpus-stderr
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" account-security-corpus-stderr
   fi
 
   fge_phase assert
@@ -68,6 +67,7 @@ main() {
 }
 
 fge_init fg042c-account-security-corpus
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 main

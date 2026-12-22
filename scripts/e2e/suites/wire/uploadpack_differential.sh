@@ -186,7 +186,8 @@ assemble_corpus() {
 }
 
 fge_init fg018c-uploadpack-differential
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg018c-uploadpack-differential-ehn
 fge_context evidence_class E3
@@ -269,10 +270,9 @@ if [[ "${corpus_exit}" -ne 0 ]]; then
 fi
 
 bridge_exit=0
-fge_capture fgit-wire-bridge env \
-  "${CORPUS_ENV}=${corpus_directory}" \
-  "${OUTPUT_ENV}=${output_directory}" \
-  cargo test --locked -p fgit-wire --test uploadpack_differential -- --ignored --nocapture || bridge_exit=$?
+fge_cargo_test fgit-wire-bridge \
+  "${CORPUS_ENV}=${corpus_directory}" "${OUTPUT_ENV}=${output_directory}" \
+  -p fgit-wire --test uploadpack_differential -- --ignored --nocapture || bridge_exit=$?
 fge_assert_exit FG-018C-E2E-010 0 "${bridge_exit}" \
   'fgit-wire matches every owned generated-repository transcript and classifies its seams'
 if [[ "${bridge_exit}" -ne 0 ]]; then

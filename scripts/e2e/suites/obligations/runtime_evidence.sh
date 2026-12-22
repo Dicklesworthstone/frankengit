@@ -5,7 +5,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$ROOT/scripts/e2e/lib.sh}"
 fge_init runtime-evidence
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg011b-runtime-evidence-ng0l
 fge_context evidence_class runtime_lifecycle_mechanism
@@ -19,11 +20,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
 cd "$ROOT"
 fge_phase action
 fge_obligation_open runtime-tests RunnerSlot
-fge_capture runtime-tests cargo test -p fgit-runtime --all-targets --locked -- --test-threads=1 --color=never || :
+fge_cargo_test runtime-tests -p fgit-runtime --all-targets -- --test-threads=1 --color=never || :
 fge_obligation_close runtime-tests
 rc=$FGE_LAST_EXIT
-stdout=$FGE_LAST_STDOUT_FILE
-stderr=$FGE_LAST_STDERR_FILE
+stdout=$FGE_TEST_STDOUT_FILE
+stderr=$FGE_TEST_STDERR_FILE
 fge_artifact "$stdout" runtime-test-output
 fge_artifact "$stderr" runtime-build-output
 

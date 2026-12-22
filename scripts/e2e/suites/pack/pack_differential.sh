@@ -245,11 +245,10 @@ run_case() {
   fi
 
   mkdir -p -- "${artifact_directory}"
-  fge_capture "differential-${algorithm}-${delta_kind}" \
-    env \
+  fge_cargo_test "differential-${algorithm}-${delta_kind}" \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
-    cargo test --locked -p fgit-pack --test differential_oracle \
+    -p fgit-pack --test differential_oracle \
       pinned_oracle_pack_matches_all_manifest_bytes_oids_and_idx_entries -- --ignored --nocapture || differential_exit=$?
   fge_assert_exit "${prefix}-005" 0 "${differential_exit}" \
     'the Rust reader reproduces every oracle object, OID, and idx association'
@@ -288,11 +287,10 @@ run_thin_case() {
     return 0
   fi
   mkdir -p -- "${artifact_directory}"
-  fge_capture "differential-${algorithm}-thin" \
-    env \
+  fge_cargo_test "differential-${algorithm}-thin" \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
-    cargo test --locked -p fgit-pack --test differential_oracle \
+    -p fgit-pack --test differential_oracle \
       pinned_oracle_thin_pack_requires_its_caller_supplied_base -- --ignored --nocapture || differential_exit=$?
   fge_assert_exit "${prefix}-004" 0 "${differential_exit}" \
     'the reader reconstructs the thin target only through its external base'
@@ -309,11 +307,10 @@ run_large_offset_case() {
   local prefix="FG-016C-E2E-${algorithm}-large-offset"
 
   mkdir -p -- "${artifact_directory}"
-  fge_capture "differential-${algorithm}-large-offset" \
-    env \
+  fge_cargo_test "differential-${algorithm}-large-offset" \
     "FGIT_PACK_DIFFERENTIAL_CORPUS=${corpus}" \
     "FGIT_PACK_DIFFERENTIAL_ARTIFACT_DIR=${artifact_directory}" \
-    cargo test --locked -p fgit-pack --test differential_oracle \
+    -p fgit-pack --test differential_oracle \
       attested_oracle_entry_exercises_idx_v2_large_offset_indirection -- --ignored --nocapture || differential_exit=$?
   fge_assert_exit "${prefix}-001" 0 "${differential_exit}" \
     'an attested upstream entry survives a synthetic idx-v2 large-offset indirection'
@@ -329,7 +326,8 @@ run_large_offset_case() {
 }
 
 fge_init fg016c-pack-differential
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg016c-pack-differential-md7
 fge_context evidence_class E3
@@ -349,14 +347,13 @@ run_large_offset_case sha1 "${work_root}/sha1-ofs" "${work_root}"
 run_large_offset_case sha256 "${work_root}/sha256-ofs" "${work_root}"
 
 fuzz_exit=0
-fge_capture deterministic-pack-fuzz \
-  env \
-  cargo test --locked -p fgit-pack --test fuzz_deterministic -- --nocapture || fuzz_exit=$?
+fge_cargo_test deterministic-pack-fuzz \
+  -p fgit-pack --test fuzz_deterministic -- --nocapture || fuzz_exit=$?
 
 fge_phase assert
 fge_assert_exit FG-016C-E2E-FUZZ-001 0 "${fuzz_exit}" \
   'the signed seeded pack mutation corpus returns only acceptance or typed refusal'
-fuzz_output=$FGE_LAST_STDOUT$'\n'$FGE_LAST_STDERR
+fuzz_output=$(<"$FGE_TEST_LOG")
 fge_assert_contains FG-016C-E2E-FUZZ-002 "${fuzz_output}" \
   '"corpus_denominator":256' 'the fuzz receipt states its exact denominator'
 fge_assert_contains FG-016C-E2E-FUZZ-003 "${fuzz_output}" \

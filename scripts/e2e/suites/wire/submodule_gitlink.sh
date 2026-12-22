@@ -79,7 +79,8 @@ prepare_oracle_repositories() {
 }
 
 fge_init fg085-submodule-gitlink
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg085-submodules-w2q9
 fge_context evidence_class differential
@@ -150,12 +151,11 @@ fge_assert_cmd FG-085-E2E-007 'the raw parent tree bytes are available for the p
   test -n "${tree_body_hex}"
 
 bridge_exit=0
-fge_capture pure-rust-gitlink-bridge \
-  env \
+fge_cargo_test pure-rust-gitlink-bridge \
   "FGIT_SUBMODULE_GITLINK_TREE_BODY_HEX=${tree_body_hex}" \
   "FGIT_SUBMODULE_GITLINK_TREE_OID=${parent_tree}" \
   "FGIT_SUBMODULE_GITLINK_OID=${private_oid}" \
-  cargo test --locked -p fgit-wire --test submodule_gitlink \
+  -p fgit-wire --test submodule_gitlink \
     pinned_git_gitlink_tree_preserves_oid_without_cross_repository_lookup \
     -- --ignored --exact --nocapture || bridge_exit=$?
 fge_assert_exit FG-085-E2E-008 0 "${bridge_exit}" \

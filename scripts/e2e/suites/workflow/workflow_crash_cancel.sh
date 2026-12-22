@@ -18,7 +18,8 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init fg095c-workflow-crash-cancel
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg095c-workflow-evidence-6opd
 fge_context suite workflow-crash-cancel
@@ -35,30 +36,29 @@ main() {
 
   fge_phase action
   fge_step action-coordinator-lifecycle 'running coordinator cancellation and crash recovery lifecycle'
-  fge_capture 'coordinator-cancel-worker' \
-    cargo test --locked -p fgit-runner --test workflow_coordinator -- --nocapture \
+  fge_cargo_test 'coordinator-cancel-worker' \
+    -p fgit-runner --test workflow_coordinator -- --nocapture \
     || coord_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    coord_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    coord_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_step action-hostile-containment 'running hostile runner cancellation and tree reaping suite'
-  fge_capture 'hostile-reap-worker' \
-    cargo test --locked -p fgit-runner --test hostile_corpus -- --nocapture \
+  fge_cargo_test 'hostile-reap-worker' -p fgit-runner --test hostile_corpus -- --nocapture \
     || hostile_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    hostile_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    hostile_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_step action-process-cancellation 'running process execution cancellation and timeout containment'
-  fge_capture 'process-cancel-worker' \
-    cargo test --locked -p fgit-runner --test workflow_execution process:: -- --nocapture \
+  fge_cargo_test 'process-cancel-worker' \
+    -p fgit-runner --test workflow_execution process:: -- --nocapture \
     || proc_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    proc_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    proc_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_phase assert

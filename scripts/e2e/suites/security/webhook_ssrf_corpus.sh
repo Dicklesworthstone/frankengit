@@ -13,7 +13,7 @@
 # 5. Receiver-down drill: unreachable receiver reaches typed terminal failure with dead-letter entry.
 # 6. Emits per-probe NDJSON verdicts artifact.
 #
-# Pure bash plus coreutils, per FG-000A-PORT-019.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -57,16 +57,14 @@ main() {
   fge_phase action
 
   # 1. Run fgit-forge integration test target: webhook_ssrf_corpus
-  fge_capture webhook-ssrf-rust-corpus \
-    env CARGO_TARGET_DIR="$target_dir" \
-    cargo test --locked -p fgit-forge --test webhook_ssrf_corpus -- --nocapture || test_exit=$?
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" webhook-ssrf-corpus-stdout
-    test_output="$(<"$FGE_LAST_STDOUT_FILE")"
+  fge_cargo_test webhook-ssrf-rust-corpus \
+    -p fgit-forge --test webhook_ssrf_corpus -- --nocapture || test_exit=$?
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" webhook-ssrf-corpus-stdout
+    test_output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" webhook-ssrf-corpus-stderr
-    test_output="${test_output}"$'\n'"$(<"$FGE_LAST_STDERR_FILE")"
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" webhook-ssrf-corpus-stderr
   fi
   forge_passed="$(printf '%s\n' "$test_output" | grep -c '^test .* ok$' || true)"
 
@@ -228,14 +226,10 @@ main() {
   local node_test_exit=0
   local node_test_output=''
   local node_passed=0
-  fge_capture webhook-node-delivery-tests \
-    env CARGO_TARGET_DIR="$target_dir" \
-    cargo test --locked -p fgit-node --lib webhook -- --nocapture || node_test_exit=$?
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    node_test_output="$(<"$FGE_LAST_STDOUT_FILE")"
-  fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    node_test_output="${node_test_output}"$'\n'"$(<"$FGE_LAST_STDERR_FILE")"
+  fge_cargo_test webhook-node-delivery-tests \
+    -p fgit-node --lib webhook -- --nocapture || node_test_exit=$?
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    node_test_output="$(<"$FGE_TEST_LOG")"
   fi
   node_passed="$(printf '%s\n' "$node_test_output" | grep -c '^test .* ok$' || true)"
   if [ "$node_test_exit" -eq 0 ] && [ "$node_passed" -ge 15 ]; then
@@ -385,7 +379,8 @@ main() {
 }
 
 fge_init webhook_ssrf_corpus
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg046b-webhook-ssrf-rdro
 fge_context suite webhook-ssrf-corpus

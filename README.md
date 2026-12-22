@@ -1500,6 +1500,46 @@ and private target directory. A standalone wrapper can allocate a private
 target under its own run directory. A target resolving to the shared
 repository `target/` is refused.
 
+### Following a Rust test from the build worker to the suite
+
+The machine compiling a test may have no access to the suite's temporary
+directory. For example, the [TreeFS export suite](scripts/e2e/suites/treefs/export_crash.sh)
+creates a corpus with a pinned Git oracle, then asks a Rust test to read it.
+The suite also needs to observe whether a process aborted before writing its
+fingerprint. Both checks depend on where the test **runs**.
+
+Suites use [`fge_cargo_test`](scripts/e2e/lib.sh) to separate those jobs.
+The [host runner](scripts/e2e/helpers/cargo_test.py) asks Cargo to build
+without running tests. It matches the requested package, target kind, name
+and source file against workspace metadata and Cargo's artifact records.
+For a worker path it checks the native target layout under the caller's
+private target directory. When RCH supplies a delivery receipt, the returned
+path must belong to that delivery. The runner checks all requested programs
+before launching any of them, then starts each in its package directory
+with the suite's inputs.
+
+For a step named `recovery-races`, look under
+`capture/recovery-races.cargo/` in the run directory.
+
+| File | What to check |
+| --- | --- |
+| `build.stdout`, `build.stderr` | Cargo records, compiler diagnostics and worker messages |
+| `test.stdout`, `test.stderr` | Original test streams. A result location such as `stderr@120` is a zero-based byte offset in that file. |
+| `combined` | Both test streams, grouped by program, for checking required names and forbidden text. Stream order here does not establish event timing. |
+| `program.json` | For a single program, the executable path and digest used to check restarts within the suite |
+
+A missing or stale executable gives an `environment` result. For a fresh
+attempt, use a new private target directory. A test that exits successfully
+without reporting any executed tests gives `no_test_output`. A filter that
+matches nothing can produce this result. Check the step's filter against
+the test names before retrying.
+
+The TreeFS restart drill reuses the same checked executable bytes in fresh
+processes. Each interrupted run must die by `SIGABRT` and leave no
+fingerprint. Each completed restart must reproduce the baseline fingerprint.
+This checks deterministic export planning across processes. Recovery of a
+durable journal is a separate question.
+
 ### Reading a suite result after a retry
 
 For a run that includes both the clone and its checks, give the

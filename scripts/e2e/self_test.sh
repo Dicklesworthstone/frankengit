@@ -177,6 +177,42 @@ fge_phase action
 fge_step controls 'permitted counterparts run first'
 fge_phase assert
 
+# A successful exit alone cannot tell an empty Cargo capture from a test.
+# Join continuations so env-prefixed and multi-line commands are covered too.
+direct_cargo_tests() {
+  local file=$1 line pending='' first=0 number=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    number=$((number + 1))
+    if [[ -z $pending ]]; then first=$number; fi
+    pending+=$line
+    if [[ $pending == *\\ ]]; then
+      pending=${pending%\\}
+      continue
+    fi
+    if [[ ! $pending =~ ^[[:space:]]*(#|fge_context[[:space:]]) &&
+          $pending =~ (^|[[:space:]\;\|\&\(])cargo[[:space:]]+test([[:space:]\;\|\&\)]|$) ]]; then
+      printf '%s:%s: use fge_cargo_test\n' "$file" "$first"
+    fi
+    pending=''
+  done <"$file"
+}
+printf '%s\n' '# fixture' 'fge_capture lane \' '  env SEED=7 cargo test --lib' \
+  'output=$FGE_LAST_STDOUT' >"$CASES/direct-cargo"
+printf '%s\n' 'fge_cargo_test lane -p pkg --lib' 'output=$(<"$FGE_TEST_LOG")' >"$CASES/host-cargo"
+fge_assert_eq FG-000A-ST-CARGO-PLANTED "$CASES/direct-cargo:2: use fge_cargo_test" \
+  "$(direct_cargo_tests "$CASES/direct-cargo")" 'identify the original command and line in an unsafe capture'
+fge_assert_eq FG-000A-ST-CARGO-TWIN '' "$(direct_cargo_tests "$CASES/host-cargo")" \
+  'the suite can grade the host test log'
+required_count=0
+direct_calls=''
+while IFS=$'\t' read -r _ _ _ suite _ classification _; do
+  [[ $classification == required ]] || continue
+  required_count=$((required_count + 1))
+  direct_calls+="$(direct_cargo_tests "$FGE_REPO_ROOT/$suite")"
+done <"$HERE/manifests/single-node.tsv"
+fge_assert_cmd FG-000A-ST-CARGO-MANIFEST 'the scan included required suites' test "$required_count" -gt 0
+fge_assert_eq FG-000A-ST-CARGO-HOST '' "$direct_calls" 'required suites grade Cargo tests on the host'
+
 expect_case FG-000A-ST-CTL   control-basic       0 ok pos_control.sh
 expect_case FG-000A-ST-CLNOK control-cleanup-ok  0 ok pos_cleanup_ok.sh
 expect_case FG-000A-ST-OBLOK control-obligation  0 ok pos_obligation_closed.sh

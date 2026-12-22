@@ -38,8 +38,9 @@ run_algorithm() {
   # Captured, not left to `set -e`: a failing differential must reach the
   # assertion below instead of ending the script before it is recorded.
   local test_exit=0
-  FGIT_NOTES_DIFFERENTIAL_CORPUS="${corpus_directory}" \
-    cargo test -p fgit-git-object --test notes_differential -- --ignored || test_exit=$?
+  fge_cargo_test "notes-$algorithm" \
+    FGIT_NOTES_DIFFERENTIAL_CORPUS="${corpus_directory}" \
+    -p fgit-git-object --test notes_differential -- --ignored || test_exit=$?
   fge_assert_exit "FG084A-E2E-${algorithm}-003" 0 "${test_exit}" \
     "differential test matches the pinned ${algorithm} oracle"
 }
@@ -50,7 +51,8 @@ if [[ "${1:-}" == "--list-cases" ]]; then
 fi
 
 fge_init
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 
 ORACLE_RUN_DIR="${FGIT_NOTES_ORACLE_RUN_DIR:-}"

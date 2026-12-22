@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Harness controls only. The simulated Cargo worker never builds product code."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+E2E = Path(__file__).resolve().parents[1]
+ROOT = E2E.parents[1]
+
+
+# A real child process emits libtest-format records on the chosen descriptors.
+# It also checks that only the host sees the local corpus and runs in the crate.
+CHILD = r'''
+import os
+from pathlib import Path
+import sys
+assert Path.cwd().name == "fgit-identity"
+assert Path(os.environ["CORPUS"]).read_text() == "caller input"
+assert sys.argv[1:] == ["chosen", "--nocapture"]
+mode = os.environ["MODE"]
+stream = sys.stderr if mode == "stderr" else sys.stdout
+if mode in ("stderr", "split"):
+    print("x" * 20480, file=sys.stderr)
+if mode == "empty":
+    sys.exit(0)
+if mode in ("zero", "ignored"):
+    n = int(mode == "ignored")
+    print(f"running {n} tests\ntest result: ok. 0 passed; 0 failed; {n} ignored; 0 measured; 1 filtered out; finished in 0.00s")
+    sys.exit(0)
+if mode == "abort":
+    os.abort()
+if mode == "exit134":
+    sys.exit(134)
+print("running 1 test", file=stream)
+if mode == "split":
+    print("forbidden diagnostic", file=sys.stderr)
+failed = os.environ.get("PLANT") == "yes"
+print("test chosen ... " + ("FAILED" if failed else "ok"), file=stream)
+if mode == "split":
+    stream = sys.stderr
+if failed:
+    print("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s", file=stream)
+else:
+    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s", file=stream)
+if mode == "duplicate":
+    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
+if mode == "bad_exit":
+    sys.exit(11)
+'''
+
+CARGO = r'''
+from pathlib import Path
+import json, os, sys
+args = sys.argv[1:]
+root = Path.cwd()
+target = Path(os.environ["CARGO_TARGET_DIR"])
+package = root / "crates/fgit-identity"
+mode = os.environ["MODE"]
+def description(name, kind):
+    source = "src/lib.rs" if kind == "lib" else "tests/" + name + ".rs"
+    return dict(name=name, kind=[kind], src_path=str(package / source), test=True)
+targets = [description(n, "test") for n in ["account_security", "auth_adversarial_recovery"]]
+targets.append(description("fgit_identity", "lib"))
+manifest = str(package / "Cargo.toml")
+if args[0] == "metadata":
+    print(json.dumps(dict(target_directory=str(target), workspace_members=["identity"], packages=[
+        dict(name="fgit-identity", id="identity", targets=targets, manifest_path=manifest)])))
+    sys.exit(0)
+assert args[0] == "test" and "--no-run" in args and "--locked" in args
+assert "CORPUS" not in os.environ
+assert "chosen" not in args and "--nocapture" not in args
+if mode in ("103", "120"):
+    sys.exit(int(mode))
+host = args[args.index("--target") + 1]
+local = mode == "local"
+if "--all-targets" in args or "--lib" in args:
+    assert "RCH_CARGO_JSON_STDOUT" not in os.environ
+else:
+    assert os.environ["RCH_CARGO_JSON_STDOUT"] == "1"
+stream = sys.stdout if local else sys.stderr
+print("worker diagnostics " + "x"*20480, file=sys.stderr)
+for desc in targets:
+    kind = desc["kind"][0]
+    name = desc["name"]
+    if not ("--all-targets" in args or name in args or (kind == "lib" and "--lib" in args)):
+        continue
+    relative = Path(host) / "debug/deps" / (name + "-ab1234")
+    executable = target / relative
+    if mode.startswith("repeat"):
+        assert not executable.exists(), "must reuse the validated executable"
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    if mode != "missing" and not (mode == "missing_last" and name == "auth_adversarial_recovery"):
+        executable.write_text(Path(os.environ["TEST_CHILD"]).read_text())
+        executable.chmod(0o700)
+        if mode == "stale":
+            os.utime(executable, (1, 1))
+    reported = str(executable if local else Path("/worker/target") / relative)
+    if mode == "foreign":
+        reported = "/worker/target/other/debug/deps/" + executable.name
+    record = dict(reason="compiler-artifact", target=desc, manifest_path=manifest,
+                  filenames=[reported], profile=dict(test=True), executable=reported)
+    if not local:
+        remote = Path("/worker/source/crates/fgit-identity")
+        record["manifest_path"] = str(remote / "Cargo.toml")
+        desc["src_path"] = str(remote / Path(desc["src_path"]).relative_to(package))
+    print(json.dumps(record), file=stream)
+    if mode == "ambiguous":
+        print(json.dumps(record), file=stream)
+if mode != "unfinished":
+    print(json.dumps(dict(reason="build-finished", success=True)), file=stream)
+if mode == "failed_build":
+    sys.exit(101)
+'''
+
+SUITE = r'''
+set -euo pipefail
+ulimit -c 0
+. scripts/e2e/lib.sh
+fge_init host-test-control
+FGE_REPO_ROOT=$PWD
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
+rc=0
+if [[ $MODE == repeat* ]]; then
+  fge_cargo_test initial "CORPUS=$LOCAL_INPUT" -p fgit-identity "$@" chosen -- --nocapture
+  if [[ $MODE == repeat_changed ]]; then
+    printf 'extra bytes' >> "$CARGO_TARGET_DIR"/*/debug/deps/account_security-ab1234
+  fi
+fi
+fge_cargo_test probe "CORPUS=$LOCAL_INPUT" -p fgit-identity "$@" chosen -- --nocapture || rc=$?
+printf '%s\n' "$rc" "$FGE_LAST_EXIT" "$FGE_TEST_STATUS" "$FGE_TEST_HOST" "$FGE_TEST_PASSED" \
+  "$FGE_TEST_FAILED" "$FGE_TEST_IGNORED" "$FGE_TEST_LOG" > "$CASE_RESULT"
+fge_assert_exit CONTROL 0 "$rc" 'controlled child completed'
+if [[ $CHECK_ABSENCE == yes ]]; then
+  fge_assert_not_contains ABSENT "$(<"$FGE_TEST_LOG")" 'forbidden diagnostic' 'scan both streams'
+fi
+'''
+
+
+class CargoHarness(unittest.TestCase):
+    def run_case(self, mode, *targets, plant=False, expected=0, check_absence=False):
+        directory = tempfile.TemporaryDirectory(prefix="fg-test control ")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name, code in (("cargo", CARGO), ("child", CHILD)):
+            program = root / name
+            program.write_text("#!" + sys.executable + "\n" + code)
+            program.chmod(0o700)
+        (root / "rustc").write_text("#!/bin/sh\necho 'host: x86_64-unknown-linux-gnu'\n")
+        (root / "rustc").chmod(0o700)
+        (root / "corpus").write_text("caller input")
+        (root / "suite.sh").write_text(SUITE)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FGE_", "RCH_", "CARGO_"))}
+        env.update(PATH=f"{root}:{env['PATH']}", MODE=mode, PLANT="yes" if plant else "no",
+                   CARGO_TARGET_DIR=str(root / "target"), CASE_RESULT=str(root / "result"),
+                   TEST_CHILD=str(root / "child"), LOCAL_INPUT=str(root / "corpus"),
+                   CHECK_ABSENCE="yes" if check_absence else "no",
+                   FGE_RUN_DIR=str(root / "artifacts"), FGE_KEEP_TEMP="1")
+        command = ["bash", str(root / "suite.sh"), *(targets or ("--test", "account_security"))]
+        run = subprocess.run(command, env=env, cwd=ROOT, capture_output=True, timeout=30)
+        self.assertTrue((root / "result").exists(), run.stderr[-1500:])
+        rc, last, status, host, passed, failed, ignored, log = (root / "result").read_text().splitlines()
+        self.assertEqual(rc, last)
+        self.assertEqual(int(rc), expected, run.stderr[-1200:])
+        absent_failed = check_absence and mode == "split"
+        self.assertEqual(run.returncode == 0, expected == 0 and not absent_failed, run.stderr[-1200:])
+        if absent_failed:
+            self.assertIn(b"absent: forbidden diagnostic", run.stderr)
+        return status, host, (int(passed), int(failed), int(ignored)), Path(log), run.stderr
+
+    def test_both_streams_and_negative_checks(self):
+        for mode in ("local", "stdout", "stderr", "split"):
+            with self.subTest(mode=mode):
+                status, host, counts, log, events = self.run_case(mode, check_absence=True)
+                self.assertEqual((status, counts), ("ok", (1, 0, 0)))
+                self.assertEqual(host, "local" if mode == "local" else "remote")
+                self.assertIn("test chosen ... ok", log.read_text())
+                self.assertNotIn("worker diagnostics", log.read_text())
+                self.assertEqual("forbidden diagnostic" in log.read_text(), mode == "split")
+                if mode in ("stderr", "split"):
+                    self.assertRegex(events, rb"stderr@20[0-9]{3}")
+                status, _, counts, _, _ = self.run_case(mode, plant=True, expected=1)
+                self.assertEqual((status, counts), ("failed", (0, 1, 0)))
+
+    def test_zero_duplicate_and_nonzero_are_never_success(self):
+        for mode in ("empty", "zero", "ignored", "duplicate", "bad_exit"):
+            with self.subTest(mode=mode):
+                status, _, counts, _, _ = self.run_case(mode, expected=11 if mode == "bad_exit" else 1)
+                self.assertEqual(counts[2], int(mode == "ignored"))
+                self.assertEqual(status, {"duplicate": "invalid_test_output",
+                                          "bad_exit": "failed"}.get(mode, "no_test_output"))
+
+    def test_no_execution_after_unavailable_or_bad_delivery(self):
+        for mode in ("103", "120", "missing", "stale", "foreign", "ambiguous", "unfinished", "failed_build"):
+            with self.subTest(mode=mode):
+                status, _, counts, log, _ = self.run_case(mode, expected={
+                    "103": 103, "120": 120, "failed_build": 101}.get(mode, 2))
+                self.assertEqual(counts, (0, 0, 0))
+                self.assertEqual(log.read_bytes(), b"")
+                self.assertEqual(status, "build_failed" if mode == "failed_build" else "environment")
+
+    def test_multiple_targets_and_library(self):
+        both = ("--test", "account_security", "--test", "auth_adversarial_recovery")
+        for args, count in ((("--lib",), 1), (("--all-targets",), 3),
+                            (("--lib", "--test", "account_security"), 2), (both, 2)):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_case("stdout", *args)[2], (count, 0, 0))
+        status, _, counts, log, _ = self.run_case("missing_last", *both, expected=2)
+        self.assertEqual((status, counts, log.read_bytes()), ("environment", (0, 0, 0), b""))
+
+    def test_restart_uses_the_same_build_and_refuses_changed_bytes(self):
+        self.assertEqual(self.run_case("repeat")[:3], ("ok", "remote", (1, 0, 0)))
+        self.assertEqual(self.run_case("repeat_changed", expected=2)[0], "environment")
+
+    def test_signal_and_normal_exit_are_distinct(self):
+        self.assertEqual(self.run_case("abort", expected=134)[0], "signal_6")
+        self.assertEqual(self.run_case("exit134", expected=134)[0], "no_test_output")
+
+
+if __name__ == "__main__":
+    unittest.main()

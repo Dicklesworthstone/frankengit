@@ -27,7 +27,8 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init fg093c-projection-substrate
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 
 constellation_version() {
@@ -82,17 +83,6 @@ fge_context non_claim 'Verifies local file-backed FrankenSQLite projection subst
 
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
-read_captured_output() {
-  local out=""
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    out+="$(<"${FGE_LAST_STDOUT_FILE}")"$'\n'
-  fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    out+="$(<"${FGE_LAST_STDERR_FILE}")"$'\n'
-  fi
-  printf '%s' "$out"
-}
-
 main() {
   local campaign_exit=0
   local campaign_output="" campaign_stdout_file="" campaign_stderr_file=""
@@ -104,12 +94,12 @@ main() {
 
   fge_phase action
   fge_step action-campaign 'running fgit-projection unit, boundary, inbox, and substrate campaign suites'
-  fge_capture 'projection-substrate-campaign' \
-    cargo test --locked -p fgit-projection --lib --test projection_substrate_campaign -- --nocapture \
+  fge_cargo_test 'projection-substrate-campaign' \
+    -p fgit-projection --lib --test projection_substrate_campaign -- --nocapture \
     || campaign_exit=$?
-  campaign_stdout_file="${FGE_LAST_STDOUT_FILE:-}"
-  campaign_stderr_file="${FGE_LAST_STDERR_FILE:-}"
-  campaign_output="$(read_captured_output)"
+  campaign_stdout_file="${FGE_TEST_STDOUT_FILE:-}"
+  campaign_stderr_file="${FGE_TEST_STDERR_FILE:-}"
+  campaign_output="$(<"$FGE_TEST_LOG")"
 
   rebuild_line="$(printf '%s\n' "$campaign_output" | grep '^REBUILD_METRICS ' | head -n 1 || true)"
   matrix_line="$(printf '%s\n' "$campaign_output" | grep '^MATRIX_METRICS ' | head -n 1 || true)"

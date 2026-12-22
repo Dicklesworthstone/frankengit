@@ -16,7 +16,8 @@ AS_REPO=$(cd "$AS_DIR/../../../.." && pwd)
 . "$AS_REPO/scripts/e2e/lib.sh"
 
 fge_init fg042c-account-security-corpus
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg042c-account-security-evidence-9xq9
 fge_context crate fgit-identity
@@ -38,9 +39,7 @@ fge_phase action
 
 for target in auth_adversarial_sessions auth_adversarial_recovery auth_adversarial_oauth \
   auth_adversarial_passkey auth_adversarial_rate_limit; do
-  fge_run "corpus-$target" \
-    env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-    cargo test --locked -p fgit-identity --test "$target" || true
+  fge_cargo_test "corpus-$target" -p fgit-identity --test "$target" || true
   rc=$FGE_LAST_EXIT
   fge_assert_exit "FG-042C-CORPUS-$target" 0 "$rc" \
     "campaign suite $target passes against the landed controls"

@@ -73,9 +73,9 @@ main() {
   # calls fge_die on failure, which would exit before a single assertion below
   # had run and would discard the evidence of WHICH corpus failed.
   fge_phase action
-  fge_capture produce \
-    env "FGIT_PACK_WRITER_ARTIFACT_DIR=${artifacts}" \
-    cargo test -p fgit-pack --test writer_roundtrip -- --ignored --nocapture \
+  fge_cargo_test produce \
+    "FGIT_PACK_WRITER_ARTIFACT_DIR=${artifacts}" \
+    -p fgit-pack --test writer_roundtrip -- --ignored --nocapture \
     || producer_exit=$?
   producer_exit=${producer_exit:-0}
 
@@ -257,7 +257,8 @@ main() {
 }
 
 fge_init fg017b-pack-writer-roundtrip
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg017b-pack-writer-evidence-evd
 fge_context evidence_class differential

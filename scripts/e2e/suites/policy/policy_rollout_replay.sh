@@ -12,7 +12,7 @@
 #    replays idempotently on identical keys, refuses stale-epoch rollback (`EvidenceStale`),
 #    and refuses unauthorized principal updates (`ProtectedRefTransitionDenied`).
 #
-# Pure bash plus coreutils, per FG-000A-PORT-019.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 set -euo pipefail
 
 POLICY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -21,7 +21,8 @@ POLICY_REPO=$(cd "$POLICY_DIR/../../../.." && pwd)
 . "$POLICY_REPO/scripts/e2e/lib.sh"
 
 fge_init suites-policy-policy_rollout_replay
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg043c-policy-evidence-vfrn
 fge_context crate fgit-policy
@@ -155,16 +156,15 @@ fge_phase action
 
 rollout_rc=0
 rollout_out=""
-fge_capture rollout-tests env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-policy --test rollout_tests -- --nocapture || rollout_rc=$?
-rollout_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test rollout-tests -p fgit-policy --test rollout_tests -- --nocapture || rollout_rc=$?
+rollout_out=$(<"$FGE_TEST_LOG")
 rollout_passed="$(printf '%s\n' "$rollout_out" | grep -c '^test .* ok$' || true)"
 
 replay_rc=0
 replay_out=""
-fge_capture snapshot-replay-tests env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-  cargo test --locked -p fgit-admission --test policy_snapshot_replay -- --nocapture || replay_rc=$?
-replay_out="${FGE_LAST_STDOUT:-}"$'\n'"${FGE_LAST_STDERR:-}"
+fge_cargo_test snapshot-replay-tests \
+  -p fgit-admission --test policy_snapshot_replay -- --nocapture || replay_rc=$?
+replay_out=$(<"$FGE_TEST_LOG")
 replay_passed="$(printf '%s\n' "$replay_out" | grep -c '^test .* ok$' || true)"
 
 fge_phase assert

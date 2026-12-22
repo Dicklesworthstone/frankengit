@@ -13,7 +13,7 @@
 # would still pass while proving nothing about restart), and that the
 # differential still names both backends.
 #
-# Pure bash plus coreutils, per FG-000A-PORT-019. No awk, jq, python or perl.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 set -euo pipefail
 
 SQ_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -22,7 +22,8 @@ SQ_REPO=$(cd "$SQ_DIR/../../../.." && pwd)
 . "$SQ_REPO/scripts/e2e/lib.sh"
 
 fge_init fg005b-sqlite-crash-equivalence
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg005b-sqlite-crash-equiv-gda
 fge_context crate fgit-authority-fsqlite
@@ -85,32 +86,29 @@ fge_phase action
 # reports thin coverage here instead of failing the suite for everyone.
 export FG005B_FS_STRICT=1
 
-fge_run sqlite-crash-equivalence \
-  cargo test --locked -p fgit-authority-fsqlite --test crash_equivalence || true
+fge_cargo_test sqlite-crash-equivalence -p fgit-authority-fsqlite --test crash_equivalence || true
 sq_campaign_exit=$FGE_LAST_EXIT
 
 # The profile's own evidence must keep passing alongside the new campaign: a
 # campaign that breaks the crate it verifies is not verification.
-fge_run sqlite-engine-conformance \
-  cargo test --locked -p fgit-authority-fsqlite --test engine_conformance || true
+fge_cargo_test sqlite-engine-conformance -p fgit-authority-fsqlite --test engine_conformance || true
 sq_conformance_exit=$FGE_LAST_EXIT
 
-fge_run sqlite-lifecycle \
-  cargo test --locked -p fgit-authority-fsqlite --test lifecycle || true
+fge_cargo_test sqlite-lifecycle -p fgit-authority-fsqlite --test lifecycle || true
 sq_lifecycle_exit=$FGE_LAST_EXIT
 
 # The retry law derived from the specification rather than from the code. This
 # is the independent counterpart to the crate's own retry_law.rs, which is
 # implementer evidence and cannot catch a misreading of the clause.
-fge_run sqlite-retry-law-independent \
-  cargo test --locked -p fgit-authority-fsqlite --test retry_law_independent || true
+fge_cargo_test sqlite-retry-law-independent \
+  -p fgit-authority-fsqlite --test retry_law_independent || true
 sq_retry_exit=$FGE_LAST_EXIT
 
 # The concurrency envelope derived from §3.5 rather than from the constant the
 # crate's own tests assert against. An off-by-one in
 # MAX_ADMITTED_AUTOCOMMIT_WRITERS is invisible to a test that reads it.
-fge_run sqlite-envelope-law-independent \
-  cargo test --locked -p fgit-authority-fsqlite --test envelope_law_independent || true
+fge_cargo_test sqlite-envelope-law-independent \
+  -p fgit-authority-fsqlite --test envelope_law_independent || true
 sq_envelope_exit=$FGE_LAST_EXIT
 
 # FG-005c: the checkpoint-under-load cell. NPC 5.2 names checkpoint a required
@@ -118,8 +116,8 @@ sq_envelope_exit=$FGE_LAST_EXIT
 # non-pass, so this cell cannot be closed by a typed non-claim however careful.
 # Whether it was even producible was answered wrongly three times by reading
 # source before PRAGMA journal_mode settled it; see frankengit-g6s8.
-fge_run sqlite-checkpoint-under-load \
-  cargo test --locked -p fgit-authority-fsqlite --test checkpoint_under_load || true
+fge_cargo_test sqlite-checkpoint-under-load \
+  -p fgit-authority-fsqlite --test checkpoint_under_load || true
 sq_checkpoint_exit=$FGE_LAST_EXIT
 
 # The cancellation cells that ARE drivable. The reason this cell carried as
@@ -129,8 +127,8 @@ sq_checkpoint_exit=$FGE_LAST_EXIT
 # thirteen async entry points and refuses a cancelled context before dispatch.
 # Fifth reason on this bead to fall to a measurement after being derived from
 # reading a single layer.
-fge_run sqlite-cancellation-matrix \
-  cargo test --locked -p fgit-authority-fsqlite --test cancellation_matrix || true
+fge_cargo_test sqlite-cancellation-matrix \
+  -p fgit-authority-fsqlite --test cancellation_matrix || true
 sq_cancellation_exit=$FGE_LAST_EXIT
 
 # AF-01..AF-08 against the real backend. This cell was unsupported on the
@@ -140,8 +138,7 @@ sq_cancellation_exit=$FGE_LAST_EXIT
 # Nothing requires the implementor to BE the backend: a wrapper that counts
 # operations, consults the plan and delegates to a real store satisfies the
 # trait, and crash_equivalence.rs already carried the sync/async bridge.
-fge_run sqlite-fault-conformance \
-  cargo test --locked -p fgit-authority-fsqlite --test fault_conformance || true
+fge_cargo_test sqlite-fault-conformance -p fgit-authority-fsqlite --test fault_conformance || true
 sq_fault_exit=$FGE_LAST_EXIT
 
 # The measurement any frankengit-w1ik fix must be designed around: fsqlite returns
@@ -150,16 +147,15 @@ sq_fault_exit=$FGE_LAST_EXIT
 # Ambiguous. Run in the lane rather than left as a one-off, because the whole
 # mapping becomes wrong the day that stops being true -- and the probe asserts
 # the observation, so it fails instead of going quietly stale.
-fge_run sqlite-cancellation-error-probe \
-  cargo test --locked -p fgit-authority-fsqlite --test cancellation_error_probe || true
+fge_cargo_test sqlite-cancellation-error-probe \
+  -p fgit-authority-fsqlite --test cancellation_error_probe || true
 sq_probe_exit=$FGE_LAST_EXIT
 
 # The declared resource ceilings, differentially against the reference. Only
 # the presence case runs green: the two engine cells carry #[ignore] naming
 # frankengit-nv0a, because the store publishes four ceilings through limits()
 # and enforces one.
-fge_run sqlite-resource-ceilings \
-  cargo test --locked -p fgit-authority-fsqlite --test resource_ceilings || true
+fge_cargo_test sqlite-resource-ceilings -p fgit-authority-fsqlite --test resource_ceilings || true
 sq_ceilings_exit=$FGE_LAST_EXIT
 
 # frankengit-6cs9 / audit-debt-quiescence-probe-load-0wvg: worker/thread
@@ -168,8 +164,8 @@ sq_ceilings_exit=$FGE_LAST_EXIT
 # default Cargo path, so parallel crate tests cannot turn it into unrelated
 # false rework. `-- --ignored` selects it deliberately here; the assertion is
 # not relaxed.
-fge_run sqlite-process-quiescence \
-  cargo test --locked -p fgit-authority-fsqlite --test process_quiescence -- --ignored || true
+fge_cargo_test sqlite-process-quiescence \
+  -p fgit-authority-fsqlite --test process_quiescence -- --ignored || true
 sq_quiescence_exit=$FGE_LAST_EXIT
 
 fge_phase assert

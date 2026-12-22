@@ -18,7 +18,8 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 fge_init fg095c-workflow-execution
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg095c-workflow-evidence-6opd
 fge_context suite workflow-execution
@@ -35,39 +36,36 @@ main() {
 
   fge_phase action
   fge_step action-exec 'running core workflow execution and containment suite'
-  fge_capture 'workflow-exec-worker' \
-    cargo test --locked -p fgit-runner --test workflow_execution -- --nocapture \
+  fge_cargo_test 'workflow-exec-worker' -p fgit-runner --test workflow_execution -- --nocapture \
     || exec_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    exec_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    exec_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_step action-hostile 'running hostile runner and exfiltration corpus'
-  fge_capture 'hostile-corpus-worker' \
-    cargo test --locked -p fgit-runner --test hostile_corpus -- --nocapture \
+  fge_cargo_test 'hostile-corpus-worker' -p fgit-runner --test hostile_corpus -- --nocapture \
     || hostile_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    hostile_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    hostile_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_step action-conditions 'running condition predicate evaluation suite'
-  fge_capture 'conditions-worker' \
-    cargo test --locked -p fgit-runner --test workflow_conditions -- --nocapture \
+  fge_cargo_test 'conditions-worker' -p fgit-runner --test workflow_conditions -- --nocapture \
     || conditions_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    conditions_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    conditions_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_step action-reuse 'running trust-domain reuse and settlement suites'
-  fge_capture 'reuse-settlement-worker' \
-    cargo test --locked -p fgit-runner --test reuse --test reuse_campaign --test settlement -- --nocapture \
+  fge_cargo_test 'reuse-settlement-worker' \
+    -p fgit-runner --test reuse --test reuse_campaign --test settlement -- --nocapture \
     || reuse_exit=$?
 
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    reuse_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    reuse_output="$(<"$FGE_TEST_LOG")"
   fi
 
   fge_phase assert

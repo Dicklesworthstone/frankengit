@@ -58,12 +58,12 @@ def read_text(path):
     return path.read_text(encoding="utf-8")
 
 
-def capture(argv, output, env=None):
+def capture(argv, output, env=None, *, cwd=ROOT, stderr=None):
     global ACTIVE_CHILD
     if STOP_SIGNAL is not None:
         raise Cancelled(STOP_SIGNAL)
     with output.open("wb") as stream:
-        child = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stream)
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdout=stream, stderr=stderr)
         ACTIVE_CHILD = child
         try:
             if STOP_SIGNAL is not None:
@@ -103,7 +103,7 @@ def delivered_output_root(artifact, target_root):
     return caller
 
 
-def select_executable(metadata, records, package, target, host, private_target):
+def select_executable(metadata, records, package, target, host, private_target, *, kind="test"):
     target_root = absolute_path(metadata["target_directory"]).resolve()
     require(target_root == private_target.resolve(), "Cargo changed the private target directory")
     members = metadata["workspace_members"]
@@ -112,8 +112,8 @@ def select_executable(metadata, records, package, target, host, private_target):
     selected = packages[0]
     manifest = absolute_path(selected["manifest_path"]).resolve(strict=True)
     require(manifest.is_file() and manifest.is_relative_to(ROOT), "package manifest escapes this checkout")
-    targets = [t for t in selected["targets"] if t["name"] == target and t["kind"] == ["test"]]
-    require(len(targets) == 1, "expected one named integration test")
+    targets = [t for t in selected["targets"] if t["name"] == target and t["kind"] == [kind]]
+    require(len(targets) == 1, "expected one named test target")
     source = absolute_path(targets[0]["src_path"]).resolve(strict=True)
     require(source.is_file() and source.is_relative_to(ROOT), "test source escapes this checkout")
     finished = [r for r in records if r.get("reason") == "build-finished"]
@@ -121,7 +121,8 @@ def select_executable(metadata, records, package, target, host, private_target):
             "Cargo did not report one successful completed build")
     artifacts = [r for r in records if r.get("reason") == "compiler-artifact"
                  and r.get("target", {}).get("name") == target
-                 and r.get("target", {}).get("kind") == ["test"]]
+                 and r.get("target", {}).get("kind") == [kind]
+                 and (kind == "test" or r.get("profile", {}).get("test") is True)]
     require(len(artifacts) == 1, "expected one unambiguous test executable receipt")
     artifact = artifacts[0]
     require(artifact.get("profile", {}).get("test") is True, "artifact is not a test executable")
@@ -151,7 +152,7 @@ def select_executable(metadata, records, package, target, host, private_target):
                and bool(binding["receipt"])
                and isinstance(binding.get("worker_record"), dict)
                and binding["worker_record"].get("target", {}).get("name") == target
-               and binding["worker_record"]["target"].get("kind") == ["test"]
+               and binding["worker_record"]["target"].get("kind") == [kind]
                and isinstance(binding.get("executable_blake3"), str)
                and re.fullmatch(r"[0-9a-f]{64}", binding["executable_blake3"]) is not None)
     require(standard or wrapped, "test executable is outside the private native host output")

@@ -85,7 +85,8 @@ write_oracle_receipt() {
 }
 
 fge_init fg018b-shallow-partial-corpus
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg018b-shallow-partial-9tl
 fge_context evidence_class E3
@@ -97,9 +98,8 @@ fge_phase setup
 
 work_root="$(fge_tempdir shallow-partial-corpus)"
 reference_exit=0
-fge_capture pure-reference-closure \
-  env \
-  cargo test --locked -p fgit-wire --test shallow_partial_corpus -- --nocapture || reference_exit=$?
+fge_cargo_test pure-reference-closure \
+  -p fgit-wire --test shallow_partial_corpus -- --nocapture || reference_exit=$?
 fge_assert_exit FG-018B-E2E-001 0 "${reference_exit}" \
   'the pure reference DAG corpus agrees with the production closure'
 
@@ -244,10 +244,9 @@ fge_artifact "${RUN_DIRECTORY}/transcripts/blob-none-clone/receipt.tsv" blob-non
 fge_artifact "${RUN_DIRECTORY}/transcripts/tree-zero-clone/receipt.tsv" tree-depth-oracle-transcript
 
 bridge_exit=0
-fge_capture oracle-closure-bridge \
-  env \
+fge_cargo_test oracle-closure-bridge \
   "FGIT_SHALLOW_PARTIAL_ORACLE_RECEIPT=${corpus_receipt}" \
-  cargo test --locked -p fgit-wire --test shallow_partial_corpus \
+  -p fgit-wire --test shallow_partial_corpus \
     pinned_oracle_clone_cells_match_the_pure_closure -- --ignored --nocapture || bridge_exit=$?
 fge_assert_exit FG-018B-E2E-015 0 "${bridge_exit}" \
   'the pure Rust closure agrees with the recorded pinned-Git shallow/filter observations'

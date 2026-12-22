@@ -18,8 +18,8 @@ capture_test() {
   local output_name=$2
   shift 2
 
-  fge_capture "$step" env cargo test --locked "$@" || true
-  printf -v "$output_name" '%s' "$FGE_LAST_STDOUT"
+  fge_cargo_test "$step" "$@" || true
+  printf -v "$output_name" '%s' "$(<"$FGE_TEST_LOG")"
   return "$FGE_LAST_EXIT"
 }
 
@@ -65,7 +65,8 @@ main() {
 }
 
 fge_init fg057b-crypto-key-abuse
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg057b-crypto-keyabuse-mh89
 fge_context harness_seed "$(fge_seed)"

@@ -15,11 +15,11 @@
 # Assertion counts are checked as NUMBERS, not merely as a zero exit, because a
 # suite that stopped running probes would still exit zero.
 #
-#   * `fge_capture`, never `fge_run_ok`. `fge_run_ok` calls `fge_die` on a
+#   * `fge_cargo_test` retains the exit code. `fge_run_ok` calls `fge_die` on a
 #     non-zero exit, which would abort before a single assertion ran and discard
 #     the evidence of WHICH probe failed.
 #
-# No jq/python/perl/awk anywhere (FG-000A-PORT-019); coreutils only.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 
 set -euo pipefail
 
@@ -62,46 +62,40 @@ main() {
 
   # ---- wire layer: quarantine, disconnect matrix, quota bounds -------------
   fge_phase action
-  fge_capture wire-probes env \
-    cargo test --locked -p fgit-wire --test receivepack_adversarial \
+  fge_cargo_test wire-probes -p fgit-wire --test receivepack_adversarial \
     || wire_exit=$?
   wire_exit=${wire_exit:-0}
-  wire_out="${FGE_LAST_STDOUT:-}"
+  wire_out=$(<"$FGE_TEST_LOG")
 
   # ---- admission layer: pre-seal refusal boundary ---------------------------
-  fge_capture admission-probes env \
-    cargo test --locked -p fgit-admission --test receive_admission_adversarial \
+  fge_cargo_test admission-probes -p fgit-admission --test receive_admission_adversarial \
     || admission_exit=$?
   admission_exit=${admission_exit:-0}
-  admission_out="${FGE_LAST_STDOUT:-}"
+  admission_out=$(<"$FGE_TEST_LOG")
 
   # ---- authority layer: disconnect matrix and the racing-push corpus -------
-  fge_capture race-probes env \
-    cargo test --locked -p fgit-admission --test receive_disconnect_and_race \
+  fge_cargo_test race-probes -p fgit-admission --test receive_disconnect_and_race \
     || race_exit=$?
   race_exit=${race_exit:-0}
-  race_out="${FGE_LAST_STDOUT:-}"
+  race_out=$(<"$FGE_TEST_LOG")
 
   # ---- composition: do the session's configured pack bounds reach the reader?
-  fge_capture propagation-probes env \
-    cargo test --locked -p fgit-wire --test receivepack_limits_propagation \
+  fge_cargo_test propagation-probes -p fgit-wire --test receivepack_limits_propagation \
     || propagation_exit=$?
   propagation_exit=${propagation_exit:-0}
-  propagation_out="${FGE_LAST_STDOUT:-}"
+  propagation_out=$(<"$FGE_TEST_LOG")
 
   # ---- production node: stored hidden-ref & hidden-object closure enforcement
-  fge_capture node-hidden-ref-probes env \
-    cargo test --locked -p fgit-node --test hidden_ref_policy_end_to_end \
+  fge_cargo_test node-hidden-ref-probes -p fgit-node --test hidden_ref_policy_end_to_end \
     || hidden_exit=$?
   hidden_exit=${hidden_exit:-0}
-  hidden_out="${FGE_LAST_STDOUT:-}"
+  hidden_out=$(<"$FGE_TEST_LOG")
 
   # ---- production node: seeded non-delete object-bearing pack races & retry
-  fge_capture node-non-delete-race-probes env \
-    cargo test --locked -p fgit-node --test receivepack_adversarial_races \
+  fge_cargo_test node-non-delete-race-probes -p fgit-node --test receivepack_adversarial_races \
     || node_race_exit=$?
   node_race_exit=${node_race_exit:-0}
-  node_race_out="${FGE_LAST_STDOUT:-}"
+  node_race_out=$(<"$FGE_TEST_LOG")
 
   fge_phase assert
   fge_assert_exit 'FG-019C-E2E-001' 0 "${wire_exit}" \
@@ -225,7 +219,8 @@ main() {
 }
 
 fge_init fg019c-receivepack-adversarial
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class adversarial

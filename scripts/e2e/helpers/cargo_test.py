@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Build suite targets through Cargo, then run only this build's host tests.
+
+The machine doing the compilation may have neither the loopback services nor
+the corpus under test. Keep compiler diagnostics separate from test output.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import run_host_integration_test as host
+
+SUMMARY = re.compile(
+    rb"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
+    rb" \d+ measured; \d+ filtered out; finished in [0-9.]+s\r?$", re.M
+)
+
+
+def selection(args, metadata):
+    packages = [p for p in metadata["packages"]
+                if p["name"] == args.package and p["id"] in metadata["workspace_members"]]
+    host.require(len(packages) == 1, "expected one workspace package")
+    package = packages[0]
+    wanted = []
+    for target in package["targets"]:
+        kind, name = target["kind"][0], target["name"]
+        if args.all_targets:
+            if kind == "custom-build":
+                continue
+            host.require(kind in ("lib", "test", "bin"), "unsupported --all-targets member")
+        elif not ((kind == "lib" and args.lib) or (kind == "test" and name in args.test)):
+            continue
+        wanted.append((kind, name))
+    if not args.all_targets:
+        host.require(len(wanted) == len(args.test) + int(args.lib), "missing or duplicate test target")
+    host.require(wanted, "no selected test targets")
+    return Path(package["manifest_path"]).parent, wanted
+
+
+def read_receipt(paths):
+    records = []
+    for path in paths:
+        for line in host.read_text(path).splitlines():
+            # Non-JSON lines on stderr include RCH progress and compiler diagnostics.
+            if not line.lstrip().startswith("{"):
+                continue
+            row = json.loads(line)
+            if row.get("reason") in ("compiler-artifact", "build-finished"):
+                records.append(row)
+    return records
+
+
+def project_worker_path(row, directory, native, target):
+    """Map a raw worker record by the host/debug/deps suffix, never by glob.
+
+    Already projected RCH records have a stronger delivery binding. They go
+    directly through the shared validator, without changing a single field.
+    """
+    if "rch" in row:
+        return True
+    path = host.absolute_path(row["executable"])
+    if path.is_relative_to(target):
+        return False
+    host.require(str(path) in row["filenames"], "worker executable absent from artifact")
+    host.require(path.parts[-4:-1] == (native, "debug", "deps"), "foreign worker target")
+    manifest = host.absolute_path(row["manifest_path"])
+    source = host.absolute_path(row["target"]["src_path"])
+    relative = directory.relative_to(host.ROOT) / "Cargo.toml"
+    host.require(manifest.parts[-len(relative.parts):] == relative.parts, "foreign worker package")
+    host.require(".." not in source.parts and ".." not in manifest.parts, "invalid worker path")
+    row["target"]["src_path"] = str(directory / source.relative_to(manifest.parent))
+    row["manifest_path"] = str(directory / "Cargo.toml")
+    row["executable"] = str(target.joinpath(*path.parts[-4:]))
+    row["filenames"] = [row["executable"]]
+    return True
+
+
+def build(args, dest, scratch):
+    target = host.absolute_path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
+    host.require(target != (host.ROOT / "target").resolve(), "expected a private target")
+    host.require(os.environ.get("RCH_CARGO_WRAPPER_BYPASS", "").lower() in ("", "0", "false", "no", "off"),
+                 "forced local Cargo bypass is not permitted")
+    host.capture(["rustc", "-vV"], scratch / "rustc")
+    native, = re.findall(r"^host: ([a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)+)$",
+                         host.read_text(scratch / "rustc"), re.M)
+    host.capture(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                 scratch / "metadata")
+    metadata = json.loads(host.read_text(scratch / "metadata"))
+    host.require(host.absolute_path(metadata["target_directory"]).resolve() == target,
+                 "Cargo changed the private target directory")
+    directory, wanted = selection(args, metadata)
+    command = ["cargo", "test", "--locked", "--no-run", "--target", native,
+               "--message-format=json,json-render-diagnostics", "-p", args.package]
+    env = os.environ.copy()
+    if args.all_targets:
+        command.append("--all-targets")
+    if args.lib:
+        command.append("--lib")
+    for name in args.test:
+        command.extend(["--test", name])
+    # RCH projects caller JSON only for explicit integration targets.
+    if args.lib or args.all_targets:
+        env.pop("RCH_CARGO_JSON_STDOUT", None)
+    else:
+        env["RCH_CARGO_JSON_STDOUT"] = "1"
+    with (dest / "build.stderr").open("wb") as err:
+        start = time.time_ns()
+        host.capture(command, dest / "build.stdout", env, stderr=err)
+    records = read_receipt([dest / "build.stdout", dest / "build.stderr"])
+    remote = False
+    for row in records:
+        desc = row.get("target", {})
+        if (row.get("reason") == "compiler-artifact" and row.get("profile", {}).get("test") is True
+                and (desc.get("kind", [""])[0], desc.get("name")) in wanted):
+            remote |= project_worker_path(row, directory, native, target)
+
+    # Validate *every* requested executable before starting the first test.
+    programs = []
+    for kind, name in wanted:
+        path = host.select_executable(metadata, records, args.package, name, native, target, kind=kind)
+        host.require(re.fullmatch(re.escape(name.replace("-", "_")) + r"-[a-f0-9]+", path.name),
+                     "unexpected test executable name")
+        host.require(path.stat().st_mtime_ns >= start, "stale test executable, use a fresh private target")
+        programs.append(path)
+    return directory, programs, "remote" if remote else "local"
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def prepare(args, dest, scratch):
+    """Bind restarts to the bytes of the first fresh build in this suite."""
+    request = [args.package, args.test, args.lib, args.all_targets, os.environ["CARGO_TARGET_DIR"]]
+    if args.reuse:
+        previous, pin = args.reuse
+        receipt = Path(previous) / "program.json"
+        host.require(receipt.parent.parent == dest.parent and receipt.stat().st_size < 65536,
+                     "invalid restart receipt")
+        data = receipt.read_bytes()
+        host.require(hashlib.sha256(data).hexdigest() == pin, "changed restart receipt")
+        original, directory, machine, executable, expected = json.loads(data)
+        host.require(original == request, "restart requested a different target")
+        program = host.absolute_path(executable)
+        host.require(program.resolve(strict=True) == program and program.is_file()
+                     and os.access(program, os.X_OK) and digest(program) == expected,
+                     "test program changed since the first run")
+        return Path(directory), [program], machine, "-"
+
+    directory, programs, machine = build(args, dest, scratch)
+    pin = "-"
+    if len(programs) == 1:
+        program, = programs
+        data = json.dumps([request, str(directory), machine, str(program), digest(program)]).encode()
+        (dest / "program.json").write_bytes(data)
+        pin = hashlib.sha256(data).hexdigest()
+    return directory, programs, machine, pin
+
+
+def execute(programs, directory, test_args, dest, scratch, counts, locations, inputs=()):
+    env = os.environ.copy()
+    for entry in inputs:
+        name, value = entry.split("=", 1)
+        env[name] = value
+    with (dest / "combined").open("wb") as log, (dest / "test.stdout").open("wb") as out, \
+            (dest / "test.stderr").open("wb") as err:
+        for program in programs:
+            rc = 0
+            cancelled = None
+            with (scratch / "stderr").open("wb") as errors:
+                # A cancellation before spawn must not replay the prior target's stdout.
+                (scratch / "stdout").write_bytes(b"")
+                try:
+                    host.capture([str(program), *test_args], scratch / "stdout", env,
+                                 cwd=directory, stderr=errors)
+                except subprocess.CalledProcessError as failure:
+                    rc = failure.returncode
+                except host.Cancelled as stop:
+                    cancelled = stop
+            results = []
+            for stream, file in (("stdout", out), ("stderr", err)):
+                path = scratch / stream
+                host.require(path.stat().st_size <= host.MAX_JSON_BYTES, "test stream exceeds 64 MiB")
+                data = path.read_bytes()
+                for match in SUMMARY.finditer(data):
+                    results.append(match.groups())
+                    locations.append(f"{stream}@{file.tell() + match.start()}")
+                file.write(data)
+                log.write(data)
+                if data and not data.endswith(b"\n"):
+                    log.write(b"\n")
+            if cancelled is not None:
+                raise cancelled
+            if rc < 0:
+                return f"signal_{-rc}", rc
+            if not results:
+                return "no_test_output", rc or 1
+            if len(results) != 1:
+                return "invalid_test_output", rc or 1
+            status, *values = results[0]
+            passed, failed, ignored = map(int, values)
+            counts[0] += passed
+            counts[1] += failed
+            counts[2] += ignored
+            if not passed and not failed:
+                return "no_test_output", rc or 1
+            if rc or status != b"ok" or failed:
+                return "failed", rc or 1
+    return "ok", 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("--input", action="append", default=[])
+    parser.add_argument("--reuse", nargs=2)
+    parser.add_argument("-p", "--package", required=True)
+    parser.add_argument("--test", action="append", default=[])
+    parser.add_argument("--lib", action="store_true")
+    parser.add_argument("--all-targets", action="store_true")
+    parser.add_argument("--locked", action="store_true")
+    parser.add_argument("filter", nargs="?")
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:cut])
+    test_args = ([args.filter] if args.filter else []) + argv[cut + 1:]
+    dest = args.dest
+    dest.mkdir(mode=0o700)
+    for name in ("combined", "test.stdout", "test.stderr", "build.stdout", "build.stderr"):
+        (dest / name).touch(mode=0o600)
+    counts, locations = [0, 0, 0], []
+    status, rc, machine, pin, run = "environment", 2, "unknown", "-", "none"
+    try:
+        with tempfile.TemporaryDirectory(prefix="fg-suite-") as tmp:
+            scratch = Path(tmp)
+            directory, programs, machine, pin = prepare(args, dest, scratch)
+            run = "local"
+            status, rc = execute(programs, directory, test_args, dest, scratch, counts, locations, args.input)
+    except host.Cancelled as error:
+        status, rc = "cancelled", 128 + error.args[0]
+    except subprocess.CalledProcessError as error:
+        rc = error.returncode
+        if rc not in (103, 120):
+            status = "build_failed"
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError) as error:
+        print(f"host-test: refused: {error}", file=sys.stderr)
+    print(status, machine, *counts, ",".join(locations) or "-", run, pin)
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, host.request_stop)
+    signal.signal(signal.SIGTERM, host.request_stop)
+    sys.exit(main(sys.argv[1:]))

@@ -21,7 +21,7 @@
 # UNAVAILABLE from success by design; a differential suite that quietly passed
 # on a machine with no oracle would be the worst outcome this file could have.
 #
-# No jq/python/perl/awk anywhere (FG-000A-PORT-019); coreutils only.
+# Suite logic uses Bash. The declared Python helper handles Cargo receipts.
 
 set -euo pipefail
 
@@ -177,10 +177,9 @@ main() {
     return
   fi
 
-  fge_capture fgit-wire-bridge env \
-    "${CORPUS_ENV}=${corpus_directory}" \
-    "${OUTPUT_ENV}=${output_directory}" \
-    cargo test --locked -p fgit-wire --test receivepack_differential -- --ignored --nocapture \
+  fge_cargo_test fgit-wire-bridge \
+    "${CORPUS_ENV}=${corpus_directory}" "${OUTPUT_ENV}=${output_directory}" \
+    -p fgit-wire --test receivepack_differential -- --ignored --nocapture \
     || bridge_exit=$?
   bridge_exit=${bridge_exit:-0}
   fge_assert_exit FG-019C-DIFF-007 0 "${bridge_exit}" \
@@ -222,7 +221,8 @@ main() {
 }
 
 fge_init fg019c-receivepack-differential
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind pinned-oracle
 fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class differential

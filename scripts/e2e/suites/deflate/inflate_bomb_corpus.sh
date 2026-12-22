@@ -179,10 +179,10 @@ main() {
   fge_assert_match 'FG-092-E2E-007' "$object_count" '^[1-9][0-9]*$' \
     'the source-derived corpus has at least one materialized loose object'
 
-  fge_capture 'owned-codec-worker' env \
+  fge_cargo_test 'owned-codec-worker' \
     "FGIT_DEFLATE_LOOSE_MANIFEST=$worker_manifest" \
     "FGIT_DEFLATE_DIFFERENTIAL_ARTIFACT_DIR=$worker_artifacts" \
-    cargo test --locked -p fgit-deflate --test "$TEST_NAME" -- --ignored || worker_exit=$?
+    -p fgit-deflate --test "$TEST_NAME" -- --ignored || worker_exit=$?
   fge_assert_exit 'FG-092-E2E-008' 0 "$worker_exit" \
     'the owned inflater matches each pinned-oracle loose member and the planted bomb hits OutputBytes'
   fge_assert_file 'FG-092-E2E-009' "$worker_artifacts/receipt.ndjson" \
@@ -211,7 +211,8 @@ main() {
 }
 
 fge_init fg092-inflate-bomb-corpus
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg092-inflate-codec-ff3u
 fge_context evidence_class E3

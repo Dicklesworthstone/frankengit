@@ -31,28 +31,24 @@ main() {
 
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
-  fge_capture auth-account-security-tests \
-    env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-    cargo test --locked -p fgit-identity --test "$ACCOUNT_SEC_TARGET" -- --nocapture || acct_exit=$?
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" auth-account-security-stdout
-    acct_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  fge_cargo_test auth-account-security-tests \
+    -p fgit-identity --test "$ACCOUNT_SEC_TARGET" -- --nocapture || acct_exit=$?
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" auth-account-security-stdout
+    acct_output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" auth-account-security-stderr
-    acct_output="${acct_output}"$'\n'"$(<"${FGE_LAST_STDERR_FILE}")"
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" auth-account-security-stderr
   fi
 
-  fge_capture auth-adversarial-recovery-tests \
-    env CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-    cargo test --locked -p fgit-identity --test "$RECOVERY_TARGET" -- --nocapture || rec_exit=$?
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" auth-adversarial-recovery-stdout
-    rec_output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  fge_cargo_test auth-adversarial-recovery-tests \
+    -p fgit-identity --test "$RECOVERY_TARGET" -- --nocapture || rec_exit=$?
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" auth-adversarial-recovery-stdout
+    rec_output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" auth-adversarial-recovery-stderr
-    rec_output="${rec_output}"$'\n'"$(<"${FGE_LAST_STDERR_FILE}")"
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" auth-adversarial-recovery-stderr
   fi
   fge_obligation_close "$RUN_OBLIGATION"
 
@@ -98,6 +94,7 @@ main() {
 }
 
 fge_init fg042c-auth-recovery-races
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 main

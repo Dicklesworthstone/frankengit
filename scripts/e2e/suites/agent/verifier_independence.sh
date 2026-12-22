@@ -11,7 +11,6 @@ readonly TEST_NAME='ecc_independence'
 readonly RUN_OBLIGATION='fg072-verifier-independence-test-runner'
 
 main() {
-  local target_dir="${CARGO_TARGET_DIR}"
   local test_exit=0
   local output=''
 
@@ -23,16 +22,15 @@ main() {
 
   fge_phase action
   fge_obligation_open "$RUN_OBLIGATION" RunnerSlot
-  fge_capture verifier-independence-tests \
-    env CARGO_TARGET_DIR="$target_dir" \
-    cargo test --locked -p fgit-agent --test "$TEST_NAME" -- --nocapture || test_exit=$?
+  fge_cargo_test verifier-independence-tests \
+    -p fgit-agent --test "$TEST_NAME" -- --nocapture || test_exit=$?
   fge_obligation_close "$RUN_OBLIGATION"
-  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDOUT_FILE" verifier-independence-stdout
-    output="$(<"${FGE_LAST_STDOUT_FILE}")"
+  if [[ -n "${FGE_TEST_STDOUT_FILE:-}" && -f "${FGE_TEST_STDOUT_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDOUT_FILE" verifier-independence-stdout
+    output="$(<"$FGE_TEST_LOG")"
   fi
-  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
-    fge_artifact "$FGE_LAST_STDERR_FILE" verifier-independence-stderr
+  if [[ -n "${FGE_TEST_STDERR_FILE:-}" && -f "${FGE_TEST_STDERR_FILE}" ]]; then
+    fge_artifact "$FGE_TEST_STDERR_FILE" verifier-independence-stderr
   fi
 
   fge_phase assert
@@ -56,6 +54,7 @@ main() {
 }
 
 fge_init fg072-verifier-independence
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 main
