@@ -15,6 +15,11 @@ use std::sync::Arc;
 use fgit_cli::CliOutcome;
 use fgit_crypto::sha256_digest;
 use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyScope};
+use fgit_node::outcome_checkpoint::{
+    AutoOutcomeCheckpointConfig, AutoOutcomeCheckpointService, DEFAULT_AUTO_CHECKPOINT_POLL_MS,
+    DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD, DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD,
+    MAX_REPLAY_BATCHES_LIMIT, OutcomeCheckpointLimits,
+};
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, NodeConfig, OneNode,
     RepositoryResolutionInput, SshServerLimits, SshServerReceipt, UnownedRepositoryAuthorizer,
@@ -38,6 +43,8 @@ const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-
   [--max-sessions <1..1000000>]
   [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
+  [--disable-auto-checkpoint]
+  [--auto-checkpoint-threshold <1..65535>] [--auto-checkpoint-priority <1..65535>] [--auto-checkpoint-poll-ms <1..60000>] [--auto-checkpoint-max-decisions <1..65536>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
   [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
 
@@ -72,7 +79,9 @@ impl SshAuthorizerConfig {
         let (authorizer, require_unowned): (Arc<dyn SshCommandAuthorizer>, bool) = match self {
             Self::Static(auth) => (auth, true),
             Self::Guarded(auth) => (
-                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(node, auth)),
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
+                    node, auth,
+                )),
                 false,
             ),
             Self::Canonical {
@@ -123,6 +132,7 @@ struct Prepared {
     #[cfg(test)]
     unowned_repositories: bool,
     stop_file: Option<PathBuf>,
+    auto_checkpoint: AutoOutcomeCheckpointConfig,
 }
 
 /// Fail-closed startup guard for SSH deploy-key serving (`frankengit-hzfk`).
@@ -249,6 +259,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     let mut continuous = false;
     let mut canonical_deploy_keys = false;
     let mut unowned_repositories = false;
+    let mut disable_auto_checkpoint = false;
 
     let mut index = 1;
     while index < arguments.len() {
@@ -261,6 +272,12 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             index += 1;
         } else if argument == "--allow-receive" {
             allow_receive = true;
+            index += 1;
+        } else if argument == "--disable-auto-checkpoint" {
+            if disable_auto_checkpoint {
+                return Err("duplicate --disable-auto-checkpoint".into());
+            }
+            disable_auto_checkpoint = true;
             index += 1;
         } else if argument == "--canonical-deploy-keys" {
             if canonical_deploy_keys {
@@ -297,6 +314,10 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                     | "--max-sessions"
                     | "--max-in-flight"
                     | "--stop-file"
+                    | "--auto-checkpoint-threshold"
+                    | "--auto-checkpoint-priority"
+                    | "--auto-checkpoint-poll-ms"
+                    | "--auto-checkpoint-max-decisions"
             ) && !crate::guarded_git_server::SESSION_AND_ENVELOPE_FLAGS.contains(&argument)
             {
                 return Err(USAGE.into());
@@ -451,6 +472,67 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     let configuration =
         crate::guarded_git_server::apply_session_and_envelope_flags(configuration, &flags)?;
 
+    let has_auto_checkpoint_tuning = flags.contains_key("--auto-checkpoint-threshold")
+        || flags.contains_key("--auto-checkpoint-priority")
+        || flags.contains_key("--auto-checkpoint-poll-ms")
+        || flags.contains_key("--auto-checkpoint-max-decisions");
+    if disable_auto_checkpoint && has_auto_checkpoint_tuning {
+        return Err(
+            "--disable-auto-checkpoint cannot be combined with --auto-checkpoint-* options".into(),
+        );
+    }
+    if has_auto_checkpoint_tuning && stop_file.is_none() {
+        return Err("--auto-checkpoint-* options require --continuous --stop-file".into());
+    }
+    let bounded_auto = |flag: &str, default: u64, maximum: u64| -> Result<u64, String> {
+        let Some(value) = flags.get(flag) else {
+            return Ok(default);
+        };
+        let parsed = integer(value, flag, false)?;
+        if parsed > maximum {
+            return Err(format!("{flag} must be in 1..={maximum}"));
+        }
+        Ok(parsed)
+    };
+    let auto_soft = bounded_auto(
+        "--auto-checkpoint-threshold",
+        DEFAULT_AUTO_CHECKPOINT_SOFT_THRESHOLD,
+        MAX_REPLAY_BATCHES_LIMIT - 1,
+    )?;
+    let default_priority = DEFAULT_AUTO_CHECKPOINT_PRIORITY_THRESHOLD.max(auto_soft);
+    let auto_priority = bounded_auto(
+        "--auto-checkpoint-priority",
+        default_priority,
+        MAX_REPLAY_BATCHES_LIMIT - 1,
+    )?;
+    let auto_poll_ms = bounded_auto(
+        "--auto-checkpoint-poll-ms",
+        DEFAULT_AUTO_CHECKPOINT_POLL_MS,
+        60_000,
+    )?;
+    let auto_max_decisions = usize::try_from(bounded_auto(
+        "--auto-checkpoint-max-decisions",
+        MAX_REPLAY_BATCHES_LIMIT,
+        MAX_REPLAY_BATCHES_LIMIT,
+    )?)
+    .map_err(|_| "--auto-checkpoint-max-decisions out of range".to_owned())?;
+    let auto_checkpoint = AutoOutcomeCheckpointConfig {
+        enabled: stop_file.is_some() && !disable_auto_checkpoint,
+        soft_threshold_decisions: auto_soft,
+        priority_threshold_decisions: auto_priority,
+        poll_interval_ms: auto_poll_ms,
+        limits: OutcomeCheckpointLimits {
+            max_decisions: auto_max_decisions,
+            ..OutcomeCheckpointLimits::default()
+        },
+        ..AutoOutcomeCheckpointConfig::default()
+    };
+    if auto_checkpoint.enabled {
+        auto_checkpoint
+            .validate()
+            .map_err(|e| format!("invalid auto-checkpoint configuration: {e}"))?;
+    }
+
     #[cfg(not(test))]
     let _ = unowned_repositories;
 
@@ -464,6 +546,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
         #[cfg(test)]
         unowned_repositories,
         stop_file,
+        auto_checkpoint,
     })
 }
 
@@ -483,6 +566,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         .transpose()
         .map_err(|error| format!("cannot arm SSH stop control: {error}"))?;
     let mut node = OneNode::open_existing(prepared.configuration).map_err(|e| e.to_string())?;
+    let mut auto_checkpoint_worker: Option<AutoOutcomeCheckpointService> = None;
 
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
         node.validate_receive_lfs_storage()
@@ -497,6 +581,13 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
             .authorizer
             .bind(&node)
             .map_err(|error| format!("SSH ownership assertion refused: {error}"))?;
+        if stop.is_some() && prepared.auto_checkpoint.enabled {
+            auto_checkpoint_worker = Some(
+                AutoOutcomeCheckpointService::start(&node, prepared.auto_checkpoint).map_err(
+                    |error| format!("cannot start auto outcome checkpoint worker: {error}"),
+                )?,
+            );
+        }
 
         let listener = TcpListener::bind(&prepared.listen).map_err(|e| e.to_string())?;
         let listen_address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -536,9 +627,14 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         Ok((listen_address, receipt))
     })();
 
+    let auto_checkpoint_drain = auto_checkpoint_worker
+        .take()
+        .map(AutoOutcomeCheckpointService::finish)
+        .transpose()
+        .map_err(|e| e.to_string());
     let cleanup = node.shutdown();
-    match (serving, cleanup) {
-        (Ok((listen_address, receipt)), Ok(())) => {
+    match (serving, auto_checkpoint_drain, cleanup) {
+        (Ok((listen_address, receipt)), Ok(_), Ok(())) => {
             let mut out = io::stdout().lock();
             writeln!(
                 out,
@@ -566,12 +662,24 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 }
             })
         }
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(format!(
+        (Err(error), Ok(_), Ok(())) => Err(error),
+        (Ok(_), Err(error), Ok(())) => Err(format!(
+            "SSH service completed but auto outcome checkpoint worker failed: {error}"
+        )),
+        (Err(error), Err(worker), Ok(())) => Err(format!(
+            "SSH service failed ({error}); auto outcome checkpoint worker also failed ({worker})"
+        )),
+        (Ok(_), Ok(_), Err(error)) => Err(format!(
             "SSH service completed but node shutdown failed: {error}"
         )),
-        (Err(error), Err(cleanup)) => Err(format!(
+        (Ok(_), Err(worker), Err(cleanup)) => Err(format!(
+            "SSH service completed, auto outcome checkpoint worker failed ({worker}), and node shutdown also failed ({cleanup})"
+        )),
+        (Err(error), Ok(_), Err(cleanup)) => Err(format!(
             "SSH service failed ({error}); node shutdown also failed ({cleanup})"
+        )),
+        (Err(error), Err(worker), Err(cleanup)) => Err(format!(
+            "SSH service failed ({error}); auto outcome checkpoint worker failed ({worker}); node shutdown also failed ({cleanup})"
         )),
     }
 }
@@ -612,7 +720,11 @@ mod tests {
             vec!["--identity-tenant", "11111111111111111111111111111111"],
             vec!["--identity-object-format", "sha256"],
             vec!["--unowned-repositories", "--unowned-repositories"],
-            vec!["--unowned-repositories", "--identity-storage-root", "identity"],
+            vec![
+                "--unowned-repositories",
+                "--identity-storage-root",
+                "identity",
+            ],
         ] {
             let mut arguments = base.clone();
             arguments.extend(extra.into_iter().map(str::to_owned));
@@ -914,6 +1026,50 @@ mod tests {
         assert_eq!(continuous.stop_file, Some(PathBuf::from("ssh.stop")));
         assert_eq!(continuous.limits.max_in_flight, 2);
         assert!(!continuous.allow_receive);
+        assert!(continuous.auto_checkpoint.enabled);
+        let disabled = parse(&arguments(&[
+            "--continuous",
+            "--stop-file",
+            "ssh.stop",
+            "--disable-auto-checkpoint",
+        ]))
+        .unwrap();
+        assert!(!disabled.auto_checkpoint.enabled);
+        let tuned = parse(&arguments(&[
+            "--continuous",
+            "--stop-file",
+            "ssh.stop",
+            "--auto-checkpoint-threshold",
+            "128",
+            "--auto-checkpoint-priority",
+            "256",
+            "--auto-checkpoint-poll-ms",
+            "250",
+            "--auto-checkpoint-max-decisions",
+            "1024",
+        ]))
+        .unwrap();
+        assert!(tuned.auto_checkpoint.enabled);
+        assert_eq!(tuned.auto_checkpoint.soft_threshold_decisions, 128);
+        assert_eq!(tuned.auto_checkpoint.priority_threshold_decisions, 256);
+        assert_eq!(tuned.auto_checkpoint.poll_interval_ms, 250);
+        assert_eq!(tuned.auto_checkpoint.limits.max_decisions, 1024);
+        assert!(
+            parse(&arguments(&["--auto-checkpoint-threshold", "128"])).is_err(),
+            "auto-checkpoint tuning without --continuous --stop-file must be refused"
+        );
+        assert!(
+            parse(&arguments(&[
+                "--continuous",
+                "--stop-file",
+                "ssh.stop",
+                "--disable-auto-checkpoint",
+                "--auto-checkpoint-threshold",
+                "128",
+            ]))
+            .is_err(),
+            "combining --disable-auto-checkpoint with tuning must be refused"
+        );
         let widened = format!(
             "{:?}",
             parse(&arguments(&[
@@ -1090,7 +1246,10 @@ mod tests {
         let with_id = parse(&with_inline_key(&id_flags)).unwrap();
         assert!(!with_id.unowned_repositories);
         assert!(with_id.configuration.identity_authority().is_some());
-        assert!(matches!(with_id.authorizer, SshAuthorizerConfig::Guarded(_)));
+        assert!(matches!(
+            with_id.authorizer,
+            SshAuthorizerConfig::Guarded(_)
+        ));
     }
 
     #[test]
