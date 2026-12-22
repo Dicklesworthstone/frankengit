@@ -9,9 +9,9 @@ This section replaces the December 18 decision, counts and work order. Older sec
 ### The five questions
 
 1. **What works?** Over HTTP and SSH, stock Git can clone, fetch and push in both hash formats. Pull requests, issues, reviews, protected branches, HTTP webhooks, search, single-repository backup and restore, basic Git LFS and local repair exist and have real tests. A random sample of closed beads mostly holds up: 20 of 29 fully delivered, 9 partly, none empty.
-2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. An agent on the same machine can act as its own independent verifier.
+2. **What does not work?** There is no release, no TLS and no isolation for untrusted CI. Merging a branch that renamed and edited a file reports a conflict that stock Git does not have. The shipped daily backup leaves out release assets, attachments and LFS files. Over HTTP, a merge commit, squash or rebase needs a second account even when no rule asks for a review. A push from a shallow clone, as CI jobs and agents often make, fails with HTTP 400. Two rarer fetches give a wrong result without an error (gap 28). An agent on the same machine can act as its own independent verifier.
 3. **What blocks us?** The release gate contains cells that can never pass, nobody has run all required suites on one commit, and fixes are merged but not deployed. Until today the release also waited for work it does not promise.
-4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, five while the live server was being moved and the required suites were run, and one in the final code scan. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
+4. **Would finishing every open bead close the gap?** No. Thirteen gaps had no bead when this check began, ten more turned up in the second pass, two in the last, five while the live server was being moved and the required suites were run, one in the final code scan and two from generated Git sessions. With those filed, the known single-node gaps have owners. Storage has an owner but no planned steps, and the full 1.0 depends on decisions listed under "Decisions".
 5. **Which goals had no bead?** The checklist has 70 goals: 48 outcomes and 22 definition-of-done items. The beads that were open when this check began cover 38 of them fully and 30 partly. One, trustworthy evidence from other systems, had no owner, and one, package registries, is now outside 1.0. The uncovered parts are gaps 11 to 19, 22 and 27 to 35 in the bridge plan. Two goals work completely today, and 52 work in part.
 
 ### What FrankenGit already does that is worth showing
@@ -85,7 +85,7 @@ Severity follows the skill's rule. Critical blocks the core promise, Major break
 | # | Outcome | Status | Severity | Covered | Evidence |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | Import, retry and export | PARTIAL | Major | Partly | Works for 717 refs†. An interrupted mixed import is open (`p1rs`). |
-| 2 | Clone, fetch and push | PARTIAL | Major | Yes | Works, except a push from a shallow clone (`7e4pl`). Large clones were 22x to 26x stock Git when last measured (`jf3rs`, `zy8q.51`). |
+| 2 | Clone, fetch and push | PARTIAL | Major | Yes | Works, except a push from a shallow clone (`7e4pl`) and two rarer fetches (`kv3ag`, `nmozk`). Large clones were 22x to 26x stock Git when last measured (`jf3rs`, `zy8q.51`). |
 | 3 | Serve a team over SSH and HTTP | PARTIAL | Critical | Partly | Four idle connections stop HTTP; a fix landed in `cc9ea032e` and is not verified (`sd5kt`). No TLS (`x2mv.4.30`). |
 | 4 | Attribute writes and revoke access | PARTIAL | Major | Yes | Command-line and MCP writers name themselves (`zy8q.15`). |
 | 5 | Enforce review and checks | PARTIAL | Major | Yes | Real suites replaced hollow ones; awaiting verification (`esdx`). |
@@ -229,7 +229,7 @@ Every gap has the same six parts. "Closed by existing beads" describes the track
 
 The first lane is the cheapest: seven beads need reading and running, not writing. The last complete run of all package tests was on December 12, with 46 of 49 packages green.
 
-**Capacity.** Between December 7 and 22 the project created 309 beads and closed 194, so open work grew by 115. This assessment added 52 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
+**Capacity.** Between December 7 and 22 the project created 309 beads and closed 194, so open work grew by 115. This assessment added 55 of them. The plan ends only if fewer beads are filed than verified, which is why new capabilities are deferred.
 
 **Order.** (a) What stops a release: 1 to 5, 34. (b) What an outsider can exploit or a user can lose: 6, 9, 11, 17, 20, 29, 30, 31, 35. (c) What a newcomer meets first: 12 to 16, 28, 33. (d) Proof: 18, 19, 25, 27. (e) Defaults that do nothing: 21. (f) Limits of scale: 7, 8. (g) After the first release: 10, 22, 23, 24, 26.
 
@@ -317,7 +317,17 @@ The first lane is the cheapest: seven beads need reading and running, not writin
      | frankensearch | 1,753 | 3 | 27 | 59 MB, 1.09x |
      | frankensqlite | 3,960 | 13 | 61 | 315 MB, 0.94x |
 
-     The size is estimated from 41 to 60 sampled versions each, with zlib. The cap exists so that losing one full copy costs at most 64 objects. Extra repair symbols for the few full copies would give the same protection for much less.
+     The size is estimated from 41 to 60 sampled versions each, with zlib. The cap exists so that losing one full copy costs at most 64 objects. Repair symbols for the few heavily used full copies keep that promise for much less. Priced on the whole packs of four repositories, as a multiple of Git's own pack:
+
+     | Rule for full copies | asupersync | frankensearch | frankensqlite | This project |
+     | --- | ---: | ---: | ---: | ---: |
+     | Cap of 64 dependents (accepted) | 3.50x | 2.49x | 2.15x | 1.49x |
+     | Only the format's own limits, no protection | 1.60x | 1.26x | 1.25x | 1.05x |
+     | A second copy of every full copy with more than 64 dependents | 2.27x | 1.72x | 1.63x | 1.24x |
+     | **Two repair symbols per 16, on those copies only** | **1.68x** | **1.32x** | **1.30x** | **1.07x** |
+     | The same, with 1,024 records in a large-file segment instead of 256 | 1.15x | 1.07x | 1.05x | 1.02x |
+
+     These are prices, not a format. They assume one delta tree per segment and leave out manifests. Symbols inside a segment do not help when the whole file is lost, and the last row raises that loss from 256 objects to 1,024.
   2. **Slow reads come from copying, not from decoding.** The prototype applied 50 deltas one after another, and each step wrote the whole file again. That explains its 3.2 s worst case on asupersync. Combining the deltas first and copying once gave identical bytes:
 
      | Tracker file, 50 deltas | One after another | Combined, then one copy | Bytes copied before |
@@ -326,7 +336,7 @@ The first lane is the cheapest: seven beads need reading and running, not writin
      | frankensqlite, 31 MB | 985 ms | 7 ms | 1,526 MB |
      | frankengit, 16 MB | 235 ms | 10 ms | 784 MB |
 
-     This was a Python test with line-based deltas on real versions, without decompression or hashing. The Rust figure must be measured.
+     This was a Python test with line-based deltas on real versions, without decompression or hashing. The same chains in Rust: 1,827 ms against 31 ms for asupersync, 90 ms against 2.1 ms for this project. Copying asupersync's file once also takes 31 ms, so this step has reached its floor there. Inflating the full copy and hashing the result come next.
 - *Steps:* first repeat the prototype offline with the cap, without it, and with combined deltas, then amend ADR-0004; the encoder, with the next newer version of the same path as first choice of base (as in Git, so that current files stay quick to read; smaller in 125 of 126 sampled pairs) and the dense index the ADR requires; the delta segment format and publication; the read path; reuse on the wire; a resumable re-encoding job; GC and repair for delta bases.
 - *Proof:* the acceptance on `zy8q.51` and exit test `zy8q.13`.
 - *Needs:* nothing. Its four prerequisites are closed. *Size:* XL. *Closed by existing beads:* **partly.** `zy8q.51` has no child beads.
@@ -334,17 +344,17 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 **Gap 8. One writer and a 16,384 ceiling** (outcomes 7, 16, 17; DoD 5)
 - *Now:* each push publishes alone. In the load test of December 10, with 16 agents, throughput stopped growing at 262 to 281 pushes a minute, p99 reached 7.67 s, and the server refused nothing while the queue grew (`docs/PUSH_THROUGHPUT.md`). Issues and pull requests together stop at 16,384.
 - *Target:* waiting pushes share one publication, and forge state has no fixed ceiling.
-- *Approach, revised:* when a publication ends, the next one takes everything that is waiting. There is no timer and nothing to tune. A push waits for at most the publication in progress plus its own. A model of the same load, with 0.19 s for a publication and an assumed 4 ms for each extra push:
+- *Approach, revised:* when a publication ends, the next one takes everything that is waiting. There is no timer and nothing to tune. A push waits for at most the publication in progress plus its own. A model of the same load, with 0.19 s for a publication and 11.5 ms for each extra push:
 
   | Offered per minute | Measured: accepted, p50 / p99 | Model, one push each | Model, take what waits | Pushes per publication |
   | ---: | ---: | ---: | ---: | ---: |
-  | 120 | 120, 0.20 / 0.30 s | 120, 0.26 / 0.67 s | 120, 0.23 / 0.43 s | 1.1 |
-  | 240 | 232 to 239, 0.21 / 2.15 s | 240, 0.36 / 0.99 s | 240, 0.25 / 0.44 s | 1.3 |
-  | 480 | 262 to 281, 1.22 / 7.04 s | 302, 3.19 / 3.45 s | 480, 0.28 / 0.46 s | 1.9 |
-  | 720 | 223 to 233, 1.67 / 7.67 s | 302, 3.19 / 3.45 s | 720, 0.32 / 0.47 s | 2.6 |
-  | 1,440 | Not measured | 302, 3.19 / 3.45 s | 1,440, 0.33 / 0.48 s | 5.2 |
+  | 120 | 120, 0.20 / 0.30 s | 120, 0.26 / 0.67 s | 120, 0.23 / 0.44 s | 1.1 |
+  | 240 | 232 to 239, 0.21 / 2.15 s | 240, 0.36 / 0.99 s | 240, 0.27 / 0.45 s | 1.3 |
+  | 480 | 262 to 281, 1.22 / 7.04 s | 302, 3.19 / 3.45 s | 480, 0.30 / 0.50 s | 1.9 |
+  | 720 | 223 to 233, 1.67 / 7.67 s | 302, 3.19 / 3.45 s | 720, 0.34 / 0.51 s | 2.7 |
+  | 1,440 | Not measured | 302, 3.19 / 3.45 s | 1,440, 0.39 / 0.56 s | 6.2 |
 
-  The measured columns give the worse of two runs. The model reproduces the ceiling, not the shape of the tail, because it leaves out retries after a rejected push. Its use is the comparison. Waiting 50 ms to collect more pushes was slower at every load up to 1,440 a minute, so the adaptive controller (`x3lm`) waits until a measurement shows a need for it.
+  The 11.5 ms comes from a measurement: one push that updates several branches is one publication, and each extra branch cost 11 ms at 4 branches, 4.5 ms at 16 and 3.3 ms at 32. An earlier version assumed 4 ms. One client sent all the changes, so separate logins and packs are not in that figure. The measured columns give the worse of two runs. The model reproduces the ceiling, not the shape of the tail, because it leaves out retries after a rejected push. Its use is the comparison. Waiting 50 ms to collect more pushes was slower at every load up to 1,440 a minute, so the adaptive controller (`x3lm`) waits until a measurement shows a need for it.
 - *Steps:* extend the batch path that one push already uses to several sessions (`x2mv.4.9`); refuse early when the queue passes a stated bound; then `x2mv.4.7` (tree-structured forge state), `uxo2`, `cr3p`. Tune with `x3lm` only if the measured curve calls for it.
 - *Proof:* the December 10 load, rerun: concurrent pushes keep one decision each under crash and retry, and a single quiet writer is not slower. 20,000 issues and pull requests with bounded read cost.
 - *Needs:* nothing. *Size:* XL. *Closed by existing beads:* yes.
@@ -401,11 +411,12 @@ The first lane is the cheapest: seven beads need reading and running, not writin
 - *Proof:* the same merge succeeds without a review rule and is refused with one. A caller cannot turn a rule off.
 - *Needs:* nothing. *Size:* M. *Closed by existing beads:* **no.**
 
-**Gap 28. A push from a shallow clone is refused** (outcome 2)
+**Gap 28. A push from a shallow clone is refused, and two fetches are silently wrong** (outcome 2)
 - *Now:* stock Git sends a `shallow` packet before its ref commands. `parse_command_line` (`crates/fgit-wire/src/receive/mod.rs:1227`) takes it for a malformed command and the client sees a bare HTTP 400. Stock Git's own server accepts the same push. `git fetch --unshallow` or a blobless clone avoids it.
 - *Target:* the push works whenever the repository already has the missing parents, and is refused with Git's own message when it does not.
 - *Steps:* accept and bound the packets; treat them as a hint and check history against the repository itself; never store a history with a hole (`7e4pl`).
 - *Proof:* depth 1 and depth 3, over HTTP and SSH, in both hash formats, compared with stock Git's server. A shallow clone of another repository is refused beside them.
+- *Also here, found by generated sessions:* `git fetch --deepen` on a complete clone hides its history (`kv3ag`), and over protocol 0 and 1 a plain fetch can miss a new tag (`nmozk`). Both exit 0. Both have a known cause in `crates/fgit-node/src/upload_visibility/`. The generator itself becomes a suite (`2zmpv`).
 - *Needs:* nothing. *Size:* S. *Closed by existing beads:* **no.**
 
 **Gap 29. Compacting the outbox loses undelivered webhooks** (outcomes 7, 8, 48)
@@ -611,13 +622,71 @@ flowchart LR
 
 ### How the plan changed
 
-Three rounds revised it in place. Each is one commit.
+Four rounds revised it in place.
 
 | Round | What changed | What it corrected |
 | --- | --- | --- |
 | 1, `f31a13070` | Live proof of five strong features, four causes behind the gaps, one number for each gap, five release lanes, storage measured on ten repositories, a full walk as a new user | The plan listed only faults, and progress could only be counted in beads |
 | 2, `1596b9a4f` | Where each trusted fact comes from, batching without a tuned window, results that expire only when an input changes, backups that prove a restore, ways the plan could fail | The plan relied on a controller that nothing had shown to be necessary |
 | 3 | Combined deltas, a limit in bytes, exact rename search, proof of absence, a stopping rule for samples | The plan and an earlier comment on `zy8q.51` asked for an explanation that `docs/DELTA_STORAGE_PROTOTYPE.md` §4 already gives. The accepted storage profile contains a cap that misses its own target. |
+| 4 | Every idea had to pass a short experiment first. Three contracts, two new defects, five ideas dropped, seven beads deferred | The first three rounds cited known results but gave no scores, no comparison with a plain alternative and no fallback rule. The December 18 rounds gave all of that on paper and measured little of it. |
+
+#### Round 4: ideas that had to pass an experiment
+
+**Why the December 18 method was not repeated.** Its five rounds turned the two "alien" skills into sixteen contracts with scores from 13 to 50. All sixteen now have code. Four of them have no production caller:
+
+| December 18 contract | Score then | Today |
+| --- | ---: | --- |
+| A1 reachability bitmaps for clones | 20.8 | Nothing builds or reads one while serving (`czma3`) |
+| A12 which commits get a bitmap | 16.7 | No caller |
+| A6 combining pushes, with a statistical window | 16.7 | The combiner has no caller. The controller in front of it is on by default and refuses pushes of a single quiet client (`ui81z`). |
+| A14 quotas and sync between cells | 13.3 | No caller, and no second cell |
+
+A score multiplies guesses. None of these guesses was tested before the code was written. So this round added one rule: **an idea enters the plan only after an experiment that could have killed it, against the plainest alternative, and with its future caller named.**
+
+**What passed.**
+
+| | 1. Generated Git sessions | 2. Stored deltas with repair symbols | 3. One publication for all waiting pushes |
+| --- | --- | --- | --- |
+| Problem, measured | Every transport defect of this check was found by hand | Whole files cost 400x Git's pack on asupersync; the accepted cap would still cost 3.5x | 262 to 281 pushes a minute, p99 7.67 s |
+| Method | Property-based testing with shrinking (graveyard §6.12, §6.15); Good and Turing's estimate of what is still unseen | Copy programs combine and the order of combining does not matter; erasure codes (§1.1) on the few copies that many objects need | Flat combining (§14.2) as a queue served in batches |
+| Experiment | About 300 random sessions against `fg` and stock Git | Four whole packs priced; 50 real deltas in Rust | Cost of each extra change in one publication; model of the December 10 load |
+| Result | Found a known defect in 7 s and two new ones; 30 steps shrunk to 5 | 1.07x to 1.68x stored; 31 ms instead of 1,827 ms to read | 1,440 a minute at p99 0.56 s in the model |
+| Plain alternative | More hand-written suites | A second copy: up to 2.27x, misses the target | A 50 ms window: slower at every load up to 1,440 |
+| Score | 5×5×4 / (2×1) = 50, tier S | 5×4×4 / (4×2) = 10, tier A | 4×3×3 / (4×2) = 4.5, tier A |
+| Relevance, of 5 | 4.8 | 4.4 | 4.2 |
+| Way in | An optional suite, required once both defects are fixed | Offline prototype, then ADR-0004 Amendment 2, then background re-encoding of old data | One push at a time stays the reference |
+| Budget and what happens at the limit | One minute per shard and a cap on disk; stops and says so | 256 MiB of window per worker; above it, a full copy | A bound on the queue; above it, an early refusal |
+| Cost of being wrong | Stop too early: a defect reaches users. Run longer: minutes of machine time. So it stops at 300 clean sessions per format. | One lost full copy costs all its dependents, so copies with more than 64 get symbols | No decision at run time, so nothing to calibrate |
+| Fallback | A harness error is its own state, never a pass | Delta-by-delta reading; whole objects | One push per publication |
+| Proof that behaviour is unchanged | Test only | Every read still checks the native Git ID and the digest; combined equals step by step for every chain | The same decisions as one at a time, for random concurrent pushes |
+| Target | 300 sessions per format in shards under a minute | At most 2x on both named repositories; p99 at most twice a full-copy read plus 5 ms | 480 a minute at p99 under 1 s; a single client no slower |
+| Main risk | Intended differences drown real ones; each needs a listed reason | A durable format fixed too early | Batches change who wins a conflict |
+| Interference | None | With garbage collection: a base must outlive its dependents (`fp1fj`) | With client retries: rerun the load with retries on |
+| To repeat it | Seeds in the suite's log | Scripts and rules in `l2j6s` | Figures and rule in a comment on `x2mv.4.9` |
+| Existing code | `proptest` exists; not needed, because the generator drives two programs from outside | `fgit-raptorq` in this workspace | The batch path that one push already uses |
+| Papers | Known results, not reread for this round | Same | Same |
+| Undo | Remove one manifest row | Drop the new generation; whole objects stay until it is durable | One switch |
+| Owner | `2zmpv` | `l2j6s`, then the seven deferred beads | `x2mv.4.9` |
+
+**The two new defects.** Both were repeated by hand with plain Git commands.
+
+- `git fetch --deepen=1` on a complete clone of four commits leaves one visible commit and exits 0. Stock Git leaves all four (`kv3ag`).
+- Over protocol 0 and 1, a plain `git fetch` misses a new tag `v1` when `v1.0` also exists, and exits 0. Current Git clients use protocol 2 and are not affected (`nmozk`).
+
+The sessions covered 45 kinds of clone, fetch, push and `ls-remote` over HTTP. Apart from the known shallow push and these two, `fg` gave stock Git's result, with no wrong object, no lost ref and no crash. After the first two kinds were set aside, 113 sessions with more commands showed one more difference, an intended one. This says something about those commands only: not about SSH, two clients at once, or a server that stops in the middle.
+
+**What was dropped.**
+
+| Idea | Why |
+| --- | --- |
+| Buy each repair symbol where it saves most | At most 0.04x better than the plain rule, once worse, and it needs a failure rate nobody knows |
+| A second copy of heavily used full copies | Misses the 2x target on asupersync |
+| A faster way to combine deltas | Combining takes under 0.1 ms; the copy is all that is left |
+| A tuned or statistical batch window | Slower than no window at every load up to 1,440 a minute |
+| Campaigns that test several controllers together | Most of them are not in use. Seven beads are deferred until their parts have callers (`x3lm`, `5a6t`, `3a9ci`, `gbvi9`, `64zbq`, `8wmnz`, `l6r7w`). |
+
+The rest of the graveyard's own top-ten list is either already here (S3-FIFO caches, RaptorQ, leapfrog joins, the evidence ledger, and the fast hash table that Rust's standard library uses), needs unsafe code that this project forbids (epoch reclamation, sequence locks), or solves a problem that one machine does not have (SWIM membership).
 
 ### The December 18 defects G1–G14
 
@@ -639,7 +708,7 @@ Three rounds revised it in place. Each is one commit.
 
 ### How the beads were reviewed
 
-The first set had 13 beads. The set has 52 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times.
+The first set had 13 beads. The set has 55 now, all with the label `reality-check-2026-12-21`. The review prompt was applied five times to the first 51. The last four were each checked once against the code after filing.
 
 | Round | How | What it changed |
 | --- | --- | --- |
@@ -653,7 +722,7 @@ Before that scan, a pass of the checking scripts found nothing to change except 
 
 After the fifth round, a scan of the code for unused parts and dropped errors led to one more bead (`petfr`) and a longer list in `leoo5`. A helper process was to do that scan. It stopped answering after a minute, and I noticed only hours later.
 
-**What this shows about the method.** Reading found wrong details. Running the program found the defects: all six of the last round came from doing what a user or an operator does. The next check should start there.
+**What this shows about the method.** Reading found wrong details. Running the program found the defects: all six of the last round came from doing what a user or an operator does. The next check should start there. Round 4 of the plan bears this out: a program that did random things found two defects in minutes that all the reading had missed.
 
 **Already in work.** Other agents have landed code for five of the beads since they were filed: `sd5kt` (`cc9ea032e`), `k9a94` (`263c8377e`), `doa10` (`864a130ae`), `fkbd4` (`0f24e2a60`) and `p8ei0` (`253d3fb27`). None is verified yet.
 
@@ -672,6 +741,7 @@ After the fifth round, a scan of the code for unused parts and dropped errors le
 - The two new crash drills passed at `86395967d`. None of the three edited suites has a passing run yet: two failed because of gap 34, and the third was stopped when the shared temporary disk was full.
 - The scan for unused parts compares names in the text of the code. It can miss an unused part whose name is common, and I searched by hand only the ones listed.
 - MCP tools were not called one by one.
+- The generated sessions ran over HTTP with one client at a time, mostly on tiny repositories, against stock Git 2.56.1 and not the pinned 2.54.0. They ended when the disk was nearly full.
 - The storage table counts every object reachable from any ref in local clones on December 22. It estimates what whole-object storage would hold; only the first forge was measured on disk.
 - "No bead" means that searches of titles, descriptions and acceptance text found none.
 
