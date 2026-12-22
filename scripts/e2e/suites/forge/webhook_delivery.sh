@@ -3,6 +3,7 @@
 # Rust unit/integration qualification remains a separate .4.57 acceptance gate.
 set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+# shellcheck source=scripts/e2e/lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init fg046-webhook-delivery
 fge_context helper_runtime python3
@@ -57,6 +58,8 @@ for format in sha1 sha256; do
     done
 done
 for format in sha1 sha256; do
+    fge_assert_eq "FG-046-COMPACT-$format-control" true "$(fact "${format}_compact_projection_only")" \
+        "$format unregistered projection rejects an unsupported head condition then compacts without it"
     for count in 1 3; do
         fge_assert_eq "FG-046-COMPACT-$format-$count" true "$(fact "${format}_compact_preserves_$count")" \
             "$format projection compaction preserves all $count legacy deliveries across restarts"

@@ -123,6 +123,30 @@ class Campaign:
         _, stdout = self.run_status(label, args, (expected,))
         return stdout
 
+    def exercise_projection_only(self, fmt):
+        """Keep the unregistered control independent of the delivery-loss fixtures."""
+        label = f"{fmt}-projection-only"
+        storage = self.root / label
+        scope = [storage, TENANT, REPOSITORY, "--trusted-local"]
+        fmt_args = ["--object-format", fmt]
+        compact = ["webhook", "compact", *scope, "--principal", PRINCIPAL,
+                   "--settle-projection", *fmt_args]
+        self.run(label + "-init", ["init", storage, TENANT, REPOSITORY, fmt])
+        self.run(label + "-issue", ["issue", "open", *scope[:3], "1", "--trusted-local",
+                 "--principal", PRINCIPAL, "--idempotency-key", label,
+                 "--expected-version", "0", "--title", "Projection only", "--body", "Control", *fmt_args])
+
+        def snapshot():
+            return json.loads(self.run(label + "-outbox", ["webhook", "outbox", *scope, *fmt_args]))
+
+        pinned = snapshot()
+        assert len(pinned["entries"]) == 1
+        self.run(label + "-unsupported-pin", [*compact, "--expected-head", "alg:1:deadbeef"], 2)
+        assert "--expected-head" in self.last_stderr and snapshot() == pinned
+        projected = json.loads(self.run(label + "-unregistered", compact))
+        assert projected["compacted_entries"] == 1 and not snapshot()["entries"]
+        self.facts[f"{fmt}_compact_projection_only"] = True
+
     def exercise_compaction(self, fmt, count):
         """Run compact before first dispatch or between successful sweeps."""
         label = f"{fmt}-compact-{count}"
@@ -134,18 +158,6 @@ class Campaign:
 
         def snapshot():
             return json.loads(self.run(label + "-outbox", ["webhook", "outbox", *scope, *fmt_args]))
-
-        # The same store with no registration can still reclaim capacity.
-        if count == 1:
-            self.run(label + "-projection", ["issue", "open", *scope[:3], "99", "--trusted-local",
-                     "--principal", PRINCIPAL, "--idempotency-key", f"{label}-projection",
-                     "--expected-version", "0", "--title", "Projection only", "--body", "Control", *fmt_args])
-            pinned = snapshot()
-            self.run(label + "-unsupported-pin", [*compact, "--settle-projection",
-                     "--expected-head", "alg:1:deadbeef"], 2)
-            assert "--expected-head" in self.last_stderr and snapshot() == pinned
-            projected = json.loads(self.run(label + "-unregistered", [*compact, "--settle-projection"]))
-            assert projected["compacted_entries"] == 1 and not snapshot()["entries"]
 
         with contextlib.closing(Receiver()) as receiver:
             self.run(label + "-register", ["webhook", "register", *scope, "--id", "74",
@@ -690,6 +702,7 @@ def main():
             campaign.exercise(fmt)
             for count in (1, 3):
                 campaign.exercise_compaction(fmt, count)
+            campaign.exercise_projection_only(fmt)
         complete = True
     finally:
         args.summary.write_text(json.dumps({"complete": complete, "facts": campaign.facts,
