@@ -192,7 +192,7 @@
     },
     "frankengit_agent_execute_ecc": {
       "title": "frankengit_agent_execute_ecc",
-      "description": "Run one bounded trusted-local agent change through OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
+      "description": "Run one bounded trusted-local agent change through OneNode::execute_agent_run_with_attenuated_capability_in (zero-shared-secret Biscuit Ed25519 capability chain) or OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -278,9 +278,44 @@
             },
             "issuer_key_hex": {
               "type": "string",
-              "description": "Hex-encoded capability sealing key; never echoed in outputs or logs.",
+              "description": "Optional hex-encoded legacy symmetric capability sealing key; mutually exclusive with capability_submission_hex and never echoed in outputs or logs.",
               "x-classification": "system_metadata",
               "maxLength": 256
+            },
+            "capability_submission_hex": {
+              "type": "string",
+              "description": "Optional hex-encoded SealedCapabilitySubmission (zero-shared-secret Ed25519 Biscuit chain); requires issuer_pubkey_hex and forbids issuer_key_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 262144
+            },
+            "issuer_pubkey_hex": {
+              "type": "string",
+              "description": "Optional 64-hex trusted Ed25519 root issuer public key paired with capability_submission_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "capability_revocation_proof_hex": {
+              "type": "string",
+              "description": "Optional hex-encoded DelegationChainRevocationProof proving non-revocation for every hop in capability_submission_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 262144
+            },
+            "capability_request_binding_hex": {
+              "type": "string",
+              "description": "Optional 64-hex request binding digest bound inside capability_submission_hex; defaults to canonical execute-ecc request binding.",
+              "x-classification": "selector_position",
+              "maxLength": 64
+            },
+            "capability_current_epoch": {
+              "type": "integer",
+              "description": "Optional positive current revocation epoch checked against capability_submission_hex.",
+              "x-classification": "system_metadata"
+            },
+            "capability_ecc_commitment_hex": {
+              "type": "string",
+              "description": "Optional 64-hex ECC commitment digest matched against capability_submission_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 64
             },
             "journal_dir": {
               "type": "string",
@@ -344,7 +379,7 @@
               "x-classification": "system_metadata"
             }
           },
-          "required": ["reference", "expected_commit", "patch", "read_paths", "write_paths", "workflow_path", "author", "committer", "message", "idempotency_key", "run_id", "approval_root", "issuer_key_hex", "journal_dir"],
+          "required": ["reference", "expected_commit", "patch", "read_paths", "write_paths", "workflow_path", "author", "committer", "message", "idempotency_key", "run_id", "approval_root", "journal_dir"],
           "additionalProperties": false
         }
       },

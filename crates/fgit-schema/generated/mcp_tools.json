@@ -69,7 +69,7 @@
       "kind": "tool",
       "owner_subsystem": "agent",
       "support_profile": "active",
-      "description": "Run one bounded trusted-local agent change through OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
+      "description": "Run one bounded trusted-local agent change through OneNode::execute_agent_run_with_attenuated_capability_in (zero-shared-secret Biscuit Ed25519 capability chain) or OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
       "read_mutation": "mutation",
       "capability": "prepare_publication",
       "principal": "host_bound",
@@ -87,7 +87,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "canonical_decision_digest",
       "cancellation": "non_preemptive_terminal_commit",
-      "refusal_codes": ["tool_not_granted", "principal_not_bound", "incarnation_mismatch", "invalid_argument", "verifier_attestation_required", "capability_revoked", "prompt_injection_refused", "execution_refused", "cancelled"],
+      "refusal_codes": ["tool_not_granted", "principal_not_bound", "incarnation_mismatch", "invalid_argument", "verifier_attestation_required", "capability_revoked", "asymmetric_capability_refused", "asymmetric_capability_downgrade_refused", "prompt_injection_refused", "execution_refused", "cancelled"],
       "cli_command": "fg agent task native execute-ecc",
       "rest_api_path": "POST /api/v1/agent/execute-ecc"
     },

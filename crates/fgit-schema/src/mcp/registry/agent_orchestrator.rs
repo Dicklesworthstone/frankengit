@@ -79,15 +79,18 @@ const fn arr_field(
     }
 }
 
-/// `frankengit_agent_execute_ecc`: delegates directly to `OneNode::execute_agent_run_trusted_local_in`
-/// (or `stage_agent_candidate_for_verification_in` when `stage_candidate_only: true`).
+/// `frankengit_agent_execute_ecc`: delegates directly to
+/// `OneNode::execute_agent_run_with_attenuated_capability_in` (when
+/// `capability_submission_hex` + `issuer_pubkey_hex` are supplied) or
+/// `OneNode::execute_agent_run_trusted_local_in` (legacy symmetric fallback),
+/// or `stage_agent_candidate_for_verification_in` when `stage_candidate_only: true`.
 pub(super) const EXECUTE_ECC: McpToolEntry = McpToolEntry {
     name: "frankengit_agent_execute_ecc",
     version: 1,
     entity_kind: McpEntityKind::Tool,
     owner_subsystem: "agent",
     support_profile: SupportProfile::Active,
-    description: "Run one bounded trusted-local agent change through OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
+    description: "Run one bounded trusted-local agent change through OneNode::execute_agent_run_with_attenuated_capability_in (zero-shared-secret Biscuit Ed25519 capability chain) or OneNode::execute_agent_run_trusted_local_in with live situation capture, capability revocation checks, TreeFS patch staging, bounded workflow verification, external Ed25519 verifier attestation, and ordinary canonical CAS publication. Set stage_candidate_only to stage commitments without publishing. Requires launch-bound trusted-local principal plus both agent-context and source-write grants; sponsored agent tokens cannot invoke this tool.",
     read_mutation: ReadMutationClass::Mutation,
     capability: CapabilityRequirement::PREPARE_PUBLICATION,
     principal: PrincipalRequirement::HostBound,
@@ -201,9 +204,50 @@ pub(super) const EXECUTE_ECC: McpToolEntry = McpToolEntry {
         str_field(
             "issuer_key_hex",
             FieldClassification::SystemMetadata,
-            "Hex-encoded capability sealing key; never echoed in outputs or logs.",
-            true,
+            "Optional hex-encoded legacy symmetric capability sealing key; mutually exclusive with capability_submission_hex and never echoed in outputs or logs.",
+            false,
             256,
+        ),
+        str_field(
+            "capability_submission_hex",
+            FieldClassification::SelectorPosition,
+            "Optional hex-encoded SealedCapabilitySubmission (zero-shared-secret Ed25519 Biscuit chain); requires issuer_pubkey_hex and forbids issuer_key_hex.",
+            false,
+            262_144,
+        ),
+        str_field(
+            "issuer_pubkey_hex",
+            FieldClassification::SelectorPosition,
+            "Optional 64-hex trusted Ed25519 root issuer public key paired with capability_submission_hex.",
+            false,
+            64,
+        ),
+        str_field(
+            "capability_revocation_proof_hex",
+            FieldClassification::SelectorPosition,
+            "Optional hex-encoded DelegationChainRevocationProof proving non-revocation for every hop in capability_submission_hex.",
+            false,
+            262_144,
+        ),
+        str_field(
+            "capability_request_binding_hex",
+            FieldClassification::SelectorPosition,
+            "Optional 64-hex request binding digest bound inside capability_submission_hex; defaults to canonical execute-ecc request binding.",
+            false,
+            64,
+        ),
+        int_field(
+            "capability_current_epoch",
+            FieldClassification::SystemMetadata,
+            "Optional positive current revocation epoch checked against capability_submission_hex.",
+            false,
+        ),
+        str_field(
+            "capability_ecc_commitment_hex",
+            FieldClassification::SelectorPosition,
+            "Optional 64-hex ECC commitment digest matched against capability_submission_hex.",
+            false,
+            64,
         ),
         str_field(
             "journal_dir",
@@ -327,6 +371,32 @@ pub(super) const EXECUTE_ECC: McpToolEntry = McpToolEntry {
             true,
             16,
         ),
+        str_field(
+            "capability_auth_mode",
+            FieldClassification::SystemMetadata,
+            "Capability verification mode (asymmetric_ed25519_chain or legacy_symmetric).",
+            false,
+            64,
+        ),
+        str_field(
+            "capability_root_token_id",
+            FieldClassification::SystemMetadata,
+            "32-hex root token identifier when verified via asymmetric Biscuit chain.",
+            false,
+            32,
+        ),
+        int_field(
+            "capability_chain_depth",
+            FieldClassification::SystemMetadata,
+            "Verified delegation chain depth when verified via asymmetric Biscuit chain.",
+            false,
+        ),
+        int_field(
+            "capability_revocation_epoch",
+            FieldClassification::SystemMetadata,
+            "Verified revocation epoch when verified via asymmetric Biscuit chain.",
+            false,
+        ),
     ],
     refusal_codes: &[
         "tool_not_granted",
@@ -335,6 +405,8 @@ pub(super) const EXECUTE_ECC: McpToolEntry = McpToolEntry {
         "invalid_argument",
         "verifier_attestation_required",
         "capability_revoked",
+        "asymmetric_capability_refused",
+        "asymmetric_capability_downgrade_refused",
         "prompt_injection_refused",
         "execution_refused",
         "cancelled",
