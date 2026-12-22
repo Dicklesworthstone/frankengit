@@ -2248,6 +2248,16 @@ file. That independent calculation can catch a stale priority or a
 tie broken in the wrong order. It cannot tell you whether the search
 index omitted an authorized match.
 
+The same calculation checks how many scores the server had to refresh.
+Each new file can only reduce the additional coverage of another file.
+That makes a candidate's last known gain an upper bound on its next
+gain. The first pick uses fresh scores. On each later pick, the server
+must rescore the winner and every other file that still fits and whose
+old priority beats the winner's new priority. A file that no longer fits
+can be discarded without rescoring. The reader counts these cases and
+checks the reported `lazy_reevaluations` even when the winning paths
+and token totals look right.
+
 #### Which dependencies really meet again?
 
 Suppose two services pin the same library revision. A third project pins

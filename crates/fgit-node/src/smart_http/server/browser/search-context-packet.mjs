@@ -157,11 +157,28 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
     if (packet.trace.length || packet.submodularity_checks !== 0) fail('context_packet_fallback_changed');
   } else {
     mode = 'knapsack_celf_density';
+    // Initially the queue has exact singleton gains. Later each cached
+    // gain is an upper bound because coverage only increases.
+    const queued = new Map(rows.map(({ path, tokens, gain }) => [path, { path, tokens, gain }]));
     while (selected.length < cap) {
       const i = rows.findIndex(r => r.tokens <= budget - tokens);
       if (i < 0) break;
       const [winner] = rows.splice(i, 1);
       const entry = packet.trace[selected.length];
+      let refreshes = 0;
+      if (selected.length) {
+        // The winner must be refreshed, as must every feasible stale
+        // entry ahead of its true priority. Nothing behind it can be
+        // popped first. This also handles ties without simulating a heap.
+        refreshes = 1;
+        for (const row of rows) {
+          const prior = queued.get(row.path);
+          if (row.tokens <= budget - tokens && byDensity(prior, winner) < 0) {
+            prior.gain = row.gain;
+            refreshes++;
+          }
+        }
+      }
       achieved += gain(winner, coverage, true);
       tokens += winner.tokens;
       selected.push(winner.path);
@@ -169,7 +186,7 @@ function replay(rows, limits, failedBudget, packet, fail, check) {
         'cumulative_value_ppm', 'lazy_reevaluations']) || entry.step !== selected.length ||
           entry.path_hex !== winner.path || entry.token_cost !== winner.tokens || entry.marginal_gain_ppm !== winner.gain ||
           entry.gain_per_token_ppm !== ppm(winner.gain, winner.tokens) || entry.cumulative_value_ppm !== achieved ||
-          !natural(entry.lazy_reevaluations) || entry.lazy_reevaluations > (entry.step === 1 ? 0 : rows.length + 1)) {
+          entry.lazy_reevaluations !== refreshes) {
         fail('context_packet_trace_changed');
       }
       score();

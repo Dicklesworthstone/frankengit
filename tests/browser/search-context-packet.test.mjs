@@ -176,6 +176,11 @@ test('the first 32 of 33 competitors enter CELF and a changed marginal gain inva
   assert.equal(context.candidateFiles, 33);
   assert.equal(context.omittedFiles, 31);
   assert.deepEqual(context.packet.selected_paths_hex, paths);
+  // Only the next path needs a refresh. No other path shares its units.
+  wire.refinement.celf_packet.trace[1].lazy_reevaluations = 2;
+  await assert.rejects(client.search(query), /context_packet_trace_changed/);
+  assert.equal(client.state.result, null);
+  wire.refinement.celf_packet.trace[1].lazy_reevaluations = 1;
   wire.refinement.celf_packet.trace[1].marginal_gain_ppm++;
   await assert.rejects(client.search(query), /context_packet_trace_changed/);
   assert.equal(client.state.result, null);

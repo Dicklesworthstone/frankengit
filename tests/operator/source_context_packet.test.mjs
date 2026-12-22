@@ -19,9 +19,9 @@ import { withRevalidatedSources } from './source_context_revalidated_fixtures.mj
 
 const selection = 'context-celf-v1', first = hex('a/a'), last = hex('z');
 const files = paths => paths.map(name => ({ path: Buffer.from(name), bytes: Buffer.from('recover ' + name + '\n') }));
-function example(format = 'sha1', current = false, limits = {}, dense = false) {
+function example(format = 'sha1', current = false, limits = {}, dense) {
   const q = input(format, { selection, limits, ...(current ? { index_source: 'current-native-v1' } : {}) });
-  const corpus = files(dense ? [...'0123456789abcdefghijklmnopqrstuvw'] : ['a/a', 'z']);
+  const corpus = files(dense ? [...dense.names] : ['a/a', 'z']);
   const r = report(q, corpus), pool = oracle(r.retrieval).slice(0, 32);
   const time = limits.refine_budget_ms ?? 50, budget = limits.celf_token_budget ?? 8192;
   const ranked = pool.map(({ path_hex, blob, score_q16 }, i) => {
@@ -33,9 +33,10 @@ function example(format = 'sha1', current = false, limits = {}, dense = false) {
   // A single letter contributes 250 feature and 1000 segment units, both
   // at slope 693. a/a adds the second 1000 segment units at slope 405.
   const cap = limits.context_max_files ?? 8;
-  const paths = dense ? [hex('0'), hex('1')] : budget === 1 ? [last] : (time ? [last, first] : [first, last]).slice(0, cap);
+  const paths = dense ? [...dense.winners].map(name => hex(name))
+    : budget === 1 ? [last] : (time ? [last, first] : [first, last]).slice(0, cap);
   const achieved = paths.reduce((sum, p) => sum + (p === first ? 1444500 : 866250), 0);
-  const upper = dense ? 1732500 : budget === 1 ? 866250 : cap === 1 ? 1444500 : 2310750;
+  const upper = dense ? cap * 866250 : budget === 1 ? 866250 : cap === 1 ? 1444500 : 2310750;
   assemble(r, q, corpus, paths);
   r.selection = selection;
   r.semantic_refinement = time > 0;
@@ -50,7 +51,7 @@ function example(format = 'sha1', current = false, limits = {}, dense = false) {
       submodularity_checks: dense ? 16 : 0, submodularity_violations: 0, certificate_digest: '3'.repeat(64),
       selected_paths_hex: paths, trace: dense ? paths.map((path_hex, i) => ({ step: i + 1, path_hex, token_cost: 1,
         marginal_gain_ppm: 866250, gain_per_token_ppm: 866250000000, cumulative_value_ppm: (i + 1) * 866250,
-        lazy_reevaluations: i })) : [] } };
+        lazy_reevaluations: dense.refreshes[i] })) : [] } };
   return { q, response: (current ? withRevalidatedSources : withReadLabels)(r), unlabelled: r };
 }
 
@@ -249,7 +250,9 @@ test('cancelling a weighted preview for a packet never delivers a capture or ret
 });
 
 test('verify a 32-of-33 candidate pool before applying the two-file cap and replaying density ties', () => {
-  const { q, response } = example('sha256', true, { context_max_files: 2 }, true);
+  const { q, response } = example('sha256', true, { context_max_files: 2 }, {
+    names: '0123456789abcdefghijklmnopqrstuvw', winners: '01', refreshes: [0, 1],
+  });
   const result = validate(response, q);
   assert.equal(result.candidate_files, 33);
   assert.equal(result.packet.candidate_count, 32);
@@ -258,6 +261,7 @@ test('verify a 32-of-33 candidate pool before applying the two-file cap and repl
   for (const change of [
     p => { p.trace[0].gain_per_token_ppm++; }, p => { p.trace[0].token_cost++; },
     p => { p.trace[0].marginal_gain_ppm++; }, p => { p.trace[1].step--; },
+    p => { p.trace[1].lazy_reevaluations = 0; }, p => { p.trace[1].lazy_reevaluations = 2; },
     p => { p.upper_bound_ppm++; }, p => { p.candidate_count++; }, p => { p.trace.length = 0; },
     p => { p.selected_paths_hex.reverse(); p.trace.forEach((s, i) => { s.path_hex = p.selected_paths_hex[i]; }); },
   ]) {
@@ -265,6 +269,19 @@ test('verify a 32-of-33 candidate pool before applying the two-file cap and repl
     change(broken.refinement.celf_packet);
     assert.throws(() => validate(broken, q), /context_packet/);
   }
+});
+
+test('replay refreshes when case-folded paths lose priority and retain the lower gain next round', () => {
+  // A, B and C occupy the same feature and segment buckets as a, b and c.
+  // Those three stale entries must be visited before d, then stay behind e.
+  const { q, response } = example('sha1', false, { context_max_files: 15 }, {
+    names: '0123456789ABCabcdefghijklmnopqrs', winners: '0123456789ABCde',
+    refreshes: [0, ...Array(12).fill(1), 4, 1],
+  });
+  assert.equal(validate(response, q).packet.total_tokens, 15);
+  const trace = response.refinement.celf_packet.trace;
+  [trace[13].lazy_reevaluations, trace[14].lazy_reevaluations] = [1, 4];
+  assert.throws(() => validate(response, q), /context_packet_trace_changed/);
 });
 
 test('reject inconsistent authorization, source inventory, rank joins, budgets, score and terminal claims', () => {

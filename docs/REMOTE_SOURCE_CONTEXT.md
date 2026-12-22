@@ -168,10 +168,12 @@ For top-K fallback it checks which ranked candidates fit in order.
 See [native packet selection](SOURCE_CONTEXT.md#packet-selection-and-read-limits)
 for the file and read rules.
 
-The graph and semantic boosts, native digest values and work counters
-remain server claims. The client checks score arithmetic and selection
-consistency. It does not authenticate the certificate, grade relevance
-or verify search completeness. A follow-up can opt into this profile.
+The reader also checks the exact number of lazy reevaluations in each
+greedy step. The graph and semantic boosts, native digest values and
+total refinement work remain server claims. The client checks score
+arithmetic and selection consistency. It does not authenticate the
+certificate, grade relevance or verify search completeness. A follow-up
+can opt into this profile.
 Once selected, the chain retains the profile and both budget ceilings
 so a later step cannot reset them. Start a new capture to switch back.
 
