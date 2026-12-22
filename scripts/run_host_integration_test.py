@@ -112,7 +112,7 @@ def build_slot(parts, package, target):
 
 
 def select_executable(metadata, records, package, target, host, private_target, *, kind="test",
-                      projected_library=None):
+                      projected_path=None):
     target_root = absolute_path(metadata["target_directory"]).resolve()
     require(target_root == private_target.resolve(), "Cargo changed the private target directory")
     members = metadata["workspace_members"]
@@ -157,12 +157,12 @@ def select_executable(metadata, records, package, target, host, private_target, 
                  and binding["worker_record"]["target"].get("kind") == [kind]
                  and isinstance(binding.get("executable_blake3"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", binding["executable_blake3"]) is not None)
-    # Only the suite runner can supply a library path mapped from a raw worker
-    # receipt. A projected RCH record must always retain its delivery binding.
-    if projected_library is not None:
-        require(kind == "lib" and "rch" not in artifact and projected_library == executable
-                and str(executable) == artifact["executable"], "library projection changed")
-    require(standard or (slot and (delivered or projected_library is not None)),
+    # Only the suite runner can supply this target's path from a raw worker
+    # record. A projected RCH record must always retain its delivery binding.
+    if projected_path is not None:
+        require(kind in ("lib", "test", "bin") and "rch" not in artifact and projected_path == executable
+                and str(executable) == artifact["executable"], "worker projection changed")
+    require(standard or (slot and (delivered or projected_path is not None)),
             "test executable is outside the private native host output")
     require(stat.S_ISREG(executable.stat().st_mode) and os.access(executable, os.X_OK),
             "returned test executable is missing or not executable")

@@ -77,7 +77,8 @@ def project_worker_path(row, directory, native, target, package):
         suffix = path.parts[-4:]
     else:
         desc = row["target"]
-        host.require(desc["kind"] == ["lib"] and path.parts[-7:-5] == (native, "debug")
+        host.require(desc["kind"] in (["lib"], ["test"], ["bin"])
+                     and path.parts[-7:-5] == (native, "debug")
                      and host.build_slot(path.parts[-5:], package, desc["name"]),
                      "foreign worker target")
         suffix = path.parts[-7:]
@@ -196,22 +197,33 @@ def build(args, dest, scratch):
         env["RCH_CARGO_JSON_STDOUT"] = "1"
     start = capture_build(command, dest, env)
     records = read_receipt([dest / "build.stdout", dest / "build.stderr"])
+    return select_programs(args.package, metadata, records, directory, wanted, native, target, start)
+
+
+def select_programs(package, metadata, records, directory, wanted, native, target, start):
+    # In a mixed build the worker can put every test harness in a separate
+    # build slot. A binary and an integration test can share a Cargo name.
     remote = False
-    projected_library = None
+    projected = {}
+    slots = set()
     for row in records:
         desc = row.get("target", {})
         if (row.get("reason") == "compiler-artifact" and row.get("profile", {}).get("test") is True
                 and (desc.get("kind", [""])[0], desc.get("name")) in wanted):
-            if project_worker_path(row, directory, native, target, args.package):
+            if project_worker_path(row, directory, native, target, package):
                 remote = True
-                if desc["kind"] == ["lib"] and "rch" not in row:
-                    projected_library = Path(row["executable"])
+                if "rch" not in row:
+                    path = Path(row["executable"])
+                    if path.parent.name == "out":
+                        host.require(path.parent not in slots, "multiple programs in one worker build slot")
+                        slots.add(path.parent)
+                    projected[desc["kind"][0], desc["name"]] = path
 
     # Validate *every* requested executable before starting the first test.
     programs = []
     for kind, name in wanted:
-        path = host.select_executable(metadata, records, args.package, name, native, target, kind=kind,
-                                      projected_library=projected_library if kind == "lib" else None)
+        path = host.select_executable(metadata, records, package, name, native, target, kind=kind,
+                                      projected_path=projected.get((kind, name)))
         host.require(re.fullmatch(re.escape(name.replace("-", "_")) + r"-[a-f0-9]+", path.name),
                      "unexpected test executable name")
         host.require(path.stat().st_mtime_ns >= start, "stale test executable, use a fresh private target")

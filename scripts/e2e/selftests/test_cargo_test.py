@@ -68,6 +68,9 @@ def description(name, kind):
     return dict(name=name, kind=[kind], src_path=str(package / source), test=True)
 targets = [description(n, "test") for n in ["account_security", "auth_adversarial_recovery"]]
 targets.append(description("fgit_identity", "lib"))
+if mode in ("slot_all", "slot_wrong_bin"):
+    # Same target name as an integration test, different kind and program.
+    targets.append(dict(name="account_security", kind=["bin"], src_path=str(package / "src/agent.rs"), test=True))
 manifest = str(package / "Cargo.toml")
 if args[0] == "metadata":
     print(json.dumps(dict(target_directory=str(target), workspace_members=["identity"], packages=[
@@ -109,12 +112,20 @@ for desc in targets:
     if not ("--all-targets" in args or name in args or (kind == "lib" and "--lib" in args)):
         continue
     relative = Path(host) / "debug/deps" / (name + "-ab1234")
-    if mode.startswith("slot") and (kind == "lib" or mode == "slot_test"):
+    mixed = mode in ("slot_mixed", "slot_all", "slot_wrong_bin", "slot_wrong_test", "slot_local_test")
+    if mode.startswith("slot") and (kind == "lib" or mode == "slot_test" or mixed):
+        # slot_test deliberately reuses the library slot for unrelated programs.
         slot = "40af54a5e1497404"
+        if mixed and kind == "test":
+            slot = "fd00fa400e22ddc5" if name == "account_security" else "af80d1a9095bc354"
+        if kind == "bin":
+            slot = "e5458ca0534a62ab"
         package_name = "other" if mode == "slot_package" else "fgit-identity"
         if mode == "slot_short":
             slot = slot[:-1]
         suffix = "0123456789abcdef" if mode == "slot_mismatch" else slot
+        if (mode == "slot_wrong_bin" and kind == "bin") or (mode == "slot_wrong_test" and kind == "test"):
+            suffix = "40af54a5e1497404"
         component = "wrong" if mode == "slot_output" else "out"
         triple = "other" if mode == "slot_foreign" else host
         relative = Path(triple) / "debug/build" / package_name / slot / component / (name + "-" + suffix)
@@ -129,6 +140,8 @@ for desc in targets:
             os.utime(executable, (1, 1))
     reported = str(executable if local else Path("/worker/target") / relative)
     local_slot = kind == "lib" and mode in ("slot_local", "slot_binding")
+    if mode == "slot_local_test" and kind == "test":
+        local_slot = True
     if local_slot:
         reported = str(executable)
     if mode == "slot_parent" and kind == "lib":
@@ -294,9 +307,15 @@ class CargoHarness(unittest.TestCase):
                 self.assertEqual(self.run_case(mode, "--lib", "--test", "account_security")[:3],
                                  ("ok", "remote", (2, 0, 0)))
 
+    def test_mixed_worker_slots_are_bound_to_each_kind_and_name(self):
+        both = ("--test", "account_security", "--test", "auth_adversarial_recovery")
+        self.assertEqual(self.run_case("slot_mixed", "--lib", *both)[:3], ("ok", "remote", (3, 0, 0)))
+        self.assertEqual(self.run_case("slot_all", "--all-targets")[:3], ("ok", "remote", (4, 0, 0)))
+
     def test_bad_worker_slots_never_start_even_the_valid_sibling(self):
         for mode in ("slot_package", "slot_short", "slot_mismatch", "slot_output",
-                     "slot_foreign", "slot_test", "slot_stale", "slot_local", "slot_binding", "slot_parent"):
+                     "slot_foreign", "slot_test", "slot_stale", "slot_local", "slot_binding", "slot_parent",
+                     "slot_wrong_bin", "slot_wrong_test", "slot_local_test"):
             with self.subTest(mode=mode):
                 status, _, counts, log, _ = self.run_case(mode, "--all-targets", expected=2)
                 self.assertEqual((status, counts, log.read_bytes()), ("environment", (0, 0, 0), b""))
