@@ -161,6 +161,7 @@ pub fn prepare_native_merge(
     let lowered = LoweredRequest {
         semantic: attempt.request.clone(),
         idempotency_key: context.idempotency_key.clone(),
+        pre_fold_refusal: None,
     };
     let positions = &delivery_basis.forge;
     let mut complete_snapshot = snapshot.clone();

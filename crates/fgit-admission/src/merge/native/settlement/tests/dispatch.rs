@@ -826,6 +826,7 @@ fn publish_unchecked_progress(
     let lowered = LoweredRequest {
         semantic,
         idempotency_key: context.idempotency_key.clone(),
+        pre_fold_refusal: None,
     };
     let PublicationPreparation::Commit(prepared) = crate::prepare_publication_from_snapshot(
         &context,
@@ -1116,6 +1117,7 @@ fn publish_replay_with_only_staged_failed_source(f: &Fixture) -> AsciiSlug {
     let lowered = LoweredRequest {
         semantic: semantic.clone(),
         idempotency_key: context.idempotency_key.clone(),
+        pre_fold_refusal: None,
     };
     let PublicationPreparation::Commit(prepared) = crate::prepare_publication_from_snapshot(
         &context,

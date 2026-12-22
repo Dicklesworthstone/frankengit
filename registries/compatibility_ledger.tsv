@@ -65,3 +65,4 @@ GCM-054	forge_ecosystem	Package registry	planned	forge	none	scripts/e2e/suites/p
 GCM-055	forge_ecosystem	Pages / arbitrary site hosting	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-056	forge_ecosystem	Codespaces-like hosted IDE	explicitly-out-of-scope-v1	out_of_scope	none	none	none	none	frankengit-fg090-compat-ledger-u9y9	active
 GCM-057	forge_ecosystem	Federation	experimental-later	forge	none	scripts/e2e/suites/federation/federation_bundles.sh	e2e_ndjson	none	frankengit-fg090-compat-ledger-u9y9	active
+GCM-058	git_semantics	Push from shallow clone	required-v1	receive	v1-full	scripts/e2e/suites/wire/shallow_clone_push_differential.sh	e2e_ndjson	none	frankengit-push-from-shallow-clone-7e4pl	active

@@ -28,6 +28,7 @@ Base status values used below are `required-v1`, `planned`, `experimental-v1`, `
 | Push options | required-v1 | Preserved in sealed request and policy evidence |
 | Signed push certificates | planned | Certificate parsing, nonce policy, signature verification, and replay protection |
 | Shallow clone/fetch | required-v1 | Depth, deepen, deepen-since/not, unshallow, and reachability edge cases |
+| Push from shallow clone | required-v1 | Accept bounded, format-typed `shallow <oid>` packets before commands or `push-cert` over HTTP and SSH (SHA-1 and SHA-256); shallow packets are non-authoritative hints excluded from sealed transaction identity; commits missing a visible parent refuse per-ref with `shallow update not allowed` while respecting atomic and non-atomic semantics; server-side shallow storage (`receive.shallowUpdate=true`) is explicitly unsupported |
 | Partial clone / filters | required-v1 | `blob:none`, tree-depth filters, promisor correctness, authenticated omissions, lazy fetch |
 | Pack delta chains | required-v1 | Compatible bounded validation; depth/fan-out/expanded-byte limits; thin-pack completion |
 | Receive session envelope | required-v1 profile | Deliberate, operator-selected size/time bounds for one pushed pack; typed refusals, never a silent hangup after the pack trailer — see the envelope section below |
@@ -763,6 +764,38 @@ such even after a late cancellation. Each final response gets one fresh finite
 session allowance, with no byte extension or unbounded delivery guarantee.
 Tier A's push node uses the default finite ingress and processing flags; this
 contract update is not a new execution of that differential lane.
+
+## Push from shallow clones
+
+`git-receive-pack` over both Smart HTTP and SSH accepts `shallow <oid>` packets
+before the command list or `push-cert` envelope (`update-requests = *shallow (
+command-list | push-cert )`), across SHA-1 and SHA-256
+(`frankengit-push-from-shallow-clone-7e4pl`):
+
+- **Parsing and bounds:** `shallow` packets are valid only before the first
+  command or `push-cert`, are bounded in count by `ReceiveLimits::max_shallow_lines`
+  (counted before deduplication), must carry one non-zero OID matching the
+  repository's object format, and deduplicate harmlessly. Misplaced (`shallow`
+  after a command or inside a certificate), malformed, empty, zero, or
+  wrong-format `shallow` packets fail closed with typed `ReceiveError` refusals.
+- **Hints, never authority:** `shallow` lines never store a server-side shallow
+  graft (`receive.shallowUpdate=true` is explicitly unsupported) and never grant
+  object visibility. Every uploaded commit must reach commits already visible to
+  the authenticated principal. If a command requires a commit parent absent from
+  that principal's visible history, that ref is refused with Git's own wording
+  `shallow update not allowed` (`RefusalCode::ShallowUpdateNotAllowed`, `0x0221`).
+  A parent present only in hidden history and a parent that does not exist emit
+  byte-identical refusals. In a non-atomic push, sibling refs with complete
+  visible closures still publish; in an atomic push, neither ref publishes.
+- **Transaction identity decision:** `shallow` packets are deliberately excluded
+  from the sealed `SemanticRequest` and `TxId` because they carry no canonical
+  authority and never alter repository state. A byte-identical retry (or an
+  equivalent push with the same `IdempotencyKey`) derives the exact same `TxId`
+  and recovers the earlier terminal decision without double-publishing.
+- **Verification evidence:** `crates/fgit-wire/tests/receive_shallow.rs`,
+  `crates/fgit-node/tests/shallow_clone_push.rs`, and the live stock-Git
+  differential suite `scripts/e2e/suites/wire/shallow_clone_push_differential.sh`
+  (SHA-1 and SHA-256 over HTTP and SSH).
 
 ## Native ATP-Git transport
 

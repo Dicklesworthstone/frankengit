@@ -486,6 +486,7 @@ mod tests {
                 )
                 .unwrap(),
                 idempotency_key: context.idempotency_key.clone(),
+                pre_fold_refusal: None,
             };
             let objects = std::collections::BTreeSet::from([old]);
             let closure = crate::ValidatedClosure {

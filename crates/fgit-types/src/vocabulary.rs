@@ -322,6 +322,11 @@ pub enum RefusalCode {
     /// (`refs/heads/a` beside `refs/heads/a/b`). Git cannot store both, and
     /// upstream receive-pack refuses with "refname conflict".
     RefNameConflict,
+    /// A shallow push requires a commit parent absent from the principal's
+    /// visible repository history, and server-side shallow storage is disabled.
+    /// Upstream receive-pack refuses the affected ref with
+    /// "shallow update not allowed".
+    ShallowUpdateNotAllowed,
 }
 
 impl RefusalCode {
@@ -389,6 +394,7 @@ impl RefusalCode {
         Self::CanonicalFramingInvalid,
         Self::CanonicalBoundExceeded,
         Self::RefNameConflict,
+        Self::ShallowUpdateNotAllowed,
     ];
 
     /// Compile-time completeness guard for [`RefusalCode::ALL`].
@@ -478,7 +484,8 @@ impl RefusalCode {
             | Self::InternalInvariantBreach
             | Self::CanonicalFramingInvalid
             | Self::CanonicalBoundExceeded
-            | Self::RefNameConflict => (),
+            | Self::RefNameConflict
+            | Self::ShallowUpdateNotAllowed => (),
         }
     }
 
@@ -548,6 +555,7 @@ impl RefusalCode {
             Self::CanonicalFramingInvalid => 0x021e,
             Self::CanonicalBoundExceeded => 0x021f,
             Self::RefNameConflict => 0x0220,
+            Self::ShallowUpdateNotAllowed => 0x0221,
         }
     }
 
@@ -617,6 +625,7 @@ impl RefusalCode {
             Self::CanonicalFramingInvalid => "CanonicalFramingInvalid",
             Self::CanonicalBoundExceeded => "CanonicalBoundExceeded",
             Self::RefNameConflict => "RefNameConflict",
+            Self::ShallowUpdateNotAllowed => "ShallowUpdateNotAllowed",
         }
     }
 

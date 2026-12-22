@@ -247,6 +247,7 @@ where
         let lowered = LoweredRequest {
             semantic,
             idempotency_key: compact_context.idempotency_key.clone(),
+            pre_fold_refusal: None,
         };
         let empty = PermittedObjectClosure::default();
         let closure = ValidatedClosure {

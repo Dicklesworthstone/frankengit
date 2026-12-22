@@ -62,6 +62,7 @@ impl Fixture {
             declared_delete_only: false,
             delete_only_label: "large fixture",
             closure: &self.closure,
+            command_refusals: None,
             validation_basis: None,
         }
     }

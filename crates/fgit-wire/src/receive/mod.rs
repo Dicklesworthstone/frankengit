@@ -49,6 +49,9 @@ pub struct ReceiveLimits {
     pub pack: PackLimits,
     /// Maximum ref commands retained from one request.
     pub max_commands: usize,
+    /// Maximum `shallow <oid>` packets accepted before the command list or
+    /// push certificate (bounded before deduplication).
+    pub max_shallow_lines: usize,
     /// Maximum commands when the client negotiates `atomic`, additionally
     /// bounded by `max_commands`. Independent sessions may admit more commands
     /// than a single atomic transaction can seal.
@@ -75,6 +78,7 @@ impl Default for ReceiveLimits {
             max_quarantine_bytes: pack.max_input_bytes,
             pack,
             max_commands: 16_384,
+            max_shallow_lines: 16_384,
             max_atomic_commands: 16_384,
             max_push_options: 256,
             max_push_option_bytes: 4_096,
@@ -89,6 +93,7 @@ impl ReceiveLimits {
     fn validate(&self) -> Result<(), ReceiveError> {
         PktLineDecoder::new(self.wire.clone()).map_err(ReceiveError::Wire)?;
         if self.max_commands == 0
+            || self.max_shallow_lines == 0
             || self.max_atomic_commands == 0
             || self.max_push_options == 0
             || self.max_push_option_bytes == 0
@@ -353,6 +358,12 @@ pub struct ReceiveQuarantine {
     request: ReceiveRequest,
     receipt: QuarantineReceipt,
     pack: Option<QuarantinedPack>,
+    /// Non-authoritative client-advertised `shallow` boundary hints.
+    ///
+    /// Kept outside [`ReceiveRequest`] by construction so sealed transaction
+    /// identities never depend on client shallow hints; admission still decides
+    /// strictly from the server's authenticated visible history.
+    client_shallows: Vec<AnyGitOid>,
 }
 
 impl ReceiveQuarantine {
@@ -366,6 +377,14 @@ impl ReceiveQuarantine {
     #[must_use]
     pub const fn receipt(&self) -> &QuarantineReceipt {
         &self.receipt
+    }
+
+    /// Deduplicated, format-checked `shallow <oid>` hints supplied before the
+    /// command list or push certificate. Never authoritative and never part of
+    /// the sealed transaction identity.
+    #[must_use]
+    pub fn client_shallows(&self) -> &[AnyGitOid] {
+        &self.client_shallows
     }
 
     /// Transfer this request to exactly one caller-owned authoritative handoff.
@@ -387,10 +406,11 @@ impl ReceiveQuarantine {
             return Err(ReceiveError::Cancelled);
         }
         let mut deadline = PackDeadline { cancellation };
-        handoff.handoff_with_deadline(
+        handoff.handoff_with_deadline_and_shallows(
             &self.request,
             self.pack.as_ref(),
             &self.receipt,
+            &self.client_shallows,
             &mut deadline,
         )?;
         Ok(ReceiveCompletion {
@@ -421,10 +441,11 @@ impl ReceiveQuarantine {
             return Err(ReceiveError::Cancelled);
         }
         let mut deadline = PackDeadline { cancellation };
-        handoff.handoff_with_deadline(
+        handoff.handoff_with_deadline_and_shallows(
             &self.request,
             self.pack.as_ref(),
             &self.receipt,
+            &self.client_shallows,
             &mut deadline,
         )
     }
@@ -458,6 +479,26 @@ pub trait ReceiveQuarantineHandoff {
     ) -> Result<(), ReceiveError> {
         let _ = deadline;
         self.handoff(request, pack, receipt)
+    }
+
+    /// Receives the structural quarantine along with non-authoritative client
+    /// `shallow` hints and the transport's live deadline.
+    ///
+    /// Shallow hints never grant authority, never enter transaction identity,
+    /// and never cause the server to store a shallow boundary. Implementations
+    /// that perform per-ref connectivity checking may use them solely to emit
+    /// Git's per-ref `shallow update not allowed` verdict when an uploaded
+    /// commit is missing a visible parent.
+    fn handoff_with_deadline_and_shallows(
+        &mut self,
+        request: &ReceiveRequest,
+        pack: Option<&QuarantinedPack>,
+        receipt: &QuarantineReceipt,
+        client_shallows: &[AnyGitOid],
+        deadline: &mut dyn Deadline,
+    ) -> Result<(), ReceiveError> {
+        let _ = client_shallows;
+        self.handoff_with_deadline(request, pack, receipt, deadline)
     }
 }
 
@@ -521,6 +562,9 @@ pub struct ReceivePack {
     // Membership only: commands retain original wire order for retry identity
     // and report-status. Avoid a quadratic scan for large push sessions.
     command_refs: BTreeSet<Vec<u8>>,
+    shallow_packets_seen: usize,
+    client_shallows_set: BTreeSet<AnyGitOid>,
+    client_shallows: Vec<AnyGitOid>,
     client_capabilities: Vec<Capability>,
     push_options: Vec<Vec<u8>>,
     certificate: Option<PushCertificate>,
@@ -540,6 +584,9 @@ impl ReceivePack {
             phase: ReceivePhase::Commands,
             commands: Vec::new(),
             command_refs: BTreeSet::new(),
+            shallow_packets_seen: 0,
+            client_shallows_set: BTreeSet::new(),
+            client_shallows: Vec::new(),
             client_capabilities: Vec::new(),
             push_options: Vec::new(),
             certificate: None,
@@ -547,6 +594,13 @@ impl ReceivePack {
             quarantine: Vec::new(),
             pack_retention_bytes: 0,
         })
+    }
+
+    /// Deduplicated, format-validated `shallow` hints observed before the
+    /// command list or push certificate.
+    #[must_use]
+    pub fn client_shallows(&self) -> &[AnyGitOid] {
+        &self.client_shallows
     }
 
     /// Retains the original structurally checked pack for the authoritative
@@ -698,6 +752,13 @@ impl ReceivePack {
             return Ok(ReceiveTransition::default());
         }
         let line = command_packet_text(&line)?;
+        if is_shallow_packet_line(line) {
+            if !self.commands.is_empty() || !self.client_capabilities.is_empty() {
+                return Err(ReceiveError::UnexpectedShallowPacket);
+            }
+            self.push_shallow_line(line)?;
+            return Ok(ReceiveTransition::default());
+        }
         let (command, capabilities) =
             parse_command_line(line, self.context.object_format, &self.context.limits)?;
         if let Some(capabilities) = capabilities {
@@ -713,6 +774,27 @@ impl ReceivePack {
         }
         self.push_command(command)?;
         Ok(ReceiveTransition::default())
+    }
+
+    fn push_shallow_line(&mut self, line: &[u8]) -> Result<(), ReceiveError> {
+        if self.shallow_packets_seen == self.context.limits.max_shallow_lines {
+            return Err(ReceiveError::TooManyShallowPackets {
+                limit: self.context.limits.max_shallow_lines,
+            });
+        }
+        let oid = parse_shallow_line(line, self.context.object_format)?;
+        self.shallow_packets_seen = self.shallow_packets_seen.checked_add(1).ok_or(
+            ReceiveError::TooManyShallowPackets {
+                limit: self.context.limits.max_shallow_lines,
+            },
+        )?;
+        if self.client_shallows_set.insert(oid) {
+            self.client_shallows
+                .try_reserve(1)
+                .map_err(|_| ReceiveError::AllocationFailure)?;
+            self.client_shallows.push(oid);
+        }
+        Ok(())
     }
 
     fn finish_command_list(&mut self) -> Result<ReceiveTransition, ReceiveError> {
@@ -926,12 +1008,15 @@ impl ReceivePack {
                 state: ReceivePhase::Ready,
             });
         }
+        let client_shallows = std::mem::take(&mut self.client_shallows);
+        self.client_shallows_set.clear();
         let mut deadline = PackDeadline { cancellation };
         if request.deletes_only() {
             return Ok(ReceiveQuarantine {
                 request,
                 receipt,
                 pack: None,
+                client_shallows,
             });
         }
         let pack = read_verified_pack_owned(
@@ -951,6 +1036,7 @@ impl ReceivePack {
             request,
             receipt,
             pack: Some(pack),
+            client_shallows,
         })
     }
 
@@ -1099,6 +1185,9 @@ impl CertificateBuilder {
             return Ok(CertificateProgress::Continue);
         }
         let line = line_without_lf(&line).map_err(ReceiveError::Wire)?;
+        if is_shallow_packet_line(line) {
+            return Err(ReceiveError::UnexpectedShallowPacket);
+        }
         if let Some(value) = line.strip_prefix(b"certificate version ") {
             Self::set_once(&mut self.version, value, context)?;
         } else if let Some(value) = line.strip_prefix(b"pusher ") {
@@ -1142,6 +1231,9 @@ impl CertificateBuilder {
             return Ok(CertificateProgress::Continue);
         }
         let line = line_without_lf(&line).map_err(ReceiveError::Wire)?;
+        if is_shallow_packet_line(line) {
+            return Err(ReceiveError::UnexpectedShallowPacket);
+        }
         let (command, capabilities) =
             parse_command_line(line, context.object_format, &context.limits)?;
         if capabilities.is_some() {
@@ -1222,6 +1314,33 @@ impl CertificateBuilder {
         self.push_options.push(value.to_vec());
         Ok(())
     }
+}
+
+fn is_shallow_packet_line(line: &[u8]) -> bool {
+    line == b"shallow" || line.starts_with(b"shallow ") || line.starts_with(b"shallow\0")
+}
+
+fn parse_shallow_line(line: &[u8], format: GitObjectFormat) -> Result<AnyGitOid, ReceiveError> {
+    let Some(raw_oid) = line.strip_prefix(b"shallow ") else {
+        return Err(ReceiveError::MalformedShallowPacket {
+            line: line.to_vec(),
+        });
+    };
+    if raw_oid.is_empty() || raw_oid.contains(&b' ') || raw_oid.contains(&0) {
+        return Err(ReceiveError::MalformedShallowPacket {
+            line: line.to_vec(),
+        });
+    }
+    let oid =
+        parse_object_id(raw_oid, format).map_err(|_| ReceiveError::MalformedShallowPacket {
+            line: line.to_vec(),
+        })?;
+    if oid.is_zero() {
+        return Err(ReceiveError::MalformedShallowPacket {
+            line: line.to_vec(),
+        });
+    }
+    Ok(oid)
 }
 
 fn parse_command_line<'line>(
@@ -1770,6 +1889,12 @@ pub enum ReceiveError {
     MissingCommands,
     /// The bounded command ceiling was exceeded.
     TooManyCommands { limit: usize },
+    /// Client `shallow <oid>` packets exceeded the bounded ceiling.
+    TooManyShallowPackets { limit: usize },
+    /// A `shallow` packet had an empty, malformed, zero, or wrong-format OID.
+    MalformedShallowPacket { line: Vec<u8> },
+    /// A `shallow` packet appeared after the first command or inside a push certificate.
+    UnexpectedShallowPacket,
     /// Two commands targeted one ref, which is ambiguous under atomic semantics.
     DuplicateRefCommand { ref_name: Vec<u8> },
     /// A command did not have exactly old/new/ref fields.
@@ -1855,6 +1980,15 @@ impl Display for ReceiveError {
             Self::TooManyCommands { limit } => {
                 write!(formatter, "receive command limit {limit} exceeded")
             }
+            Self::TooManyShallowPackets { limit } => {
+                write!(formatter, "receive shallow packet limit {limit} exceeded")
+            }
+            Self::MalformedShallowPacket { line } => {
+                write!(formatter, "malformed receive shallow packet {line:?}")
+            }
+            Self::UnexpectedShallowPacket => formatter.write_str(
+                "receive shallow packet is only valid before the first command or push certificate",
+            ),
             Self::DuplicateRefCommand { ref_name } => {
                 write!(formatter, "duplicate receive command ref {ref_name:?}")
             }

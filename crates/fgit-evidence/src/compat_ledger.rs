@@ -599,7 +599,7 @@ pub struct MatrixRowSpec {
 /// One validated target-and-producer row from `registries/compatibility_ledger.tsv`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetLedgerRow {
-    /// Stable identifier (`GCM-001`..`GCM-057`).
+    /// Stable identifier (`GCM-001`..`GCM-058`).
     pub id: String,
     /// Matrix section.
     pub section: MatrixSection,

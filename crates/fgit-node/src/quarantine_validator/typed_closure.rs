@@ -165,6 +165,173 @@ impl ProductionQuarantineValidator<'_> {
         Ok(closure)
     }
 
+    /// Evaluates each command's closure independently after a shallow push
+    /// failed whole-request closure with `ObjectClosureIncomplete`.
+    ///
+    /// Client `shallow` lines are hints only; visibility is decided solely from
+    /// this principal's `OriginalFrontier` (`visible_roots`), so a parent that
+    /// exists only in hidden history and a parent that does not exist fail
+    /// identically as `RefusalCode::ShallowUpdateNotAllowed`. Commands whose
+    /// closures are complete still contribute to `accepted_closure` so
+    /// non-atomic siblings can publish while bad shallow refs are rejected.
+    pub(super) fn per_command_shallow_closures(
+        &self,
+        request: &ReceiveRequest,
+        verified: &BTreeMap<GitOid, VerifiedObject>,
+        in_pack_delta_bases: &BTreeMap<GitOid, BTreeSet<GitOid>>,
+        external_bases: &ExternalBases,
+        independent_uploads: &BTreeSet<GitOid>,
+        deadline: &mut impl Deadline,
+    ) -> Result<(BTreeSet<GitOid>, BTreeMap<usize, RefusalCode>), RefusalCode> {
+        let mut originals = reused_targets::OriginalFrontier::new(self, external_bases)?;
+        let mut edges_left = self
+            .pack_limits
+            .max_total_expanded_bytes
+            .min(MAX_GRAPH_EDGES);
+
+        // External delta bases must still be authorized in visible history
+        // before any per-command verdict is formed.
+        let mut delta_required = BTreeMap::new();
+        for (id, base) in &external_bases.bases {
+            checkpoint(deadline)?;
+            if !independent_uploads.contains(id) {
+                require_original(&mut delta_required, *id, Some(base.object_type))?;
+            }
+        }
+        if !delta_required.is_empty() {
+            let delta_ids: BTreeSet<_> = delta_required.keys().copied().collect();
+            originals.authorize(&delta_ids, &mut edges_left, deadline)?;
+            for (id, expected) in delta_required {
+                checkpoint(deadline)?;
+                let actual = originals.kind(id, deadline)?;
+                if let Some(expected) = expected {
+                    require_kind(actual, expected)?;
+                }
+            }
+        }
+
+        let mut accepted_closure = BTreeSet::new();
+        let mut command_refusals = BTreeMap::new();
+
+        for (cmd_idx, command) in request.commands.iter().enumerate() {
+            checkpoint(deadline)?;
+            if command.new.is_zero() {
+                continue;
+            }
+            let mut pending = BTreeSet::new();
+            let mut cmd_closure = BTreeSet::new();
+            let mut cmd_required = BTreeMap::new();
+            let mut non_parent_required = BTreeSet::new();
+            let mut commit_parent_required = BTreeSet::new();
+
+            if verified.contains_key(&command.new) {
+                pending.insert(command.new);
+            } else {
+                require_original(&mut cmd_required, command.new, None)?;
+                non_parent_required.insert(command.new);
+                cmd_closure.insert(command.new);
+            }
+
+            while let Some(id) = pending.pop_first() {
+                checkpoint(deadline)?;
+                if !cmd_closure.insert(id) {
+                    continue;
+                }
+                let object = verified
+                    .get(&id)
+                    .ok_or(RefusalCode::ObjectClosureIncomplete)?;
+                if let Some(bases) = in_pack_delta_bases.get(&id) {
+                    for base in bases {
+                        checkpoint(deadline)?;
+                        charge_edge(&mut edges_left)?;
+                        let base_object = verified
+                            .get(base)
+                            .ok_or(RefusalCode::ObjectClosureIncomplete)?;
+                        require_kind(base_object.object_type, object.object_type)?;
+                        pending.insert(*base);
+                    }
+                }
+                let is_commit = matches!(object.parsed, Some(ParsedObject::Commit(_)));
+                let edges = self.typed_object_references(object, &mut edges_left, deadline)?;
+                for (child, expected) in edges {
+                    checkpoint(deadline)?;
+                    if child.is_zero() || child.algorithm() != self.node.object_format {
+                        return Err(RefusalCode::ObjectHeaderInvalid);
+                    }
+                    if let Some(uploaded) = verified.get(&child) {
+                        require_kind(uploaded.object_type, expected)?;
+                        pending.insert(child);
+                        continue;
+                    }
+                    require_original(&mut cmd_required, child, Some(expected))?;
+                    if is_commit && expected == ObjectType::Commit {
+                        commit_parent_required.insert(child);
+                    } else {
+                        non_parent_required.insert(child);
+                    }
+                }
+            }
+
+            let all_identities: BTreeSet<_> = cmd_required.keys().copied().collect();
+            match originals.authorize(&all_identities, &mut edges_left, deadline) {
+                Ok(()) => {
+                    for (id, expected) in &cmd_required {
+                        checkpoint(deadline)?;
+                        let actual = originals.kind(*id, deadline)?;
+                        if let Some(expected) = expected {
+                            require_kind(actual, *expected)?;
+                        }
+                    }
+                    if let Some(expected) =
+                        fgit_git_object::required_ref_target_kind(&command.ref_name)
+                    {
+                        let actual = match verified.get(&command.new) {
+                            Some(object) => object.object_type,
+                            None => originals.kind(command.new, deadline)?,
+                        };
+                        require_kind(actual, expected)?;
+                    }
+                    accepted_closure.extend(cmd_closure);
+                }
+                Err(RefusalCode::ObjectClosureIncomplete) => {
+                    // Only classify as `ShallowUpdateNotAllowed` when every
+                    // non-parent dependency (trees, blobs, tag targets, omitted
+                    // ref root) is authorized in visible history and the missing
+                    // edges are strictly commit parents absent from visible
+                    // history. Missing trees/blobs stay `ObjectClosureIncomplete`.
+                    if commit_parent_required.is_empty() {
+                        return Err(RefusalCode::ObjectClosureIncomplete);
+                    }
+                    originals.authorize(&non_parent_required, &mut edges_left, deadline)?;
+                    for id in &non_parent_required {
+                        checkpoint(deadline)?;
+                        let actual = originals.kind(*id, deadline)?;
+                        if let Some(expected) = cmd_required.get(id).copied().flatten() {
+                            require_kind(actual, expected)?;
+                        }
+                    }
+                    if let Some(expected) =
+                        fgit_git_object::required_ref_target_kind(&command.ref_name)
+                    {
+                        let actual = match verified.get(&command.new) {
+                            Some(object) => object.object_type,
+                            None => originals.kind(command.new, deadline)?,
+                        };
+                        require_kind(actual, expected)?;
+                    }
+                    command_refusals.insert(cmd_idx, RefusalCode::ShallowUpdateNotAllowed);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        if command_refusals.is_empty() {
+            return Err(RefusalCode::ObjectClosureIncomplete);
+        }
+        checkpoint(deadline)?;
+        Ok((accepted_closure, command_refusals))
+    }
+
     /// Complete-bundle intake deliberately supplies no external delta bases and
     /// refuses every omitted graph edge, even when current storage could satisfy
     /// it. Ordinary receive keeps its existing authenticated borrowing profile.

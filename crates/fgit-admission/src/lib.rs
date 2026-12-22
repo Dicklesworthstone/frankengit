@@ -177,6 +177,10 @@ pub struct AdmissionContext {
 struct LoweredRequest {
     semantic: fgit_authority::SemanticRequest,
     idempotency_key: IdempotencyKey,
+    /// Optional per-command refusal established during quarantine validation
+    /// (for example `ShallowUpdateNotAllowed`) while sibling commands in a
+    /// non-atomic push still proceed. Never hashed into `TxId` or `semantic`.
+    pre_fold_refusal: Option<RefusalCode>,
 }
 
 /// Evidence that the quarantined pack's object closure was validated.
@@ -190,6 +194,18 @@ pub struct ValidatedClosure {
     pub object_closure_root: Digest,
     /// Native object identities available to the transaction evaluator.
     pub objects: BTreeSet<fgit_types::GitOid>,
+}
+
+/// Per-command validation result produced by a pack-aware validator that
+/// supports per-ref shallow-boundary rejections (`ShallowUpdateNotAllowed`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandScopedValidation {
+    /// Validated object closure covering every command NOT listed in
+    /// [`Self::command_refusals`].
+    pub closure: ValidatedClosure,
+    /// Zero-based indices in `request.commands` that failed with a per-command
+    /// terminal refusal (such as [`RefusalCode::ShallowUpdateNotAllowed`]).
+    pub command_refusals: BTreeMap<usize, RefusalCode>,
 }
 
 /// Validates a structural `fgit-wire` quarantine for a ref decision.
@@ -210,6 +226,30 @@ pub trait QuarantineValidator {
         receipt: &QuarantineReceipt,
         deadline: &mut impl Deadline,
     ) -> Result<ValidatedClosure, RefusalCode>;
+
+    /// Validates a receive-pack request alongside non-authoritative client
+    /// `shallow` boundary hints.
+    ///
+    /// Client shallow hints never grant authority and never enter canonical
+    /// transaction identity; the validator still decides strictly from the
+    /// server's visible history, optionally classifying individual commands
+    /// whose commits lack visible parents as
+    /// [`RefusalCode::ShallowUpdateNotAllowed`] so non-atomic siblings can
+    /// still publish while atomic pushes refuse cleanly.
+    fn validate_receive_commands(
+        &self,
+        request: &ReceiveRequest,
+        pack: Option<&QuarantinedPack>,
+        receipt: &QuarantineReceipt,
+        client_shallows: &[AnyGitOid],
+        deadline: &mut impl Deadline,
+    ) -> Result<CommandScopedValidation, RefusalCode> {
+        let _ = client_shallows;
+        Ok(CommandScopedValidation {
+            closure: self.validate(request, pack, receipt, deadline)?,
+            command_refusals: BTreeMap::new(),
+        })
+    }
 
     /// The commitment to the external-object authority this validator was
     /// built from, when it was built from one authenticated basis.
@@ -299,6 +339,7 @@ pub struct ValidatedReceive {
     request: ReceiveRequest,
     receipt: QuarantineReceipt,
     closure: ValidatedClosure,
+    command_refusals: BTreeMap<usize, RefusalCode>,
 }
 
 impl ValidatedReceive {
@@ -388,24 +429,55 @@ pub fn validate_receive<Validator>(
 where
     Validator: QuarantineValidator + ?Sized,
 {
+    validate_receive_with_shallows(request, pack, receipt, &[], validator, deadline)
+}
+
+/// Validates closure and object availability for a quarantined pack along with
+/// non-authoritative client `shallow` boundary hints.
+///
+/// Client shallow hints never enter [`ValidatedReceive::request`] or sealed
+/// transaction identity: a byte-identical retry (or an equivalent full-clone
+/// push with the same retry key) derives the exact same `TxId`.
+pub fn validate_receive_with_shallows<Validator>(
+    request: &ReceiveRequest,
+    pack: Option<&QuarantinedPack>,
+    receipt: &QuarantineReceipt,
+    client_shallows: &[AnyGitOid],
+    validator: &Validator,
+    deadline: &mut impl Deadline,
+) -> Result<ValidatedReceive, RefusalCode>
+where
+    Validator: QuarantineValidator + ?Sized,
+{
     if !deadline.checkpoint() {
         return Err(RefusalCode::CancellationInProgress);
     }
     if request.requires_pack() && pack.is_none() {
         return Err(RefusalCode::ObjectClosureIncomplete);
     }
-    let closure = validator.validate(request, pack, receipt, deadline)?;
-    if request
-        .commands
-        .iter()
-        .any(|command| !command.new.is_zero() && !closure.objects.contains(&command.new))
+    let validated =
+        validator.validate_receive_commands(request, pack, receipt, client_shallows, deadline)?;
+    for (&index, &code) in &validated.command_refusals {
+        if index >= request.commands.len() || code != RefusalCode::ShallowUpdateNotAllowed {
+            return Err(RefusalCode::InternalInvariantBreach);
+        }
+    }
+    let atomic_refused =
+        request.has_capability(b"atomic") && !validated.command_refusals.is_empty();
+    if !atomic_refused
+        && request.commands.iter().enumerate().any(|(index, command)| {
+            !validated.command_refusals.contains_key(&index)
+                && !command.new.is_zero()
+                && !validated.closure.objects.contains(&command.new)
+        })
     {
         return Err(RefusalCode::ObjectClosureIncomplete);
     }
     Ok(ValidatedReceive {
         request: request.clone(),
         receipt: receipt.clone(),
-        closure,
+        closure: validated.closure,
+        command_refusals: validated.command_refusals,
     })
 }
 
@@ -427,8 +499,31 @@ pub fn validate_receive_at_basis<Validator>(
 where
     Validator: QuarantineValidator + ?Sized,
 {
+    validate_receive_with_shallows_at_basis(request, pack, receipt, &[], basis, validator, deadline)
+}
+
+/// Basis-bound counterpart of [`validate_receive_with_shallows`].
+pub fn validate_receive_with_shallows_at_basis<Validator>(
+    request: &ReceiveRequest,
+    pack: Option<&QuarantinedPack>,
+    receipt: &QuarantineReceipt,
+    client_shallows: &[AnyGitOid],
+    basis: &PublicationBasis,
+    validator: &Validator,
+    deadline: &mut impl Deadline,
+) -> Result<BasisBoundValidatedReceive, RefusalCode>
+where
+    Validator: QuarantineValidator + ?Sized,
+{
     Ok(BasisBoundValidatedReceive {
-        validated: validate_receive(request, pack, receipt, validator, deadline)?,
+        validated: validate_receive_with_shallows(
+            request,
+            pack,
+            receipt,
+            client_shallows,
+            validator,
+            deadline,
+        )?,
         validation_basis: basis.id(),
         validation_authority: validator.validation_authority(),
     })
@@ -748,6 +843,9 @@ struct AdmissionInput<'a> {
     /// says which provenance made the claim.
     delete_only_label: &'static str,
     closure: &'a ValidatedClosure,
+    /// Per-command refusals established during quarantine validation (such as
+    /// `ShallowUpdateNotAllowed`). Never hashed into sealed transaction IDs.
+    command_refusals: Option<&'a BTreeMap<usize, RefusalCode>>,
     /// The authenticated predecessor head that authorized external objects
     /// used during validation. Independent source imports and legacy generic
     /// receive validation have no such witness. Production receive and
@@ -785,6 +883,8 @@ fn receive_input(validated: &ValidatedReceive) -> AdmissionInput<'_> {
         declared_delete_only: validated.receipt.delete_only,
         delete_only_label: "quarantine delete-only receipt",
         closure: &validated.closure,
+        command_refusals: (!validated.command_refusals.is_empty())
+            .then_some(&validated.command_refusals),
         validation_basis: None,
     }
 }
@@ -828,6 +928,7 @@ fn source_import_input(validated: &ValidatedSourceImport) -> AdmissionInput<'_> 
         declared_delete_only: validated.receipt.delete_only,
         delete_only_label: "source-import delete-only receipt",
         closure: &validated.closure,
+        command_refusals: None,
         validation_basis: None,
     }
 }
@@ -3389,7 +3490,13 @@ fn prepare_publication_from_snapshot(
 ) -> Result<PublicationPreparation, AdmissionError> {
     let model_request = model_request(context, &lowered.semantic, tx_id, closure)?;
     Ok(
-        match prepare_publication_fold(context, &lowered.semantic, &model_request, snapshot) {
+        match prepare_publication_fold(
+            context,
+            &lowered.semantic,
+            &model_request,
+            snapshot,
+            lowered.pre_fold_refusal,
+        ) {
             Err(code) => PublicationPreparation::Refuse(code),
             Ok(fold) => PublicationPreparation::Commit(Box::new(PreparedCommit {
                 request: model_request,
@@ -3406,9 +3513,13 @@ fn prepare_publication_fold(
     semantic: &fgit_authority::SemanticRequest,
     model_request: &TransactionRequest,
     snapshot: &AdmissionSnapshot,
+    pre_fold_refusal: Option<RefusalCode>,
 ) -> Result<TransactionFoldReport, RefusalCode> {
     if hides_any_target(snapshot, semantic) {
         return Err(RefusalCode::HiddenRefUnauthorized);
+    }
+    if let Some(code) = pre_fold_refusal {
+        return Err(code);
     }
     // A required protection verdict must exist before publication can proceed.
     // Compilation and evaluation errors are typed refusals, never skipped checks.
@@ -3897,6 +4008,9 @@ fn lower_input_checked(
                 Vec::new(),
             )?,
             idempotency_key: context.idempotency_key.clone(),
+            pre_fold_refusal: input
+                .command_refusals
+                .and_then(|map| map.values().next().copied()),
         }]);
     }
 
@@ -3921,6 +4035,9 @@ fn lower_input_checked(
                     Vec::new(),
                 )?,
                 idempotency_key: non_atomic_key(&context.idempotency_key, index)?,
+                pre_fold_refusal: input
+                    .command_refusals
+                    .and_then(|map| map.get(&index).copied()),
             })
         })
         .collect()
@@ -4425,6 +4542,9 @@ const fn refusal_message(code: RefusalCode) -> &'static [u8] {
         RefusalCode::RefNameInvalid => b"invalid ref name",
         // Upstream receive-pack's exact wording for a directory/file conflict.
         RefusalCode::RefNameConflict => b"refname conflict",
+        // Upstream receive-pack's exact wording when a shallow push requires a
+        // commit parent missing from this principal's visible history.
+        RefusalCode::ShallowUpdateNotAllowed => b"shallow update not allowed",
         _ => b"admission refused",
     }
 }
@@ -4531,6 +4651,7 @@ mod hidden_ref_disclosure_tests {
             )
             .expect("a single-command request canonicalizes"),
             idempotency_key: guard_context().idempotency_key,
+            pre_fold_refusal: None,
         }
     }
 
@@ -5716,6 +5837,7 @@ mod tests {
             request,
             receipt,
             closure,
+            command_refusals: BTreeMap::new(),
         }
     }
 

@@ -157,6 +157,7 @@ fn publish_terminal_record(
     let lowered = LoweredRequest {
         semantic,
         idempotency_key: context.idempotency_key.clone(),
+        pre_fold_refusal: None,
     };
     let PublicationPreparation::Commit(prepared) = crate::prepare_publication_from_snapshot(
         &context,

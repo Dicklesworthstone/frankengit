@@ -17,10 +17,12 @@ mod typed_closure;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+#[cfg(test)]
+use fgit_admission::validate_receive_at_basis;
 use fgit_admission::{
-    AdmissionError, BasisBoundValidatedReceive, PermittedObjectClosure, QuarantineValidator,
-    ReceiveValidationAuthority, ValidatedClosure, permitted_object_closure_root,
-    validate_receive_at_basis,
+    AdmissionError, BasisBoundValidatedReceive, CommandScopedValidation, PermittedObjectClosure,
+    QuarantineValidator, ReceiveValidationAuthority, ValidatedClosure,
+    permitted_object_closure_root, validate_receive_with_shallows_at_basis,
 };
 use fgit_chronicle::PublicationBasis;
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, ParsedObject};
@@ -36,6 +38,7 @@ use fgit_pack::{
 #[cfg(test)]
 use fgit_types::GitHashAlgorithm;
 use fgit_types::{GitOid, RefusalCode};
+use fgit_wire::AnyGitOid;
 use fgit_wire::receive::{
     QuarantineReceipt, ReceiveError, ReceiveQuarantineHandoff, ReceiveRequest,
 };
@@ -104,6 +107,7 @@ impl<'node> ProductionReceiveQuarantineHandoff<'node> {
         request: &ReceiveRequest,
         pack: Option<&QuarantinedPack>,
         receipt: &QuarantineReceipt,
+        client_shallows: &[AnyGitOid],
         deadline: &mut impl Deadline,
     ) -> Result<(), ReceiveError> {
         if self.validated.is_some() {
@@ -111,10 +115,11 @@ impl<'node> ProductionReceiveQuarantineHandoff<'node> {
                 state: fgit_wire::receive::ReceivePhase::Complete,
             });
         }
-        let validated = validate_receive_at_basis(
+        let validated = validate_receive_with_shallows_at_basis(
             request,
             pack,
             receipt,
+            client_shallows,
             &self.validation_basis,
             &self.validator,
             deadline,
@@ -204,7 +209,7 @@ impl ReceiveQuarantineHandoff for ProductionReceiveQuarantineHandoff<'_> {
         // receive path uses handoff_with_deadline below; direct deterministic
         // verification remains bounded by the validator's resource limits.
         let mut continuing = || true;
-        self.validate(request, pack, receipt, &mut continuing)
+        self.validate(request, pack, receipt, &[], &mut continuing)
     }
 
     fn handoff_with_deadline(
@@ -215,7 +220,19 @@ impl ReceiveQuarantineHandoff for ProductionReceiveQuarantineHandoff<'_> {
         deadline: &mut dyn Deadline,
     ) -> Result<(), ReceiveError> {
         let mut forwarded = ForwardedDeadline { deadline };
-        self.validate(request, pack, receipt, &mut forwarded)
+        self.validate(request, pack, receipt, &[], &mut forwarded)
+    }
+
+    fn handoff_with_deadline_and_shallows(
+        &mut self,
+        request: &ReceiveRequest,
+        pack: Option<&QuarantinedPack>,
+        receipt: &QuarantineReceipt,
+        client_shallows: &[AnyGitOid],
+        deadline: &mut dyn Deadline,
+    ) -> Result<(), ReceiveError> {
+        let mut forwarded = ForwardedDeadline { deadline };
+        self.validate(request, pack, receipt, client_shallows, &mut forwarded)
     }
 }
 
@@ -1044,6 +1061,21 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
         receipt: &QuarantineReceipt,
         deadline: &mut impl Deadline,
     ) -> Result<ValidatedClosure, RefusalCode> {
+        let validated = self.validate_receive_commands(request, pack, receipt, &[], deadline)?;
+        if !validated.command_refusals.is_empty() {
+            return Err(RefusalCode::ObjectClosureIncomplete);
+        }
+        Ok(validated.closure)
+    }
+
+    fn validate_receive_commands(
+        &self,
+        request: &ReceiveRequest,
+        pack: Option<&QuarantinedPack>,
+        receipt: &QuarantineReceipt,
+        client_shallows: &[AnyGitOid],
+        deadline: &mut impl Deadline,
+    ) -> Result<CommandScopedValidation, RefusalCode> {
         checkpoint(deadline)?;
         if receipt.delete_only != request.deletes_only() {
             return Err(RefusalCode::PackFramingInvalid);
@@ -1055,7 +1087,10 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
             return if request.requires_pack() {
                 Err(RefusalCode::ObjectClosureIncomplete)
             } else {
-                Self::empty_closure()
+                Ok(CommandScopedValidation {
+                    closure: Self::empty_closure()?,
+                    command_refusals: BTreeMap::new(),
+                })
             };
         };
         if pack.format != receipt.object_format || pack.format != self.node.object_format {
@@ -1073,28 +1108,64 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
             self.verified_pack_objects(pack, &bases, deadline)?;
         let in_pack_delta_bases = Self::in_pack_delta_bases(pack, &ids_at_offset, deadline)?;
         let independent = reused_targets::independent_uploads(pack, &ids_at_offset, deadline)?;
-        let closure = self.reachable_uploaded_closure(
+        let (mut closure, command_refusals) = match self.reachable_uploaded_closure(
             request,
             &verified,
             &in_pack_delta_bases,
             &bases,
             &independent,
             deadline,
-        )?;
+        ) {
+            Ok(closure) => (closure, BTreeMap::new()),
+            Err(RefusalCode::ObjectClosureIncomplete) if !client_shallows.is_empty() => self
+                .per_command_shallow_closures(
+                    request,
+                    &verified,
+                    &in_pack_delta_bases,
+                    &bases,
+                    &independent,
+                    deadline,
+                )?,
+            Err(error) => return Err(error),
+        };
+        // For an atomic push with any shallow-refusal command, refuse the whole
+        // transaction without staging any object from the pack.
+        let atomic_refused = request.has_capability(b"atomic") && !command_refusals.is_empty();
+        if atomic_refused {
+            closure.clear();
+        }
         // The complete requested graph has passed native-kind and original
         // visibility checks. An operator may additionally require verified LFS
         // payload custody before any of this receive's objects are staged.
-        #[cfg(unix)]
-        self.validate_lfs_payloads(request, &verified, &mut spool, deadline)?;
-        #[cfg(not(unix))]
-        if self.node.service_config.receive_lfs_root().is_some() {
-            return Err(RefusalCode::DurabilityProfileUnavailable);
+        if !atomic_refused {
+            #[cfg(unix)]
+            if command_refusals.is_empty() {
+                self.validate_lfs_payloads(request, &verified, &mut spool, deadline)?;
+            } else {
+                let accepted_request = ReceiveRequest {
+                    commands: request
+                        .commands
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| !command_refusals.contains_key(index))
+                        .map(|(_, cmd)| cmd.clone())
+                        .collect(),
+                    capabilities: request.capabilities.clone(),
+                    push_options: request.push_options.clone(),
+                    certificate: request.certificate.clone(),
+                };
+                self.validate_lfs_payloads(&accepted_request, &verified, &mut spool, deadline)?;
+            }
+            #[cfg(not(unix))]
+            if self.node.service_config.receive_lfs_root().is_some() {
+                return Err(RefusalCode::DurabilityProfileUnavailable);
+            }
         }
         // Native-verified custody remains ineligible until placement's strong
         // payload collision defense succeeds, including its final concurrent
         // link check. Unreachable raw extras never pass placement and therefore
         // make this optional representation capture miss.
-        let mut all_objects_placed = pack.retained_bytes().is_some();
+        let mut all_objects_placed = command_refusals.is_empty() && pack.retained_bytes().is_some();
         if all_objects_placed {
             for id in verified.keys() {
                 checkpoint(deadline)?;
@@ -1131,7 +1202,9 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
         // reachable objects in fabric.  Immutable placement remains
         // non-authority, but only the fully validated exact closure may
         // acquire that responsibility.
-        self.stage_closure(&closure, &mut verified, &mut spool, deadline)?;
+        if !closure.is_empty() {
+            self.stage_closure(&closure, &mut verified, &mut spool, deadline)?;
+        }
         if let Some(pending) = pending_pack {
             let pending = pending.with_persistence(self.node.durable_received_pack_store());
             if let Some(staging) = self.staging {
@@ -1144,11 +1217,14 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
                     .map_err(map_pack_error)?;
             }
         }
-        Ok(ValidatedClosure {
-            object_closure_root: permitted_object_closure_root(&PermittedObjectClosure::new(
-                closure.clone(),
-            ))?,
-            objects: closure,
+        Ok(CommandScopedValidation {
+            closure: ValidatedClosure {
+                object_closure_root: permitted_object_closure_root(&PermittedObjectClosure::new(
+                    closure.clone(),
+                ))?,
+                objects: closure,
+            },
+            command_refusals,
         })
     }
 }

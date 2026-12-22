@@ -188,9 +188,9 @@ impl RefusalClass {
             RefusalCode::NativeObjectIdMismatch => Self::ObjectInvalidity,
 
             // A promised object was not in the admitted closure.
-            RefusalCode::ObjectClosureIncomplete | RefusalCode::ThinPackBaseMissing => {
-                Self::MissingPromisedObject
-            }
+            RefusalCode::ObjectClosureIncomplete
+            | RefusalCode::ThinPackBaseMissing
+            | RefusalCode::ShallowUpdateNotAllowed => Self::MissingPromisedObject,
 
             // Quotas, budgets, and admission bounds.
             RefusalCode::BudgetInsufficient

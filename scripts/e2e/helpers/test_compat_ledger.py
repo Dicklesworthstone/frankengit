@@ -188,7 +188,7 @@ class NativeCampaign(unittest.TestCase):
         self.registry = REGISTRY.read_bytes()
         self.expected = {s.split("\t", 1)[0] for s in self.registry.decode().splitlines()
                          if s.startswith("GCM-")}
-        self.assertEqual(len(self.expected), 57)
+        self.assertEqual(len(self.expected), 58)
         self.check_binary_labels()
         self.check_real_rows()
         self.check_runner_receipt()

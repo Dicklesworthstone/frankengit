@@ -82,7 +82,13 @@ impl<'input> SessionRequestClosure<'input> {
         });
         let request =
             model_request_with_promised_closure(context, &lowered.semantic, tx_id, objects)?;
-        match prepare_publication_fold(context, &lowered.semantic, &request, snapshot) {
+        match prepare_publication_fold(
+            context,
+            &lowered.semantic,
+            &request,
+            snapshot,
+            lowered.pre_fold_refusal,
+        ) {
             Ok(fold) => Ok(BatchPreparation::Commit(PreparedBatchCommit {
                 prepared: Box::new(PreparedCommit { request, fold }),
                 reusable: &mut self.objects,

@@ -100,6 +100,7 @@ fn folded(
         )
         .unwrap(),
         idempotency_key: IdempotencyKey::new(vec![ordinal]).unwrap(),
+        pre_fold_refusal: None,
     };
     let request = model_request(
         context,

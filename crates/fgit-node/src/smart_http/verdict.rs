@@ -19,6 +19,7 @@ use fgit_wire::receive::{
 pub(super) const fn command_verdict_phrase(code: RefusalCode) -> Option<&'static str> {
     Some(match code {
         RefusalCode::ObjectClosureIncomplete => "missing necessary objects",
+        RefusalCode::ShallowUpdateNotAllowed => "shallow update not allowed",
         RefusalCode::EvidenceInvalid | RefusalCode::EvidenceMissing => {
             "object graph failed validation"
         }
