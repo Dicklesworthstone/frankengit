@@ -36,13 +36,14 @@ const REPAIR_USAGE: &str = "usage: fg repair keygen <private-key-file>
        fg repair erase-key <private-key-file> --epoch <N>
        fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
          [--object-format sha1|sha256] [--expected-head <snapshot-token>]
-         [--repair-store <external-dir>] [--failure-domain <label>]
-         [--require-distinct-failure-domain] [--require-distinct-device]
-         [--key-file <private-key-file>] [--profile multi-tier|microsegment|striped-v2]
-         [--repair-overhead-per-mille <50..500>]
+         [--profile striped-v2|multi-tier|microsegment]
          [--stripe-k <2..16>] [--stripe-m <1..8>]
          [--domain-store <dir>...] [--allow-logical-domain-test-only]
          [--migrate-from-unstriped]
+         [--repair-store <external-dir>] [--failure-domain <label>]
+         [--require-distinct-failure-domain] [--require-distinct-device]
+         [--key-file <private-key-file>]
+         [--repair-overhead-per-mille <50..500>] [--allow-oversized-skip]
        fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
          [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
          [--repair-store <external-dir>] [--failure-domain <label>]
@@ -54,20 +55,29 @@ const REPAIR_USAGE: &str = "usage: fg repair keygen <private-key-file>
          [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
          [--drop-source-symbols <N>]
 
-`protect` encodes node objects across DUR-016 (<=8 KiB microsegments),
-multi-tier DUR-002 (<=68 KiB medium / <=4.125 MiB striped large segments), or
-DUR-002-STRIPED-V2 (`--profile striped-v2`, systematic (k, m) multi-domain
-striping + 4 MiB Merkle-bound ChunkedRaptorQManifest for arbitrary large blobs
-at <1.5x total storage across k+m strictly distinct failure domains) using
-secret fgit-crypto KeyLifecycle HMAC keys.
+`protect` defaults to DUR-002-STRIPED-V2 (`striped-v2`, systematic (k, m)
+multi-domain striping + 4 MiB Merkle-bound ChunkedRaptorQManifest for arbitrary
+large blobs at <1.5x total storage across k+m strictly distinct failure domains,
+default k=6 m=2 -> 8 `--domain-store` directories). With fewer failure domains,
+`protect` refuses and explains instead of claiming protection. To convert an
+existing legacy unstriped store safely without removing old copies before
+readback verification completes, pass `--migrate-from-unstriped` with k+m
+`--domain-store` directories. Legacy unstriped profiles (`--profile multi-tier`
+or `--profile microsegment`) remain available explicitly; skipping any object
+exceeding their 4.125 MiB ceiling reports `\"protection_complete\":false` and
+exits 5 unless `--allow-oversized-skip` is passed. LRC profiles remain opt-in
+and are never selected by default.
 `run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
-default). Pass --apply to restore damaged/missing objects only after verifying
-symbol MACs, original commitments, and revalidating the live RepositoryAuthorityHead.
+default); existing legacy unstriped stores remain readable and repairable
+without `--profile`. Pass --apply to restore damaged/missing objects only after
+verifying symbol MACs, original commitments, and revalidating the live
+RepositoryAuthorityHead.
 Repair validates the complete sorted inventory (at most 65536 entries), then loads
 at most 512 targets and 8 MiB of decoded target storage per page. --max-targets
 is an additional upper bound. A moved head, revoked/unknown key epoch, or changed
 custody refuses success.
-Exit 0: selected suffix complete and clean/repaired; 4: more targets remain;
+Exit 0: complete and clean/repaired; 5: incomplete protection (oversized objects
+skipped without --allow-oversized-skip); 4: more targets remain;
 3: suspect targets remain or dry-run repairable (takes precedence over 4); 2: error.";
 
 const COMPACT_USAGE: &str =
@@ -381,6 +391,7 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let mut allow_logical_domain_test_only = false;
     let mut migrate_from_unstriped = false;
     let mut no_heal_domains = false;
+    let mut allow_oversized_skip = false;
     let mut repair_overhead_per_mille: Option<u16> = None;
     let mut max_targets = None;
     let mut max_pages = None;
@@ -435,6 +446,12 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                     return Err("duplicate --no-heal-domains".into());
                 }
                 no_heal_domains = true;
+            }
+            "--allow-oversized-skip" if protect_mode => {
+                if allow_oversized_skip {
+                    return Err("duplicate --allow-oversized-skip".into());
+                }
+                allow_oversized_skip = true;
             }
             _ => {
                 let value = args
@@ -571,31 +588,50 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     if !trusted {
         return Err("--trusted-local is required for fg repair".into());
     }
-    if striped_profile {
+    let effective_striped = if protect_mode {
+        // `fg repair protect` defaults to `striped-v2` whenever no legacy
+        // unstriped profile (`--profile multi-tier|microsegment`) was chosen.
+        striped_profile || segment_profile_mode.is_none()
+    } else {
+        striped_profile
+    };
+    if effective_striped {
         if repair_store.is_some()
             || failure_domain_label.is_some()
             || require_distinct_failure_domain
             || require_distinct_device
             || repair_overhead_per_mille.is_some()
+            || allow_oversized_skip
             || max_targets.is_some()
             || max_pages.is_some()
             || cursor.is_some()
             || drop_source_symbols.is_some()
         {
-            return Err(
-                "unstriped repair flags cannot be combined with --profile striped-v2".into(),
-            );
+            return Err(if striped_profile {
+                "unstriped repair flags cannot be combined with --profile striped-v2".into()
+            } else {
+                "fg repair protect defaults to striped-v2 (1.413x overhead, full large-object support across k+m failure domains); legacy unstriped flags require explicitly passing --profile multi-tier or --profile microsegment".into()
+            });
         }
         let geometry = StripeGeometry::new(stripe_k.unwrap_or(6), stripe_m.unwrap_or(2))
             .map_err(|e| e.to_string())?;
         if domain_stores.len() != usize::from(geometry.total_shards()) {
-            return Err(format!(
-                "--profile striped-v2 requires exactly {} --domain-store directories (k={} + m={}), got {}",
-                geometry.total_shards(),
-                geometry.k,
-                geometry.m,
-                domain_stores.len()
-            ));
+            let required = geometry.total_shards();
+            return Err(if striped_profile {
+                format!(
+                    "--profile striped-v2 requires exactly {required} --domain-store directories (k={} + m={}), got {}",
+                    geometry.k,
+                    geometry.m,
+                    domain_stores.len()
+                )
+            } else {
+                format!(
+                    "fg repair protect defaults to striped-v2, which requires {required} separate --domain-store failure domains (k={} + m={}), got {}; refusing to claim protection with fewer failure domains (supply {required} --domain-store directories, or opt into legacy unstriped custody explicitly with --profile multi-tier or --profile microsegment)",
+                    geometry.k,
+                    geometry.m,
+                    domain_stores.len()
+                )
+            });
         }
         let format = format.unwrap_or(GitHashAlgorithm::Sha1);
         let node = open_service_node(storage, tenant, repository, format)?;
@@ -737,8 +773,9 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             .block_on(node.protect_raptorq_microsegments_in(&request, protect_opts));
         let close = node.shutdown().err().map(|e| e.to_string());
         let report = result.map_err(|e| e.to_string())?;
+        let protection_complete = report.objects_oversized_skipped == 0;
         let line = format!(
-            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"total_storage_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
+            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"protection_complete\":{},\"oversized_skip_allowed\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"total_storage_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
             quote(&report.authority_head.to_string()),
             quote(&head_token(report.authority_head)),
             quote(report.durable_class),
@@ -751,6 +788,8 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             report.objects_in_closure,
             report.objects_protected,
             report.objects_oversized_skipped,
+            protection_complete,
+            allow_oversized_skip,
             report.microsegments_created,
             report.tier0_microsegments_created,
             report.tier1_medium_segments_created,
@@ -765,10 +804,10 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             report.coding_beats_triple_replica,
             close.is_none(),
         );
-        if report.objects_oversized_skipped > 0 {
+        if !protection_complete {
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "warning: fg repair protect skipped {} object(s) exceeding the 4.125 MiB multi-tier RaptorQ segment ceiling; primary loss of those objects will NOT be recoverable from external custody",
+                "warning: fg repair protect skipped {} object(s) exceeding the 4.125 MiB legacy unstriped RaptorQ segment ceiling; primary loss of those objects will NOT be recoverable from external custody (use default striped-v2 across k+m failure domains for full large-object protection, or pass --allow-oversized-skip to accept incomplete protection)",
                 report.objects_oversized_skipped
             );
         }
@@ -776,7 +815,10 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         if let Some(error) = close {
             return Err(error);
         }
-        return Ok(0);
+        return Ok(legacy_protect_exit_code(
+            report.objects_oversized_skipped,
+            allow_oversized_skip,
+        ));
     }
 
     let options = NodeRepairOptions {
@@ -854,6 +896,17 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     } else {
         4
     })
+}
+
+const fn legacy_protect_exit_code(
+    objects_oversized_skipped: usize,
+    allow_oversized_skip: bool,
+) -> u8 {
+    if objects_oversized_skipped > 0 && !allow_oversized_skip {
+        5
+    } else {
+        0
+    }
 }
 
 pub fn run_compact(args: &[String]) -> Result<u8, String> {
@@ -1060,12 +1113,42 @@ mod tests {
         bad_overhead.extend(s(&["--repair-overhead-per-mille", "10"]));
         assert!(run_repair(&bad_overhead).is_err());
 
-        // Striped-v2 flags require --profile striped-v2.
+        // Plain `fg repair protect` defaults to striped-v2 and refuses with
+        // fewer than k+m (8) failure domains instead of silently claiming
+        // legacy protection.
+        let plain_err =
+            run_repair(&s(&base)).expect_err("plain protect must refuse without 8 domains");
+        assert!(
+            plain_err.contains("striped-v2") && plain_err.contains("8 separate --domain-store"),
+            "unexpected plain protect refusal: {plain_err}"
+        );
+
+        // Fewer than k+m domains under default striped-v2 refuses and explains.
+        let mut seven_domains = s(&base);
+        for i in 0..7 {
+            seven_domains.extend(s(&["--domain-store", &format!("/tmp/d{i}")]));
+        }
+        let seven_err = run_repair(&seven_domains).expect_err("7 domains must refuse for k=6,m=2");
+        assert!(seven_err.contains("got 7") && seven_err.contains("striped-v2"));
+
+        // Legacy unstriped flags without explicit `--profile multi-tier|microsegment`
+        // refuse rather than silently falling back from striped-v2.
+        let mut implicit_legacy = s(&base);
+        implicit_legacy.extend(s(&["--repair-store", "/tmp/ext"]));
+        let legacy_err = run_repair(&implicit_legacy)
+            .expect_err("unstriped flags without --profile must refuse");
+        assert!(
+            legacy_err.contains("--profile multi-tier")
+                && legacy_err.contains("--profile microsegment"),
+            "unexpected implicit legacy refusal: {legacy_err}"
+        );
+
+        // Striped-v2 flags on explicit `--profile multi-tier` are refused.
         let mut stray_striped = s(&base);
-        stray_striped.extend(s(&["--stripe-k", "6"]));
+        stray_striped.extend(s(&["--profile", "multi-tier", "--stripe-k", "6"]));
         assert!(run_repair(&stray_striped).is_err());
 
-        // Mixing unstriped --repair-store with --profile striped-v2 is refused.
+        // Mixing unstriped --repair-store or --allow-oversized-skip with striped-v2 is refused.
         let mut mixed = s(&base);
         mixed.extend(s(&[
             "--profile",
@@ -1074,6 +1157,10 @@ mod tests {
             "/tmp/ext",
         ]));
         assert!(run_repair(&mixed).is_err());
+
+        let mut striped_skip = s(&base);
+        striped_skip.extend(s(&["--profile", "striped-v2", "--allow-oversized-skip"]));
+        assert!(run_repair(&striped_skip).is_err());
 
         // Striped-v2 requires exactly k + m --domain-store flags.
         let mut too_few_domains = s(&base);
@@ -1088,5 +1175,12 @@ mod tests {
             "/tmp/d0",
         ]));
         assert!(run_repair(&too_few_domains).is_err());
+
+        // Skipping any object under legacy unstriped protection exits non-zero (5)
+        // unless `--allow-oversized-skip` is explicitly set.
+        assert_eq!(legacy_protect_exit_code(0, false), 0);
+        assert_eq!(legacy_protect_exit_code(0, true), 0);
+        assert_eq!(legacy_protect_exit_code(1, false), 5);
+        assert_eq!(legacy_protect_exit_code(3, true), 0);
     }
 }

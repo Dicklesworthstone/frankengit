@@ -625,6 +625,8 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                 "--require-distinct-failure-domain",
                 "--key-file",
                 key_file.to_str().unwrap(),
+                "--profile",
+                "multi-tier",
             ],
             0,
             "fg repair protect",

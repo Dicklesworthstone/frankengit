@@ -13,12 +13,53 @@ broader integration inventory in [RAPTORQ_PERMEATION_MAP.md](RAPTORQ_PERMEATION_
 ```text
 fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+  [--profile striped-v2|multi-tier|microsegment]
+  [--stripe-k <2..16>] [--stripe-m <1..8>]
+  [--domain-store <dir>...] [--allow-logical-domain-test-only]
+  [--migrate-from-unstriped]
+  [--repair-store <external-dir>] [--failure-domain <label>]
+  [--require-distinct-failure-domain] [--require-distinct-device]
+  [--key-file <private-key-file>] [--allow-oversized-skip]
 
 fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
   [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
   [--drop-source-symbols <N>]
 ```
+
+`fg repair protect` defaults to `striped-v2` (`DUR-002-STRIPED-V2`, systematic
+`(k, m)` multi-domain striping with default `k=6, m=2` requiring `8`
+`--domain-store` failure domains, ~1.413x measured storage overhead, and
+chunked protection for objects larger than `4.125 MiB`). When fewer than `k + m`
+failure domains are supplied, `fg repair protect` refuses with exit `2` and
+explains instead of silently falling back or claiming protection. Experimental
+LRC profiles remain opt-in and are never chosen by default.
+
+Existing legacy unstriped stores (`multi-tier` and `microsegment`) remain
+readable and repairable with `fg repair run`. Legacy unstriped protection can
+still be requested explicitly with `--profile multi-tier` or
+`--profile microsegment`; if any object exceeds the `4.125 MiB` legacy segment
+ceiling, `fg repair protect` reports `"protection_complete": false` in its JSON
+output and exits `5` unless `--allow-oversized-skip` is passed explicitly.
+
+### Converting an existing unstriped store to `striped-v2`
+
+Run `fg repair protect` with `k + m` `--domain-store` directories and
+`--migrate-from-unstriped`:
+
+```sh
+fg repair protect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local \
+  --domain-store /mnt/dom0 --domain-store /mnt/dom1 --domain-store /mnt/dom2 \
+  --domain-store /mnt/dom3 --domain-store /mnt/dom4 --domain-store /mnt/dom5 \
+  --domain-store /mnt/dom6 --domain-store /mnt/dom7 \
+  --migrate-from-unstriped
+```
+
+Migration encodes every object in the current closure into the striped failure
+domains, verifies readback of every manifest and shard digest across all
+`k + m` domains before writing the root-last `striped_profile.active` marker,
+and keeps legacy `.rq` custody intact on disk (`"legacy_unstriped_retained": true`)
+so old copies are never removed before the new ones are verified.
 
 `protect` reports the selected authority head, protected and skipped object
 counts, manifest identities, and exact storage-amplification quantities. `run`
@@ -90,7 +131,8 @@ still costs work proportional to the complete bounded inventory, so
 
 | Exit status | Meaning |
 | --- | --- |
-| `0` | The selected suffix completed with no unresolved suspects in this call. |
+| `0` | The selected suffix completed with no unresolved suspects in this call (or `protect` completed with zero skipped objects / `--allow-oversized-skip`). |
+| `5` | `fg repair protect` under a legacy unstriped profile skipped one or more objects exceeding `4.125 MiB` without `--allow-oversized-skip` (`"protection_complete": false`). |
 | `4` | This window completed cleanly and `next_cursor` selects remaining targets. |
 | `3` | This call has unresolved suspects, including dry-run repairable, refused or deferred repairs; this takes precedence over status 4. |
 | `2` | Invalid request, cancellation, stale basis, changed custody or another refusal. |
