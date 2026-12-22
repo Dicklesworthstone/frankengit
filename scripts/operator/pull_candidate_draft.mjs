@@ -13,7 +13,7 @@ export async function draftCandidateReview(input, bundle, selection, options = {
     if (!['approve', 'request-changes', 'merge'].includes(selection?.action)) candidateFail('explicit_candidate_draft_action_required');
     const merge = selection.action === 'merge';
     candidateKeys(selection, ['action', 'principal_id', 'candidate_commit', ...(merge ? ['method', 'required_reviewers'] : ['reason', 'method'])],
-      ['action', 'principal_id', 'candidate_commit', ...(merge ? ['method', 'required_reviewers'] : ['reason'])]);
+      ['action', 'principal_id', 'candidate_commit', ...(merge ? ['method'] : ['reason'])]);
     // Detach choices before the asynchronous native commit/body hash checks.
     const choice = candidateJson(Buffer.from(candidateCanonical(selection)), 512 * 1024);
     const checked = await validateCandidateCapture(input, bundle); check();
@@ -36,7 +36,7 @@ export async function draftCandidateReview(input, bundle, selection, options = {
       fields[name] = data[name];
     }
     if (merge) {
-      fields.method = choice.method; fields.required_reviewers = choice.required_reviewers;
+      fields.method = choice.method; fields.required_reviewers = choice.required_reviewers ?? [];
     } else {
       // Absence is meaningful only because validation exhausted every retained
       // reviewer page. Stale prior votes still own their exact stream version.

@@ -37,7 +37,7 @@ read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,revie
 |---|---|
 | `reviews-read` | Read visible review streams, including exact candidate coordinates and retained snapshots. |
 | `reviews-write` | Submit or withdraw this authenticated principal's own exact-candidate vote. |
-| `merges-write` | Submit a reviewed merge and choose its additional nonempty named-reviewer requirements. |
+| `merges-write` | Submit a merge (merge commit, squash, or rebase) governed by canonical branch protection, with optional additional named-reviewer requirements. |
 
 No scope implies another. PR metadata access does not grant review or merge
 access. Merge permission grants neither voting nor reading reviews. Git push
@@ -46,11 +46,20 @@ an explicit CODE-PUBLICATION capability even when Git receive-pack is disabled:
 `--allow-receive` gates Git pushes, not this separately granted native operation.
 All routes still require `--allow-pulls`; older serving entry points disable them.
 
-A merger must be trusted to select additional reviewer requirements. The core
-rejects empty sets, duplicate reviewers and submitter/opener self-approval.
-Mandatory protected-branch requirements cannot be removed by submitting a
-smaller list. Only explicitly required and mandatory reviewers are enforced;
-this is not an implicit veto by every principal who has ever reviewed a PR.
+Canonical branch protection governs mandatory review at the attempted
+publication basis and again on every CAS retry. A merger may omit
+`required_reviewer` (or submit an empty list) to let canonical branch
+protection decide: when no branch review rule applies to the target branch,
+the merge proceeds and both the sealed request and receipt record
+`no review required by policy <digest>`; when a branch review rule applies,
+that rule is enforced as strictly as ever and the submitter's or opener's own
+approval never counts (even via a second token for the same principal).
+A merger may also supply 1–32 extra `required_reviewer` entries to ask for
+MORE review than policy requires, never less. Duplicates and the submitter
+itself are rejected. Mandatory protected-branch requirements cannot be weakened
+or bypassed by omitting or shortening `required_reviewer`. Only explicitly
+required and mandatory reviewers are enforced; this is not an implicit veto by
+every principal who has ever reviewed a PR.
 Policy administration uses the separately enabled and independently scoped
 [HTTP protection API](HTTP_PROTECTION_API.md); review and merge grants do not
 authorize changing mandatory requirements.
@@ -108,10 +117,22 @@ being withdrawn. Reasons are bounded to 16 KiB of UTF-8; request-changes and
 withdrawal require nonblank text. The PR version and review-stream version are
 independent: casting a vote does not increment the PR's metadata version.
 
-Merge commands instead require one to 32 repeated `required_reviewer` fields,
-each a lowercase 32-hex-character principal ID. The set is sorted canonically;
-duplicates and the submitter are rejected. It is sealed together with the
-candidate and policy epoch. Changing the set is not an identical retry.
+Merge commands accept zero to 32 repeated `required_reviewer` fields,
+each a lowercase 32-hex-character principal ID. When omitted, canonical branch
+protection governs review at every attempted publication basis: if no branch
+review rule applies, the sealed request and JSON receipt record
+`review_policy_note: "no review required by policy <digest>"` and
+`review_policy_digest: "<digest>"`; if a branch rule applies, its reviewer
+quorum, path review rules, checks, and authentication rules are enforced and
+recorded. When 1–32 reviewers are supplied, the set is sorted canonically
+(duplicates and the submitter are rejected), sealed using the historical
+`merge.required-candidate-reviewers.v1` scope so old sealed requests replay to
+their original outcome, and enforced IN ADDITION to canonical branch
+protection. Changing or omitting reviewers is a different seal, never an
+identical retry. `GET {REPO_URL}/api/v1/pulls/{number}` also reports a
+read-only `merge_review_policy` summary at the selected snapshot so clients and
+the browser UI can display whether branch protection requires review before
+the merge button is pressed.
 
 The merge command also accepts optional `method=merge-commit` (the default),
 `method=squash`, or `method=rebase`. The method is sealed into retry identity and

@@ -51,6 +51,7 @@ pub use notifications::{
     NotificationThreadView,
 };
 pub use pull_request::PreparedPullRequestRebaseBundle;
+pub use pull_request::ReviewedMergePublication;
 pub use pull_request::{
     PullRequestCheckEvidence, PullRequestChecksPage, PullRequestChecksReadRefusal,
     WorkflowCheckSummary,

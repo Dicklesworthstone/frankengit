@@ -419,13 +419,13 @@ export class PullClient {
     return this.#stage(number, action, { ...fields, expected_version: version, reason,
       ...(method === 'rebase' ? { method } : {}) }, action === 'withdraw' ? null : bundle);
   }
-  async stageMerge(requiredReviewers) {
+  async stageMerge(requiredReviewers = []) {
     if (!this.connected || !this.#artifact) fail('Inspect the exact candidate before preparing a merge.');
     const { number, fields, bundle } = this.#artifact;
     const method = candidateMethod(this.#artifact);
     if (method === 'fast-forward-only') fail('An existing source-tip candidate requires explicit fast-forward publication.');
-    // Caller-selected reviewers are explicit requirements, not inferred votes.
-    // The node independently enforces opener/submitter and current-policy gates.
+    // Caller-selected reviewers are optional extra requirements beyond canonical
+    // branch protection. When empty, current branch protection governs the merge.
     return this.#stage(number, 'merge', { ...fields, required_reviewer: requiredReviewers,
       ...(method === 'squash' || method === 'rebase' ? { method } : {}) }, bundle);
   }

@@ -36,8 +36,9 @@ export function collaborationCommand(action, fields) {
   keys(fields, [...SUBJECT_FIELDS, 'merge_base', 'candidate_commit', 'method', ...(action === 'merge' ? ['required_reviewer'] : ['expected_version', 'reason'])]);
   const result = { ...subject(fields), merge_base: oid(fields.merge_base, fields.object_format), candidate_commit: oid(fields.candidate_commit, fields.object_format) };
   if (action === 'merge') {
-    if (!Array.isArray(fields.required_reviewer) || !fields.required_reviewer.length || fields.required_reviewer.length > 32) fail('Select 1 through 32 explicit required reviewers.');
-    result.required_reviewer = fields.required_reviewer.map(principal).sort();
+    const rawReviewers = fields.required_reviewer === undefined ? [] : fields.required_reviewer;
+    if (!Array.isArray(rawReviewers) || rawReviewers.length > 32) fail('Select 0 through 32 explicit extra required reviewers.');
+    result.required_reviewer = rawReviewers.map(principal).sort();
     if (new Set(result.required_reviewer).size !== result.required_reviewer.length) fail('Duplicate required reviewer.');
     if (Object.hasOwn(fields, 'method')) result.method = mergeMethod(fields.method);
   } else {
@@ -150,6 +151,12 @@ export function publication(reply, pending, status) {
       const expectedMethod = Object.hasOwn(fields, 'method') ? mergeMethod(fields.method) : 'merge-commit';
       if (mergeMethod(reply.method === undefined ? 'merge-commit' : reply.method) !== expectedMethod) fail('Terminal merge method changed.');
       if (!Array.isArray(reply.required_reviewers) || JSON.stringify(reply.required_reviewers) !== JSON.stringify(fields.required_reviewer)) fail('Terminal reviewer requirements changed.');
+      if (Object.hasOwn(reply, 'review_policy_note') && reply.review_policy_note !== null) {
+        text(reply.review_policy_note, 512, 'review policy note', true);
+      }
+      if (Object.hasOwn(reply, 'review_policy_digest') && reply.review_policy_digest !== null) {
+        opaque(reply.review_policy_digest);
+      }
     } else {
       if (reply.required_reviewers !== null) fail('Review unexpectedly contains merge requirements.');
       if ((fields.method === 'rebase' && reply.method !== 'rebase') ||
@@ -166,7 +173,8 @@ export function publication(reply, pending, status) {
     if (reply.repository_commit_id !== null) fail('Conflicting terminal decisions.');
   }
   return { terminal: true, outcome: reply.outcome, tx: reply.tx_id, principal: reply.principal_id,
-    rcr: reply.repository_commit_id, refusal: reply.refusal_code, deliveryAcknowledged: null };
+    rcr: reply.repository_commit_id, refusal: reply.refusal_code,
+    reviewPolicyNote: reply.review_policy_note ?? null, deliveryAcknowledged: null };
 }
 export function recovery(reply, pending) {
   record(reply);

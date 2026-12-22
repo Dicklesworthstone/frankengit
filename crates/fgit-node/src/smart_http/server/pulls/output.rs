@@ -1,6 +1,7 @@
 //! Native PR JSON is data, not HTML. Build and check the entire bounded reply
 //! before emitting success; never turn a truncated page into a complete one.
 
+use fgit_admission::merge::native::protection::DerivedBranchReviewRequirement;
 use fgit_admission::merge::native::pull_request::{PullRequestPage, PullRequestView};
 use fgit_authority::TerminalOutcome;
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
@@ -284,12 +285,56 @@ pub(super) fn search(
     Ok(out)
 }
 
+fn merge_review_policy_json(policy: &DerivedBranchReviewRequirement) -> String {
+    match policy {
+        DerivedBranchReviewRequirement::NoReviewRequired {
+            policy_epoch,
+            policy_digest,
+        } => format!(
+            concat!(
+                "{{\"policy_epoch\":{},\"policy_digest\":{},\"review_required\":false,",
+                "\"required_approvals\":0,\"eligible_reviewers\":[],\"path_review_rules\":0,",
+                "\"require_authenticated_reviewers\":false,\"note\":{}}}"
+            ),
+            policy_epoch.get(),
+            quote(&policy_digest.to_string()),
+            quote(&policy.policy_note()),
+        ),
+        DerivedBranchReviewRequirement::ReviewRequired {
+            policy_epoch,
+            policy_digest,
+            required_approvals,
+            reviewers,
+            path_review_rules,
+            require_authenticated_reviewers,
+        } => format!(
+            concat!(
+                "{{\"policy_epoch\":{},\"policy_digest\":{},\"review_required\":true,",
+                "\"required_approvals\":{},\"eligible_reviewers\":[{}],\"path_review_rules\":{},",
+                "\"require_authenticated_reviewers\":{},\"note\":{}}}"
+            ),
+            policy_epoch.get(),
+            quote(&policy_digest.to_string()),
+            required_approvals,
+            reviewers
+                .iter()
+                .map(|id| quote(&id.to_string()))
+                .collect::<Vec<_>>()
+                .join(","),
+            path_review_rules,
+            require_authenticated_reviewers,
+            quote(&policy.policy_note()),
+        ),
+    }
+}
+
 pub(super) fn show(
     node: &OneNode,
     number: PullRequestNumber,
     expected: Option<RepositoryAuthorityHeadId>,
     rendered: Option<Rendering>,
     result: &PullRequestPage,
+    merge_review_policy: Option<&DerivedBranchReviewRequirement>,
     maximum: usize,
 ) -> Result<(bool, String), ApiError> {
     validate_page(
@@ -307,17 +352,27 @@ pub(super) fn show(
         .pull_requests
         .first()
         .filter(|row| row.number == number);
+    let policy_field = match merge_review_policy {
+        Some(policy) if row.is_some() => {
+            format!(
+                ",\"merge_review_policy\":{}",
+                merge_review_policy_json(policy)
+            )
+        }
+        _ => String::new(),
+    };
     let mut out = String::new();
     append(
         &mut out,
         &format!(
-            "{{\"type\":\"pull_request\",{},\"number\":{},\"found\":{},\"pull_request\":{} }}",
+            "{{\"type\":\"pull_request\",{},\"number\":{},\"found\":{},\"pull_request\":{}{} }}",
             header(node, result.source_head, expected)?,
             number.get(),
             row.is_some(),
             row.map(|value| view(value, rendered))
                 .transpose()?
-                .unwrap_or_else(|| "null".to_owned())
+                .unwrap_or_else(|| "null".to_owned()),
+            policy_field
         ),
         maximum,
     )?;

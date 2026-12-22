@@ -8,6 +8,7 @@ use super::{
 };
 use crate::OneNode;
 use fgit_admission::merge::native::NativeMergeMethod;
+use fgit_admission::merge::native::protection::DerivedBranchReviewRequirement;
 use fgit_admission::merge::native::pull_request::reviews::ReviewPage;
 use fgit_authority::TerminalOutcome;
 use fgit_forge::event::review::{ReviewDecision, ReviewFreshness, ReviewSubject};
@@ -212,6 +213,7 @@ pub(super) fn mutation(
     command: &Command,
     tx: TxId,
     terminal: TerminalOutcome,
+    derived_policy: Option<&DerivedBranchReviewRequirement>,
 ) -> String {
     let rebase_review = matches!(command, Command::RebaseReview(_));
     let (family, action, version, submitted, binding, reviewers, method_field) = match command {
@@ -248,33 +250,42 @@ pub(super) fn mutation(
         Command::Merge {
             subject,
             candidate,
-            required,
+            required_reviewers,
             method,
-        } => (
-            "reviewed_merge_publication",
-            "merge",
-            "null".into(),
-            subject,
-            Some(*candidate),
-            format!(
-                "[{}]",
-                required
-                    .reviewers()
-                    .iter()
-                    .map(|id| quote(&id.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            format!(
-                ",\"method\":{}",
-                quote(match method {
-                    NativeMergeMethod::MergeCommit => "merge-commit",
-                    NativeMergeMethod::Squash => "squash",
-                    NativeMergeMethod::Rebase => "rebase",
-                    NativeMergeMethod::FastForwardOnly => "fast-forward-only/v1",
-                })
-            ),
-        ),
+        } => {
+            let policy_fields = match derived_policy {
+                Some(policy) => format!(
+                    ",\"review_policy_digest\":{},\"review_policy_note\":{}",
+                    quote(&policy.policy_digest().to_string()),
+                    quote(&policy.policy_note()),
+                ),
+                None => String::new(),
+            };
+            (
+                "reviewed_merge_publication",
+                "merge",
+                "null".into(),
+                subject,
+                Some(*candidate),
+                format!(
+                    "[{}]",
+                    required_reviewers
+                        .iter()
+                        .map(|id| quote(&id.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                format!(
+                    ",\"method\":{}{policy_fields}",
+                    quote(match method {
+                        NativeMergeMethod::MergeCommit => "merge-commit",
+                        NativeMergeMethod::Squash => "squash",
+                        NativeMergeMethod::Rebase => "rebase",
+                        NativeMergeMethod::FastForwardOnly => "fast-forward-only/v1",
+                    })
+                ),
+            )
+        }
     };
     let (outcome, commit, refusal, code, code_point) = match terminal.outcome {
         DecisionOutcome::Committed {

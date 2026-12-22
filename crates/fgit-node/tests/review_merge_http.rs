@@ -537,3 +537,479 @@ fn a_merge_grant_and_weaker_requested_reviewer_list_cannot_bypass_mandatory_prot
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn solo_maintainer_merges_unprotected_branch_with_merge_squash_and_rebase_and_recovers_after_later_rule()
+ {
+    use fgit_forge::event::review::{CandidateBinding, ReviewSubject};
+    use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter, RebasePreparation};
+    use fgit_forge::preparation::{
+        MergeCommitStyle, MergeMetadata, MergePreparation, MergeProfile,
+    };
+    use fgit_wire::visibility::RefVisibility;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // 1. Merge-commit + lost-reply retry after a branch rule is added meanwhile (AC 1 & AC 7).
+        {
+            let root = Scratch::new();
+            let config = root.config(format);
+            let (node, candidate) = prepared(&root, format);
+            let path = root.0.join("credentials");
+            let head = grants(&node, &path);
+            replace(
+                &path,
+                &(head
+                    + &row(
+                        'a',
+                        OWNER,
+                        "outcomes-read,pulls-read,pulls-write,merges-write",
+                    )),
+            );
+            let server = Server::start(node, &path, 3, true, false);
+            open(&server.client, &candidate); // 1
+            let pr_before = get(&server.client, "/api/v1/pulls/1", 'a'); // 2
+            status(&pr_before, 200);
+            assert!(
+                pr_before
+                    .body
+                    .contains("\"merge_review_policy\":{\"policy_epoch\":1")
+                    && pr_before.body.contains("\"review_required\":false")
+                    && pr_before.body.contains("no review required by policy alg:"),
+                "GET /pulls/1 must show unprotected merge_review_policy before button press: {}",
+                pr_before.body
+            );
+            // Solo account omits `required_reviewer` completely -> merge commit succeeds!
+            let solo_form = merge_form(&candidate, &[]);
+            let merged = send(
+                &server.client,
+                "merge",
+                'a',
+                "solo-merge-commit",
+                &solo_form,
+                Some(&candidate.bundle),
+                false,
+            ); // 3
+            accepted(&merged);
+            assert!(merged.body.contains("\"required_reviewers\":[]"));
+            assert!(merged.body.contains("\"method\":\"merge-commit\""));
+            assert!(merged.body.contains("no review required by policy alg:"));
+            let _ = server.finish();
+
+            // AC 7: Now add a branch rule advancing policy_epoch 1 -> 2, then retry
+            // the exact lost-reply merge request with the same key -> returns the
+            // FIRST committed decision!
+            let node = reopen(&config);
+            let prot_cmd = ProtectionCommand {
+                expected_version: ExpectedVersion::NewStream,
+                expected_epoch: candidate.epoch,
+                protection: ReviewProtection {
+                    ref_policy: None,
+                    administrators: vec![OWNER],
+                    branches: vec![ProtectedBranch {
+                        path_reviews: Vec::new(),
+                        required_candidate_checks: Vec::new(),
+                        require_merge_queue: false,
+                        required_approvals: 1,
+                        required_checks: Vec::new(),
+                        name: candidate.data.target_ref.clone(),
+                        reviewers: vec![REVIEWER],
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
+                        require_authenticated_reviewers: false,
+                    }],
+                },
+            };
+            let prot_session = LoopbackReceiveSession::authenticated(
+                OWNER,
+                IdempotencyKey::new(b"add-rule-after-solo-merge".to_vec()).unwrap(),
+            );
+            let (_, prot_out) = node
+                .runtime()
+                .block_on(node.admit_review_protection_durable_in(
+                    &node.request_context(),
+                    &prot_session,
+                    &prot_cmd,
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(matches!(
+                prot_out.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
+
+            let server = Server::start(node, &path, 1, true, false);
+            let retry = send(
+                &server.client,
+                "merge",
+                'a',
+                "solo-merge-commit",
+                &solo_form,
+                None,
+                false,
+            ); // 1
+            assert_eq!(
+                retry, merged,
+                "retry after lost reply must return first committed decision even after rule added"
+            );
+            let _ = server.finish();
+        }
+
+        // 2. Solo squash merge on unprotected branch (AC 1).
+        {
+            let root = Scratch::new();
+            let config = root.config(format);
+            let (node, data) = fixture(&root, format);
+            let metadata = MergeMetadata {
+                author: "Solo <solo@example.invalid>".into(),
+                committer: "Solo <solo@example.invalid>".into(),
+                timestamp: 2,
+                message: b"solo squash\n".to_vec(),
+            };
+            let built = node
+                .runtime()
+                .block_on(node.prepare_merge_bundle_with_options_in(
+                    &node.request_context(),
+                    &data.target_ref,
+                    &data.source_ref,
+                    &RefVisibility::new(),
+                    &metadata,
+                    Default::default(),
+                    MergeProfile::PathMergeV1,
+                    MergeCommitStyle::Squash,
+                ))
+                .unwrap();
+            let MergePreparation::Clean(plan) = built.outcome else {
+                panic!("clean squash");
+            };
+            let epoch = node
+                .runtime()
+                .block_on(node.materialize_admission())
+                .unwrap()
+                .basis()
+                .body()
+                .policy_epoch;
+            let candidate = Candidate {
+                data,
+                binding: CandidateBinding {
+                    merge_base: plan.base,
+                    commit: plan.commit,
+                },
+                epoch,
+                bundle: built.bundle.unwrap(),
+            };
+            let path = root.0.join("credentials");
+            let head = grants(&node, &path);
+            replace(
+                &path,
+                &(head + &row('a', OWNER, "pulls-read,pulls-write,merges-write")),
+            );
+            let server = Server::start(node, &path, 2, true, false);
+            open(&server.client, &candidate);
+            let squash_form = merge_form(&candidate, &[]) + "&method=squash";
+            let merged = send(
+                &server.client,
+                "merge",
+                'a',
+                "solo-squash",
+                &squash_form,
+                Some(&candidate.bundle),
+                false,
+            );
+            accepted(&merged);
+            assert!(merged.body.contains("\"method\":\"squash\""));
+            assert!(merged.body.contains("no review required by policy alg:"));
+            let _ = server.finish();
+            let node = reopen(&config);
+            assert_eq!(
+                node.runtime()
+                    .block_on(node.materialize_admission())
+                    .unwrap()
+                    .snapshot()
+                    .refs[&candidate.data.target_ref],
+                candidate.binding.commit
+            );
+            node.shutdown().unwrap();
+        }
+
+        // 3. Solo rebase merge on unprotected branch (AC 1).
+        {
+            let root = Scratch::new();
+            let config = root.config(format);
+            let (node, base_cand) = prepared(&root, format);
+            let open_session = LoopbackReceiveSession::authenticated(
+                OWNER,
+                IdempotencyKey::new(b"open-solo-rebase".to_vec()).unwrap(),
+            );
+            let (_, open_out) = node
+                .runtime()
+                .block_on(node.admit_pull_request_durable_in(
+                    &node.request_context(),
+                    &open_session,
+                    &PullRequestCommand {
+                        number: PullRequestNumber::FIRST,
+                        expected_version: ExpectedVersion::NewStream,
+                        action: PullRequestAction::Open,
+                        data: base_cand.data.clone(),
+                    },
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(matches!(
+                open_out.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
+            let subject = ReviewSubject {
+                pull_request: PullRequestNumber::FIRST,
+                pull_request_version: fgit_forge::AggregateVersion::FIRST,
+                source_ref: base_cand.data.source_ref.clone(),
+                target_ref: base_cand.data.target_ref.clone(),
+                source_tip: base_cand.data.source_tip,
+                target_tip: base_cand.data.target_tip,
+                policy_epoch: base_cand.epoch,
+            };
+            let rebased = node
+                .runtime()
+                .block_on(node.prepare_pull_request_rebase_bundle_in(
+                    &node.request_context(),
+                    &subject,
+                    &RefVisibility::new(),
+                    base_cand.binding.merge_base,
+                    &RebaseCommitter {
+                        identity: "Solo Rebaser <solo@example.invalid>".into(),
+                        timestamp: 19,
+                    },
+                    Default::default(),
+                    EmptyCommitPolicy::Stop,
+                ))
+                .unwrap();
+            let RebasePreparation::Clean(plan) = rebased.preparation.outcome else {
+                panic!("clean rebase");
+            };
+            let candidate = Candidate {
+                data: base_cand.data,
+                binding: CandidateBinding {
+                    merge_base: base_cand.binding.merge_base,
+                    commit: plan.commit,
+                },
+                epoch: base_cand.epoch,
+                bundle: rebased.preparation.bundle.unwrap(),
+            };
+            let path = root.0.join("credentials");
+            let head = grants(&node, &path);
+            replace(
+                &path,
+                &(head + &row('a', OWNER, "pulls-read,pulls-write,merges-write")),
+            );
+            let server = Server::start(node, &path, 1, true, false);
+            let rebase_form = merge_form(&candidate, &[]) + "&method=rebase";
+            let merged = send(
+                &server.client,
+                "merge",
+                'a',
+                "solo-rebase",
+                &rebase_form,
+                Some(&candidate.bundle),
+                false,
+            );
+            accepted(&merged);
+            assert!(merged.body.contains("\"method\":\"rebase\""));
+            assert!(merged.body.contains("no review required by policy alg:"));
+            let _ = server.finish();
+            let node = reopen(&config);
+            assert_eq!(
+                node.runtime()
+                    .block_on(node.materialize_admission())
+                    .unwrap()
+                    .snapshot()
+                    .refs[&candidate.data.target_ref],
+                candidate.binding.commit
+            );
+            node.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn omitted_reviewers_cannot_bypass_branch_rule_late_rule_or_self_approval_across_second_token() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // AC 3: Candidate prepared at epoch 1 (no rule); rule added advancing to epoch 2
+        // BEFORE publication -> merge omitting reviewers at epoch 1 is REFUSED at the new basis.
+        {
+            let root = Scratch::new();
+            let (node, mut candidate) = prepared(&root, format);
+            let open_session = LoopbackReceiveSession::authenticated(
+                OWNER,
+                IdempotencyKey::new(b"open-ac3".to_vec()).unwrap(),
+            );
+            let (_, out) = node
+                .runtime()
+                .block_on(node.admit_pull_request_durable_in(
+                    &node.request_context(),
+                    &open_session,
+                    &PullRequestCommand {
+                        number: PullRequestNumber::FIRST,
+                        expected_version: ExpectedVersion::NewStream,
+                        action: PullRequestAction::Open,
+                        data: candidate.data.clone(),
+                    },
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+            let stale_epoch_form = merge_form(&candidate, &[]);
+
+            // Add rule for 1 approval (naming OWNER and REVIEWER in the eligible pool
+            // so we ALSO test AC 4 self-approval via a second token of OWNER!).
+            let prot_cmd = ProtectionCommand {
+                expected_version: ExpectedVersion::NewStream,
+                expected_epoch: candidate.epoch,
+                protection: ReviewProtection {
+                    ref_policy: None,
+                    administrators: vec![OWNER],
+                    branches: vec![ProtectedBranch {
+                        path_reviews: Vec::new(),
+                        required_candidate_checks: Vec::new(),
+                        require_merge_queue: false,
+                        required_approvals: 1,
+                        required_checks: Vec::new(),
+                        name: candidate.data.target_ref.clone(),
+                        reviewers: vec![OWNER, REVIEWER],
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
+                        require_authenticated_reviewers: false,
+                    }],
+                },
+            };
+            let prot_session = LoopbackReceiveSession::authenticated(
+                OWNER,
+                IdempotencyKey::new(b"install-rule-ac234".to_vec()).unwrap(),
+            );
+            let (_, prot_out) = node
+                .runtime()
+                .block_on(node.admit_review_protection_durable_in(
+                    &node.request_context(),
+                    &prot_session,
+                    &prot_cmd,
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(matches!(
+                prot_out.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
+            candidate.epoch = node
+                .runtime()
+                .block_on(node.read_review_protection_in(&node.request_context()))
+                .unwrap()
+                .policy_epoch;
+
+            let path = root.0.join("credentials");
+            let head = grants(&node, &path);
+            // Token 'a' = OWNER (pulls + merges); Token 's' = SECOND token of SAME account OWNER (reviews-write);
+            // Token 'b' = REVIEWER (reviews-write); Token 'e' = SECOND (reviews-write).
+            replace(
+                &path,
+                &(head
+                    + &row('a', OWNER, "pulls-read,pulls-write,merges-write")
+                    + &row('s', OWNER, "reviews-write")
+                    + &row('b', REVIEWER, "reviews-write")
+                    + &row('e', SECOND, "reviews-write")),
+            );
+            let server = Server::start(node, &path, 8, true, false);
+
+            // Browser/HTTP read shows protected branch policy BEFORE merge button is pressed!
+            let pr = get(&server.client, "/api/v1/pulls/1", 'a'); // 1
+            status(&pr, 200);
+            assert!(
+                pr.body.contains("\"review_required\":true")
+                    && pr.body.contains("\"required_approvals\":1"),
+                "protected branch policy must be shown: {}",
+                pr.body
+            );
+
+            // AC 3: Stale epoch 1 candidate prepared before rule was added -> REFUSED!
+            refused(&send(
+                &server.client,
+                "merge",
+                'a',
+                "stale-before-rule",
+                &stale_epoch_form,
+                Some(&candidate.bundle),
+                false,
+            )); // 2
+
+            // AC 2 & AC 4: Current epoch 2 merge omitting reviewers BEFORE any approval -> REFUSED!
+            let current_omitted = merge_form(&candidate, &[]);
+            refused(&send(
+                &server.client,
+                "merge",
+                'a',
+                "no-approval-yet",
+                &current_omitted,
+                Some(&candidate.bundle),
+                false,
+            )); // 3
+
+            // AC 4: Self-approval using a SECOND token ('s') of the SAME account (OWNER) ->
+            // vote may record, but CANNOT satisfy the merge gate -> REFUSED!
+            let self_vote = send(
+                &server.client,
+                "reviews/approve",
+                's',
+                "self-approve-second-token",
+                &review_form(&candidate, 0),
+                Some(&candidate.bundle),
+                false,
+            ); // 4
+            assert!(self_vote.status == 200 || self_vote.status == 409);
+            refused(&send(
+                &server.client,
+                "merge",
+                'a',
+                "merge-after-self-approve",
+                &current_omitted,
+                Some(&candidate.bundle),
+                false,
+            )); // 5
+
+            // AC 2: Independent REVIEWER approves exact candidate ->
+            accepted(&send(
+                &server.client,
+                "reviews/approve",
+                'b',
+                "independent-approve",
+                &review_form(&candidate, 0),
+                Some(&candidate.bundle),
+                false,
+            )); // 6
+
+            // Deliver 4: Asking for MORE review (explicitly adding SECOND on top of policy's
+            // REVIEWER) is STILL refused while SECOND hasn't approved!
+            let stricter = merge_form(&candidate, &[SECOND]);
+            refused(&send(
+                &server.client,
+                "merge",
+                'a',
+                "stricter-than-policy",
+                &stricter,
+                Some(&candidate.bundle),
+                false,
+            )); // 7
+
+            // AC 2 Permitted twin: Omitting extra reviewers after REVIEWER approved -> COMMITS!
+            let committed = send(
+                &server.client,
+                "merge",
+                'a',
+                "policy-satisfied-merge",
+                &current_omitted,
+                Some(&candidate.bundle),
+                false,
+            ); // 8
+            accepted(&committed);
+            assert!(committed.body.contains("\"required_reviewers\":[]"));
+            assert!(committed.body.contains("review required by policy alg:"));
+            let _ = server.finish();
+        }
+    }
+}

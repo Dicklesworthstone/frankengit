@@ -255,7 +255,8 @@ export function validatePullPublication(value, input, status) {
   const names = ['type', 'schema_version', ...Object.keys(intent.scope), ...(review ? [] : ['number']), 'action', 'tx_id', 'outcome', 'decision_sequence',
     'repository_commit_id', 'refusal_record_id', 'refusal_code', 'refusal_code_point', 'delivery_acknowledged',
     ...(review ? ['subject', 'merge_base', 'candidate_commit', 'required_reviewers', 'review_expected_version',
-      ...(intent.action === 'merge' || intent.fields.method === 'rebase' ? ['method'] : [])]
+      ...(intent.action === 'merge' ? ['method', ...(Object.hasOwn(value ?? {}, 'review_policy_digest') ? ['review_policy_digest', 'review_policy_note'] : [])]
+        : intent.fields.method === 'rebase' ? ['method'] : [])]
       : ff ? ['pull_request_version', 'source_ref', 'source_ref_hex', 'target_ref', 'target_ref_hex', 'source_tip', 'target_tip']
       : labels ? ['expected_version', 'labels', 'labels_version', 'refs_changed', 'pull_request_version_changed']
       : ['expected_version', ...(comment ? ['comment_version', 'refs_changed',
@@ -312,8 +313,9 @@ function candidateCommand(number, action, input, format) {
   for (const name of ['source_tip', 'target_tip', 'merge_base', 'candidate_commit']) f[name] = oid(input[name], format);
   if (merge) {
     if (!['merge-commit', 'squash', 'rebase'].includes(input.method)) failPull('explicit_reviewed_merge_method_required');
-    if (!Array.isArray(input.required_reviewers) || !input.required_reviewers.length || input.required_reviewers.length > 32) failPull('invalid_pull_reviewers');
-    f.required_reviewers = Array.from(input.required_reviewers, id => {
+    const reviewers = input.required_reviewers === undefined ? [] : input.required_reviewers;
+    if (!Array.isArray(reviewers) || reviewers.length > 32) failPull('invalid_pull_reviewers');
+    f.required_reviewers = Array.from(reviewers, id => {
       if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) failPull('invalid_pull_reviewers');
       return id;
     }).sort();

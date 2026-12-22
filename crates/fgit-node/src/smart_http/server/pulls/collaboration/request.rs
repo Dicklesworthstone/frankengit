@@ -296,12 +296,23 @@ impl<'a> Request<'a> {
                 if reviewers.contains(&principal) {
                     return Err(ApiError::bad("submitter_cannot_review_own_merge"));
                 }
-                let required = ReviewRequirements::new(subject.policy_epoch, reviewers)
-                    .map_err(|_| ApiError::bad("invalid_required_reviewers"))?;
+                if reviewers.len()
+                    > fgit_admission::merge::native::pull_request::reviews::gate::MAX_REQUIRED_REVIEWERS
+                {
+                    return Err(ApiError::bad("invalid_required_reviewers"));
+                }
+                reviewers.sort();
+                if reviewers.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(ApiError::bad("invalid_required_reviewers"));
+                }
+                if !reviewers.is_empty() {
+                    ReviewRequirements::new(subject.policy_epoch, reviewers.clone())
+                        .map_err(|_| ApiError::bad("invalid_required_reviewers"))?;
+                }
                 Ok(Command::Merge {
                     subject,
                     candidate,
-                    required,
+                    required_reviewers: reviewers,
                     method,
                 })
             }
@@ -317,7 +328,7 @@ pub(super) enum Command {
     Merge {
         subject: ReviewSubject,
         candidate: CandidateBinding,
-        required: ReviewRequirements,
+        required_reviewers: Vec<PrincipalId>,
         method: NativeMergeMethod,
     },
 }
@@ -574,7 +585,7 @@ mod tests {
                         subject,
                         candidate,
                         method,
-                        required,
+                        required_reviewers,
                     } = request(Operation::Merge)
                         .command(command.as_bytes(), format, actor)
                         .unwrap()
@@ -585,7 +596,10 @@ mod tests {
                     assert_eq!(subject.target_ref.as_bytes(), target);
                     assert_eq!(candidate.commit.algorithm(), format);
                     assert_eq!(method, expected);
-                    assert_eq!(required.reviewers(), &[PrincipalId::from_bytes([0x44; 16])]);
+                    assert_eq!(
+                        required_reviewers,
+                        vec![PrincipalId::from_bytes([0x44; 16])]
+                    );
                 }
             }
         }
@@ -680,11 +694,19 @@ mod tests {
         );
     }
     #[test]
-    fn merge_requires_a_nonempty_distinct_non_submitter_reviewer_set() {
+    fn merge_accepts_optional_empty_or_distinct_non_submitter_reviewers() {
         let actor = PrincipalId::from_bytes([3; 16]);
         let request = request(Operation::Merge);
+        let Command::Merge {
+            required_reviewers, ..
+        } = request
+            .command(fields().as_bytes(), GitHashAlgorithm::Sha1, actor)
+            .unwrap()
+        else {
+            panic!("merge");
+        };
+        assert!(required_reviewers.is_empty());
         for extra in [
-            String::new(),
             format!("&required_reviewer={actor}"),
             format!(
                 "&required_reviewer={0}&required_reviewer={0}",
@@ -784,7 +806,7 @@ mod tests {
             let Command::Merge {
                 subject,
                 candidate,
-                required,
+                required_reviewers,
                 method,
             } = request(Operation::Merge)
                 .command(bytes.as_bytes(), format, actor)
@@ -795,7 +817,10 @@ mod tests {
             assert_eq!(method, expected_method);
             assert_eq!(subject, expected_subject);
             assert_eq!(candidate, expected_candidate);
-            assert_eq!(required.reviewers(), &[PrincipalId::from_bytes([0x44; 16])]);
+            assert_eq!(
+                required_reviewers,
+                vec![PrincipalId::from_bytes([0x44; 16])]
+            );
         }
         for method in ["", "Squash", "fast-forward-only", "Rebase", "merge-commit+"] {
             let bytes = body.clone() + &format!("&method={method}");
@@ -872,14 +897,16 @@ mod tests {
             .expect("writing to a String cannot fail");
         }
         let Command::Merge {
-            required, method, ..
+            required_reviewers,
+            method,
+            ..
         } = request(Operation::Merge)
             .command(body.as_bytes(), GitHashAlgorithm::Sha1, actor)
             .unwrap()
         else {
             panic!("merge");
         };
-        assert_eq!(required.reviewers().len(), 32);
+        assert_eq!(required_reviewers.len(), 32);
         assert_eq!(method, NativeMergeMethod::Squash);
         write!(
             body,

@@ -219,70 +219,98 @@ pub(super) fn execute(
     if let Command::Merge { subject, .. } = &command {
         super::super::require_ref_writes(authenticated, [&subject.target_ref])?;
     }
-    let (tx, terminal) = match &command {
-        Command::Dismiss(command) => drive_request_while(
-            node,
-            &context,
-            node.admit_review_dismissal_durable_in(&context, session, command, Default::default()),
-            &mut live,
-        )
-        .map_err(admission_error)?,
-        Command::RebaseReview(command) => drive_request_while(
-            node,
-            &context,
-            node.admit_rebase_candidate_review_durable_in(
+    let (tx, terminal, derived_policy) = match &command {
+        Command::Dismiss(command) => {
+            let (tx, terminal) = drive_request_while(
+                node,
                 &context,
-                session,
-                command,
-                upload.bundle,
-                Default::default(),
-            ),
-            &mut live,
-        )
-        .map_err(admission_error)?,
-        Command::Review(command) => drive_request_while(
-            node,
-            &context,
-            node.admit_candidate_review_durable_in(
+                node.admit_review_dismissal_durable_in(
+                    &context,
+                    session,
+                    command,
+                    Default::default(),
+                ),
+                &mut live,
+            )
+            .map_err(admission_error)?;
+            (tx, terminal, None)
+        }
+        Command::RebaseReview(command) => {
+            let (tx, terminal) = drive_request_while(
+                node,
                 &context,
-                session,
-                command,
-                upload.bundle,
-                Default::default(),
-            ),
-            &mut live,
-        )
-        .map_err(admission_error)?,
+                node.admit_rebase_candidate_review_durable_in(
+                    &context,
+                    session,
+                    command,
+                    upload.bundle,
+                    Default::default(),
+                ),
+                &mut live,
+            )
+            .map_err(admission_error)?;
+            (tx, terminal, None)
+        }
+        Command::Review(command) => {
+            let (tx, terminal) = drive_request_while(
+                node,
+                &context,
+                node.admit_candidate_review_durable_in(
+                    &context,
+                    session,
+                    command,
+                    upload.bundle,
+                    Default::default(),
+                ),
+                &mut live,
+            )
+            .map_err(admission_error)?;
+            (tx, terminal, None)
+        }
         Command::Merge {
             subject,
             candidate,
-            required,
+            required_reviewers,
             method,
-        } => drive_request_while(
-            node,
-            &context,
-            node.apply_reviewed_merge_bundle_with_authentication_in(
+        } => {
+            let published = drive_request_while(
+                node,
                 &context,
-                authenticated.principal_id(),
-                authenticated.client_idempotency_key().as_bytes(),
-                request.number,
-                ExpectedVersion::Exactly(subject.pull_request_version),
-                &candidate.merge(subject),
-                upload.bundle.unwrap_or(&[]),
-                required.policy_epoch(),
-                required.reviewers(),
-                *method,
-                authenticated.authentication(),
-            ),
-            &mut live,
-        )
-        .map_err(|error| match error {
-            NodeWorkspaceRefusal::WorkspacePublication(source) => admission_error(*source),
-            _ => ApiError::unknown(),
-        })?,
+                node.apply_reviewed_merge_bundle_with_policy_and_authentication_in(
+                    &context,
+                    authenticated.principal_id(),
+                    authenticated.client_idempotency_key().as_bytes(),
+                    request.number,
+                    ExpectedVersion::Exactly(subject.pull_request_version),
+                    &candidate.merge(subject),
+                    upload.bundle.unwrap_or(&[]),
+                    subject.policy_epoch,
+                    required_reviewers,
+                    *method,
+                    authenticated.authentication(),
+                ),
+                &mut live,
+            )
+            .map_err(|error| match error {
+                NodeWorkspaceRefusal::WorkspacePublication(source) => admission_error(*source),
+                _ => ApiError::unknown(),
+            })?;
+            (
+                published.tx_id,
+                published.terminal,
+                published.derived_policy,
+            )
+        }
     };
     // An authenticated terminal result wins over post-admission cancellation.
-    let body = output::mutation(node, authenticated.principal_id(), &command, tx, terminal);
+    let body = output::mutation(
+        node,
+        authenticated.principal_id(),
+        &command,
+        tx,
+        terminal,
+        derived_policy.as_ref(),
+    );
     if body.len() > maximum {
         eprintln!(
             "Review/merge HTTP reply exceeds limit after canonical outcome for transaction {tx}; recover the original key"

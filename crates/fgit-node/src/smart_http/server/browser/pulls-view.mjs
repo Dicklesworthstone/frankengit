@@ -196,7 +196,7 @@ const IDS = ['connection', 'token', 'recovery-only', 'original-principal', 'conn
   'object-format', 'source-ref', 'source-ref-encoding', 'target-ref', 'target-ref-encoding', 'source-tip', 'target-tip', 'title', 'body', 'metadata-stage', 'new-pr',
   'prepare', 'candidate-method', 'candidate-profile', 'rebase-fields', 'rebase-upstream', 'rebase-empty', 'rebase-merge-profile', 'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'prepare-candidate', 'candidate', 'candidate-download',
   'candidate-import', 'candidate-import-file', 'candidate-import-submit', 'inspection-download', 'resolution', 'resolution-paths', 'resolve-candidate', 'review', 'review-action', 'review-version', 'reason', 'review-stage',
-  'merge', 'merge-heading', 'merge-method-guidance', 'merge-reviewer-fields', 'required-reviewers', 'merge-stage', 'pending', 'confirm', 'send', 'recover', 'discard', 'receipt-download', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
+  'merge', 'merge-heading', 'merge-method-guidance', 'merge-policy-status', 'merge-reviewer-fields', 'required-reviewers', 'merge-stage', 'pending', 'confirm', 'send', 'recover', 'discard', 'receipt-download', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
 
 export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImpl = globalThis.fetch,
   cryptoImpl = globalThis.crypto, downloadImpl = null } = {}) {
@@ -326,12 +326,18 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     nodes['merge-stage'].textContent = inspectedFastForward ? 'Prepare fast-forward — do not send' : rebase ? 'Prepare rebase merge — do not send' : squash ? 'Prepare squash — do not send' : 'Prepare merge — do not send';
     nodes['merge-reviewer-fields'].hidden = inspectedFastForward;
     nodes['required-reviewers'].disabled = inspectedFastForward || !candidate || busy || Boolean(pending);
-    nodes['required-reviewers'].required = !inspectedFastForward;
+    nodes['required-reviewers'].required = false;
+    const mergePolicy = selected?.reply?.merge_review_policy ?? null;
+    nodes['merge-policy-status'].textContent = !selected ? 'Load a PR to see whether canonical branch protection requires review for its target branch.'
+      : !mergePolicy ? 'Branch review policy was not reported on this snapshot. Canonical branch protection is still enforced at publication; optional extra reviewers may be entered below.'
+      : !mergePolicy.review_required
+        ? `Unprotected target branch at policy epoch ${mergePolicy.policy_epoch}: ${mergePolicy.note}. No reviewer is required unless you enter optional extra reviewers below; the node rechecks canonical policy at publication.`
+        : `Protected target branch at policy epoch ${mergePolicy.policy_epoch}: ${mergePolicy.note}. Leave the extra reviewer field empty to enforce branch policy alone, or list additional reviewers to require more review. Submitter/opener approvals never count.`;
     nodes['merge-method-guidance'].textContent = inspectedFastForward
       ? 'Publish the exact inspected source tip with the native fast-forward method. Current branch protection determines required approvals. The request preserves the inspected PR version and both branch tips; it sends no candidate bundle or caller-selected reviewer list.'
-      : rebase ? 'Publish the complete inspected series on the target while preserving the source branch. Required checks and path-specific reviews cover every rewritten commit, including temporary changes.'
-      : squash ? 'Publish the inspected squash with the target as its only parent and the explicit reviewer requirements below. Current branch protection also applies.'
-        : 'Publish the inspected two-parent candidate with the explicit reviewer requirements below. Current branch protection also applies.';
+      : rebase ? 'Publish the complete inspected series on the target while preserving the source branch. Canonical branch protection (required checks, reviews, and path rules across every rewritten commit) applies at publication; optional extra reviewers may be listed below.'
+      : squash ? 'Publish the inspected squash with the target as its only parent. Canonical branch protection governs required review at publication; optional extra reviewers may be listed below.'
+        : 'Publish the inspected two-parent candidate. Canonical branch protection governs required review at publication; optional extra reviewers may be listed below.';
     for (const id of ['candidate-download', 'inspection-download']) nodes[id].disabled = !candidate || busy;
     nodes.confirm.disabled = !connected || busy || !pending;
     if (recovering) nodes.confirm.checked = false;
@@ -468,7 +474,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     const row = result.reply.pull_request; nodes.selected.replaceChildren(); nodes['reviews'].replaceChildren(); nodes['review-paging'].replaceChildren(); reviewPage = null;
     nodes.snapshot.textContent = `Selected snapshot: ${result.head}`;
     if (!row) { selected = null; item(doc, nodes.selected, 'p', 'This PR was not found or is not disclosed.'); return; }
-    selected = { row, head: result.head, format: result.binding.format };
+    selected = { row, head: result.head, format: result.binding.format, reply: result.reply };
     item(doc, nodes.selected, 'h2', `#${row.number} · ${row.state} · ${row.data?.title ?? '(merge-only record)'}`);
     item(doc, nodes.selected, 'p', `PR version ${row.version}. Opener: ${row.opened_by ?? '(not recorded)'}`);
     const labelSection = element(doc, 'section'); labelSection.id = 'pr-labels';
@@ -849,7 +855,8 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     } else {
       const method = candidateMethod(client.candidate), reviewers = nodes['required-reviewers'].value.split(/[\s,]+/u).filter(Boolean);
       await client.stageMerge(reviewers); guard(); nodes.confirm.checked = false;
-      status(`${method === 'rebase' ? 'Rebase merge' : method === 'squash' ? 'Squash' : 'Merge'} request prepared locally with explicit reviewer requirements. The node will recheck current authority and all gates at publication.`);
+      const scopeNote = reviewers.length ? `with ${reviewers.length} additional caller-required reviewer(s)` : 'governed by canonical branch protection';
+      status(`${method === 'rebase' ? 'Rebase merge' : method === 'squash' ? 'Squash' : 'Merge'} request prepared locally (${scopeNote}). The node will recheck current authority and all gates at publication.`);
     }
   }));
   nodes.confirm.addEventListener('change', controls);

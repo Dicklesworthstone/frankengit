@@ -204,9 +204,10 @@
       <form id="merge">
         <h3 id="merge-heading">Reviewed merge</h3>
         <p id="merge-method-guidance">The inspected candidate determines the explicit publication method. Current branch protection applies.</p>
+        <p id="merge-policy-status">Load a PR to see whether canonical branch protection requires review for its target branch.</p>
         <div id="merge-reviewer-fields">
-          <label>Required reviewer IDs, one per line <textarea id="required-reviewers" rows="5" spellcheck="false" required></textarea></label>
-          <p>Enter 1–32 distinct 32-character lowercase hexadecimal principal IDs explicitly. Displayed reviews never fill this field automatically. The opener and submitter cannot provide independent approval.</p>
+          <label>Optional extra required reviewer IDs, one per line <textarea id="required-reviewers" rows="5" spellcheck="false"></textarea></label>
+          <p>Leave blank to let canonical branch protection govern review, or enter 1–32 distinct 32-character lowercase hexadecimal principal IDs to require additional approvals beyond branch policy. Displayed reviews never fill this field automatically. The opener and submitter cannot provide independent approval.</p>
         </div>
         <button id="merge-stage" type="submit">Prepare merge — do not send</button>
       </form>

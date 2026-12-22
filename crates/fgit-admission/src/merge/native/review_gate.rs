@@ -20,7 +20,7 @@ use fgit_forge::event::review::{
 };
 use fgit_forge::{AggregateId, ExpectedVersion, ForgeEventPayload};
 use fgit_reference::intent::TransactionRequest;
-use fgit_types::{AsciiSlug, PolicyEpoch, PrincipalId, RefusalCode, TxId};
+use fgit_types::{AsciiSlug, Digest, PolicyEpoch, PrincipalId, RefusalCode, TxId};
 use std::collections::BTreeSet;
 use std::future::Future;
 
@@ -43,15 +43,32 @@ impl ReviewGateOptions {
     }
 }
 
-/// Every named reviewer must currently approve the exact candidate. Names are
-/// sorted once; duplicates, empty sets, submitter/opener/declared-agent votes
-/// never satisfy it.
-/// The caller must be authorized to choose the requirements. This is not a
-/// replacement for repository-wide protected-ref administration.
+const MAX_POLICY_REVIEW_NOTE_BYTES: usize = 512;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PolicyReviewBasis {
+    policy_digest: Digest,
+    policy_note: String,
+}
+
+/// Review preconditions sealed into a native merge transaction.
+///
+/// Two canonical forms exist:
+/// 1. Explicit caller-selected reviewers (`ReviewRequirements::new`): every
+///    named reviewer must currently approve the exact candidate, IN ADDITION to
+///    canonical branch protection. Preserves historical
+///    `merge.required-candidate-reviewers.v1` seal bytes bit-for-bit so old
+///    sealed requests replay to their original outcome.
+/// 2. Policy-governed merge (`ReviewRequirements::policy_governed`): empty
+///    caller reviewer list, governed solely by canonical branch protection at
+///    every attempted basis and CAS retry, recording the derived policy digest
+///    and note (e.g. `"no review required by policy <digest>"`) inside the
+///    sealed request (`merge.policy-governed-review.v1`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewRequirements {
     policy_epoch: PolicyEpoch,
     reviewers: Vec<PrincipalId>,
+    policy_basis: Option<PolicyReviewBasis>,
 }
 impl ReviewRequirements {
     pub fn new(
@@ -68,8 +85,35 @@ impl ReviewRequirements {
         Ok(Self {
             policy_epoch,
             reviewers,
+            policy_basis: None,
         })
     }
+
+    /// Construct a policy-governed review requirement with no extra caller
+    /// reviewers. Canonical branch protection at the attempted publication
+    /// basis (and every CAS retry) decides mandatory review, while the sealed
+    /// request binds `policy_epoch`, `policy_digest`, and `policy_note`.
+    pub fn policy_governed(
+        policy_epoch: PolicyEpoch,
+        policy_digest: Digest,
+        policy_note: String,
+    ) -> Result<Self, AdmissionError> {
+        if policy_note.is_empty()
+            || policy_note.len() > MAX_POLICY_REVIEW_NOTE_BYTES
+            || policy_note.chars().any(char::is_control)
+        {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
+        Ok(Self {
+            policy_epoch,
+            reviewers: Vec::new(),
+            policy_basis: Some(PolicyReviewBasis {
+                policy_digest,
+                policy_note,
+            }),
+        })
+    }
+
     #[must_use]
     pub fn reviewers(&self) -> &[PrincipalId] {
         &self.reviewers
@@ -77,6 +121,18 @@ impl ReviewRequirements {
     #[must_use]
     pub const fn policy_epoch(&self) -> PolicyEpoch {
         self.policy_epoch
+    }
+    #[must_use]
+    pub const fn is_policy_governed(&self) -> bool {
+        self.policy_basis.is_some()
+    }
+    #[must_use]
+    pub fn policy_review_note(&self) -> Option<&str> {
+        self.policy_basis.as_ref().map(|b| b.policy_note.as_str())
+    }
+    #[must_use]
+    pub fn policy_digest(&self) -> Option<Digest> {
+        self.policy_basis.as_ref().map(|b| b.policy_digest)
     }
     fn bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(12 + self.reviewers.len() * 16);
@@ -86,6 +142,19 @@ impl ReviewRequirements {
         for reviewer in &self.reviewers {
             bytes.extend_from_slice(reviewer.as_bytes());
         }
+        bytes
+    }
+    fn policy_governed_bytes(&self, basis: &PolicyReviewBasis) -> Vec<u8> {
+        let digest_bytes = basis.policy_digest.bytes().as_bytes();
+        let note_bytes = basis.policy_note.as_bytes();
+        let mut bytes = Vec::with_capacity(16 + digest_bytes.len() + note_bytes.len());
+        bytes.extend_from_slice(&1_u16.to_be_bytes());
+        bytes.extend_from_slice(&self.policy_epoch.get().to_be_bytes());
+        bytes.extend_from_slice(&basis.policy_digest.algorithm().code_point().to_be_bytes());
+        bytes.extend_from_slice(&(digest_bytes.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(digest_bytes);
+        bytes.extend_from_slice(&(note_bytes.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(note_bytes);
         bytes
     }
 }
@@ -105,11 +174,19 @@ pub fn reviewed_seal_attempt(
     let mut attempt = intent.seal_attempt(context)?;
     let request = &attempt.request;
     let mut entries = request.scoped_entries().to_vec();
-    entries.push(ScopedEntry::new(
-        AsciiSlug::from_static("forge"),
-        AsciiSlug::from_static("merge.required-candidate-reviewers.v1"),
-        required.bytes(),
-    )?);
+    let entry = match &required.policy_basis {
+        None => ScopedEntry::new(
+            AsciiSlug::from_static("forge"),
+            AsciiSlug::from_static("merge.required-candidate-reviewers.v1"),
+            required.bytes(),
+        )?,
+        Some(basis) => ScopedEntry::new(
+            AsciiSlug::from_static("forge"),
+            AsciiSlug::from_static("merge.policy-governed-review.v1"),
+            required.policy_governed_bytes(basis),
+        )?,
+    };
+    entries.push(entry);
     attempt.request = SemanticRequest::build(
         request.request_schema(),
         request.object_format(),
@@ -516,6 +593,15 @@ where
     let opener = pr
         .opened_by
         .ok_or(ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing))?;
+    if required.reviewers.is_empty() {
+        // Policy-governed merges carry no extra caller-selected reviewers;
+        // canonical branch protection has already been enforced at `basis` by
+        // the inner projection (`enforce_merge_with_witnesses_and_tree_at`).
+        if required_approvals == 0 && required.is_policy_governed() {
+            return Ok(());
+        }
+        return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
+    }
     // A review can predate the principal's first agent declaration. Checking
     // only at review submission would let that old vote authorize a later
     // merge under the newly declared identity. Re-read the retained registry
@@ -810,6 +896,57 @@ mod tests {
                 &ReviewRequirements::new(PolicyEpoch::FIRST, vec![context.principal_id]).unwrap()
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn policy_governed_seal_records_policy_note_and_differs_from_explicit_reviewer_seals() {
+        let (context, intent, explicit, _) = fixture();
+        let digest = Digest::new(
+            fgit_types::DigestAlgorithmId::try_new(1).unwrap(),
+            fgit_types::DigestBytes::try_new(&[0xab; 32]).unwrap(),
+        );
+        let note = format!("no review required by policy {digest}");
+        let governed =
+            ReviewRequirements::policy_governed(PolicyEpoch::FIRST, digest, note.clone()).unwrap();
+        assert!(governed.is_policy_governed());
+        assert!(governed.reviewers().is_empty());
+        assert_eq!(governed.policy_review_note(), Some(note.as_str()));
+        assert_eq!(governed.policy_digest(), Some(digest));
+
+        let governed_seal = reviewed_seal_attempt(&context, &intent, &governed).unwrap();
+        let explicit_seal = reviewed_seal_attempt(&context, &intent, &explicit).unwrap();
+        // Omitting reviewers is a distinct canonical seal, never an alias of an
+        // explicit-reviewer request, and old explicit seals remain unchanged.
+        assert_ne!(
+            governed_seal.derive().unwrap().0,
+            explicit_seal.derive().unwrap().0
+        );
+        assert_ne!(
+            governed_seal.derive().unwrap().0,
+            intent.seal_attempt(&context).unwrap().derive().unwrap().0
+        );
+        // The sealed request body carries the verbatim policy note string.
+        let entry = governed_seal
+            .request
+            .scoped_entries()
+            .iter()
+            .find(|e| e.key.as_str() == "merge.policy-governed-review.v1")
+            .expect("policy-governed scoped entry");
+        assert!(
+            entry
+                .value
+                .windows(note.len())
+                .any(|w| w == note.as_bytes()),
+            "sealed request must carry verbatim policy note"
+        );
+        // Control characters or empty notes are rejected.
+        assert!(
+            ReviewRequirements::policy_governed(PolicyEpoch::FIRST, digest, String::new()).is_err()
+        );
+        assert!(
+            ReviewRequirements::policy_governed(PolicyEpoch::FIRST, digest, "bad\nline".into())
+                .is_err()
         );
     }
     #[test]

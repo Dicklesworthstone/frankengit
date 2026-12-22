@@ -23,7 +23,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: NAME,
-            description: "Atomically publish an exact native merge candidate AND its PR merge event, requiring every explicitly named reviewer to have approved that exact candidate at current PR/policy versions. Requires the independent reviewed-merge grant. Opener/submitter votes cannot satisfy the gate. No unreviewed fallback, force push, latest-tip refresh or repository-wide protection configuration.",
+            description: "Atomically publish an exact native merge candidate AND its PR merge event under canonical branch protection, plus any optional caller-selected required_reviewers. When required_reviewers is omitted or empty, canonical branch protection decides at every attempted publication basis (unprotected branches proceed and record 'no review required by policy <digest>'; protected branches enforce their exact review, path, check, and auth rules). Requires the independent reviewed-merge grant. Opener/submitter votes never satisfy any review gate.",
             schema: schema(),
         },
         Tool {
@@ -62,10 +62,12 @@ fn parse(
         .pull_request_version
         .next()
         .map_err(|_| ToolError::invalid("pr_version_exhausted"))?;
-    let Some(Value::Array(reviewers)) = args.get("required_reviewers") else {
-        return Err(ToolError::invalid("required_reviewers_missing"));
+    let reviewers = match args.get("required_reviewers") {
+        None => &[][..],
+        Some(Value::Array(reviewers)) => reviewers.as_slice(),
+        Some(_) => return Err(ToolError::invalid("invalid_reviewer_id")),
     };
-    if reviewers.is_empty() || reviewers.len() > MAX_REVIEWERS {
+    if reviewers.len() > MAX_REVIEWERS {
         return Err(ToolError::invalid("required_reviewer_limit"));
     }
     let mut required = BTreeSet::new();
@@ -118,13 +120,13 @@ fn call_reviewed(backend: &NodeTools, args: &Object) -> Result<Value, ToolError>
         .ok_or(ToolError::invalid("principal_not_bound"))?;
     let input = parse(args, backend.options.format, principal)?;
     let context = fgit_cli::command_request_context(&backend.node);
-    let (tx, terminal) = backend
+    let published = backend
         .node
         .runtime()
         .block_on(
             backend
                 .node
-                .apply_reviewed_merge_bundle_with_method_durable_in(
+                .apply_reviewed_merge_bundle_with_policy_durable_in(
                     &context,
                     principal,
                     common::required(args, "idempotency_key")?.as_bytes(),
@@ -138,13 +140,29 @@ fn call_reviewed(backend: &NodeTools, args: &Object) -> Result<Value, ToolError>
                 ),
         )
         .map_err(|_| ToolError::uncertain("mutation_outcome_unknown"))?;
+    let tx = published.tx_id;
+    let terminal = published.terminal;
     // No post-commit metadata query: a moved ref, stopped service, or lost
     // response cannot change the historical decision for this exact key.
     let mut result = common::binding(backend, principal, false);
     result.extend(common::terminal(tx, &terminal));
     result.extend(candidate::subject_fields(&input.subject, input.candidate));
     result.insert("type".into(), text("reviewed_merge_publication"));
-    result.insert("profile".into(), text("named-candidate-reviewers-v1"));
+    result.insert(
+        "profile".into(),
+        text(if published.derived_policy.is_some() {
+            "policy-governed-review-v1"
+        } else {
+            "named-candidate-reviewers-v1"
+        }),
+    );
+    if let Some(policy) = &published.derived_policy {
+        result.insert(
+            "review_policy_digest".into(),
+            text(policy.policy_digest().to_string()),
+        );
+        result.insert("review_policy_note".into(), text(policy.policy_note()));
+    }
     result.insert(
         "method".into(),
         text(match input.method {
@@ -176,6 +194,7 @@ fn call_reviewed(backend: &NodeTools, args: &Object) -> Result<Value, ToolError>
     );
     result.insert("current_refs_asserted".into(), Value::Bool(false));
     result.insert("historical_outcome".into(), Value::Bool(true));
+    result.insert("current_protection_enforced".into(), Value::Bool(true));
     result.insert(
         "repository_wide_branch_protection".into(),
         Value::Bool(false),
@@ -314,10 +333,10 @@ fn schema() -> Value {
         ("description", text("Exact publication method, sealed into retry identity. Must match the inspected candidate parent shape.")),
     ]));
     properties.insert("required_reviewers".into(), object([("type", text("array")),
-        ("minItems", json::number(1)), ("maxItems", json::number(MAX_REVIEWERS as u64)),
+        ("minItems", json::number(0)), ("maxItems", json::number(MAX_REVIEWERS as u64)),
         ("uniqueItems", Value::Bool(true)),
         ("items", object([("type", text("string")), ("pattern", text("^[0-9a-f]{32}$"))])),
-        ("description", text("Every listed principal must currently approve the exact candidate. Distinct, at most 32; neither PR opener nor submitting principal can satisfy the gate. The set is sealed into retry identity."))]));
+        ("description", text("Optional additional principals who must currently approve the exact candidate beyond canonical branch protection. Distinct, 0..=32; omitting or emptying defers solely to canonical branch protection at every attempted basis. Opener/submitter votes never satisfy any gate."))]));
     candidate::candidate_schema(
         properties,
         &[
@@ -330,7 +349,6 @@ fn schema() -> Value {
             "candidate_commit",
             "policy_epoch",
             "bundle_hex_chunks",
-            "required_reviewers",
         ],
     )
 }
@@ -375,6 +393,13 @@ mod tests {
             assert_eq!(parsed.bundle, vec![0xab, 0xcd]);
             assert_eq!(parsed.method, NativeMergeMethod::MergeCommit);
             for field in good.keys() {
+                if field == "required_reviewers" {
+                    let mut omitted = good.clone();
+                    omitted.remove(field);
+                    let parsed = parse(&omitted, format, principal(0x50)).unwrap();
+                    assert!(parsed.reviewers.is_empty());
+                    continue;
+                }
                 let mut bad = good.clone();
                 bad.remove(field);
                 assert!(
@@ -404,10 +429,17 @@ mod tests {
     fn missing_duplicate_self_malformed_and_over_limit_reviewers_fail_closed() {
         let format = GitHashAlgorithm::Sha1;
         let good = args(format);
+        let mut empty = good.clone();
+        empty.insert("required_reviewers".into(), Value::Array(vec![]));
+        assert!(
+            parse(&empty, format, principal(0x50))
+                .unwrap()
+                .reviewers
+                .is_empty()
+        );
         for reviewers in [
             Value::Null,
             text("all"),
-            Value::Array(vec![]),
             Value::Array(vec![text(principal(0x50).to_string())]),
             Value::Array(vec![text(principal(0x51).to_string()); 2]),
             Value::Array(vec![text("AB".repeat(16))]),
@@ -465,7 +497,7 @@ mod tests {
             unreachable!()
         };
         assert!(
-            required.contains(&text("required_reviewers"))
+            !required.contains(&text("required_reviewers"))
                 && required.contains(&text("bundle_hex_chunks"))
         );
     }

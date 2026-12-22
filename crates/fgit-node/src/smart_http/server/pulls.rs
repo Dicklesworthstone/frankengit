@@ -104,7 +104,7 @@ pub fn encode_pull_show_page_for_archive(
     result: &fgit_admission::merge::native::pull_request::PullRequestPage,
     maximum: usize,
 ) -> Result<(bool, String), ApiError> {
-    output::show(node, number, expected_head, None, result, maximum)
+    output::show(node, number, expected_head, None, result, None, maximum)
 }
 
 pub fn encode_pull_reviews_page_for_archive(
@@ -526,8 +526,42 @@ fn execute_metadata(
                     ApiError::unavailable()
                 }
             })?;
-            let (found, body) =
-                output::show(node, *number, *expected_head, *render, &result, maximum)?;
+            let merge_review_policy = if let Some(data) = result
+                .pull_requests
+                .first()
+                .filter(|row| row.number == *number)
+                .and_then(|row| row.data.as_ref())
+            {
+                let derived = drive_request_while(
+                    node,
+                    &context,
+                    node.read_branch_review_policy_at_in(
+                        &context,
+                        result.source_head,
+                        &data.target_ref,
+                    ),
+                    &mut live,
+                )
+                .map_err(|error| {
+                    if error.is_snapshot_unavailable() {
+                        ApiError::snapshot_moved()
+                    } else {
+                        ApiError::unavailable()
+                    }
+                })?;
+                Some(derived)
+            } else {
+                None
+            };
+            let (found, body) = output::show(
+                node,
+                *number,
+                *expected_head,
+                *render,
+                &result,
+                merge_review_policy.as_ref(),
+                maximum,
+            )?;
             Ok(JsonReply {
                 status: if found {
                     Status::Success

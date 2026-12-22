@@ -21,6 +21,7 @@ mod rebase;
 pub use rebase::PreparedPullRequestRebaseBundle;
 #[path = "reviews.rs"]
 mod reviews;
+pub use reviews::ReviewedMergePublication;
 
 use std::cell::Cell;
 

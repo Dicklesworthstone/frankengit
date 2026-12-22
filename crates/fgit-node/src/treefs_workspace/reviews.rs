@@ -12,6 +12,9 @@ use crate::{
 use fgit_admission::evidence::AdmissionAuthentication;
 use fgit_admission::merge::NativeMergeBasis;
 use fgit_admission::merge::native::objects::MergeObjectLimits;
+use fgit_admission::merge::native::protection::{
+    self, DerivedBranchReviewRequirement, ProtectionState,
+};
 use fgit_admission::merge::native::pull_request::reviews::gate::{self, ReviewRequirements};
 use fgit_admission::merge::native::pull_request::reviews::{self, ReviewPage, ReviewProjection};
 use fgit_admission::merge::native::{NativeMergeIntent, NativeMergeMethod, NativeMergeProjection};
@@ -31,11 +34,23 @@ use fgit_forge::{ExpectedVersion, PullRequestNumber};
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParsedObject, parse_object_body};
 use fgit_reference::intent::TransactionRequest;
 use fgit_types::cell::{ReadMode, admits_read};
-use fgit_types::{GitOid, PolicyEpoch, PrincipalId, RefusalCode, RepositoryAuthorityHeadId, TxId};
+use fgit_types::{
+    GitOid, PolicyEpoch, PrincipalId, RefName, RefusalCode, RepositoryAuthorityHeadId, TxId,
+};
 use fgit_wire::visibility::RefVisibility;
 use fsqlite_types::cx::Cx;
 use std::cell::Cell;
 use std::future::Future;
+
+/// Terminal outcome of a reviewed or policy-governed native merge bundle
+/// publication, carrying the canonical derived branch-policy summary when
+/// caller-selected reviewers were omitted (`frankengit-solo-maintainer-merge-wupkt`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewedMergePublication {
+    pub tx_id: TxId,
+    pub terminal: TerminalOutcome,
+    pub derived_policy: Option<DerivedBranchReviewRequirement>,
+}
 
 enum ReviewPosition {
     Cursor(Option<RepositoryAuthorityHeadId>),
@@ -317,9 +332,45 @@ impl OneNode {
         .await
     }
 
-    /// Publish an explicitly selected merge-commit or squash only after the
-    /// exact candidate's required reviews pass at the publication basis.
-    pub async fn apply_reviewed_merge_bundle_with_method_durable_in(
+    /// Read the canonical branch-review requirement for `target_ref` at one
+    /// exact authenticated repository snapshot (`GET /api/v1/pulls/{number}`).
+    pub(crate) async fn read_branch_review_policy_at_in(
+        &self,
+        request: &NodeRequestContext,
+        head: RepositoryAuthorityHeadId,
+        target_ref: &RefName,
+    ) -> Result<DerivedBranchReviewRequirement, ReviewReadRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(|error| ReviewReadRefusal::Read(error.to_string()))?;
+        let current = self
+            .event_read_basis_in(request, None)
+            .await
+            .map_err(|error| ReviewReadRefusal::Read(error.to_string()))?;
+        let selected = snapshots::select(
+            &self.authority,
+            request.authority(),
+            &current.basis,
+            Some(head),
+            &|| !workspace_request_live(request),
+        )
+        .await
+        .map_err(|error| match error {
+            snapshots::SnapshotReadRefusal::Unavailable => ReviewReadRefusal::SnapshotMoved,
+            snapshots::SnapshotReadRefusal::Admission(error) => ReviewReadRefusal::Admission(error),
+        })?;
+        let prot = protection::read_at(&self.authority, request.authority(), &selected, &|| {
+            !workspace_request_live(request)
+        })
+        .await
+        .map_err(|error| ReviewReadRefusal::Admission(Box::new(error)))?;
+        protection::derive_branch_review_requirement(&prot, target_ref)
+            .map_err(|error| ReviewReadRefusal::Admission(Box::new(error)))
+    }
+
+    /// Publish an explicitly selected merge-commit, squash, or rebase candidate
+    /// governed by canonical branch protection plus any optional extra caller
+    /// reviewers (`frankengit-solo-maintainer-merge-wupkt`).
+    pub async fn apply_reviewed_merge_bundle_with_policy_durable_in(
         &self,
         request: &NodeRequestContext,
         principal: PrincipalId,
@@ -331,8 +382,8 @@ impl OneNode {
         policy_epoch: PolicyEpoch,
         required_reviewers: &[PrincipalId],
         method: NativeMergeMethod,
-    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
-        self.apply_reviewed_merge_bundle_with_authentication_in(
+    ) -> Result<ReviewedMergePublication, NodeWorkspaceRefusal> {
+        self.apply_reviewed_merge_bundle_with_policy_and_authentication_in(
             request,
             principal,
             key_bytes,
@@ -348,9 +399,52 @@ impl OneNode {
         .await
     }
 
-    /// Preserve verified transport provenance without changing the public
-    /// operator-asserted API or the reviewed request's semantic identity.
-    pub(crate) async fn apply_reviewed_merge_bundle_with_authentication_in(
+    /// Publish an explicitly selected merge-commit or squash only after the
+    /// exact candidate's required reviews pass at the publication basis.
+    pub async fn apply_reviewed_merge_bundle_with_method_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        principal: PrincipalId,
+        key_bytes: &[u8],
+        number: PullRequestNumber,
+        version: ExpectedVersion,
+        merge: &NativeMerge,
+        input: &[u8],
+        policy_epoch: PolicyEpoch,
+        required_reviewers: &[PrincipalId],
+        method: NativeMergeMethod,
+    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
+        let published = self
+            .apply_reviewed_merge_bundle_with_policy_and_authentication_in(
+                request,
+                principal,
+                key_bytes,
+                number,
+                version,
+                merge,
+                input,
+                policy_epoch,
+                required_reviewers,
+                method,
+                AdmissionAuthentication::OperatorAssertion,
+            )
+            .await?;
+        Ok((published.tx_id, published.terminal))
+    }
+
+    /// Policy-governed and explicit-reviewer native merge publication with full
+    /// transport authentication provenance.
+    ///
+    /// - When `required_reviewers` is non-empty, preserves the exact legacy
+    ///   `merge.required-candidate-reviewers.v1` seal so old sealed requests
+    ///   replay to their original outcome, while canonical branch protection
+    ///   still applies at every attempted basis.
+    /// - When `required_reviewers` is empty, derives the canonical branch
+    ///   review policy at `policy_epoch` (replaying backward if a later rule
+    ///   was added after the original decision so lost-reply retries recover
+    ///   the identical seal/outcome) and seals the exact policy digest & note
+    ///   (`"no review required by policy <digest>"` for unprotected branches).
+    pub(crate) async fn apply_reviewed_merge_bundle_with_policy_and_authentication_in(
         &self,
         request: &NodeRequestContext,
         principal: PrincipalId,
@@ -363,7 +457,7 @@ impl OneNode {
         required_reviewers: &[PrincipalId],
         method: NativeMergeMethod,
         authentication: AdmissionAuthentication,
-    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
+    ) -> Result<ReviewedMergePublication, NodeWorkspaceRefusal> {
         let map_error =
             |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
         if required_reviewers.len() > gate::MAX_REQUIRED_REVIEWERS {
@@ -371,8 +465,69 @@ impl OneNode {
                 "too many required reviewers",
             ));
         }
-        let required = ReviewRequirements::new(policy_epoch, required_reviewers.to_vec())
+        let (required, derived_policy) = if !required_reviewers.is_empty() {
+            (
+                ReviewRequirements::new(policy_epoch, required_reviewers.to_vec())
+                    .map_err(map_error)?,
+                None,
+            )
+        } else {
+            let current = self
+                .event_read_basis_in(request, None)
+                .await
+                .map_err(|error| {
+                    let code = match error {
+                        super::super::events::ForgeEventReadRefusal::Cancelled => {
+                            RefusalCode::CancellationInProgress
+                        }
+                        super::super::events::ForgeEventReadRefusal::Authority(inner) => {
+                            match async_projection_unavailable(*inner) {
+                                ProjectionFailure::Unavailable(code)
+                                | ProjectionFailure::Refuse(code) => code,
+                            }
+                        }
+                        super::super::events::ForgeEventReadRefusal::Admission(inner) => {
+                            return map_error(*inner);
+                        }
+                        _ => RefusalCode::AuthorityReceiptInvalid,
+                    };
+                    map_error(AdmissionError::AsyncProjectionUnavailable(code))
+                })?;
+            let prot_state = protection::read_at_policy_epoch(
+                &self.authority,
+                request.authority(),
+                &current.basis,
+                policy_epoch,
+                &|| !workspace_request_live(request),
+            )
+            .await
             .map_err(map_error)?;
+            let derived = match prot_state {
+                Some(state) => {
+                    protection::derive_branch_review_requirement(&state, &merge.target_ref)
+                        .map_err(map_error)?
+                }
+                None => {
+                    // Requested `policy_epoch` is in the future or beyond retained
+                    // history; bind a deterministic empty-state digest for that
+                    // epoch so admission cleanly refuses with `EvidenceStale`.
+                    let fallback = ProtectionState {
+                        source_head: current.basis.id(),
+                        policy_epoch,
+                        event: None,
+                    };
+                    protection::derive_branch_review_requirement(&fallback, &merge.target_ref)
+                        .map_err(map_error)?
+                }
+            };
+            let req = ReviewRequirements::policy_governed(
+                policy_epoch,
+                derived.policy_digest(),
+                derived.policy_note(),
+            )
+            .map_err(map_error)?;
+            (req, Some(derived))
+        };
         let context = AdmissionContext {
             head_key: self.head_key.clone(),
             tenant_id: self.tenant_id,
@@ -405,7 +560,11 @@ impl OneNode {
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|error| map_error(error.into()))?;
-            return Ok((tx_id, terminal));
+            return Ok(ReviewedMergePublication {
+                tx_id,
+                terminal,
+                derived_policy,
+            });
         }
         self.receive_publication_admitted().map_err(receive_error)?;
         self.push_quota
@@ -485,7 +644,11 @@ impl OneNode {
             exact_forge_bytes,
         )
         .await;
-        Ok((tx_id, terminal))
+        Ok(ReviewedMergePublication {
+            tx_id,
+            terminal,
+            derived_policy,
+        })
     }
 }
 

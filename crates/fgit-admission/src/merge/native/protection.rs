@@ -18,7 +18,8 @@ use fgit_chronicle::PublicationBasis;
 use fgit_forge::event::protection::{ProtectionCommand, ReviewProtection, validate_transition};
 use fgit_forge::{AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload};
 use fgit_types::{
-    AsciiSlug, GitOid, PolicyEpoch, PrincipalId, RefName, RefusalCode, RepositoryAuthorityHeadId,
+    AsciiSlug, Digest, GitOid, PolicyEpoch, PrincipalId, RefName, RefusalCode,
+    RepositoryAuthorityHeadId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,6 +58,202 @@ impl ProtectionState {
             _ => None,
         })
     }
+
+    /// Deterministic digest identifying the review-protection state at this
+    /// policy epoch (independent of unrelated PR/ref head advances).
+    pub fn policy_digest(&self) -> Result<Digest, AdmissionError> {
+        let mut bytes = Vec::with_capacity(96);
+        bytes.extend_from_slice(b"frankengit/review-protection-policy-digest/v1\0");
+        bytes.extend_from_slice(&self.policy_epoch.get().to_be_bytes());
+        match &self.event {
+            None => bytes.push(0),
+            Some(event) => {
+                bytes.push(1);
+                let root = storage::root(&ForgeEventBatch::of_one(event.clone()))?;
+                bytes.extend_from_slice(&root.algorithm().code_point().to_be_bytes());
+                bytes.extend_from_slice(root.bytes().as_bytes());
+            }
+        }
+        let commitment = fgit_crypto::git_payload_commitment(
+            fgit_crypto::GitObjectKind::Blob,
+            &bytes,
+            fgit_types::CANONICAL_CODEC_VERSION,
+        );
+        Ok(Digest::new(
+            fgit_crypto::IdentityDomain::GitPayloadCommitment
+                .algorithm()
+                .id(),
+            *commitment.digest(),
+        ))
+    }
+}
+
+/// Canonical review requirement derived from [`ProtectionState`] for one target
+/// branch (`frankengit-solo-maintainer-merge-wupkt`).
+///
+/// This is a pure deterministic summary of the single canonical branch-protection
+/// policy enforced by [`enforce_merge_with_witnesses_and_tree_at`] — never a
+/// second policy engine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DerivedBranchReviewRequirement {
+    /// No branch review or path-review rule applies to `target_ref` at this
+    /// policy digest. Other non-review rules (checks, merge methods, queue
+    /// requirements), if present, are still enforced at admission.
+    NoReviewRequired {
+        policy_epoch: PolicyEpoch,
+        policy_digest: Digest,
+    },
+    /// Branch protection requires one or more independent approvals or
+    /// path-specific review approvals on `target_ref`.
+    ReviewRequired {
+        policy_epoch: PolicyEpoch,
+        policy_digest: Digest,
+        required_approvals: u16,
+        reviewers: Vec<PrincipalId>,
+        path_review_rules: usize,
+        require_authenticated_reviewers: bool,
+    },
+}
+
+impl DerivedBranchReviewRequirement {
+    #[must_use]
+    pub const fn policy_epoch(&self) -> PolicyEpoch {
+        match self {
+            Self::NoReviewRequired { policy_epoch, .. }
+            | Self::ReviewRequired { policy_epoch, .. } => *policy_epoch,
+        }
+    }
+
+    #[must_use]
+    pub const fn policy_digest(&self) -> Digest {
+        match self {
+            Self::NoReviewRequired { policy_digest, .. }
+            | Self::ReviewRequired { policy_digest, .. } => *policy_digest,
+        }
+    }
+
+    #[must_use]
+    pub const fn review_required(&self) -> bool {
+        matches!(self, Self::ReviewRequired { .. })
+    }
+
+    /// Canonical receipt & seal phrase recording the derived branch policy.
+    /// For unprotected branches, matches the exact contract:
+    /// `"no review required by policy <digest>"`.
+    #[must_use]
+    pub fn policy_note(&self) -> String {
+        match self {
+            Self::NoReviewRequired { policy_digest, .. } => {
+                format!("no review required by policy {policy_digest}")
+            }
+            Self::ReviewRequired {
+                policy_digest,
+                required_approvals,
+                reviewers,
+                path_review_rules,
+                ..
+            } => {
+                if *required_approvals > 0 && *path_review_rules > 0 {
+                    format!(
+                        "review required by policy {policy_digest}: {required_approvals} of {} named reviewer(s) plus {path_review_rules} path rule(s)",
+                        reviewers.len()
+                    )
+                } else if *required_approvals > 0 {
+                    format!(
+                        "review required by policy {policy_digest}: {required_approvals} of {} named reviewer(s)",
+                        reviewers.len()
+                    )
+                } else {
+                    format!(
+                        "review required by policy {policy_digest}: {path_review_rules} path rule(s)"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Derive the canonical review requirement for `target_ref` from one
+/// authenticated [`ProtectionState`].
+pub fn derive_branch_review_requirement(
+    state: &ProtectionState,
+    target_ref: &RefName,
+) -> Result<DerivedBranchReviewRequirement, AdmissionError> {
+    let policy_digest = state.policy_digest()?;
+    if let Some(rule) = state.protection().and_then(|p| p.branch(target_ref))
+        && (rule.required_approvals > 0
+            || !rule.reviewers.is_empty()
+            || !rule.path_reviews.is_empty())
+    {
+        return Ok(DerivedBranchReviewRequirement::ReviewRequired {
+            policy_epoch: state.policy_epoch,
+            policy_digest,
+            required_approvals: rule.required_approvals,
+            reviewers: rule.reviewers.clone(),
+            path_review_rules: rule.path_reviews.len(),
+            require_authenticated_reviewers: rule.require_authenticated_reviewers,
+        });
+    }
+    Ok(DerivedBranchReviewRequirement::NoReviewRequired {
+        policy_epoch: state.policy_epoch,
+        policy_digest,
+    })
+}
+
+/// Read the canonical [`ProtectionState`] that was in effect at `target_epoch`
+/// by returning `read_at` directly when `basis.body().policy_epoch == target_epoch`
+/// or walking backward through authenticated history when `target_epoch` is
+/// earlier. Returns `Ok(None)` if `target_epoch` is in the future or beyond
+/// the bounded history walk.
+pub async fn read_at_policy_epoch<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    target_epoch: PolicyEpoch,
+    cancelled: &C,
+) -> Result<Option<ProtectionState>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    live(cancelled)?;
+    if target_epoch > basis.body().policy_epoch {
+        return Ok(None);
+    }
+    if target_epoch == basis.body().policy_epoch {
+        return read_at(store, cx, basis, cancelled).await.map(Some);
+    }
+    const MAX_POLICY_EPOCH_HISTORY_STEPS: usize = 4096;
+    let mut current = basis.body().clone();
+    let mut walked = 0usize;
+    while current.policy_epoch > target_epoch {
+        live(cancelled)?;
+        let predecessor = match fgit_chronicle::read_history_step_async(
+            store,
+            cx,
+            &current,
+            &mut walked,
+            MAX_POLICY_EPOCH_HISTORY_STEPS,
+            cancelled,
+        )
+        .await
+        {
+            Ok(fgit_chronicle::HistoryStep::Genesis) => return Ok(None),
+            Ok(
+                fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. }
+                | fgit_chronicle::HistoryStep::Decision { predecessor, .. },
+            ) => predecessor,
+            Err(fgit_chronicle::HistoryStepRefusal::BoundExceeded { .. }) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(storage::history_step_refusal(err)),
+        };
+        if predecessor.body().policy_epoch == target_epoch {
+            return read_at(store, cx, &predecessor, cancelled).await.map(Some);
+        }
+        current = predecessor.body().clone();
+    }
+    Ok(None)
 }
 fn live(cancelled: &(impl Fn() -> bool + Sync)) -> Result<(), AdmissionError> {
     if cancelled() {
@@ -2879,5 +3076,168 @@ mod direct_policy_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn derived_branch_review_requirement_covers_no_rule_one_several_and_named_people() {
+        use fgit_forge::event::protection::{
+            AllowedMergeMethods, PathReviewRule, PathReviewScope, ProtectedBranch,
+        };
+        use fgit_types::RepositoryAuthorityHeadId;
+
+        let head = RepositoryAuthorityHeadId::from_digest(
+            fgit_types::DigestAlgorithmId::try_new(1).unwrap(),
+            fgit_types::CANONICAL_CODEC_VERSION,
+            fgit_types::DigestBytes::try_new(&[0x11; 32]).unwrap(),
+        );
+        let main = RefName::try_new(b"refs/heads/main").unwrap();
+        let other = RefName::try_new(b"refs/heads/topic").unwrap();
+        let admin = PrincipalId::from_bytes([1; 16]);
+        let r1 = PrincipalId::from_bytes([2; 16]);
+        let r2 = PrincipalId::from_bytes([3; 16]);
+        let r3 = PrincipalId::from_bytes([4; 16]);
+
+        // 1. No rule installed at all.
+        let empty = ProtectionState {
+            source_head: head,
+            policy_epoch: PolicyEpoch::FIRST,
+            event: None,
+        };
+        let derived_none = derive_branch_review_requirement(&empty, &main).unwrap();
+        assert!(!derived_none.review_required());
+        let expected_digest = empty.policy_digest().unwrap();
+        assert_eq!(derived_none.policy_digest(), expected_digest);
+        assert_eq!(
+            derived_none.policy_note(),
+            format!("no review required by policy {expected_digest}")
+        );
+
+        let make_state = |epoch: u64, branch: ProtectedBranch| {
+            let cmd = ProtectionCommand {
+                expected_version: fgit_forge::ExpectedVersion::NewStream,
+                expected_epoch: PolicyEpoch::FIRST,
+                protection: ReviewProtection {
+                    administrators: vec![admin],
+                    branches: vec![branch],
+                    ref_policy: None,
+                },
+            };
+            ProtectionState {
+                source_head: head,
+                policy_epoch: PolicyEpoch::try_new(epoch).unwrap(),
+                event: Some(cmd.proposed_event(admin).unwrap()),
+            }
+        };
+
+        // 2. One approval from a pool (and unprotected sibling branch -> no review required).
+        let one_approval = make_state(
+            2,
+            ProtectedBranch {
+                name: main.clone(),
+                reviewers: vec![r1, r2],
+                required_approvals: 1,
+                required_checks: Vec::new(),
+                required_candidate_checks: Vec::new(),
+                require_merge_queue: false,
+                path_reviews: Vec::new(),
+                allowed_merge_methods: AllowedMergeMethods::ALL,
+                approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
+            },
+        );
+        let derived_one = derive_branch_review_requirement(&one_approval, &main).unwrap();
+        assert!(derived_one.review_required());
+        assert_eq!(
+            derived_one,
+            DerivedBranchReviewRequirement::ReviewRequired {
+                policy_epoch: PolicyEpoch::try_new(2).unwrap(),
+                policy_digest: one_approval.policy_digest().unwrap(),
+                required_approvals: 1,
+                reviewers: vec![r1, r2],
+                path_review_rules: 0,
+                require_authenticated_reviewers: false,
+            }
+        );
+        let derived_sibling = derive_branch_review_requirement(&one_approval, &other).unwrap();
+        assert!(!derived_sibling.review_required());
+        assert_eq!(
+            derived_sibling.policy_note(),
+            format!(
+                "no review required by policy {}",
+                one_approval.policy_digest().unwrap()
+            )
+        );
+        assert_ne!(
+            one_approval.policy_digest().unwrap(),
+            empty.policy_digest().unwrap()
+        );
+
+        // 3. Several approvals (2 of 3).
+        let several = make_state(
+            3,
+            ProtectedBranch {
+                name: main.clone(),
+                reviewers: vec![r1, r2, r3],
+                required_approvals: 2,
+                required_checks: Vec::new(),
+                required_candidate_checks: Vec::new(),
+                require_merge_queue: false,
+                path_reviews: Vec::new(),
+                allowed_merge_methods: AllowedMergeMethods::ALL,
+                approval_survival: Default::default(),
+                require_authenticated_reviewers: true,
+            },
+        );
+        let derived_several = derive_branch_review_requirement(&several, &main).unwrap();
+        assert_eq!(
+            derived_several,
+            DerivedBranchReviewRequirement::ReviewRequired {
+                policy_epoch: PolicyEpoch::try_new(3).unwrap(),
+                policy_digest: several.policy_digest().unwrap(),
+                required_approvals: 2,
+                reviewers: vec![r1, r2, r3],
+                path_review_rules: 0,
+                require_authenticated_reviewers: true,
+            }
+        );
+
+        // 4. Rule that names specific people (unanimous named reviewers + path review rule).
+        let named = make_state(
+            4,
+            ProtectedBranch {
+                name: main.clone(),
+                reviewers: vec![r1, r3],
+                required_approvals: 2,
+                required_checks: Vec::new(),
+                required_candidate_checks: Vec::new(),
+                require_merge_queue: false,
+                path_reviews: vec![PathReviewRule {
+                    path: b"SECURITY.md".to_vec(),
+                    scope: PathReviewScope::Exact,
+                    reviewers: vec![r2],
+                    required_approvals: 1,
+                }],
+                allowed_merge_methods: AllowedMergeMethods::ALL,
+                approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
+            },
+        );
+        let derived_named = derive_branch_review_requirement(&named, &main).unwrap();
+        assert_eq!(
+            derived_named,
+            DerivedBranchReviewRequirement::ReviewRequired {
+                policy_epoch: PolicyEpoch::try_new(4).unwrap(),
+                policy_digest: named.policy_digest().unwrap(),
+                required_approvals: 2,
+                reviewers: vec![r1, r3],
+                path_review_rules: 1,
+                require_authenticated_reviewers: false,
+            }
+        );
+        assert!(
+            derived_named
+                .policy_note()
+                .contains("2 of 2 named reviewer(s) plus 1 path rule(s)")
+        );
     }
 }
