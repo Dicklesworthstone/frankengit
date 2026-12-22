@@ -1,4 +1,4 @@
-//! Closed file-backed authority image used by all-heads restore with fsqlite 0.4.10.
+//! Closed file-backed authority image used by all-heads restore with fsqlite 0.4.13.
 //! Only the dedicated private restore directory has this fixed database name.
 
 use std::{fs, io, path::Path};

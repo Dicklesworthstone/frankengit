@@ -57,7 +57,7 @@ def check(root: Path) -> None:
     packages = tomllib.loads((root / "Cargo.lock").read_text())["package"]
     require(not any(p["name"] in {"fastapi-rust", "fastapi-core"} for p in packages),
             "OD-1 unexpected fastapi dependency")
-    chain = [("fsqlite-core", "0.4.10"), ("stacker", "0.1.25"), ("psm", "0.1.32"), ("cc", "1.4.3")]
+    chain = [("fsqlite-core", "0.4.13"), ("stacker", "0.1.25"), ("psm", "0.1.32"), ("cc", "1.4.3")]
     previous = None
     for name, version in chain:
         matches = [p for p in packages if p["name"] == name and p["version"] == version]

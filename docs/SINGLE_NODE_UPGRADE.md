@@ -103,6 +103,25 @@ When restoring a storage copy for rollback:
 4. Start the older `fg` binary and verify with `fg doctor`, `fg fsck`, and a
    test `git clone`.
 
+### Authority engine upgrade (`fsqlite 0.4.10` to `0.4.13`, `frankengit-checkpoint-log-sync-iq68j`)
+
+Upgrading from a build carrying `fsqlite 0.4.10` to `fsqlite 0.4.13` (which
+syncs `authority.fsqlite-wal` before the first checkpoint database page write)
+was tested live on both SHA-1 and SHA-256 stores in
+[`scripts/e2e/suites/recovery/checkpoint_log_sync.sh`](../scripts/e2e/suites/recovery/checkpoint_log_sync.sh):
+
+- **Forward (`0.4.10` -> `0.4.13`):** An existing store initialized and written
+  by a `0.4.10` binary opens in place under `0.4.13`, serves reads and passes
+  `fg doctor`, and accepts subsequent pushes cleanly in both SHA-1 and SHA-256.
+- **Reverse (`0.4.13` -> `0.4.10`):** When no post-baseline storage feature
+  (`batch-segments-v1`, `compacted-generation-v1`, `dedup-pool-v1`) has
+  activated, a cleanly closed `0.4.13` store reopened under the `0.4.10`
+  baseline binary with `fg doctor` exit `0` and `fg at ... latest refs` exit `0`
+  in both SHA-1 and SHA-256. However, **rolling back to `0.4.10` re-exposes the
+  checkpoint WAL-sync power-cut bug** (checkpoints on `0.4.10` write database
+  pages without syncing the WAL first). Always keep a pre-upgrade backup and
+  prefer restoring or moving forward rather than running `0.4.10` in production.
+
 ## 2. Upgrade Classes for Canonical Bodies and Storage Features
 
 Every canonical body in FrankenGit is framed with the `FGC1` envelope

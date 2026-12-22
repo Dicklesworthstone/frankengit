@@ -20,7 +20,7 @@ of FrankenGit's ratified single-node, single-tenant release profile
 - **Single ledgered transitive native-assembly carve-out (Owner Decision OD-4):**
   Ratified on 2026-11-11 and audited in
   [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md)
-  §5 and `NEG-046`: `fsqlite-core 0.4.10 -> stacker 0.1.25 -> psm 0.1.32`
+  §5 and `NEG-046`: `fsqlite-core 0.4.13 -> stacker 0.1.25 -> psm 0.1.32`
   (`DEP-262`) assembles its architecture-specific stack-pointer probe stub
   `psm_s` via `cc 1.4.3` (`DEP-182`). No other C/C++ or assembly build artifact
   is admitted into `fg`.

@@ -18,7 +18,7 @@ fgit-authority-fsqlite.workspace = true
 fgit-runtime.workspace = true
 # Already in the admitted fsqlite authority closure (DEP-202); needed only in
 # dev tests to name `fsqlite_types::cx::Cx` for RCR equivalence vs FsqliteAuthorityStore.
-fsqlite-types = { version = "=0.4.10", default-features = false, features = ["native"] }
+fsqlite-types = { version = "=0.4.13", default-features = false, features = ["native"] }
 
 [lints]
 workspace = true
