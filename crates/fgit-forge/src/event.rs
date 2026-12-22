@@ -93,6 +93,8 @@ const KIND_NATIVE_EXTERNAL_SUBJECT_LINK_CHANGED: u32 = 44;
 const KIND_NATIVE_PRINCIPAL_LIFECYCLE_CHANGED: u32 = 45;
 const KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED: u32 = 46;
 const KIND_FOREIGN_EVIDENCE_IMPORTED: u32 = 47;
+const KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED_V2: u32 = 48;
+const KIND_FOREIGN_EVIDENCE_IMPORTED_V2: u32 = 49;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -285,8 +287,20 @@ impl ForgeEventPayload {
             Self::RepositoryAccessChangedNative(_) => KIND_NATIVE_REPOSITORY_ACCESS_CHANGED,
             Self::ExternalSubjectLinkChangedNative(_) => KIND_NATIVE_EXTERNAL_SUBJECT_LINK_CHANGED,
             Self::PrincipalLifecycleChangedNative(_) => KIND_NATIVE_PRINCIPAL_LIFECYCLE_CHANGED,
-            Self::EvidenceExchangePolicyChangedNative(_) => KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED,
-            Self::ForeignEvidenceImportedNative(_) => KIND_FOREIGN_EVIDENCE_IMPORTED,
+            Self::EvidenceExchangePolicyChangedNative(ev) => {
+                if ev.is_v2() {
+                    KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED_V2
+                } else {
+                    KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED
+                }
+            }
+            Self::ForeignEvidenceImportedNative(ev) => {
+                if ev.is_v2() {
+                    KIND_FOREIGN_EVIDENCE_IMPORTED_V2
+                } else {
+                    KIND_FOREIGN_EVIDENCE_IMPORTED
+                }
+            }
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -820,8 +834,20 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         ForgeEventPayload::RepositoryAccessChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ExternalSubjectLinkChangedNative(change) => change.write(out)?,
         ForgeEventPayload::PrincipalLifecycleChangedNative(change) => change.write(out)?,
-        ForgeEventPayload::EvidenceExchangePolicyChangedNative(change) => change.write(out)?,
-        ForgeEventPayload::ForeignEvidenceImportedNative(change) => change.write(out)?,
+        ForgeEventPayload::EvidenceExchangePolicyChangedNative(change) => {
+            if change.is_v2() {
+                change.write_v2(out)?
+            } else {
+                change.write(out)?
+            }
+        }
+        ForgeEventPayload::ForeignEvidenceImportedNative(change) => {
+            if change.is_v2() {
+                change.write_v2(out)?
+            } else {
+                change.write(out)?
+            }
+        }
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out),
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -944,8 +970,16 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
                 evidence_exchange::NativeEvidenceExchangePolicyEvent::read(input)?,
             )
         }
+        KIND_EVIDENCE_EXCHANGE_POLICY_CHANGED_V2 => {
+            ForgeEventPayload::EvidenceExchangePolicyChangedNative(
+                evidence_exchange::NativeEvidenceExchangePolicyEvent::read_v2(input)?,
+            )
+        }
         KIND_FOREIGN_EVIDENCE_IMPORTED => ForgeEventPayload::ForeignEvidenceImportedNative(
             evidence_exchange::NativeForeignEvidenceEvent::read(input)?,
+        ),
+        KIND_FOREIGN_EVIDENCE_IMPORTED_V2 => ForgeEventPayload::ForeignEvidenceImportedNative(
+            evidence_exchange::NativeForeignEvidenceEvent::read_v2(input)?,
         ),
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(

@@ -33,8 +33,8 @@ use fgit_crypto::{
     KeyScope, RootSecret, SecretKey, sha256_digest,
 };
 use fgit_evidence::{
-    EvidenceArtifact, EvidenceContext, EvidenceRecord, EvidenceRecordBody, EvidenceText,
-    ReplayCompleteness,
+    EvidenceArtifact, EvidenceContext, EvidenceRecord, EvidenceRecordBody, EvidenceSubject,
+    EvidenceText, ReplayCompleteness,
 };
 use fgit_exchange::{
     ArtifactAvailability, ArtifactResolver, EquivocationDecision, EquivocationDetector,
@@ -305,7 +305,40 @@ pub struct ExportedEvidencePack {
     pub origin: OriginDescriptor,
     pub evidence_id: EvidenceRecordId,
     pub source_commit: GitOid,
+    pub subject: EvidenceSubject,
     pub authority_head: RepositoryAuthorityHeadId,
+    pub artifact_location: String,
+    pub artifact_sha256: [u8; 32],
+    pub artifact_bytes: u64,
+}
+
+/// Parameters for an external test service (without a FrankenGit store) to sign
+/// a portable typed-subject `fgit-exchange` evidence pack.
+#[derive(Clone, Debug)]
+pub struct SignExternalEvidencePackRequest {
+    pub trust_domain: TrustDomain,
+    pub origin_signer: OriginSigner,
+    pub key_epoch: KeyEpoch,
+    pub root_secret: RootSecret,
+    pub key_scope: String,
+    pub claim_id: String,
+    pub claim_scope: String,
+    pub claim_rank: ClaimRank,
+    pub evidence_rank: ClaimRank,
+    pub replay_completeness: ReplayCompleteness,
+    pub subject: EvidenceSubject,
+    pub artifact_bytes: Vec<u8>,
+    pub supersedes: Option<EvidenceRecordId>,
+    pub artifact_out_dir: Option<PathBuf>,
+}
+
+/// Receipt returned after signing an external portable evidence pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedExternalEvidencePack {
+    pub pack: PortableEvidencePack,
+    pub origin: OriginDescriptor,
+    pub evidence_id: EvidenceRecordId,
+    pub subject: EvidenceSubject,
     pub artifact_location: String,
     pub artifact_sha256: [u8; 32],
     pub artifact_bytes: u64,
@@ -339,6 +372,8 @@ pub struct ImportedForeignEvidenceReceipt {
     pub claim_rank: ClaimRank,
     pub evidence_rank: ClaimRank,
     pub recomputed_replay_completeness: ReplayCompleteness,
+    pub subject: Option<EvidenceSubject>,
+    pub imported_at_unix: u64,
     pub verified_artifact_count: u32,
     pub verified_bytes: u64,
     pub added_tightening_requirements_satisfied: usize,
@@ -360,6 +395,10 @@ pub enum EvidenceExchangeNodeRefusal {
     Exchange(Box<ExchangeRefusal>),
     ClaimRankDowngraded {
         required: ClaimRank,
+        observed: ClaimRank,
+    },
+    ClaimRankExceedsSignerLimit {
+        max_allowed: ClaimRank,
         observed: ClaimRank,
     },
     ReplayCompletenessInsufficient {
@@ -421,6 +460,7 @@ impl EvidenceExchangeNodeRefusal {
                 _ => "exchange_refusal",
             },
             Self::ClaimRankDowngraded { .. } => "claim_rank_downgraded",
+            Self::ClaimRankExceedsSignerLimit { .. } => "claim_rank_exceeds_signer_limit",
             Self::ReplayCompletenessInsufficient { .. } => "replay_completeness_insufficient",
             Self::ReplayGradeNotPermitted { .. } => "replay_grade_not_permitted",
             Self::CannotSatisfyLocalCheck { .. } => "foreign_evidence_cannot_satisfy_local_check",
@@ -454,6 +494,13 @@ impl fmt::Display for EvidenceExchangeNodeRefusal {
             Self::ClaimRankDowngraded { required, observed } => write!(
                 f,
                 "foreign evidence claim rank {observed} is weaker than required minimum {required}"
+            ),
+            Self::ClaimRankExceedsSignerLimit {
+                max_allowed,
+                observed,
+            } => write!(
+                f,
+                "foreign evidence claim rank {observed} exceeds the policy signer ceiling {max_allowed}"
             ),
             Self::ReplayCompletenessInsufficient { required, observed } => write!(
                 f,
@@ -527,6 +574,117 @@ pub fn derive_origin_signing_key(
     (key, entry)
 }
 
+/// Standalone external-service signer producing a portable typed-subject
+/// `fgit-exchange` evidence pack without opening any FrankenGit store.
+pub fn sign_external_evidence_pack(
+    export: &SignExternalEvidencePackRequest,
+) -> Result<SignedExternalEvidencePack, EvidenceExchangeNodeRefusal> {
+    export
+        .subject
+        .validate()
+        .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
+    if export.artifact_bytes.is_empty() || export.artifact_bytes.len() > MAX_EVIDENCE_ARTIFACT_BYTES
+    {
+        return Err(EvidenceExchangeNodeRefusal::InvalidInput(
+            "artifact payload must be non-empty and within MAX_EVIDENCE_ARTIFACT_BYTES".into(),
+        ));
+    }
+
+    let artifact_sha256 = sha256_digest(&export.artifact_bytes);
+    let artifact_hex = hex_lower(&artifact_sha256);
+    let artifact_filename = format!("evidence-{}.bin", &artifact_hex[..16]);
+    let artifact_location = format!("artifact:{artifact_filename}");
+    if let Some(dir) = &export.artifact_out_dir {
+        fs::create_dir_all(dir)
+            .map_err(|e| EvidenceExchangeNodeRefusal::Io(format!("create artifact dir: {e}")))?;
+        write_artifact_file_atomic(&dir.join(&artifact_filename), &export.artifact_bytes)?;
+    }
+
+    let artifact = EvidenceArtifact::new(
+        EvidenceText::parse("artifact_location", &artifact_location)
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        Digest::new(
+            DigestAlgorithm::Sha256.id(),
+            DigestBytes::try_new(&artifact_sha256)
+                .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        ),
+    );
+    let source_input_tag = format!(
+        "git:{}:{}",
+        export.subject.repository_incarnation(),
+        export.subject.commit_id()
+    );
+    let context = EvidenceContext::new(
+        vec![
+            EvidenceText::parse("source_input", &source_input_tag)
+                .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        ],
+        EvidenceText::parse("implementation", "fgit-external-signer@0.0.1")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        EvidenceText::parse(
+            "toolchain",
+            &format!(
+                "rust-{}",
+                crate::storage_maintenance::compaction::pinned_toolchain_channel()
+            ),
+        )
+        .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        EvidenceText::parse("selection_strata", "external-service-attestation")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        EvidenceText::parse("exact_window", "external-observation")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        EvidenceText::parse("policy_regime", "external-signed-v1_1")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        vec![
+            EvidenceText::parse("assumption", "external-signer-attested-subject")
+                .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        ],
+        EvidenceText::parse("verifier_class", "external-service")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        vec![artifact],
+        EvidenceText::parse("deterministic_fallback", "fail-closed")
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        export.replay_completeness,
+        export.supersedes,
+    )
+    .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
+
+    let body = EvidenceRecordBody::new_with_subject(
+        EvidenceText::parse("claim_id", &export.claim_id)
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        EvidenceText::parse("claim_scope", &export.claim_scope)
+            .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
+        export.claim_rank,
+        export.evidence_rank,
+        context,
+        export.subject,
+    )
+    .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
+    let record = EvidenceRecord::new(body)
+        .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
+    let evidence_id = record.id();
+
+    let (signing_key, key_entry) =
+        derive_origin_signing_key(&export.root_secret, export.key_epoch, &export.key_scope);
+    let origin = OriginDescriptor::new(
+        export.trust_domain.clone(),
+        export.origin_signer.clone(),
+        vec![key_entry],
+    )?;
+    let bundle = EvidenceExchangeBundle::export(origin.clone(), vec![record], &signing_key)?;
+    let pack = PortableEvidencePack::from_bundle(&bundle);
+
+    Ok(SignedExternalEvidencePack {
+        pack,
+        origin,
+        evidence_id,
+        subject: export.subject,
+        artifact_location,
+        artifact_sha256,
+        artifact_bytes: export.artifact_bytes.len() as u64,
+    })
+}
+
 impl OneNode {
     /// Install or replace this repository's canonical `EvidenceExchangePolicy`
     /// via `RepositoryAuthorityHead` CAS.
@@ -591,6 +749,23 @@ impl OneNode {
         evidence_exchange::read_policy_at(&self.authority, request.authority(), &basis, &|| {
             checkpoint(request).is_err()
         })
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))
+    }
+
+    /// Read the complete canonical `EvidenceExchangePolicy` revision history
+    /// (every version with its authenticated author).
+    pub async fn read_evidence_exchange_policy_history_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<Vec<EvidenceExchangePolicySnapshot>, NodeReceiveTransportRefusal> {
+        let basis = self.select_head_basis_in(request, None).await?;
+        evidence_exchange::read_policy_history_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            &|| checkpoint(request).is_err(),
+        )
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))
     }
@@ -807,7 +982,45 @@ impl OneNode {
         )
         .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
 
-        let body = EvidenceRecordBody::new(
+        let source_tree_id = {
+            let verified_commit = self.read_git_object(source_commit).map_err(|e| {
+                EvidenceExchangeNodeRefusal::InvalidInput(format!(
+                    "failed to read commit {source_commit} for typed subject tree: {e}"
+                ))
+            })?;
+            let mut parse_limits = fgit_git_object::ParseLimits::default();
+            parse_limits.tree_reference_bytes = self.object_format.digest_len();
+            let parsed_commit = fgit_git_object::parse_commit(
+                verified_commit.payload(),
+                fgit_git_object::AcceptanceProfile::GitCompatibleImport,
+                &parse_limits,
+            )
+            .map_err(|e| {
+                EvidenceExchangeNodeRefusal::InvalidInput(format!(
+                    "failed to parse commit {source_commit}: {e}"
+                ))
+            })?;
+            parsed_commit
+                .tree_reference()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| {
+                    GitOid::from_hex(self.object_format, &text.to_ascii_lowercase()).ok()
+                })
+                .ok_or_else(|| {
+                    EvidenceExchangeNodeRefusal::InvalidInput(format!(
+                        "commit {source_commit} missing valid tree reference"
+                    ))
+                })?
+        };
+        let subject = EvidenceSubject::new(
+            self.repository_incarnation_id(),
+            self.object_format,
+            source_commit,
+            Some(source_tree_id),
+        )
+        .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
+
+        let body = EvidenceRecordBody::new_with_subject(
             EvidenceText::parse("claim_id", &export.claim_id)
                 .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?,
             EvidenceText::parse("claim_scope", &export.claim_scope)
@@ -815,6 +1028,7 @@ impl OneNode {
             export.claim_rank,
             export.evidence_rank,
             context,
+            subject,
         )
         .map_err(|e| EvidenceExchangeNodeRefusal::InvalidInput(e.to_string()))?;
         let record = EvidenceRecord::new(body)
@@ -836,6 +1050,7 @@ impl OneNode {
             origin,
             evidence_id,
             source_commit,
+            subject,
             authority_head: basis.id(),
             artifact_location,
             artifact_sha256,
@@ -932,6 +1147,15 @@ impl OneNode {
         }
 
         let body = imported.record().body();
+        let signer_max = policy_snapshot
+            .policy
+            .max_rank_for(imported.origin().trust_domain(), imported.origin().signer());
+        if body.context().supersedes().is_none() && !signer_max.justifies(body.claim_rank()) {
+            return Err(EvidenceExchangeNodeRefusal::ClaimRankExceedsSignerLimit {
+                max_allowed: signer_max,
+                observed: body.claim_rank(),
+            });
+        }
         if let Some(min_claim) = import.min_claim_rank
             && !body.claim_rank().justifies(min_claim)
         {
@@ -941,10 +1165,13 @@ impl OneNode {
             });
         }
         let recomputed_replay = imported.replay_completeness();
-        if !policy_snapshot
-            .policy
-            .permitted_replay_grades
-            .contains(&recomputed_replay)
+        // A weaker superseding record from a trusted origin MUST be importable
+        // so it can invalidate its stronger predecessor (Deliverable 5 / AC 10).
+        if body.context().supersedes().is_none()
+            && !policy_snapshot
+                .policy
+                .permitted_replay_grades
+                .contains(&recomputed_replay)
         {
             return Err(EvidenceExchangeNodeRefusal::ReplayGradeNotPermitted {
                 observed: recomputed_replay,
@@ -964,6 +1191,15 @@ impl OneNode {
         let verified_artifact_count = resolver.verified_count();
         let verified_bytes =
             (import.pack.bundle_frame.len() as u64).saturating_add(resolver.verified_bytes());
+        let expected_agg_id = ForeignEvidenceId::from_record_id(imported.record().id());
+        // Preserve the original authority-stamped timestamp when recovering a
+        // committed import across a clock boundary with the same idempotency key.
+        let imported_at_unix = existing
+            .iter()
+            .find(|ev| ev.aggregate_id() == expected_agg_id)
+            .map_or_else(evidence_exchange::current_authority_unix_seconds, |prior| {
+                prior.imported_at_unix
+            });
 
         let record_event = NativeForeignEvidenceEvent {
             actor: authenticated.principal_id(),
@@ -980,6 +1216,8 @@ impl OneNode {
             signature: import.pack.signature,
             verified_artifact_count,
             verified_bytes,
+            subject: body.subject(),
+            imported_at_unix,
         };
         let aggregate_id = record_event.aggregate_id();
 
@@ -1058,6 +1296,8 @@ impl OneNode {
             claim_rank: record_event.claim_rank,
             evidence_rank: record_event.evidence_rank,
             recomputed_replay_completeness: record_event.recomputed_replay_completeness,
+            subject: record_event.subject,
+            imported_at_unix: record_event.imported_at_unix,
             verified_artifact_count: record_event.verified_artifact_count,
             verified_bytes: record_event.verified_bytes,
             added_tightening_requirements_satisfied: added,

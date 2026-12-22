@@ -105,7 +105,7 @@ where
     Ok(body)
 }
 
-pub async fn direct_decision_evidence_in<S, C>(
+pub async fn direct_decision_evidence_with_trees_in<S, C>(
     store: &S,
     cx: &S::Context,
     context: &AdmissionContext,
@@ -115,35 +115,27 @@ pub async fn direct_decision_evidence_in<S, C>(
     request: &TransactionRequest,
     fold: &TransactionFoldReport,
     authentication: Option<AdmissionAuthentication>,
+    commit_trees: Option<&std::collections::BTreeMap<fgit_types::GitOid, fgit_types::GitOid>>,
     cancelled: &C,
 ) -> Result<DecisionEvidenceBodies, ProjectionFailure>
 where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    match authentication {
-        Some(authentication) => {
-            protection::direct_decision_evidence_with_authentication_at(
-                store,
-                cx,
-                context,
-                basis,
-                current,
-                layout,
-                request,
-                fold,
-                authentication,
-                cancelled,
-            )
-            .await
-        }
-        None => {
-            protection::direct_decision_evidence_at(
-                store, cx, context, basis, current, layout, request, fold, cancelled,
-            )
-            .await
-        }
-    }
+    protection::direct_decision_evidence_with_trees_at(
+        store,
+        cx,
+        context,
+        basis,
+        current,
+        layout,
+        request,
+        fold,
+        authentication,
+        commit_trees,
+        cancelled,
+    )
+    .await
 }
 
 pub async fn attach_prepared_policy_in<S, C>(

@@ -1,10 +1,13 @@
 //! Trusted-local CLI for portable cross-organization evidence exchange
-//! (`frankengit-root-doctrine-x2mv.4.68`, plan §34.8).
+//! (`frankengit-root-doctrine-x2mv.4.68`, `frankengit-evidence-bound-to-commit-8d3np`,
+//! plan §34.8).
 //!
 //! Subcommands:
 //! - `fg evidence keygen`
+//! - `fg evidence sign`
 //! - `fg evidence export`
 //! - `fg evidence policy show`
+//! - `fg evidence policy history`
 //! - `fg evidence policy set`
 //! - `fg evidence import`
 //! - `fg evidence list`
@@ -16,34 +19,43 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_admission::AdmissionLimits;
-use fgit_admission::merge::native::evidence_exchange::evaluate_satisfied_requirements;
+use fgit_admission::merge::native::evidence_exchange::{
+    current_authority_unix_seconds, evaluate_satisfied_requirements, inspect_record_eligibility,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_claim::ClaimRank;
 use fgit_crypto::{KeyEpoch, KeyLifecycle, RootSecret, VerifyingKey};
-use fgit_evidence::ReplayCompleteness;
+use fgit_evidence::{EvidenceSubject, ReplayCompleteness};
 use fgit_exchange::{OriginDescriptor, OriginSigner, OriginSigningKey, TrustDomain};
 use fgit_forge::event::evidence_exchange::{
     BranchForeignEvidenceRequirement, EvidenceExchangePolicy, EvidenceExchangePolicyCommand,
-    MAX_BRANCH_FOREIGN_REQUIREMENTS, MAX_TRUSTED_ORIGINS, claim_rank_code,
-    replay_completeness_code,
+    ForeignEvidenceRuleKind, MAX_BRANCH_FOREIGN_REQUIREMENTS, MAX_TRUSTED_ORIGINS, SignerMaxRank,
+    claim_rank_code, replay_completeness_code,
 };
 use fgit_forge::event::workflow_check::WorkflowCheckId;
 use fgit_forge::{AggregateVersion, ExpectedVersion};
 use fgit_node::{
     ExportEvidencePackRequest, ImportForeignEvidenceRequest, LoopbackReceiveSession, NodeConfig,
-    OneNode, PortableEvidencePack, UpstreamEvidenceSource, derive_origin_signing_key,
+    OneNode, PortableEvidencePack, SignExternalEvidencePackRequest, UpstreamEvidenceSource,
+    derive_origin_signing_key, evidence_exchange::MAX_EVIDENCE_ARTIFACT_BYTES,
     evidence_exchange::MAX_PORTABLE_PACK_BYTES, generate_origin_root_secret_bytes,
-    write_private_derived_file_atomic,
+    sign_external_evidence_pack, write_private_derived_file_atomic,
 };
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DecisionOutcome, DigestBytes, EvidenceRecordId, GitHashAlgorithm,
-    PrincipalId, RefName, RepositoryId, TenantId,
+    GitOid, PrincipalId, RefName, RepositoryId, RepositoryIncarnationId, TenantId,
 };
 
 use crate::publication_support::{quote, write_terminal_receipt};
 
 const USAGE: &str = "\
 usage: fg evidence keygen --out <secret-hex-file> --scope <key-scope> [--epoch <u64>]\n\
+usage: fg evidence sign\n\
+  --trust-domain <domain> --signer <signer> --secret-file <path> --key-scope <scope> [--key-epoch <u64>]\n\
+  --claim-id <id> --claim-scope <scope> --claim-rank <rank> --evidence-rank <rank>\n\
+  --replay-completeness <grade>\n\
+  --subject-incarnation <32-hex> --subject-format <sha1|sha256> --subject-commit <oid> [--subject-tree <oid>]\n\
+  [--artifact-file <path>] --out <bundle-file> [--artifact-dir <dir>] [--supersedes-digest <64-hex>]\n\
 usage: fg evidence export <storage-root> <tenant-id> <repository-id> --trusted-local\n\
   --trust-domain <domain> --signer <signer> --secret-file <path> --key-scope <scope> [--key-epoch <u64>]\n\
   --claim-id <id> --claim-scope <scope> --claim-rank <rank> --evidence-rank <rank>\n\
@@ -51,11 +63,14 @@ usage: fg evidence export <storage-root> <tenant-id> <repository-id> --trusted-l
   (--source-ref <refs/heads/branch> [--source-job <job>] | --source-check-id <check/...>)\n\
   --out <bundle-file> [--artifact-dir <dir>] [--supersedes-digest <64-hex>] [--object-format sha1|sha256]\n\
 usage: fg evidence policy show <storage-root> <tenant-id> <repository-id> --trusted-local [--object-format sha1|sha256]\n\
+usage: fg evidence policy history <storage-root> <tenant-id> <repository-id> --trusted-local [--object-format sha1|sha256]\n\
 usage: fg evidence policy set <storage-root> <tenant-id> <repository-id> --trusted-local\n\
   --principal <id> --idempotency-key <key> --expected-version <0-for-first-install>\n\
   [--origin <trust_domain>|<signer>|<epoch>:<active|retired|revoked|erased>:<commitment-64hex>:<pubkey-64hex>[,...] ...]\n\
+  [--signer-max-rank <trust_domain>|<signer>|<rank> ...]\n\
+  [--max-age-secs <positive-seconds>]\n\
   [--allow-replay <replayable|structural|verifiable-if-supplied|audit-only> ...]\n\
-  [--require-foreign-evidence <refs/heads/branch>|<trust_domain>|<signer>|<claim_id>|<claim_scope>|<min_claim_rank>|<min_replay> ...]\n\
+  [--require-foreign-evidence <refs/heads/branch>|<trust_domain>|<signer>|<claim_id>|<claim_scope>|<min_claim_rank>|<min_replay>[|<candidate|candidate-same-tree|dependency:INC:FMT:COMMIT>[|<max_age_secs>]] ...]\n\
   [--object-format sha1|sha256]\n\
 usage: fg evidence import <storage-root> <tenant-id> <repository-id> --trusted-local\n\
   --principal <id> --idempotency-key <key> --bundle <bundle-file>\n\
@@ -78,6 +93,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     match sub {
         "keygen" => run_keygen(&args[1..]),
+        "sign" => run_sign(&args[1..]),
         "export" => run_export(&args[1..]),
         "policy" => run_policy(&args[1..]),
         "import" => run_import(&args[1..]),
@@ -140,6 +156,202 @@ fn run_keygen(args: &[String]) -> Result<u8, String> {
         quote(&key_spec),
     );
     Ok(0)
+}
+
+fn run_sign(args: &[String]) -> Result<u8, String> {
+    let mut fields = BTreeMap::<&str, String>::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        i += 1;
+        let val = args
+            .get(i)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        i += 1;
+        match flag {
+            "--trust-domain"
+            | "--signer"
+            | "--secret-file"
+            | "--key-scope"
+            | "--key-epoch"
+            | "--claim-id"
+            | "--claim-scope"
+            | "--claim-rank"
+            | "--evidence-rank"
+            | "--replay-completeness"
+            | "--subject-incarnation"
+            | "--subject-format"
+            | "--subject-commit"
+            | "--subject-tree"
+            | "--artifact-file"
+            | "--out"
+            | "--artifact-dir"
+            | "--supersedes-digest" => {
+                if fields.insert(flag, val.clone()).is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+            }
+            _ => return Err(format!("unknown sign option {flag:?}")),
+        }
+    }
+    let trust_domain = TrustDomain::parse(
+        fields
+            .get("--trust-domain")
+            .ok_or("--trust-domain is required")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let origin_signer = OriginSigner::parse(fields.get("--signer").ok_or("--signer is required")?)
+        .map_err(|e| e.to_string())?;
+    let secret_path = PathBuf::from(
+        fields
+            .get("--secret-file")
+            .ok_or("--secret-file is required")?,
+    );
+    let root_secret = read_root_secret_file(&secret_path)?;
+    let key_scope = fields
+        .get("--key-scope")
+        .ok_or("--key-scope is required")?
+        .clone();
+    let key_epoch_num = match fields.get("--key-epoch") {
+        Some(v) => parse_u32(v)?,
+        None => 1,
+    };
+    let key_epoch = KeyEpoch::new(key_epoch_num).ok_or("--key-epoch must be >= 1")?;
+    let claim_id = fields
+        .get("--claim-id")
+        .ok_or("--claim-id is required")?
+        .clone();
+    let claim_scope = fields
+        .get("--claim-scope")
+        .ok_or("--claim-scope is required")?
+        .clone();
+    let claim_rank = parse_claim_rank(
+        fields
+            .get("--claim-rank")
+            .ok_or("--claim-rank is required")?,
+    )?;
+    let evidence_rank = parse_claim_rank(
+        fields
+            .get("--evidence-rank")
+            .ok_or("--evidence-rank is required")?,
+    )?;
+    let replay_completeness = parse_replay_completeness(
+        fields
+            .get("--replay-completeness")
+            .ok_or("--replay-completeness is required")?,
+    )?;
+    let subject_incarnation = RepositoryIncarnationId::from_hex(
+        fields
+            .get("--subject-incarnation")
+            .ok_or("--subject-incarnation is required")?,
+    )
+    .map_err(|_| "invalid --subject-incarnation")?;
+    let subject_format = parse_object_format(
+        fields
+            .get("--subject-format")
+            .ok_or("--subject-format is required")?,
+    )?;
+    let subject_commit = GitOid::from_hex(
+        subject_format,
+        fields
+            .get("--subject-commit")
+            .ok_or("--subject-commit is required")?,
+    )
+    .map_err(|_| "invalid --subject-commit")?;
+    let subject_tree = match fields.get("--subject-tree") {
+        Some(hex) => {
+            Some(GitOid::from_hex(subject_format, hex).map_err(|_| "invalid --subject-tree")?)
+        }
+        None => None,
+    };
+    let subject = EvidenceSubject::new(
+        subject_incarnation,
+        subject_format,
+        subject_commit,
+        subject_tree,
+    )
+    .map_err(|e| e.to_string())?;
+    let out_path = PathBuf::from(fields.get("--out").ok_or("--out is required")?);
+    let artifact_out_dir = fields.get("--artifact-dir").map(PathBuf::from);
+    let supersedes = match fields.get("--supersedes-digest") {
+        Some(hex) => Some(parse_evidence_record_id_sha256(hex)?),
+        None => None,
+    };
+    let artifact_bytes = match fields.get("--artifact-file") {
+        Some(path) => read_bounded_regular_file(Path::new(path), MAX_EVIDENCE_ARTIFACT_BYTES)?,
+        None => format!(
+            "frankengit-external-evidence-v1\nincarnation={}\nformat={}\ncommit={}\ntree={}\n",
+            subject.repository_incarnation(),
+            object_format_name(subject.object_format()),
+            subject.commit_id(),
+            subject
+                .tree_id()
+                .map_or_else(|| "none".to_owned(), |t| t.to_string()),
+        )
+        .into_bytes(),
+    };
+
+    let sign_req = SignExternalEvidencePackRequest {
+        trust_domain,
+        origin_signer,
+        key_epoch,
+        root_secret,
+        key_scope,
+        claim_id,
+        claim_scope,
+        claim_rank,
+        evidence_rank,
+        replay_completeness,
+        subject,
+        artifact_bytes,
+        supersedes,
+        artifact_out_dir,
+    };
+    match sign_external_evidence_pack(&sign_req) {
+        Ok(signed) => {
+            let encoded = signed
+                .pack
+                .encode()
+                .map_err(|e| format!("encode portable evidence pack: {e}"))?;
+            write_file_atomic(&out_path, &encoded)?;
+            let ev_digest_hex = hex_lower(
+                signed
+                    .evidence_id
+                    .as_internal_object_id()
+                    .digest()
+                    .as_bytes(),
+            );
+            let art_hex = hex_lower(&signed.artifact_sha256);
+            let tree_json = signed
+                .subject
+                .tree_id()
+                .map_or_else(|| "null".to_owned(), |t| quote(&t.to_string()));
+            println!(
+                "{{\"type\":\"evidence_signed\",\"schema_version\":1,\"trust_domain\":{},\"origin_signer\":{},\"evidence_id\":{},\"evidence_digest_hex\":{},\"subject_incarnation\":{},\"subject_format\":{},\"subject_commit\":{},\"subject_tree\":{},\"artifact_location\":{},\"artifact_sha256\":{},\"artifact_bytes\":{},\"bundle_bytes\":{}}}",
+                quote(signed.origin.trust_domain().as_str()),
+                quote(signed.origin.signer().as_str()),
+                quote(&signed.evidence_id.to_string()),
+                quote(&ev_digest_hex),
+                quote(&signed.subject.repository_incarnation().to_string()),
+                quote(object_format_name(signed.subject.object_format())),
+                quote(&signed.subject.commit_id().to_string()),
+                tree_json,
+                quote(&signed.artifact_location),
+                quote(&art_hex),
+                signed.artifact_bytes,
+                encoded.len(),
+            );
+            Ok(0)
+        }
+        Err(refusal) => {
+            println!(
+                "{{\"type\":\"evidence_sign_refused\",\"schema_version\":1,\"refusal_cause\":{},\"detail\":{}}}",
+                quote(refusal.refusal_cause()),
+                quote(&refusal.to_string()),
+            );
+            Ok(3)
+        }
+    }
 }
 
 fn run_export(args: &[String]) -> Result<u8, String> {
@@ -319,13 +531,21 @@ fn run_export(args: &[String]) -> Result<u8, String> {
                     .as_bytes(),
             );
             let art_hex = hex_lower(&exported.artifact_sha256);
+            let tree_json = exported
+                .subject
+                .tree_id()
+                .map_or_else(|| "null".to_owned(), |t| quote(&t.to_string()));
             println!(
-                "{{\"type\":\"evidence_exported\",\"schema_version\":1,\"trust_domain\":{},\"origin_signer\":{},\"evidence_id\":{},\"evidence_digest_hex\":{},\"source_commit\":{},\"authority_head\":{},\"artifact_location\":{},\"artifact_sha256\":{},\"artifact_bytes\":{},\"bundle_bytes\":{}}}",
+                "{{\"type\":\"evidence_exported\",\"schema_version\":1,\"trust_domain\":{},\"origin_signer\":{},\"evidence_id\":{},\"evidence_digest_hex\":{},\"source_commit\":{},\"subject_incarnation\":{},\"subject_format\":{},\"subject_commit\":{},\"subject_tree\":{},\"authority_head\":{},\"artifact_location\":{},\"artifact_sha256\":{},\"artifact_bytes\":{},\"bundle_bytes\":{}}}",
                 quote(exported.origin.trust_domain().as_str()),
                 quote(exported.origin.signer().as_str()),
                 quote(&exported.evidence_id.to_string()),
                 quote(&ev_digest_hex),
                 quote(&exported.source_commit.to_string()),
+                quote(&exported.subject.repository_incarnation().to_string()),
+                quote(object_format_name(exported.subject.object_format())),
+                quote(&exported.subject.commit_id().to_string()),
+                tree_json,
                 quote(&exported.authority_head.to_string()),
                 quote(&exported.artifact_location),
                 quote(&art_hex),
@@ -351,9 +571,122 @@ fn run_policy(args: &[String]) -> Result<u8, String> {
     };
     match action {
         "show" => run_policy_show(&args[1..]),
+        "history" => run_policy_history(&args[1..]),
         "set" => run_policy_set(&args[1..]),
         _ => Err(USAGE.into()),
     }
+}
+
+fn format_signer_max_ranks_json(caps: &[SignerMaxRank]) -> String {
+    let mut out = String::from("[");
+    for (idx, cap) in caps.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"trust_domain\":{},\"origin_signer\":{},\"max_claim_rank\":{}}}",
+                quote(cap.trust_domain.as_str()),
+                quote(cap.origin_signer.as_str()),
+                quote(claim_rank_name(cap.max_claim_rank)),
+            ),
+        );
+    }
+    out.push(']');
+    out
+}
+
+fn format_subject_json(subject: Option<EvidenceSubject>) -> String {
+    match subject {
+        None => "null".to_owned(),
+        Some(subj) => {
+            let tree_json = subj
+                .tree_id()
+                .map_or_else(|| "null".to_owned(), |t| quote(&t.to_string()));
+            format!(
+                "{{\"repository_incarnation\":{},\"object_format\":{},\"commit_id\":{},\"tree_id\":{}}}",
+                quote(&subj.repository_incarnation().to_string()),
+                quote(object_format_name(subj.object_format())),
+                quote(&subj.commit_id().to_string()),
+                tree_json,
+            )
+        }
+    }
+}
+
+fn run_policy_history(args: &[String]) -> Result<u8, String> {
+    if args.len() < 4 {
+        return Err(USAGE.into());
+    }
+    let storage = PathBuf::from(&args[0]);
+    let tenant = TenantId::from_hex(&args[1]).map_err(|_| "invalid tenant ID")?;
+    let repository = RepositoryId::from_hex(&args[2]).map_err(|_| "invalid repository ID")?;
+    let mut trusted = false;
+    let mut format = GitHashAlgorithm::Sha1;
+    let mut i = 3;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        i += 1;
+        if flag == "--trusted-local" {
+            if trusted {
+                return Err("duplicate --trusted-local".into());
+            }
+            trusted = true;
+            continue;
+        }
+        let val = args
+            .get(i)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        i += 1;
+        if flag == "--object-format" {
+            format = parse_object_format(val)?;
+        } else {
+            return Err(format!("unknown policy history option {flag:?}"));
+        }
+    }
+    if !trusted {
+        return Err("--trusted-local is required".into());
+    }
+    let node = open_serving_node(storage, tenant, repository, format)?;
+    let req = fgit_cli::command_request_context(&node);
+    let revisions = node
+        .runtime()
+        .block_on(node.read_evidence_exchange_policy_history_in(&req))
+        .map_err(|e| e.to_string())?;
+    drop(req);
+    let _ = node.shutdown();
+
+    let mut items = String::from("[");
+    for (idx, snap) in revisions.iter().enumerate() {
+        if idx > 0 {
+            items.push(',');
+        }
+        let max_age_json = snap
+            .policy
+            .max_age_secs
+            .map_or_else(|| "null".to_owned(), |s| s.to_string());
+        let _ = std::fmt::Write::write_fmt(
+            &mut items,
+            format_args!(
+                "{{\"version\":{},\"updated_by\":{},\"trusted_origins\":{},\"permitted_replay_grades\":{},\"branch_requirements\":{},\"signer_max_ranks\":{},\"max_age_secs\":{}}}",
+                snap.version.get(),
+                quote(&snap.updated_by.to_string()),
+                snap.policy.trusted_origins.len(),
+                snap.policy.permitted_replay_grades.len(),
+                snap.policy.branch_requirements.len(),
+                format_signer_max_ranks_json(&snap.policy.signer_max_ranks),
+                max_age_json,
+            ),
+        );
+    }
+    items.push(']');
+    println!(
+        "{{\"type\":\"evidence_exchange_policy_history\",\"schema_version\":1,\"count\":{},\"revisions\":{}}}",
+        revisions.len(),
+        items,
+    );
+    Ok(0)
 }
 
 fn run_policy_show(args: &[String]) -> Result<u8, String> {
@@ -410,14 +743,20 @@ fn run_policy_show(args: &[String]) -> Result<u8, String> {
         }
         Some(snap) => {
             let satisfied = evaluate_satisfied_requirements(&snap.policy, &imported);
+            let max_age_json = snap
+                .policy
+                .max_age_secs
+                .map_or_else(|| "null".to_owned(), |s| s.to_string());
             println!(
-                "{{\"type\":\"evidence_exchange_policy\",\"schema_version\":1,\"installed\":true,\"version\":{},\"updated_by\":{},\"trusted_origins\":{},\"permitted_replay_grades\":{},\"branch_requirements\":{},\"satisfied_requirements\":{}}}",
+                "{{\"type\":\"evidence_exchange_policy\",\"schema_version\":1,\"installed\":true,\"version\":{},\"updated_by\":{},\"trusted_origins\":{},\"permitted_replay_grades\":{},\"branch_requirements\":{},\"satisfied_requirements\":{},\"signer_max_ranks\":{},\"max_age_secs\":{}}}",
                 snap.version.get(),
                 quote(&snap.updated_by.to_string()),
                 snap.policy.trusted_origins.len(),
                 snap.policy.permitted_replay_grades.len(),
                 snap.policy.branch_requirements.len(),
                 satisfied.len(),
+                format_signer_max_ranks_json(&snap.policy.signer_max_ranks),
+                max_age_json,
             );
         }
     }
@@ -439,6 +778,8 @@ fn run_policy_set(args: &[String]) -> Result<u8, String> {
     let mut origins: Vec<OriginDescriptor> = Vec::new();
     let mut replay_grades: Vec<ReplayCompleteness> = Vec::new();
     let mut branch_requirements: Vec<BranchForeignEvidenceRequirement> = Vec::new();
+    let mut signer_max_ranks: Vec<SignerMaxRank> = Vec::new();
+    let mut max_age_secs: Option<u64> = None;
 
     let mut i = 3;
     while i < args.len() {
@@ -489,6 +830,21 @@ fn run_policy_set(args: &[String]) -> Result<u8, String> {
                 }
                 origins.push(parse_origin_spec(val)?);
             }
+            "--signer-max-rank" => {
+                if signer_max_ranks.len() >= MAX_TRUSTED_ORIGINS {
+                    return Err("too many --signer-max-rank entries".into());
+                }
+                signer_max_ranks.push(parse_signer_max_rank_spec(val)?);
+            }
+            "--max-age-secs" => {
+                let secs = parse_u64(val)?;
+                if secs == 0 {
+                    return Err("--max-age-secs must be >= 1".into());
+                }
+                if max_age_secs.replace(secs).is_some() {
+                    return Err("duplicate --max-age-secs".into());
+                }
+            }
             "--allow-replay" => {
                 replay_grades.push(parse_replay_completeness(val)?);
             }
@@ -515,6 +871,7 @@ fn run_policy_set(args: &[String]) -> Result<u8, String> {
         (a.trust_domain().as_str(), a.signer().as_str())
             .cmp(&(b.trust_domain().as_str(), b.signer().as_str()))
     });
+    signer_max_ranks.sort_by(|a, b| a.key().cmp(&b.key()));
     replay_grades.sort_by_key(|g| replay_completeness_code(*g));
     replay_grades.dedup();
     branch_requirements.sort_by(|a, b| a.selector_key().cmp(&b.selector_key()));
@@ -523,6 +880,8 @@ fn run_policy_set(args: &[String]) -> Result<u8, String> {
         trusted_origins: origins,
         permitted_replay_grades: replay_grades,
         branch_requirements,
+        signer_max_ranks,
+        max_age_secs,
     };
     policy
         .validate()
@@ -690,7 +1049,7 @@ fn run_import(args: &[String]) -> Result<u8, String> {
     match result {
         Ok(receipt) => {
             println!(
-                "{{\"type\":\"evidence_imported\",\"schema_version\":1,\"tx_id\":{},\"authority_head\":{},\"trust_domain\":{},\"origin_signer\":{},\"evidence_id\":{},\"aggregate_id\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"verified_artifact_count\":{},\"verified_bytes\":{},\"added_tightening_requirements_satisfied\":{},\"total_tightening_requirements_satisfied\":{},\"local_checks_satisfied\":{}}}",
+                "{{\"type\":\"evidence_imported\",\"schema_version\":1,\"tx_id\":{},\"authority_head\":{},\"trust_domain\":{},\"origin_signer\":{},\"evidence_id\":{},\"aggregate_id\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"subject\":{},\"imported_at_unix\":{},\"verified_artifact_count\":{},\"verified_bytes\":{},\"added_tightening_requirements_satisfied\":{},\"total_tightening_requirements_satisfied\":{},\"local_checks_satisfied\":{}}}",
                 quote(&receipt.tx_id.to_string()),
                 quote(&receipt.authority_head.to_string()),
                 quote(receipt.trust_domain.as_str()),
@@ -704,6 +1063,8 @@ fn run_import(args: &[String]) -> Result<u8, String> {
                 quote(replay_completeness_name(
                     receipt.recomputed_replay_completeness
                 )),
+                format_subject_json(receipt.subject),
+                receipt.imported_at_unix,
                 receipt.verified_artifact_count,
                 receipt.verified_bytes,
                 receipt.added_tightening_requirements_satisfied,
@@ -772,15 +1133,25 @@ fn run_list(args: &[String]) -> Result<u8, String> {
     let satisfied_count = policy.as_ref().map_or(0, |p| {
         evaluate_satisfied_requirements(&p.policy, &records).len()
     });
+    let eligibility = inspect_record_eligibility(
+        policy.as_ref().map(|p| &p.policy),
+        &records,
+        current_authority_unix_seconds(),
+    );
     let mut items = String::from("[");
     for (idx, rec) in records.iter().enumerate() {
         if idx > 0 {
             items.push(',');
         }
+        let (eligible, reason_json) = match eligibility.get(&rec.evidence_id) {
+            Some(Ok(())) => (true, "null".to_owned()),
+            Some(Err(reason)) => (false, quote(reason.as_str())),
+            None => (false, quote("bundle_verification_failed")),
+        };
         let _ = std::fmt::Write::write_fmt(
             &mut items,
             format_args!(
-                "{{\"aggregate_id\":{},\"evidence_id\":{},\"trust_domain\":{},\"origin_signer\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"verified_bytes\":{}}}",
+                "{{\"aggregate_id\":{},\"evidence_id\":{},\"trust_domain\":{},\"origin_signer\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"verified_bytes\":{},\"imported_at_unix\":{},\"subject\":{},\"eligible\":{},\"ineligible_reason\":{}}}",
                 quote(&rec.aggregate_id().to_string()),
                 quote(&rec.evidence_id.to_string()),
                 quote(rec.trust_domain.as_str()),
@@ -791,6 +1162,10 @@ fn run_list(args: &[String]) -> Result<u8, String> {
                 quote(claim_rank_name(rec.evidence_rank)),
                 quote(replay_completeness_name(rec.recomputed_replay_completeness)),
                 rec.verified_bytes,
+                rec.imported_at_unix,
+                format_subject_json(rec.subject),
+                eligible,
+                reason_json,
             ),
         );
     }
@@ -861,11 +1236,64 @@ fn parse_origin_spec(spec: &str) -> Result<OriginDescriptor, String> {
     OriginDescriptor::new(trust_domain, signer, keys).map_err(|e| e.to_string())
 }
 
+fn parse_signer_max_rank_spec(spec: &str) -> Result<SignerMaxRank, String> {
+    let parts: Vec<&str> = spec.split('|').collect();
+    if parts.len() != 3 {
+        return Err("--signer-max-rank must be <trust_domain>|<signer>|<rank>".into());
+    }
+    let trust_domain = TrustDomain::parse(parts[0]).map_err(|e| e.to_string())?;
+    let origin_signer = OriginSigner::parse(parts[1]).map_err(|e| e.to_string())?;
+    let max_claim_rank = parse_claim_rank(parts[2])?;
+    Ok(SignerMaxRank {
+        trust_domain,
+        origin_signer,
+        max_claim_rank,
+    })
+}
+
+fn parse_rule_kind_spec(spec: &str) -> Result<ForeignEvidenceRuleKind, String> {
+    match spec {
+        "candidate" => Ok(ForeignEvidenceRuleKind::Candidate {
+            allow_same_tree: false,
+        }),
+        "candidate-same-tree" | "candidate_same_tree" => Ok(ForeignEvidenceRuleKind::Candidate {
+            allow_same_tree: true,
+        }),
+        other => {
+            let Some(rest) = other.strip_prefix("dependency:") else {
+                return Err(format!(
+                    "unknown rule kind {other:?} (expected candidate | candidate-same-tree | dependency:<incarnation-32hex>:<sha1|sha256>:<commit-oid>)"
+                ));
+            };
+            let kp: Vec<&str> = rest.split(':').collect();
+            if kp.len() != 3 {
+                return Err(
+                    "dependency rule kind must be dependency:<incarnation-32hex>:<sha1|sha256>:<commit-oid>"
+                        .into(),
+                );
+            }
+            let repository_incarnation = RepositoryIncarnationId::from_hex(kp[0])
+                .map_err(|_| "invalid dependency repository incarnation hex")?;
+            let object_format = parse_object_format(kp[1])?;
+            let commit_id =
+                GitOid::from_hex(object_format, kp[2]).map_err(|_| "invalid dependency commit")?;
+            let kind = ForeignEvidenceRuleKind::Dependency {
+                repository_incarnation,
+                object_format,
+                commit_id,
+            };
+            kind.validate()
+                .map_err(|e| format!("invalid dependency rule kind: {e}"))?;
+            Ok(kind)
+        }
+    }
+}
+
 fn parse_branch_requirement_spec(spec: &str) -> Result<BranchForeignEvidenceRequirement, String> {
     let parts: Vec<&str> = spec.split('|').collect();
-    if parts.len() != 7 {
+    if !(7..=9).contains(&parts.len()) {
         return Err(
-            "--require-foreign-evidence must be <refs/heads/branch>|<trust_domain>|<signer>|<claim_id>|<claim_scope>|<min_claim_rank>|<min_replay>"
+            "--require-foreign-evidence must be <refs/heads/branch>|<trust_domain>|<signer>|<claim_id>|<claim_scope>|<min_claim_rank>|<min_replay>[|<kind>[|<max_age_secs>]]"
                 .into(),
         );
     }
@@ -876,6 +1304,22 @@ fn parse_branch_requirement_spec(spec: &str) -> Result<BranchForeignEvidenceRequ
     let claim_scope = parts[4].to_owned();
     let min_claim_rank = parse_claim_rank(parts[5])?;
     let min_replay_completeness = parse_replay_completeness(parts[6])?;
+    let kind = if parts.len() >= 8 {
+        parse_rule_kind_spec(parts[7])?
+    } else {
+        ForeignEvidenceRuleKind::Candidate {
+            allow_same_tree: false,
+        }
+    };
+    let max_age_secs = if parts.len() == 9 {
+        let secs = parse_u64(parts[8])?;
+        if secs == 0 {
+            return Err("rule max_age_secs must be >= 1".into());
+        }
+        Some(secs)
+    } else {
+        None
+    };
     let req = BranchForeignEvidenceRequirement {
         branch,
         trust_domain,
@@ -884,6 +1328,8 @@ fn parse_branch_requirement_spec(spec: &str) -> Result<BranchForeignEvidenceRequ
         claim_scope,
         min_claim_rank,
         min_replay_completeness,
+        kind,
+        max_age_secs,
     };
     req.validate()
         .map_err(|e| format!("invalid foreign evidence requirement: {e}"))?;
@@ -895,6 +1341,13 @@ fn parse_object_format(s: &str) -> Result<GitHashAlgorithm, String> {
         "sha1" => Ok(GitHashAlgorithm::Sha1),
         "sha256" => Ok(GitHashAlgorithm::Sha256),
         other => Err(format!("unsupported --object-format {other:?}")),
+    }
+}
+
+const fn object_format_name(format: GitHashAlgorithm) -> &'static str {
+    match format {
+        GitHashAlgorithm::Sha1 => "sha1",
+        GitHashAlgorithm::Sha256 => "sha256",
     }
 }
 

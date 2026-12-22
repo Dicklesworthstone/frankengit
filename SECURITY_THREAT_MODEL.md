@@ -929,6 +929,7 @@ not POSIX symlink emulation or a change to the TreeFS DataOnly capability.
 - spam/moderation abuse;
 - remote object advertisement without availability;
 - offline proposal assumes stale policy/base still valid;
+- foreign evidence replayed from an older commit, a different repository incarnation, or past its expiry window to satisfy a protected-branch rule on newer merges or direct pushes, exporter-chosen claim ranks exceeding local trust ceilings, or weaker superseding records ignored (`frankengit-evidence-bound-to-commit-8d3np`, `ATK-022`);
 - schema skew or unknown required event.
 
 **Controls**
@@ -936,6 +937,7 @@ not POSIX symlink emulation or a change to the TreeFS DataOnly capability.
 - signed key history, domain/version/sequence, equivocation evidence;
 - operation-class CALM registry; protected refs remain local coordinated admission;
 - observations/proposals/mirror namespaces rather than remote authority;
+- foreign evidence binds its subject (`repository_incarnation`, `object_format`, `commit_id`, and optional `tree_id`) as typed canonical fields in schema v1.1; legacy v1.0 records without a typed subject stay readable and never satisfy branch rules. Each rule explicitly selects `Candidate` (exact commit, with opt-in `allow_same_tree` for squash/rebase) or `Dependency` (named upstream incarnation/format/commit, never satisfying candidate rules). Policy enforces per-signer maximum claim ranks (failing closed to `Benchmark` when omitted) and authority-clock age bounds stamped at import time; any verified superseding record from the same origin invalidates its predecessor even when weaker; evaluation reruns at every attempted basis while terminal lost-reply retries retain their original decision (`frankengit-evidence-bound-to-commit-8d3np`, `ATK-022`);
 - local policy/moderation and rate limits;
 - availability/repair evidence distinct from identity;
 - offline bundle revalidation against current head/policy;

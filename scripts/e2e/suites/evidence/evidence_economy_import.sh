@@ -325,13 +325,15 @@ async function main() {
   ]);
 
   const originSpec = `upstream.example|dep-release-bot|${kgValid.key_spec}`;
-  const reqSpec = "refs/heads/main|upstream.example|dep-release-bot|dep-core@1.2.3/tests|release/v1.2.3|proof|replayable";
+  const depKind = `dependency:${exportedValid.subject_incarnation}:sha1:${exportedValid.source_commit}`;
+  const reqSpec = `refs/heads/main|upstream.example|dep-release-bot|dep-core@1.2.3/tests|release/v1.2.3|proof|replayable|${depKind}`;
   runFg([
     "evidence", "policy", "set", downstreamStorage, TENANT, DOWNSTREAM_REPO, "--trusted-local",
     "--principal", ADMIN,
     "--idempotency-key", "evex-pol-1",
     "--expected-version", "0",
     "--origin", originSpec,
+    "--signer-max-rank", "upstream.example|dep-release-bot|proof",
     "--allow-replay", "replayable",
     "--require-foreign-evidence", reqSpec,
   ]);

@@ -103,8 +103,9 @@ pub use account_records::{
 pub use evidence_exchange::{
     EvidenceExchangeNodeRefusal, ExportEvidencePackRequest, ExportedEvidencePack,
     ImportForeignEvidenceRequest, ImportedForeignEvidenceReceipt, LocalDirectoryArtifactResolver,
-    PortableEvidencePack, UpstreamEvidenceSource, derive_origin_signing_key,
-    generate_origin_root_secret_bytes,
+    PortableEvidencePack, SignExternalEvidencePackRequest, SignedExternalEvidencePack,
+    UpstreamEvidenceSource, derive_origin_signing_key, generate_origin_root_secret_bytes,
+    sign_external_evidence_pack,
 };
 pub use pipeline_budget::{
     ArrivalCurve, BreachReason, BudgetEnvelopeBreached, CertificateStatus, ComposedServiceCurve,
@@ -3381,6 +3382,61 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         Ok(())
     }
 
+    fn resolve_fold_commit_trees(&self, fold: &TransactionFoldReport) -> BTreeMap<GitOid, GitOid> {
+        let mut trees = BTreeMap::new();
+        let fgit_reference::effect::FoldOutcome::Folded(effects) = &fold.outcome else {
+            return trees;
+        };
+        let mut limits = ParseLimits::default();
+        limits.tree_reference_bytes = self.context.object_format.digest_len();
+        for effect in effects.refs.values() {
+            let fgit_reference::effect::RefEffect::Set(commit_id) = effect else {
+                continue;
+            };
+            if trees.contains_key(commit_id) {
+                continue;
+            }
+            let payload = self
+                .publication
+                .and_then(|pub_stage| {
+                    pub_stage
+                        .staging
+                        .read_object_bounded(
+                            pub_stage.fabric,
+                            *commit_id,
+                            u64::try_from(limits.max_object_bytes).unwrap_or(u64::MAX),
+                        )
+                        .ok()
+                        .flatten()
+                })
+                .filter(|obj| obj.envelope().object_kind() == ObjectKind::Commit)
+                .map(|obj| obj.payload().to_vec())
+                .or_else(|| {
+                    self.custody_owner
+                        .and_then(|node| node.read_git_object(*commit_id).ok())
+                        .filter(|obj| obj.envelope().object_kind() == ObjectKind::Commit)
+                        .map(|obj| obj.payload().to_vec())
+                });
+            let Some(body) = payload else {
+                continue;
+            };
+            let Ok(commit) = parse_commit(&body, AcceptanceProfile::GitCompatibleImport, &limits)
+            else {
+                continue;
+            };
+            if let Some(tree_oid) = commit
+                .tree_reference()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| {
+                    GitOid::from_hex(self.context.object_format, &text.to_ascii_lowercase()).ok()
+                })
+            {
+                trees.insert(*commit_id, tree_oid);
+            }
+        }
+        trees
+    }
+
     /// Stages a ref-only decision against an authenticated head and its
     /// driver-owned ref overlay. Both single-command and microbatch entrypoints
     /// use this path, preserving protection, evidence and durable staging.
@@ -3441,7 +3497,8 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                     .await,
             }
         } else {
-            admission_authentication::direct_decision_evidence_in(
+            let commit_trees = self.resolve_fold_commit_trees(fold);
+            admission_authentication::direct_decision_evidence_with_trees_in(
                 authority,
                 cx,
                 &self.context,
@@ -3451,6 +3508,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 request,
                 fold,
                 self.authentication,
+                Some(&commit_trees),
                 &|| cx.checkpoint().is_err(),
             )
             .await
@@ -3613,7 +3671,8 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 .ok_or(AsyncProjectionFailure::Unavailable(
                     RefusalCode::InternalInvariantBreach,
                 ))?;
-        let bodies = match fgit_admission::merge::native::protection::direct_decision_evidence_with_resolved_basis_at(
+        let commit_trees = self.resolve_fold_commit_trees(fold);
+        let bodies = match fgit_admission::merge::native::protection::direct_decision_evidence_with_resolved_basis_and_trees_at(
             authority,
             cx,
             &self.context,
@@ -3625,6 +3684,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
             request,
             fold,
             self.authentication,
+            Some(&commit_trees),
             &is_outer_cancelled,
         )
         .await

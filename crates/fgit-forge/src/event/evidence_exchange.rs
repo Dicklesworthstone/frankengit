@@ -15,12 +15,15 @@ use fgit_crypto::{
     DetachedSignature, KeyEpoch, KeyLifecycle, KeyPurpose, PUBLIC_KEY_BYTES, SIGNATURE_BYTES,
     TAG_BYTES, VerifyingKey, sha256_digest,
 };
-use fgit_evidence::{EvidenceText, ReplayCompleteness};
+use fgit_evidence::{EvidenceSubject, EvidenceText, ReplayCompleteness};
 use fgit_exchange::{
     EvidenceExchangeBundle, ExchangeRefusal, ImportPolicy, LocalEvidenceRequirement,
     OriginDescriptor, OriginSigner, OriginSigningKey, ReplayGradePolicy, TrustDomain,
 };
-use fgit_types::{EvidenceRecordId, PrincipalId, RefName, RefusalCode};
+use fgit_types::{
+    EvidenceRecordId, GitHashAlgorithm, GitOid, PrincipalId, RefName, RefusalCode,
+    RepositoryIncarnationId,
+};
 
 use super::{ForgeEvent, ForgeEventPayload, invalid_native};
 use crate::aggregate::{AggregateId, AggregateVersion, ExpectedVersion};
@@ -114,6 +117,150 @@ impl fmt::Display for ForeignEvidenceId {
     }
 }
 
+/// Kind of branch foreign-evidence requirement (`frankengit-evidence-bound-to-commit-8d3np`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ForeignEvidenceRuleKind {
+    /// Evidence must name the exact candidate commit being published to THIS
+    /// repository incarnation and object format. When `allow_same_tree` is true,
+    /// a record naming the same verified commit tree OID in this incarnation
+    /// and object format also matches (for squash and rebase merges).
+    Candidate { allow_same_tree: bool },
+    /// Evidence names one specific commit in one named upstream dependency
+    /// repository incarnation and object format. Dependency evidence NEVER
+    /// satisfies a `Candidate` rule.
+    Dependency {
+        repository_incarnation: RepositoryIncarnationId,
+        object_format: GitHashAlgorithm,
+        commit_id: GitOid,
+    },
+}
+
+impl ForeignEvidenceRuleKind {
+    pub fn validate(&self) -> Result<(), CodecRefusal> {
+        match *self {
+            Self::Candidate { .. } => Ok(()),
+            Self::Dependency {
+                repository_incarnation,
+                object_format,
+                commit_id,
+            } => {
+                if *repository_incarnation.as_bytes() == [0_u8; 16] {
+                    return Err(invalid_native("evidence_exchange.dependency_incarnation"));
+                }
+                if commit_id.is_zero() || commit_id.algorithm() != object_format {
+                    return Err(invalid_native("evidence_exchange.dependency_commit"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        self.validate()?;
+        match *self {
+            Self::Candidate { allow_same_tree } => {
+                out.write_raw_byte(0);
+                out.write_bool(allow_same_tree);
+                Ok(())
+            }
+            Self::Dependency {
+                repository_incarnation,
+                object_format,
+                commit_id,
+            } => {
+                out.write_raw_byte(1);
+                out.write_opaque_id(repository_incarnation.as_bytes());
+                out.write_git_hash_algorithm(object_format);
+                out.write_git_oid(&commit_id);
+                Ok(())
+            }
+        }
+    }
+
+    fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let offset = input.offset();
+        let kind = match input.read_raw_byte("evidence_exchange.rule_kind")? {
+            0 => Self::Candidate {
+                allow_same_tree: input.read_bool("evidence_exchange.allow_same_tree")?,
+            },
+            1 => {
+                let repository_incarnation = RepositoryIncarnationId::from_bytes(
+                    input.read_opaque_id("evidence_exchange.dependency_incarnation")?,
+                );
+                let object_format = input.read_git_hash_algorithm()?;
+                let commit_id = input.read_git_oid()?;
+                Self::Dependency {
+                    repository_incarnation,
+                    object_format,
+                    commit_id,
+                }
+            }
+            observed => {
+                return Err(CodecRefusal::VariantUnknown {
+                    field: "evidence_exchange.rule_kind",
+                    observed: u32::from(observed),
+                    offset,
+                });
+            }
+        };
+        kind.validate()?;
+        Ok(kind)
+    }
+}
+
+/// Administrator-configured maximum claim rank one trusted foreign origin may
+/// assert (`frankengit-evidence-bound-to-commit-8d3np`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignerMaxRank {
+    pub trust_domain: TrustDomain,
+    pub origin_signer: OriginSigner,
+    pub max_claim_rank: ClaimRank,
+}
+
+impl SignerMaxRank {
+    #[must_use]
+    pub fn key(&self) -> (&str, &str) {
+        (self.trust_domain.as_str(), self.origin_signer.as_str())
+    }
+
+    fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        out.write_bytes(
+            "evidence_exchange.signer_max_rank.trust_domain",
+            self.trust_domain.as_str().as_bytes(),
+        )?;
+        out.write_bytes(
+            "evidence_exchange.signer_max_rank.origin_signer",
+            self.origin_signer.as_str().as_bytes(),
+        )?;
+        out.write_raw_byte(claim_rank_code(self.max_claim_rank));
+        Ok(())
+    }
+
+    fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let trust_domain = TrustDomain::parse(&read_utf8(
+            input,
+            "evidence_exchange.signer_max_rank.trust_domain",
+            fgit_exchange::MAX_EXCHANGE_TEXT_BYTES,
+        )?)
+        .map_err(|_| invalid_native("evidence_exchange.signer_max_rank.trust_domain"))?;
+        let origin_signer = OriginSigner::parse(&read_utf8(
+            input,
+            "evidence_exchange.signer_max_rank.origin_signer",
+            fgit_exchange::MAX_EXCHANGE_TEXT_BYTES,
+        )?)
+        .map_err(|_| invalid_native("evidence_exchange.signer_max_rank.origin_signer"))?;
+        let max_claim_rank = claim_rank_from_code(
+            input.read_raw_byte("evidence_exchange.signer_max_rank.max_claim_rank")?,
+            input.offset(),
+        )?;
+        Ok(Self {
+            trust_domain,
+            origin_signer,
+            max_claim_rank,
+        })
+    }
+}
+
 /// One additional foreign-evidence requirement that tightens a protected branch.
 ///
 /// Evaluated conjunctively alongside (never instead of) local required checks,
@@ -127,18 +274,23 @@ pub struct BranchForeignEvidenceRequirement {
     pub claim_scope: String,
     pub min_claim_rank: ClaimRank,
     pub min_replay_completeness: ReplayCompleteness,
+    /// Whether this rule matches the exact candidate commit or a named upstream dependency.
+    pub kind: ForeignEvidenceRuleKind,
+    /// Optional rule-level maximum age (in seconds from authority-stamped import time).
+    pub max_age_secs: Option<u64>,
 }
 
 impl BranchForeignEvidenceRequirement {
     /// Deterministic ordering key for uniqueness and canonical sorting.
     #[must_use]
-    pub fn selector_key(&self) -> (&[u8], &str, &str, &str, &str) {
+    pub fn selector_key(&self) -> (&[u8], &str, &str, &str, &str, ForeignEvidenceRuleKind) {
         (
             self.branch.as_bytes(),
             self.trust_domain.as_str(),
             self.origin_signer.as_str(),
             self.claim_id.as_str(),
             self.claim_scope.as_str(),
+            self.kind,
         )
     }
 
@@ -150,6 +302,10 @@ impl BranchForeignEvidenceRequirement {
             .map_err(|_| invalid_native("evidence_exchange.claim_id"))?;
         EvidenceText::parse("claim_scope", &self.claim_scope)
             .map_err(|_| invalid_native("evidence_exchange.claim_scope"))?;
+        self.kind.validate()?;
+        if self.max_age_secs == Some(0) {
+            return Err(invalid_native("evidence_exchange.max_age_secs"));
+        }
         Ok(())
     }
 
@@ -172,7 +328,7 @@ impl BranchForeignEvidenceRequirement {
         LocalEvidenceRequirement::new(self.min_claim_rank, self.min_replay_completeness, true)
     }
 
-    fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+    fn write_v1(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         self.validate()?;
         out.write_ref_name(&self.branch)?;
         out.write_bytes(
@@ -190,7 +346,16 @@ impl BranchForeignEvidenceRequirement {
         Ok(())
     }
 
-    fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+    fn write_v2(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        self.write_v1(out)?;
+        self.kind.write(out)?;
+        out.write_option(self.max_age_secs.as_ref(), |out, secs| {
+            out.write_scalar(*secs);
+            Ok(())
+        })
+    }
+
+    fn read_v1(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         let branch = input.read_ref_name()?;
         let trust_domain = TrustDomain::parse(&read_utf8(
             input,
@@ -230,7 +395,21 @@ impl BranchForeignEvidenceRequirement {
             claim_scope,
             min_claim_rank,
             min_replay_completeness,
+            kind: ForeignEvidenceRuleKind::Candidate {
+                allow_same_tree: false,
+            },
+            max_age_secs: None,
         };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn read_v2(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let mut value = Self::read_v1(input)?;
+        value.kind = ForeignEvidenceRuleKind::read(input)?;
+        value.max_age_secs = input.read_option("evidence_exchange.max_age_secs", |input| {
+            input.read_scalar::<u64>("evidence_exchange.max_age_secs")
+        })?;
         value.validate()?;
         Ok(value)
     }
@@ -248,6 +427,14 @@ pub struct EvidenceExchangePolicy {
     /// Additional foreign-evidence requirements on protected branches, strictly
     /// sorted and unique by [`BranchForeignEvidenceRequirement::selector_key`].
     pub branch_requirements: Vec<BranchForeignEvidenceRequirement>,
+    /// Per-signer maximum claim ranks configured by the repository administrator,
+    /// strictly sorted and unique by `(trust_domain, origin_signer)`. Any origin
+    /// without an entry defaults fail-closed to [`ClaimRank::Benchmark`].
+    pub signer_max_ranks: Vec<SignerMaxRank>,
+    /// Policy-level maximum age (in seconds from authority-stamped import time)
+    /// applied to all foreign-evidence rules. If a rule also specifies
+    /// `max_age_secs`, the stricter bound applies.
+    pub max_age_secs: Option<u64>,
 }
 
 impl EvidenceExchangePolicy {
@@ -267,6 +454,47 @@ impl EvidenceExchangePolicy {
             .iter()
             .filter(|req| &req.branch == branch)
             .collect()
+    }
+
+    /// Return the administrator-configured maximum claim rank for one origin.
+    /// Fails closed to [`ClaimRank::Benchmark`] when no explicit limit was set.
+    #[must_use]
+    pub fn max_rank_for(
+        &self,
+        trust_domain: &TrustDomain,
+        origin_signer: &OriginSigner,
+    ) -> ClaimRank {
+        self.signer_max_ranks
+            .iter()
+            .find(|entry| {
+                &entry.trust_domain == trust_domain && &entry.origin_signer == origin_signer
+            })
+            .map_or(ClaimRank::Benchmark, |entry| entry.max_claim_rank)
+    }
+
+    /// Effective maximum age for `req`, taking the stricter of policy-level and
+    /// rule-level bounds.
+    #[must_use]
+    pub fn effective_max_age_secs(&self, req: &BranchForeignEvidenceRequirement) -> Option<u64> {
+        match (self.max_age_secs, req.max_age_secs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn requires_v2_encoding(&self) -> bool {
+        !self.signer_max_ranks.is_empty()
+            || self.max_age_secs.is_some()
+            || self.branch_requirements.iter().any(|req| {
+                req.max_age_secs.is_some()
+                    || req.kind
+                        != ForeignEvidenceRuleKind::Candidate {
+                            allow_same_tree: false,
+                        }
+            })
     }
 
     pub fn validate(&self) -> Result<(), CodecRefusal> {
@@ -303,6 +531,27 @@ impl EvidenceExchangePolicy {
                 .any(|pair| pair[0].selector_key() >= pair[1].selector_key())
         {
             return Err(invalid_native("evidence_exchange.branch_requirements"));
+        }
+        if self.signer_max_ranks.len() > MAX_TRUSTED_ORIGINS
+            || self
+                .signer_max_ranks
+                .windows(2)
+                .any(|pair| pair[0].key() >= pair[1].key())
+        {
+            return Err(invalid_native("evidence_exchange.signer_max_ranks"));
+        }
+        for cap in &self.signer_max_ranks {
+            let origin_configured = self.trusted_origins.iter().any(|origin| {
+                origin.trust_domain() == &cap.trust_domain && origin.signer() == &cap.origin_signer
+            });
+            if !origin_configured {
+                return Err(invalid_native(
+                    "evidence_exchange.signer_max_rank_origin_unknown",
+                ));
+            }
+        }
+        if self.max_age_secs == Some(0) {
+            return Err(invalid_native("evidence_exchange.max_age_secs"));
         }
         for req in &self.branch_requirements {
             req.validate()?;
@@ -343,9 +592,33 @@ impl EvidenceExchangePolicy {
         }
         out.write_scalar(self.branch_requirements.len() as u32);
         for req in &self.branch_requirements {
-            req.write(out)?;
+            req.write_v1(out)?;
         }
         Ok(())
+    }
+
+    fn write_v2(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        self.validate()?;
+        out.write_scalar(self.trusted_origins.len() as u32);
+        for origin in &self.trusted_origins {
+            write_origin(out, origin)?;
+        }
+        out.write_scalar(self.permitted_replay_grades.len() as u32);
+        for grade in &self.permitted_replay_grades {
+            out.write_raw_byte(replay_completeness_code(*grade));
+        }
+        out.write_scalar(self.branch_requirements.len() as u32);
+        for req in &self.branch_requirements {
+            req.write_v2(out)?;
+        }
+        out.write_scalar(self.signer_max_ranks.len() as u32);
+        for cap in &self.signer_max_ranks {
+            cap.write(out)?;
+        }
+        out.write_option(self.max_age_secs.as_ref(), |out, secs| {
+            out.write_scalar(*secs);
+            Ok(())
+        })
     }
 
     fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
@@ -375,12 +648,65 @@ impl EvidenceExchangePolicy {
         }
         let mut branch_requirements = Vec::with_capacity(req_count);
         for _ in 0..req_count {
-            branch_requirements.push(BranchForeignEvidenceRequirement::read(input)?);
+            branch_requirements.push(BranchForeignEvidenceRequirement::read_v1(input)?);
         }
         let policy = Self {
             trusted_origins,
             permitted_replay_grades,
             branch_requirements,
+            signer_max_ranks: Vec::new(),
+            max_age_secs: None,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    fn read_v2(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let origin_count = input.read_scalar::<u32>("evidence_exchange.trusted_origins")? as usize;
+        if origin_count > MAX_TRUSTED_ORIGINS {
+            return Err(invalid_native("evidence_exchange.trusted_origins"));
+        }
+        let mut trusted_origins = Vec::with_capacity(origin_count);
+        for _ in 0..origin_count {
+            trusted_origins.push(read_origin(input)?);
+        }
+        let grade_count =
+            input.read_scalar::<u32>("evidence_exchange.permitted_replay_grades")? as usize;
+        if grade_count > 4 {
+            return Err(invalid_native("evidence_exchange.permitted_replay_grades"));
+        }
+        let mut permitted_replay_grades = Vec::with_capacity(grade_count);
+        for _ in 0..grade_count {
+            permitted_replay_grades.push(replay_completeness_from_code(
+                input.read_raw_byte("evidence_exchange.replay_grade")?,
+                input.offset(),
+            )?);
+        }
+        let req_count = input.read_scalar::<u32>("evidence_exchange.branch_requirements")? as usize;
+        if req_count > MAX_BRANCH_FOREIGN_REQUIREMENTS {
+            return Err(invalid_native("evidence_exchange.branch_requirements"));
+        }
+        let mut branch_requirements = Vec::with_capacity(req_count);
+        for _ in 0..req_count {
+            branch_requirements.push(BranchForeignEvidenceRequirement::read_v2(input)?);
+        }
+        let cap_count = input.read_scalar::<u32>("evidence_exchange.signer_max_ranks")? as usize;
+        if cap_count > MAX_TRUSTED_ORIGINS {
+            return Err(invalid_native("evidence_exchange.signer_max_ranks"));
+        }
+        let mut signer_max_ranks = Vec::with_capacity(cap_count);
+        for _ in 0..cap_count {
+            signer_max_ranks.push(SignerMaxRank::read(input)?);
+        }
+        let max_age_secs = input.read_option("evidence_exchange.max_age_secs", |input| {
+            input.read_scalar::<u64>("evidence_exchange.max_age_secs")
+        })?;
+        let policy = Self {
+            trusted_origins,
+            permitted_replay_grades,
+            branch_requirements,
+            signer_max_ranks,
+            max_age_secs,
         };
         policy.validate()?;
         Ok(policy)
@@ -426,14 +752,30 @@ pub struct NativeEvidenceExchangePolicyEvent {
 }
 
 impl NativeEvidenceExchangePolicyEvent {
+    #[must_use]
+    pub(super) fn is_v2(&self) -> bool {
+        self.policy.requires_v2_encoding()
+    }
+
     pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         out.write_opaque_id(self.actor.as_bytes());
         self.policy.write(out)
     }
 
+    pub(super) fn write_v2(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        out.write_opaque_id(self.actor.as_bytes());
+        self.policy.write_v2(out)
+    }
+
     pub(super) fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         let actor = PrincipalId::from_bytes(input.read_opaque_id("evidence_exchange.actor")?);
         let policy = EvidenceExchangePolicy::read(input)?;
+        Ok(Self { actor, policy })
+    }
+
+    pub(super) fn read_v2(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let actor = PrincipalId::from_bytes(input.read_opaque_id("evidence_exchange.actor")?);
+        let policy = EvidenceExchangePolicy::read_v2(input)?;
         Ok(Self { actor, policy })
     }
 }
@@ -502,9 +844,20 @@ pub struct NativeForeignEvidenceEvent {
     pub signature: DetachedSignature,
     pub verified_artifact_count: u32,
     pub verified_bytes: u64,
+    /// Typed commit subject copied from the verified v1.1 `EvidenceRecord`.
+    /// `None` for legacy v1.0 records (which never satisfy a rule).
+    pub subject: Option<EvidenceSubject>,
+    /// Authority-clock UNIX timestamp (seconds) stamped at import time.
+    /// `0` for legacy v1.0 events imported before authority-clock stamping.
+    pub imported_at_unix: u64,
 }
 
 impl NativeForeignEvidenceEvent {
+    #[must_use]
+    pub const fn is_v2(&self) -> bool {
+        self.subject.is_some() || self.imported_at_unix != 0
+    }
+
     #[must_use]
     pub fn aggregate_id(&self) -> ForeignEvidenceId {
         ForeignEvidenceId::from_record_id(self.evidence_id)
@@ -526,6 +879,11 @@ impl NativeForeignEvidenceEvent {
         if self.bundle_frame.is_empty() || self.bundle_frame.len() > MAX_FOREIGN_BUNDLE_FRAME_BYTES
         {
             return Err(invalid_native("foreign_evidence.bundle_frame"));
+        }
+        if let Some(subject) = &self.subject {
+            subject
+                .validate()
+                .map_err(|_| invalid_native("foreign_evidence.subject"))?;
         }
         Ok(())
     }
@@ -565,6 +923,21 @@ impl NativeForeignEvidenceEvent {
         write_detached_signature(out, &self.signature)?;
         out.write_scalar(self.verified_artifact_count);
         out.write_scalar(self.verified_bytes);
+        Ok(())
+    }
+
+    pub(super) fn write_v2(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        self.write(out)?;
+        out.write_option(self.subject.as_ref(), |out, subject| {
+            out.write_opaque_id(subject.repository_incarnation().as_bytes());
+            out.write_git_hash_algorithm(subject.object_format());
+            out.write_git_oid(&subject.commit_id());
+            out.write_option(subject.tree_id().as_ref(), |out, tree| {
+                out.write_git_oid(tree);
+                Ok(())
+            })
+        })?;
+        out.write_scalar(self.imported_at_unix);
         Ok(())
     }
 
@@ -633,7 +1006,28 @@ impl NativeForeignEvidenceEvent {
             signature,
             verified_artifact_count,
             verified_bytes,
+            subject: None,
+            imported_at_unix: 0,
         };
+        event.validate()?;
+        Ok(event)
+    }
+
+    pub(super) fn read_v2(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let mut event = Self::read(input)?;
+        event.subject = input.read_option("foreign_evidence.subject", |input| {
+            let incarnation = RepositoryIncarnationId::from_bytes(
+                input.read_opaque_id("foreign_evidence.subject.incarnation")?,
+            );
+            let object_format = input.read_git_hash_algorithm()?;
+            let commit_id = input.read_git_oid()?;
+            let tree_id = input.read_option("foreign_evidence.subject.tree_id", |input| {
+                input.read_git_oid()
+            })?;
+            EvidenceSubject::new(incarnation, object_format, commit_id, tree_id)
+                .map_err(|_| invalid_native("foreign_evidence.subject"))
+        })?;
+        event.imported_at_unix = input.read_scalar::<u64>("foreign_evidence.imported_at_unix")?;
         event.validate()?;
         Ok(event)
     }
@@ -948,6 +1342,9 @@ mod tests {
     #[test]
     fn evidence_exchange_policy_and_import_events_roundtrip_canonically() {
         let (key, origin) = sample_origin();
+        let dep_inc = RepositoryIncarnationId::from_bytes([0x55; 16]);
+        let dep_commit = GitOid::Sha1(fgit_types::GitOidSha1::from_bytes([0x66; 20]));
+        let dep_tree = GitOid::Sha1(fgit_types::GitOidSha1::from_bytes([0x77; 20]));
         let req = BranchForeignEvidenceRequirement {
             branch: RefName::try_new(b"refs/heads/main").unwrap(),
             trust_domain: origin.trust_domain().clone(),
@@ -956,11 +1353,23 @@ mod tests {
             claim_scope: "release/v1.2.3".into(),
             min_claim_rank: ClaimRank::Proof,
             min_replay_completeness: ReplayCompleteness::Replayable,
+            kind: ForeignEvidenceRuleKind::Dependency {
+                repository_incarnation: dep_inc,
+                object_format: GitHashAlgorithm::Sha1,
+                commit_id: dep_commit,
+            },
+            max_age_secs: Some(3600),
         };
         let policy = EvidenceExchangePolicy {
             trusted_origins: vec![origin.clone()],
             permitted_replay_grades: vec![ReplayCompleteness::Replayable],
             branch_requirements: vec![req.clone()],
+            signer_max_ranks: vec![SignerMaxRank {
+                trust_domain: origin.trust_domain().clone(),
+                origin_signer: origin.signer().clone(),
+                max_claim_rank: ClaimRank::Proof,
+            }],
+            max_age_secs: Some(7200),
         };
         let policy_cmd = EvidenceExchangePolicyCommand {
             expected_version: ExpectedVersion::NewStream,
@@ -973,7 +1382,17 @@ mod tests {
         let decoded: ForgeEventBatch = decode_body(&encoded, DecodeLimits::DEFAULT).unwrap();
         assert_eq!(decoded.events, vec![policy_event]);
 
-        let record = sample_record(ClaimRank::Proof, ClaimRank::Proof);
+        let subject =
+            EvidenceSubject::new(dep_inc, GitHashAlgorithm::Sha1, dep_commit, Some(dep_tree))
+                .unwrap();
+        let record = EvidenceRecord::new(
+            sample_record(ClaimRank::Proof, ClaimRank::Proof)
+                .body()
+                .clone()
+                .with_subject(subject)
+                .unwrap(),
+        )
+        .unwrap();
         let bundle =
             EvidenceExchangeBundle::export(origin.clone(), vec![record.clone()], &key).unwrap();
         let import_policy = policy.to_import_policy().unwrap();
@@ -1006,6 +1425,8 @@ mod tests {
             signature: *bundle.signature(),
             verified_artifact_count: 0,
             verified_bytes: bundle.frame().len() as u64,
+            subject: Some(subject),
+            imported_at_unix: 1_700_000_000,
         };
         let agg_id = import_ev.aggregate_id();
         let label = agg_id.to_string();
@@ -1033,7 +1454,13 @@ mod tests {
                 claim_scope: "release/v1.2.3".into(),
                 min_claim_rank: ClaimRank::Proof,
                 min_replay_completeness: ReplayCompleteness::Replayable,
+                kind: ForeignEvidenceRuleKind::Candidate {
+                    allow_same_tree: false,
+                },
+                max_age_secs: None,
             }],
+            signer_max_ranks: Vec::new(),
+            max_age_secs: None,
         };
         assert!(unknown_origin_policy.validate().is_err());
 
@@ -1048,7 +1475,13 @@ mod tests {
                 claim_scope: "release/v1.2.3".into(),
                 min_claim_rank: ClaimRank::Proof,
                 min_replay_completeness: ReplayCompleteness::Replayable,
+                kind: ForeignEvidenceRuleKind::Candidate {
+                    allow_same_tree: false,
+                },
+                max_age_secs: None,
             }],
+            signer_max_ranks: Vec::new(),
+            max_age_secs: None,
         };
         assert!(unsatisfiable_replay.validate().is_err());
     }

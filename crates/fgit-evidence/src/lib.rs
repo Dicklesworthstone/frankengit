@@ -22,13 +22,13 @@ pub mod sheaf_coherence;
 use fgit_claim::{ClaimRank, ClaimRefusal, ClaimText};
 use fgit_codec::{
     CODEC_VERSION, CanonicalBody, CodecRefusal, CryptoBodyIdentity, DecodeLimits, Decoder, Encoder,
-    body_id, body_id_of_frame_as, canonical_body_bytes, decode_body, encode_body,
+    body_id, body_id_of_frame_as, canonical_body_bytes, decode_body, encode_body, split_frame,
 };
 use fgit_crypto::{
     Digest, DomainTag, IdentityDomain, InternalIdentityError, SchemaFamily,
     verify_internal_object_id,
 };
-use fgit_types::EvidenceRecordId;
+use fgit_types::{EvidenceRecordId, GitHashAlgorithm, GitOid, RepositoryIncarnationId};
 
 /// Largest canonical evidence-text field, in bytes.
 pub const MAX_EVIDENCE_TEXT_BYTES: usize = 1024;
@@ -285,6 +285,125 @@ impl EvidenceContext {
     }
 }
 
+/// Typed Git commit subject bound directly into an immutable evidence record.
+///
+/// Carried as canonical typed fields (never free text) in schema version 1.1,
+/// so changing any byte of the incarnation, object format, commit id, or
+/// optional tree id changes the canonical frame, produces a new
+/// [`EvidenceRecordId`], and invalidates any signature over it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EvidenceSubject {
+    repository_incarnation: RepositoryIncarnationId,
+    object_format: GitHashAlgorithm,
+    commit_id: GitOid,
+    tree_id: Option<GitOid>,
+}
+
+impl EvidenceSubject {
+    /// Constructs and validates a typed commit subject.
+    pub fn new(
+        repository_incarnation: RepositoryIncarnationId,
+        object_format: GitHashAlgorithm,
+        commit_id: GitOid,
+        tree_id: Option<GitOid>,
+    ) -> Result<Self, EvidenceRefusal> {
+        let subject = Self {
+            repository_incarnation,
+            object_format,
+            commit_id,
+            tree_id,
+        };
+        subject.validate()?;
+        Ok(subject)
+    }
+
+    /// Repository incarnation this evidence describes.
+    #[must_use]
+    pub const fn repository_incarnation(self) -> RepositoryIncarnationId {
+        self.repository_incarnation
+    }
+
+    /// Native Git hash domain of `commit_id` (and `tree_id`, when present).
+    #[must_use]
+    pub const fn object_format(self) -> GitHashAlgorithm {
+        self.object_format
+    }
+
+    /// Exact Git commit OID this evidence describes.
+    #[must_use]
+    pub const fn commit_id(self) -> GitOid {
+        self.commit_id
+    }
+
+    /// Optional exact Git tree OID of `commit_id`, for explicit same-tree matching.
+    #[must_use]
+    pub const fn tree_id(self) -> Option<GitOid> {
+        self.tree_id
+    }
+
+    /// Re-validates all subject invariants.
+    pub fn validate(&self) -> Result<(), EvidenceRefusal> {
+        if *self.repository_incarnation.as_bytes() == [0_u8; 16] {
+            return Err(EvidenceRefusal::InvalidSubject {
+                field: "repository_incarnation",
+                reason: "must not be zero",
+            });
+        }
+        if self.commit_id.is_zero() {
+            return Err(EvidenceRefusal::InvalidSubject {
+                field: "commit_id",
+                reason: "must not be zero",
+            });
+        }
+        if self.commit_id.algorithm() != self.object_format {
+            return Err(EvidenceRefusal::InvalidSubject {
+                field: "commit_id",
+                reason: "object format mismatch",
+            });
+        }
+        if let Some(tree) = self.tree_id {
+            if tree.is_zero() {
+                return Err(EvidenceRefusal::InvalidSubject {
+                    field: "tree_id",
+                    reason: "must not be zero",
+                });
+            }
+            if tree.algorithm() != self.object_format {
+                return Err(EvidenceRefusal::InvalidSubject {
+                    field: "tree_id",
+                    reason: "object format mismatch",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        out.write_opaque_id(self.repository_incarnation.as_bytes());
+        out.write_git_hash_algorithm(self.object_format);
+        out.write_git_oid(&self.commit_id);
+        out.write_option(self.tree_id.as_ref(), |out, tree| {
+            out.write_git_oid(tree);
+            Ok(())
+        })
+    }
+
+    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let repository_incarnation = RepositoryIncarnationId::from_bytes(
+            input.read_opaque_id("subject.repository_incarnation")?,
+        );
+        let object_format = input.read_git_hash_algorithm()?;
+        let commit_id = input.read_git_oid()?;
+        let tree_id = input.read_option("subject.tree_id", Decoder::read_git_oid)?;
+        Ok(Self {
+            repository_incarnation,
+            object_format,
+            commit_id,
+            tree_id,
+        })
+    }
+}
+
 /// Canonical evidence body before it is framed and identity-bound.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EvidenceRecordBody {
@@ -293,10 +412,14 @@ pub struct EvidenceRecordBody {
     claim_rank: ClaimRank,
     evidence_rank: ClaimRank,
     context: EvidenceContext,
+    subject: Option<EvidenceSubject>,
 }
 
 impl EvidenceRecordBody {
-    /// Constructs a complete evidence body, refusing an inadmissible claim edge.
+    /// Constructs a legacy v1 evidence body without a typed commit subject.
+    ///
+    /// Legacy v1 records remain readable and verifiable, but never satisfy a
+    /// branch foreign-evidence rule. Prefer [`Self::new_with_subject`].
     pub fn new(
         claim_id: EvidenceText,
         claim_scope: EvidenceText,
@@ -310,9 +433,39 @@ impl EvidenceRecordBody {
             claim_rank,
             evidence_rank,
             context,
+            subject: None,
         };
         body.validate()?;
         Ok(body)
+    }
+
+    /// Constructs a v1.1 evidence body bound to a typed Git commit subject.
+    pub fn new_with_subject(
+        claim_id: EvidenceText,
+        claim_scope: EvidenceText,
+        claim_rank: ClaimRank,
+        evidence_rank: ClaimRank,
+        context: EvidenceContext,
+        subject: EvidenceSubject,
+    ) -> Result<Self, EvidenceRefusal> {
+        let body = Self {
+            claim_id,
+            claim_scope,
+            claim_rank,
+            evidence_rank,
+            context,
+            subject: Some(subject),
+        };
+        body.validate()?;
+        Ok(body)
+    }
+
+    /// Attaches a typed commit subject to a body, upgrading it to schema v1.1.
+    pub fn with_subject(mut self, subject: EvidenceSubject) -> Result<Self, EvidenceRefusal> {
+        subject.validate()?;
+        self.subject = Some(subject);
+        self.validate()?;
+        Ok(self)
     }
 
     /// Canonical claim identifier.
@@ -345,6 +498,12 @@ impl EvidenceRecordBody {
         &self.context
     }
 
+    /// Typed commit subject when encoded under schema v1.1; `None` for legacy v1.0 records.
+    #[must_use]
+    pub const fn subject(&self) -> Option<EvidenceSubject> {
+        self.subject
+    }
+
     fn validate(&self) -> Result<(), EvidenceRefusal> {
         ClaimText::parse("claim_id", self.claim_id.as_str())?;
         ClaimText::parse("claim_scope", self.claim_scope.as_str())?;
@@ -356,17 +515,13 @@ impl EvidenceRecordBody {
                 evidence: self.evidence_rank,
             }));
         }
+        if let Some(subject) = &self.subject {
+            subject.validate()?;
+        }
         self.context.validate()
     }
-}
 
-impl CanonicalBody for EvidenceRecordBody {
-    const DOMAIN: DomainTag = DomainTag::from_static(EvidenceRecordId::DOMAIN);
-    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("evidence-record");
-    const SCHEMA_MAJOR: u16 = 1;
-    const SCHEMA_MINOR: u16 = 0;
-
-    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+    fn write_base_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         out.write_text("claim_id", self.claim_id.as_str())?;
         out.write_text("claim_scope", self.claim_scope.as_str())?;
         out.write_raw_byte(claim_rank_code(self.claim_rank));
@@ -403,7 +558,7 @@ impl CanonicalBody for EvidenceRecordBody {
         })
     }
 
-    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+    fn read_base_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         let claim_id = read_evidence_text(input, "claim_id")?;
         let claim_scope = read_evidence_text(input, "claim_scope")?;
         let claim_rank = read_claim_rank(input, "claim_rank")?;
@@ -455,7 +610,57 @@ impl CanonicalBody for EvidenceRecordBody {
                 replay_completeness,
                 supersedes,
             },
+            subject: None,
         })
+    }
+}
+
+impl CanonicalBody for EvidenceRecordBody {
+    const DOMAIN: DomainTag = DomainTag::from_static(EvidenceRecordId::DOMAIN);
+    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("evidence-record");
+    const SCHEMA_MAJOR: u16 = 1;
+    const SCHEMA_MINOR: u16 = 0;
+
+    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        if self.subject.is_some() {
+            return Err(CodecRefusal::ValueUnrepresentable {
+                field: "evidence_record.subject_requires_v1_1",
+                observed: 1,
+                limit: 0,
+            });
+        }
+        self.write_base_payload(out)
+    }
+
+    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        Self::read_base_payload(input)
+    }
+}
+
+struct EvidenceRecordBodyV2(EvidenceRecordBody);
+
+impl CanonicalBody for EvidenceRecordBodyV2 {
+    const DOMAIN: DomainTag = EvidenceRecordBody::DOMAIN;
+    const SCHEMA_FAMILY: SchemaFamily = EvidenceRecordBody::SCHEMA_FAMILY;
+    const SCHEMA_MAJOR: u16 = 1;
+    const SCHEMA_MINOR: u16 = 1;
+
+    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        let Some(subject) = &self.0.subject else {
+            return Err(CodecRefusal::ValueUnrepresentable {
+                field: "evidence_record.v1_1_requires_subject",
+                observed: 0,
+                limit: 1,
+            });
+        };
+        self.0.write_base_payload(out)?;
+        subject.write_payload(out)
+    }
+
+    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        let mut body = EvidenceRecordBody::read_base_payload(input)?;
+        body.subject = Some(EvidenceSubject::read_payload(input)?);
+        Ok(Self(body))
     }
 }
 
@@ -468,10 +673,11 @@ pub struct EvidenceRecord {
 }
 
 impl EvidenceRecord {
-    /// Frames and identity-binds a complete evidence body.
+    /// Frames and identity-binds a complete evidence body (schema 1.0 when
+    /// `subject` is `None`, schema 1.1 when a typed `subject` is present).
     pub fn new(body: EvidenceRecordBody) -> Result<Self, EvidenceRefusal> {
         body.validate()?;
-        let frame = encode_body(&body)?;
+        let frame = encode_evidence_body(&body)?;
         let id = identify(&body)?;
         if body.context.supersedes == Some(id) {
             return Err(EvidenceRefusal::SelfSupersession);
@@ -479,15 +685,22 @@ impl EvidenceRecord {
         Ok(Self { id, body, frame })
     }
 
-    /// Decodes and verifies a framed record against its attached identity.
+    /// Decodes and verifies a framed record against its attached identity,
+    /// supporting both legacy v1.0 frames (without typed subject) and v1.1
+    /// frames (with typed commit subject).
     pub fn decode(
         id: EvidenceRecordId,
         frame: &[u8],
         limits: DecodeLimits,
     ) -> Result<Self, EvidenceRefusal> {
-        let body = decode_body::<EvidenceRecordBody>(frame, limits)?;
+        let (header, _) = split_frame(frame, limits)?;
+        let body = if header.schema.minor() == EvidenceRecordBodyV2::SCHEMA_MINOR {
+            decode_body::<EvidenceRecordBodyV2>(frame, limits)?.0
+        } else {
+            decode_body::<EvidenceRecordBody>(frame, limits)?
+        };
         body.validate()?;
-        let canonical_frame = encode_body(&body)?;
+        let canonical_frame = encode_evidence_body(&body)?;
         if canonical_frame != frame {
             return Err(EvidenceRefusal::FrameNotCanonical);
         }
@@ -521,11 +734,18 @@ impl EvidenceRecord {
     /// Rechecks body validity, canonical framing, and crypto identity binding.
     pub fn verify(&self, limits: DecodeLimits) -> Result<(), EvidenceRefusal> {
         self.body.validate()?;
-        if encode_body(&self.body)? != self.frame {
+        if encode_evidence_body(&self.body)? != self.frame {
             return Err(EvidenceRefusal::FrameNotCanonical);
         }
-        let frame_identity =
-            body_id_of_frame_as::<EvidenceRecordBody, _>(&CryptoBodyIdentity, &self.frame, limits)?;
+        let frame_identity = if self.body.subject.is_some() {
+            body_id_of_frame_as::<EvidenceRecordBodyV2, _>(
+                &CryptoBodyIdentity,
+                &self.frame,
+                limits,
+            )?
+        } else {
+            body_id_of_frame_as::<EvidenceRecordBody, _>(&CryptoBodyIdentity, &self.frame, limits)?
+        };
         let frame_id =
             EvidenceRecordId::from_internal_object_id(frame_identity).map_err(|error| {
                 EvidenceRefusal::TypedIdentity {
@@ -558,6 +778,13 @@ pub enum EvidenceRefusal {
     /// A field was absent, oversized, or not canonical evidence text.
     InvalidText {
         /// Field that was refused.
+        field: &'static str,
+        /// Stable reason for the refusal.
+        reason: &'static str,
+    },
+    /// A typed subject field was zero or mismatched its hash algorithm.
+    InvalidSubject {
+        /// Subject field that was refused.
         field: &'static str,
         /// Stable reason for the refusal.
         reason: &'static str,
@@ -597,6 +824,9 @@ impl fmt::Display for EvidenceRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidText { field, reason } => write!(formatter, "invalid {field}: {reason}"),
+            Self::InvalidSubject { field, reason } => {
+                write!(formatter, "invalid evidence subject {field}: {reason}")
+            }
             Self::Collection { field, reason } => {
                 write!(formatter, "invalid {field} collection: {reason}")
             }
@@ -705,18 +935,34 @@ fn read_evidence_text(
     Ok(EvidenceText::decoded(input.read_text(field)?.to_owned()))
 }
 
+fn encode_evidence_body(body: &EvidenceRecordBody) -> Result<Vec<u8>, CodecRefusal> {
+    if body.subject.is_some() {
+        encode_body(&EvidenceRecordBodyV2(body.clone()))
+    } else {
+        encode_body(body)
+    }
+}
+
 fn identify(body: &EvidenceRecordBody) -> Result<EvidenceRecordId, EvidenceRefusal> {
-    let internal = body_id(&CryptoBodyIdentity, body)?;
+    let (internal, schema_id, canonical) = if body.subject.is_some() {
+        let v2 = EvidenceRecordBodyV2(body.clone());
+        let internal = body_id(&CryptoBodyIdentity, &v2)?;
+        let canonical = canonical_body_bytes(&v2)?;
+        (internal, EvidenceRecordBodyV2::schema_id(), canonical)
+    } else {
+        let internal = body_id(&CryptoBodyIdentity, body)?;
+        let canonical = canonical_body_bytes(body)?;
+        (internal, EvidenceRecordBody::schema_id(), canonical)
+    };
     let id = EvidenceRecordId::from_internal_object_id(internal).map_err(|error| {
         EvidenceRefusal::TypedIdentity {
             detail: error.to_string(),
         }
     })?;
-    let canonical = canonical_body_bytes(body)?;
     verify_internal_object_id(
         id.as_internal_object_id(),
         IdentityDomain::EvidenceRecord,
-        EvidenceRecordBody::schema_id(),
+        schema_id,
         CODEC_VERSION,
         &canonical,
     )
@@ -840,5 +1086,163 @@ mod tests {
             ),
             Err(EvidenceRefusal::Claim(_))
         ));
+    }
+
+    #[test]
+    fn typed_subject_roundtrips_and_any_single_byte_change_changes_id() {
+        use super::EvidenceSubject;
+        use fgit_types::{
+            GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, RepositoryIncarnationId,
+        };
+
+        let inc = RepositoryIncarnationId::from_bytes([0x11; 16]);
+        let sha1_commit = GitOid::Sha1(GitOidSha1::from_bytes([0x22; 20]));
+        let sha1_tree = GitOid::Sha1(GitOidSha1::from_bytes([0x33; 20]));
+        let subject =
+            EvidenceSubject::new(inc, GitHashAlgorithm::Sha1, sha1_commit, Some(sha1_tree))
+                .expect("valid sha1 subject");
+        let base_body = body(vec![text("input:a")], "fallback:refuse")
+            .with_subject(subject)
+            .expect("v2 body");
+        let base_record = EvidenceRecord::new(base_body.clone()).expect("v2 record");
+        let decoded =
+            EvidenceRecord::decode(base_record.id(), base_record.frame(), DecodeLimits::DEFAULT)
+                .expect("v2 decodes canonically");
+        assert_eq!(decoded.body().subject(), Some(subject));
+        assert_eq!(decoded.id(), base_record.id());
+
+        // Legacy v1 record without subject stays readable and has a distinct ID.
+        let v1_record =
+            EvidenceRecord::new(body(vec![text("input:a")], "fallback:refuse")).expect("v1");
+        assert_eq!(v1_record.body().subject(), None);
+        assert_ne!(v1_record.id(), base_record.id());
+        let v1_decoded =
+            EvidenceRecord::decode(v1_record.id(), v1_record.frame(), DecodeLimits::DEFAULT)
+                .expect("v1 remains readable");
+        assert_eq!(v1_decoded.body().subject(), None);
+
+        // AC 5 property: flipping every byte of repository_incarnation, commit_id,
+        // or tree_id, toggling tree_id presence, or switching object_format changes
+        // the EvidenceRecordId and refuses decoding against the original ID.
+        for byte_idx in 0..16 {
+            let mut mutated = [0x11_u8; 16];
+            mutated[byte_idx] ^= 0x01;
+            let alt = EvidenceSubject::new(
+                RepositoryIncarnationId::from_bytes(mutated),
+                GitHashAlgorithm::Sha1,
+                sha1_commit,
+                Some(sha1_tree),
+            )
+            .expect("mutated inc");
+            let alt_rec = EvidenceRecord::new(
+                body(vec![text("input:a")], "fallback:refuse")
+                    .with_subject(alt)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(alt_rec.id(), base_record.id());
+            assert!(matches!(
+                EvidenceRecord::decode(base_record.id(), alt_rec.frame(), DecodeLimits::DEFAULT),
+                Err(EvidenceRefusal::IdentityMismatch { .. })
+            ));
+        }
+
+        for byte_idx in 0..20 {
+            let mut mutated = [0x22_u8; 20];
+            mutated[byte_idx] ^= 0x01;
+            let alt = EvidenceSubject::new(
+                inc,
+                GitHashAlgorithm::Sha1,
+                GitOid::Sha1(GitOidSha1::from_bytes(mutated)),
+                Some(sha1_tree),
+            )
+            .expect("mutated commit");
+            let alt_rec = EvidenceRecord::new(
+                body(vec![text("input:a")], "fallback:refuse")
+                    .with_subject(alt)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(alt_rec.id(), base_record.id());
+            assert!(matches!(
+                EvidenceRecord::decode(base_record.id(), alt_rec.frame(), DecodeLimits::DEFAULT),
+                Err(EvidenceRefusal::IdentityMismatch { .. })
+            ));
+        }
+
+        for byte_idx in 0..20 {
+            let mut mutated = [0x33_u8; 20];
+            mutated[byte_idx] ^= 0x01;
+            let alt = EvidenceSubject::new(
+                inc,
+                GitHashAlgorithm::Sha1,
+                sha1_commit,
+                Some(GitOid::Sha1(GitOidSha1::from_bytes(mutated))),
+            )
+            .expect("mutated tree");
+            let alt_rec = EvidenceRecord::new(
+                body(vec![text("input:a")], "fallback:refuse")
+                    .with_subject(alt)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(alt_rec.id(), base_record.id());
+            assert!(matches!(
+                EvidenceRecord::decode(base_record.id(), alt_rec.frame(), DecodeLimits::DEFAULT),
+                Err(EvidenceRefusal::IdentityMismatch { .. })
+            ));
+        }
+
+        let no_tree =
+            EvidenceSubject::new(inc, GitHashAlgorithm::Sha1, sha1_commit, None).expect("no tree");
+        let no_tree_rec = EvidenceRecord::new(
+            body(vec![text("input:a")], "fallback:refuse")
+                .with_subject(no_tree)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(no_tree_rec.id(), base_record.id());
+
+        let sha256_subject = EvidenceSubject::new(
+            inc,
+            GitHashAlgorithm::Sha256,
+            GitOid::Sha256(GitOidSha256::from_bytes([0x44; 32])),
+            Some(GitOid::Sha256(GitOidSha256::from_bytes([0x55; 32]))),
+        )
+        .expect("sha256 subject");
+        let sha256_rec = EvidenceRecord::new(
+            body(vec![text("input:a")], "fallback:refuse")
+                .with_subject(sha256_subject)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            EvidenceRecord::decode(sha256_rec.id(), sha256_rec.frame(), DecodeLimits::DEFAULT)
+                .unwrap()
+                .body()
+                .subject(),
+            Some(sha256_subject)
+        );
+
+        // Zero incarnation / zero commit / mismatched hash format refuse.
+        assert!(
+            EvidenceSubject::new(
+                RepositoryIncarnationId::from_bytes([0; 16]),
+                GitHashAlgorithm::Sha1,
+                sha1_commit,
+                None,
+            )
+            .is_err()
+        );
+        assert!(EvidenceSubject::new(inc, GitHashAlgorithm::Sha256, sha1_commit, None,).is_err());
+        assert!(
+            EvidenceSubject::new(
+                inc,
+                GitHashAlgorithm::Sha1,
+                GitOid::Sha1(GitOidSha1::from_bytes([0; 20])),
+                None,
+            )
+            .is_err()
+        );
     }
 }

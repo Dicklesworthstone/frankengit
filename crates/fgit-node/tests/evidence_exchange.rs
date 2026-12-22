@@ -29,6 +29,7 @@ use fgit_exchange::{OriginDescriptor, OriginSigner, OriginSigningKey, TrustDomai
 use fgit_forge::ExpectedVersion;
 use fgit_forge::event::evidence_exchange::{
     BranchForeignEvidenceRequirement, EvidenceExchangePolicy, EvidenceExchangePolicyCommand,
+    ForeignEvidenceRuleKind, SignerMaxRank,
 };
 use fgit_forge::event::protection::{
     ProtectedBranch, ProtectionCommand, RequiredWorkflowCheck, ReviewProtection,
@@ -390,6 +391,7 @@ fn setup_two_nodes(
     OneNode,
     GitOid,
     GitOid,
+    GitOid,
     WorkflowCheckRecord,
     RootSecret,
     OriginDescriptor,
@@ -453,6 +455,7 @@ fn setup_two_nodes(
     (
         upstream,
         downstream,
+        up_commit,
         down_base,
         down_cand,
         local_check,
@@ -461,11 +464,27 @@ fn setup_two_nodes(
     )
 }
 
+fn dependency_kind(upstream: &OneNode, up_commit: GitOid) -> ForeignEvidenceRuleKind {
+    ForeignEvidenceRuleKind::Dependency {
+        repository_incarnation: upstream.repository_incarnation_id(),
+        object_format: GitHashAlgorithm::Sha1,
+        commit_id: up_commit,
+    }
+}
+
+fn signer_cap(origin: &OriginDescriptor, max_claim_rank: ClaimRank) -> Vec<SignerMaxRank> {
+    vec![SignerMaxRank {
+        trust_domain: origin.trust_domain().clone(),
+        origin_signer: origin.signer().clone(),
+        max_claim_rank,
+    }]
+}
+
 #[test]
 fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_import() {
     let dir = TempDir::new("ac1-tighten");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_check, _root_secret, origin) =
+    let (upstream, downstream, up_commit, down_base, down_cand, local_check, _root_secret, origin) =
         setup_two_nodes(&dir);
 
     // Local required check passes on downstream ci-candidate.
@@ -480,11 +499,15 @@ fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_impor
         claim_scope: "release/v1.2.3".into(),
         min_claim_rank: ClaimRank::Proof,
         min_replay_completeness: ReplayCompleteness::Replayable,
+        kind: dependency_kind(&upstream, up_commit),
+        max_age_secs: None,
     };
     let policy = EvidenceExchangePolicy {
         trusted_origins: vec![origin.clone()],
         permitted_replay_grades: vec![ReplayCompleteness::Replayable],
         branch_requirements: vec![foreign_req],
+        signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+        max_age_secs: None,
     };
     let req = downstream.request_context();
     let (_, pol_out) = downstream
@@ -611,7 +634,7 @@ fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_impor
 fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin() {
     let dir = TempDir::new("ac2a-forged");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
+    let (upstream, downstream, up_commit, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
     admit_workflow_check(&downstream, LOCAL_CI, "down-local-ci-pass", &local_check);
@@ -624,6 +647,8 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
         claim_scope: "release/v1.2.3".into(),
         min_claim_rank: ClaimRank::Proof,
         min_replay_completeness: ReplayCompleteness::Replayable,
+        kind: dependency_kind(&upstream, up_commit),
+        max_age_secs: None,
     };
     let req = downstream.request_context();
     let (_, pol_out) = downstream
@@ -637,6 +662,8 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
                     trusted_origins: vec![origin.clone()],
                     permitted_replay_grades: vec![ReplayCompleteness::Replayable],
                     branch_requirements: vec![foreign_req.clone()],
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),
@@ -845,6 +872,8 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
                     trusted_origins: vec![revoked_origin],
                     permitted_replay_grades: vec![ReplayCompleteness::Replayable],
                     branch_requirements: vec![foreign_req.clone()],
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),
@@ -899,6 +928,8 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
                     trusted_origins: vec![rotated_origin],
                     permitted_replay_grades: vec![ReplayCompleteness::Replayable],
                     branch_requirements: vec![foreign_req],
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),
@@ -921,7 +952,7 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
 fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_permitted_twin() {
     let dir = TempDir::new("ac2b-downgrade");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
+    let (upstream, downstream, up_commit, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
     admit_workflow_check(&downstream, LOCAL_CI, "down-local-ci-pass", &local_check);
@@ -934,6 +965,8 @@ fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_perm
         claim_scope: "release/v1.2.3".into(),
         min_claim_rank: ClaimRank::Proof,
         min_replay_completeness: ReplayCompleteness::Replayable,
+        kind: dependency_kind(&upstream, up_commit),
+        max_age_secs: None,
     };
     let req = downstream.request_context();
     let (_, pol_out) = downstream
@@ -950,6 +983,8 @@ fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_perm
                         ReplayCompleteness::VerifiableIfSupplied,
                     ],
                     branch_requirements: vec![foreign_req],
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),
@@ -1176,7 +1211,7 @@ fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_perm
 fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
     let dir = TempDir::new("ac2c-no-bypass");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
+    let (upstream, downstream, up_commit, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
     // Note: DO NOT record local-ci yet!
@@ -1190,6 +1225,8 @@ fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
         claim_scope: "refs/heads/main".into(),
         min_claim_rank: ClaimRank::Invariant,
         min_replay_completeness: ReplayCompleteness::Replayable,
+        kind: dependency_kind(&upstream, up_commit),
+        max_age_secs: None,
     };
     let (_, pol_out) = downstream
         .runtime()
@@ -1202,6 +1239,8 @@ fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
                     trusted_origins: vec![origin.clone()],
                     permitted_replay_grades: vec![ReplayCompleteness::Replayable],
                     branch_requirements: vec![foreign_req],
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Invariant),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),
@@ -1320,7 +1359,7 @@ fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
 fn equivocation_across_separate_imports_is_refused_and_idempotent_replay_is_safe() {
     let dir = TempDir::new("equivocation");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, _, _, _, _, origin) = setup_two_nodes(&dir);
+    let (upstream, downstream, _, _, _, _, _, origin) = setup_two_nodes(&dir);
 
     let req = downstream.request_context();
     let (_, pol_out) = downstream
@@ -1334,6 +1373,8 @@ fn equivocation_across_separate_imports_is_refused_and_idempotent_replay_is_safe
                     trusted_origins: vec![origin.clone()],
                     permitted_replay_grades: vec![ReplayCompleteness::Replayable],
                     branch_requirements: Vec::new(),
+                    signer_max_ranks: signer_cap(&origin, ClaimRank::Proof),
+                    max_age_secs: None,
                 },
             },
             AdmissionLimits::default(),

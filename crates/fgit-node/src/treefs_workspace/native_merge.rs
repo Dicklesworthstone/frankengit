@@ -1105,7 +1105,7 @@ impl NodeNativeMergeProjection<'_> {
         // Finish all synchronous object reads before awaiting policy:
         // neither the reader nor its thread-local budget cell may cross
         // an asynchronous authority operation.
-        let (closure, paths, surviving_approvals) = {
+        let (closure, paths, surviving_approvals, candidate_tree) = {
             let exhaustion = Cell::new(None);
             let object_limits = MergeObjectLimits {
                 max_object_bytes: self
@@ -1200,10 +1200,7 @@ impl NodeNativeMergeProjection<'_> {
                     RefusalCode::ObjectClosureIncomplete,
                 ));
             }
-            if let Some((_, expected_tree, expected_base)) = self.workspace {
-                if merge.target_tip_before != expected_base {
-                    return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale));
-                }
+            let candidate_tree = {
                 use fgit_git_object::{
                     AcceptanceProfile, ObjectType, ParsedObject, parse_object_body,
                 };
@@ -1226,7 +1223,10 @@ impl NodeNativeMergeProjection<'_> {
                 else {
                     return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
                 };
-                let actual_tree = commit
+                if kind != ObjectType::Commit {
+                    return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
+                }
+                commit
                     .tree_reference()
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .and_then(|text| {
@@ -1235,8 +1235,11 @@ impl NodeNativeMergeProjection<'_> {
                             &text.to_ascii_lowercase(),
                         )
                         .ok()
-                    });
-                if kind != ObjectType::Commit || actual_tree != Some(expected_tree) {
+                    })
+                    .ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid))?
+            };
+            if let Some((_, expected_tree, expected_base)) = self.workspace {
+                if merge.target_tip_before != expected_base || candidate_tree != expected_tree {
                     return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale));
                 }
             }
@@ -1285,66 +1288,23 @@ impl NodeNativeMergeProjection<'_> {
                 }
                 Some(verified?)
             };
-            (closure, paths, surviving_approvals)
+            (closure, paths, surviving_approvals, candidate_tree)
         };
-        if paths.is_some() || surviving_approvals.is_some() {
-            fgit_admission::merge::native::protection::enforce_merge_with_witnesses_at(
-                authority,
-                cx,
-                basis,
-                &selected.snapshot().refs,
-                intent,
-                self.inner.context.principal_id,
-                self.inner.authentication,
-                landing,
-                paths.as_ref(),
-                surviving_approvals.as_ref(),
-                &|| self.merge_checkpoint(cx).is_err(),
-            )
-            .await?;
-        } else {
-            match (landing, self.inner.authentication) {
-                (Some(landing), authentication) => {
-                    fgit_admission::merge::native::protection::enforce_queued_merge_at(
-                        authority,
-                        cx,
-                        basis,
-                        &selected.snapshot().refs,
-                        intent,
-                        self.inner.context.principal_id,
-                        authentication,
-                        landing,
-                        &|| self.merge_checkpoint(cx).is_err(),
-                    )
-                    .await
-                }
-                (None, Some(authentication)) => {
-                    fgit_admission::merge::native::protection::enforce_merge_with_authentication_at(
-                        authority,
-                        cx,
-                        basis,
-                        &selected.snapshot().refs,
-                        intent,
-                        self.inner.context.principal_id,
-                        authentication,
-                        &|| self.merge_checkpoint(cx).is_err(),
-                    )
-                    .await
-                }
-                (None, None) => {
-                    fgit_admission::merge::native::protection::enforce_merge_at(
-                        authority,
-                        cx,
-                        basis,
-                        &selected.snapshot().refs,
-                        intent,
-                        self.inner.context.principal_id,
-                        &|| self.merge_checkpoint(cx).is_err(),
-                    )
-                    .await
-                }
-            }?;
-        }
+        fgit_admission::merge::native::protection::enforce_merge_with_witnesses_and_tree_at(
+            authority,
+            cx,
+            basis,
+            &selected.snapshot().refs,
+            intent,
+            self.inner.context.principal_id,
+            self.inner.authentication,
+            landing,
+            paths.as_ref(),
+            surviving_approvals.as_ref(),
+            Some(candidate_tree),
+            &|| self.merge_checkpoint(cx).is_err(),
+        )
+        .await?;
         self.merge_checkpoint(cx)
             .map_err(ProjectionFailure::Unavailable)?;
         Ok(closure)

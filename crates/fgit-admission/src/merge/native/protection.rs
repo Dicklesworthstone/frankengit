@@ -319,7 +319,7 @@ where
     C: Fn() -> bool + Sync,
 {
     enforce_direct_selected_at(
-        store, cx, basis, refs, fold, None, None, None, false, cancelled,
+        store, cx, basis, refs, fold, None, None, None, false, None, cancelled,
     )
     .await
     .map(|_| ())
@@ -467,6 +467,7 @@ async fn enforce_direct_with_resolved_basis_at<S, C>(
     authentication: Option<AdmissionAuthentication>,
     evaluated_at: Option<fgit_policy::PolicyInstant>,
     source_authorized: bool,
+    commit_trees: Option<&BTreeMap<GitOid, GitOid>>,
     cancelled: &C,
 ) -> Result<Option<(ProtectionState, Option<BTreeSet<fgit_policy::LabelName>>)>, ProjectionFailure>
 where
@@ -587,6 +588,10 @@ where
         resolved.foreign_policy = Some(policy);
     }
     let policy_snapshot = resolved.foreign_policy.as_ref().and_then(Option::as_ref);
+    let evaluated_at_unix = match evaluated_at {
+        Some(instant) => instant.seconds(),
+        None => super::evidence_exchange::current_authority_unix_seconds(),
+    };
     super::evidence_exchange::verify_direct_refs_with_policy_at(
         store,
         cx,
@@ -594,6 +599,8 @@ where
         &resolved.forge,
         policy_snapshot,
         &effects.refs,
+        commit_trees,
+        evaluated_at_unix,
         cancelled,
     )
     .await?;
@@ -614,6 +621,7 @@ async fn enforce_direct_selected_at<S, C>(
     authentication: Option<AdmissionAuthentication>,
     evaluated_at: Option<fgit_policy::PolicyInstant>,
     source_authorized: bool,
+    commit_trees: Option<&BTreeMap<GitOid, GitOid>>,
     cancelled: &C,
 ) -> Result<Option<(ProtectionState, Option<BTreeSet<fgit_policy::LabelName>>)>, ProjectionFailure>
 where
@@ -684,6 +692,7 @@ where
         authentication,
         evaluated_at,
         source_authorized,
+        commit_trees,
         cancelled,
     )
     .await
@@ -710,6 +719,45 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
+    direct_decision_evidence_with_resolved_basis_and_trees_at(
+        store,
+        cx,
+        context,
+        basis,
+        resolved,
+        current,
+        layout,
+        known_ref_basis_root,
+        request,
+        fold,
+        authentication,
+        None,
+        cancelled,
+    )
+    .await
+}
+
+/// Variant of [`direct_decision_evidence_with_resolved_basis_at`] supplying
+/// node-verified commit-to-tree OIDs for candidate foreign-evidence rules.
+pub async fn direct_decision_evidence_with_resolved_basis_and_trees_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    basis: &PublicationBasis,
+    resolved: &mut ResolvedDirectBasis,
+    current: &crate::CanonicalRefState,
+    layout: fgit_types::RootLayoutVersion,
+    known_ref_basis_root: Option<fgit_types::Digest>,
+    request: &fgit_reference::intent::TransactionRequest,
+    fold: &fgit_txn::TransactionFoldReport,
+    authentication: Option<AdmissionAuthentication>,
+    commit_trees: Option<&BTreeMap<GitOid, GitOid>>,
+    cancelled: &C,
+) -> Result<crate::evidence::DecisionEvidenceBodies, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     if context.repository_id != basis.body().repository_id
         || request.repository != context.repository_id
         || request.tenant != context.tenant_id
@@ -730,6 +778,7 @@ where
         authentication,
         Some(attempt_instant),
         false,
+        commit_trees,
         cancelled,
     )
     .await?;
@@ -837,6 +886,42 @@ where
     .await
 }
 
+/// The same authority-selected decision gate with host-verified authentication
+/// and node-verified commit-to-tree OIDs for candidate foreign-evidence rules.
+pub async fn direct_decision_evidence_with_trees_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    basis: &PublicationBasis,
+    current: &crate::CanonicalRefState,
+    layout: fgit_types::RootLayoutVersion,
+    request: &fgit_reference::intent::TransactionRequest,
+    fold: &fgit_txn::TransactionFoldReport,
+    authentication: Option<AdmissionAuthentication>,
+    commit_trees: Option<&BTreeMap<GitOid, GitOid>>,
+    cancelled: &C,
+) -> Result<crate::evidence::DecisionEvidenceBodies, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    direct_decision_evidence_selected_with_trees_at(
+        store,
+        cx,
+        context,
+        basis,
+        current,
+        layout,
+        request,
+        fold,
+        authentication,
+        false,
+        commit_trees,
+        cancelled,
+    )
+    .await
+}
+
 async fn direct_decision_evidence_selected_at<S, C>(
     store: &S,
     cx: &S::Context,
@@ -848,6 +933,41 @@ async fn direct_decision_evidence_selected_at<S, C>(
     fold: &fgit_txn::TransactionFoldReport,
     authentication: Option<AdmissionAuthentication>,
     source_authorized: bool,
+    cancelled: &C,
+) -> Result<crate::evidence::DecisionEvidenceBodies, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    direct_decision_evidence_selected_with_trees_at(
+        store,
+        cx,
+        context,
+        basis,
+        current,
+        layout,
+        request,
+        fold,
+        authentication,
+        source_authorized,
+        None,
+        cancelled,
+    )
+    .await
+}
+
+async fn direct_decision_evidence_selected_with_trees_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    basis: &PublicationBasis,
+    current: &crate::CanonicalRefState,
+    layout: fgit_types::RootLayoutVersion,
+    request: &fgit_reference::intent::TransactionRequest,
+    fold: &fgit_txn::TransactionFoldReport,
+    authentication: Option<AdmissionAuthentication>,
+    source_authorized: bool,
+    commit_trees: Option<&BTreeMap<GitOid, GitOid>>,
     cancelled: &C,
 ) -> Result<crate::evidence::DecisionEvidenceBodies, ProjectionFailure>
 where
@@ -873,6 +993,7 @@ where
         authentication,
         Some(attempt_instant),
         source_authorized,
+        commit_trees,
         cancelled,
     )
     .await?;
@@ -1244,6 +1365,7 @@ where
                 authentication,
                 Some(attempt_instant),
                 false,
+                None,
                 cancelled,
             )
             .await?
@@ -1562,7 +1684,7 @@ where
     C: Fn() -> bool + Sync,
 {
     enforce_merge_selected_at(
-        store, cx, basis, refs, intent, submitter, None, None, None, None, cancelled,
+        store, cx, basis, refs, intent, submitter, None, None, None, None, None, cancelled,
     )
     .await
 }
@@ -1591,6 +1713,7 @@ where
         intent,
         submitter,
         Some(authentication),
+        None,
         None,
         None,
         None,
@@ -1626,6 +1749,7 @@ where
         submitter,
         authentication,
         Some(landing),
+        None,
         None,
         None,
         cancelled,
@@ -1687,6 +1811,7 @@ where
         landing,
         Some(paths),
         None,
+        None,
         cancelled,
     )
     .await
@@ -1722,6 +1847,45 @@ where
         landing,
         paths,
         surviving_approvals,
+        None,
+        cancelled,
+    )
+    .await
+}
+
+/// Enforce all native merge gates with optional verified witnesses and the
+/// independently verified candidate commit tree OID (for candidate
+/// foreign-evidence rules including explicit `allow_same_tree` matching).
+pub async fn enforce_merge_with_witnesses_and_tree_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    refs: &BTreeMap<RefName, GitOid>,
+    intent: &NativeMergeIntent,
+    submitter: PrincipalId,
+    authentication: Option<AdmissionAuthentication>,
+    landing: Option<&super::queue::ValidatedQueueLanding>,
+    paths: Option<&path_reviews::VerifiedMergePaths>,
+    surviving_approvals: Option<&approval_survival::VerifiedApprovalDiffs>,
+    candidate_tree: Option<GitOid>,
+    cancelled: &C,
+) -> Result<(), ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    enforce_merge_selected_at(
+        store,
+        cx,
+        basis,
+        refs,
+        intent,
+        submitter,
+        authentication,
+        landing,
+        paths,
+        surviving_approvals,
+        candidate_tree,
         cancelled,
     )
     .await
@@ -1750,6 +1914,7 @@ async fn enforce_merge_selected_at<S, C>(
     landing: Option<&super::queue::ValidatedQueueLanding>,
     paths: Option<&path_reviews::VerifiedMergePaths>,
     surviving_approvals: Option<&approval_survival::VerifiedApprovalDiffs>,
+    candidate_tree: Option<GitOid>,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
 where
@@ -1859,11 +2024,15 @@ where
         )
         .await?;
     }
+    let evaluated_at_unix = super::evidence_exchange::current_authority_unix_seconds();
     super::evidence_exchange::verify_branch_foreign_evidence_at(
         store,
         cx,
         basis,
         &merge.target_ref,
+        merge.merge_commit,
+        candidate_tree,
+        evaluated_at_unix,
         cancelled,
     )
     .await?;
