@@ -49,6 +49,15 @@ pub enum BridgeRefusal {
         /// Human-readable descriptions of every orphaned citation.
         violations: Vec<String>,
     },
+    /// One or more `closed-differentially` rows in `COVERAGE_CATALOG` failed
+    /// mechanical verification that the named test target's crate depends on
+    /// every cited production symbol's crate and that the symbols exist.
+    UnlinkedDifferentialBindings {
+        /// Workspace root checked for crate manifests and source files.
+        workspace_root: PathBuf,
+        /// Human-readable descriptions of every binding violation.
+        violations: Vec<String>,
+    },
 }
 
 /// The first byte offset at which two renderings differ.

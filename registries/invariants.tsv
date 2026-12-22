@@ -1,14 +1,14 @@
 # franken-registry-v1
 id	owner	statement	verification	release_blocking	status
-INV-001	authority	one sealed TxId has at most one terminal canonical outcome	state model, CAS race lab, recovery scan, FG-041 Lean CLM-002 + HIST-01..06 differential	yes	implemented
+INV-001	authority	one sealed TxId has at most one terminal canonical outcome	state model, CAS race lab, recovery scan, FG-041 Lean CLM-002 + HIST-01..05 differential (HIST-06 combiner modelled pending frankengit-proof-production-paths-xu4iw)	yes	implemented
 INV-002	authority	one head CAS publishes ref and forge effects atomically	model checking, crash matrix, FG-041 Lean CLM-003 + HIST-05 SHA-1/SHA-256 differential	yes	implemented
 INV-003	authority	authority head generation and predecessor never silently roll back	anti-rollback recovery campaigns, FG-041 Lean CLM-004 + HIST-07 WAL Durable SIGKILL recovery	yes	implemented
 INV-004	git-core	SHA-1 and SHA-256 identities are distinct typed domains	type tests, CLM-007 compiler checks, and dual-hash differential corpus	yes	verified
 INV-005	git-core	production binaries never invoke or link an external Git engine	dependency, binary, and source scan (fgit-registry-check constitution)	yes	implemented
 INV-006	object-fabric	unverified or quarantined bytes never become canonical retention roots	fault injection and root audit	yes	specified
 INV-007	repair	decoded bytes are never accepted without original commitments	within/beyond/malicious-symbol campaigns	yes	specified
-INV-008	gc	no authenticated, held, active-seal, grace, migration, or restore root is swept	reachability model, crash race matrix, FG-041 Lean CLM-008 + HIST-08 retention revalidation	yes	implemented
-INV-009	concurrency	lost CAS retries preserve sealed request identity	DPOR schedule exploration, FG-041 Lean CLM-005 + HIST-04/HIST-06 differential	yes	implemented
+INV-008	gc	no authenticated, held, active-seal, grace, migration, or restore root is swept	reachability model, crash race matrix, FG-041 Lean CLM-008 + HIST-08 authority-store-real/GC-and-repair-modelled (pending frankengit-proof-production-paths-xu4iw)	yes	implemented
+INV-009	concurrency	lost CAS retries preserve sealed request identity	DPOR schedule exploration, FG-041 Lean CLM-005 + HIST-04 differential (HIST-06 authority-store-real/FlatCombiner-modelled pending frankengit-proof-production-paths-xu4iw)	yes	implemented
 INV-010	concurrency	witness refinement can only remove false conflicts, never bypass a true conflict	property tests and reference model	yes	specified
 INV-011	obligations	region closure leaves no unsettled effect obligation	lab quiescence oracle	yes	specified
 INV-012	generation	search, graph, compaction, policy, and release activation is anti-rollback	generation authority recovery tests	yes	specified

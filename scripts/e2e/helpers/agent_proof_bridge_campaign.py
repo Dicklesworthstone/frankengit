@@ -24,7 +24,8 @@ Verifies end-to-end against real prebuilt `fg`, `fgit-proof-bridge-gen`,
      zero bytes / zero count changes in OWNER's GRAPH-007 projection, and
      NON_OWNER observes zero of OWNER's IntentRuns/EffectRecords).
   3. Live Lean 4 v4.32.0 bidirectional proof bridge (`proof_lane.sh`):
-     HIST-04/HIST-05 (plus HIST-06..08) `closed-differentially` with non-zero
+     HIST-04/HIST-05/HIST-07 `closed-differentially` and HIST-06/HIST-08
+     `authority-store-real-component-modelled` (pending `xu4iw`) with non-zero
      census counts, all planted Rust divergences rejected inside Lean kernel
      `decide`, live + planted-orphan `check-inventory`, and `fgit-registry-check
      claims` (0 SHA-256 mismatches, `CLAIM-002` non-claims intact).
@@ -718,14 +719,21 @@ def run_lean_proof_bridge_campaign(
     assert tinfo["orphans"] == [], tinfo
     assert tinfo["obligations_outstanding"] == 0, tinfo
 
-    # Verify generated COVERAGE_INVENTORY.md explicitly closes HIST-04 & HIST-05 (and HIST-06..08)
+    # Verify generated COVERAGE_INVENTORY.md explicitly classifies HIST-04/05/07
+    # as `closed-differentially` and HIST-06/08 as `authority-store-real-component-modelled`
+    # citing frankengit-proof-production-paths-xu4iw.
     inv_md = (
         repo_root / "proofs" / "fg041" / "generated" / "COVERAGE_INVENTORY.md"
     ).read_text(encoding="utf-8")
-    for hist_id in ("HIST-04", "HIST-05", "HIST-06", "HIST-07", "HIST-08"):
+    for hist_id in ("HIST-04", "HIST-05", "HIST-07"):
         matching = [ln for ln in inv_md.splitlines() if f"| `{hist_id}` |" in ln]
         assert len(matching) == 1, f"missing {hist_id} row in COVERAGE_INVENTORY.md"
         assert "closed-differentially" in matching[0], matching[0]
+    for hist_id in ("HIST-06", "HIST-08"):
+        matching = [ln for ln in inv_md.splitlines() if f"| `{hist_id}` |" in ln]
+        assert len(matching) == 1, f"missing {hist_id} row in COVERAGE_INVENTORY.md"
+        assert "authority-store-real-component-modelled" in matching[0], matching[0]
+        assert "frankengit-proof-production-paths-xu4iw" in matching[0], matching[0]
 
     # Independently re-verify check-inventory live pass + planted closed-bead orphan refusal
     inv_live = subprocess.run(
@@ -807,7 +815,8 @@ def run_lean_proof_bridge_campaign(
         "proof_lane_failed": tinfo["failed"],
         "proof_lane_orphans": tinfo["orphans"],
         "proof_lane_obligations_outstanding": tinfo["obligations_outstanding"],
-        "hist_closed_differentially": ["HIST-04", "HIST-05", "HIST-06", "HIST-07", "HIST-08"],
+        "hist_closed_differentially": ["HIST-04", "HIST-05", "HIST-07"],
+        "hist_authority_store_real_component_modelled": ["HIST-06", "HIST-08"],
         "check_inventory_live_ok": True,
         "check_inventory_planted_orphan_refused": True,
         "claims_check_ok": True,

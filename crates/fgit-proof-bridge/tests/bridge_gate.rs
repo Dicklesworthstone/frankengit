@@ -516,11 +516,15 @@ fn check_inventory_with_beads_passes_on_live_tracker_and_refuses_planted_closed_
     );
 
     // Planted negative: mark frankengit-3wzm as closed in a private temp JSONL and
-    // inject a planted planned owner citation -> MUST fail closed.
+    // inject a planted planned owner citation -> MUST fail closed. Keep the live
+    // modelled-component owner bead open so only the planted closed bead triggers.
     let closed_beads = dir.join("planted_closed.jsonl");
     std::fs::write(
         &closed_beads,
-        "{\"id\":\"frankengit-3wzm\",\"title\":\"closed copy\",\"status\":\"closed\"}\n",
+        concat!(
+            "{\"id\":\"frankengit-proof-production-paths-xu4iw\",\"title\":\"live modelled owner\",\"status\":\"open\"}\n",
+            "{\"id\":\"frankengit-3wzm\",\"title\":\"closed copy\",\"status\":\"closed\"}\n",
+        ),
     )
     .expect("write planted closed beads");
     match check_inventory_with_beads_and_planted_owner(

@@ -445,9 +445,9 @@ EOF
   fge_assert_contains fg041-stale-inventory-reason "$(cat "$prf_stale_inv_log")" 'Stale' \
     'stale inventory refusal identifies drift'
 
-  # Planted orphan-bead negative: a planned-* row citing a closed bead MUST fail closed.
+  # Planted orphan-bead negative: a planned/modelled row citing a closed bead MUST fail closed.
   prf_orphan_beads="$prf_stale_inv/planted-closed-beads.jsonl"
-  printf '{"id":"frankengit-3wzm","title":"planted closed owner","status":"closed"}\n' \
+  printf '{"id":"frankengit-proof-production-paths-xu4iw","title":"live modelled owner","status":"open"}\n{"id":"frankengit-3wzm","title":"planted closed owner","status":"closed"}\n' \
     >"$prf_orphan_beads"
   prf_orphan_log=$(fge_artifact_path fg041-orphan-bead-negative.log)
   prf_orphan_exit=0
@@ -463,7 +463,9 @@ EOF
     'orphan-bead refusal names the closed owner bead'
 
   # Live Rust fgit-authority differential check through Lean 4 Refinement.lean
-  # covering HIST-03..HIST-08 across SHA-1 & SHA-256 plus all 7 planted-divergence controls.
+  # covering HIST-03/04/05/07 (closed-differentially) and HIST-06/08
+  # (authority-store-real, combiner/GC/repair modelled pending xu4iw) across
+  # SHA-1 & SHA-256 plus all 7 planted-divergence controls.
   prf_auth_work=$(fge_tempdir fg041-authority-diff)
   cp "$PRF_REPO/proofs/fg041/OrderedResidue.lean" "$PRF_REPO/proofs/fg041/Refinement.lean" \
     "$prf_auth_work/"
@@ -483,7 +485,7 @@ EOF
   ) >"$prf_auth_log" 2>&1 || prf_auth_exit=$?
   fge_field authority_diff_lean_exit "$prf_auth_exit"
   fge_assert_eq fg041-authority-diff-refinement 0 "$prf_auth_exit" \
-    'Lean kernel Refinement.lean accepts live Rust fgit-authority HIST-03..HIST-08 histories (SHA-1 & SHA-256)'
+    'Lean kernel Refinement.lean accepts live Rust fgit-authority HIST-03/04/05/07 + modelled-component HIST-06/08 histories (SHA-1 & SHA-256)'
 
   for prf_div in \
     interrupted-advances-gen \

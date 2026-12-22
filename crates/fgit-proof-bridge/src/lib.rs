@@ -68,8 +68,9 @@ pub use authority_diff::{
 pub use emit::{render, render_authority_diff};
 pub use gate::{ARTIFACT, BridgeRefusal, check, first_difference, write};
 pub use inventory::{
-    COVERAGE_CATALOG, CoverageDisposition, HistoryCoverageClass, INVENTORY_ARTIFACT,
-    MAX_BEADS_JSONL_BYTES, OperationCensus, OrphanBeadCitation, check_inventory,
+    COVERAGE_CATALOG, ClosedDifferentialBindingViolation, CoverageDisposition,
+    HistoryCoverageClass, INVENTORY_ARTIFACT, MAX_BEADS_JSONL_BYTES, OperationCensus,
+    OrphanBeadCitation, check_closed_differential_bindings, check_inventory,
     check_inventory_with_beads, check_inventory_with_beads_and_planted_owner,
     check_planned_owner_beads, render_inventory, write_inventory,
 };

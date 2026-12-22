@@ -536,11 +536,14 @@ fn check_proof_inventory_overlap(
         }
         let hist_id = cells[0].trim_matches('`');
         let disposition = cells[2].trim_matches('`');
-        if !hist_id.starts_with("HIST-") || !disposition.starts_with("planned-") {
+        if !hist_id.starts_with("HIST-")
+            || (!disposition.starts_with("planned-")
+                && !disposition.starts_with("authority-store-real-component-modelled"))
+        {
             continue;
         }
         ledger.overlap_edges_checked += 1;
-        let combined = format!("{} {}", cells[4], cells[5]);
+        let combined = format!("{} {} {}", cells[2], cells[4], cells[5]);
         for bead_id in extract_bead_ids(&combined) {
             match statuses.get(&bead_id).map(String::as_str) {
                 Some("closed") => ledger.cocycles.push(SheafCocycle {
@@ -775,5 +778,38 @@ mod tests {
         }
         assert_eq!(report.errors.len(), ledger.h1_obstructions());
         assert!(ledger.render_json().contains("\"coherent\": false"));
+    }
+
+    #[test]
+    fn modelled_proof_row_accepts_open_bead_and_refuses_closed_bead() {
+        let root_ok = TempRoot::new("modelled_ok");
+        populate_clean_fixture(&root_ok);
+        root_ok.write(
+            "proofs/fg041/generated/COVERAGE_INVENTORY.md",
+            "| ID | History class | Disposition | Lean theorem | Rust path bound | Gate / plan | Limit |\n|---|---|---|---|---|---|---|\n| `HIST-06` | combiner | `authority-store-real-component-modelled` (modelled: FlatCombiner; owner: `frankengit-open1`) | thm | real: crates/fgit-authority/src/outcome.rs | Pending frankengit-open1 | limit |\n",
+        );
+        let mut report_ok = Report::new();
+        let ledger_ok = check_sheaf_overlap(&root_ok.0, &mut report_ok);
+        assert!(
+            ledger_ok.is_coherent(),
+            "modelled row citing open bead must glue cleanly, saw: {:?}",
+            ledger_ok.cocycles
+        );
+
+        let root_bad = TempRoot::new("modelled_bad");
+        populate_clean_fixture(&root_bad);
+        root_bad.write(
+            "proofs/fg041/generated/COVERAGE_INVENTORY.md",
+            "| ID | History class | Disposition | Lean theorem | Rust path bound | Gate / plan | Limit |\n|---|---|---|---|---|---|---|\n| `HIST-06` | combiner | `authority-store-real-component-modelled` (modelled: FlatCombiner; owner: `frankengit-closed1`) | thm | real: crates/fgit-authority/src/outcome.rs | Pending frankengit-closed1 | limit |\n",
+        );
+        let mut report_bad = Report::new();
+        let ledger_bad = check_sheaf_overlap(&root_bad.0, &mut report_bad);
+        assert!(
+            ledger_bad.cocycles.iter().any(|c| {
+                c.code == "PROOF_PLANNED_CLOSED_BEAD" && c.entity == "HIST-06::frankengit-closed1"
+            }),
+            "modelled row citing closed bead must fail closed, saw: {:?}",
+            ledger_bad.cocycles
+        );
     }
 }

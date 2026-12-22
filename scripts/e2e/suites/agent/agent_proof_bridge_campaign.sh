@@ -57,7 +57,7 @@ fi
 
 fge_phase assert
 fge_assert_cmd K8EQ-005 \
-  'summary JSON confirms SHA-1 & SHA-256 9/9 refusals, recover-ecc, abort-reservation, GRAPH-007 zero-disclosure, Lean HIST-04..08 closed-differentially, claims check, and 0 orphans' \
+  'summary JSON confirms SHA-1 & SHA-256 9/9 refusals, recover-ecc, abort-reservation, GRAPH-007 zero-disclosure, Lean HIST-04/05/07 closed-differentially + HIST-06/08 authority-store-real-component-modelled, claims check, and 0 orphans' \
   python3 -IB -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
