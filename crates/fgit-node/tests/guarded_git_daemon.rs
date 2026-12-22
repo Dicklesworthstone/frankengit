@@ -36,6 +36,8 @@ mod limits;
 mod microbatch;
 #[path = "guarded_git_daemon/push_options.rs"]
 mod push_options;
+#[path = "guarded_git_daemon/repeated_push.rs"]
+mod repeated_push;
 #[path = "guarded_git_daemon/typed_refusals.rs"]
 mod typed_refusals;
 
@@ -113,11 +115,16 @@ fn decision_counts(node: &OneNode) -> (u64, u64) {
     )
 }
 fn pack(format: GitHashAlgorithm) -> (GitOid, GitOid, Vec<u8>) {
-    let oid = git_object_id(format, GitObjectKind::Blob, b"x");
+    pack_of(format, b'x')
+}
+fn pack_of(format: GitHashAlgorithm, content: u8) -> (GitOid, GitOid, Vec<u8>) {
+    let oid = git_object_id(format, GitObjectKind::Blob, &[content]);
     let zero = GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap();
     let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    // One stored block and its Adler-32, whose two halves are equal here.
+    let sum = content + 1;
     bytes.extend_from_slice(&[
-        0x31, 0x78, 0x01, 0x01, 1, 0, 0xfe, 0xff, b'x', 0, 121, 0, 121,
+        0x31, 0x78, 0x01, 0x01, 1, 0, 0xfe, 0xff, content, 0, sum, 0, sum,
     ]);
     let checksum = match format {
         GitHashAlgorithm::Sha1 => sha1_digest(&bytes).to_vec(),

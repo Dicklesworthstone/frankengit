@@ -389,6 +389,35 @@ transaction identities. Changing capabilities, expected-old values or original
 wire order changes the raw selector; a high-level client rebuilding a different
 push is not necessarily retrying the same request.
 
+The bytes alone do not identify a retry. Git fills in the old value of each
+command from the advertisement it has just read, so a ref that went back to an
+earlier value makes the next push of the same change byte-identical to the first
+one: create, delete, create again, or a branch forced from A to B, back to A and
+to B once more. The advertisement tells the two cases apart
+(`frankengit-repeated-push-ignored-aep8k`):
+
+- **New request.** A command already has a terminal decision at or before the
+  advertised head, although this session's advertisement showed its old value.
+  The client knows that the change is not in place and asks for it again. A
+  committed change that was undone always counts. A refused one counts when the
+  advertisement showed the old value of every command in the push, which is
+  always so for stock Git. The session gets a key that also binds the advertised
+  authority head, and every command is decided on the current state, policy and
+  authentication. An earlier refusal therefore does not outlive its cause.
+- **Retry.** In every other case the raw selector stays in force. After a commit
+  the advertisement shows the new value, so bytes repeated after a lost response
+  recover the original outcome without another decision. A session that is still
+  undecided, or interrupted between commands, continues. A concurrent duplicate
+  is decided after its own advertisement and settles with the first.
+
+The sealed decision under the original key is never replaced, and it stays
+recoverable by that key. Two sessions that saw the same head share the key of a
+new request. A client that resends the bytes of a partly refused session, while
+its other commands are still in place, gets the original report again. If one of
+those committed commands was undone meanwhile, the whole session is a new
+request and commands that are still in place are refused with `stale info`: no
+answer claims a change that is not there.
+
 `recover_receive_session_in` can recover guarded non-atomic raw sessions from
 the original synthesized key under the operator principal. Atomic sessions use
 `recover_transaction_in`. The key is **32 binary digest bytes**, not the UTF-8

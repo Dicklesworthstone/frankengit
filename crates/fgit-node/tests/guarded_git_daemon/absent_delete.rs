@@ -142,17 +142,36 @@ fn zero_old_preserves_present_refs_and_only_atomic_mode_refuses_the_other_comman
                     .contains_key(&RefName::try_new(b"refs/tags/present").unwrap())
             );
 
-            // Retrying the exact refused push after `refs/tags/present` is gone
-            // must replay the original terminal decision and byte-identical
-            // report-status rows without retroactively creating `created`.
+            // The same bytes once more, after `refs/tags/present` is gone.
+            let before_retry = decision_counts(&node);
             let (node, retry, retried_rows) = push(node, &commands, &pack, false);
-            assert_eq!(retry.unwrap().unwrap(), result);
-            assert_eq!(retried_rows, rows);
-            assert_eq!(
+            let retry = retry.unwrap().unwrap();
+            if atomic {
+                // The advertisement now shows both old values, so the client
+                // asks again for a push that can succeed. Stock Git 2.54.0 and
+                // 2.56.1 accept such a push (frankengit-repeated-push-ignored-aep8k).
+                assert_ne!(retry.session.tx_ids, result.session.tx_ids);
+                assert_eq!(
+                    retried_rows,
+                    [
+                        b"unpack ok\n".to_vec(),
+                        b"ok refs/tags/present\n".to_vec(),
+                        b"ok refs/tags/created\n".to_vec()
+                    ]
+                );
+                assert_ne!(decision_counts(&node), before_retry);
+            } else {
+                // `created` is in place, so these are the bytes of the first
+                // session. Its terminal decisions and byte-identical rows come
+                // back, and nothing is decided.
+                assert_eq!(retry, result);
+                assert_eq!(retried_rows, rows);
+                assert_eq!(decision_counts(&node), before_retry);
+            }
+            assert!(
                 state(&node)
                     .1
-                    .contains_key(&RefName::try_new(b"refs/tags/created").unwrap()),
-                !atomic
+                    .contains_key(&RefName::try_new(b"refs/tags/created").unwrap())
             );
             node.shutdown().unwrap();
         }

@@ -2,6 +2,7 @@
 //! Upload negotiation remains on its existing implementation. No HTTP envelope,
 //! alternate ref database, or transport-local publication rule is introduced.
 
+mod request_key;
 mod supervisor;
 
 use std::io::{self, Cursor, Read, Write};
@@ -46,6 +47,8 @@ fn checkpoint(deadline: &GitDaemonSessionDeadline) -> Result<(), NodeSmartHttpRe
 
 /// Exact legacy selector: native transaction identities are still derived only
 /// by admission. PACK representation, connection and peer address are excluded.
+/// It selects a retry; [`request_key`] tells a retry from a new push that has
+/// the same bytes.
 fn retry_key(route: &[u8], commands: &[u8]) -> Result<IdempotencyKey, NodeSmartHttpRefusal> {
     let mut hash = <Sha256 as GitHashAlgorithm>::Hasher::new();
     hash.update(b"frankengit.git-daemon.receive-idempotency/v1\0");
@@ -397,6 +400,7 @@ impl OneNode {
             writer
                 .flush()
                 .map_err(|e| io_error("flush receive advertisement", e))?;
+            let shown = request_key::Shown::new(refs, selected.basis());
             drop(selected);
             let mut machine = ReceivePack::new(context)?
                 .with_pack_retention(self.received_pack_cache().capture_limit());
@@ -425,10 +429,13 @@ impl OneNode {
                     }
                 }
             };
-            let authenticated =
-                crate::AuthenticatedReceiveSession::new(principal, retry_key(&route, &prefix)?)
+            let authenticated_with = |key| {
+                crate::AuthenticatedReceiveSession::new(principal, key)
                     .with_authentication(authentication)
-                    .with_ref_write_scope(ref_write_scope);
+                    .with_ref_write_scope(ref_write_scope.clone())
+            };
+            let retry = retry_key(&route, &prefix)?;
+            let mut authenticated = authenticated_with(retry.clone());
             // Check every original command before reading PACK bytes, acquiring
             // a writer slot, binding retry keys or publishing any microbatch.
             // The native admission boundary independently repeats this check.
@@ -439,6 +446,17 @@ impl OneNode {
             {
                 return Err(NodeSmartHttpRefusal::RefWriteScopeDenied);
             }
+            // The same bytes can also be a new push: a ref went back to an
+            // earlier value and is moved again (frankengit-repeated-push-ignored-aep8k).
+            if self.repeats_decided_push(
+                &LoopbackReceiveSession::Authenticated(authenticated.clone()),
+                &ready,
+                &shown,
+                &mut || !ingress.expired(),
+            )? {
+                authenticated = authenticated_with(shown.new_request_key(&retry)?);
+            }
+            drop(shown);
             let session = LoopbackReceiveSession::Authenticated(authenticated);
             let mut input_bytes = prefix.len() as u64;
             drop(prefix);

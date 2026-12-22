@@ -212,10 +212,15 @@ fn ssh_authentication_and_raw_operator_provenance_remain_distinct_across_durable
         // Raw Git's configured writer is an operator assertion, even when its
         // principal ID equals the principal authorized by an SSH deploy key.
         let raw_prefix = command_prefix(format, "raw-refused");
-        let raw_body = [raw_prefix, pack(format)].concat();
+        let raw_body = [raw_prefix.clone(), pack(format)].concat();
         let denied = raw_receive(&node, &raw_body);
         outcomes(&denied, false);
-        let retry = serve(
+        // The client is shown again that its refs are absent and asks again.
+        // That is a new request, decided on its own evidence: without
+        // transport authentication it is refused once more, and with it the
+        // policy permits it (frankengit-repeated-push-ignored-aep8k).
+        outcomes(&raw_receive(&node, &raw_body), false);
+        let permitted = serve(
             &node,
             &mut Cursor::new(raw_body),
             &mut Reply::default(),
@@ -223,10 +228,28 @@ fn ssh_authentication_and_raw_operator_provenance_remain_distinct_across_durable
         )
         .unwrap()
         .unwrap();
-        assert_eq!(
-            retry, denied,
-            "stronger transport evidence does not replace a sealed refusal"
-        );
+        outcomes(&permitted, true);
+        let refused_session = identity(&node, &raw_prefix);
+        let sealed_refusal = |node: &OneNode| {
+            let SessionRecovery::Recovered(known) = node
+                .runtime()
+                .block_on(
+                    node.recover_receive_session_in(&node.request_context(), &refused_session),
+                )
+                .unwrap()
+            else {
+                panic!("the refused session keeps its descriptor")
+            };
+            assert_eq!(known.commands().len(), denied.commands.len());
+            for (row, original) in known.commands().iter().zip(&denied.commands) {
+                assert_eq!(
+                    row.recovery().terminal(),
+                    Some(original.terminal),
+                    "stronger transport evidence does not replace a sealed refusal"
+                );
+            }
+        };
+        sealed_refusal(&node);
 
         let ssh_prefix = command_prefix(format, "ssh-permitted");
         let ssh_body = [ssh_prefix.clone(), pack(format)].concat();
@@ -262,12 +285,13 @@ fn ssh_authentication_and_raw_operator_provenance_remain_distinct_across_durable
                 .contains_key(&RefName::try_new(b"refs/tags/ssh-permitted/one").unwrap())
         );
         assert!(
-            !snapshot
+            snapshot
                 .snapshot()
                 .refs
                 .contains_key(&RefName::try_new(b"refs/tags/raw-refused/one").unwrap())
         );
         drop(snapshot);
+        sealed_refusal(&reopened);
         let recovered = reopened
             .runtime()
             .block_on(reopened.recover_receive_session_in(&reopened.request_context(), &session))
