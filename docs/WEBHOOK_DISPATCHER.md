@@ -406,12 +406,26 @@ copying event frames and signature headers into the trace. The command journal
 redacts secrets and issue text and records the length and digest of stdout.
 A partial campaign cannot supply successful acceptance facts.
 
+### Dual-Secret Rotation Grace Window (`X-FrankenGit-Signature-256-Previous`)
+
+Rotating a webhook secret via `fg webhook rotate --id <id> --new-secret <hex> --window-secs <secs>` activates the new secret immediately while retaining the previous secret until `now_unix_secs + window_secs` (inclusive). Both automatic dispatch and manual `fg webhook deliver` / `fg webhook dead-letter replay` share the same signing path (`crates/fgit-node/src/webhook.rs`):
+
+- `X-FrankenGit-Signature-256: sha256=<hex>` is always computed with the active (new) secret.
+- `X-FrankenGit-Signature-256-Previous: sha256=<hex>` is emitted **only** while `now_secs <= expires_at` during a rotation window, computed with the expiring previous secret over the exact same payload bytes. Hooks that have never been rotated and deliveries after `expires_at` omit `X-FrankenGit-Signature-256-Previous`.
+
+Safe zero-downtime secret rotation order for operators and receivers:
+1. Run `fg webhook rotate --id <id> --new-secret <new-hex> --window-secs <grace>` with a window longer than receiver rollout time.
+2. Update receivers to accept a valid HMAC over the raw request body matching either `X-FrankenGit-Signature-256` (against the new secret) or `X-FrankenGit-Signature-256-Previous` (against the old secret during rollout).
+3. Once all receivers hold the new secret and `window_secs` has elapsed, `X-FrankenGit-Signature-256-Previous` stops being sent and receivers can drop the old secret.
+
 This campaign does not replace the Rust dispatcher test gate above. The older
 `FG-046-E2E-*` assertions that matched Cargo test transcripts were not product
 execution evidence; the binary campaign uses `FG-046-NATIVE-*` identifiers.
-Automatic backoff timing, dual-secret verification windows, and crash injection
-remain separate Rust test obligations. Authored campaign code alone earns no
-executed result or bead completion.
+Automatic backoff timing and crash injection remain separate Rust test
+obligations; dual-secret rotation delivery before, inside, and after the window
+is verified both in `fgit-node` unit tests and live in
+`scripts/e2e/suites/security/webhook_ssrf_corpus.sh`. Authored campaign code
+alone earns no executed result or bead completion.
 
 On October 21, the campaign at `d9cf96e9` plus the positional `fg init` format
 correction executed 60 native commands and all 15 acceptance assertions on

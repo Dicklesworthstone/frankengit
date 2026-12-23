@@ -831,3 +831,166 @@ fn webhook_real_events_reach_http_receiver_unchanged_on_retry() {
     assert!(expected.contains("\"events_count\":1"));
     assert!(expected.contains("\"canonical_frame_hex\":"));
 }
+
+#[test]
+fn dual_secret_rotation_window_emits_previous_signature_only_inside_window() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/rotation-hook");
+
+    let receiver = thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0usize;
+            let mut primary = String::new();
+            let mut previous: Option<String> = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(val) = trimmed.strip_prefix("Content-Length:") {
+                    length = val.trim().parse().unwrap();
+                } else if let Some(val) = trimmed.strip_prefix("X-FrankenGit-Signature-256:") {
+                    primary = val.trim().to_owned();
+                } else if let Some(val) =
+                    trimmed.strip_prefix("X-FrankenGit-Signature-256-Previous:")
+                {
+                    previous = Some(val.trim().to_owned());
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            received.push((body, primary, previous));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+        }
+        received
+    });
+
+    let old_secret = test_secret();
+    let new_secret = WebhookSecret::new(vec![0xCD; 32]).unwrap();
+    let events = ForgeEventBatch {
+        events: vec![ForgeEvent {
+            aggregate: AggregateId::Issue(fgit_types::IssueNumber::try_new(7).unwrap()),
+            version: AggregateVersion::FIRST,
+            payload: ForgeEventPayload::IssueClosed,
+        }],
+    };
+    let payload_root = fgit_admission::evidence::evidence_root(&events).unwrap();
+
+    // 1. Before rotation (unrotated twin): only primary header under old_secret, NO previous header.
+    let reg_before = test_registration(&url, SsrfPolicy::PERMISSIVE_FOR_TESTS);
+    let dest_before = WebhookDeliveryDestination::new(
+        AsciiSlug::from_static("rot-webhook"),
+        reg_before,
+        SsrfPolicy::PERMISSIVE_FOR_TESTS,
+        DeadLetterQueue::new(),
+    );
+    let req1 = DeliveryRequest {
+        key: AsciiSlug::from_static("rot-before"),
+        destination: dest_before.destination_slug,
+        payload_root,
+        events: &events,
+    };
+    assert_eq!(
+        dest_before
+            .deliver_with_lookup(
+                &req1,
+                1,
+                1_000,
+                &mut |_| Ok(vec![addr]),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .0,
+        DeliveryVerdict::Accepted
+    );
+
+    // 2. Inside rotation window (t=1050, window [1000..=1100]): primary=new_secret AND previous=old_secret.
+    let mut reg_rotated = test_registration(&url, SsrfPolicy::PERMISSIVE_FOR_TESTS);
+    reg_rotated.secrets.rotate(new_secret.clone(), 100, 1_000);
+    let dest_rotated = WebhookDeliveryDestination::new(
+        AsciiSlug::from_static("rot-webhook"),
+        reg_rotated,
+        SsrfPolicy::PERMISSIVE_FOR_TESTS,
+        DeadLetterQueue::new(),
+    );
+    let req2 = DeliveryRequest {
+        key: AsciiSlug::from_static("rot-during"),
+        destination: dest_rotated.destination_slug,
+        payload_root,
+        events: &events,
+    };
+    assert_eq!(
+        dest_rotated
+            .deliver_with_lookup(
+                &req2,
+                1,
+                1_050,
+                &mut |_| Ok(vec![addr]),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .0,
+        DeliveryVerdict::Accepted
+    );
+
+    // 3. After rotation window expiry (t=1101 > 1100): primary=new_secret, NO previous header.
+    let req3 = DeliveryRequest {
+        key: AsciiSlug::from_static("rot-after"),
+        destination: dest_rotated.destination_slug,
+        payload_root,
+        events: &events,
+    };
+    assert_eq!(
+        dest_rotated
+            .deliver_with_lookup(
+                &req3,
+                1,
+                1_101,
+                &mut |_| Ok(vec![addr]),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .0,
+        DeliveryVerdict::Accepted
+    );
+
+    let parse_sig = |header: &str| -> [u8; 32] {
+        let bytes = hex::decode(header.strip_prefix("sha256=").unwrap()).unwrap();
+        bytes.try_into().unwrap()
+    };
+
+    let received = receiver.join().unwrap();
+    assert_eq!(received.len(), 3);
+
+    // Delivery 1: unrotated -> primary verifies old_secret only, previous is None.
+    assert!(old_secret.verify(&received[0].0, &parse_sig(&received[0].1)));
+    assert!(!new_secret.verify(&received[0].0, &parse_sig(&received[0].1)));
+    assert!(received[0].2.is_none());
+
+    // Delivery 2: inside window -> primary verifies new_secret AND previous verifies old_secret.
+    assert!(new_secret.verify(&received[1].0, &parse_sig(&received[1].1)));
+    assert!(!old_secret.verify(&received[1].0, &parse_sig(&received[1].1)));
+    let prev_hdr = received[1]
+        .2
+        .as_deref()
+        .expect("previous signature header must be present inside rotation window");
+    assert!(old_secret.verify(&received[1].0, &parse_sig(prev_hdr)));
+    assert!(!new_secret.verify(&received[1].0, &parse_sig(prev_hdr)));
+
+    // Delivery 3: after expiry -> primary verifies new_secret only, previous is None.
+    assert!(new_secret.verify(&received[2].0, &parse_sig(&received[2].1)));
+    assert!(!old_secret.verify(&received[2].0, &parse_sig(&received[2].1)));
+    assert!(received[2].2.is_none());
+}

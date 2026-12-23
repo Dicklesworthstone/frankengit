@@ -723,6 +723,19 @@ impl WebhookSecretRotation {
         self.active.sign(payload)
     }
 
+    /// Signs payloads using the expiring (previous) secret while inside the
+    /// active rotation window (`now_unix_secs <= expires_at`). Returns `None`
+    /// when the hook has not been rotated or after the grace window expires.
+    #[must_use]
+    pub fn sign_expiring(&self, payload: &[u8], now_unix_secs: u64) -> Option<[u8; 32]> {
+        let (expiring_secret, expires_at) = self.expiring.as_ref()?;
+        if now_unix_secs <= *expires_at {
+            Some(expiring_secret.sign(payload))
+        } else {
+            None
+        }
+    }
+
     /// Verify signature against active secret, or against expiring secret if within window.
     #[must_use]
     pub fn verify(

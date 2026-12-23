@@ -282,6 +282,130 @@ main() {
     record_verdict "REC-DOWN-COMMIT-001" "canonical_commit_unaffected" "http://127.0.0.1:19876/hook" "commit_intact" "missing" "fail"
   fi
 
+  # Probe 22: Live dual-secret rotation window against a real loopback HTTP receiver
+  # Verifies: (a) unrotated twin sends no -Previous header, (b) before rotation signs with old secret only,
+  # (c) inside --window-secs sends X-FrankenGit-Signature-256 (new secret) AND
+  #     X-FrankenGit-Signature-256-Previous (old secret) over exact payload bytes,
+  # (d) after expiry drops X-FrankenGit-Signature-256-Previous and signs only with new secret.
+  local rot_live_exit=0
+  local rot_live_out=''
+  local rot_repo="$artifact_dir/rot_live_repo"
+  rot_live_out="$(python3 -IB - "$fg_bin" "$rot_repo" "$tenant_id" "$repo_id" "$principal_id" <<'PY' 2>&1
+import hashlib, hmac, json, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+fg_bin, repo, tenant, repo_id, principal = sys.argv[1:6]
+sec_a_hex = "a1" * 32
+sec_b_hex = "b2" * 32
+sec_a = bytes.fromhex(sec_a_hex)
+sec_b = bytes.fromhex(sec_b_hex)
+
+received = []
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        received.append({
+            "path": self.path,
+            "body": body,
+            "sig": self.headers.get("X-FrankenGit-Signature-256"),
+            "prev": self.headers.get("X-FrankenGit-Signature-256-Previous"),
+        })
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, fmt, *args):
+        pass
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+t = threading.Thread(target=server.serve_forever, daemon=True)
+t.start()
+
+def run(args):
+    p = subprocess.run([fg_bin, *args], capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"cmd failed ({p.returncode}): {args}\nstdout={p.stdout}\nstderr={p.stderr}")
+    return p.stdout
+
+def verify_hdr(header, secret, body):
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(header, expected)
+
+def open_issue_and_latest_outbox(num):
+    run([
+        "issue", "open", repo, tenant, repo_id, str(num), "--trusted-local",
+        "--principal", principal, "--idempotency-key", f"rot-live-issue-{num}",
+        "--expected-version", "0", "--title", f"Rotation issue {num}", "--body", f"Payload {num}",
+    ])
+    outbox = run(["webhook", "outbox", repo, tenant, repo_id, "--trusted-local"])
+    entries = [json.loads(ln) for ln in outbox.splitlines() if ln.strip() and '"delivery_id"' in ln]
+    if not entries:
+        raise RuntimeError(f"no outbox entries after issue {num}: {outbox}")
+    last = entries[-1]
+    return last["delivery_id"], last["destination"]
+
+try:
+    url = f"http://127.0.0.1:{port}/rotation-live"
+    run(["init", repo, tenant, repo_id, "sha1"])
+    # Unrotated twin (hook 10) + rotated hook (hook 11)
+    run(["webhook", "register", repo, tenant, repo_id, "--trusted-local", "--id", "10", "--url", url, "--secret", sec_a_hex, "--permissive-for-tests"])
+    run(["webhook", "register", repo, tenant, repo_id, "--trusted-local", "--id", "11", "--url", url, "--secret", sec_a_hex, "--permissive-for-tests"])
+
+    # 1. Unrotated twin delivery (hook 10)
+    did1, dst1 = open_issue_and_latest_outbox(1)
+    run(["webhook", "deliver", repo, tenant, repo_id, "--trusted-local", "--id", "10", "--delivery-id", did1, "--destination", dst1, "--at-least-once", "--attempt", "1", "--permissive-for-tests"])
+    r0 = received[-1]
+    assert verify_hdr(r0["sig"], sec_a, r0["body"]), f"unrotated twin sig invalid: {r0}"
+    assert not verify_hdr(r0["sig"], sec_b, r0["body"]), "unrotated twin unexpectedly matched sec_b"
+    assert r0["prev"] is None, f"unrotated twin sent unexpected previous header: {r0['prev']}"
+
+    # 2. Pre-rotation delivery (hook 11)
+    did2, dst2 = open_issue_and_latest_outbox(2)
+    run(["webhook", "deliver", repo, tenant, repo_id, "--trusted-local", "--id", "11", "--delivery-id", did2, "--destination", dst2, "--at-least-once", "--attempt", "1", "--permissive-for-tests"])
+    r1 = received[-1]
+    assert verify_hdr(r1["sig"], sec_a, r1["body"]), f"before-rotation sig invalid: {r1}"
+    assert r1["prev"] is None, f"before-rotation sent unexpected previous header: {r1['prev']}"
+
+    # 3. Rotate hook 11 with short 3-second grace window and deliver inside window
+    window_secs = 3
+    rot_start = time.time()
+    run(["webhook", "rotate", repo, tenant, repo_id, "--trusted-local", "--id", "11", "--new-secret", sec_b_hex, "--window-secs", str(window_secs)])
+    did3, dst3 = open_issue_and_latest_outbox(3)
+    run(["webhook", "deliver", repo, tenant, repo_id, "--trusted-local", "--id", "11", "--delivery-id", did3, "--destination", dst3, "--at-least-once", "--attempt", "1", "--permissive-for-tests"])
+    r2 = received[-1]
+    assert verify_hdr(r2["sig"], sec_b, r2["body"]), f"in-window primary sig did not verify new secret: {r2}"
+    assert not verify_hdr(r2["sig"], sec_a, r2["body"]), "in-window primary sig unexpectedly matched old secret"
+    assert r2["prev"] is not None, "in-window delivery missing X-FrankenGit-Signature-256-Previous"
+    assert verify_hdr(r2["prev"], sec_a, r2["body"]), f"in-window previous sig did not verify old secret: {r2}"
+    assert not verify_hdr(r2["prev"], sec_b, r2["body"]), "in-window previous sig unexpectedly matched new secret"
+
+    # 4. Wait past window expiry and deliver again -> previous header must disappear
+    remaining = (rot_start + window_secs + 1.5) - time.time()
+    if remaining > 0:
+        time.sleep(remaining)
+    did4, dst4 = open_issue_and_latest_outbox(4)
+    run(["webhook", "deliver", repo, tenant, repo_id, "--trusted-local", "--id", "11", "--delivery-id", did4, "--destination", dst4, "--at-least-once", "--attempt", "1", "--permissive-for-tests"])
+    r3 = received[-1]
+    assert verify_hdr(r3["sig"], sec_b, r3["body"]), f"post-window primary sig did not verify new secret: {r3}"
+    assert not verify_hdr(r3["sig"], sec_a, r3["body"]), "post-window primary sig unexpectedly matched old secret"
+    assert r3["prev"] is None, f"post-window delivery still sent previous header: {r3['prev']}"
+
+    print(json.dumps({"status": "pass", "deliveries": len(received)}))
+finally:
+    server.shutdown()
+PY
+  )" || rot_live_exit=$?
+  if [ "$rot_live_exit" -eq 0 ] && [[ "$rot_live_out" == *'"status": "pass"'* ]]; then
+    record_verdict "SEC-ROT-LIVE-001" "live_rotation_window_headers" "http://127.0.0.1/rotation-live" "before_during_after_and_twin_verified" "before_during_after_and_twin_verified" "pass"
+  else
+    record_verdict "SEC-ROT-LIVE-001" "live_rotation_window_headers" "http://127.0.0.1/rotation-live" "before_during_after_and_twin_verified" "failed" "fail"
+  fi
+
   fge_artifact "$verdict_ndjson" webhook-ssrf-verdicts
 
   fge_phase assert
@@ -333,6 +457,8 @@ main() {
     'CLI emits structured webhook_secret_rotated JSON receipt'
   fge_assert_contains FG-046B-E2E-025C "$rotate_out" '"window_secs":3600' \
     'CLI rotation receipt records exact 3600s dual-secret grace window'
+  fge_assert_exit FG-046B-E2E-025D 0 "$rot_live_exit" \
+    "live HTTP receiver verifies dual-secret rotation window headers before, during, and after expiry plus unrotated twin (out=${rot_live_out})"
   fge_assert_exit FG-046B-E2E-026 0 "$node_test_exit" \
     'fgit-node webhook delivery, SSRF, and DNS-rebinding unit tests pass'
   fge_assert_cmd FG-046B-E2E-026B \
@@ -350,6 +476,9 @@ main() {
   fge_assert_contains FG-046B-E2E-027D "$node_test_output" \
     'webhook::tests::webhook_ssrf_blocked_target_immediately_rejects_and_dead_letters ... ok' \
     'SSRF-blocked target immediately rejects and dead-letters without connecting'
+  fge_assert_contains FG-046B-E2E-027E "$node_test_output" \
+    'webhook::tests::dual_secret_rotation_window_emits_previous_signature_only_inside_window ... ok' \
+    'webhook delivery emits X-FrankenGit-Signature-256-Previous only inside active rotation window'
   fge_assert_exit FG-046B-E2E-028 2 "$down_exhaust_exit" \
     'receiver down attempt 5 exhausts retries to terminal failure (exit 2)'
   fge_assert_contains FG-046B-E2E-028B "$down_exhaust_out" \
@@ -371,8 +500,8 @@ main() {
   fge_assert_file FG-046B-E2E-030 "$verdict_ndjson" \
     'per-probe NDJSON verdicts artifact file is created'
   fge_assert_cmd FG-046B-E2E-031 \
-    'verdict bundle contains at least 22 tested probes' \
-    test "$(wc -l <"$verdict_ndjson")" -ge 22
+    'verdict bundle contains at least 23 tested probes' \
+    test "$(wc -l <"$verdict_ndjson")" -ge 23
   fge_assert_cmd FG-046B-E2E-032 \
     'verdict bundle contains zero fail verdicts' \
     test "$(grep -c '"verdict":"fail"' "$verdict_ndjson" || true)" -eq 0

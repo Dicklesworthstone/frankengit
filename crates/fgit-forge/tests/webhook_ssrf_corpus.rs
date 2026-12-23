@@ -355,26 +355,36 @@ fn dual_secret_rotation_window_full_lifecycle() {
     let mut rotation = WebhookSecretRotation::new(secret_v1.clone());
     let payload = b"{\"event\":\"merge_committed\",\"id\":42}";
 
-    // 1. Initial state: v1 validates, v2 fails
+    // 1. Initial state: v1 validates, v2 fails, no expiring signature
     let sig_v1 = secret_v1.sign_hex(payload);
     let sig_v2 = secret_v2.sign_hex(payload);
     assert!(rotation.verify_hex(payload, &sig_v1, 1000));
     assert!(!rotation.verify_hex(payload, &sig_v2, 1000));
+    assert_eq!(rotation.sign_expiring(payload, 1000), None);
 
     // 2. Rotate to v2 with a 3600-second window (expires at timestamp 4600)
     rotation.rotate(secret_v2, 3600, 1000);
 
-    // 3. During rotation window (ts = 2000): BOTH v1 and v2 validate!
+    // 3. During rotation window (ts = 2000): BOTH v1 and v2 validate, and sign_expiring emits v1!
     assert!(rotation.verify_hex(payload, &sig_v1, 2000));
     assert!(rotation.verify_hex(payload, &sig_v2, 2000));
+    assert_eq!(
+        rotation.sign_expiring(payload, 2000),
+        Some(secret_v1.sign(payload))
+    );
 
-    // At exact boundary (ts = 4600): BOTH still validate
+    // At exact boundary (ts = 4600): BOTH still validate, sign_expiring still emits v1
     assert!(rotation.verify_hex(payload, &sig_v1, 4600));
     assert!(rotation.verify_hex(payload, &sig_v2, 4600));
+    assert_eq!(
+        rotation.sign_expiring(payload, 4600),
+        Some(secret_v1.sign(payload))
+    );
 
-    // 4. After rotation window expires (ts = 4601): old secret v1 FAILS, active v2 SUCCEEDS
+    // 4. After rotation window expires (ts = 4601): old secret v1 FAILS, active v2 SUCCEEDS, sign_expiring is None
     assert!(!rotation.verify_hex(payload, &sig_v1, 4601));
     assert!(rotation.verify_hex(payload, &sig_v2, 4601));
+    assert_eq!(rotation.sign_expiring(payload, 4601), None);
 }
 
 #[test]

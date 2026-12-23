@@ -282,9 +282,23 @@ impl WebhookDeliveryDestination {
             }
         };
 
-        // 4. Compute HMAC signature using active secret
+        // 4. Compute HMAC signature using active secret, and also sign with
+        // the expiring previous secret while inside a rotation grace window so
+        // receivers validating the old secret can transition without downtime
+        // (`frankengit-fg046b-webhook-ssrf-rdro`).
         let sig_tag = self.registration.secrets.sign_active(payload_bytes);
         let sig_hex = format!("sha256={}", hex_encode(sig_tag));
+        let prev_sig_header = self
+            .registration
+            .secrets
+            .sign_expiring(payload_bytes, now_secs)
+            .map(|prev_tag| {
+                format!(
+                    "X-FrankenGit-Signature-256-Previous: sha256={}\r\n",
+                    hex_encode(prev_tag)
+                )
+            })
+            .unwrap_or_default();
 
         // 5. Try alternate policy-approved addresses only while no HTTP byte
         // has been written. Once a connection is selected, request_io owns the
@@ -323,12 +337,13 @@ impl WebhookDeliveryDestination {
         };
 
         let http_header = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: FrankenGit-Webhook/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-FrankenGit-Delivery: {}\r\nX-FrankenGit-Signature-256: {}\r\nX-FrankenGit-Timestamp: {}\r\nX-FrankenGit-Attempt: {}\r\nConnection: close\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: FrankenGit-Webhook/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-FrankenGit-Delivery: {}\r\nX-FrankenGit-Signature-256: {}\r\n{}X-FrankenGit-Timestamp: {}\r\nX-FrankenGit-Attempt: {}\r\nConnection: close\r\n\r\n",
             validated.path_and_query(),
             http_authority(&validated),
             payload_bytes.len(),
             request.key.as_str(),
             sig_hex,
+            prev_sig_header,
             now_secs,
             attempt,
         );
