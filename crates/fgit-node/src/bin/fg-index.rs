@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF build genesis|INDEX_TOKEN [--token-profile PROFILE]\n\
 fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF refresh INDEX_TOKEN\n\
@@ -29,6 +29,7 @@ fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF query content|path 
 PROFILE is ascii-word-postings-v1 (default) or unicode-word-postings-v1. Refresh preserves the existing profile.\n\
 Build/refresh may end with --pack-max-blob-mib 1..256 for streamed blob verification. Index limits still apply.\n\
 Index tokens are alg:CODE:LOWERCASE_HEX, as printed by build and HTTP indexed search.\n\
+Build/refresh stop after one hour, the other operations after 15 seconds. fg --timeout-secs SECONDS index ... sets another limit.\n\
 Open existing nodes only. Build/refresh require trusted local access and an explicit predecessor.";
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -193,6 +194,25 @@ fn operation_diagnostic(action: &Action, error: &NodeWorkspaceRefusal) -> String
         Action::Build(_) | Action::Refresh(_) => lexical_writer_diagnostic(error),
         Action::Query(_) | Action::Recover(_) => error.to_string(),
     }
+}
+
+/// Reading and writing a whole tree takes minutes on a large repository, so it
+/// gets the same class as the symbol and scoped builds. Lookups stay short.
+const fn budget_class(action: &Action) -> BudgetClass {
+    match action {
+        Action::Build(_) | Action::Refresh(_) => BudgetClass::BackgroundController,
+        Action::Query(_) | Action::Recover(_) => BudgetClass::Database,
+    }
+}
+
+/// What to add when an operation failed after its time had run out. A failure
+/// within the limit has another cause and gets no advice about time.
+fn expired_limit_advice(elapsed: Duration, allowance: Option<Duration>) -> Option<String> {
+    let limit = allowance.filter(|limit| elapsed >= *limit)?;
+    Some(format!(
+        "The time limit of {} s for this operation has run out. Set a longer one with: fg --timeout-secs SECONDS index ...",
+        limit.as_secs_f64().ceil()
+    ))
 }
 
 fn execute(
@@ -414,7 +434,10 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
-    let request = budget.request(&node, BudgetClass::Database);
+    let class = budget_class(&command.action);
+    let started = Instant::now();
+    let allowance = budget.allowance(node.runtime(), class).ok().flatten();
+    let request = budget.request(&node, class);
     let ready = request.as_ref().map_err(Clone::clone).and_then(|request| {
         node.runtime()
             .block_on(node.authenticate_authority_head_in(request))
@@ -459,6 +482,9 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
                 "Operation failed: {}",
                 operation_diagnostic(&command.action, &e)
             );
+            if let Some(advice) = expired_limit_advice(started.elapsed(), allowance) {
+                eprintln!("{advice}");
+            }
             false
         }
     };
@@ -514,6 +540,35 @@ mod tests {
             operation_diagnostic(&Action::Build(None), &cancelled),
             cancelled.to_string()
         );
+    }
+
+    #[test]
+    fn whole_tree_writers_get_the_background_limit_and_lookups_stay_short() {
+        let token = format!("alg:2:{}", "a".repeat(64));
+        let class = |op: &[&str]| budget_class(&parse(&args(op)).unwrap().action);
+        assert_eq!(
+            class(&["build", "genesis"]),
+            BudgetClass::BackgroundController
+        );
+        assert_eq!(
+            class(&["refresh", token.as_str()]),
+            BudgetClass::BackgroundController
+        );
+        assert_eq!(class(&["recover", token.as_str()]), BudgetClass::Database);
+        assert_eq!(
+            class(&["query", "content", "needle"]),
+            BudgetClass::Database
+        );
+    }
+
+    #[test]
+    fn only_an_expired_limit_is_blamed_on_time() {
+        let limit = Duration::from_secs(15);
+        let advice = expired_limit_advice(limit, Some(limit)).unwrap();
+        assert!(advice.contains("15 s") && advice.contains("fg --timeout-secs"));
+        let earlier = limit.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(expired_limit_advice(earlier, Some(limit)), None);
+        assert_eq!(expired_limit_advice(limit, None), None);
     }
 
     #[test]

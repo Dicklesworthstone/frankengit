@@ -11,6 +11,11 @@ Standalone compatibility binaries (`crates/fgit-node/src/bin/fg-*.rs`) and
 callers that supply no override retain their original finite `Database` or
 `BackgroundController` policy.
 
+Without an override, lexical, symbol and scoped `build` and `refresh` may take
+one hour (`BackgroundController`); lexical and scoped `query` and `recover` may
+take 15 seconds (`Database`). When a lexical operation fails after its limit has
+run out, `fg index` says so and names the option that sets a longer one.
+
 The optional deadline starts once at command entry, before opening the node.
 Native readiness and index work use runtime-owned contexts bounded by remaining
 command time, while keeping the original class's poll/cost limits and node-root

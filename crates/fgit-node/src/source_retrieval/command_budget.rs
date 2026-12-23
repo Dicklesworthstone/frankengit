@@ -194,14 +194,22 @@ impl OperatorDeadline {
     pub fn checkpoint(&self) -> Result<(), String> {
         self.remaining().map(|_| ())
     }
+    /// The wall-clock time that work of this class may take from now on: what
+    /// is left of the operator's own deadline, or else the limit of the class.
+    pub fn allowance(
+        &self,
+        runtime: &NodeRuntime,
+        class: BudgetClass,
+    ) -> Result<Option<Duration>, String> {
+        let class_limit = runtime.profile().budgets().limits_for(class).timeout;
+        Ok(self.remaining()?.or(class_limit))
+    }
     /// Mint a runtime-owned context from the remaining command time, preserving
     /// the class's independent poll and cost limits and the runtime root ceiling.
     /// Calling this again never renews the command's absolute wall-clock budget.
     pub fn context(&self, runtime: &NodeRuntime, class: BudgetClass) -> Result<Cx, String> {
         let mut limits = runtime.profile().budgets().limits_for(class);
-        if let Some(remaining) = self.remaining()? {
-            limits.timeout = Some(remaining);
-        }
+        limits.timeout = self.allowance(runtime, class)?;
         let cx = Cx::new();
         cx.set_native_cx(runtime.request_cx_with_budget(limits.at(runtime.now())));
         self.checkpoint()?;
