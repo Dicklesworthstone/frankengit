@@ -163,6 +163,15 @@ def assert_file_modes(forge_dir: Path) -> None:
             raise AssertionError(f"{rel} expected mode 0700, got {oct(mode)}")
 
 
+def stored_object_files(forge_dir: Path) -> int:
+    """How many object files the forge holds; it grows once the server processes a push."""
+    return sum(
+        len(files)
+        for objects in (forge_dir / "store").glob("*/objects")
+        for _, _, files in os.walk(objects)
+    )
+
+
 def assert_port_closed(url: str) -> None:
     m = re.match(r"^http://127\.0\.0\.1:(\d+)/", url)
     if not m:
@@ -409,7 +418,18 @@ def run_format(
         ("SIGINT-single-during-push", signal.SIGINT, False),
         ("SIGTERM-single-during-push", signal.SIGTERM, False),
         ("SIGINT-double-during-push", signal.SIGINT, True),
+        # For most of a push this size Git still compresses and the server is idle, so the
+        # three cases above seldom meet a request at work. These two wait for one.
+        ("SIGTERM-single-while-server-works", signal.SIGTERM, False),
+        ("SIGINT-double-while-server-works", signal.SIGINT, True),
     ]:
+        server_works = sig_name.endswith("while-server-works")
+        if server_works:
+            (big_repo / "payload.bin").write_bytes(os.urandom(24 * 1024 * 1024))
+            assert (
+                run_cmd([str(git_bin), "commit", "-am", sig_name], cwd=big_repo, env=git_env()).returncode
+                == 0
+            )
         if proc2.poll() is not None:
             proc2 = subprocess.Popen(
                 [str(fg), "setup", "start", str(forge_dir), "--listen", "127.0.0.1:0"],
@@ -425,6 +445,7 @@ def run_format(
         # Push to a fresh branch name so we can verify atomic complete-or-absent semantics.
         branch_ref = f"refs/heads/sig-{sig_name.lower()}"
         push2_argv[-1] = f"HEAD:{branch_ref}"
+        objects_before = stored_object_files(forge_dir)
 
         push_proc = subprocess.Popen(
             push2_argv,
@@ -434,14 +455,28 @@ def run_format(
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.15)
+        if server_works:
+            give_up = time.monotonic() + 120
+            while stored_object_files(forge_dir) == objects_before:
+                if push_proc.poll() is not None or time.monotonic() > give_up:
+                    raise AssertionError(f"[{fmt}] {sig_name}: the server never stored an object")
+                time.sleep(0.005)
+        else:
+            time.sleep(0.15)
         t0 = time.monotonic()
         proc2.send_signal(sig_num)
         if double_sig:
             time.sleep(0.1)
             if proc2.poll() is None:
                 proc2.send_signal(sig_num)
-        rc_srv = proc2.wait(timeout=15)
+        try:
+            rc_srv = proc2.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            proc2.wait(timeout=10)
+            push_proc.kill()
+            push_proc.wait(timeout=10)
+            raise AssertionError(f"[{fmt}] {sig_name}: the server did not end within 15 s") from None
         elapsed_srv = int((time.monotonic() - t0) * 1000)
         srv_err = proc2.stderr.read() if proc2.stderr else ""
         try:
@@ -489,7 +524,16 @@ def run_format(
             raise AssertionError(f"[{fmt}] ls-remote after {sig_name} failed: {ls_out.stderr}")
         if f"{head_sha}\trefs/heads/main" not in ls_out.stdout:
             raise AssertionError(f"[{fmt}] refs/heads/main damaged after {sig_name}: {ls_out.stdout}")
-        if push_rc != 0 and branch_ref in ls_out.stdout:
+        if server_works:
+            # The stop can fall between the decision and its reply. Then Git reports a failure
+            # for a push that landed, so the ref may exist, but only at the complete commit.
+            big_sha = run_cmd([str(git_bin), "rev-parse", "HEAD"], cwd=big_repo, env=git_env()).stdout.strip()
+            landed = f"{big_sha}\t{branch_ref}" in ls_out.stdout.splitlines()
+            if branch_ref in ls_out.stdout and not landed:
+                raise AssertionError(f"[{fmt}] {branch_ref} names another commit after {sig_name}")
+            if push_rc == 0 and not landed:
+                raise AssertionError(f"[{fmt}] acknowledged push is missing after {sig_name}")
+        elif push_rc != 0 and branch_ref in ls_out.stdout:
             raise AssertionError(f"[{fmt}] failed push changed ref {branch_ref} during {sig_name}")
 
     # Stop the active restarted server cleanly.

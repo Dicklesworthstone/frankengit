@@ -8015,6 +8015,12 @@ impl<'stream> DeadlineTcpStream<'stream> {
         self
     }
 
+    /// Refuses further transfer once shutdown has cancelled this session.
+    ///
+    /// The kind must not be `Interrupted`. `write_all`, `read_exact` and every
+    /// read loop in this crate take that kind to mean "nothing happened, try
+    /// again", so a request cancelled before it answered would spin forever
+    /// and the server would never end (frankengit-one-command-start-m19d3).
     fn check_cancelled(&self) -> io::Result<()> {
         if self
             .cancel
@@ -8022,7 +8028,7 @@ impl<'stream> DeadlineTcpStream<'stream> {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::ConnectionAborted,
                 "HTTP session cancelled by shutdown",
             ));
         }
@@ -21942,6 +21948,57 @@ mod session_envelope_tests {
             client.read(&mut received).unwrap_err().kind(),
             io::ErrorKind::WouldBlock,
             "no response byte is sent after the hard deadline"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_session_ends_retrying_transfers_instead_of_spinning() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (report, outcome) = std::sync::mpsc::channel();
+        // Input stays buffered, so only the cancellation can refuse the reads.
+        client.write_all(b"in, then more input").unwrap();
+        std::thread::spawn(move || {
+            let deadline = GitDaemonSessionDeadline::new(
+                timeout_seconds(60),
+                GitDaemonSessionWorkScaling::FLAT,
+            );
+            let mut stream = DeadlineTcpStream::new(&mut server, deadline)
+                .with_cancel(Some(Arc::clone(&cancel)));
+            let mut bytes = [0; 2];
+            let live = (
+                stream.write_all(b"before").map_err(|error| error.kind()),
+                stream.read_exact(&mut bytes).map_err(|error| error.kind()),
+                stream.flush().map_err(|error| error.kind()),
+            );
+            cancel.store(true, Ordering::Release);
+            let cancelled = (
+                stream.write_all(b"after").map_err(|error| error.kind()),
+                stream.read_exact(&mut bytes).map_err(|error| error.kind()),
+                stream.flush().map_err(|error| error.kind()),
+            );
+            // The socket goes back open: closing it with unread input would
+            // reset the connection before the client has looked.
+            report.send((live, cancelled, server)).unwrap();
+        });
+        // `write_all` and `read_exact` retry `Interrupted` without a limit. A
+        // regression would hang here, so the wait is bounded.
+        let (live, cancelled, _server) = outcome
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a cancelled session must end its transfer, not retry it");
+        assert_eq!(live, (Ok(()), Ok(()), Ok(())), "the permitted twin");
+        let refused = Err(io::ErrorKind::ConnectionAborted);
+        assert_eq!(cancelled, (refused, refused, refused));
+        let mut received = [0; 6];
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"before");
+        client.set_nonblocking(true).unwrap();
+        assert_eq!(
+            client.read(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no byte is sent after the cancellation"
         );
     }
 
