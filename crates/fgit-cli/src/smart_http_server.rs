@@ -852,12 +852,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         let token_file = PathBuf::from(*flags.get("--token-file").ok_or(
             "supply --canonical-credentials, --credentials-file, or --token-file with --principal",
         )?);
-        let principal = PrincipalId::from_hex(
-            flags
-                .get("--principal")
-                .copied()
-                .ok_or("--principal is required with --token-file")?,
-        )
+        let principal = PrincipalId::from_hex(flags.get("--principal").copied().ok_or(
+            "--principal is required with --token-file; pass --principal <32-hex-principal-id>",
+        )?)
         .map_err(|_| "invalid principal ID")?;
         CredentialInput::Static {
             token_file,
@@ -1378,17 +1375,24 @@ fn token_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
 }
 
 fn read_token(path: &Path) -> Result<[u8; 32], String> {
-    let before =
-        fs::symlink_metadata(path).map_err(|e| format!("cannot inspect token file: {e}"))?;
+    let before = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "cannot inspect token file {}: {e}; create a private (mode 0600) file containing a 64-hex token or pass an existing --token-file path",
+            path.display()
+        )
+    })?;
     if !before.is_file() || before.len() > 66 {
-        return Err("token must be a bounded regular file, not a symlink or device".into());
+        return Err(format!(
+            "token file {} must be a bounded regular file (at most 66 bytes), not a symlink or device",
+            path.display()
+        ));
     }
     let mut file = open_token_file(path, &before)?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(67)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read token file: {e}"))?;
+        .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?;
     token_digest(&bytes)
 }
 
@@ -1463,7 +1467,27 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     #[cfg(not(target_os = "linux"))]
     let workflow_enabled = false;
     let workflow_non_green = Cell::new(false);
-    let mut node = OneNode::open_existing(options.config).map_err(|e| e.to_string())?;
+    let storage_root = options.config.storage_root().to_path_buf();
+    let mut node = OneNode::open_existing(options.config).map_err(|error| match error {
+        fgit_node::NodeRefusal::AuthorityHeadAbsent => {
+            if !storage_root.exists() {
+                format!(
+                    "storage directory {} does not exist; run 'fg init {} {} {}' first",
+                    storage_root.display(),
+                    storage_root.display(),
+                    options.tenant,
+                    options.repository
+                )
+            } else {
+                format!(
+                    "no initialized repository {} was found in store {}; check the tenant and repository IDs or run 'fg init' if this is a new store",
+                    options.repository,
+                    storage_root.display()
+                )
+            }
+        }
+        other => other.to_string(),
+    })?;
     if matches!(&options.credentials, CredentialInput::HeaderOnly) {
         let authentication = node
             .runtime()

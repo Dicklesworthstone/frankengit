@@ -277,7 +277,24 @@ fn with_node<T>(
     config: NodeConfig,
     action: impl FnOnce(&OneNode) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut node = OneNode::open_existing(config).map_err(|error| error.to_string())?;
+    let storage_root = config.storage_root().to_path_buf();
+    let repo_id = config.repository_id();
+    let mut node = OneNode::open_existing(config).map_err(|error| match error {
+        crate::NodeRefusal::AuthorityHeadAbsent => {
+            if !storage_root.exists() {
+                format!(
+                    "storage directory {} does not exist; check the storage path or run 'fg init' first",
+                    storage_root.display()
+                )
+            } else {
+                format!(
+                    "no initialized repository {repo_id} was found in store {}; check the tenant and repository IDs or run 'fg init' if this is a new store",
+                    storage_root.display()
+                )
+            }
+        }
+        other => other.to_string(),
+    })?;
     let result = node
         .bring_into_service_at_current_head()
         .map(|_| ())
@@ -301,9 +318,17 @@ fn export(
     lfs_file: Option<&mut File>,
 ) -> Result<String, String> {
     deadline.check()?;
-    let metadata = std::fs::symlink_metadata(&options.root).map_err(|e| e.to_string())?;
+    let metadata = std::fs::symlink_metadata(&options.root).map_err(|e| {
+        format!(
+            "cannot access storage directory {}: {e}; check the storage path or run 'fg init' first",
+            options.root.display()
+        )
+    })?;
     if !metadata.is_dir() {
-        return Err("source root must be an existing directory, not a symlink".into());
+        return Err(format!(
+            "source storage root {} must be an existing directory, not a file or symlink; pass an initialized store directory",
+            options.root.display()
+        ));
     }
     // Fail closed on unknown/corrupt storage features BEFORE opening
     // `authority.fsqlite` so nothing in the source store is mutated

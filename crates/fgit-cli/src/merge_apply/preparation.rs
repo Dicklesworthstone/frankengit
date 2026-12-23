@@ -77,7 +77,14 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
                     }
                 },
             ))
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                fgit_node::NodeWorkspaceRefusal::RefUnavailable => format!(
+                    "source branch {} or target branch {} does not exist or is not visible; verify both full branch ref names (for example refs/heads/main) and retry",
+                    String::from_utf8_lossy(options.incoming.as_bytes()),
+                    String::from_utf8_lossy(options.target.as_bytes()),
+                ),
+                other => other.to_string(),
+            })
     })();
     let cleanup = node.shutdown().err().map(|error| error.to_string());
     let artifact = match (result, cleanup) {

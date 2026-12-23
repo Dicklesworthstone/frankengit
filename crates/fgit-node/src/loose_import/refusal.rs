@@ -202,6 +202,8 @@ pub enum LooseGitImportRefusal {
     RefDepthExceeded { limit: usize },
     /// One directory listed more entries than the bounded profile permits.
     DirectoryEntryLimitExceeded { limit: usize },
+    /// Source Git repository contained no branches or direct refs to import.
+    NoSourceRefs(Box<PathBuf>),
     /// Verified object placement refused before the import could become a
     /// candidate publication.
     Node(Box<NodeRefusal>),
@@ -264,7 +266,7 @@ impl Display for LooseGitImportRefusal {
             }
             Self::GitDirectoryMissing(path) => write!(
                 formatter,
-                "source {} is neither a bare Git directory nor a worktree with .git",
+                "source {} is neither a bare Git directory nor a worktree with .git; pass the path to a Git repository directory or its .git directory",
                 path.display()
             ),
             Self::DirectoryControlInvalid { path, reason } => write!(
@@ -356,13 +358,31 @@ impl Display for LooseGitImportRefusal {
             Self::RefName { path, source } => {
                 write!(formatter, "invalid source ref {}: {source}", path.display())
             }
-            Self::ObjectIdentity { path, source } => {
-                write!(
+            Self::ObjectIdentity { path, source } => match source.as_ref() {
+                TypeRefusal::LengthOutOfRange {
+                    field: "GitOidSha256",
+                    observed: 40,
+                    ..
+                } => write!(
                     formatter,
-                    "invalid native object identity at {}: {source}",
+                    "object format mismatch at {}: source repository uses SHA-1 (40-character object IDs), but this FrankenGit store uses SHA-256 (64-character object IDs); initialize a sha1 store with 'fg init <storage> <tenant> <repo> sha1' or import from a SHA-256 Git repository",
                     path.display()
-                )
-            }
+                ),
+                TypeRefusal::LengthOutOfRange {
+                    field: "GitOidSha1",
+                    observed: 64,
+                    ..
+                } => write!(
+                    formatter,
+                    "object format mismatch at {}: source repository uses SHA-256 (64-character object IDs), but this FrankenGit store uses SHA-1 (40-character object IDs); initialize a sha256 store with 'fg init <storage> <tenant> <repo> sha256' or import from a SHA-1 Git repository",
+                    path.display()
+                ),
+                _ => write!(
+                    formatter,
+                    "invalid native object ID at {}: expected a 40-character (SHA-1) or 64-character (SHA-256) lowercase hexadecimal object ID; verify the source repository is not corrupted",
+                    path.display()
+                ),
+            },
             Self::SymbolicRefUnsupported(path) => {
                 write!(
                     formatter,
@@ -466,6 +486,11 @@ impl Display for LooseGitImportRefusal {
             Self::DirectoryEntryLimitExceeded { limit } => {
                 write!(formatter, "source directory entry count exceeds {limit}")
             }
+            Self::NoSourceRefs(path) => write!(
+                formatter,
+                "source Git repository at {} is empty (no branches or refs to import); create at least one commit and branch in the source repository before running 'fg import'",
+                path.display()
+            ),
             Self::Node(source) => Display::fmt(source, formatter),
         }
     }
@@ -521,7 +546,8 @@ impl Error for LooseGitImportRefusal {
             | Self::TotalObjectBytesExceeded { .. }
             | Self::CompressedObjectBytesExceeded { .. }
             | Self::RefDepthExceeded { .. }
-            | Self::DirectoryEntryLimitExceeded { .. } => None,
+            | Self::DirectoryEntryLimitExceeded { .. }
+            | Self::NoSourceRefs(_) => None,
         }
     }
 }

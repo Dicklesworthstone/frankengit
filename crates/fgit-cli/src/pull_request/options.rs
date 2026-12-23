@@ -322,7 +322,11 @@ pub(super) fn reference(
         (None, Some(value)) => unhex(value, 4096)?,
         _ => return Err(format!("supply exactly one of {plain} or {encoded}")),
     };
-    RefName::try_new(&bytes).map_err(|_| "invalid branch reference bytes".to_owned())
+    RefName::try_new(&bytes).map_err(|_| {
+        format!(
+            "invalid branch reference for {plain}: expected a full branch ref starting with refs/heads/ (for example refs/heads/topic)"
+        )
+    })
 }
 pub(super) fn decimal(text: &str) -> Result<u64, String> {
     if text.is_empty()

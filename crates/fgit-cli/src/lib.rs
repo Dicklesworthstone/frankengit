@@ -394,6 +394,17 @@ pub enum CliRefusal {
     InvalidDeltaBaseMode(String),
     /// Read-only causal latency diagnosis (`fg doctor --diagnose-latency`) failed closed.
     CausalDiagnosis(String),
+    /// `fg init` was pointed at an existing non-directory path (such as a file).
+    InitStorageNotDirectory(Box<PathBuf>),
+    /// `fg init` targeted a store already initialized with a different object format or genesis state.
+    InitConflict {
+        /// Existing store root path.
+        storage: Box<PathBuf>,
+        /// Existing repository object format if read-only inspection succeeded.
+        existing_format: Option<GitHashAlgorithm>,
+        /// Format requested by the conflicting `fg init` call.
+        requested_format: GitHashAlgorithm,
+    },
 }
 
 impl Display for CliRefusal {
@@ -565,6 +576,37 @@ impl Display for CliRefusal {
             Self::CausalDiagnosis(reason) => {
                 write!(formatter, "causal latency diagnosis refused: {reason}")
             }
+            Self::InitStorageNotDirectory(path) => write!(
+                formatter,
+                "storage path {} is not a directory; specify an unused directory path for 'fg init'",
+                path.display()
+            ),
+            Self::InitConflict {
+                storage,
+                existing_format,
+                requested_format,
+            } => match existing_format {
+                Some(existing) if existing != requested_format => write!(
+                    formatter,
+                    "store at {} is already initialized with object format '{}', which conflicts with requested format '{}'; use '{}' or choose a new storage directory",
+                    storage.display(),
+                    existing.as_str(),
+                    requested_format.as_str(),
+                    existing.as_str(),
+                ),
+                Some(existing) => write!(
+                    formatter,
+                    "store at {} is already initialized (object format '{}') with different repository state; use the existing store or choose a new storage directory",
+                    storage.display(),
+                    existing.as_str(),
+                ),
+                None => write!(
+                    formatter,
+                    "store at {} is already initialized with conflicting repository state (requested format '{}'); choose a new storage directory",
+                    storage.display(),
+                    requested_format.as_str(),
+                ),
+            },
         }
     }
 }
@@ -610,6 +652,8 @@ impl Error for CliRefusal {
             | Self::InvalidPackCompression(_)
             | Self::InvalidDeltaBaseMode(_)
             | Self::CausalDiagnosis(_)
+            | Self::InitStorageNotDirectory(_)
+            | Self::InitConflict { .. }
             | Self::InvalidPosition(_) => None,
         }
     }
@@ -1527,6 +1571,13 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
     } = options;
     let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
     let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
+    if let Ok(meta) = fs::symlink_metadata(storage_root)
+        && !meta.is_dir()
+    {
+        return Err(CliRefusal::InitStorageNotDirectory(Box::new(
+            storage_root.to_path_buf(),
+        )));
+    }
     let configuration =
         node_config(storage_root, tenant, repository, Some(format), None)?.with_root_layout(layout);
     let configuration = match initial_branch {
@@ -1537,10 +1588,32 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
         Some(key) => configuration.with_creation_idempotency_key(key.to_vec()),
         None => configuration,
     };
-    let (node, initialization) = if agent_revocations {
-        OneNode::init_with_agent_revocations(configuration).map_err(CliRefusal::Node)?
+    let init_result = if agent_revocations {
+        OneNode::init_with_agent_revocations(configuration)
     } else {
-        OneNode::init(configuration).map_err(CliRefusal::Node)?
+        OneNode::init(configuration)
+    };
+    let (node, initialization) = match init_result {
+        Ok(pair) => pair,
+        Err(fgit_node::NodeRefusal::HeadInitializationConflict) => {
+            let existing_format = OneNode::open_existing_read_only(NodeConfig::new(
+                storage_root.to_path_buf(),
+                tenant_id,
+                repository_id,
+            ))
+            .ok()
+            .map(|existing| {
+                let fmt = existing.object_format();
+                let _ = existing.shutdown();
+                fmt
+            });
+            return Err(CliRefusal::InitConflict {
+                storage: Box::new(storage_root.to_path_buf()),
+                existing_format,
+                requested_format: format,
+            });
+        }
+        Err(other) => return Err(CliRefusal::Node(other)),
     };
     node.shutdown().map_err(CliRefusal::Node)?;
     if let Some(owner) = owner_assignment {

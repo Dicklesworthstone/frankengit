@@ -380,7 +380,9 @@ pub fn parse_http_trusted_proxy_profile(
 ) -> Result<Option<fgit_node::HttpTrustedProxyProfile>, String> {
     let Some(raw_path) = flags.get("--trusted-proxy-profile") else {
         if !listen.ip().is_loopback() {
-            return Err("serve-http refuses non-loopback plaintext listeners".into());
+            return Err(format!(
+                "serve-http refuses non-loopback plaintext listeners (got {listen}); use a loopback address such as 127.0.0.1:0 or pass --trusted-proxy-profile <file>"
+            ));
         }
         return Ok(None);
     };

@@ -62,7 +62,20 @@ impl NodeHistoryRefusal {
 }
 impl std::fmt::Display for NodeHistoryRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "source history unavailable: {self:?}")
+        match self {
+            Self::Cell(error) => write!(f, "source history unavailable: {error}"),
+            Self::Authority(error) => write!(f, "source history unavailable: {error}"),
+            Self::History(error) => write!(f, "source history unavailable: {error}"),
+            Self::SnapshotMoved => f.write_str(
+                "source history snapshot moved while reading; re-read the current authority head and retry",
+            ),
+            Self::UnpinnedContinuation => f.write_str(
+                "paginated history continuation requires an explicit authority head pin; pass the head returned by the first page",
+            ),
+            Self::Unavailable => f.write_str(
+                "requested branch or reference does not exist or is not visible; check the full ref name (for example refs/heads/main) and retry",
+            ),
+        }
     }
 }
 impl std::error::Error for NodeHistoryRefusal {}

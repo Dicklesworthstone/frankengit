@@ -93,8 +93,14 @@ fn regular(path: &Path) -> Result<u64, String> {
 fn require_absent(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => Err("destination already exists".into()),
+        Err(error) => Err(format!(
+            "cannot inspect destination {}: {error}",
+            path.display()
+        )),
+        Ok(_) => Err(format!(
+            "destination already exists at {}; choose a new output path",
+            path.display()
+        )),
     }
 }
 fn parent(path: &Path) -> &Path {

@@ -227,7 +227,26 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     // No object-format default here: an existing repository's authenticated
     // incarnation selects SHA-1 or SHA-256 exactly as the legacy import did.
-    let mut node = OneNode::open_existing(config).map_err(|e| e.to_string())?;
+    let mut node = OneNode::open_existing(config).map_err(|error| match error {
+        fgit_node::NodeRefusal::AuthorityHeadAbsent => {
+            if !options.storage.exists() {
+                format!(
+                    "storage directory {} does not exist; run 'fg init {} {} {}' first",
+                    options.storage.display(),
+                    options.storage.display(),
+                    options.tenant,
+                    options.repository
+                )
+            } else {
+                format!(
+                    "no initialized repository {} was found in store {}; check the tenant and repository IDs or run 'fg init' if this is a new store",
+                    options.repository,
+                    options.storage.display()
+                )
+            }
+        }
+        other => other.to_string(),
+    })?;
     if let Err(error) = node.bring_into_service_at_current_head().map(|_| ()) {
         let cleanup = node.shutdown().err().map(|e| e.to_string());
         return Err(match cleanup {

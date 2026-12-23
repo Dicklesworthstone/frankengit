@@ -82,34 +82,57 @@ fn extract_human_error(stderr: &str) -> String {
     stderr.trim().to_owned()
 }
 
+fn contains_camel_case_identifier(message: &str) -> Option<String> {
+    // Strip documented brand name ("FrankenGit") and JSON `"refusal_code":"..."`
+    // machine tokens before scanning for leaked Rust type/variant names.
+    let mut sanitized = message.replace("FrankenGit", "");
+    while let Some(pos) = sanitized.find("\"refusal_code\":\"") {
+        let start = pos + "\"refusal_code\":\"".len();
+        if let Some(end_rel) = sanitized[start..].find('"') {
+            sanitized.replace_range(pos..start + end_rel + 1, "");
+        } else {
+            break;
+        }
+    }
+    for token in sanitized.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let bytes = token.as_bytes();
+        if bytes.len() < 3 || !bytes[0].is_ascii_uppercase() {
+            continue;
+        }
+        let mut saw_lower = false;
+        let mut saw_second_upper = false;
+        for &b in &bytes[1..] {
+            if b.is_ascii_lowercase() {
+                saw_lower = true;
+            } else if b.is_ascii_uppercase() && saw_lower {
+                saw_second_upper = true;
+            }
+        }
+        if saw_lower && saw_second_upper {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
 fn assert_no_rust_debug_or_internal_types(label: &str, message: &str) {
     assert!(
         !message.trim().is_empty(),
         "{label}: error message was empty"
     );
-    for forbidden in [
-        "CanonicalFramingInvalid",
-        "CanonicalBoundExceeded",
-        "NodeRefusal",
-        "CliRefusal",
-        "StoreRefusal",
-        "CodecRefusal",
-        "CredentialFailure",
-        "TypeRefusal",
-        "AdmissionError",
-        "ExpectedOldRefMismatch",
-        "Err(",
-        "Some(",
-        "None",
-        "::",
-        "{",
-        "}",
-    ] {
+    if let Some(camel) = contains_camel_case_identifier(message) {
+        panic!("{label}: error message leaked CamelCase internal identifier '{camel}': {message}");
+    }
+    for forbidden in ["Err(", "Some(", "None", "::", "{", "}"] {
         assert!(
             !message.contains(forbidden),
-            "{label}: error message leaked Rust debug / internal type '{forbidden}': {message}"
+            "{label}: error message leaked Rust debug syntax '{forbidden}': {message}"
         );
     }
+    assert!(
+        !message.ends_with(": Unavailable") && !message.ends_with(": RefUnavailable"),
+        "{label}: error message leaked bare Rust variant: {message}"
+    );
 }
 
 struct ChildGuard {
@@ -1119,6 +1142,235 @@ fn ac3_table_driven_deliver5_bad_inputs_never_emit_debug_or_internal_types() {
         let msg = extract_human_error(&String::from_utf8_lossy(&out.stderr));
         assert_no_rust_debug_or_internal_types(label, &msg);
     }
+
+    // Additional newcomer mistakes from 1cdtn rework (WildLeopard Item 2 & Item 3):
+    // 1. `fg init` on a regular file names the path + next step.
+    let regular_file = scratch.0.join("afile");
+    fs::write(&regular_file, b"not a dir").unwrap();
+    let init_file = run_fg(&["init", regular_file.to_str().unwrap(), TENANT, REPO]);
+    assert_eq!(init_file.status.code(), Some(2));
+    let init_file_msg = extract_human_error(&String::from_utf8_lossy(&init_file.stderr));
+    assert!(init_file_msg.contains("afile"), "{init_file_msg}");
+    assert_no_rust_debug_or_internal_types("init/file-path", &init_file_msg);
+
+    // 2. `fg init` again with another object format names BOTH existing and requested formats.
+    let init_fmt_conflict = run_fg(&["init", storage_str, TENANT, REPO, "sha256"]);
+    assert_eq!(init_fmt_conflict.status.code(), Some(2));
+    let init_fmt_msg = extract_human_error(&String::from_utf8_lossy(&init_fmt_conflict.stderr));
+    assert!(
+        init_fmt_msg.contains("sha1") && init_fmt_msg.contains("sha256"),
+        "must name existing sha1 and requested sha256 formats: {init_fmt_msg}"
+    );
+    assert_no_rust_debug_or_internal_types("init/format-conflict", &init_fmt_msg);
+
+    // 3. `fg import` of an empty bare Git directory says empty/no branches (never "admission limit 0").
+    let empty_git = scratch.0.join("empty-git");
+    fs::create_dir_all(empty_git.join("refs/heads")).unwrap();
+    fs::create_dir_all(empty_git.join("objects")).unwrap();
+    fs::write(empty_git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        empty_git.join("config"),
+        b"[core]\nrepositoryformatversion = 0\nbare = true\n",
+    )
+    .unwrap();
+    let imp_empty = run_fg(&[
+        "import",
+        storage_str,
+        TENANT,
+        REPO,
+        ADMIN,
+        "empty-k1",
+        empty_git.to_str().unwrap(),
+    ]);
+    assert_eq!(imp_empty.status.code(), Some(2));
+    let imp_empty_msg = extract_human_error(&String::from_utf8_lossy(&imp_empty.stderr));
+    assert!(
+        imp_empty_msg.contains("empty") && !imp_empty_msg.contains("admission limit 0"),
+        "{imp_empty_msg}"
+    );
+    assert!(
+        !imp_empty_msg.contains("interrupted publication"),
+        "empty repo import must refuse before sealing: {imp_empty_msg}"
+    );
+    assert_no_rust_debug_or_internal_types("import/empty-repo", &imp_empty_msg);
+
+    // 4. `fg import` of SHA-1 bare repo into SHA-256 store explains format mismatch without GitOidSha256.
+    let sha1_src = scratch.0.join("sha1-src");
+    fs::create_dir_all(sha1_src.join("refs/heads")).unwrap();
+    fs::create_dir_all(sha1_src.join("objects")).unwrap();
+    fs::write(sha1_src.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        sha1_src.join("config"),
+        b"[core]\nrepositoryformatversion = 0\nbare = true\n",
+    )
+    .unwrap();
+    fs::write(
+        sha1_src.join("refs/heads/main"),
+        format!("{}\n", "1".repeat(40)),
+    )
+    .unwrap();
+    let store_sha256 = scratch.0.join("repo-sha256");
+    assert_eq!(
+        run_fg(&[
+            "init",
+            store_sha256.to_str().unwrap(),
+            TENANT,
+            REPO,
+            "sha256"
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let imp_mismatch = run_fg(&[
+        "import",
+        store_sha256.to_str().unwrap(),
+        TENANT,
+        REPO,
+        ADMIN,
+        "fmt-k1",
+        sha1_src.to_str().unwrap(),
+    ]);
+    assert_eq!(imp_mismatch.status.code(), Some(2));
+    let imp_mismatch_msg = extract_human_error(&String::from_utf8_lossy(&imp_mismatch.stderr));
+    assert!(
+        imp_mismatch_msg.contains("SHA-1") && imp_mismatch_msg.contains("SHA-256"),
+        "{imp_mismatch_msg}"
+    );
+    assert_no_rust_debug_or_internal_types("import/sha1-into-sha256", &imp_mismatch_msg);
+
+    // 5. Wrong repository ID on import, serve-http, and backup export never says "run fg init before doctor".
+    let wrong_repo = "44".repeat(16);
+    let tok_file = scratch.0.join("valid-tok");
+    write_private(&tok_file, format!("{}\n", "ab".repeat(32)).as_bytes());
+    for (label, argv) in [
+        (
+            "import/wrong-repo-id",
+            vec![
+                "import",
+                storage_str,
+                TENANT,
+                wrong_repo.as_str(),
+                ADMIN,
+                "wr-1",
+                sha1_src.to_str().unwrap(),
+            ],
+        ),
+        (
+            "serve-http/wrong-repo-id",
+            vec![
+                "serve-http",
+                storage_str,
+                TENANT,
+                wrong_repo.as_str(),
+                "127.0.0.1:0",
+                "--trusted-local",
+                "--token-file",
+                tok_file.to_str().unwrap(),
+                "--principal",
+                ADMIN,
+            ],
+        ),
+        (
+            "backup/wrong-repo-id",
+            vec![
+                "backup",
+                "export",
+                storage_str,
+                backup_out.to_str().unwrap(),
+                TENANT,
+                wrong_repo.as_str(),
+                "--trusted-local",
+            ],
+        ),
+    ] {
+        let out = run_fg(&argv);
+        assert_eq!(out.status.code(), Some(2), "{label}");
+        let msg = extract_human_error(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            !msg.contains("before doctor"),
+            "{label}: misleading doctor advice: {msg}"
+        );
+        assert!(
+            msg.contains(&wrong_repo) || msg.contains("repository"),
+            "{label}: must name repository ID: {msg}"
+        );
+        assert_no_rust_debug_or_internal_types(label, &msg);
+    }
+
+    // 6. Missing token file on serve-http & missing store on backup export include the path.
+    let missing_tok = scratch.0.join("no-such-token-file");
+    let srv_missing_tok = run_fg(&[
+        "serve-http",
+        storage_str,
+        TENANT,
+        REPO,
+        "127.0.0.1:0",
+        "--trusted-local",
+        "--token-file",
+        missing_tok.to_str().unwrap(),
+        "--principal",
+        ADMIN,
+    ]);
+    assert_eq!(srv_missing_tok.status.code(), Some(2));
+    let srv_tok_msg = extract_human_error(&String::from_utf8_lossy(&srv_missing_tok.stderr));
+    assert!(srv_tok_msg.contains("no-such-token-file"), "{srv_tok_msg}");
+    assert_no_rust_debug_or_internal_types("serve-http/missing-token-file", &srv_tok_msg);
+
+    let missing_store = scratch.0.join("no-such-store");
+    let bak_missing = run_fg(&[
+        "backup",
+        "export",
+        missing_store.to_str().unwrap(),
+        backup_out.to_str().unwrap(),
+        TENANT,
+        REPO,
+        "--trusted-local",
+    ]);
+    assert_eq!(bak_missing.status.code(), Some(2));
+    let bak_missing_msg = extract_human_error(&String::from_utf8_lossy(&bak_missing.stderr));
+    assert!(
+        bak_missing_msg.contains("no-such-store"),
+        "{bak_missing_msg}"
+    );
+    assert_no_rust_debug_or_internal_types("backup/missing-store", &bak_missing_msg);
+
+    // 7. `fg merge prepare` and `fg log` with missing branch never leak `RefUnavailable`/`Unavailable`.
+    let merge_out = scratch.0.join("merge-bundle");
+    let merge_missing = run_fg(&[
+        "merge",
+        "prepare",
+        storage_str,
+        TENANT,
+        REPO,
+        "refs/heads/main",
+        merge_out.to_str().unwrap(),
+        "--trusted-local",
+        "--source-ref",
+        "refs/heads/nope",
+        "--author",
+        "a <a@example.invalid>",
+        "--timestamp",
+        "1",
+        "--message",
+        "m",
+    ]);
+    assert_eq!(merge_missing.status.code(), Some(2));
+    let merge_msg = extract_human_error(&String::from_utf8_lossy(&merge_missing.stderr));
+    assert!(merge_msg.contains("refs/heads/nope"), "{merge_msg}");
+    assert_no_rust_debug_or_internal_types("merge/missing-source-branch", &merge_msg);
+
+    let log_missing = run_fg(&[
+        "log",
+        storage_str,
+        TENANT,
+        REPO,
+        "refs/heads/nope",
+        "--trusted-local",
+    ]);
+    assert_eq!(log_missing.status.code(), Some(2));
+    let log_msg = extract_human_error(&String::from_utf8_lossy(&log_missing.stderr));
+    assert_no_rust_debug_or_internal_types("log/missing-branch", &log_msg);
 }
 
 #[test]

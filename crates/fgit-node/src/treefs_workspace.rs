@@ -199,7 +199,93 @@ pub enum NodeWorkspaceRefusal {
 }
 impl std::fmt::Display for NodeWorkspaceRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node workspace refused: {self:?}")
+        match self {
+            Self::InitialCommit(error) => write!(f, "initial commit refused: {error}"),
+            Self::Tag(error) => write!(f, "tag operation refused: {error}"),
+            Self::SourceBrowse(error) => write!(f, "source browse refused: {error}"),
+            Self::FullBundle(error) => write!(f, "bundle refused: {error}"),
+            Self::BundleGraph(error) => write!(f, "bundle graph read refused: {error}"),
+            Self::BranchOperation(detail) => write!(f, "branch operation refused: {detail}"),
+            Self::WorkspaceBusy => f.write_str(
+                "workspace is busy with another operation; retry once the active operation finishes",
+            ),
+            Self::WorkspaceCapacity => f.write_str(
+                "workspace session or export capacity limit reached; close unused workspaces and retry",
+            ),
+            Self::WorkspaceHandleUnavailable => f.write_str(
+                "workspace handle is absent, closed, or belongs to another node; open a new workspace and retry",
+            ),
+            Self::WorkspaceOwnerMismatch => {
+                f.write_str("authenticated principal does not own this local workspace")
+            }
+            Self::WorkspaceSession(error) => write!(f, "workspace session refused: {error}"),
+            Self::Cell(error) => write!(f, "cell state refused workspace operation: {error}"),
+            Self::Authority(error) => write!(f, "authority read refused: {error}"),
+            Self::RefUnavailable => f.write_str(
+                "requested branch or reference does not exist or is not visible; check the full ref name (for example refs/heads/main) and retry",
+            ),
+            Self::RepositoryMismatch => f.write_str(
+                "storage directory belongs to a different repository; verify the tenant and repository IDs",
+            ),
+            Self::ObjectFormatMismatch => f.write_str(
+                "requested object format does not match the repository's configured format; specify the matching --object-format",
+            ),
+            Self::CommitRequired => f.write_str(
+                "requested reference does not point to a commit; supply a branch or commit reference",
+            ),
+            Self::Object(error) => write!(f, "object read refused: {error}"),
+            Self::Manifest(error) => write!(f, "sparse workspace manifest refused: {error}"),
+            Self::SourceSearch(error) => write!(f, "source search refused: {error}"),
+            Self::SourceIndex(error) => write!(f, "source index refused: {error}"),
+            Self::SourceIndexStale => f.write_str(
+                "derived source index is stale for the current authority head; rebuild the index before querying",
+            ),
+            Self::SourceIndexPublication { candidate, error } => write!(
+                f,
+                "derived source index publication for candidate generation {candidate} could not be confirmed: {error}; recover that candidate before retrying"
+            ),
+            Self::Cancelled { .. } => {
+                f.write_str("workspace operation was cancelled or exceeded its deadline before completion")
+            }
+            Self::StaleWorkspaceBase => f.write_str(
+                "target branch moved since this workspace was opened; re-read the current branch tip and retry",
+            ),
+            Self::UnsupportedWorkspaceEdit => {
+                f.write_str("requested file edit is not supported by this workspace export profile")
+            }
+            Self::WorkspaceEditLimit => {
+                f.write_str("workspace edit log exceeds the declared size limit")
+            }
+            Self::WorkspacePatch(error) => write!(f, "workspace patch refused: {error}"),
+            Self::IncompleteWorkspaceExportScope => f.write_str(
+                "filtered workspace listing omits sibling entries required to rebuild the directory",
+            ),
+            Self::WorkspaceExport(error) => write!(f, "workspace export refused: {error}"),
+            Self::MergePreparation(error) => write!(f, "merge preparation refused: {error}"),
+            Self::RebasePreparation(error) => write!(f, "rebase preparation refused: {error}"),
+            Self::MergeValidation(failure) => match failure {
+                fgit_admission::ProjectionFailure::Refuse(code) => write!(
+                    f,
+                    "generated merge candidate failed native validation ({})",
+                    code.as_str()
+                ),
+                fgit_admission::ProjectionFailure::Unavailable(code) => write!(
+                    f,
+                    "native merge validation could not read required repository state ({})",
+                    code.as_str()
+                ),
+            },
+            Self::MergePack(error) => write!(f, "merge bundle pack construction failed: {error}"),
+            Self::InvalidWorkspaceCandidate(detail) => {
+                write!(f, "invalid workspace candidate: {detail}")
+            }
+            Self::WorkspaceCandidateRead(error) => {
+                write!(f, "could not read candidate object: {error}")
+            }
+            Self::WorkspacePublication(error) => {
+                write!(f, "workspace publication refused: {error}")
+            }
+        }
     }
 }
 impl std::error::Error for NodeWorkspaceRefusal {}

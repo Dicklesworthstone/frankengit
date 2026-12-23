@@ -299,6 +299,11 @@ impl OneNode {
         };
         // Equivalent reordered mappings keep the same canonical request.
         updates.sort_by(|left, right| left.ref_name.cmp(&right.ref_name));
+        if updates.is_empty() {
+            return Err(NodeSourceImportRefusal::Staging(Box::new(
+                LooseGitImportRefusal::NoSourceRefs(Box::new(source.to_path_buf())),
+            )));
+        }
         let receipt = SourceImportReceipt {
             object_format: self.object_format,
             object_count,

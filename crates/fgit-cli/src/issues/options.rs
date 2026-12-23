@@ -106,11 +106,15 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
     let number = if action == "list" {
         None
     } else {
+        let raw_number = arguments.get(4).ok_or("an issue number is required")?;
+        let parsed = decimal(raw_number).map_err(|_| {
+            format!(
+                "invalid issue number '{raw_number}': expected a positive decimal integer (for example 1)"
+            )
+        })?;
         Some(
-            IssueNumber::try_new(decimal(
-                arguments.get(4).ok_or("an issue number is required")?,
-            )?)
-            .ok_or("issue number must be positive")?,
+            IssueNumber::try_new(parsed)
+                .ok_or("invalid issue number: must be a positive integer (for example 1)")?,
         )
     };
     let mut cursor = if action == "list" { 4 } else { 5 };
@@ -404,7 +408,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                     "file-body-probe".clone_into(body_slot(&mut probe)?);
                 }
                 probe.proposed_event(principal).map_err(|_| {
-                    "invalid issue title, body, labels, cross-reference, or action/version combination"
+                    "invalid issue title, body, labels, cross-reference, or action/version combination; specify a non-empty --title and valid --expected-version"
                 })?;
                 Operation::Mutate(Mutation {
                     principal,
