@@ -381,7 +381,8 @@ fn mixed_quarantine_discovery_preserves_the_native_consumer_order() {
                 true,
                 &mut || true,
                 &map_pack_error,
-                |id, kind, body, parsed, _, _| {
+                |screened, kind, body, parsed, _, _| {
+                    let id = screened.as_oid();
                     assert_eq!(kind, ObjectType::Blob);
                     assert!(parsed.is_none());
                     assert_eq!(node.read_git_object(id).unwrap().payload(), body);

@@ -277,8 +277,8 @@ fn with_node<T>(
     config: NodeConfig,
     action: impl FnOnce(&OneNode) -> Result<T, String>,
 ) -> Result<T, String> {
-    let storage_root = config.storage_root().to_path_buf();
-    let repo_id = config.repository_id();
+    let storage_root = config.storage_root.clone();
+    let repo_id = config.repository_id;
     let mut node = OneNode::open_existing(config).map_err(|error| match error {
         crate::NodeRefusal::AuthorityHeadAbsent => {
             if !storage_root.exists() {

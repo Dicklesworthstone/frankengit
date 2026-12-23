@@ -3,9 +3,11 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::thread;
 
-use fgit_forge::ForgeEventBatch;
 use fgit_forge::webhook::{
     WebhookEventFilter, WebhookId, WebhookRetrySchedule, WebhookSecret, WebhookSecretRotation,
+};
+use fgit_forge::{
+    AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload, IssueNumber,
 };
 use fgit_types::{Digest, DigestAlgorithmId, DigestBytes};
 
@@ -881,12 +883,18 @@ fn dual_secret_rotation_window_emits_previous_signature_only_inside_window() {
     let new_secret = WebhookSecret::new(vec![0xCD; 32]).unwrap();
     let events = ForgeEventBatch {
         events: vec![ForgeEvent {
-            aggregate: AggregateId::Issue(fgit_types::IssueNumber::try_new(7).unwrap()),
+            aggregate: AggregateId::Issue(IssueNumber::try_new(7).unwrap()),
             version: AggregateVersion::FIRST,
             payload: ForgeEventPayload::IssueClosed,
         }],
     };
     let payload_root = fgit_admission::evidence::evidence_root(&events).unwrap();
+    // Deliveries read the wall clock, so the windows are placed around it. The
+    // exact last second is covered by fgit-forge's webhook_ssrf_corpus.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
 
     // 1. Before rotation (unrotated twin): only primary header under old_secret, NO previous header.
     let reg_before = test_registration(&url, SsrfPolicy::PERMISSIVE_FOR_TESTS);
@@ -903,22 +911,13 @@ fn dual_secret_rotation_window_emits_previous_signature_only_inside_window() {
         events: &events,
     };
     assert_eq!(
-        dest_before
-            .deliver_with_lookup(
-                &req1,
-                1,
-                1_000,
-                &mut |_| Ok(vec![addr]),
-                Duration::from_secs(5),
-            )
-            .unwrap()
-            .0,
+        dest_before.dispatch_http(&req1, 1).unwrap().0,
         DeliveryVerdict::Accepted
     );
 
-    // 2. Inside rotation window (t=1050, window [1000..=1100]): primary=new_secret AND previous=old_secret.
+    // 2. Inside rotation window (one hour from now): primary=new_secret AND previous=old_secret.
     let mut reg_rotated = test_registration(&url, SsrfPolicy::PERMISSIVE_FOR_TESTS);
-    reg_rotated.secrets.rotate(new_secret.clone(), 100, 1_000);
+    reg_rotated.secrets.rotate(new_secret.clone(), 3_600, now);
     let dest_rotated = WebhookDeliveryDestination::new(
         AsciiSlug::from_static("rot-webhook"),
         reg_rotated,
@@ -932,37 +931,29 @@ fn dual_secret_rotation_window_emits_previous_signature_only_inside_window() {
         events: &events,
     };
     assert_eq!(
-        dest_rotated
-            .deliver_with_lookup(
-                &req2,
-                1,
-                1_050,
-                &mut |_| Ok(vec![addr]),
-                Duration::from_secs(5),
-            )
-            .unwrap()
-            .0,
+        dest_rotated.dispatch_http(&req2, 1).unwrap().0,
         DeliveryVerdict::Accepted
     );
 
-    // 3. After rotation window expiry (t=1101 > 1100): primary=new_secret, NO previous header.
+    // 3. After rotation window expiry (closed 100 s ago): primary=new_secret, NO previous header.
+    let mut reg_expired = test_registration(&url, SsrfPolicy::PERMISSIVE_FOR_TESTS);
+    reg_expired
+        .secrets
+        .rotate(new_secret.clone(), 100, now - 200);
+    let dest_expired = WebhookDeliveryDestination::new(
+        AsciiSlug::from_static("rot-webhook"),
+        reg_expired,
+        SsrfPolicy::PERMISSIVE_FOR_TESTS,
+        DeadLetterQueue::new(),
+    );
     let req3 = DeliveryRequest {
         key: AsciiSlug::from_static("rot-after"),
-        destination: dest_rotated.destination_slug,
+        destination: dest_expired.destination_slug,
         payload_root,
         events: &events,
     };
     assert_eq!(
-        dest_rotated
-            .deliver_with_lookup(
-                &req3,
-                1,
-                1_101,
-                &mut |_| Ok(vec![addr]),
-                Duration::from_secs(5),
-            )
-            .unwrap()
-            .0,
+        dest_expired.dispatch_http(&req3, 1).unwrap().0,
         DeliveryVerdict::Accepted
     );
 

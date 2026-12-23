@@ -165,7 +165,8 @@ impl ProductionQuarantineValidator<'_> {
             matches!(restoration, Restoration::Received(_)),
             deadline,
             &restore_pack_refusal,
-            |id, kind, bytes, _, budget, deadline| {
+            |screened, kind, bytes, _, budget, deadline| {
+                let id = screened.as_oid();
                 let position = hints
                     .binary_search_by_key(&id, |hint| hint.id)
                     .map_err(|_| RefusalCode::EvidenceInvalid)?;
