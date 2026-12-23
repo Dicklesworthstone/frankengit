@@ -357,6 +357,7 @@ def start_traced_server(
     *,
     capture_payloads: bool,
     inject_wal_sync_eio: bool = False,
+    inject_wal_sync_eio_when: int | None = None,
 ) -> tuple[subprocess.Popen[str], Any, str]:
     strace_cmd = [
         "strace",
@@ -370,6 +371,7 @@ def start_traced_server(
     else:
         strace_cmd.extend(["-s", "0"])
     if inject_wal_sync_eio:
+        when_n = 1 if inject_wal_sync_eio_when is None else inject_wal_sync_eio_when
         strace_cmd.extend(
             [
                 "-P",
@@ -379,7 +381,7 @@ def start_traced_server(
                 "-e",
                 "trace=pwrite64,write,fsync,fdatasync",
                 "-e",
-                "inject=fsync,fdatasync:error=EIO:when=1",
+                f"inject=fsync,fdatasync:error=EIO:when={when_n}",
             ]
         )
     else:
@@ -1037,16 +1039,46 @@ def run_background_checkpoint_order_check(
     }
 
 
+def judge_wal_sync_before_db_writes(
+    events: list[dict[str, Any]],
+) -> tuple[int, int, list[str]]:
+    """Verify universal checkpoint safety invariant on a kernel syscall trace:
+    no page of `authority.fsqlite` is written while `authority.fsqlite-wal` has
+    bytes not covered by a successful (ret == 0) fsync/fdatasync."""
+    wal_dirty = False
+    db_writes = 0
+    bad_db_writes = 0
+    injected_files: list[str] = []
+    for e in events:
+        if e["kind"] == "pwrite" and e["file"] == "authority.fsqlite-wal":
+            wal_dirty = True
+        elif e["kind"] == "sync" and e["file"] == "authority.fsqlite-wal":
+            if e["ret"] == 0:
+                wal_dirty = False
+            else:
+                wal_dirty = True
+        elif e["kind"] == "pwrite" and e["file"] == "authority.fsqlite":
+            db_writes += 1
+            if wal_dirty:
+                bad_db_writes += 1
+        if e["kind"] == "sync" and e.get("injected"):
+            injected_files.append(str(e["file"]))
+    return db_writes, bad_db_writes, injected_files
+
+
 def run_sync_failure_and_retry_check(
     fg_bin: Path, git_bin: Path, work_dir: Path, fmt: str, log_step: Any
 ) -> dict[str, Any]:
-    """AC 3: Stage uncheckpointed pushes in the WAL, inject EIO on the shutdown
-    checkpoint's WAL sync, assert zero DB page writes and byte-identical DB,
-    then retry cleanly and verify all pushed refs survive."""
+    """AC 3: Stage uncheckpointed pushes in the WAL, sweep injected EIO across
+    sequential sync positions (`when=1..=16`) so builds that also fsync the WAL
+    on each push still deterministically hit the shutdown checkpoint's WAL sync,
+    verify zero DB writes on an unsynced WAL in EVERY run, require a run where
+    the failed WAL sync stops the checkpoint before writing any DB page (leaving
+    the DB byte-identical), and verify clean retry recovery after every run."""
     t0 = time.monotonic()
     label = f"eio_{fmt}"
-    storage, home, worktree, creds, seed_oid = init_and_seed_repo(
-        fg_bin, git_bin, work_dir, fmt, label
+    base_storage, base_home, base_worktree, base_creds, seed_oid = init_and_seed_repo(
+        fg_bin, git_bin, work_dir, fmt, f"{label}_base"
     )
 
     # Stage 3 pushes into the WAL and hard-kill so they remain uncheckpointed.
@@ -1054,125 +1086,185 @@ def run_sync_failure_and_retry_check(
     stderr1 = work_dir / f"{label}_stderr1.log"
     trace1 = work_dir / f"{label}_trace1.log"
     proc1, fh1, url1 = start_traced_server(
-        fg_bin, storage, creds, stop1, stderr1, trace1, capture_payloads=False
+        fg_bin, base_storage, base_creds, stop1, stderr1, trace1, capture_payloads=False
     )
     try:
         pushed = push_commits(
-            git_bin, worktree, home, url1, 3, prefix=f"eio_{fmt}", payload_bytes=2048
+            git_bin, base_worktree, base_home, url1, 3, prefix=f"eio_{fmt}", payload_bytes=2048
         )
     finally:
         stop_server(proc1, fh1, stop1, hard_kill=True)
-    latest_oid = pushed[-1]
-    valid_oids = {seed_oid, *pushed}
+    base_latest_oid = pushed[-1]
+    base_db_before = (base_storage / "authority.fsqlite").read_bytes()
+    base_db_sha_before = hashlib.sha256(base_db_before).hexdigest()
 
-    db_path = storage / "authority.fsqlite"
-    db_before = db_path.read_bytes()
-    db_sha_before = hashlib.sha256(db_before).hexdigest()
+    max_when = 16
+    runs_checked = 0
+    total_unsynced_db_writes = 0
+    checkpoint_hit: dict[str, Any] | None = None
 
-    # Start server, push 1 commit so the writable authority connection opens
-    # (under NORMAL sync, pushes emit zero fsyncs on authority.fsqlite-wal),
-    # then stop cleanly WITH injected EIO on the shutdown checkpoint's WAL sync.
-    stop2 = work_dir / f"{label}_stop2"
-    stderr2 = work_dir / f"{label}_stderr2.log"
-    trace2 = work_dir / f"{label}_trace2.log"
-    proc2, fh2, url2 = start_traced_server(
-        fg_bin,
-        storage,
-        creds,
-        stop2,
-        stderr2,
-        trace2,
-        capture_payloads=False,
-        inject_wal_sync_eio=True,
-    )
-    try:
-        pushed2 = push_commits(
-            git_bin, worktree, home, url2, 1, prefix=f"eio2_{fmt}", payload_bytes=2048
-        )
-        latest_oid = pushed2[-1]
-        valid_oids.add(latest_oid)
+    for fail_when in range(1, max_when + 1):
+        runs_checked += 1
+        trial_dir = work_dir / f"{label}_w{fail_when:02d}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        storage = trial_dir / "storage"
+        worktree = trial_dir / "worktree"
+        shutil.copytree(base_storage, storage)
+        shutil.copytree(base_worktree, worktree)
+
+        db_path = storage / "authority.fsqlite"
         db_before = db_path.read_bytes()
-        db_sha_before = hashlib.sha256(db_before).hexdigest()
-    finally:
-        eio_exit = stop_server(proc2, fh2, stop2, hard_kill=False)
-
-    eio_events = parse_trace_order_only(trace2, storage)
-    injected_wal_sync = any(
-        e["kind"] == "sync"
-        and e["file"] == "authority.fsqlite-wal"
-        and e["ret"] == -1
-        and e["injected"]
-        for e in eio_events
-    )
-    db_writes_during_eio = sum(
-        1 for e in eio_events if e["kind"] == "pwrite" and e["file"] == "authority.fsqlite"
-    )
-    db_after_eio = db_path.read_bytes()
-    db_unchanged = db_after_eio == db_before
-
-    # Retry cleanly without fault injection (1 push + clean stop triggers checkpoint retry).
-    stop3 = work_dir / f"{label}_stop3"
-    stderr3 = work_dir / f"{label}_stderr3.log"
-    trace3 = work_dir / f"{label}_trace3.log"
-    proc3, fh3, url3 = start_traced_server(
-        fg_bin, storage, creds, stop3, stderr3, trace3, capture_payloads=False
-    )
-    try:
-        pushed3 = push_commits(
-            git_bin, worktree, home, url3, 1, prefix=f"eio3_{fmt}", payload_bytes=2048
+        stop2 = trial_dir / "stop2"
+        stderr2 = trial_dir / "stderr2.log"
+        trace2 = trial_dir / "trace2.log"
+        proc2, fh2, url2 = start_traced_server(
+            fg_bin,
+            storage,
+            base_creds,
+            stop2,
+            stderr2,
+            trace2,
+            capture_payloads=False,
+            inject_wal_sync_eio=True,
+            inject_wal_sync_eio_when=fail_when,
         )
-        latest_oid = pushed3[-1]
-        valid_oids.add(latest_oid)
-    finally:
-        retry_exit = stop_server(proc3, fh3, stop3, hard_kill=False)
-    retry_events = parse_trace_order_only(trace3, storage)
-    retry_db_writes = sum(
-        1 for e in retry_events if e["kind"] == "pwrite" and e["file"] == "authority.fsqlite"
-    )
-    retry_wal_syncs = sum(
-        1
-        for e in retry_events
-        if e["kind"] == "sync" and e["file"] == "authority.fsqlite-wal" and e["ret"] == 0
-    )
+        pushed2: list[str] = []
+        try:
+            try:
+                pushed2 = push_commits(
+                    git_bin,
+                    worktree,
+                    base_home,
+                    url2,
+                    1,
+                    prefix=f"eio2_{fmt}_w{fail_when}",
+                    payload_bytes=2048,
+                )
+            except RuntimeError:
+                # If EIO hit the push's own WAL commit sync, the push may refuse/ambiguate.
+                pushed2 = []
+        finally:
+            eio_exit = stop_server(proc2, fh2, stop2, hard_kill=False)
 
-    ok_after_retry, detail_after = check_doctor_and_refs(fg_bin, storage, {latest_oid})
+        eio_events = parse_trace_order_only(trace2, storage)
+        db_writes_during_eio, bad_db_writes, injected_files = judge_wal_sync_before_db_writes(
+            eio_events
+        )
+        total_unsynced_db_writes += bad_db_writes
+        db_after_eio = db_path.read_bytes()
+        db_unchanged = db_after_eio == db_before
+
+        if bad_db_writes != 0:
+            raise RuntimeError(
+                f"[{fmt}] AC 3 invariant violation at when={fail_when}: "
+                f"db_writes_with_unsynced_wal={bad_db_writes} (injected={injected_files})"
+            )
+
+        # Verify repository refs remain readable and coherent immediately after the fault.
+        rc_mid, refs_mid, raw_mid = read_refs_from_store(fg_bin, storage)
+        client_head = run_cmd([str(git_bin), "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+        allowed_mid = {pushed2[-1]} if pushed2 else {base_latest_oid, client_head}
+        if rc_mid != 0 or refs_mid.get("refs/heads/main") not in allowed_mid:
+            raise RuntimeError(
+                f"[{fmt}] AC 3 incoherent store after fault when={fail_when}: "
+                f"rc={rc_mid} main={refs_mid.get('refs/heads/main')} allowed={allowed_mid} raw={raw_mid[:200]}"
+            )
+        # Re-align client worktree to the store's observed main tip before clean retry push.
+        if refs_mid.get("refs/heads/main") == base_latest_oid and client_head != base_latest_oid:
+            run_cmd([str(git_bin), "reset", "--hard", base_latest_oid], cwd=worktree)
+
+        # Retry cleanly without fault injection (1 push + clean stop triggers checkpoint retry).
+        stop3 = trial_dir / "stop3"
+        stderr3 = trial_dir / "stderr3.log"
+        trace3 = trial_dir / "trace3.log"
+        proc3, fh3, url3 = start_traced_server(
+            fg_bin, storage, base_creds, stop3, stderr3, trace3, capture_payloads=False
+        )
+        try:
+            pushed3 = push_commits(
+                git_bin,
+                worktree,
+                base_home,
+                url3,
+                1,
+                prefix=f"eio3_{fmt}_w{fail_when}",
+                payload_bytes=2048,
+            )
+            latest_oid = pushed3[-1]
+        finally:
+            retry_exit = stop_server(proc3, fh3, stop3, hard_kill=False)
+
+        retry_events = parse_trace_order_only(trace3, storage)
+        retry_db_writes, retry_bad, _ = judge_wal_sync_before_db_writes(retry_events)
+        retry_wal_syncs = sum(
+            1
+            for e in retry_events
+            if e["kind"] == "sync" and e["file"] == "authority.fsqlite-wal" and e["ret"] == 0
+        )
+        ok_after_retry, detail_after = check_doctor_and_refs(fg_bin, storage, {latest_oid})
+        if retry_exit != 0 or retry_bad != 0 or retry_db_writes <= 0 or not ok_after_retry:
+            raise RuntimeError(
+                f"[{fmt}] AC 3 clean retry failed at when={fail_when}: "
+                f"retry_exit={retry_exit} retry_bad={retry_bad} "
+                f"retry_db_writes={retry_db_writes} after={detail_after}"
+            )
+
+        # Did this injected WAL sync stop the shutdown checkpoint before any DB write?
+        if (
+            "authority.fsqlite-wal" in injected_files
+            and db_writes_during_eio == 0
+            and db_unchanged
+            and eio_exit != 0
+        ):
+            checkpoint_hit = {
+                "format": fmt,
+                "runs_checked": runs_checked,
+                "checkpoint_hit_when": fail_when,
+                "total_unsynced_db_writes": total_unsynced_db_writes,
+                "injected_wal_sync_eio": True,
+                "eio_server_exit": eio_exit,
+                "db_writes_during_eio": db_writes_during_eio,
+                "db_unchanged_after_eio": db_unchanged,
+                "retry_server_exit": retry_exit,
+                "retry_wal_syncs": retry_wal_syncs,
+                "retry_db_writes": retry_db_writes,
+                "recovered_latest_commit": ok_after_retry,
+                "detail_after": detail_after,
+            }
+            break
+
+        # If we already passed the checkpoint (injected on DB sync or no injection triggered),
+        # stop sweeping further; missing a checkpoint WAL sync hit will fail below.
+        if not injected_files:
+            break
+
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    passed = (
-        injected_wal_sync
-        and db_writes_during_eio == 0
-        and db_unchanged
-        and retry_exit == 0
-        and retry_wal_syncs > 0
-        and retry_db_writes > 0
-        and ok_after_retry
+    passed = checkpoint_hit is not None and total_unsynced_db_writes == 0
+    actual_desc = (
+        f"runs={runs_checked},hit_when={checkpoint_hit['checkpoint_hit_when']},"
+        f"eio_exit={checkpoint_hit['eio_server_exit']},db_writes_eio=0,"
+        f"db_unchanged=True,unsynced_db_writes=0,retry_exit=0,"
+        f"retry_wal_syncs={checkpoint_hit['retry_wal_syncs']},"
+        f"retry_db_writes={checkpoint_hit['retry_db_writes']},"
+        f"after={checkpoint_hit['detail_after']}"
+        if checkpoint_hit is not None
+        else f"runs={runs_checked},checkpoint_hit=None,unsynced_db_writes={total_unsynced_db_writes}"
     )
     log_step(
         fmt,
         "checkpoint_wal_sync_eio_and_retry",
-        f"db_sha_before={db_sha_before[:12]}",
-        "injected_wal_eio=True,db_writes_during_eio=0,db_unchanged=True,retry_ok=True",
-        f"eio_exit={eio_exit},injected_wal={injected_wal_sync},db_writes_eio={db_writes_during_eio},db_unchanged={db_unchanged},retry_exit={retry_exit},retry_wal_syncs={retry_wal_syncs},retry_db_writes={retry_db_writes},after={detail_after}",
+        f"db_sha_before={base_db_sha_before[:12]}",
+        "checkpoint_wal_eio_hit=True,db_writes_during_eio=0,db_unchanged=True,unsynced_db_writes=0,retry_ok=True",
+        actual_desc,
         0 if passed else 1,
         elapsed_ms,
     )
-    if not passed:
+    if checkpoint_hit is None:
         raise RuntimeError(
-            f"[{fmt}] AC 3 EIO/retry check failed: injected_wal={injected_wal_sync} "
-            f"db_writes_eio={db_writes_during_eio} db_unchanged={db_unchanged} "
-            f"retry_exit={retry_exit} retry_wal_syncs={retry_wal_syncs} "
-            f"retry_db_writes={retry_db_writes} after={detail_after} valid={len(valid_oids)}"
+            f"[{fmt}] AC 3 EIO/retry check failed: no fault in when=1..={runs_checked} "
+            f"hit a checkpoint-stopping WAL sync EIO (unsynced_db_writes={total_unsynced_db_writes})"
         )
-    return {
-        "format": fmt,
-        "injected_wal_sync_eio": injected_wal_sync,
-        "eio_server_exit": eio_exit,
-        "db_writes_during_eio": db_writes_during_eio,
-        "db_unchanged_after_eio": db_unchanged,
-        "retry_server_exit": retry_exit,
-        "retry_wal_syncs": retry_wal_syncs,
-        "retry_db_writes": retry_db_writes,
-        "recovered_latest_commit": ok_after_retry,
-    }
+    return {k: v for k, v in checkpoint_hit.items() if k != "detail_after"}
 
 
 def run_upgrade_compat_check(
