@@ -70,6 +70,7 @@ def make_passing_suite(
     path.parent.mkdir(parents=True, exist_ok=True)
     bead_line = f"fge_context bead {bead}\n" if bead else ""
     extra_block = f"{extra_setup}\n" if extra_setup else ""
+    exec_line = "" if kind == "static-check" else "python3 -c 'import sys; sys.exit(0)'\n"
     path.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -77,7 +78,7 @@ E2E_ROOT="$(cd "$(dirname "${{BASH_SOURCE[0]}}")/../.." && pwd)"
 . "${{FGE_LIB:-$E2E_ROOT/lib.sh}}"
 fge_init fixture-{aid.lower()}
 fge_kind {kind}
-{bead_line}{extra_block}fge_phase assert
+{bead_line}{extra_block}{exec_line}fge_phase assert
 fge_assert_eq {aid} ok ok 'fixture assertion passed'
 fge_phase teardown
 """,
@@ -206,6 +207,163 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             build_fixture_workspace(root)
             rec = self.diagnostic(root, "--graph-only", code=0)
             self.assertEqual(rec["outcome"], "graph_checked")
+
+        # 5. All nine hollow bypass forms identified in frankengit-esdx rework audit MUST refuse fail-closed:
+        hollow_cases = [
+            (
+                "readonly-fn-grep",
+                "e2e-binary",
+                [
+                    "readonly T=crates/fgit-policy/tests/rollout_tests.rs",
+                    'if grep -qF "fn some_test" "$T"; then fge_assert_eq HOLLOW-1 1 1 ok; fi',
+                ],
+            ),
+            (
+                "cargo-test-py-list",
+                "cargo-test-wrapper",
+                [
+                    'python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth:: -- --list',
+                ],
+            ),
+            (
+                "list-in-variable",
+                "cargo-test-wrapper",
+                [
+                    'FLAGS="-- --list"',
+                    "cargo test --locked -p fgit-identity --lib $FLAGS",
+                ],
+            ),
+            (
+                "cargo-test-no-run",
+                "cargo-test-wrapper",
+                [
+                    "cargo test --locked --no-run -p fgit-identity --lib",
+                ],
+            ),
+            (
+                "rg-instead-of-grep",
+                "e2e-binary",
+                [
+                    'if rg -q "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then fge_pass RG-1 ok; fi',
+                ],
+            ),
+            (
+                "grep-inside-function",
+                "e2e-binary",
+                [
+                    "check_it() {",
+                    '  grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                    "}",
+                    "check_it",
+                ],
+            ),
+            (
+                "constant-assertion-only",
+                "e2e-binary",
+                [
+                    "fge_assert_eq CONST-1 ok ok 'pretended to run'",
+                ],
+            ),
+            (
+                "grep-plus-cargo-test-in-message",
+                "e2e-binary",
+                [
+                    'if grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then',
+                    '  fge_assert_eq MSG-1 ok ok "cargo test ran cleanly"',
+                    "fi",
+                ],
+            ),
+            (
+                "grep-plus-fg-version",
+                "e2e-binary",
+                [
+                    '"$FG_BIN" --version >/dev/null',
+                    'grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                ],
+            ),
+        ]
+        for case_name, kind, body_lines in hollow_cases:
+            with self.subTest(hollow_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=1)
+                    self.assertEqual(rec["outcome"], "refused", f"{case_name} should be refused")
+                    self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater", f"{case_name}: {rec}")
+
+        # 6. Permitted twins: real `fg` subcommand, `cargo_test.py` without --list/--no-run,
+        # `fge_smoke_campaign`, and legitimate `static-check` without Rust test-fn grep all pass!
+        permitted_cases = [
+            (
+                "real-fg-subcommand",
+                "e2e-binary",
+                ['"$FG_BIN" doctor /tmp/store 00 00'],
+            ),
+            (
+                "real-cargo-test-py",
+                "cargo-test-wrapper",
+                ['python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth::'],
+            ),
+            (
+                "smoke-campaign",
+                "e2e-binary",
+                ["fge_smoke_campaign source_review_smoke SMOKE-1 'runs real binary'"],
+            ),
+            (
+                "legit-static-check",
+                "static-check",
+                ['grep -qF "LicenseRef-MIT" LICENSE'],
+            ),
+        ]
+        for case_name, kind, body_lines in permitted_cases:
+            with self.subTest(permitted_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-ok-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=0)
+                    self.assertEqual(rec["outcome"], "graph_checked", f"{case_name}: {rec}")
             self.assertEqual(rec["suites_passed"], 0)
             self.assertFalse(rec["release_evidence"])
             self.assertFalse((root / "audit").exists())
@@ -1011,6 +1169,163 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             build_fixture_workspace(root)
             rec = self.diagnostic(root, "--graph-only", code=0)
             self.assertEqual(rec["outcome"], "graph_checked")
+
+        # 5. All nine hollow bypass forms identified in frankengit-esdx rework audit MUST refuse fail-closed:
+        hollow_cases = [
+            (
+                "readonly-fn-grep",
+                "e2e-binary",
+                [
+                    "readonly T=crates/fgit-policy/tests/rollout_tests.rs",
+                    'if grep -qF "fn some_test" "$T"; then fge_assert_eq HOLLOW-1 1 1 ok; fi',
+                ],
+            ),
+            (
+                "cargo-test-py-list",
+                "cargo-test-wrapper",
+                [
+                    'python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth:: -- --list',
+                ],
+            ),
+            (
+                "list-in-variable",
+                "cargo-test-wrapper",
+                [
+                    'FLAGS="-- --list"',
+                    "cargo test --locked -p fgit-identity --lib $FLAGS",
+                ],
+            ),
+            (
+                "cargo-test-no-run",
+                "cargo-test-wrapper",
+                [
+                    "cargo test --locked --no-run -p fgit-identity --lib",
+                ],
+            ),
+            (
+                "rg-instead-of-grep",
+                "e2e-binary",
+                [
+                    'if rg -q "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then fge_pass RG-1 ok; fi',
+                ],
+            ),
+            (
+                "grep-inside-function",
+                "e2e-binary",
+                [
+                    "check_it() {",
+                    '  grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                    "}",
+                    "check_it",
+                ],
+            ),
+            (
+                "constant-assertion-only",
+                "e2e-binary",
+                [
+                    "fge_assert_eq CONST-1 ok ok 'pretended to run'",
+                ],
+            ),
+            (
+                "grep-plus-cargo-test-in-message",
+                "e2e-binary",
+                [
+                    'if grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then',
+                    '  fge_assert_eq MSG-1 ok ok "cargo test ran cleanly"',
+                    "fi",
+                ],
+            ),
+            (
+                "grep-plus-fg-version",
+                "e2e-binary",
+                [
+                    '"$FG_BIN" --version >/dev/null',
+                    'grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                ],
+            ),
+        ]
+        for case_name, kind, body_lines in hollow_cases:
+            with self.subTest(hollow_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=1)
+                    self.assertEqual(rec["outcome"], "refused", f"{case_name} should be refused")
+                    self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater", f"{case_name}: {rec}")
+
+        # 6. Permitted twins: real `fg` subcommand, `cargo_test.py` without --list/--no-run,
+        # `fge_smoke_campaign`, and legitimate `static-check` without Rust test-fn grep all pass!
+        permitted_cases = [
+            (
+                "real-fg-subcommand",
+                "e2e-binary",
+                ['"$FG_BIN" doctor /tmp/store 00 00'],
+            ),
+            (
+                "real-cargo-test-py",
+                "cargo-test-wrapper",
+                ['python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth::'],
+            ),
+            (
+                "smoke-campaign",
+                "e2e-binary",
+                ["fge_smoke_campaign source_review_smoke SMOKE-1 'runs real binary'"],
+            ),
+            (
+                "legit-static-check",
+                "static-check",
+                ['grep -qF "LicenseRef-MIT" LICENSE'],
+            ),
+        ]
+        for case_name, kind, body_lines in permitted_cases:
+            with self.subTest(permitted_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-ok-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=0)
+                    self.assertEqual(rec["outcome"], "graph_checked", f"{case_name}: {rec}")
             self.assertEqual(rec["suites_passed"], 0)
             self.assertFalse(rec["release_evidence"])
 
@@ -1957,6 +2272,163 @@ fge_phase teardown
             )
             rec = self.diagnostic(root, "--graph-only", code=0)
             self.assertEqual(rec["outcome"], "graph_checked")
+
+        # 5. All nine hollow bypass forms identified in frankengit-esdx rework audit MUST refuse fail-closed:
+        hollow_cases = [
+            (
+                "readonly-fn-grep",
+                "e2e-binary",
+                [
+                    "readonly T=crates/fgit-policy/tests/rollout_tests.rs",
+                    'if grep -qF "fn some_test" "$T"; then fge_assert_eq HOLLOW-1 1 1 ok; fi',
+                ],
+            ),
+            (
+                "cargo-test-py-list",
+                "cargo-test-wrapper",
+                [
+                    'python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth:: -- --list',
+                ],
+            ),
+            (
+                "list-in-variable",
+                "cargo-test-wrapper",
+                [
+                    'FLAGS="-- --list"',
+                    "cargo test --locked -p fgit-identity --lib $FLAGS",
+                ],
+            ),
+            (
+                "cargo-test-no-run",
+                "cargo-test-wrapper",
+                [
+                    "cargo test --locked --no-run -p fgit-identity --lib",
+                ],
+            ),
+            (
+                "rg-instead-of-grep",
+                "e2e-binary",
+                [
+                    'if rg -q "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then fge_pass RG-1 ok; fi',
+                ],
+            ),
+            (
+                "grep-inside-function",
+                "e2e-binary",
+                [
+                    "check_it() {",
+                    '  grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                    "}",
+                    "check_it",
+                ],
+            ),
+            (
+                "constant-assertion-only",
+                "e2e-binary",
+                [
+                    "fge_assert_eq CONST-1 ok ok 'pretended to run'",
+                ],
+            ),
+            (
+                "grep-plus-cargo-test-in-message",
+                "e2e-binary",
+                [
+                    'if grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs; then',
+                    '  fge_assert_eq MSG-1 ok ok "cargo test ran cleanly"',
+                    "fi",
+                ],
+            ),
+            (
+                "grep-plus-fg-version",
+                "e2e-binary",
+                [
+                    '"$FG_BIN" --version >/dev/null',
+                    'grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
+                ],
+            ),
+        ]
+        for case_name, kind, body_lines in hollow_cases:
+            with self.subTest(hollow_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=1)
+                    self.assertEqual(rec["outcome"], "refused", f"{case_name} should be refused")
+                    self.assertEqual(rec["refusal_cause"], "vacuous_suite_theater", f"{case_name}: {rec}")
+
+        # 6. Permitted twins: real `fg` subcommand, `cargo_test.py` without --list/--no-run,
+        # `fge_smoke_campaign`, and legitimate `static-check` without Rust test-fn grep all pass!
+        permitted_cases = [
+            (
+                "real-fg-subcommand",
+                "e2e-binary",
+                ['"$FG_BIN" doctor /tmp/store 00 00'],
+            ),
+            (
+                "real-cargo-test-py",
+                "cargo-test-wrapper",
+                ['python3 "$E2E_ROOT/helpers/cargo_test.py" -p fgit-identity --lib reauth::'],
+            ),
+            (
+                "smoke-campaign",
+                "e2e-binary",
+                ["fge_smoke_campaign source_review_smoke SMOKE-1 'runs real binary'"],
+            ),
+            (
+                "legit-static-check",
+                "static-check",
+                ['grep -qF "LicenseRef-MIT" LICENSE'],
+            ),
+        ]
+        for case_name, kind, body_lines in permitted_cases:
+            with self.subTest(permitted_case=case_name):
+                with tempfile.TemporaryDirectory(prefix=f"fg-esdx-ok-{case_name}-") as tmp:
+                    root = Path(tmp)
+                    paths = build_fixture_workspace(root)
+                    paths["suite_a"].write_text(
+                        "\n".join(
+                            [
+                                "#!/usr/bin/env bash",
+                                "set -euo pipefail",
+                                "fge_init suites-alpha-check_a",
+                                f"fge_kind {kind}",
+                                "fge_context bead frankengit-owner-a",
+                                *body_lines,
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    paths["bindings"].write_text(
+                        paths["bindings"].read_text(encoding="utf-8").replace(
+                            "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary",
+                            f"suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\t{kind}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    rec = self.diagnostic(root, "--graph-only", code=0)
+                    self.assertEqual(rec["outcome"], "graph_checked", f"{case_name}: {rec}")
 
     def test_compatibility_ledger_coverage_gate_enforces_required_producers_and_blocks_gaps(self) -> None:
         """FG-090 / frankengit-p1rs: live single-node compatibility_ledger.tsv has 0 unbound

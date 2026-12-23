@@ -142,20 +142,40 @@ _FGE_KIND_LINE_RE = re.compile(r"^\s*fge_kind\s+(.+?)\s*(?:#.*)?$")
 _FGE_KIND_LITERAL_RE = re.compile(r"^(['\"]?)([a-z0-9-]+)\1$")
 _FGE_BEAD_LINE_RE = re.compile(r"^\s*fge_context\s+bead\s+(.+?)\s*(?:#.*)?$")
 _FGE_BEAD_LITERAL_RE = re.compile(r"^(['\"]?)([^\s'\"$]+)\1$")
-_CARGO_TEST_LIST_RE = re.compile(r"\bcargo\s+test\b[^\n]*--\s+--list\b")
-_FGE_ASSERT_CMD_GREP_RE = re.compile(r"\bfge_assert_cmd\b[^\n]*\bgrep\b")
-_RS_VAR_ASSIGN_RE = re.compile(
-    r"^\s*(?:readonly\s+|local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=.*\.rs['\"]?\s*$"
+_VAR_SCALAR_ASSIGN_RE = re.compile(
+    r"^(?:(?:readonly|local|export|declare(?:\s+-[a-zA-Z]+)*)\s+)*([A-Za-z_][A-Za-z0-9_]*)=(.*)$"
 )
-_GREP_RUST_TEST_FN_RE = re.compile(
-    r"\bgrep\b[^\n|]*['\"][a-z][a-z0-9]*(?:_[a-z0-9]+){2,}['\"][^\n|]*(?:\.rs\b|\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?)"
+_VAR_ARRAY_ASSIGN_RE = re.compile(
+    r"^(?:(?:readonly|local|export|declare(?:\s+-[a-zA-Z]+)*)\s+)*([A-Za-z_][A-Za-z0-9_]*)=\((.*)\)\s*$"
 )
-_REAL_EXECUTION_RE = re.compile(
-    r"\bcargo\s+(?:test|run|build)\b"
-    r"|\b(?:python3|bun|node)\b"
-    r"|\bfge_(?:run|run_ok|capture)\b"
-    r"|\$\{?(?:FG_BIN|fg_bin)\b"
+_RUST_TEST_FN_PATTERN_RE = re.compile(
+    r"\bfn\s+[a-z_][a-z0-9_]*\b|^[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}$"
 )
+_META_ONLY_FLAGS = frozenset({"--version", "-V", "--help", "-h", "version", "help"})
+_SHELL_CONTROL_PREFIXES = frozenset({"if", "then", "elif", "else", "do", "!", "time", "exec", "command", "builtin"})
+_GREP_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg"})
+_INTERPRETER_COMMANDS = frozenset({"python3", "python", "node", "bun", "deno"})
+_WRAPPER_ARG_COUNTS = {
+    "fge_run": 1,
+    "fge_run_ok": 1,
+    "fge_capture": 1,
+    "fge_run_timeout": 2,
+    "fge_assert_cmd": 2,
+}
+_BINARY_VAR_NAMES = frozenset({
+    "FG_BIN",
+    "fg_bin",
+    "fg",
+    "FG",
+    "FG_MCP_BIN",
+    "fg_mcp_bin",
+    "FG_AUTHORITYD_BIN",
+    "FG_REGISTRY_CHECK_BIN",
+    "ORACLE",
+    "oracle",
+    "BINARY",
+    "BIN",
+})
 
 
 class ProfileValidationError(Exception):
@@ -775,8 +795,246 @@ def _scan_script_metadata(path: Path) -> tuple[bool, list[str], bool, list[str],
     )
 
 
-def _scan_script_vacuous_theater(path: Path) -> str | None:
-    """Detect vacuous required-suite theater: `-- --list` without execution or grep-only test-name checks."""
+def _split_shell_statements(line: str) -> list[str]:
+    """Split a logical bash line into simple command statements on unquoted separators."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            buf.append(ch)
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            buf.append(ch)
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()"):
+            break
+        if ch in ";|&":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            if i + 1 < n and line[i + 1] == ch and ch in "|&":
+                i += 2
+            else:
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    stmt = "".join(buf).strip()
+    if stmt:
+        statements.append(stmt)
+    return statements
+
+
+def _tokenize_shell_statement(stmt: str) -> list[tuple[str, bool]]:
+    """Tokenize one simple shell statement into (unquoted_value, had_quotes) pairs."""
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    had_quotes = False
+    in_token = False
+    i = 0
+    n = len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            in_token = True
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            in_token = True
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            in_token = True
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            in_token = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            had_quotes = True
+            in_token = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            had_quotes = True
+            in_token = True
+            i += 1
+            continue
+        if ch.isspace():
+            if in_token:
+                tokens.append(("".join(buf), had_quotes))
+                buf = []
+                had_quotes = False
+                in_token = False
+            i += 1
+            continue
+        buf.append(ch)
+        in_token = True
+        i += 1
+    if in_token:
+        tokens.append(("".join(buf), had_quotes))
+    return tokens
+
+
+def _extract_var_ref(token: str) -> str | None:
+    """Return variable name if token is `$VAR`, `${VAR}`, `${VAR[@]}`, or `${VAR[*]}`."""
+    m = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)(?:\[[@*]\]|:-?[^}]*)?\}?$", token)
+    return m.group(1) if m else None
+
+
+def _expand_tokens(tokens: list[str], var_values: dict[str, list[str]]) -> list[str]:
+    """Expand simple single-level shell variable references for static anti-theater checks."""
+    out: list[str] = []
+    for tok in tokens:
+        ref = _extract_var_ref(tok)
+        if ref is not None and ref in var_values:
+            out.extend(var_values[ref])
+        else:
+            out.append(tok)
+    return out
+
+
+def _strip_redirections(tokens: list[str]) -> list[str]:
+    """Drop shell redirection operators and their targets from command arguments."""
+    out: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<&|\d*>&|&>>?|<)$", tok):
+            skip_next = True
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<&|\d*>&|&>>?|<).+", tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def _unwrap_command(tokens: list[str]) -> list[str]:
+    """Strip bash control keywords, env assignments, timeout, and fge_* command wrappers."""
+    cur = _strip_redirections(tokens)
+    while cur:
+        head = cur[0]
+        if head in _SHELL_CONTROL_PREFIXES:
+            cur = cur[1:]
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", head):
+            cur = cur[1:]
+            continue
+        if head == "env":
+            cur = cur[1:]
+            while cur and (cur[0].startswith("-") or "=" in cur[0]):
+                cur = cur[1:]
+            continue
+        if head in ("timeout", "gtimeout"):
+            cur = cur[1:]
+            while cur and cur[0].startswith("-"):
+                flag = cur[0]
+                cur = cur[1:]
+                if flag in ("-s", "-k", "--signal", "--kill-after") and cur:
+                    cur = cur[1:]
+            if cur:
+                cur = cur[1:]  # duration
+            continue
+        if head in _WRAPPER_ARG_COUNTS:
+            skip = 1 + _WRAPPER_ARG_COUNTS[head]
+            if len(cur) > skip:
+                cur = cur[skip:]
+                continue
+            return []
+        if head in ("bash", "sh") and len(cur) >= 2 and not cur[1].startswith("-"):
+            cur = cur[1:]
+            continue
+        break
+    return cur
+
+
+def _is_binary_executable(cmd: str, binary_vars: set[str] | None = None) -> bool:
+    """Return True if command head invokes the product binary or pinned oracle."""
+    ref = _extract_var_ref(cmd)
+    if ref is not None and (ref in _BINARY_VAR_NAMES or (binary_vars and ref in binary_vars)):
+        return True
+    base = Path(cmd).name
+    if base in ("fg", "fg-mcp", "fgit-registry-check", "oracle.sh", "verify.sh"):
+        return True
+    if base.startswith("fgit-") and not base.endswith(".rs"):
+        return True
+    return False
+
+
+def _is_executable_script(cmd: str) -> bool:
+    """Return True if command head invokes a helper script (.sh/.py/.mjs) other than lib.sh."""
+    base = Path(cmd).name
+    if base in ("lib.sh", "campaign.bash"):
+        return False
+    return base.endswith((".sh", ".py", ".mjs"))
+
+
+def _scan_script_vacuous_theater(
+    path: Path,
+    expected_evidence_kinds: tuple[str, ...] = (),
+) -> str | None:
+    """Detect vacuous required-suite theater:
+    - `cargo test` or `cargo_test.py` with `--list` or `--no-run` (directly or via variables),
+    - `grep`/`rg` checking Rust test names without real execution,
+    - any non-`static-check` required suite that executes no compiled tests, product binary
+      subcommand (excluding `--version`/`--help`), or executable verifier.
+    """
     text = _read_text_bounded(path)
     heredoc_end: str | None = None
     heredoc_strip_tabs = False
@@ -806,33 +1064,199 @@ def _scan_script_vacuous_theater(path: Path) -> str | None:
     if pending.strip():
         logical_lines.append(pending.strip())
 
-    has_real_execution = False
-    has_grep_assert_cmd = False
-    has_grep_rust_test_name = False
+    # Collect scalar and array variable assignments (including inside functions/readonly/local).
+    var_values: dict[str, list[str]] = {}
     rs_vars: set[str] = set()
-    for cmd in logical_lines:
-        rm = _RS_VAR_ASSIGN_RE.match(cmd)
-        if rm:
-            rs_vars.add(rm.group(1))
-        if _CARGO_TEST_LIST_RE.search(cmd):
-            return (
-                "invokes `cargo test ... -- --list` (enumerates tests without executing assertions)"
-            )
-        if _REAL_EXECUTION_RE.search(cmd):
-            has_real_execution = True
-        if _FGE_ASSERT_CMD_GREP_RE.search(cmd):
-            has_grep_assert_cmd = True
-        gm = _GREP_RUST_TEST_FN_RE.search(cmd)
-        if gm:
-            var_name = gm.group(1)
-            if var_name is None or var_name in rs_vars:
-                has_grep_rust_test_name = True
+    binary_vars: set[str] = set(_BINARY_VAR_NAMES)
+    all_statements: list[str] = []
+    for line in logical_lines:
+        for stmt in _split_shell_statements(line):
+            all_statements.append(stmt)
+            # Also inspect command substitutions `$(...)` so embedded commands cannot hide.
+            for sub in re.findall(r"\$\(([^()]+)\)", stmt):
+                for sub_stmt in _split_shell_statements(sub):
+                    all_statements.append(sub_stmt)
+            am = _VAR_ARRAY_ASSIGN_RE.match(stmt)
+            if am:
+                name = am.group(1)
+                vals = [v for v, _ in _tokenize_shell_statement(am.group(2))]
+                var_values[name] = vals
+                if any(".rs" in v for v in vals):
+                    rs_vars.add(name)
+                continue
+            sm = _VAR_SCALAR_ASSIGN_RE.match(stmt)
+            if sm:
+                name = sm.group(1)
+                raw_val = sm.group(2).strip()
+                vals = [v for v, _ in _tokenize_shell_statement(raw_val)]
+                # Split unquoted multi-word scalar strings (e.g. `FLAGS="-- --list"`).
+                expanded_vals: list[str] = []
+                for v in vals:
+                    if " " in v and not v.endswith(".rs") and "/" not in v:
+                        expanded_vals.extend(v.split())
+                    else:
+                        expanded_vals.append(v)
+                var_values[name] = expanded_vals
+                if any(".rs" in v for v in vals):
+                    rs_vars.add(name)
+                if any(
+                    tok in raw_val
+                    for tok in (
+                        "FG_BIN",
+                        "FGIT_REGISTRY_CHECK_BIN",
+                        "fgit-registry-check",
+                        "FG_MCP_BIN",
+                        "FG_AUTHORITYD_BIN",
+                        "oracle.sh",
+                    )
+                ):
+                    binary_vars.add(name)
 
-    if not has_real_execution and (has_grep_assert_cmd or has_grep_rust_test_name):
-        return (
-            "relies solely on `grep` source/test-name checks without executing compiled tests, "
-            "the `fg` binary, or an executable verifier"
-        )
+    has_real_execution = False
+    has_grep_or_rg = False
+    has_grep_rust_test = False
+    has_meta_only_binary = False
+    has_harness_call = False
+
+    for stmt in all_statements:
+        raw_pairs = _tokenize_shell_statement(stmt)
+        if not raw_pairs:
+            continue
+        raw_tokens = [tok for tok, _ in raw_pairs]
+        if raw_tokens[0].startswith("fge_"):
+            has_harness_call = True
+        cmd_tokens = _unwrap_command(raw_tokens)
+        if not cmd_tokens:
+            continue
+        cmd = cmd_tokens[0]
+        cmd_base = Path(cmd).name
+        args = cmd_tokens[1:]
+        expanded_args = _expand_tokens(args, var_values)
+
+        # 0. `fge_cargo_test` (lib.sh wrapper invoking cargo_test.py / cargo test).
+        if cmd == "fge_cargo_test":
+            if "--list" in expanded_args:
+                return (
+                    "invokes `fge_cargo_test` with `--list` (enumerates tests without executing assertions)"
+                )
+            if "--no-run" in expanded_args:
+                return (
+                    "invokes `fge_cargo_test` with `--no-run` (compiles tests without executing assertions)"
+                )
+            if len(expanded_args) >= 2:
+                has_real_execution = True
+            continue
+
+        # 1. `cargo` invocations (including `$CARGO` / `${CARGO}`).
+        is_cargo = cmd_base == "cargo" or _extract_var_ref(cmd) in ("CARGO", "cargo")
+        if is_cargo:
+            subcmd = next((a for a in expanded_args if not a.startswith("-")), "")
+            if subcmd == "test":
+                if "--list" in expanded_args:
+                    return (
+                        "invokes `cargo test` with `--list` (enumerates tests without executing assertions)"
+                    )
+                if "--no-run" in expanded_args:
+                    return (
+                        "invokes `cargo test` with `--no-run` (compiles tests without executing assertions)"
+                    )
+                has_real_execution = True
+            elif subcmd in ("run", "build"):
+                if not all(a in _META_ONLY_FLAGS for a in expanded_args):
+                    has_real_execution = True
+            continue
+
+        # 2. Interpreter invocations (`python3`, `node`, `bun`, `deno`), including `cargo_test.py`.
+        if cmd_base in _INTERPRETER_COMMANDS:
+            is_cargo_test_helper = any(
+                Path(a).name == "cargo_test.py" or a.endswith("/cargo_test.py")
+                for a in expanded_args
+            )
+            if is_cargo_test_helper:
+                if "--list" in expanded_args:
+                    return (
+                        "invokes `cargo_test.py` with `--list` (enumerates tests without executing assertions)"
+                    )
+                if "--no-run" in expanded_args:
+                    return (
+                        "invokes `cargo_test.py` with `--no-run` (compiles tests without executing assertions)"
+                    )
+                has_real_execution = True
+                continue
+            # Reject `--version` / `--help` interpreter probes as real execution.
+            meaningful_args = [a for a in expanded_args if a not in _META_ONLY_FLAGS]
+            if meaningful_args:
+                has_real_execution = True
+            continue
+
+        # 3. `fge_smoke_campaign` (shared driver in `suites/smokes/campaign.bash`).
+        if cmd == "fge_smoke_campaign" and args:
+            has_real_execution = True
+            continue
+
+        # 4. Product binary (`$FG_BIN`, `fg`, `fg-mcp`, `$ORACLE`, `fgit-registry-check`, etc.).
+        if _is_binary_executable(cmd, binary_vars):
+            non_meta = [a for a in expanded_args if a not in _META_ONLY_FLAGS]
+            if non_meta:
+                has_real_execution = True
+            else:
+                has_meta_only_binary = True
+            continue
+
+        # 5. Direct executable helper scripts (`*.sh`, `*.py`, `*.mjs`).
+        if _is_executable_script(cmd):
+            if Path(cmd).name == "cargo_test.py":
+                if "--list" in expanded_args:
+                    return (
+                        "invokes `cargo_test.py` with `--list` (enumerates tests without executing assertions)"
+                    )
+                if "--no-run" in expanded_args:
+                    return (
+                        "invokes `cargo_test.py` with `--no-run` (compiles tests without executing assertions)"
+                    )
+            has_real_execution = True
+            continue
+
+        # 6. `grep` / `egrep` / `fgrep` / `rg` inspection checks.
+        if cmd_base in _GREP_COMMANDS:
+            has_grep_or_rg = True
+            targets_rs = any(
+                a.endswith(".rs")
+                or ".rs" in a
+                or (_extract_var_ref(a) in rs_vars)
+                for a in args
+            )
+            checks_test_fn = any(
+                _RUST_TEST_FN_PATTERN_RE.search(a)
+                for a in expanded_args
+                if not a.startswith("-")
+            )
+            if targets_rs and checks_test_fn:
+                has_grep_rust_test = True
+
+    if not has_real_execution:
+        if has_grep_rust_test:
+            return (
+                "relies solely on `grep`/`rg` Rust test-name checks without executing compiled "
+                "tests, the `fg` binary, or an executable verifier"
+            )
+        if expected_evidence_kinds != ("static-check",) and (
+            has_harness_call or has_grep_or_rg or has_meta_only_binary
+        ):
+            if has_meta_only_binary:
+                return (
+                    "only invokes product binary metadata flags (`--version`/`--help`) without "
+                    "executing compiled tests or real product subcommands"
+                )
+            if has_grep_or_rg:
+                return (
+                    "relies solely on `grep`/`rg` source checks without executing compiled tests, "
+                    "the `fg` binary, or an executable verifier"
+                )
+            return (
+                "non-static-check required suite executes no compiled tests, product binary "
+                "subcommand, or executable verifier"
+            )
     return None
 
 
@@ -892,12 +1316,6 @@ def verify_suite_bindings(
         script_file = repo_root / row.script_path
         if not script_file.is_file():
             continue
-        theater_reason = _scan_script_vacuous_theater(script_file)
-        if theater_reason is not None:
-            raise ProfileValidationError(
-                "vacuous_suite_theater",
-                f"required suite {sid!r} ({row.script_path}) rejected by anti-theater guard: {theater_reason}",
-            )
         has_init, lit_kinds, dyn_kind, lit_beads, dyn_bead = _scan_script_metadata(script_file)
         allowed_for_proof = ALLOWED_EVIDENCE_KINDS_BY_PROOF[row.proof_class]
         if lit_kinds:
@@ -940,6 +1358,15 @@ def verify_suite_bindings(
             raise ProfileValidationError(
                 "unreviewed_shared_attribution",
                 f"suite {sid!r} ({binding.attribution_kind}) omits expected fge_context bead {binding.script_bead!r}",
+            )
+        theater_reason = _scan_script_vacuous_theater(
+            script_file,
+            expected_evidence_kinds=binding.expected_evidence_kinds,
+        )
+        if theater_reason is not None:
+            raise ProfileValidationError(
+                "vacuous_suite_theater",
+                f"required suite {sid!r} ({row.script_path}) rejected by anti-theater guard: {theater_reason}",
             )
 
 
