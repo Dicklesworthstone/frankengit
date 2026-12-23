@@ -129,4 +129,5 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     return stop.signal.aborted || progress?.mutation_count_complete === false || progress?.mutation_calls > 0 || progress?.stop_reason === 'unresolved_original_request' ? 3 : 2;
   } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));
+// main drains owned work and bounds each write. A stalled pipe can still keep Node alive.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));

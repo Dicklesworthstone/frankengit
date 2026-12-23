@@ -103,4 +103,5 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     return outputFailed || progress?.complete ? 4 : error.name === 'AbortError' || Number.isSafeInteger(progress?.captured_batches) ? 3 : 2;
   } finally { clearTimeout(timer); process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));
+// main drains owned work and bounds each write. A stalled pipe can still keep Node alive.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));

@@ -46,11 +46,15 @@ async function write(stream, value) {
   });
 }
 export async function main(args, { stdout = process.stdout, stderr = process.stderr, signal } = {}) {
+  const owned = signal === undefined ? new AbortController() : null;
+  const activeSignal = signal ?? owned.signal;
+  const stop = () => owned?.abort();
+  if (owned) { process.on('SIGINT', stop); process.on('SIGTERM', stop); }
   let result;
   try {
     if (args.length === 1 && args[0] === '--help') { await write(stdout, { usage: HELP }); return 0; }
-    const { operation, values: v } = parse(args); signal?.throwIfAborted();
-    const shared = { workdir: v['--workdir'], ...(signal === undefined ? {} : { signal }),
+    const { operation, values: v } = parse(args); activeSignal?.throwIfAborted();
+    const shared = { workdir: v['--workdir'], ...(activeSignal === undefined ? {} : { signal: activeSignal }),
       ...(v['--timeout-ms'] === undefined ? {} : { timeoutMs: Number(v['--timeout-ms']) }) };
     result = operation === 'prepare' ? await preparePullImport({ ...shared, archiveDir: v['--archive-dir'], archiveConfirm: v['--archive-confirm'],
       selection: parsePullJson(await readPullPrivate(v['--selection'], 1024 * 1024)), tokenFile: v['--token-file'] })
@@ -66,11 +70,9 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     try { await write(stderr, { type: 'native_pull_import_error', code: error.code ?? 'pull_import_failure',
       ...(error.import_progress ? { import_progress: error.import_progress } : {}), ...(result ? { retained_result: result } : {}) }); } catch { /* Keep custody. */ }
     return result || error.import_progress?.directory_created || error.import_progress?.plan_verified ? 4 : 2;
+  } finally {
+    if (owned) { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const controller = new AbortController(), stop = () => controller.abort();
-  process.on('SIGINT', stop); process.on('SIGTERM', stop);
-  try { process.exitCode = await main(process.argv.slice(2), { signal: controller.signal }); }
-  finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
-}
+// main drains owned work and bounds each write. A stalled pipe can still keep Node alive.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));
