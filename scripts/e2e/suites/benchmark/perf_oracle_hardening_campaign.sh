@@ -41,7 +41,7 @@ SUMMARY_JSON="${FGE_ARTIFACT_DIR}/${SUMMARY_REL}"
 NDJSON_LOG="${FGE_ARTIFACT_DIR}/${NDJSON_REL}"
 
 fge_phase action
-fge_run_timeout 900 perf-oracle-hardening-driver \
+fge_run_timeout 2700 perf-oracle-hardening-driver \
   env PYTHONDONTWRITEBYTECODE=1 python3 -IB \
     "$E2E_ROOT/helpers/perf_oracle_hardening_campaign.py" \
     --repo-root "$REPO_ROOT" \

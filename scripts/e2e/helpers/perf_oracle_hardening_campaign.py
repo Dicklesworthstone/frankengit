@@ -55,7 +55,9 @@ import tempfile
 import time
 from typing import Any
 
-MAX_PROBE_TIMEOUT_S = 360
+# Only stops a hung probe. One run writes about 600 synced forge events, so a busy
+# disk alone can double the three minutes it usually takes (frankengit-jid61).
+MAX_PROBE_TIMEOUT_S = 1200
 MAX_CORPUS_BYTES = 64 * 1024 * 1024
 
 
