@@ -20,6 +20,77 @@ const META_MAGIC: [u8; 7] = *b"FGADM1\0";
 const META_FILENAME: &str = "meta.fgad";
 const LOG_FILENAME: &str = "log.fgad";
 
+#[cfg(test)]
+static TEST_FAIL_DIR_SYNC_REMAINING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_WAL_DIR_SYNC_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct ScopedWalDirSyncFailure {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScopedWalDirSyncFailure {
+    pub(crate) fn fail_next(count: usize) -> Self {
+        let guard = TEST_WAL_DIR_SYNC_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TEST_FAIL_DIR_SYNC_REMAINING.store(count, std::sync::atomic::Ordering::SeqCst);
+        Self { _guard: guard }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedWalDirSyncFailure {
+    fn drop(&mut self) {
+        TEST_FAIL_DIR_SYNC_REMAINING.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn rename_and_sync_dir(
+    tmp: &Path,
+    target: &Path,
+    dir: &Path,
+    data_class: &'static str,
+) -> io::Result<()> {
+    fs::rename(tmp, target)?;
+    #[cfg(test)]
+    {
+        let mut current = TEST_FAIL_DIR_SYNC_REMAINING.load(std::sync::atomic::Ordering::SeqCst);
+        while current > 0 {
+            match TEST_FAIL_DIR_SYNC_REMAINING.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    let err = io::Error::other("injected directory sync failure");
+                    eprintln!(
+                        "durability_error: op=rename_and_sync_dir class={data_class} error={err} retry_safe=true"
+                    );
+                    return Err(err);
+                }
+                Err(next) => current = next,
+            }
+        }
+    }
+    let dir_file = File::open(dir).inspect_err(|err| {
+        eprintln!(
+            "durability_error: op=open_parent_dir class={data_class} error={err} retry_safe=true"
+        );
+    })?;
+    dir_file.sync_all().inspect_err(|err| {
+        eprintln!(
+            "durability_error: op=sync_parent_dir class={data_class} error={err} retry_safe=true"
+        );
+    })?;
+    Ok(())
+}
+
 /// One replicated consensus log record (1-indexed; index 0 is genesis sentinel).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogEntry {
@@ -131,9 +202,12 @@ impl WriteAheadLog {
         current_term: u64,
         voted_for: Option<u64>,
     ) -> Result<(), WalError> {
-        self.metadata.current_term = current_term;
-        self.metadata.voted_for = voted_for;
-        persist_metadata(&self.dir, &self.metadata)
+        let mut next = self.metadata.clone();
+        next.current_term = current_term;
+        next.voted_for = voted_for;
+        persist_metadata(&self.dir, &next)?;
+        self.metadata = next;
+        Ok(())
     }
 
     /// Durably records a higher acknowledged head generation (never regresses).
@@ -144,15 +218,13 @@ impl WriteAheadLog {
     ) -> Result<(), WalError> {
         let updated = match self.metadata.highest_acked_generations.get(&key) {
             Some(prev) if *prev >= generation => false,
-            _ => {
-                self.metadata
-                    .highest_acked_generations
-                    .insert(key, generation);
-                true
-            }
+            _ => true,
         };
         if updated {
-            persist_metadata(&self.dir, &self.metadata)?;
+            let mut next = self.metadata.clone();
+            next.highest_acked_generations.insert(key, generation);
+            persist_metadata(&self.dir, &next)?;
+            self.metadata = next;
         }
         Ok(())
     }
@@ -259,10 +331,7 @@ fn rewrite_log_atomic(dir: &Path, entries: &[LogEntry]) -> Result<(), WalError> 
     }
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, dir.join(LOG_FILENAME))?;
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    rename_and_sync_dir(&tmp, &dir.join(LOG_FILENAME), dir, "authorityd_wal_log")?;
     Ok(())
 }
 
@@ -295,10 +364,12 @@ fn persist_metadata(dir: &Path, meta: &WalMetadata) -> Result<(), WalError> {
     file.write_all(&full)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, dir.join(META_FILENAME))?;
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    rename_and_sync_dir(
+        &tmp,
+        &dir.join(META_FILENAME),
+        dir,
+        "authorityd_wal_metadata",
+    )?;
     Ok(())
 }
 
@@ -335,4 +406,48 @@ fn load_metadata(path: &Path) -> Result<WalMetadata, WalError> {
         voted_for,
         highest_acked_generations,
     })
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn wal_dir_sync_failure_refuses_metadata_and_recovers_cleanly_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-authorityd-wal-sync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut wal = WriteAheadLog::open(dir.clone()).unwrap();
+        let key = HeadKey::new(b"repo/head".to_vec()).unwrap();
+        let g1 = HeadGeneration::try_new(1).unwrap();
+
+        // Injected directory sync failure must fail closed and leave in-memory metadata unadvanced.
+        {
+            let _fail = ScopedWalDirSyncFailure::fail_next(1);
+            assert!(wal.record_acknowledged_generation(key.clone(), g1).is_err());
+        }
+        assert!(
+            !wal.metadata().highest_acked_generations.contains_key(&key),
+            "failed persist must not advance in-memory watermark"
+        );
+
+        // Permitted twin / retry succeeds once directory sync works.
+        wal.record_acknowledged_generation(key.clone(), g1).unwrap();
+        assert_eq!(
+            wal.metadata().highest_acked_generations.get(&key),
+            Some(&g1)
+        );
+
+        // Reopen proves durable persistence.
+        let reopened = WriteAheadLog::open(dir.clone()).unwrap();
+        assert_eq!(
+            reopened.metadata().highest_acked_generations.get(&key),
+            Some(&g1)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

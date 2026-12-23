@@ -357,3 +357,67 @@ fn matrix_failure_value_cannot_bypass_cancelled_or_refused_member_gates() {
         }
     }
 }
+
+#[test]
+fn exhausted_ledger_ends_run_as_result_not_recorded_and_retry_publishes_once() {
+    const SINGLE: &str = "name: single\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: true\n";
+    let mut c = coordinator();
+    let run = enqueue(&mut c, compile(SINGLE, &Limits::default()).unwrap());
+    let queued_facts_before = c.outbox_facts.len();
+
+    // Exhaust the real obligation ledger's EgressBytes budget so check publication refuses.
+    let held_egress = c.test_exhaust_egress_budget();
+    finish(&mut c, run, "build", JobOutcome::Succeeded);
+
+    // Run MUST end in CheckPublicationFailed ("result_not_recorded"), NEVER Succeeded!
+    let status = c.active_runs[&run].status.clone();
+    match &status {
+        RunStatus::Terminal(
+            outcome @ RunOutcome::CheckPublicationFailed {
+                failed_jobs,
+                reason,
+            },
+        ) => {
+            assert!(!outcome.is_success());
+            assert_eq!(outcome.token(), "result_not_recorded");
+            assert_eq!(failed_jobs, &vec!["build".to_owned()]);
+            assert!(
+                reason.contains("result not recorded"),
+                "reason must explain check result was not recorded: {reason}"
+            );
+        }
+        other => panic!("expected CheckPublicationFailed, got {other:?}"),
+    }
+    // Completed check fact was NOT silently published; it stays pending with the refusal reason.
+    assert_eq!(c.outbox_facts.len(), queued_facts_before);
+    assert_eq!(c.active_runs[&run].unpublished_check_facts.len(), 1);
+    assert_eq!(
+        c.active_runs[&run].unpublished_check_facts[0].fact.job_id,
+        "build"
+    );
+
+    // Restoring ledger capacity and retrying publishes EXACTLY ONE completed check fact.
+    let _release_receipt = held_egress.release();
+    assert_eq!(c.retry_unpublished_check_facts(run).unwrap(), 1);
+    assert!(c.active_runs[&run].unpublished_check_facts.is_empty());
+    assert_eq!(
+        c.active_runs[&run].status,
+        RunStatus::Terminal(RunOutcome::Succeeded)
+    );
+    let completed_facts: Vec<_> = c
+        .outbox_facts
+        .iter()
+        .filter(|f| f.job_id == "build" && f.status == CheckRunStatus::Completed)
+        .collect();
+    assert_eq!(completed_facts.len(), 1);
+
+    // A second retry is a no-op and publishes zero duplicates.
+    assert_eq!(c.retry_unpublished_check_facts(run).unwrap(), 0);
+    assert_eq!(
+        c.outbox_facts
+            .iter()
+            .filter(|f| f.job_id == "build" && f.status == CheckRunStatus::Completed)
+            .count(),
+        1
+    );
+}

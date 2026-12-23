@@ -1415,13 +1415,13 @@ fn persist_watermark_atomic(
         return Err(format!("cannot flush watermark temp file: {err}"));
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("cannot atomically replace watermark file: {err}"));
-    }
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        path,
+        "replace_lane_watermark",
+        "node_lane_watermark",
+    )
+    .map_err(|err| format!("cannot atomically replace watermark file: {err}"))?;
     Ok(())
 }
 
@@ -2390,6 +2390,41 @@ mod tests {
             assert_eq!(recovered.cell_state(), CellState::Serving);
             lanes.restore(recovered).unwrap();
             lanes.close().unwrap();
+        }
+
+        #[test]
+        fn watermark_persist_refuses_dir_sync_failure_and_succeeds_on_retry() {
+            let (scratch, config) = repository();
+            let path = scratch.0.join("maintenance").join(WATERMARK_FILE_NAME);
+            let incarnation = RepositoryIncarnationId::from_bytes([0x44; 16]);
+            let head_id = RepositoryAuthorityHeadId::from_digest(
+                DigestAlgorithmId::try_new(2).unwrap(),
+                CodecVersion::new(1, 0),
+                DigestBytes::try_new(&[0x55; 32]).unwrap(),
+            );
+            let watermark = HeadWatermark {
+                generation: HeadGeneration::try_new(3).unwrap(),
+                head_id,
+            };
+            {
+                let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+                assert!(
+                    persist_watermark_atomic(&path, &config, incarnation, watermark).is_err(),
+                    "injected folder sync failure must refuse watermark persist"
+                );
+            }
+            // Bump generation to 4 so the retry actually rewrites (generation 3 became visible
+            // before dir sync failed, and monotonic check skips <= existing generation).
+            let retry_watermark = HeadWatermark {
+                generation: HeadGeneration::try_new(4).unwrap(),
+                head_id,
+            };
+            persist_watermark_atomic(&path, &config, incarnation, retry_watermark)
+                .expect("permitted twin must succeed");
+            let loaded = read_persisted_watermark(&path, &config)
+                .unwrap()
+                .expect("persisted watermark must load");
+            assert_eq!(loaded, retry_watermark);
         }
     }
 }

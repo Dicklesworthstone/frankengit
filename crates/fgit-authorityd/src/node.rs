@@ -213,6 +213,16 @@ impl ConsensusCore {
         Ok(())
     }
 
+    fn step_down_on_durability_failure(&mut self, operation: &'static str, error: &WalError) {
+        eprintln!(
+            "durability_error: op={operation} class=authorityd_acknowledged_generation error={error} retry_safe=true action=step_down"
+        );
+        self.role = NodeRole::Follower;
+        self.leader_id = None;
+        self.next_index.clear();
+        self.match_index.clear();
+    }
+
     fn apply_committed(&mut self) {
         while self.sm.last_applied() < self.commit_index {
             let next = self.sm.last_applied().saturating_add(1);
@@ -221,6 +231,8 @@ impl ConsensusCore {
             };
             let output = self.sm.apply(entry.index, entry.term, &entry.command);
             // Record highest acknowledged head generation whenever a head commits!
+            // If persisting the anti-rollback watermark fails, step down immediately
+            // rather than silently acknowledging a higher generation without durability.
             match (&entry.command, &output) {
                 (
                     ReplicatedCommand::InitializeHead {
@@ -228,9 +240,16 @@ impl ConsensusCore {
                     },
                     AppliedOutput::InitializeHead(Ok(HeadInit::Created(_))),
                 ) => {
-                    let _ = self
+                    if let Err(err) = self
                         .wal
-                        .record_acknowledged_generation(key.clone(), *generation);
+                        .record_acknowledged_generation(key.clone(), *generation)
+                    {
+                        self.step_down_on_durability_failure(
+                            "record_acknowledged_generation_init",
+                            &err,
+                        );
+                        break;
+                    }
                 }
                 (
                     ReplicatedCommand::CompareExchangeHead {
@@ -248,9 +267,16 @@ impl ConsensusCore {
                     },
                     AppliedOutput::PublishHeadWithOutcomes(Ok(CasOutcome::Committed(_))),
                 ) => {
-                    let _ = self
+                    if let Err(err) = self
                         .wal
-                        .record_acknowledged_generation(key.clone(), *new_generation);
+                        .record_acknowledged_generation(key.clone(), *new_generation)
+                    {
+                        self.step_down_on_durability_failure(
+                            "record_acknowledged_generation_commit",
+                            &err,
+                        );
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -850,7 +876,17 @@ fn handle_peer_request(shared: &NodeShared, req: PeerRequest) -> PeerResponse {
             core.last_leader_contact = Instant::now();
 
             for (k, g) in highest_acked_generations {
-                let _ = core.wal.record_acknowledged_generation(k, g);
+                if let Err(err) = core.wal.record_acknowledged_generation(k, g) {
+                    core.step_down_on_durability_failure(
+                        "record_acknowledged_generation_append_entries",
+                        &err,
+                    );
+                    return PeerResponse::AppendEntriesReply {
+                        term: core.wal.metadata().current_term,
+                        success: false,
+                        match_index: core.wal.last_index(),
+                    };
+                }
             }
 
             // Check log matching property at prev_log_index.
@@ -1142,5 +1178,63 @@ fn propose_and_commit(shared: &NodeShared, cmd: ReplicatedCommand) -> ClientResp
         Some(AppliedOutput::NoOp) | None => {
             ClientResponse::Failure(AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse))
         }
+    }
+}
+
+#[cfg(test)]
+mod durability_step_down_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn leader_steps_down_when_persisting_acknowledged_generation_fails() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-authorityd-stepdown-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut wal = WriteAheadLog::open(dir.clone()).unwrap();
+        let key = HeadKey::new(b"repo/head".to_vec()).unwrap();
+        let entry = LogEntry {
+            index: 1,
+            term: 1,
+            command: ReplicatedCommand::InitializeHead {
+                key,
+                generation: HeadGeneration::try_new(1).unwrap(),
+                body: b"head-body".to_vec(),
+            },
+        };
+        wal.append_entries(&[entry]).unwrap();
+        let mut core = ConsensusCore {
+            node_id: 1,
+            peers: Vec::new(),
+            wal,
+            sm: StateMachine::new(StoreInstanceId::from_raw(1), AuthorityLimits::default()),
+            role: NodeRole::Leader,
+            leader_id: Some(1),
+            commit_index: 1,
+            last_epoch: PublicationEpoch::Staged,
+            last_leader_contact: Instant::now(),
+            next_index: BTreeMap::from([(2, 2)]),
+            match_index: BTreeMap::from([(2, 1)]),
+            applied_outputs: BTreeMap::new(),
+        };
+
+        // Inject directory sync failure during record_acknowledged_generation:
+        // leader MUST step down to Follower and clear replication state!
+        {
+            let _fail = crate::wal::ScopedWalDirSyncFailure::fail_next(1);
+            core.apply_committed();
+        }
+        assert_eq!(core.role, NodeRole::Follower);
+        assert_eq!(core.leader_id, None);
+        assert!(core.next_index.is_empty());
+        assert!(core.match_index.is_empty());
+        assert!(
+            core.applied_outputs.is_empty(),
+            "must not acknowledge committed output when anti-rollback watermark write failed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

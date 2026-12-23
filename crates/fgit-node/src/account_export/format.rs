@@ -654,7 +654,7 @@ pub fn create_private_dir_new(path: &Path) -> Result<(), AccountExportRefusal> {
         }
     }
     create_dir_0700(path)?;
-    sync_dir(parent);
+    sync_dir(parent)?;
     Ok(())
 }
 
@@ -662,7 +662,7 @@ pub fn create_private_dir_new(path: &Path) -> Result<(), AccountExportRefusal> {
 pub fn create_private_subdir(path: &Path) -> Result<(), AccountExportRefusal> {
     create_dir_0700(path)?;
     if let Some(parent) = path.parent() {
-        sync_dir(parent);
+        sync_dir(parent)?;
     }
     Ok(())
 }
@@ -707,10 +707,13 @@ fn create_dir_0700(path: &Path) -> Result<(), AccountExportRefusal> {
     }
 }
 
-pub(crate) fn sync_dir(path: &Path) {
-    if let Ok(dir) = File::open(path) {
-        let _ = dir.sync_all();
-    }
+pub(crate) fn sync_dir(path: &Path) -> Result<(), AccountExportRefusal> {
+    crate::durable_fs::sync_dir_strict(path, "sync_account_export_dir", "account_export").map_err(
+        |err| AccountExportRefusal::Io {
+            operation: "sync_account_export_dir",
+            detail: err.to_string(),
+        },
+    )
 }
 
 /// Create and persist a new private (`0600`) regular file, returning its
@@ -748,7 +751,7 @@ pub fn write_new_private_file(
         })?;
     }
     if let Some(parent) = path.parent() {
-        sync_dir(parent);
+        sync_dir(parent)?;
     }
     let digest = sha256_digest(bytes);
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1388,4 +1391,29 @@ fn collect_files_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn account_export_sync_dir_refuses_injected_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-acct-export-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = sync_dir(&dir)
+                .expect_err("injected folder sync failure must refuse account export dir sync");
+            assert!(matches!(err, AccountExportRefusal::Io { .. }));
+        }
+        sync_dir(&dir).expect("permitted twin must succeed");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

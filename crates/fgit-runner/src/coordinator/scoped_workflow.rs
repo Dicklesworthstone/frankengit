@@ -780,7 +780,8 @@ where
             JobOutcome::Cancelled => CheckRunConclusion::Cancelled,
             JobOutcome::TimedOut => CheckRunConclusion::TimedOut,
         };
-        let _ = self.coordinator.emit_check_fact(
+        self.coordinator.emit_check_fact_or_record_failure(
+            self.binding.run,
             CheckRunFact {
                 run_id: self.binding.run,
                 job_id: report.id.clone(),

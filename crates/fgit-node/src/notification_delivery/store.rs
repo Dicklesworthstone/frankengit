@@ -259,13 +259,13 @@ fn atomic_write_private(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), S
         return Err(format!("cannot flush {}: {err}", tmp_path.display()));
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("cannot replace {}: {err}", target.display()));
-    }
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        target,
+        "replace_notification_store",
+        "notification_delivery_store",
+    )
+    .map_err(|err| format!("cannot replace {}: {err}", target.display()))?;
     Ok(())
 }
 
@@ -512,4 +512,35 @@ fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
 
 fn decode_hex_utf8(raw: &str) -> Result<String, String> {
     String::from_utf8(decode_hex(raw)?).map_err(|_| "invalid UTF-8 in notification store".into())
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn notification_store_write_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-notif-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("routes.v1");
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(atomic_write_private(&dir, &dest, b"route\n").is_err());
+        }
+        atomic_write_private(&dir, &dest, b"route\n").expect("permitted twin must succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"route\n");
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

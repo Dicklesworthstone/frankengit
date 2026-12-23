@@ -659,9 +659,13 @@ impl<'a> DerivedIndexStore<'a> {
         let _ = fs::remove_file(&tmp_path);
         match link_result {
             Ok(()) => {
-                if let Ok(dir) = File::open(&shard) {
-                    let _ = dir.sync_all();
-                }
+                // Rebuildable derived index cache: count and log once per class
+                // without disclosing private store paths (petfr Deliver 2).
+                let _ = crate::durable_fs::sync_dir_rebuildable(
+                    &shard,
+                    "put_derived_index_shard",
+                    "rebuildable_derived_index_store",
+                );
                 Ok(PutOutcome::Created)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

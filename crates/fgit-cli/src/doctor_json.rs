@@ -398,31 +398,32 @@ fn render_repo_doctor_outcome_json_with_root(
                 non_claim: REPO_DOCTOR_NON_CLAIM,
                 passed: jb_ok,
             };
-            let (exit_code, overall, top_code, top_sev, top_rem) = if !report.is_healthy() {
-                (
-                    1_u8,
-                    "failed",
-                    authority_summary.code,
-                    authority_summary.severity,
-                    authority_summary.remediation,
-                )
-            } else if jb_ok {
-                (
-                    0_u8,
-                    "ok",
-                    "FG_DOCTOR_REPO_HEALTHY",
-                    "info",
-                    "None required; canonical authority and joint-budget ledger are healthy.",
-                )
-            } else {
-                (
-                    1_u8,
-                    "failed",
-                    "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY",
-                    "high",
-                    jb_finding.remediation,
-                )
-            };
+            let (exit_code, overall, top_code, top_sev, top_rem) =
+                if !report.is_healthy() || report.directory_sync_error().is_some() {
+                    (
+                        authority_summary.exit_code,
+                        authority_summary.overall_status,
+                        authority_summary.code,
+                        authority_summary.severity,
+                        authority_summary.remediation,
+                    )
+                } else if jb_ok {
+                    (
+                        0_u8,
+                        "ok",
+                        "FG_DOCTOR_REPO_HEALTHY",
+                        "info",
+                        "None required; canonical authority and joint-budget ledger are healthy.",
+                    )
+                } else {
+                    (
+                        1_u8,
+                        "failed",
+                        "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY",
+                        "high",
+                        jb_finding.remediation,
+                    )
+                };
             let top_basis = format!("{}; {}", authority_summary.basis, jb_finding.observed_basis);
             findings.push(jb_finding);
             if let Some((_, feat_finding)) = &storage_features_info {
@@ -497,17 +498,18 @@ fn render_repo_doctor_outcome_json_with_root(
             if let Some((_, feat_finding)) = &storage_features_info {
                 findings.push(feat_finding.clone());
             }
-            let (exit_code, overall, top_code, top_sev, top_rem) = if !report.is_healthy() {
-                (
-                    1_u8,
-                    "failed",
-                    authority_summary.code,
-                    authority_summary.severity,
-                    authority_summary.remediation,
-                )
-            } else {
-                (0_u8, "ok", rec_code, "info", rec_rem)
-            };
+            let (exit_code, overall, top_code, top_sev, top_rem) =
+                if !report.is_healthy() || report.directory_sync_error().is_some() {
+                    (
+                        authority_summary.exit_code,
+                        authority_summary.overall_status,
+                        authority_summary.code,
+                        authority_summary.severity,
+                        authority_summary.remediation,
+                    )
+                } else {
+                    (0_u8, "ok", rec_code, "info", rec_rem)
+                };
             let json = render_envelope(&EnvelopeParams {
                 overall_status: overall,
                 code: top_code,
@@ -785,6 +787,24 @@ fn append_authority_check_findings(
         findings.push(layout_finding);
     }
 
+    if let Some(dir_sync_err) = report.directory_sync_error() {
+        let dir_sync_finding = RepoDoctorFinding {
+            code: "FG_DOCTOR_DIRECTORY_SYNC_UNAVAILABLE",
+            domain: "filesystem_durability",
+            severity: "high",
+            claim_class: "CLAIM-006",
+            observed_basis: format!(
+                "durability_class=lower_durability; directory_sync_unsupported=true; detail={dir_sync_err}; filesystem refused directory sync_all() so atomic renames are not crash-durable"
+            ),
+            auto_repaired: false,
+            remediation: "Move the repository store onto a local POSIX filesystem that supports directory fsync() (ext4, XFS, ZFS, APFS) before relying on crash durability.",
+            non_claim: "Unsupported directory sync lowers crash durability and is never treated as full durability; critical custody writes refuse rather than pretending durable storage.",
+            passed: false,
+        };
+        top_basis = format!("{top_basis}; {}", dir_sync_finding.observed_basis);
+        findings.push(dir_sync_finding);
+    }
+
     if let Some(first_damage) = checks.damages.first() {
         AuthorityFindingsSummary {
             exit_code: 1,
@@ -792,6 +812,16 @@ fn append_authority_check_findings(
             code: first_damage.stable_code(),
             severity: "critical",
             remediation: first_damage.next_step(),
+            auto_repaired: checks.open_repaired_database,
+            basis: top_basis,
+        }
+    } else if checks.directory_sync_error.is_some() {
+        AuthorityFindingsSummary {
+            exit_code: 1,
+            overall_status: "degraded",
+            code: "FG_DOCTOR_DIRECTORY_SYNC_UNAVAILABLE",
+            severity: "high",
+            remediation: "Move the repository store onto a local POSIX filesystem that supports directory fsync() (ext4, XFS, ZFS, APFS) before relying on crash durability.",
             auto_repaired: checks.open_repaired_database,
             basis: top_basis,
         }
@@ -1156,9 +1186,14 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             ckpt.priority_escalated(),
         );
         let checks = rep.authority_checks();
+        let durability_class = if checks.directory_sync_error.is_none() {
+            "full"
+        } else {
+            "lower_durability"
+        };
         let _ = write!(
             out,
-            ",\"authority_checks\":{{\"healthy\":{},\"read_only_open\":{},\"open_repaired_database\":{},\"pre_migration_backup_present\":{},\"unclean_wal_detected\":{},\"unclean_wal_bytes\":{},\"db_integrity_checked\":{},\"db_integrity_error_bound\":{},\"db_integrity_error_count\":{},\"configuration_verified\":{},\"hidden_ref_policy_verified\":{},\"ref_state_verified\":{},\"refs_total\":{},\"refs_verified\":{},\"refs_bound\":{},\"refs_bound_hit\":{},\"outcome_batches_verified\":{},\"outcome_batches_bound\":{},\"outcome_batches_bound_hit\":{},\"object_closures_verified\":{},\"reached_genesis\":{},\"elapsed_ms\":{},\"damage_count\":{}}}",
+            ",\"authority_checks\":{{\"healthy\":{},\"read_only_open\":{},\"open_repaired_database\":{},\"pre_migration_backup_present\":{},\"unclean_wal_detected\":{},\"unclean_wal_bytes\":{},\"db_integrity_checked\":{},\"db_integrity_error_bound\":{},\"db_integrity_error_count\":{},\"configuration_verified\":{},\"hidden_ref_policy_verified\":{},\"ref_state_verified\":{},\"refs_total\":{},\"refs_verified\":{},\"refs_bound\":{},\"refs_bound_hit\":{},\"outcome_batches_verified\":{},\"outcome_batches_bound\":{},\"outcome_batches_bound_hit\":{},\"object_closures_verified\":{},\"reached_genesis\":{},\"elapsed_ms\":{},\"damage_count\":{},\"directory_sync_supported\":{},\"durability_class\":{}}}",
             checks.is_healthy(),
             checks.read_only_open,
             checks.open_repaired_database,
@@ -1182,6 +1217,8 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             checks.reached_genesis,
             checks.elapsed_ms,
             checks.damages.len(),
+            checks.directory_sync_error.is_none(),
+            json_quote(durability_class),
         );
     } else {
         out.push_str(",\"derived_projection_status\":null,\"outcome_checkpoint\":null,\"authority_checks\":null");

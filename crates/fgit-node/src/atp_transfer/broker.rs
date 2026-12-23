@@ -738,13 +738,13 @@ fn atomic_write_private(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), S
         return Err(format!("cannot flush {}: {err}", tmp_path.display()));
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("cannot replace {}: {err}", target.display()));
-    }
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        target,
+        "replace_atp_broker_store",
+        "atp_transfer_broker",
+    )
+    .map_err(|err| format!("cannot replace {}: {err}", target.display()))?;
     Ok(())
 }
 
@@ -934,5 +934,31 @@ mod tests {
         );
         reopened.reserve(&k4).expect("reserve k4 after recovery");
         assert!(reopened.effects().contains_key(&k4.key()));
+    }
+
+    #[test]
+    fn atp_broker_write_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-atp-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("broker.v1");
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(atomic_write_private(&dir, &dest, b"effect\n").is_err());
+        }
+        atomic_write_private(&dir, &dest, b"effect\n").expect("permitted twin must succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"effect\n");
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

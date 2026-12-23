@@ -400,13 +400,12 @@ impl SharedLedgerLock {
             return Err(err);
         }
         drop(tmp);
-        if let Err(err) = fs::rename(&tmp_path, &self.state_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Ok(dir) = File::open(&self.maintenance_root) {
-            let _ = dir.sync_all();
-        }
+        crate::durable_fs::rename_and_sync_dir(
+            &tmp_path,
+            &self.state_path,
+            "write_joint_budget_state",
+            "joint_budget_ledger",
+        )?;
         Ok(())
     }
 }
@@ -3326,5 +3325,27 @@ mod tests {
 
         let _ = node.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn joint_budget_write_state_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-joint-budget-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = SharedLedgerLock::acquire(&dir, true).unwrap().unwrap();
+        let state = SharedLedgerState::new(&JointBudgetProfile::default(), false, 1_000);
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(lock.write_state(&state).is_err());
+        }
+        lock.write_state(&state)
+            .expect("permitted twin must succeed");
+        assert!(lock.read_state().unwrap().is_some());
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

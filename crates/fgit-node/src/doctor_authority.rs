@@ -257,6 +257,9 @@ pub struct DoctorAuthorityChecks {
     pub reached_genesis: bool,
     /// Wall-clock milliseconds spent executing the bounded authority checks.
     pub elapsed_ms: u64,
+    /// Error observed when probing directory `sync_all()` on `storage_root`
+    /// (`None` when directory sync succeeded). Never treated as full durability.
+    pub directory_sync_error: Option<String>,
     /// Every authority damage finding observed during this check.
     pub damages: Vec<DoctorAuthorityDamage>,
 }
@@ -423,6 +426,8 @@ impl OneNode {
         } else {
             (false, None)
         };
+        let directory_sync_error =
+            crate::durable_fs::probe_directory_sync(&self.storage_root).err();
 
         let mut checks = DoctorAuthorityChecks {
             read_only_open: self.read_only_open,
@@ -449,6 +454,7 @@ impl OneNode {
             object_closures_verified: 0,
             reached_genesis: false,
             elapsed_ms: 0,
+            directory_sync_error,
             damages: Vec::new(),
         };
 

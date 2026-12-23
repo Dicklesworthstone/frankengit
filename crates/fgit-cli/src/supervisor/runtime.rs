@@ -836,10 +836,13 @@ impl SupervisorRuntime {
         managed.reload_seq = managed.reload_seq.saturating_add(1);
         let trigger_body = format!("reload-{generation}-{}\n", managed.reload_seq);
         if let Err(e) = write_private_file_atomic(&managed.reload_path, trigger_body.as_bytes()) {
-            let _ = write_private_file_atomic(&managed.catalog_path, previous_catalog.as_bytes());
-            return Err(format!(
-                "cannot write reload trigger {}: {e}",
-                managed.reload_path.display()
+            return Err(restore_previous_catalog(
+                &managed.catalog_path,
+                &previous_catalog,
+                format!(
+                    "cannot write reload trigger {}: {e}",
+                    managed.reload_path.display()
+                ),
             ));
         }
         let _ = send_sighup(managed.pid);
@@ -865,21 +868,24 @@ impl SupervisorRuntime {
                 }
                 if line.contains("\"type\":\"catalog_reload_refused\"") {
                     // Restore previous valid catalog on disk so on-disk state matches live listener.
-                    let _ = write_private_file_atomic(
+                    return Err(restore_previous_catalog(
                         &managed.catalog_path,
-                        previous_catalog.as_bytes(),
-                    );
-                    return Err(format!(
-                        "listener {} refused live catalog reload: {line}",
-                        managed.plan.listener_id
+                        &previous_catalog,
+                        format!(
+                            "listener {} refused live catalog reload: {line}",
+                            managed.plan.listener_id
+                        ),
                     ));
                 }
             }
         }
-        let _ = write_private_file_atomic(&managed.catalog_path, previous_catalog.as_bytes());
-        Err(format!(
-            "listener {} timed out waiting for catalog_reloaded",
-            managed.plan.listener_id
+        Err(restore_previous_catalog(
+            &managed.catalog_path,
+            &previous_catalog,
+            format!(
+                "listener {} timed out waiting for catalog_reloaded",
+                managed.plan.listener_id
+            ),
         ))
     }
 
@@ -1020,4 +1026,82 @@ pub(super) fn read_bounded_spec_file(path: &Path) -> Result<String, String> {
             .map_err(|e| format!("cannot read spec {}: {e}", path.display()))?;
     String::from_utf8(bytes)
         .map_err(|e| format!("cannot decode spec {} as UTF-8: {e}", path.display()))
+}
+
+/// Restores the previously active repository table after a failed, refused, or
+/// timed-out live reload. If restoration itself fails, returns a combined error
+/// naming both faults and the exact path of the refused table remaining on disk
+/// (`frankengit-relied-on-errors-dropped-petfr`, AC 8).
+pub(super) fn restore_previous_catalog(
+    catalog_path: &Path,
+    previous_catalog: &str,
+    primary_error: String,
+) -> String {
+    match write_private_file_atomic(catalog_path, previous_catalog.as_bytes()) {
+        Ok(()) => primary_error,
+        Err(restore_err) => {
+            eprintln!(
+                "durability_error: op=restore_previous_catalog class=supervisor_repository_table error={restore_err} retry_safe=true"
+            );
+            format!(
+                "{primary_error}; failed to restore previous repository table ({restore_err}): refused table remains on disk at {}",
+                catalog_path.display()
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod restore_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn refused_reload_reports_restore_fault_and_on_disk_path_when_readonly_and_restores_when_writable()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "fg-sup-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let catalog = dir.join("repositories.catalog");
+        let previous = "# frankengit-http-repositories-v1\n/old.git\n";
+        let refused = "# frankengit-http-repositories-v1\n/refused.git\n";
+        write_private_file_atomic(&catalog, refused.as_bytes()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let combined = restore_previous_catalog(
+                &catalog,
+                previous,
+                "listener alpha refused live catalog reload: invalid route".to_owned(),
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                combined.contains("listener alpha refused live catalog reload"),
+                "must preserve primary reload refusal: {combined}"
+            );
+            assert!(
+                combined.contains("failed to restore previous repository table"),
+                "must report restore failure: {combined}"
+            );
+            assert!(
+                combined.contains(&catalog.display().to_string()),
+                "must name the path of the refused table left on disk: {combined}"
+            );
+            assert_eq!(fs::read_to_string(&catalog).unwrap(), refused);
+        }
+
+        // Permitted twin: with a writable folder, the old table is restored byte-for-byte.
+        let primary = "listener alpha refused live catalog reload: invalid route".to_owned();
+        let err = restore_previous_catalog(&catalog, previous, primary.clone());
+        assert_eq!(err, primary);
+        assert_eq!(fs::read_to_string(&catalog).unwrap(), previous);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

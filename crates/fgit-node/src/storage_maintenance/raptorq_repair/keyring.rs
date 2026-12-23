@@ -464,14 +464,28 @@ impl RaptorKeyRing {
 
     /// Loads or (on `protect` when `create_if_missing == true`) initializes the
     /// node-managed random secret key ring at `<maintenance_root>/raptorq.key`.
-    /// Never derives secret bytes from public repository identifiers.
+    /// Never derives secret bytes from public repository identifiers, and never
+    /// overwrites an already-created key file during initialization or retry.
     pub(crate) fn load_or_init_node_managed(
         maintenance_root: &Path,
         create_if_missing: bool,
     ) -> Result<Self, StorageMaintenanceRefusal> {
         let key_path = maintenance_root.join("raptorq.key");
         match fs::symlink_metadata(&key_path) {
-            Ok(_) => Self::load_private_file(&key_path),
+            Ok(_) => {
+                if create_if_missing {
+                    crate::durable_fs::sync_dir_strict(
+                        maintenance_root,
+                        "sync_existing_raptorq_key_dir",
+                        "raptorq_repair_keyring",
+                    )
+                    .map_err(|error| StorageMaintenanceRefusal::Io {
+                        operation: "sync_existing_raptorq_key_dir",
+                        detail: error.to_string(),
+                    })?;
+                }
+                Self::load_private_file(&key_path)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if !create_if_missing {
                     return Err(StorageMaintenanceRefusal::KeyLifecycle(
@@ -479,8 +493,10 @@ impl RaptorKeyRing {
                     ));
                 }
                 let ring = Self::generate_random()?;
-                ring.save_private_file(&key_path)?;
-                Ok(ring)
+                match create_private_key_file_exclusive(&key_path, ring.serialize().as_bytes())? {
+                    true => Ok(ring),
+                    false => Self::load_private_file(&key_path),
+                }
             }
             Err(err) => Err(StorageMaintenanceRefusal::Io {
                 operation: "inspect_raptorq_key_file",
@@ -696,10 +712,12 @@ fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<(), StorageMainte
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, path)?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        crate::durable_fs::rename_and_sync_dir(
+            &tmp_path,
+            path,
+            "write_raptorq_key_file",
+            "raptorq_repair_keyring",
+        )?;
         Ok(())
     })();
     if let Err(error) = write_res {
@@ -710,6 +728,103 @@ fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<(), StorageMainte
         });
     }
     Ok(())
+}
+
+/// Atomically creates a new private (`0600`) key file without ever overwriting
+/// an existing key file (`hard_link` create-only + unlink staging + strict
+/// parent directory `sync_all()`). Returns `Ok(true)` if this call created the
+/// file, or `Ok(false)` if another writer already created it (after syncing the
+/// parent directory so the existing key is durable before reading it).
+#[cfg(unix)]
+fn create_private_key_file_exclusive(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<bool, StorageMaintenanceRefusal> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_INIT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .ok_or(StorageMaintenanceRefusal::InvalidQuery(
+            "raptorq key path must have a parent directory",
+        ))?;
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|error| StorageMaintenanceRefusal::Io {
+                operation: "create_raptorq_key_parent",
+                detail: error.to_string(),
+            })?;
+    }
+    let file_name = path.file_name().and_then(|name| name.to_str()).ok_or(
+        StorageMaintenanceRefusal::InvalidQuery("invalid raptorq key file name"),
+    )?;
+    let tmp_path = parent.join(format!(
+        ".{file_name}.init.{}.{}",
+        std::process::id(),
+        NEXT_INIT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "create_raptorq_key_stage",
+            detail: error.to_string(),
+        })?;
+    if let Err(error) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageMaintenanceRefusal::Io {
+            operation: "write_raptorq_key_stage",
+            detail: error.to_string(),
+        });
+    }
+    drop(f);
+    let created = match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            false
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageMaintenanceRefusal::Io {
+                operation: "link_raptorq_key_file",
+                detail: error.to_string(),
+            });
+        }
+    };
+    crate::durable_fs::sync_dir_strict(
+        parent,
+        "create_raptorq_key_file_exclusive",
+        "raptorq_repair_keyring",
+    )
+    .map_err(|error| StorageMaintenanceRefusal::Io {
+        operation: "create_raptorq_key_file_exclusive",
+        detail: error.to_string(),
+    })?;
+    Ok(created)
+}
+
+#[cfg(not(unix))]
+fn create_private_key_file_exclusive(
+    _path: &Path,
+    _bytes: &[u8],
+) -> Result<bool, StorageMaintenanceRefusal> {
+    Err(StorageMaintenanceRefusal::Io {
+        operation: "create_raptorq_key_file_exclusive",
+        detail: "private key custody requires the Unix profile".to_owned(),
+    })
 }
 
 #[cfg(not(unix))]
@@ -1024,5 +1139,150 @@ mod tests {
             reconstruct_microsegment(prot_a.scope(), prot_a.symbols(), &limits, &verify_a)
                 .expect("genuine secret A must verify and reconstruct");
         assert_eq!(verified.bytes(), seg.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_init_and_rotate_refuse_dir_sync_failure_and_retry_never_replaces_key() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-keyring-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // AC 1: Injected folder sync failure during initial creation reports an error.
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = RaptorKeyRing::load_or_init_node_managed(&root, true)
+                .expect_err("dir sync failure during key creation must return error");
+            assert!(matches!(err, StorageMaintenanceRefusal::Io { .. }));
+        }
+        // Record the exact bytes that became visible before the injected dir-sync failure
+        // (simulating a crash between link/rename and folder sync — AC 4).
+        let key_path = root.join("raptorq.key");
+        let on_disk_after_crash = fs::read(&key_path).unwrap();
+
+        // AC 2: Retry completes cleanly, leaves exactly one file, and NEVER replaces the key!
+        let retried = RaptorKeyRing::load_or_init_node_managed(&root, true)
+            .expect("retry after dir sync failure must succeed");
+        assert_eq!(
+            retried.serialize().as_bytes(),
+            on_disk_after_crash.as_slice(),
+            "retry MUST preserve the existing repair key and never replace it with a different key"
+        );
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one key file must exist");
+
+        // AC 1 + AC 2 on rotation save: injected failure refuses, retry completes cleanly with intact ring.
+        let mut rotated = retried.clone();
+        rotated.rotate([0xCC; 32]).unwrap();
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(rotated.save_private_file(&key_path).is_err());
+        }
+        rotated.save_private_file(&key_path).unwrap();
+        let reopened = RaptorKeyRing::load_private_file(&key_path).unwrap();
+        assert_eq!(reopened.serialize(), rotated.serialize());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().filter_map(Result::ok).count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_crash_between_rename_and_dir_sync_child_helper() {
+        let Some(root_os) = std::env::var_os("FGIT_TEST_KEYRING_CRASH_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root_os);
+        let mode = std::env::var("FGIT_TEST_KEYRING_CRASH_MODE").unwrap_or_default();
+        if mode == "rotate" {
+            let key_path = root.join("raptorq.key");
+            let mut ring = RaptorKeyRing::load_private_file(&key_path).unwrap();
+            ring.rotate([0xDD; 32]).unwrap();
+            let _ = ring.save_private_file(&key_path);
+        } else {
+            let _ = RaptorKeyRing::load_or_init_node_managed(&root, true);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_process_kill_between_rename_and_dir_sync_reopens_complete_state() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-keyring-crash-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        // Phase 1: kill child between exclusive link and folder sync during initial key creation.
+        let status = Command::new(&exe)
+            .arg("keyring_crash_between_rename_and_dir_sync_child_helper")
+            .arg("--nocapture")
+            .env("FGIT_TEST_KEYRING_CRASH_ROOT", &root)
+            .env("FGIT_TEST_KEYRING_CRASH_MODE", "init")
+            .env(
+                crate::durable_fs::CRASH_BEFORE_DIR_SYNC_ENV,
+                "create_raptorq_key_file_exclusive",
+            )
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "child process must terminate abruptly between link and folder sync"
+        );
+        let key_path = root.join("raptorq.key");
+        let existing_bytes = fs::read(&key_path).ok();
+        let reopened = RaptorKeyRing::load_or_init_node_managed(&root, true)
+            .expect("reopen after crash between link and folder sync must succeed");
+        if let Some(bytes) = existing_bytes {
+            assert_eq!(
+                reopened.serialize().as_bytes(),
+                bytes.as_slice(),
+                "reopen must preserve the complete new key and never replace it"
+            );
+        }
+
+        // Phase 2: kill child between rename and folder sync during key rotation.
+        let old_serialized = reopened.serialize();
+        let mut expected_rotated = reopened.clone();
+        expected_rotated.rotate([0xDD; 32]).unwrap();
+        let new_serialized = expected_rotated.serialize();
+        let status2 = Command::new(&exe)
+            .arg("keyring_crash_between_rename_and_dir_sync_child_helper")
+            .arg("--nocapture")
+            .env("FGIT_TEST_KEYRING_CRASH_ROOT", &root)
+            .env("FGIT_TEST_KEYRING_CRASH_MODE", "rotate")
+            .env(
+                crate::durable_fs::CRASH_BEFORE_DIR_SYNC_ENV,
+                "write_raptorq_key_file",
+            )
+            .status()
+            .unwrap();
+        assert!(
+            !status2.success(),
+            "child process must terminate abruptly between rotation rename and folder sync"
+        );
+        let after_rotate_crash = RaptorKeyRing::load_private_file(&key_path)
+            .expect("key file after crash must decode cleanly");
+        let after_serialized = after_rotate_crash.serialize();
+        assert!(
+            after_serialized == old_serialized || after_serialized == new_serialized,
+            "reopened key file must equal either the complete old state or the complete new state"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

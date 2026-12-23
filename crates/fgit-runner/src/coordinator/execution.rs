@@ -435,7 +435,8 @@ impl WorkflowCoordinator {
                 .insert(job_id.to_owned(), JobStatus::Running);
             run.job_attempts.insert(job_id.to_owned(), attempt);
         }
-        let _ = self.emit_check_fact(
+        self.emit_check_fact_or_record_failure(
+            run_id,
             CheckRunFact {
                 run_id,
                 job_id: job_id.to_owned(),

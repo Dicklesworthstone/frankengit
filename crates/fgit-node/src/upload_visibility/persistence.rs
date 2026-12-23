@@ -277,9 +277,13 @@ pub(super) fn store_persisted_projection(
         }
         fs::rename(&tmp_path, &path).map_err(|err| format!("rename persisted file: {err}"))?;
         Checkpoint::record(projection, &encoded);
-        if let Ok(dir_file) = File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
+        // Rebuildable upload-visibility cache: count and log once per class
+        // without disclosing private store paths (petfr Deliver 2).
+        let _ = crate::durable_fs::sync_dir_rebuildable(
+            dir,
+            "persist_upload_visibility",
+            "rebuildable_upload_visibility",
+        );
         Ok(true)
     })();
     if !matches!(write_result, Ok(true)) {

@@ -111,6 +111,8 @@ pub fn write_private_file_atomic(dest: &Path, contents: &[u8]) -> io::Result<()>
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    let dir = fs::File::open(parent)?;
+    dir.sync_all()?;
     Ok(())
 }
 

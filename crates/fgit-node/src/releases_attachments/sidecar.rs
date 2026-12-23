@@ -11,7 +11,7 @@
 //! publishing canonical release/attachment events.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -950,16 +950,16 @@ fn write_atomic_private_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseAtt
         });
     }
     drop(file);
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        ReleaseAttachmentRefusal::CustodyIo {
-            operation: "rename_sidecar_file",
-            detail: err.to_string(),
-        }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp,
+        path,
+        "rename_sidecar_file",
+        "release_attachment_sidecar",
+    )
+    .map_err(|err| ReleaseAttachmentRefusal::CustodyIo {
+        operation: "rename_sidecar_file",
+        detail: err.to_string(),
     })?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
     Ok(())
 }
 
@@ -1298,5 +1298,36 @@ impl<'a> JsonParser<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_atomic_write_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-sidecar-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("sidecar.json");
+
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = write_atomic_private_file(&dest, b"{}")
+                .expect_err("injected folder sync failure must refuse sidecar write");
+            assert!(matches!(err, ReleaseAttachmentRefusal::CustodyIo { .. }));
+        }
+        write_atomic_private_file(&dest, b"{}").expect("permitted twin must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"{}");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().filter_map(Result::ok).count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -1502,9 +1502,11 @@ fn purge_directory_tree_depth(
             }
         }
     }
-    if let Ok(d) = OpenOptions::new().read(true).open(dir) {
-        let _ = d.sync_all();
-    }
+    crate::durable_fs::sync_dir_strict(dir, "purge_account_dir", "account_deletion_purge")
+        .map_err(|err| AccountDeletionRefusal::Io {
+            operation: "sync_purged_dir",
+            detail: format!("{}: {err}", dir.display()),
+        })?;
     Ok((files_removed, bytes_reclaimed))
 }
 
@@ -1567,5 +1569,31 @@ mod tests {
         assert_eq!(after.marker_hits, 0);
         assert_eq!(after.files_scanned, 0);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn purge_directory_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-acct-close-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("secret.dat"), b"gone").unwrap();
+
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = purge_directory_tree_contents(&dir, None)
+                .expect_err("injected folder sync failure must refuse account purge");
+            assert!(matches!(err, AccountDeletionRefusal::Io { .. }));
+        }
+        purge_directory_tree_contents(&dir, None).expect("permitted twin must succeed");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().filter_map(Result::ok).count(),
+            0
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

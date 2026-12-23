@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -711,10 +711,14 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), GraphAncestryRefus
             detail: err.to_string(),
         }
     })?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        // Rebuildable derived ancestry cache: count and log once per class
+        // without disclosing private store paths (petfr Deliver 2).
+        let _ = crate::durable_fs::sync_dir_rebuildable(
+            parent,
+            "persist_ancestry_metadata",
+            "rebuildable_ancestry_metadata",
+        );
     }
     Ok(())
 }

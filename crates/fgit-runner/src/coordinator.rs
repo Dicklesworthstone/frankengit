@@ -220,11 +220,29 @@ pub enum RunStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunOutcome {
     Succeeded,
-    Failed { failed_jobs: Vec<String> },
-    Cancelled { reason: CancellationReason },
-    TimedOut { elapsed: Duration, limit: Duration },
-    ContainmentFailure { detail: String },
-    Invalidated { reason: String },
+    Failed {
+        failed_jobs: Vec<String>,
+    },
+    Cancelled {
+        reason: CancellationReason,
+    },
+    TimedOut {
+        elapsed: Duration,
+        limit: Duration,
+    },
+    ContainmentFailure {
+        detail: String,
+    },
+    Invalidated {
+        reason: String,
+    },
+    /// One or more job check results could not be published to the obligation
+    /// ledger; the run is never reported as passed and the unpublished checks
+    /// can be retried once capacity is restored (`frankengit-relied-on-errors-dropped-petfr`).
+    CheckPublicationFailed {
+        failed_jobs: Vec<String>,
+        reason: String,
+    },
 }
 impl RunOutcome {
     #[must_use]
@@ -240,8 +258,18 @@ impl RunOutcome {
             Self::TimedOut { .. } => "timed_out",
             Self::ContainmentFailure { .. } => "containment_failure",
             Self::Invalidated { .. } => "invalidated",
+            Self::CheckPublicationFailed { .. } => "result_not_recorded",
         }
     }
+}
+
+/// A check publication fact that could not be recorded in the obligation ledger
+/// and remains pending retry with an explicit refusal reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpublishedCheckFact {
+    pub fact: CheckRunFact,
+    pub authority_head: Commitment,
+    pub reason: String,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JobStatus {
@@ -475,6 +503,9 @@ pub struct ActiveRun {
     /// The scheduler and native executor evaluate dependency predicates over
     /// the same data, never over a still-live workspace or provisional capture.
     pub job_output_values: BTreeMap<String, OutputValues>,
+    /// Check publication facts whose obligation-ledger admission failed and
+    /// await explicit retry (`frankengit-relied-on-errors-dropped-petfr`).
+    pub unpublished_check_facts: Vec<UnpublishedCheckFact>,
     pub concurrency_group: Option<String>,
     pub execution_profile: CoordinatorExecutionProfile,
 }
@@ -587,6 +618,102 @@ impl WorkflowCoordinator {
         self.outbox_facts.push(fact);
         self.sync_obligations();
         Ok(())
+    }
+
+    /// Emits a check fact and, on ledger/publication refusal, retains it in
+    /// `run.unpublished_check_facts` with an explicit `"result not recorded"`
+    /// reason rather than silently dropping the error.
+    pub(super) fn emit_check_fact_or_record_failure(
+        &mut self,
+        run_id: WorkflowRunId,
+        fact: CheckRunFact,
+        authority_head: Commitment,
+    ) -> bool {
+        match self.emit_check_fact(fact.clone(), authority_head) {
+            Ok(()) => true,
+            Err(error) => {
+                let reason = format!(
+                    "result not recorded: check publication for job {} refused ({error})",
+                    fact.job_id
+                );
+                eprintln!(
+                    "durability_error: op=emit_check_fact class=workflow_check_publication job={} error={error} retry_safe=true",
+                    fact.job_id
+                );
+                if let Some(run) = self.active_runs.get_mut(&run_id) {
+                    let already_tracked = run.unpublished_check_facts.iter().any(|existing| {
+                        existing.fact.job_id == fact.job_id
+                            && existing.fact.status == fact.status
+                            && existing.fact.conclusion == fact.conclusion
+                    });
+                    if !already_tracked {
+                        run.unpublished_check_facts.push(UnpublishedCheckFact {
+                            fact,
+                            authority_head,
+                            reason,
+                        });
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Retries every unpublished check publication for `run_id`.
+    ///
+    /// Each successfully published check is removed from
+    /// `unpublished_check_facts` so retries publish **exactly one** check per
+    /// unpublished fact. Once all pending facts are published, a run that ended
+    /// in [`RunOutcome::CheckPublicationFailed`] is finalized with its true
+    /// underlying job outcome.
+    pub fn retry_unpublished_check_facts(
+        &mut self,
+        run_id: WorkflowRunId,
+    ) -> Result<usize, CoordinatorRefusal> {
+        let pending = {
+            let run = self
+                .active_runs
+                .get_mut(&run_id)
+                .ok_or(CoordinatorRefusal::RunNotFound(run_id))?;
+            std::mem::take(&mut run.unpublished_check_facts)
+        };
+        let mut published = 0usize;
+        let mut remaining = Vec::new();
+        let mut first_error: Option<CoordinatorRefusal> = None;
+        for mut item in pending {
+            match self.emit_check_fact(item.fact.clone(), item.authority_head) {
+                Ok(()) => {
+                    published = published.saturating_add(1);
+                }
+                Err(error) => {
+                    item.reason = format!(
+                        "result not recorded: check publication for job {} refused ({error})",
+                        item.fact.job_id
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    remaining.push(item);
+                }
+            }
+        }
+        if let Some(run) = self.active_runs.get_mut(&run_id) {
+            run.unpublished_check_facts = remaining;
+            if run.unpublished_check_facts.is_empty()
+                && matches!(
+                    run.status,
+                    RunStatus::Terminal(RunOutcome::CheckPublicationFailed { .. })
+                )
+            {
+                run.status = RunStatus::Running;
+            }
+        }
+        self.check_and_finalize_run(run_id);
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(published)
+        }
     }
 
     pub fn enqueue_run(
@@ -708,6 +835,7 @@ impl WorkflowCoordinator {
                 job_receipts: BTreeMap::new(),
                 job_outputs: BTreeMap::new(),
                 job_output_values: BTreeMap::new(),
+                unpublished_check_facts: Vec::new(),
                 concurrency_group,
                 execution_profile,
             },
@@ -859,7 +987,7 @@ impl WorkflowCoordinator {
             run.authority_head
         };
         for fact in skipped_facts {
-            let _ = self.emit_check_fact(fact, authority_head);
+            self.emit_check_fact_or_record_failure(run_id, fact, authority_head);
         }
     }
 
@@ -897,7 +1025,8 @@ impl WorkflowCoordinator {
         if let Some(receipt) = receipt {
             run.job_receipts.insert(job_id.to_owned(), receipt);
         }
-        let _ = self.emit_check_fact(
+        self.emit_check_fact_or_record_failure(
+            run_id,
             CheckRunFact {
                 run_id,
                 job_id: job_id.to_owned(),
@@ -924,6 +1053,26 @@ impl WorkflowCoordinator {
                 .iter()
                 .all(|j| matches!(run.job_statuses.get(&j.id), Some(JobStatus::Terminal(_))))
             {
+                if !run.unpublished_check_facts.is_empty() {
+                    let mut failed_jobs: Vec<String> = run
+                        .unpublished_check_facts
+                        .iter()
+                        .map(|item| item.fact.job_id.clone())
+                        .collect();
+                    failed_jobs.sort();
+                    failed_jobs.dedup();
+                    let reason = run
+                        .unpublished_check_facts
+                        .iter()
+                        .map(|item| item.reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    run.status = RunStatus::Terminal(RunOutcome::CheckPublicationFailed {
+                        failed_jobs,
+                        reason,
+                    });
+                    return;
+                }
                 let failed_jobs = run
                     .job_statuses
                     .iter()
@@ -1044,6 +1193,22 @@ impl WorkflowCoordinator {
         };
         Ok(outcome)
     }
+    #[cfg(test)]
+    pub(crate) fn test_exhaust_egress_budget(&mut self) -> fgit_resource::BudgetGrant {
+        let available = self
+            .ledger
+            .ledger()
+            .available()
+            .get(fgit_resource::Grade::EgressBytes);
+        self.ledger
+            .ledger()
+            .grant(fgit_resource::ResourceVector::single(
+                fgit_resource::Grade::EgressBytes,
+                available,
+            ))
+            .expect("exhaust all remaining egress budget")
+    }
+
     pub fn verify_quiescence(&self) -> Result<(), CoordinatorRefusal> {
         self.ledger.verify_quiescence()
     }

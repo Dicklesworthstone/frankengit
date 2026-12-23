@@ -85,6 +85,7 @@ pub use coherence::{
     check_repository_sheaf_coherence_at_storage,
 };
 pub mod degradation_runtime;
+pub mod durable_fs;
 pub mod escrow_sync;
 pub use degradation_runtime::{
     AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
@@ -11685,6 +11686,13 @@ impl DoctorReport {
     #[must_use]
     pub const fn root_layout(&self) -> Option<fgit_types::RootLayoutVersion> {
         self.authority_checks.root_layout
+    }
+
+    /// Error observed when probing directory `sync_all()` on the storage root
+    /// (`None` when folder sync is supported). Never treated as full durability.
+    #[must_use]
+    pub fn directory_sync_error(&self) -> Option<&str> {
+        self.authority_checks.directory_sync_error.as_deref()
     }
 
     /// Returns `true` when every bounded authority check succeeded with zero

@@ -32,7 +32,7 @@ use crate::{NodeRequestContext, OneNode, StreamBundleExportQuery};
 
 use super::format::{
     archive_page_filename, build_archive_href, canonicalize_json_ecma262, create_private_subdir,
-    format_snapshot_token, hex_32, json_quote_ecma262, sync_dir, write_new_private_file,
+    format_snapshot_token, hex_32, json_quote_ecma262, write_new_private_file,
 };
 use super::{
     AccountExportBounds, AccountExportRefusal, DISCUSSION_ARCHIVE_SCHEMA, ExportBoundKind,
@@ -221,14 +221,16 @@ pub async fn export_git_part_in(
             });
         }
     }
-    fs::rename(&stage_path, &final_path).map_err(|err| {
-        let _ = fs::remove_file(&stage_path);
-        AccountExportRefusal::Io {
-            operation: "publish_git_bundle",
-            detail: err.to_string(),
-        }
+    crate::durable_fs::rename_and_sync_dir(
+        &stage_path,
+        &final_path,
+        "publish_git_bundle",
+        "account_export_git_bundle",
+    )
+    .map_err(|err| AccountExportRefusal::Io {
+        operation: "publish_git_bundle",
+        detail: err.to_string(),
     })?;
-    sync_dir(repo_dir);
 
     // Count exact visible refs at the bundle's exact snapshot head.
     let ref_count = count_visible_refs_at_head(node, request, &visibility, selected.head())

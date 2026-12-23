@@ -428,13 +428,12 @@ fn rewrite_private_file_atomic(path: &Path, content: &str) -> io::Result<()> {
         return Err(err);
     }
     drop(tmp);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        path,
+        "rewrite_deprovision_file",
+        "account_principal_deprovision",
+    )?;
     Ok(())
 }
 
@@ -2245,5 +2244,36 @@ impl OneNode {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn deprovision_rewrite_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-deprov-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("credentials.txt");
+
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = rewrite_private_file_atomic(&dest, "cleaned\n")
+                .expect_err("injected folder sync failure must refuse deprovision rewrite");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+        rewrite_private_file_atomic(&dest, "cleaned\n").expect("permitted twin must succeed");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "cleaned\n");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().filter_map(Result::ok).count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

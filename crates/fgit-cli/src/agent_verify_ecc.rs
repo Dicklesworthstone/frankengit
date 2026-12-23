@@ -577,16 +577,13 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), Stri
         return Err(format!("unable to write {}: {err}", tmp_path.display()));
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "unable to rename temp file to {}: {err}",
-            path.display()
-        ));
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    fgit_node::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        path,
+        "write_verified_ecc_attestation",
+        "agent_ecc_attestation",
+    )
+    .map_err(|err| format!("unable to atomically store {}: {err}", path.display()))?;
     Ok(())
 }
 

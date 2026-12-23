@@ -3,7 +3,7 @@
 //! `DUR-002 -> DUR-002-STRIPED-V2` migration on `OneNode` (`frankengit-738g`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -322,14 +322,17 @@ fn write_file_atomic_cancellable(
     drop(file);
 
     ensure_live(request, caller_live)?;
-    fs::rename(&pending, dest).map_err(|error| StorageMaintenanceRefusal::Io {
+    crate::durable_fs::rename_and_sync_dir(
+        &pending,
+        dest,
+        "rename_striped_file",
+        "raptorq_repair_striped",
+    )
+    .map_err(|error| StorageMaintenanceRefusal::Io {
         operation: "rename_striped_file",
         detail: error.to_string(),
     })?;
     guard.disarm();
-    if let Ok(parent_file) = File::open(dir) {
-        let _ = parent_file.sync_all();
-    }
     Ok(())
 }
 
@@ -1034,4 +1037,47 @@ pub fn striped_profile_active_path(storage_root: &Path) -> PathBuf {
 #[must_use]
 pub fn key_commitment_hex(meta: ProtectedKeyMetadata) -> String {
     hex_encode(&meta.key_commitment)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn striped_atomic_write_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-striped-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let node = crate::OneNode::init(crate::NodeConfig::new(
+            root.join("repo"),
+            fgit_types::TenantId::from_bytes([0x11; 16]),
+            fgit_types::RepositoryId::from_bytes([0x22; 16]),
+        ))
+        .unwrap();
+        let req = node.request_context();
+        let dest = work.join("shard.bin");
+        let mut live = || true;
+
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err =
+                write_file_atomic_cancellable(&work, &dest, b"striped-payload", &req, &mut live)
+                    .expect_err("injected folder sync failure must refuse striped write");
+            assert!(matches!(err, StorageMaintenanceRefusal::Io { .. }));
+        }
+        write_file_atomic_cancellable(&work, &dest, b"striped-payload", &req, &mut live)
+            .expect("permitted twin must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"striped-payload");
+        assert_eq!(
+            fs::read_dir(&work).unwrap().filter_map(Result::ok).count(),
+            1
+        );
+        let _ = node.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

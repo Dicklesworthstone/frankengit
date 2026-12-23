@@ -8,7 +8,7 @@
 //! traces to `fgit-proof-bridge` (`L2`, Lean 4.32.0 `Refinement.lean`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1031,12 +1031,13 @@ fn write_atomic_file(path: &Path, content: &[u8]) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+    fgit_node::durable_fs::rename_and_sync_dir(
+        &tmp,
+        path,
+        "write_ldfi_artifact",
+        "lab_ldfi_report",
+    )
+    .map_err(|e| format!("rename and sync {}: {e}", path.display()))?;
     Ok(())
 }
 

@@ -9,7 +9,7 @@
 //! to quiescence with zero leaked obligations on Asupersync cancellation/shutdown.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -412,13 +412,12 @@ fn write_telemetry_file_atomic(
         return Err(err);
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Ok(parent) = File::open(&dir) {
-        let _ = parent.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp,
+        &dest,
+        "persist_outcome_checkpoint_telemetry",
+        "outcome_checkpoint_scheduler",
+    )?;
     Ok(())
 }
 
@@ -443,6 +442,7 @@ fn now_unix_ms() -> u64 {
 pub struct AutoOutcomeCheckpointState {
     telemetry: PersistedTelemetry,
     last_persisted: Option<PersistedTelemetry>,
+    last_persist_error: Option<String>,
     budget_backoff_until_ms: u64,
     checkpoint_attempts_total: u64,
     telemetry_writes_total: u64,
@@ -456,6 +456,7 @@ impl AutoOutcomeCheckpointState {
         let has_existing = telemetry_path(storage_root).is_file();
         Self {
             last_persisted: has_existing.then(|| telemetry.clone()),
+            last_persist_error: None,
             telemetry,
             budget_backoff_until_ms: 0,
             checkpoint_attempts_total: 0,
@@ -515,13 +516,25 @@ impl AutoOutcomeCheckpointState {
         self.telemetry.backoff_attempts_on_head
     }
 
+    /// Last durability error observed when persisting scheduler telemetry, if any.
+    #[must_use]
+    pub fn last_persist_error(&self) -> Option<&str> {
+        self.last_persist_error.as_deref()
+    }
+
     fn persist_if_changed(&mut self, storage_root: &Path) {
         if self.last_persisted.as_ref() == Some(&self.telemetry) {
             return;
         }
-        if write_telemetry_file_atomic(storage_root, &self.telemetry).is_ok() {
-            self.last_persisted = Some(self.telemetry.clone());
-            self.telemetry_writes_total = self.telemetry_writes_total.saturating_add(1);
+        match write_telemetry_file_atomic(storage_root, &self.telemetry) {
+            Ok(()) => {
+                self.last_persisted = Some(self.telemetry.clone());
+                self.last_persist_error = None;
+                self.telemetry_writes_total = self.telemetry_writes_total.saturating_add(1);
+            }
+            Err(err) => {
+                self.last_persist_error = Some(err.to_string());
+            }
         }
     }
 }
@@ -1237,4 +1250,42 @@ fn run_worker_loop(
     node.shutdown()
         .map_err(|err| format!("shutdown auto outcome checkpoint child node: {err}"))?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_checkpoint_telemetry_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-ckpt-sched-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut state = AutoOutcomeCheckpointState::load_for_storage(&root);
+        state.telemetry.auto_checkpoints_published = 1;
+
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(write_telemetry_file_atomic(&root, &state.telemetry).is_err());
+        }
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            state.persist_if_changed(&root);
+            assert!(
+                state.last_persist_error().is_some(),
+                "failed folder sync must record error without counting as persisted"
+            );
+            assert_eq!(state.telemetry_writes_total(), 0);
+        }
+        state.persist_if_changed(&root);
+        assert!(state.last_persist_error().is_none());
+        assert_eq!(state.telemetry_writes_total(), 1);
+        let reloaded = AutoOutcomeCheckpointState::load_for_storage(&root);
+        assert_eq!(reloaded.auto_checkpoints_published(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

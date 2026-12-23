@@ -2260,10 +2260,12 @@ impl CapacityQuotaStore {
             std::process::id()
         );
         let target = self.state_dir.join(&name);
-        fs::rename(ledger_path, &target)?;
-        if let Ok(dir) = File::open(&self.state_dir) {
-            let _ = dir.sync_all();
-        }
+        crate::durable_fs::rename_and_sync_dir(
+            ledger_path,
+            &target,
+            "quarantine_unreadable_ledger",
+            "capacity_quota_ledger",
+        )?;
         Ok(name)
     }
 
@@ -2684,13 +2686,12 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     drop(tmp);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    crate::durable_fs::rename_and_sync_dir(
+        &tmp_path,
+        path,
+        "write_capacity_quota_file",
+        "capacity_quota_state",
+    )?;
     Ok(())
 }
 
@@ -3659,5 +3660,50 @@ mod tests {
                 .expect_err("malformed date must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "date={bad}");
         }
+    }
+
+    #[test]
+    fn capacity_quota_writes_and_quarantine_refuse_dir_sync_failure() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fg-capquota-dirsync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_dir = root.join("writes");
+        fs::create_dir_all(&write_dir).unwrap();
+        let dest = write_dir.join("state.v1");
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(write_private_atomic(&dest, b"cap\n").is_err());
+        }
+        write_private_atomic(&dest, b"cap\n").expect("permitted twin must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"cap\n");
+        assert_eq!(
+            fs::read_dir(&write_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+
+        let qdir = root.join("quarantine");
+        let store = CapacityQuotaStore::open(qdir.clone()).unwrap();
+        fs::write(qdir.join(LEDGER_FILE), b"corrupt-unparseable").unwrap();
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(
+                store.repair_unreadable_ledger().is_err(),
+                "quarantine dir sync failure must propagate"
+            );
+        }
+        // After quarantine rename succeeded before dir sync failed, ledger file was moved;
+        // write a fresh corrupt ledger to verify the permitted twin succeeds end-to-end.
+        fs::write(qdir.join(LEDGER_FILE), b"corrupt-unparseable-2").unwrap();
+        let rep = store
+            .repair_unreadable_ledger()
+            .expect("permitted twin must repair cleanly");
+        assert!(rep.repaired);
+        let _ = fs::remove_dir_all(&root);
     }
 }

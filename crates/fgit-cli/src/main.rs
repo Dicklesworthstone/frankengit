@@ -2498,6 +2498,11 @@ fn print_doctor_authority_report(
             checks.unclean_wal_bytes
         );
     }
+    if let Some(dir_sync_err) = &checks.directory_sync_error {
+        println!(
+            "durability_class: lower_durability (directory_sync_unsupported: {dir_sync_err}; atomic renames are not crash-durable on this filesystem)"
+        );
+    }
     for damage in &checks.damages {
         println!(
             "damage [{}] kind={}: {}",
@@ -2508,7 +2513,7 @@ fn print_doctor_authority_report(
         println!("  affects: {}", damage.affects());
         println!("  next_step: {}", damage.next_step());
     }
-    if checks.is_healthy() {
+    if checks.is_healthy() && checks.directory_sync_error.is_none() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
