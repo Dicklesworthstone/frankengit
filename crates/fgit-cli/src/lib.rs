@@ -1575,7 +1575,7 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
         && !meta.is_dir()
     {
         return Err(CliRefusal::InitStorageNotDirectory(Box::new(
-            storage_root.to_path_buf(),
+            PathBuf::from(storage_root),
         )));
     }
     let configuration =
@@ -1597,7 +1597,7 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
         Ok(pair) => pair,
         Err(fgit_node::NodeRefusal::HeadInitializationConflict) => {
             let existing_format = OneNode::open_existing_read_only(NodeConfig::new(
-                storage_root.to_path_buf(),
+                PathBuf::from(storage_root),
                 tenant_id,
                 repository_id,
             ))
@@ -1608,7 +1608,7 @@ fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
                 fmt
             });
             return Err(CliRefusal::InitConflict {
-                storage: Box::new(storage_root.to_path_buf()),
+                storage: Box::new(PathBuf::from(storage_root)),
                 existing_format,
                 requested_format: format,
             });

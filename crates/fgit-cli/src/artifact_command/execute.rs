@@ -127,13 +127,13 @@ fn load_check_receipt_json(
         None,
         live,
     )
-    .map_err(|_| ArtifactStorageError::CorruptPayload)?;
+    .map_err(|_| ArtifactStorageError::InvalidEncoding)?;
     let trust = fgit_runner::RunnerText::parse("trust_domain", &options.trust)
         .map(fgit_runner::TrustDomain::new)
         .map_err(|_| ArtifactStorageError::UnsafePath)?;
     let found = output_store
         .retained_execution_by_receipt_digest(&trust, *receipt_digest)
-        .map_err(|_| ArtifactStorageError::CorruptPayload)?;
+        .map_err(|_| ArtifactStorageError::InvalidEncoding)?;
     Ok(found.map(|execution| output::format_check_receipt(execution.receipt())))
 }
 

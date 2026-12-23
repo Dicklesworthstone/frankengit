@@ -537,6 +537,7 @@ impl HttpServiceFlags {
 }
 
 struct Options {
+    storage_root: PathBuf,
     config: NodeConfig,
     tenant: TenantId,
     repository: RepositoryId,
@@ -1301,6 +1302,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             .map_err(|e| format!("invalid auto-checkpoint configuration: {e}"))?;
     }
     Ok(Options {
+        storage_root: PathBuf::from(&arguments[0]),
         config,
         tenant,
         repository,
@@ -1467,7 +1469,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     #[cfg(not(target_os = "linux"))]
     let workflow_enabled = false;
     let workflow_non_green = Cell::new(false);
-    let storage_root = options.config.storage_root().to_path_buf();
+    let storage_root = options.storage_root;
     let mut node = OneNode::open_existing(options.config).map_err(|error| match error {
         fgit_node::NodeRefusal::AuthorityHeadAbsent => {
             if !storage_root.exists() {
