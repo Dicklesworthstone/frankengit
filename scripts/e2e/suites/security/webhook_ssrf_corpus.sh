@@ -343,7 +343,16 @@ def open_issue_and_latest_outbox(num):
         "--expected-version", "0", "--title", f"Rotation issue {num}", "--body", f"Payload {num}",
     ])
     outbox = run(["webhook", "outbox", repo, tenant, repo_id, "--trusted-local"])
-    entries = [json.loads(ln) for ln in outbox.splitlines() if ln.strip() and '"delivery_id"' in ln]
+    entries = []
+    for ln in outbox.splitlines():
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        doc = json.loads(ln)
+        if isinstance(doc.get("entries"), list):
+            entries.extend(doc["entries"])
+        elif "delivery_id" in doc:
+            entries.append(doc)
     if not entries:
         raise RuntimeError(f"no outbox entries after issue {num}: {outbox}")
     last = entries[-1]
