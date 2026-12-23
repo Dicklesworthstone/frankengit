@@ -104,7 +104,7 @@ fge_assert_eq GENSESS-009 "$(($(wc -l <"$HIDDEN") * 2))" \
   "$(grep -c '^FAIL hidden-.*an answer of fg shows a hidden ref' "$FGE_LAST_STDOUT_FILE" || true)" \
   'every session with hidden refs fails when fg does not apply the rules'
 fge_assert_cmd GENSESS-010 'the search for hidden refs finds the one that stock Git itself names' \
-  jq -es '[.[] | select(.stock_shows == ["refs/x/y/z"])] | length == 2' "$RECORDS"
+  python3 -IB -c 'import json, sys; rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]; sys.exit(0 if sum(1 for r in rows if r.get("stock_shows") == ["refs/x/y/z"]) == 2 else 1)' "$RECORDS"
 
 campaign=0
 fge_capture campaign sessions campaign --ndjson "$RECORDS" \
@@ -119,7 +119,7 @@ fge_assert_exit GENSESS-005 0 "$campaign" \
 fge_assert_exit GENSESS-006 0 "$history" \
   'with 5 clients and random kills every branch history is linearizable, and a planted loss is found'
 fge_assert_eq GENSESS-007 "$((PER_FORMAT * 2))" \
-  "$(jq -r 'select(.seed >= 0) | .seed' "$RECORDS" | sort -un | wc -l)" \
+  "$(python3 -IB -c 'import json, sys; print(len({r["seed"] for line in open(sys.argv[1], encoding="utf-8") if line.strip() for r in (json.loads(line),) if isinstance(r.get("seed"), int) and r["seed"] >= 0}))' "$RECORDS")" \
   'every planned session left records'
 fge_assert_cmd GENSESS-008 'the logs hold no credential and no repository id' \
   bash -c '! grep -Eq "Bearer|(11){16}|(22){16}|(33){16}" "$@"' _ "$RECORDS" "$HISTORIES"

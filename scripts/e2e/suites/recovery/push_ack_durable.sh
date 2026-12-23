@@ -38,7 +38,7 @@ NDJSON_REL="push_ack_durable.ndjson"
 NDJSON="$FGE_ARTIFACT_DIR/$NDJSON_REL"
 BENCH_REL="push_ack_durable_bench.json"
 BENCH="$FGE_ARTIFACT_DIR/$BENCH_REL"
-SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+SHA="${FGE_REVISION:-unknown}"
 
 EXTRA_ARGS=()
 BEFORE_BIN="${OLD_FG_BIN:-${BEFORE_FG_BIN:-}}"

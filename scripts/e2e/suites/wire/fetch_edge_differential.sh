@@ -20,6 +20,7 @@ readonly ORACLE_PIN=git-2.54.0
 
 fge_init wire-fetch-edge-differential
 fge_kind e2e-binary
+fge_context helper_runtime python3
 fge_context bead frankengit-deepen-hides-history-kv3ag
 fge_context related_bead frankengit-peeled-tag-order-nmozk
 fge_context evidence_class differential
@@ -42,7 +43,7 @@ matrix_exit=0
 fge_capture fetch-edge-matrix python3 -IB "${REPOSITORY_ROOT}/scripts/e2e/helpers/fetch_edge_differential.py" \
   --fg "${FG_BIN}" --work "${WORK}/cases" --ndjson "${RECORDS}" \
   --oracle "${ORACLE}" --pin "${ORACLE_PIN}" \
-  --source-sha "$(git -C "${REPOSITORY_ROOT}" rev-parse HEAD)" || matrix_exit=$?
+  --source-sha "${FGE_REVISION:-unknown}" || matrix_exit=$?
 
 fge_phase assert
 fge_assert_exit FETCH-EDGE-002 0 "${matrix_exit}" \

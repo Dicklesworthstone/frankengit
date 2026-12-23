@@ -42,7 +42,7 @@ fge_assert_eq fg-bin-executable 0 "$(test -x "${FG_BIN_RESOLVED}" && echo 0 || e
 WORK_DIR="$(fge_tempdir first-use-error-messages)"
 NDJSON_LOG="$(fge_artifact_path first_use_error_messages.ndjson)"
 SUMMARY_JSON="$(fge_artifact_path first_use_error_messages_summary.json)"
-GIT_SHA="$(git -C "${REPOSITORY_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="${FGE_REVISION:-unknown}"
 
 fge_capture first-use-error-messages-matrix \
   python3 -IB "${REPOSITORY_ROOT}/scripts/e2e/helpers/first_use_error_messages.py" \

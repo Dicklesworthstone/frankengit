@@ -7,6 +7,8 @@
 # cleanliness, and A/A + A/B import timing benchmark.
 # =============================================================================
 set -euo pipefail
+# shellcheck source=../../oracle/suite.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../lib.sh
@@ -16,14 +18,12 @@ fge_init crypto-sha1-collision-all-admission-paths
 fge_context helper_runtime python3
 fge_kind e2e-binary
 fge_context bead frankengit-sha1-screening-all-admission-paths-k9a94
+fge_context git_version "$("$GIT_ORACLE_BIN" --version)"
 if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ]]; then
     printf '%s\n' 'FG_BIN must name the prebuilt debug fg binary' >&2
     exit 2
 fi
-GIT_BIN="${FGIT_ORACLE_ROOT:+${FGIT_ORACLE_ROOT}/install/bin/git}"
-if [[ -z "$GIT_BIN" || ! -x "$GIT_BIN" ]]; then
-    GIT_BIN="$(command -v git)"
-fi
+GIT_BIN="$GIT_ORACLE_BIN"
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 fge_context non_claim 'Uses debug-only FGIT_TEST_SHA1_COLLISION_OID hook (#[cfg(debug_assertions)], unreachable in release builds) to drive real fg binaries across all 7 admission paths because no public Git-framed SHA-1 collision exists.'
 

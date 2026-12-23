@@ -34,7 +34,7 @@ fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 WORK="$(fge_tempdir stale-wal-index)"
 NDJSON_REL="stale_wal_index.ndjson"
 NDJSON="$FGE_ARTIFACT_DIR/$NDJSON_REL"
-SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+SHA="${FGE_REVISION:-unknown}"
 
 EXTRA_ARGS=()
 BEFORE_BIN="${OLD_FG_BIN:-${BEFORE_FG_BIN:-}}"

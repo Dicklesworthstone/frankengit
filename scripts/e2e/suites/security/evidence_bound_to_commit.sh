@@ -17,6 +17,7 @@ source "$ROOT/scripts/e2e/lib.sh"
 
 fge_init evidence-bound-to-commit
 fge_kind e2e-binary
+fge_context helper_runtime python3
 fge_context bead frankengit-evidence-bound-to-commit-8d3np
 fge_context evidence_class e2e_security_evidence_bound_to_commit
 fge_context non_claim 'Single-node loopback proof in SHA-1 and SHA-256 through prebuilt FG_BIN and pinned stock git. Proves typed subject binding, candidate vs dependency separation, squash same-tree opt-in, signer rank caps, authority-clock expiry, lost-reply retry across expiry, weaker supersession, and policy author history; multi-region federation is out of scope.'
@@ -42,7 +43,7 @@ WORK="$(fge_tempdir evidence-bound-to-commit)"
 NDJSON_LOG="$WORK/steps.ndjson"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
-REPO_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+REPO_SHA="${FGE_REVISION:-unknown}"
 
 fge_phase action
 set +e
