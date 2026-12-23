@@ -191,6 +191,31 @@ where
         self.authority.put_if_absent_batch(cx, entries)
     }
 
+    fn put_if_absent_staged_for_head_publication(
+        &self,
+        cx: &FsqliteCx,
+        key: &ImmutableKey,
+        body: &[u8],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        self.authority.put_if_absent_staged_for_head_publication(
+            cx,
+            key,
+            body,
+            deferred_sync_reason,
+        )
+    }
+
+    fn put_if_absent_batch_staged_for_head_publication(
+        &self,
+        cx: &FsqliteCx,
+        entries: &[(ImmutableKey, Vec<u8>)],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, ImmutableBatchFailure>> + Send {
+        self.authority
+            .put_if_absent_batch_staged_for_head_publication(cx, entries, deferred_sync_reason)
+    }
+
     fn read_immutable(
         &self,
         cx: &FsqliteCx,

@@ -26,8 +26,9 @@ use fgit_authority::{
 };
 use fgit_authority_fsqlite::{
     ALL_AUTHORITY_TRANSACTION_KINDS, AuthorityTransactionKind, CommitSyncMode,
-    DEFERRED_SYNC_OPT_OUTS, EngineError, FsqliteAuthorityStore, TransientClass, commit_sync_mode,
-    companions, deferred_sync_opt_out, is_commit_io_error, is_publication_transaction,
+    DEFERRED_SYNC_OPT_OUTS, EngineError, FsqliteAuthorityStore,
+    PRE_HEAD_STAGING_DEFERRED_SYNC_REASON, TransientClass, commit_sync_mode, companions,
+    deferred_sync_opt_out, is_commit_io_error, is_publication_transaction,
 };
 use fgit_runtime::boot::RuntimeProfile;
 use fgit_runtime::meter::BudgetClass;
@@ -142,6 +143,24 @@ fn every_authority_transaction_kind_is_synced_or_explicitly_opted_out() {
             }
         );
     }
+    // Only the two explicit pre-head staging variants may opt out.
+    assert_eq!(
+        DEFERRED_SYNC_OPT_OUTS.len(),
+        2,
+        "unexpected deferred sync opt-out entries: {DEFERRED_SYNC_OPT_OUTS:?}"
+    );
+    for opted_out in [
+        AuthorityTransactionKind::StageImmutableBodyForHeadPublication,
+        AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication,
+    ] {
+        assert!(!is_publication_transaction(opted_out));
+        assert_eq!(
+            commit_sync_mode(opted_out),
+            CommitSyncMode::DeferredCoveredByHeadSync {
+                reason: PRE_HEAD_STAGING_DEFERRED_SYNC_REASON,
+            }
+        );
+    }
     // Head publication and standalone writes must always stay SyncedFull.
     for required_full in [
         AuthorityTransactionKind::EstablishSchemaAndIdentity,
@@ -160,6 +179,98 @@ fn every_authority_transaction_kind_is_synced_or_explicitly_opted_out() {
             "{required_full:?} must remain SyncedFull"
         );
     }
+}
+
+#[test]
+fn deferred_pre_head_staging_unconditionally_restores_synchronous_full() {
+    let scratch = ScratchDir::new("deferred-restore");
+    let db = scratch.path().join(companions::DATABASE);
+    let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+    let cx = Cx::new();
+    cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+
+    runtime.block_on(async {
+        let mut store = FsqliteAuthorityStore::open(
+            &cx,
+            db.to_str().expect("utf8 db path"),
+            StoreInstanceId::from_raw(9003),
+            AuthorityLimits {
+                body_bytes: 256,
+                ..AuthorityLimits::default()
+            },
+        )
+        .await
+        .expect("open store");
+        assert_eq!(store.synchronous_mode(&cx).await.expect("sync"), 2);
+
+        let k1 = ImmutableKey::new(b"stage/one".to_vec()).expect("k1");
+        assert_eq!(
+            AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                &store,
+                &cx,
+                &k1,
+                b"payload-1",
+                "covered by subsequent head publish",
+            )
+            .await
+            .expect("staged single put"),
+            PutOutcome::Created
+        );
+        assert_eq!(
+            store
+                .synchronous_mode(&cx)
+                .await
+                .expect("sync after single"),
+            2,
+            "PRAGMA synchronous must return to FULL immediately after staged single put"
+        );
+
+        let k2 = ImmutableKey::new(b"stage/two".to_vec()).expect("k2");
+        let k3 = ImmutableKey::new(b"stage/three".to_vec()).expect("k3");
+        assert_eq!(
+            AsyncAuthorityStore::put_if_absent_batch_staged_for_head_publication(
+                &store,
+                &cx,
+                &[
+                    (k2.clone(), b"payload-2".to_vec()),
+                    (k3.clone(), b"payload-3".to_vec())
+                ],
+                "covered by subsequent head publish",
+            )
+            .await
+            .expect("staged batch put"),
+            vec![PutOutcome::Created, PutOutcome::Created]
+        );
+        assert_eq!(
+            store.synchronous_mode(&cx).await.expect("sync after batch"),
+            2,
+            "PRAGMA synchronous must return to FULL immediately after staged batch put"
+        );
+
+        // Oversized staged write fails cleanly without leaving NORMAL active.
+        let k_big = ImmutableKey::new(b"stage/too-big".to_vec()).expect("k_big");
+        let big = vec![0xABu8; 512];
+        assert!(matches!(
+            AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                &store,
+                &cx,
+                &k_big,
+                &big,
+                "covered by subsequent head publish",
+            )
+            .await,
+            Err(AuthorityFailure::Refused(
+                AuthorityRefusal::BodyTooLarge { .. }
+            ))
+        ));
+        assert_eq!(
+            store.synchronous_mode(&cx).await.expect("sync after error"),
+            2,
+            "PRAGMA synchronous must remain FULL after a failed staged write"
+        );
+
+        store.close(&cx).await.expect("close store");
+    });
 }
 
 #[test]
@@ -625,6 +736,274 @@ mod linux_commit_sync_faults {
                 ImmutableRead::Present(b"seed-payload-1".to_vec())
             );
             check.close(&cx).await.expect("close check store");
+        });
+    }
+
+    #[test]
+    fn staged_pre_head_defers_wal_sync_until_covering_head_publication_and_unsynced_write_is_lost()
+    {
+        let test_fn = "linux_commit_sync_faults::staged_pre_head_defers_wal_sync_until_covering_head_publication_and_unsynced_write_is_lost";
+        match std::env::var(CHILD_MODE_ENV).as_deref() {
+            Ok("staged_only") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                runtime.block_on(async {
+                    let store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store");
+                    let k1 = ImmutableKey::new(b"deferred/one".to_vec()).expect("k1");
+                    let k2 = ImmutableKey::new(b"deferred/two".to_vec()).expect("k2");
+                    assert_eq!(
+                        AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                            &store,
+                            &cx,
+                            &k1,
+                            b"deferred-body-1",
+                            "covered by subsequent head publication",
+                        )
+                        .await
+                        .expect("staged single"),
+                        PutOutcome::Created
+                    );
+                    assert_eq!(
+                        AsyncAuthorityStore::put_if_absent_batch_staged_for_head_publication(
+                            &store,
+                            &cx,
+                            &[(k2, b"deferred-body-2".to_vec())],
+                            "covered by subsequent head publication",
+                        )
+                        .await
+                        .expect("staged batch"),
+                        vec![PutOutcome::Created]
+                    );
+                    assert_eq!(store.synchronous_mode(&cx).await.expect("sync mode"), 2);
+                    // Exit without close/head publication so WAL is unsynced.
+                    std::process::exit(0);
+                });
+                return;
+            }
+            Ok("staged_then_head_publish") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                let head_key = HeadKey::new(b"repo/head".to_vec()).expect("head key");
+                runtime.block_on(async {
+                    let store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store");
+                    let HeadRead::Present(receipt) =
+                        store.read_head(&cx, &head_key).await.expect("read head")
+                    else {
+                        panic!("expected seeded head");
+                    };
+                    let k1 = ImmutableKey::new(b"deferred/one".to_vec()).expect("k1");
+                    let k2 = ImmutableKey::new(b"deferred/two".to_vec()).expect("k2");
+                    assert_eq!(
+                        AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                            &store,
+                            &cx,
+                            &k1,
+                            b"deferred-body-1",
+                            "covered by subsequent head publication",
+                        )
+                        .await
+                        .expect("staged single"),
+                        PutOutcome::Created
+                    );
+                    assert_eq!(
+                        AsyncAuthorityStore::put_if_absent_batch_staged_for_head_publication(
+                            &store,
+                            &cx,
+                            &[(k2, b"deferred-body-2".to_vec())],
+                            "covered by subsequent head publication",
+                        )
+                        .await
+                        .expect("staged batch"),
+                        vec![PutOutcome::Created]
+                    );
+                    let gen2 = HeadGeneration::try_new(2).expect("gen 2");
+                    let CasOutcome::Committed(_) = AsyncAuthorityStore::compare_exchange_head(
+                        &store,
+                        &cx,
+                        &head_key,
+                        receipt.token(),
+                        gen2,
+                        b"head-gen-2-covered",
+                    )
+                    .await
+                    .expect("covering SyncedFull head publish") else {
+                        panic!("expected Committed");
+                    };
+                    // Exit immediately without orderly close checkpoint.
+                    std::process::exit(0);
+                });
+                return;
+            }
+            _ => {}
+        }
+
+        require_strace();
+
+        // Part A: pre-head staged writes WITHOUT covering head publication issue ZERO WAL fsyncs
+        // and are LOST if a power cut discards unsynced WAL frames.
+        let scratch_a = ScratchDir::new("staged-only");
+        let _ = seed_store_with_head(scratch_a.path());
+        let wal_a = scratch_a.path().join(companions::WAL);
+        let trace_a = scratch_a.path().join("staged_only.strace");
+        let out_a = spawn_traced_child(
+            test_fn,
+            "staged_only",
+            scratch_a.path(),
+            &trace_a,
+            &[
+                "-P".to_owned(),
+                wal_a.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=fsync,fdatasync".to_owned(),
+            ],
+        );
+        assert!(
+            out_a.status.success(),
+            "staged_only child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_a.stdout),
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        let raw_a = fs::read_to_string(&trace_a).expect("read staged_only trace");
+        let syncs_a = raw_a
+            .lines()
+            .filter(|line| line.contains("fsync(") || line.contains("fdatasync("))
+            .count();
+        assert_eq!(
+            syncs_a, 0,
+            "pre-head staged writes must issue 0 WAL fsyncs before head publication; trace={raw_a}"
+        );
+
+        // Build synced-only power-cut copy (since WAL had 0 syncs, drop unsynced -wal/-shm).
+        let cut_a = ScratchDir::new("staged-only-cut");
+        fs::copy(
+            scratch_a.path().join(companions::DATABASE),
+            cut_a.path().join(companions::DATABASE),
+        )
+        .expect("copy main db");
+        let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+        let cx = Cx::new();
+        cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+        let k1 = ImmutableKey::new(b"deferred/one".to_vec()).expect("k1");
+        let k2 = ImmutableKey::new(b"deferred/two".to_vec()).expect("k2");
+        runtime.block_on(async {
+            let mut reopened = FsqliteAuthorityStore::open(
+                &cx,
+                cut_a
+                    .path()
+                    .join(companions::DATABASE)
+                    .to_str()
+                    .expect("utf8"),
+                StoreInstanceId::from_raw(9002),
+                AuthorityLimits::default(),
+            )
+            .await
+            .expect("open power-cut copy A");
+            assert_eq!(
+                reopened.read_immutable(&cx, &k1).await.expect("read k1"),
+                ImmutableRead::Absent,
+                "unsynced staged body without covering sync must be lost on synced-only power cut"
+            );
+            assert_eq!(
+                reopened.read_immutable(&cx, &k2).await.expect("read k2"),
+                ImmutableRead::Absent
+            );
+            reopened.close(&cx).await.expect("close A");
+        });
+
+        // Part B: same two pre-head staged writes followed by SyncedFull head publication
+        // issue EXACTLY 1 WAL fsync (at head COMMIT), and BOTH staged bodies AND the new head
+        // survive a synced-only power-cut copy (DB + synced WAL, stale/absent -shm).
+        let scratch_b = ScratchDir::new("staged-covered");
+        let (head_key, _) = seed_store_with_head(scratch_b.path());
+        let wal_b = scratch_b.path().join(companions::WAL);
+        let trace_b = scratch_b.path().join("staged_covered.strace");
+        let out_b = spawn_traced_child(
+            test_fn,
+            "staged_then_head_publish",
+            scratch_b.path(),
+            &trace_b,
+            &[
+                "-P".to_owned(),
+                wal_b.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=fsync,fdatasync".to_owned(),
+            ],
+        );
+        assert!(
+            out_b.status.success(),
+            "staged_then_head_publish child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_b.stdout),
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        let raw_b = fs::read_to_string(&trace_b).expect("read staged_covered trace");
+        let syncs_b = raw_b
+            .lines()
+            .filter(|line| line.contains("fsync(") || line.contains("fdatasync("))
+            .count();
+        assert_eq!(
+            syncs_b, 1,
+            "staged writes + covering head publish must issue exactly 1 WAL fsync; trace={raw_b}"
+        );
+
+        let cut_b = ScratchDir::new("staged-covered-cut");
+        fs::copy(
+            scratch_b.path().join(companions::DATABASE),
+            cut_b.path().join(companions::DATABASE),
+        )
+        .expect("copy main db B");
+        fs::copy(&wal_b, cut_b.path().join(companions::WAL)).expect("copy synced wal B");
+        runtime.block_on(async {
+            let mut reopened = FsqliteAuthorityStore::open(
+                &cx,
+                cut_b
+                    .path()
+                    .join(companions::DATABASE)
+                    .to_str()
+                    .expect("utf8"),
+                StoreInstanceId::from_raw(9002),
+                AuthorityLimits::default(),
+            )
+            .await
+            .expect("open power-cut copy B");
+            assert_eq!(
+                reopened.read_immutable(&cx, &k1).await.expect("read k1"),
+                ImmutableRead::Present(b"deferred-body-1".to_vec()),
+                "covering head WAL sync must make earlier staged single body durable"
+            );
+            assert_eq!(
+                reopened.read_immutable(&cx, &k2).await.expect("read k2"),
+                ImmutableRead::Present(b"deferred-body-2".to_vec()),
+                "covering head WAL sync must make earlier staged batch body durable"
+            );
+            let HeadRead::Present(head) = reopened
+                .read_head(&cx, &head_key)
+                .await
+                .expect("read head B")
+            else {
+                panic!("expected head B");
+            };
+            assert_eq!(head.body(), b"head-gen-2-covered");
+            reopened.close(&cx).await.expect("close B");
         });
     }
 }

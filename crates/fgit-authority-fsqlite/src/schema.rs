@@ -264,10 +264,18 @@ pub const fn operation_statements() -> &'static [SchemaStatement] {
         // Commit-time WAL durability configuration and inspection
         // (`frankengit-push-ack-before-durable-9kt0k`). Every writable
         // authority connection runs `durability.synchronous_full` as its first
-        // statement so every COMMIT syncs the WAL before acknowledging.
+        // statement so every COMMIT syncs the WAL before acknowledging. Only
+        // explicitly opted-out pre-head immutable staging transactions switch
+        // transiently to `durability.synchronous_normal` under the exclusive
+        // operation lease and unconditionally restore `FULL` before returning.
         SchemaStatement {
             name: "durability.synchronous_full",
             sql: "PRAGMA synchronous = FULL",
+            parameters: 0,
+        },
+        SchemaStatement {
+            name: "durability.synchronous_normal",
+            sql: "PRAGMA synchronous = NORMAL",
             parameters: 0,
         },
         SchemaStatement {

@@ -29,7 +29,9 @@
 mod batch;
 
 pub use batch::{
-    bind_idempotency_keys, bind_idempotency_keys_async, seal_requests, seal_requests_async,
+    bind_idempotency_keys, bind_idempotency_keys_async,
+    bind_idempotency_keys_staged_for_head_publication_async, seal_requests, seal_requests_async,
+    seal_requests_staged_for_head_publication_async,
 };
 
 use fgit_codec::wire::{CanonicalBody, encode_body};
@@ -506,6 +508,35 @@ pub async fn bind_idempotency_key_async<S>(
 where
     S: AsyncAuthorityStore + ?Sized,
 {
+    bind_idempotency_key_impl_async(store, cx, attempt, tx_id, None).await
+}
+
+/// Explicitly opted-out pre-head staging variant of [`bind_idempotency_key_async`]
+/// whose WAL frames are flushed by the immediately following synced head publication
+/// (`frankengit-push-ack-before-durable-9kt0k`).
+pub async fn bind_idempotency_key_staged_for_head_publication_async<S>(
+    store: &S,
+    cx: &S::Context,
+    attempt: &SealAttempt,
+    tx_id: TxId,
+    deferred_sync_reason: &'static str,
+) -> Result<KeyBinding, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    bind_idempotency_key_impl_async(store, cx, attempt, tx_id, Some(deferred_sync_reason)).await
+}
+
+async fn bind_idempotency_key_impl_async<S>(
+    store: &S,
+    cx: &S::Context,
+    attempt: &SealAttempt,
+    tx_id: TxId,
+    deferred_sync_reason: Option<&'static str>,
+) -> Result<KeyBinding, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
     let key = idempotency_binding_key(
         attempt.tenant_id,
         attempt.repository_id,
@@ -513,7 +544,15 @@ where
         &attempt.idempotency_key,
     )?;
     let body = encode_tx_id(tx_id)?;
-    match classify_binding(store.put_if_absent(cx, &key, &body).await?, tx_id) {
+    let outcome = match deferred_sync_reason {
+        Some(reason) => {
+            store
+                .put_if_absent_staged_for_head_publication(cx, &key, &body, reason)
+                .await?
+        }
+        None => store.put_if_absent(cx, &key, &body).await?,
+    };
+    match classify_binding(outcome, tx_id) {
         Some(settled) => settled,
         None => interpret_binding_conflict(store.read_immutable(cx, &key).await?, tx_id),
     }
@@ -536,14 +575,45 @@ pub async fn admit_seal_async<S>(
 where
     S: AsyncAuthorityStore + ?Sized,
 {
+    admit_seal_impl_async(store, cx, seal, None).await
+}
+
+/// Explicitly opted-out pre-head staging variant of [`admit_seal_async`]
+/// whose WAL frames are flushed by the immediately following synced head publication
+/// (`frankengit-push-ack-before-durable-9kt0k`).
+pub async fn admit_seal_staged_for_head_publication_async<S>(
+    store: &S,
+    cx: &S::Context,
+    seal: &TransactionSealBody,
+    deferred_sync_reason: &'static str,
+) -> Result<SealAdmission, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    admit_seal_impl_async(store, cx, seal, Some(deferred_sync_reason)).await
+}
+
+async fn admit_seal_impl_async<S>(
+    store: &S,
+    cx: &S::Context,
+    seal: &TransactionSealBody,
+    deferred_sync_reason: Option<&'static str>,
+) -> Result<SealAdmission, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
     let seal_id = seal_identity(seal)?;
     let key = seal_key(seal.tenant_id, seal.repository_id, seal.tx_id)?;
     let body = encode_body(seal)?;
-    classify_seal(
-        store.put_if_absent(cx, &key, &body).await?,
-        seal_id,
-        seal.tx_id,
-    )
+    let outcome = match deferred_sync_reason {
+        Some(reason) => {
+            store
+                .put_if_absent_staged_for_head_publication(cx, &key, &body, reason)
+                .await?
+        }
+        None => store.put_if_absent(cx, &key, &body).await?,
+    };
+    classify_seal(outcome, seal_id, seal.tx_id)
 }
 
 /// Bind the idempotency key and then conditionally create the seal,
@@ -569,6 +639,30 @@ where
     let (tx_id, seal) = attempt.derive()?;
     bind_idempotency_key_async(store, cx, attempt, tx_id).await?;
     admit_seal_async(store, cx, &seal).await
+}
+
+/// Explicitly opted-out pre-head staging variant of [`seal_request_async`]
+/// whose WAL frames are flushed by the immediately following synced head publication
+/// (`frankengit-push-ack-before-durable-9kt0k`).
+pub async fn seal_request_staged_for_head_publication_async<S>(
+    store: &S,
+    cx: &S::Context,
+    attempt: &SealAttempt,
+    deferred_sync_reason: &'static str,
+) -> Result<SealAdmission, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    let (tx_id, seal) = attempt.derive()?;
+    bind_idempotency_key_staged_for_head_publication_async(
+        store,
+        cx,
+        attempt,
+        tx_id,
+        deferred_sync_reason,
+    )
+    .await?;
+    admit_seal_staged_for_head_publication_async(store, cx, &seal, deferred_sync_reason).await
 }
 
 /// Read back one sealed transaction by exact key, asynchronously.

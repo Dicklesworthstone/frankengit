@@ -177,6 +177,38 @@ pub trait AsyncAuthorityStore: Sync {
         }
     }
 
+    /// Stage one immutable body whose WAL durability is explicitly covered by
+    /// an immediately following synced head publication in the same store
+    /// (`frankengit-push-ack-before-durable-9kt0k`).
+    ///
+    /// Backends that do not implement per-transaction deferred WAL sync safely
+    /// inherit [`Self::put_if_absent`]. Callers may use this ONLY for pre-head
+    /// staging (never for standalone writes or head publication) and must pass
+    /// a non-empty reason naming the covering head publication.
+    fn put_if_absent_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        key: &ImmutableKey,
+        body: &[u8],
+        _deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        self.put_if_absent(cx, key, body)
+    }
+
+    /// Stage a bounded group of immutable bodies whose WAL durability is
+    /// explicitly covered by an immediately following synced head publication
+    /// in the same store (`frankengit-push-ack-before-durable-9kt0k`).
+    ///
+    /// Defaults safely to [`Self::put_if_absent_batch`].
+    fn put_if_absent_batch_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        entries: &[(ImmutableKey, Vec<u8>)],
+        _deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, crate::ImmutableBatchFailure>> + Send {
+        self.put_if_absent_batch(cx, entries)
+    }
+
     /// Read one immutable body by exact key.
     fn read_immutable(
         &self,

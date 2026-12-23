@@ -115,6 +115,88 @@ impl AsyncAuthorityStore for NodeAuthorityBackend {
         }
     }
 
+    fn put_if_absent_batch(
+        &self,
+        cx: &Self::Context,
+        entries: &[(ImmutableKey, Vec<u8>)],
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, fgit_authority::ImmutableBatchFailure>> + Send
+    {
+        async move {
+            match self {
+                Self::Embedded(store) => {
+                    AsyncAuthorityStore::put_if_absent_batch(store, cx.fsqlite(), entries).await
+                }
+                Self::Clustered(store) => {
+                    AsyncAuthorityStore::put_if_absent_batch(store, cx.native(), entries).await
+                }
+            }
+        }
+    }
+
+    fn put_if_absent_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        key: &ImmutableKey,
+        body: &[u8],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        async move {
+            match self {
+                Self::Embedded(store) => {
+                    AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                        store,
+                        cx.fsqlite(),
+                        key,
+                        body,
+                        deferred_sync_reason,
+                    )
+                    .await
+                }
+                Self::Clustered(store) => {
+                    AsyncAuthorityStore::put_if_absent_staged_for_head_publication(
+                        store,
+                        cx.native(),
+                        key,
+                        body,
+                        deferred_sync_reason,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+
+    fn put_if_absent_batch_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        entries: &[(ImmutableKey, Vec<u8>)],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, fgit_authority::ImmutableBatchFailure>> + Send
+    {
+        async move {
+            match self {
+                Self::Embedded(store) => {
+                    AsyncAuthorityStore::put_if_absent_batch_staged_for_head_publication(
+                        store,
+                        cx.fsqlite(),
+                        entries,
+                        deferred_sync_reason,
+                    )
+                    .await
+                }
+                Self::Clustered(store) => {
+                    AsyncAuthorityStore::put_if_absent_batch_staged_for_head_publication(
+                        store,
+                        cx.native(),
+                        entries,
+                        deferred_sync_reason,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+
     fn read_immutable(
         &self,
         cx: &Self::Context,

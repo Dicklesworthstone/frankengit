@@ -9,6 +9,9 @@
 //! in [`commit_sync_mode`] and [`is_publication_transaction`], and unit tests
 //! enforce that no publication transaction may ever opt out of commit sync.
 
+/// Recorded opt-out reason for pre-head immutable body staging.
+pub const PRE_HEAD_STAGING_DEFERRED_SYNC_REASON: &str = "pre-head immutable body staging covered by the immediately following SyncedFull head publication in the same WAL stream";
+
 /// Every write transaction class executed by [`crate::FsqliteAuthorityStore`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AuthorityTransactionKind {
@@ -18,6 +21,12 @@ pub enum AuthorityTransactionKind {
     PutImmutableBody,
     /// Standalone batched immutable body insert (`put_if_absent_batch`).
     PutImmutableBodyBatch,
+    /// Explicitly opted-out pre-head immutable body staging covered by an
+    /// immediately following `SyncedFull` head publication in the same WAL.
+    StageImmutableBodyForHeadPublication,
+    /// Explicitly opted-out pre-head batched immutable body staging covered by
+    /// an immediately following `SyncedFull` head publication in the same WAL.
+    StageImmutableBodyBatchForHeadPublication,
     /// Initial repository authority-head creation (`initialize_head`).
     InitializeHead,
     /// Conditional exact-predecessor head replacement (`compare_exchange_head`).
@@ -37,6 +46,8 @@ pub const ALL_AUTHORITY_TRANSACTION_KINDS: &[AuthorityTransactionKind] = &[
     AuthorityTransactionKind::EstablishSchemaAndIdentity,
     AuthorityTransactionKind::PutImmutableBody,
     AuthorityTransactionKind::PutImmutableBodyBatch,
+    AuthorityTransactionKind::StageImmutableBodyForHeadPublication,
+    AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication,
     AuthorityTransactionKind::InitializeHead,
     AuthorityTransactionKind::CompareExchangeHead,
     AuthorityTransactionKind::PublishHeadWithOutcomes,
@@ -70,15 +81,26 @@ pub struct DeferredSyncOptOut {
 
 /// Closed registry of transaction kinds explicitly opted out of per-commit WAL sync.
 ///
-/// Empty under the safe-by-default `FULL` baseline; any future opt-out must be
-/// added explicitly here with a covering head-publication rationale.
-pub const DEFERRED_SYNC_OPT_OUTS: &[DeferredSyncOptOut] = &[];
+/// Only pre-head immutable staging writes whose WAL frames are flushed by the
+/// immediately following `SyncedFull` head publication may appear here.
+pub const DEFERRED_SYNC_OPT_OUTS: &[DeferredSyncOptOut] = &[
+    DeferredSyncOptOut {
+        kind: AuthorityTransactionKind::StageImmutableBodyForHeadPublication,
+        reason: PRE_HEAD_STAGING_DEFERRED_SYNC_REASON,
+    },
+    DeferredSyncOptOut {
+        kind: AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication,
+        reason: PRE_HEAD_STAGING_DEFERRED_SYNC_REASON,
+    },
+];
 
 /// Whether `kind` can directly establish or acknowledge durable canonical state
 /// without a subsequent synced head publication.
 #[must_use]
 pub const fn is_publication_transaction(kind: AuthorityTransactionKind) -> bool {
     match kind {
+        AuthorityTransactionKind::StageImmutableBodyForHeadPublication
+        | AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication => false,
         AuthorityTransactionKind::EstablishSchemaAndIdentity
         | AuthorityTransactionKind::PutImmutableBody
         | AuthorityTransactionKind::PutImmutableBodyBatch
@@ -99,6 +121,12 @@ pub const fn is_publication_transaction(kind: AuthorityTransactionKind) -> bool 
 #[must_use]
 pub const fn commit_sync_mode(kind: AuthorityTransactionKind) -> CommitSyncMode {
     match kind {
+        AuthorityTransactionKind::StageImmutableBodyForHeadPublication
+        | AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication => {
+            CommitSyncMode::DeferredCoveredByHeadSync {
+                reason: PRE_HEAD_STAGING_DEFERRED_SYNC_REASON,
+            }
+        }
         AuthorityTransactionKind::EstablishSchemaAndIdentity
         | AuthorityTransactionKind::PutImmutableBody
         | AuthorityTransactionKind::PutImmutableBodyBatch

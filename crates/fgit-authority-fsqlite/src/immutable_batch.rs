@@ -23,6 +23,26 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        self.put_batch_once_with_kind(
+            cx,
+            entries,
+            crate::durability::AuthorityTransactionKind::PutImmutableBodyBatch,
+        )
+        .await
+    }
+
+    /// One attempt of a batched immutable insert with an explicit transaction
+    /// durability kind (`PutImmutableBodyBatch` or `StageImmutableBodyBatchForHeadPublication`).
+    pub(super) async fn put_batch_once_with_kind<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        entries: &[(ImmutableKey, Vec<u8>)],
+        kind: crate::durability::AuthorityTransactionKind,
+    ) -> Result<Vec<PutOutcome>, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
         for (_, body) in entries {
             self.admit_body(body)?;
         }
@@ -45,24 +65,48 @@ impl FsqliteAuthorityStore {
             return settled(outcomes);
         }
 
-        self.begin(cx, &mut lease).await?;
+        let deferred = matches!(
+            crate::durability::commit_sync_mode(kind),
+            crate::durability::CommitSyncMode::DeferredCoveredByHeadSync { .. }
+        );
+        if deferred {
+            self.enter_deferred_commit_sync(cx).await?;
+        }
+        if let Err(cause) = self.begin(cx, &mut lease).await {
+            if deferred {
+                self.finalize_deferred_commit_sync_err(cx).await;
+            }
+            return Err(cause);
+        }
         let attempt = self.stage_batch(cx, entries, &mut outcomes).await;
         let outcomes = match attempt {
             Ok(()) => match settled(outcomes) {
                 Ok(outcomes) => outcomes,
-                Err(cause) => return Err(self.rollback_after(cx, &mut lease, cause).await),
+                Err(cause) => {
+                    let cause = self.rollback_after(cx, &mut lease, cause).await;
+                    if deferred {
+                        self.finalize_deferred_commit_sync_err(cx).await;
+                    }
+                    return Err(cause);
+                }
             },
-            Err(cause) => return Err(self.rollback_after(cx, &mut lease, cause).await),
+            Err(cause) => {
+                let cause = self.rollback_after(cx, &mut lease, cause).await;
+                if deferred {
+                    self.finalize_deferred_commit_sync_err(cx).await;
+                }
+                return Err(cause);
+            }
         };
-        if let Err(cause) = self
-            .commit(
-                cx,
-                &mut lease,
-                crate::durability::AuthorityTransactionKind::PutImmutableBodyBatch,
-            )
-            .await
-        {
-            return Err(self.rollback_after(cx, &mut lease, cause).await);
+        if let Err(cause) = self.commit(cx, &mut lease, kind).await {
+            let cause = self.rollback_after(cx, &mut lease, cause).await;
+            if deferred {
+                self.finalize_deferred_commit_sync_err(cx).await;
+            }
+            return Err(cause);
+        }
+        if deferred {
+            self.finalize_deferred_commit_sync_ok(cx).await?;
         }
         // Do not turn a completed COMMIT into cancellation afterwards. These
         // bounded cache inserts retain already committed bytes only, and the

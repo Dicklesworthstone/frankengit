@@ -19,8 +19,10 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 use fgit_authority::{
-    AsyncAuthorityStore, IdempotencyKey, TerminalOutcome, bind_idempotency_key_async,
-    bind_idempotency_keys_async, read_authority_head_body_async, read_decision_batch_body_async,
+    AsyncAuthorityStore, IdempotencyKey, TerminalOutcome,
+    bind_idempotency_key_staged_for_head_publication_async,
+    bind_idempotency_keys_staged_for_head_publication_async, read_authority_head_body_async,
+    read_decision_batch_body_async,
 };
 use fgit_chronicle::{PublicationBasis, verify_pair};
 use fgit_codec::{CryptoBodyIdentity, RepositoryDecisionBatchBody};
@@ -301,7 +303,14 @@ where
         let (identity, _) = prepared.whole.derive()?;
         // The original key binds an unsealed session identity, never a second
         // logical transaction or publication authority.
-        bind_idempotency_key_async(store, cx, &prepared.whole, identity).await?;
+        bind_idempotency_key_staged_for_head_publication_async(
+            store,
+            cx,
+            &prepared.whole,
+            identity,
+            "receive session whole-request key binding staged before SyncedFull head publication",
+        )
+        .await?;
     }
     for (lowered, identities) in plan
         .lowered
@@ -320,7 +329,13 @@ where
         // child write. The bounded group here only changes physical storage:
         // each child still has its exact key and independent identity. The
         // backend checks the same request context inside its transaction.
-        let bindings = bind_idempotency_keys_async(store, cx, &attempts).await?;
+        let bindings = bind_idempotency_keys_staged_for_head_publication_async(
+            store,
+            cx,
+            &attempts,
+            "receive session child key bindings staged before SyncedFull head publication",
+        )
+        .await?;
         for (binding, identity) in bindings.iter().zip(identities) {
             checkpoint().map_err(AdmissionError::AsyncProjectionUnavailable)?;
             if binding.tx_id() != *identity {

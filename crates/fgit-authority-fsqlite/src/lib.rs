@@ -198,8 +198,8 @@ pub use crate::body_cache::BodyCacheStats;
 pub use crate::classify::{classify_franken_error, is_commit_io_error, is_retryable_engine_error};
 pub use crate::durability::{
     ALL_AUTHORITY_TRANSACTION_KINDS, AuthorityTransactionKind, CommitSyncMode,
-    DEFERRED_SYNC_OPT_OUTS, DeferredSyncOptOut, commit_sync_mode, deferred_sync_opt_out,
-    is_publication_transaction,
+    DEFERRED_SYNC_OPT_OUTS, DeferredSyncOptOut, PRE_HEAD_STAGING_DEFERRED_SYNC_REASON,
+    commit_sync_mode, deferred_sync_opt_out, is_publication_transaction,
 };
 pub use crate::engine::portable_store::multihead::{
     MAX_MULTI_HEADS, MultiHeadLimits, MultiHeadSnapshot, decode_multi_head_snapshot,

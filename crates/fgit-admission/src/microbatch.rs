@@ -1081,10 +1081,15 @@ where
             .map(|lowered| seal_attempt(context, lowered))
             .collect::<Vec<_>>();
         seals.extend(
-            fgit_authority::seal_requests_async(store, cx, &attempts)
-                .await?
-                .iter()
-                .map(fgit_authority::SealAdmission::seal_id),
+            fgit_authority::seal_requests_staged_for_head_publication_async(
+                store,
+                cx,
+                &attempts,
+                "microbatch receive child seals staged before SyncedFull head publication",
+            )
+            .await?
+            .iter()
+            .map(fgit_authority::SealAdmission::seal_id),
         );
     }
 
@@ -1288,7 +1293,16 @@ where
                     .await?,
                 )?;
                 let (key, bytes) = refusal_body_bytes(&refusal)?;
-                require_staged_refusal(store.put_if_absent(cx, &key, &bytes).await?)?;
+                require_staged_refusal(
+                    store
+                        .put_if_absent_staged_for_head_publication(
+                            cx,
+                            &key,
+                            &bytes,
+                            "microbatch refusal record staged before SyncedFull head publication",
+                        )
+                        .await?,
+                )?;
                 attempt.refuse(&refusal)?;
             }
             staging

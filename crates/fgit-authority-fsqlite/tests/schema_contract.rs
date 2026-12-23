@@ -66,6 +66,7 @@ fn the_operation_set_is_closed_and_complete() {
         "portable.heads",
         "integrity.quick_check",
         "durability.synchronous_full",
+        "durability.synchronous_normal",
         "durability.synchronous_read",
     ];
     let mut observed: Vec<&str> = operation_statements()

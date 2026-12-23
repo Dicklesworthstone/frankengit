@@ -5074,7 +5074,13 @@ where
     Projection: AsyncAdmissionProjection<S> + ?Sized,
 {
     let attempt = seal_attempt(context, lowered);
-    let admission = fgit_authority::seal_request_async(store, cx, &attempt).await?;
+    let admission = fgit_authority::seal_request_staged_for_head_publication_async(
+        store,
+        cx,
+        &attempt,
+        "receive transaction key binding and seal staged before SyncedFull head publication",
+    )
+    .await?;
     let tx_id = admission.tx_id();
     let mut witness_coord = witness_cas::CasWitnessCoordinator::for_semantic_request(
         &lowered.semantic,
@@ -5337,7 +5343,14 @@ where
     let refusal =
         prepare_refusal_record_async(projection, store, cx, basis, seal_id, tx_id, code).await?;
     let (key, bytes) = refusal_body_bytes(&refusal)?;
-    store.put_if_absent(cx, &key, &bytes).await?;
+    store
+        .put_if_absent_staged_for_head_publication(
+            cx,
+            &key,
+            &bytes,
+            "refusal record body staged immediately before SyncedFull head publication",
+        )
+        .await?;
 
     let publication = seal_refusal_publication(basis, &refusal, cumulative_outcomes, expected)?;
     projection

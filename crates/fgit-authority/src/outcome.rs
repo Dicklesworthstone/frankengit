@@ -3219,12 +3219,24 @@ where
 
     let batch_key = body_key(IdentityDomain::RepositoryDecisionBatch, batch)?;
     let batch_bytes = encode_body(batch)?;
-    store.put_if_absent(cx, &batch_key, &batch_bytes).await?;
+    store
+        .put_if_absent_staged_for_head_publication(
+            cx,
+            &batch_key,
+            &batch_bytes,
+            "decision batch body staged immediately before SyncedFull publish_head_with_outcomes",
+        )
+        .await?;
 
     let head_key_by_id = body_key(IdentityDomain::RepositoryAuthorityHead, head)?;
     let head_bytes = encode_body(head)?;
     store
-        .put_if_absent(cx, &head_key_by_id, &head_bytes)
+        .put_if_absent_staged_for_head_publication(
+            cx,
+            &head_key_by_id,
+            &head_bytes,
+            "authority head body staged immediately before SyncedFull publish_head_with_outcomes",
+        )
         .await?;
 
     let generation = head_generation(head)?;
@@ -3317,7 +3329,14 @@ where
 {
     let key = body_key(IdentityDomain::RepositoryAuthorityHead, head)?;
     let bytes = encode_body(head)?;
-    store.put_if_absent(cx, &key, &bytes).await?;
+    store
+        .put_if_absent_staged_for_head_publication(
+            cx,
+            &key,
+            &bytes,
+            "genesis authority head body staged immediately before SyncedFull initialize_head",
+        )
+        .await?;
     let generation = head_generation(head)?;
     Ok(store
         .initialize_head(cx, head_key, generation, &bytes)

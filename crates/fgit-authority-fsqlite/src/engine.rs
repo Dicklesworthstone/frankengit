@@ -274,6 +274,11 @@ pub struct FsqliteAuthorityStore {
     /// connection cannot be reused before reopening and reconciling from disk
     /// (`frankengit-push-ack-before-durable-9kt0k`).
     commit_sync_tainted: AtomicBool,
+    /// Set before an explicitly opted-out pre-head staging transaction switches
+    /// `PRAGMA synchronous = NORMAL` and cleared only after `PRAGMA synchronous = FULL`
+    /// has been restored, so even a dropped or cancelled staging future cannot
+    /// leave the connection in `NORMAL` for a subsequent transaction.
+    synchronous_restore_pending: AtomicBool,
     /// Shared opener lock keeping first-opener `-shm` cleanup mutually exclusive
     /// with every live `AsyncConnection` (`frankengit-stale-wal-index-owayu`).
     /// Declared after `connection` so Rust drop order closes the connection first.
@@ -365,6 +370,7 @@ impl FsqliteAuthorityStore {
                     bodies: BodyCache::new(),
                     contention_retry: Arc::clone(&contention_retry),
                     commit_sync_tainted: AtomicBool::new(false),
+                    synchronous_restore_pending: AtomicBool::new(false),
                     shm_guard: ShmOpenGuard::noop(),
                 };
                 match store.establish(cx, instance).await {
@@ -465,6 +471,7 @@ impl FsqliteAuthorityStore {
                 bodies: BodyCache::new(),
                 contention_retry,
                 commit_sync_tainted: AtomicBool::new(false),
+                synchronous_restore_pending: AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
             match store.verify_existing_identity(cx).await {
@@ -806,7 +813,81 @@ impl FsqliteAuthorityStore {
             }
             lease.finalized();
         }
+        if self.synchronous_restore_pending.load(Ordering::Acquire) {
+            self.restore_synchronous_full(cx).await?;
+        }
         Ok(lease)
+    }
+
+    /// Transiently switch the connection to `PRAGMA synchronous = NORMAL` for
+    /// an explicitly opted-out pre-head staging transaction while holding the
+    /// exclusive [`OperationLease`]. Marks `synchronous_restore_pending` first
+    /// so even a dropped future forces restoration to `FULL` before any later
+    /// operation begins.
+    pub(super) async fn enter_deferred_commit_sync<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+    ) -> Result<(), EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        self.synchronous_restore_pending
+            .store(true, Ordering::Release);
+        self.execute(cx, "durability.synchronous_normal", &[])
+            .await
+            .map(|_| ())
+    }
+
+    /// Restore `PRAGMA synchronous = FULL` after an explicitly opted-out
+    /// pre-head staging transaction (or during recovery of a dropped one).
+    pub(super) async fn restore_synchronous_full<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+    ) -> Result<(), EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        self.execute(cx, "durability.synchronous_full", &[]).await?;
+        self.synchronous_restore_pending
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Finalize `PRAGMA synchronous = FULL` restoration after a deferred
+    /// staging commit succeeded, tainting the connection if non-cancellation
+    /// restoration fails so no later transaction can ever run under `NORMAL`.
+    pub(super) async fn finalize_deferred_commit_sync_ok<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+    ) -> Result<(), EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        match self.restore_synchronous_full(cx).await {
+            Ok(()) => Ok(()),
+            Err(cancelled @ EngineError::Engine(TransientClass::Cancelled)) => Err(cancelled),
+            Err(_) => {
+                self.commit_sync_tainted.store(true, Ordering::Release);
+                Err(EngineError::CommitSyncIndeterminate)
+            }
+        }
+    }
+
+    /// Best-effort restoration of `PRAGMA synchronous = FULL` when a deferred
+    /// staging transaction failed; if restoration fails, `synchronous_restore_pending`
+    /// remains set so the next `operation(cx)` call restores `FULL` before
+    /// issuing any SQL.
+    pub(super) async fn finalize_deferred_commit_sync_err<Caps>(&self, cx: &Cx<Caps>)
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        if !self.commit_sync_tainted.load(Ordering::Acquire) && !self.connection.in_transaction() {
+            let _ = self.restore_synchronous_full(cx).await;
+        }
     }
 
     async fn begin<Caps>(
@@ -1040,6 +1121,50 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        self.put_if_absent_with_kind(cx, key, body, AuthorityTransactionKind::PutImmutableBody)
+            .await
+    }
+
+    /// Stage one immutable body whose durability is covered by an immediately
+    /// following `SyncedFull` head publication in the same WAL stream
+    /// (`frankengit-push-ack-before-durable-9kt0k`).
+    ///
+    /// Falls back safely to `SyncedFull` if `deferred_sync_reason` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a classified engine failure, or the contract's refusal if the
+    /// body exceeds the declared bound.
+    pub async fn put_if_absent_staged_for_head_publication<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        key: &ImmutableKey,
+        body: &[u8],
+        deferred_sync_reason: &'static str,
+    ) -> Result<PutOutcome, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        let kind = if deferred_sync_reason.trim().is_empty() {
+            AuthorityTransactionKind::PutImmutableBody
+        } else {
+            AuthorityTransactionKind::StageImmutableBodyForHeadPublication
+        };
+        self.put_if_absent_with_kind(cx, key, body, kind).await
+    }
+
+    async fn put_if_absent_with_kind<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        key: &ImmutableKey,
+        body: &[u8],
+        kind: AuthorityTransactionKind,
+    ) -> Result<PutOutcome, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
         self.admit_body(body)?;
         let mut lease = self.operation(cx).await?;
         // Only committed, write-once bytes enter this cache. Comparing them
@@ -1053,7 +1178,19 @@ impl FsqliteAuthorityStore {
                 PutOutcome::Conflict
             });
         }
-        self.begin(cx, &mut lease).await?;
+        let deferred = matches!(
+            commit_sync_mode(kind),
+            CommitSyncMode::DeferredCoveredByHeadSync { .. }
+        );
+        if deferred {
+            self.enter_deferred_commit_sync(cx).await?;
+        }
+        if let Err(cause) = self.begin(cx, &mut lease).await {
+            if deferred {
+                self.finalize_deferred_commit_sync_err(cx).await;
+            }
+            return Err(cause);
+        }
         match self.put_body(cx, key, body).await {
             Ok(outcome) => {
                 // A failed COMMIT leaves the connection in its transaction
@@ -1061,11 +1198,15 @@ impl FsqliteAuthorityStore {
                 // it is rolled back here like every other failure, keeping
                 // the original error. Propagating it bare left the lease
                 // unfinalized for the next caller to recover (x2mv.4.27).
-                if let Err(cause) = self
-                    .commit(cx, &mut lease, AuthorityTransactionKind::PutImmutableBody)
-                    .await
-                {
-                    return Err(self.rollback_after(cx, &mut lease, cause).await);
+                if let Err(cause) = self.commit(cx, &mut lease, kind).await {
+                    let cause = self.rollback_after(cx, &mut lease, cause).await;
+                    if deferred {
+                        self.finalize_deferred_commit_sync_err(cx).await;
+                    }
+                    return Err(cause);
+                }
+                if deferred {
+                    self.finalize_deferred_commit_sync_ok(cx).await?;
                 }
                 // Committed as these exact bytes, or already present as these
                 // exact bytes: either way they are the key's bytes for good.
@@ -1074,7 +1215,13 @@ impl FsqliteAuthorityStore {
                 }
                 Ok(outcome)
             }
-            Err(cause) => Err(self.rollback_after(cx, &mut lease, cause).await),
+            Err(cause) => {
+                let cause = self.rollback_after(cx, &mut lease, cause).await;
+                if deferred {
+                    self.finalize_deferred_commit_sync_err(cx).await;
+                }
+                Err(cause)
+            }
         }
     }
 
@@ -2137,6 +2284,55 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
                     source,
                 }
             })
+        })
+    }
+
+    fn put_if_absent_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        key: &ImmutableKey,
+        body: &[u8],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(
+                self,
+                cx,
+                Self::put_if_absent_staged_for_head_publication(
+                    self,
+                    cx,
+                    key,
+                    body,
+                    deferred_sync_reason
+                )
+            )
+        })
+    }
+
+    fn put_if_absent_batch_staged_for_head_publication(
+        &self,
+        cx: &Self::Context,
+        entries: &[(ImmutableKey, Vec<u8>)],
+        deferred_sync_reason: &'static str,
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, fgit_authority::ImmutableBatchFailure>> + Send
+    {
+        Box::pin(async move {
+            fgit_authority::validate_immutable_batch(entries, self.limits)?;
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+            let kind = if deferred_sync_reason.trim().is_empty() {
+                AuthorityTransactionKind::PutImmutableBodyBatch
+            } else {
+                AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication
+            };
+            with_transient_retry!(self, cx, self.put_batch_once_with_kind(cx, entries, kind))
+                .map_err(
+                    |source| fgit_authority::ImmutableBatchFailure::Interrupted {
+                        completed: 0,
+                        source,
+                    },
+                )
         })
     }
 

@@ -96,9 +96,17 @@ impl Prepared {
         &self,
         store: &S,
         cx: &S::Context,
+        deferred_sync_reason: Option<&'static str>,
     ) -> Result<Vec<KeyBinding>, SealFailure> {
         validate_immutable_batch(&self.bindings, store.limits())?;
-        let outcomes = store.put_if_absent_batch(cx, &self.bindings).await?;
+        let outcomes = match deferred_sync_reason {
+            Some(reason) => {
+                store
+                    .put_if_absent_batch_staged_for_head_publication(cx, &self.bindings, reason)
+                    .await?
+            }
+            None => store.put_if_absent_batch(cx, &self.bindings).await?,
+        };
         self.check_count(&outcomes)?;
         let mut result = Vec::with_capacity(outcomes.len());
         for (((tx_id, _), (key, _)), outcome) in
@@ -150,7 +158,24 @@ pub async fn bind_idempotency_keys_async<S>(
 where
     S: AsyncAuthorityStore + ?Sized,
 {
-    Prepared::new(attempts)?.bind_async(store, cx).await
+    Prepared::new(attempts)?.bind_async(store, cx, None).await
+}
+
+/// Explicitly opted-out pre-head staging variant of [`bind_idempotency_keys_async`]
+/// whose WAL frames are flushed by the immediately following synced head publication
+/// (`frankengit-push-ack-before-durable-9kt0k`).
+pub async fn bind_idempotency_keys_staged_for_head_publication_async<S>(
+    store: &S,
+    cx: &S::Context,
+    attempts: &[SealAttempt],
+    deferred_sync_reason: &'static str,
+) -> Result<Vec<KeyBinding>, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    Prepared::new(attempts)?
+        .bind_async(store, cx, Some(deferred_sync_reason))
+        .await
 }
 
 /// Bind and seal a bounded group without changing any logical identity.
@@ -183,6 +208,34 @@ where
 {
     let prepared = Prepared::new(attempts)?;
     prepared.preflight_seals(store.limits())?;
-    prepared.bind_async(store, cx).await?;
+    prepared.bind_async(store, cx, None).await?;
     prepared.admit(store.put_if_absent_batch(cx, &prepared.seals).await?)
+}
+
+/// Explicitly opted-out pre-head staging variant of [`seal_requests_async`]
+/// whose WAL frames are flushed by the immediately following synced head publication
+/// (`frankengit-push-ack-before-durable-9kt0k`).
+pub async fn seal_requests_staged_for_head_publication_async<S>(
+    store: &S,
+    cx: &S::Context,
+    attempts: &[SealAttempt],
+    deferred_sync_reason: &'static str,
+) -> Result<Vec<SealAdmission>, SealFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+{
+    let prepared = Prepared::new(attempts)?;
+    prepared.preflight_seals(store.limits())?;
+    prepared
+        .bind_async(store, cx, Some(deferred_sync_reason))
+        .await?;
+    prepared.admit(
+        store
+            .put_if_absent_batch_staged_for_head_publication(
+                cx,
+                &prepared.seals,
+                deferred_sync_reason,
+            )
+            .await?,
+    )
 }

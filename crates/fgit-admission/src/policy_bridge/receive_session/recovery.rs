@@ -488,7 +488,12 @@ pub(super) async fn stage<S: AsyncAuthorityStore + ?Sized>(
     bytes: &[u8],
 ) -> Result<(), AdmissionError> {
     match store
-        .put_if_absent(cx, &descriptor_key(context)?, bytes)
+        .put_if_absent_staged_for_head_publication(
+            cx,
+            &descriptor_key(context)?,
+            bytes,
+            "receive session recovery descriptor staged before SyncedFull head publication",
+        )
         .await?
     {
         PutOutcome::Created | PutOutcome::IdenticalRetry => Ok(()),

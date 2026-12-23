@@ -15,11 +15,32 @@ use super::{
     CanonicalBody, CanonicalRefDelta, CanonicalRefState, CryptoDigestAlgorithm, CryptoSha256,
     DecisionEvidenceBodies, Digest, DigestHasher, ImmutableKey, PutOutcome, RefusalCode,
     RepositoryId, RootLayoutVersion, admission_immutable_key, encode_body,
-    ensure_materializer_catch_up_live, evidence_root, ref_state_root, stage_immutable_frame,
+    ensure_materializer_catch_up_live, evidence_root, ref_state_root,
 };
 use fgit_admission::PreparedCanonicalCommit;
 use fgit_admission::merge::native::protection::ResolvedDirectBasis;
 use fgit_authority::{MAX_IMMUTABLE_BATCH_BYTES, MAX_IMMUTABLE_BATCH_ITEMS};
+
+const PRE_HEAD_EVIDENCE_STAGING_REASON: &str = "pre-head RCR evidence/ref-state/closure bodies covered by immediately following SyncedFull head publication";
+
+async fn stage_immutable_frame_for_head_publication<Authority>(
+    authority: &Authority,
+    cx: &Authority::Context,
+    key: &ImmutableKey,
+    frame: &[u8],
+) -> Result<(), AdmissionMaterializationRefusal>
+where
+    Authority: AsyncAuthorityStore + ?Sized,
+{
+    match authority
+        .put_if_absent_staged_for_head_publication(cx, key, frame, PRE_HEAD_EVIDENCE_STAGING_REASON)
+        .await
+        .map_err(AdmissionMaterializationRefusal::Authority)?
+    {
+        PutOutcome::Created | PutOutcome::IdenticalRetry => Ok(()),
+        PutOutcome::Conflict => Err(AdmissionMaterializationRefusal::ImmutableConflict),
+    }
+}
 
 pub(super) struct RefBatchState {
     pub(super) pending: PendingRefEvidence,
@@ -607,7 +628,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         // Preserve the latter, including its backend-specific typed refusal.
         if bytes > MAX_IMMUTABLE_BATCH_BYTES || frame.len() > self.store.limits().body_bytes {
             self.check()?;
-            stage_immutable_frame(self.store, self.cx, &key, &frame).await?;
+            stage_immutable_frame_for_head_publication(self.store, self.cx, &key, &frame).await?;
             self.record_accepted(key, &frame);
             return self.check();
         }
@@ -656,7 +677,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         {
             self.flush().await?;
             self.check()?;
-            stage_immutable_frame(self.store, self.cx, &key, frame).await?;
+            stage_immutable_frame_for_head_publication(self.store, self.cx, &key, frame).await?;
             self.record_accepted(key, frame);
             return self.check();
         }
@@ -674,7 +695,11 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         self.pending.bytes = 0;
         let outcomes = self
             .store
-            .put_if_absent_batch(self.cx, &entries)
+            .put_if_absent_batch_staged_for_head_publication(
+                self.cx,
+                &entries,
+                PRE_HEAD_EVIDENCE_STAGING_REASON,
+            )
             .await
             .map_err(AdmissionMaterializationRefusal::ImmutableBatch)?;
         if outcomes.len() != entries.len() {

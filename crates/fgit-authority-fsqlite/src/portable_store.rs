@@ -281,8 +281,29 @@ impl FsqliteAuthorityStore {
                     crate::adaptive_retry::SharedAdaptiveRetryController::new(),
                 ),
                 commit_sync_tainted: std::sync::atomic::AtomicBool::new(false),
+                synchronous_restore_pending: std::sync::atomic::AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
+            // Every writable authority connection runs `PRAGMA synchronous = FULL`
+            // from its first statement (`frankengit-push-ack-before-durable-9kt0k`).
+            if let Err(error) = candidate
+                .execute(cx, "durability.synchronous_full", &[])
+                .await
+            {
+                let close_result = candidate.close(cx).await;
+                if error.transient_class().is_retryable() && attempt < 64 {
+                    attempt += 1;
+                    sleep_open_retry_backoff(cx, attempt).await?;
+                    continue;
+                }
+                return match close_result {
+                    Ok(()) => Err(error.into()),
+                    Err(cleanup) => Err(PortableStoreError::Cleanup {
+                        cause: Box::new(error.into()),
+                        cleanup,
+                    }),
+                };
+            }
             match candidate.query(cx, "identity.read", &[]).await {
                 Ok(rows) => {
                     if rows.len() != 1 {

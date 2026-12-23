@@ -187,10 +187,13 @@ pub use crate::schedule::{
 };
 pub use crate::seal::{
     BODY_KEY_PREFIX, IDEMPOTENCY_BINDING_KEY_PREFIX, KeyBinding, RequestRejection, SEAL_KEY_PREFIX,
-    SealAdmission, SealAttempt, SealFailure, admit_seal, admit_seal_async, bind_idempotency_key,
-    bind_idempotency_key_async, bind_idempotency_keys, bind_idempotency_keys_async, body_key,
+    SealAdmission, SealAttempt, SealFailure, admit_seal, admit_seal_async,
+    admit_seal_staged_for_head_publication_async, bind_idempotency_key, bind_idempotency_key_async,
+    bind_idempotency_key_staged_for_head_publication_async, bind_idempotency_keys,
+    bind_idempotency_keys_async, bind_idempotency_keys_staged_for_head_publication_async, body_key,
     idempotency_binding_key, read_seal, read_seal_async, seal_key, seal_request,
-    seal_request_async, seal_requests, seal_requests_async,
+    seal_request_async, seal_request_staged_for_head_publication_async, seal_requests,
+    seal_requests_async, seal_requests_staged_for_head_publication_async,
 };
 pub use crate::suite::{
     CAPACITY_PROBE_LIMITS, ConformanceCheck, ConformanceReport, run_authority_conformance,
