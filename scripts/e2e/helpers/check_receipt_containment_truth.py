@@ -152,7 +152,7 @@ class TruthFixture:
         self.scope = [self.node, TENANT, REPOSITORY]
         campaign.invoke(f"{case}-init", ["init", *self.scope, fmt])
         campaign.invoke(
-            f"{case}-import", ["import", *self.scope, PRINCIPAL, f"truth-{case}", self.source]
+            f"{case}-import", ["import", *self.scope, PRINCIPAL, f"truth-import-{case}", self.source]
         )
         header = (
             campaign.invoke(
@@ -182,7 +182,7 @@ class TruthFixture:
                 "--principal",
                 PRINCIPAL,
                 "--idempotency-key",
-                f"truth-{case}",
+                f"truth-pr-{case}",
                 "--expected-version",
                 "0",
                 "--source-ref",
@@ -356,26 +356,33 @@ def run_success_case(
     obs_path = campaign.root / f"{fmt}-{tag}-observed.json"
     sink = LoopbackSink()
     sink.start()
-    py_step = (
-        f"import json, resource, socket, time; "
-        f"t0 = time.monotonic(); "
-        f"s = socket.create_connection(('127.0.0.1', {sink.port}), timeout=5); "
-        f"s.sendall(b'X' * {NET_TARGET_BYTES}); "
-        f"s.close(); "
-        f"buf = bytearray(16 * 1024 * 1024); "
-        f"for off in range(0, len(buf), 4096): buf[off] = 1; "
-        f"acc = 0; "
-        f"while (time.monotonic() - t0) < 0.14: acc = (acc + 1) & 0xFFFF; "
-        f"ru = resource.getrusage(resource.RUSAGE_SELF); "
-        f"obs = {{'cpu_micros': int((ru.ru_utime + ru.ru_stime) * 1_000_000), "
-        f"'maxrss_bytes': int(ru.ru_maxrss * 1024), "
-        f"'wall_ms': int((time.monotonic() - t0) * 1000), "
-        f"'network_bytes': {NET_TARGET_BYTES}, 'acc': acc}}; "
-        f"open({str(obs_path)!r}, 'w').write(json.dumps(obs)); "
-        f"open('out.bin', 'wb').write({PAYLOAD!r}); "
-        f"print('STEP-OK', obs['wall_ms'])"
+    step_py = campaign.root / f"{fmt}-{tag}-step.py"
+    step_py.write_text(
+        f"import json, resource, socket, time\n"
+        f"t0 = time.monotonic()\n"
+        f"s = socket.create_connection(('127.0.0.1', {sink.port}), timeout=5)\n"
+        f"s.sendall(b'X' * {NET_TARGET_BYTES})\n"
+        f"s.close()\n"
+        f"buf = bytearray(16 * 1024 * 1024)\n"
+        f"for off in range(0, len(buf), 4096):\n"
+        f"    buf[off] = 1\n"
+        f"acc = 0\n"
+        f"while (time.monotonic() - t0) < 0.14:\n"
+        f"    acc = (acc + 1) & 0xFFFF\n"
+        f"ru = resource.getrusage(resource.RUSAGE_SELF)\n"
+        f"obs = {{\n"
+        f"    'cpu_micros': int((ru.ru_utime + ru.ru_stime) * 1_000_000),\n"
+        f"    'maxrss_bytes': int(ru.ru_maxrss * 1024),\n"
+        f"    'wall_ms': int((time.monotonic() - t0) * 1000),\n"
+        f"    'network_bytes': {NET_TARGET_BYTES},\n"
+        f"    'acc': acc,\n"
+        f"}}\n"
+        f"open({str(obs_path)!r}, 'w', encoding='utf-8').write(json.dumps(obs))\n"
+        f"open('out.bin', 'wb').write({PAYLOAD!r})\n"
+        f"print('STEP-OK', obs['wall_ms'])\n",
+        encoding="utf-8",
     )
-    script = f"python3 -c {shlex.quote(py_step)}"
+    script = f"python3 {shlex.quote(str(step_py))}"
     fixture = TruthFixture(campaign, fmt, tag, script)
     try:
         with TruthServer(fixture, tag, attempt=30) as server:
@@ -404,17 +411,22 @@ def run_success_case(
 
 
 def run_failure_case(campaign: Campaign, fmt: str) -> dict:
-    py_step = (
-        "import time; t0 = time.monotonic(); "
-        "buf = bytearray(8 * 1024 * 1024); "
-        "for off in range(0, len(buf), 4096): buf[off] = 2; "
-        "acc = 0; "
-        "while (time.monotonic() - t0) < 0.08: acc = (acc + 1) & 0xFFFF; "
-        f"open('out.bin', 'wb').write({PAYLOAD!r}); "
-        "print('FAIL-DIAGNOSTIC', acc); "
-        "raise SystemExit(17)"
+    step_py = campaign.root / f"{fmt}-failure-step.py"
+    step_py.write_text(
+        "import time\n"
+        "t0 = time.monotonic()\n"
+        "buf = bytearray(8 * 1024 * 1024)\n"
+        "for off in range(0, len(buf), 4096):\n"
+        "    buf[off] = 2\n"
+        "acc = 0\n"
+        "while (time.monotonic() - t0) < 0.08:\n"
+        "    acc = (acc + 1) & 0xFFFF\n"
+        f"open('out.bin', 'wb').write({PAYLOAD!r})\n"
+        "print('FAIL-DIAGNOSTIC', acc)\n"
+        "raise SystemExit(17)\n",
+        encoding="utf-8",
     )
-    fixture = TruthFixture(campaign, fmt, "failure", f"python3 -c {shlex.quote(py_step)}")
+    fixture = TruthFixture(campaign, fmt, "failure", f"python3 {shlex.quote(str(step_py))}")
     with TruthServer(fixture, "failure", attempt=30) as server:
         server.ready()
         _, report = server.settled()

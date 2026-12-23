@@ -163,6 +163,7 @@ def start_http(
     *,
     collision_oid: str | None,
 ) -> tuple[subprocess.Popen[str], Path, Path, str]:
+    area.mkdir(parents=True, exist_ok=True)
     tok_file = area / "http.tok"
     write_private(tok_file, (TOKEN + "\n").encode("ascii"))
     stop_file = area / "http.stop"
