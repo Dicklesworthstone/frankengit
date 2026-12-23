@@ -221,7 +221,7 @@ def verify_format(fmt: str) -> dict[str, bool]:
     proc = subprocess.Popen(
         [
             FG_BIN, "serve-http", str(storage), TENANT, REPO, "127.0.0.1:0",
-            "--trusted-local", "--object-format", fmt,
+            "--trusted-local",
             "--token-file", str(token_file), "--principal", SUBMITTER,
             "--allow-receive", "--continuous", "--stop-file", str(stop_file),
         ],
@@ -510,24 +510,43 @@ def verify_format(fmt: str) -> dict[str, bool]:
     retry_sq = parse_last_json(res_retry.stdout, "squash retry")
     assert retry_sq["outcome"] == "committed"
     assert retry_sq["tx_id"] == first_sq["tx_id"]
-    assert retry_sq["commit_record_id"] == first_sq["commit_record_id"]
+    assert retry_sq["repository_commit_id"] == first_sq["repository_commit_id"]
+    assert retry_sq["decision_sequence"] == first_sq["decision_sequence"]
     log_step(fmt, "lost_reply_retry_after_expiry", "committed_same_tx", "committed_same_tx", res_retry.returncode, ms_retry)
 
-    # Source branch push invalidation (AC 3) & policy history authors (AC 6)
+    # Source branch push invalidation (AC 3) & policy history authors (AC 6).
+    # Create a genuine fast-forward descendant `sq_next` of `sq_commit` and import
+    # it onto `refs/heads/next` so `fg branch update refs/heads/main` reaches
+    # canonical foreign-evidence admission instead of stopping at non-fast-forward.
     run_fg([
         "branch", "update", str(node2), TENANT, REPO, "--trusted-local",
         "--object-format", fmt, "--principal", ADMIN, "--idempotency-key", "n2-push-feat2",
         "--ref", "refs/heads/feature", "--expected-tip", seed["feat"], "--target", seed["feat2"],
     ])
+    ff_work = root / "ff-work"
+    run_cmd([GIT_BIN, "clone", seed["bare"], str(ff_work)])
+    run_cmd([GIT_BIN, "-C", str(ff_work), "bundle", "unbundle", str(sq_bundle)])
+    run_cmd([GIT_BIN, "-C", str(ff_work), "config", "user.name", "Dev"])
+    run_cmd([GIT_BIN, "-C", str(ff_work), "config", "user.email", "dev@example.invalid"])
+    run_cmd([GIT_BIN, "-C", str(ff_work), "checkout", "-B", "next", sq_commit])
+    (ff_work / "next.txt").write_text("post-squash descendant commit\n", encoding="utf-8")
+    run_cmd([GIT_BIN, "-C", str(ff_work), "add", "next.txt"])
+    run_cmd([GIT_BIN, "-C", str(ff_work), "commit", "-m", "post-squash ff commit"])
+    sq_next = run_cmd([GIT_BIN, "-C", str(ff_work), "rev-parse", "HEAD"])[0].stdout.strip()
+    run_fg([
+        "import", str(node2), TENANT, REPO, ADMIN, "n2-import-sq-next", str(ff_work),
+        "--map", "refs/heads/next", "refs/heads/next", "absent",
+    ])
+
     res_src, ms_src = run_fg(
         [
             "branch", "update", str(node2), TENANT, REPO, "--trusted-local",
             "--object-format", fmt, "--principal", SUBMITTER, "--idempotency-key", "n2-advance-main-stale",
-            "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", seed["feat2"],
+            "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", sq_next,
         ],
         allow_fail=True,
     )
-    assert res_src.returncode == 3
+    assert res_src.returncode == 3, f"expected canonical refusal (3), got {res_src.returncode}: {res_src.stdout}\n{res_src.stderr}"
     log_step(fmt, "push_after_source_branch_update", "refused", "refused", res_src.returncode, ms_src)
 
     hist = parse_last_json(
@@ -574,11 +593,11 @@ def verify_format(fmt: str) -> dict[str, bool]:
         [
             "branch", "update", str(node2), TENANT, REPO, "--trusted-local",
             "--object-format", fmt, "--principal", SUBMITTER, "--idempotency-key", "n2-dep-under-cand",
-            "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", seed["feat2"],
+            "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", sq_next,
         ],
         allow_fail=True,
     )
-    assert res_dep_cand.returncode == 3
+    assert res_dep_cand.returncode == 3, f"expected canonical refusal (3), got {res_dep_cand.returncode}: {res_dep_cand.stdout}\n{res_dep_cand.stderr}"
     log_step(fmt, "dependency_record_under_candidate_rule", "refused", "refused", res_dep_cand.returncode, ms_dc)
 
     dep_kind = f"dependency:{up_inc}:{fmt}:{up_commit}"
@@ -594,7 +613,7 @@ def verify_format(fmt: str) -> dict[str, bool]:
     res_dep_ok, ms_do = run_fg([
         "branch", "update", str(node2), TENANT, REPO, "--trusted-local",
         "--object-format", fmt, "--principal", SUBMITTER, "--idempotency-key", "n2-dep-under-dep",
-        "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", seed["feat2"],
+        "--ref", "refs/heads/main", "--expected-tip", sq_commit, "--target", sq_next,
     ])
     assert parse_last_json(res_dep_ok.stdout, "dep ok")["outcome"] == "committed"
     log_step(fmt, "dependency_record_under_dependency_rule", "committed", "committed", res_dep_ok.returncode, ms_do)
