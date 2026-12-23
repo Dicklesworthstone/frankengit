@@ -11,7 +11,8 @@ Run everything through [`scripts/site.sh`](scripts/site.sh):
 
 | Command | What it does |
 | --- | --- |
-| `setup` | Installs dependencies outside the checkout and links `node_modules` to them |
+| `setup` | Installs dependencies outside the checkout from `bun.lock` and links `web/node_modules` and `web/react-reference/node_modules` to them |
+| `setup-react-reference` | Installs only `web/react-reference` dependencies from `web/react-reference/bun.lock` outside the checkout and links `web/react-reference/node_modules` |
 | `build` | Writes a new build directory and points `out` at it. Every link and fragment id is checked |
 | `serve` | Serves `out` locally on port 8788 (`PORT` overrides), running the real `worker.js` |
 | `dev` | `build`, then `serve` |

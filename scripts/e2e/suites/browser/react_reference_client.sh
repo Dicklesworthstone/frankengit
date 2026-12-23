@@ -47,9 +47,47 @@ if [[ -z "$CHROME" || -z "$NODE" || -z "$BUN" || -z "$TSC" ]]; then
 fi
 fge_context browser "$("$CHROME" --version 2>&1 | head -1)"
 
+# Refuse before building if web or React reference packages are missing or mislinked
+# (e.g. a symlink whose resolved directory is not named `node_modules`, which breaks
+# transitive `react-dom` -> `react`/`scheduler` resolution in Bun).
+WEB_PW_DIR="$REPO_ROOT/web/node_modules/playwright-core"
+REACT_NM="$REPO_ROOT/web/react-reference/node_modules"
+REACT_NM_REAL=""
+if [[ -e "$REACT_NM" ]]; then
+  REACT_NM_REAL="$(cd "$REACT_NM" 2>/dev/null && pwd -P || true)"
+fi
+if [[ ! -d "$WEB_PW_DIR" ]] \
+  || [[ ! -d "$REACT_NM/react" ]] \
+  || [[ ! -d "$REACT_NM/react-dom" ]] \
+  || [[ ! -d "$REACT_NM/scheduler" ]] \
+  || [[ "$(basename "${REACT_NM_REAL:-invalid}")" != "node_modules" ]]; then
+  fge_fail TAPJ-SETUP-DEPS \
+    "Missing or mislinked web/react-reference dependencies (need web/node_modules/playwright-core and web/react-reference/node_modules resolving to a real 'node_modules' directory with react, react-dom, and scheduler). Install them with: web/scripts/site.sh setup"
+  exit 1
+fi
+fge_pass TAPJ-SETUP-DEPS "web and web/react-reference dependencies are installed and properly linked"
+
+SCHEMA_GEN_BIN="${FGIT_SCHEMA_GEN_BIN:-}"
+if [[ -z "$SCHEMA_GEN_BIN" ]]; then
+  for candidate in \
+    "$(dirname "$FG_BIN")/fgit-schema-gen" \
+    "${CARGO_TARGET_DIR:-}/debug/fgit-schema-gen" \
+    "${CARGO_TARGET_DIR:-}/release/fgit-schema-gen"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      SCHEMA_GEN_BIN="$candidate"
+      break
+    fi
+  done
+fi
+
 fge_phase action
-fge_run_timeout 60 schema-ts-drift-gate \
-  cargo run --offline --locked -p fgit-schema --bin fgit-schema-gen -- check --workspace-root "$REPO_ROOT" || true
+if [[ -n "$SCHEMA_GEN_BIN" && -x "$SCHEMA_GEN_BIN" ]]; then
+  fge_run_timeout 60 schema-ts-drift-gate \
+    "$SCHEMA_GEN_BIN" check --workspace-root "$REPO_ROOT" || true
+else
+  fge_run_timeout "${TAPJ_SCHEMA_BUILD_TIMEOUT:-600}" schema-ts-drift-gate \
+    cargo run --offline --locked -p fgit-schema --bin fgit-schema-gen -- check --workspace-root "$REPO_ROOT" || true
+fi
 fge_assert_exit TAPJ-SCHEMA-001 0 "$FGE_LAST_EXIT" \
   "fgit-schema-gen check confirms web/sdk/generated is byte-identical to canonical descriptors"
 

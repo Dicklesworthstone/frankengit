@@ -8,7 +8,7 @@
 # lanes red for every contributor. The checker skips symlinks, so node_modules and out
 # are symlinks into a private directory outside the tree.
 #
-# Usage: web/scripts/site.sh setup|engine|build|serve|dev|smoke|share|test|test-auth|deploy
+# Usage: web/scripts/site.sh setup|setup-react-reference|engine|build|serve|dev|smoke|share|test|test-auth|deploy
 #   engine       compiles the in-page engine (web/engine/build.sh); build does this when it is missing
 #   smoke [url]  browser checks against a running copy (default http://127.0.0.1:8788)
 #   share        renders the link-preview images in media/share/ (--replace to update them)
@@ -36,6 +36,23 @@ link() {
   ln -sfn "$2" "$here"
 }
 
+setup_react_reference() {
+  command -v bun >/dev/null || fail "bun is required (https://bun.sh)" 2
+  local ref_dir="$web/react-reference"
+  local ref_deps="$home/react-reference-deps"
+  [ -f "$ref_dir/package.json" ] || fail "missing $ref_dir/package.json" 2
+  mkdir -p "$ref_deps"
+  cp "$ref_dir/package.json" "$ref_deps/package.json"
+  if [ -f "$ref_dir/bun.lock" ]; then
+    cp "$ref_dir/bun.lock" "$ref_deps/bun.lock"
+    (cd "$ref_deps" && bun install --frozen-lockfile)
+  else
+    (cd "$ref_deps" && bun install)
+    cp "$ref_deps/bun.lock" "$ref_dir/bun.lock"
+  fi
+  link react-reference/node_modules "$ref_deps/node_modules"
+}
+
 setup() {
   command -v bun >/dev/null || fail "bun is required (https://bun.sh)" 2
   mkdir -p "$home/deps" "$home/builds"
@@ -48,6 +65,7 @@ setup() {
     cp "$home/deps/bun.lock" "$web/bun.lock"
   fi
   link node_modules "$home/deps/node_modules"
+  setup_react_reference
 }
 
 ensure() {
@@ -71,6 +89,7 @@ build() {
 cd "$web"
 case "$cmd" in
   setup) setup ;;
+  setup-react-reference) setup_react_reference ;;
   engine) bash "$web/engine/build.sh" ;;
   build) build ;;
   serve) ensure && bun src/serve.ts ;;
@@ -80,5 +99,5 @@ case "$cmd" in
   test) ensure && ./node_modules/.bin/tsc && bun test src/viewer && node --test src/auth/*.test.ts ;;
   test-auth) node --test src/auth/*.test.ts ;;
   deploy) bash "$web/engine/build.sh" && build && ./node_modules/.bin/wrangler deploy ;;
-  *) fail "unknown command '$cmd' (setup|engine|build|serve|dev|smoke|share|test|test-auth|deploy)" 2 ;;
+  *) fail "unknown command '$cmd' (setup|setup-react-reference|engine|build|serve|dev|smoke|share|test|test-auth|deploy)" 2 ;;
 esac
