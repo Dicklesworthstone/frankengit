@@ -280,7 +280,7 @@ fn run_register_smtp(args: &[String]) -> Result<u8, String> {
         active: true,
         retry_schedule,
     };
-    let store = NotificationRouteStore::open(base.storage.join("notifications"))?;
+    let store = open_notification_route_store(&base.storage)?;
     store.register(reg)?;
     println!(
         "{{\"type\":\"notification_route_registered\",\"schema_version\":1,\"route_id\":{},\"channel\":\"smtp_email\",\"recipient\":{},\"mode\":{},\"target\":{}}}",
@@ -338,7 +338,7 @@ fn run_register_push(args: &[String]) -> Result<u8, String> {
         active: true,
         retry_schedule,
     };
-    let store = NotificationRouteStore::open(base.storage.join("notifications"))?;
+    let store = open_notification_route_store(&base.storage)?;
     store.register(reg)?;
     println!(
         "{{\"type\":\"notification_route_registered\",\"schema_version\":1,\"route_id\":{},\"channel\":\"push_digest_http\",\"recipient\":{},\"mode\":{},\"target\":{}}}",
@@ -352,7 +352,7 @@ fn run_register_push(args: &[String]) -> Result<u8, String> {
 
 fn run_list(args: &[String]) -> Result<u8, String> {
     let base = parse_base_and_flags(args, &[], &[])?;
-    let store = NotificationRouteStore::open(base.storage.join("notifications"))?;
+    let store = open_notification_route_store(&base.storage)?;
     let routes = store.list()?;
     for route in routes {
         println!(
@@ -374,7 +374,7 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
         return Err("usage: fg notification dead-letter list <storage-root> <tenant-id> <repository-id> --trusted-local".into());
     }
     let base = parse_base_and_flags(&args[1..], &[], &[])?;
-    let store = NotificationRouteStore::open(base.storage.join("notifications"))?;
+    let store = open_notification_route_store(&base.storage)?;
     let entries = store.dead_letters().list()?;
     for entry in entries {
         println!(
@@ -391,6 +391,14 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
         );
     }
     Ok(0)
+}
+
+fn open_notification_route_store(
+    storage: &std::path::Path,
+) -> Result<NotificationRouteStore, String> {
+    fgit_object_fabric::local::validate_storage_features_read_only(storage)
+        .map_err(|error| error.to_string())?;
+    NotificationRouteStore::open(storage.join("notifications"))
 }
 
 // Always drain the node, including on a refused route file, before returning

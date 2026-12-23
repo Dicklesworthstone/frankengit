@@ -193,7 +193,7 @@ fn run_register(args: &[String]) -> Result<u8, String> {
         retry_schedule: WebhookRetrySchedule::default(),
     };
 
-    let store = WebhookStore::open(storage.join("webhooks"))?;
+    let store = open_webhook_store(&storage)?;
     store.register(reg)?;
 
     println!(
@@ -206,7 +206,7 @@ fn run_register(args: &[String]) -> Result<u8, String> {
 
 fn run_list(args: &[String]) -> Result<u8, String> {
     let (storage, _tenant, _repo, _) = parse_base(args)?;
-    let store = WebhookStore::open(storage.join("webhooks"))?;
+    let store = open_webhook_store(&storage)?;
     let list = store.list();
 
     let items: Vec<String> = list
@@ -271,7 +271,7 @@ fn run_rotate(args: &[String]) -> Result<u8, String> {
         .unwrap_or(Duration::ZERO)
         .as_secs();
 
-    let store = WebhookStore::open(storage.join("webhooks"))?;
+    let store = open_webhook_store(&storage)?;
     store.rotate_secret(WebhookId(webhook_id), new_secret, window_secs, now_secs)?;
 
     println!(
@@ -288,7 +288,7 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
     match args[0].as_str() {
         "list" => {
             let (storage, _tenant, _repo, _) = parse_base(&args[1..])?;
-            let store = WebhookStore::open(storage.join("webhooks"))?;
+            let store = open_webhook_store(&storage)?;
             let dl = store.list_dead_letters();
             let items: Vec<String> = dl
                 .iter()
@@ -313,6 +313,12 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
         "replay" => delivery::run("replay", &args[1..]),
         unknown => Err(format!("unknown dead-letter action: {unknown}")),
     }
+}
+
+fn open_webhook_store(storage: &std::path::Path) -> Result<WebhookStore, String> {
+    fgit_object_fabric::local::validate_storage_features_read_only(storage)
+        .map_err(|error| error.to_string())?;
+    WebhookStore::open(storage.join("webhooks"))
 }
 
 #[cfg(test)]

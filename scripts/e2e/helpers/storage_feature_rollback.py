@@ -386,6 +386,143 @@ def exercise_planted_unknown_feature_all_10_commands(
         ("compact", [str(fg_bin), "compact", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg]),
     ]
 
+    # Extra storage-opening commands verified by independent review
+    # (`frankengit-rollback-after-bulk-push-015yy` rework): webhook, notification,
+    # index, symbol-index, index-scope, index-maintain, mcp, refs, log, branch,
+    # issue, pr, bundle export, atp-inventory, lfs inventory, at, scrub, etc.
+    extra_commands: list[tuple[str, list[str], list[str]]] = [
+        (
+            "webhook_list",
+            [str(fg_bin), "webhook", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "webhook", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "webhook_register",
+            [str(fg_bin), "webhook", "register", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--id", "1", "--url", "https://example.com/h", "--secret", "ab" * 32],
+            [str(fg_bin), "webhook", "register", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--id", "1", "--url", "https://example.com/h", "--secret", "ab" * 32],
+        ),
+        (
+            "webhook_dead_letter_list",
+            [str(fg_bin), "webhook", "dead-letter", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local"],
+            [str(fg_bin), "webhook", "dead-letter", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local"],
+        ),
+        (
+            "notification_list",
+            [str(fg_bin), "notification", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local"],
+            [str(fg_bin), "notification", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local"],
+        ),
+        (
+            "notification_register_push",
+            [str(fg_bin), "notification", "register-push", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--id", "1", "--recipient", OWNER, "--url", "http://127.0.0.1:9/h", "--secret", "ab" * 32, "--permissive-for-tests"],
+            [str(fg_bin), "notification", "register-push", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--id", "1", "--recipient", OWNER, "--url", "http://127.0.0.1:9/h", "--secret", "ab" * 32, "--permissive-for-tests"],
+        ),
+        (
+            "notification_dead_letter_list",
+            [str(fg_bin), "notification", "dead-letter", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local"],
+            [str(fg_bin), "notification", "dead-letter", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local"],
+        ),
+        (
+            "index_build",
+            [str(fg_bin), "index", str(twin_store), TENANT, REPOSITORY, alg, "refs/heads/main", "build", "genesis"],
+            [str(fg_bin), "index", str(planted_store), TENANT, REPOSITORY, alg, "refs/heads/main", "build", "genesis"],
+        ),
+        (
+            "symbol_index_build",
+            [str(fg_bin), "symbol-index", str(twin_store), TENANT, REPOSITORY, alg, "refs/heads/main", "build", "genesis"],
+            [str(fg_bin), "symbol-index", str(planted_store), TENANT, REPOSITORY, alg, "refs/heads/main", "build", "genesis"],
+        ),
+        (
+            "index_scope_build",
+            [str(fg_bin), "index-scope", "build", str(twin_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(work_dir / "twin-scope-cand")],
+            [str(fg_bin), "index-scope", "build", str(planted_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(work_dir / "planted-scope-cand")],
+        ),
+        (
+            "index_maintain",
+            [str(fg_bin), "index-maintain", str(twin_store), TENANT, REPOSITORY, alg, str(work_dir / "twin-maint"), "init", "1", "1", "refs/heads/main"],
+            [str(fg_bin), "index-maintain", str(planted_store), TENANT, REPOSITORY, alg, str(work_dir / "planted-maint"), "init", "1", "1", "refs/heads/main"],
+        ),
+        (
+            "mcp",
+            [str(fg_bin), "mcp", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--allow-issues"],
+            [str(fg_bin), "mcp", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--allow-issues"],
+        ),
+        (
+            "refs",
+            [str(fg_bin), "refs", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "refs", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "log",
+            [str(fg_bin), "log", str(twin_store), TENANT, REPOSITORY, "refs/heads/main", "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "log", str(planted_store), TENANT, REPOSITORY, "refs/heads/main", "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "branch_list",
+            [str(fg_bin), "branch", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "branch", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "issue_list",
+            [str(fg_bin), "issue", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "issue", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "pr_list",
+            [str(fg_bin), "pr", "list", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "pr", "list", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "bundle_export",
+            [str(fg_bin), "bundle", "export", str(twin_store), TENANT, REPOSITORY, str(work_dir / "twin.bundle"), "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "bundle", "export", str(planted_store), TENANT, REPOSITORY, str(work_dir / "planted.bundle"), "--trusted-local", "--object-format", alg],
+        ),
+        (
+            "at_latest_refs",
+            [str(fg_bin), "at", str(twin_store), TENANT, REPOSITORY, "latest", "refs"],
+            [str(fg_bin), "at", str(planted_store), TENANT, REPOSITORY, "latest", "refs"],
+        ),
+        (
+            "scrub",
+            [str(fg_bin), "scrub", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+            [str(fg_bin), "scrub", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
+        ),
+    ]
+    (work_dir / "twin-maint").mkdir(exist_ok=True)
+    (work_dir / "planted-maint").mkdir(exist_ok=True)
+    for label, twin_cmd, planted_cmd in extra_commands:
+        t_cmd = time.monotonic()
+        twin_proc = run_cmd(twin_cmd, check=False, timeout=30)
+        if twin_proc.returncode != 0:
+            raise RuntimeError(
+                f"AC 3 permitted twin failed for {label} ({alg}): exit={twin_proc.returncode}\n"
+                f"stdout={twin_proc.stdout[-600:]}\nstderr={twin_proc.stderr[-600:]}"
+            )
+        proc = run_cmd(planted_cmd, check=False, timeout=30)
+        elapsed = int((time.monotonic() - t_cmd) * 1000)
+        combined = proc.stdout + "\n" + proc.stderr
+        after_snap = snapshot_store_bytes(planted_store)
+        mutated = before_snap != after_snap
+        ok = (
+            proc.returncode == 2
+            and "planted-future-feature-v99" in combined
+            and "9.9.0" in combined
+            and not mutated
+        )
+        logger.log(
+            step=f"ac3_refuse_unknown_feature_{label}",
+            object_format=alg,
+            objects_pushed=0,
+            expected="twin exit=0; planted exit=2 naming planted-future-feature-v99 and 9.9.0, 0 bytes mutated",
+            actual=f"twin_exit={twin_proc.returncode} exit={proc.returncode} has_feature={'planted-future-feature-v99' in combined} has_release={'9.9.0' in combined} mutated={mutated}",
+            exit_code=proc.returncode,
+            elapsed_ms=elapsed,
+        )
+        if not ok:
+            raise RuntimeError(
+                f"AC 3 failed for {label} ({alg}): exit={proc.returncode}, mutated={mutated}\n"
+                f"stdout={proc.stdout[-800:]}\nstderr={proc.stderr[-800:]}"
+            )
+
     for label, cmd in commands:
         t_cmd = time.monotonic()
         proc = run_cmd(cmd, check=False, timeout=30)
@@ -598,6 +735,34 @@ def run_format(
         exit_code=0,
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
+
+    # Runtime safety net: every top-level entry created on disk across all stores
+    # in this run must be declared in `scripts/upgrade_schema_policy.json`.
+    t0 = time.monotonic()
+    declared_names = vu.declared_storage_root_names(policy)
+    undeclared_runtime: list[str] = []
+    for label, store_dir in (
+        ("bulk_push", node),
+        ("bulk_import", import_copy),
+        ("compact_apply", compact_copy),
+        ("ac3_twin", fmt_dir / "ac3" / "ac3-permitted-twin"),
+    ):
+        for entry in sorted(store_dir.iterdir()):
+            if entry.name not in declared_names:
+                undeclared_runtime.append(f"{label}:{entry.name}")
+    logger.log(
+        step="ac5_runtime_store_top_level_entries_declared",
+        object_format=alg,
+        objects_pushed=0,
+        expected="0 undeclared top-level entries across all live stores",
+        actual=f"undeclared={undeclared_runtime}",
+        exit_code=0 if not undeclared_runtime else 2,
+        elapsed_ms=int((time.monotonic() - t0) * 1000),
+    )
+    if undeclared_runtime:
+        raise RuntimeError(
+            f"AC 5 runtime net found undeclared top-level entries in store ({alg}): {undeclared_runtime}"
+        )
 
 
 def main() -> int:

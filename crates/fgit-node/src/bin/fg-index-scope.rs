@@ -215,7 +215,32 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
         println!("{}", options::USAGE);
         return ExitCode::SUCCESS;
     }
-    let result = options::parse(args).and_then(|options| run(&options, budget));
+    let options = match options::parse(args) {
+        Ok(options) => options,
+        Err(error) => {
+            let message: String = error
+                .to_string()
+                .chars()
+                .take(8192)
+                .flat_map(char::escape_default)
+                .collect();
+            eprintln!("fg-index-scope: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) =
+        fgit_object_fabric::local::validate_storage_features_read_only(&options.root)
+    {
+        let message: String = error
+            .to_string()
+            .chars()
+            .take(8192)
+            .flat_map(char::escape_default)
+            .collect();
+        eprintln!("fg-index-scope: {message}");
+        return ExitCode::from(2);
+    }
+    let result = run(&options, budget);
     match result {
         Ok((json, resolved)) => {
             let mut stdout = io::stdout().lock();

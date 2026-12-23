@@ -80,6 +80,8 @@ impl NodeTools {
         if let Some(root) = &options.artifact_root {
             config = config.with_workflow_artifact_root(root.clone());
         }
+        fgit_object_fabric::local::validate_storage_features_read_only(&options.storage)
+            .map_err(|error| format!("MCP repository could not be opened: {error}"))?;
         let mut node =
             OneNode::open_existing(config).map_err(|_| "MCP repository could not be opened")?;
         let startup = (|| -> Result<(), String> {

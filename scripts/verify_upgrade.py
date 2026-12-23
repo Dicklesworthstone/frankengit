@@ -869,11 +869,26 @@ def diff_canonical_families(
 # (`frankengit-rollback-after-bulk-push-015yy`)
 # ---------------------------------------------------------------------------
 
-_ROOT_JOIN_LIT_RE = re.compile(
-    r"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*\"([^\"]+)\"\s*\)"
+_FABRIC_ROOT_JOIN_LIT_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:storage_)?root|Path::new\(\s*&?(?:self\.)?(?:storage_)?root\s*\))\s*\.\s*join\s*\(\s*\"([^\"]+)\"\s*\)"
 )
-_ROOT_JOIN_CONST_RE = re.compile(
-    r"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*([A-Z][A-Z0-9_]*)\s*\)"
+_FABRIC_ROOT_JOIN_FMT_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:storage_)?root|Path::new\(\s*&?(?:self\.)?(?:storage_)?root\s*\))\s*\.\s*join\s*\(\s*format!\s*\(\s*\"([^\"]+)\""
+)
+_FABRIC_ROOT_JOIN_CONST_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:storage_)?root|Path::new\(\s*&?(?:self\.)?(?:storage_)?root\s*\))\s*\.\s*join\s*\(\s*([A-Z][A-Z0-9_]*)\s*\)"
+)
+_NODE_CLI_ROOT_JOIN_LIT_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:config\.)?storage_root|\b(?:base\.)?storage)\s*\.\s*join\s*\(\s*\"([^\"]+)\"\s*\)"
+)
+_NODE_CLI_ROOT_JOIN_FMT_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:config\.)?storage_root|\b(?:base\.)?storage)\s*\.\s*join\s*\(\s*format!\s*\(\s*\"([^\"]+)\""
+)
+_NODE_CLI_ROOT_JOIN_CONST_RE = re.compile(
+    r"(?:\b(?:self\.)?(?:config\.)?storage_root|\b(?:base\.)?storage)\s*\.\s*join\s*\(\s*([A-Z][A-Z0-9_]*)\s*\)"
+)
+_OBJECT_PUB_FENCE_ROOT_JOIN_CONST_RE = re.compile(
+    r"\broot\s*\.\s*join\s*\(\s*([A-Z][A-Z0-9_]*)\s*\)"
 )
 _ROOT_JOIN_LOOP_RE = re.compile(
     r"\bfor\s+(\w+)\s+in\s+\[([^\]]+)\]\s*\{([^}]*)\}", re.DOTALL
@@ -882,43 +897,47 @@ _STR_CONST_DEF_RE = re.compile(
     r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*\"([^\"]+)\"\s*;"
 )
 _KNOWN_FEATURE_ARM_RE = re.compile(r"Self::[A-Za-z0-9_]+\s*=>\s*\"([a-z][a-z0-9-]*)\"")
+_STORAGE_AUDIT_CRATES = ("fgit-object-fabric", "fgit-node", "fgit-cli")
+# Dynamic format patterns that target a multi-repo parent root or sibling WAL path
+# rather than a new top-level file kind inside a repository storage root.
+_NON_REPO_FILE_KIND_FMT_ALLOWLIST = {
+    "{tenant_id}-{repository_id}",
+    "{}-wal",
+}
 
 
-def _strip_rust_comments(src: str) -> str:
-    """Remove Rust line and block comments while preserving string literals."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        if ch == "/" and i + 1 < n and src[i + 1] in ("/", "*"):
-            nxt = _advance_rust_non_code(src, i)
-            out.append(" ")
-            i = nxt if nxt is not None else i + 1
-            continue
-        if ch in ('"', "'", "r", "b", "c"):
-            nxt = _advance_rust_non_code(src, i)
-            if nxt is not None:
-                out.append(src[i:nxt])
-                i = nxt
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+def _is_storage_audit_test_path(rel_path: str) -> bool:
+    if _is_test_rust_path(rel_path):
+        return True
+    parts = rel_path.split("/")
+    return any(p.endswith("_tests") or p.endswith("_test") for p in parts)
+
+
+def _normalize_format_kind(fmt_lit: str) -> str | None:
+    if fmt_lit in _NON_REPO_FILE_KIND_FMT_ALLOWLIST:
+        return None
+    # Strip trailing path components or format placeholders into the top-level prefix
+    top = fmt_lit.split("/", 1)[0]
+    return top if top else None
 
 
 def extract_storage_file_kinds_from_sources(files: dict[str, str]) -> dict[str, Any]:
     """Extract every on-disk file/directory kind joined onto a repository
-    storage root in production `fgit-object-fabric` Rust sources, plus every
-    `KnownStorageFeature` identifier in `local_features.rs`."""
+    storage root in production `fgit-object-fabric`, `fgit-node`, and `fgit-cli`
+    Rust sources, plus every `KnownStorageFeature` identifier in `local_features.rs`."""
     cleaned: dict[str, str] = {}
     all_str_consts: dict[str, str] = {}
     local_str_consts: dict[str, dict[str, str]] = {}
 
+    allowed_prefixes = tuple(f"crates/{c}/src/" for c in _STORAGE_AUDIT_CRATES)
     for path, raw in sorted(files.items()):
-        if not path.startswith("crates/fgit-object-fabric/src/"):
+        if not path.startswith(allowed_prefixes):
             continue
-        if _is_test_rust_path(path):
+        if _is_storage_audit_test_path(path):
+            continue
+        # Artifact custody uses an operator-chosen external artifact directory,
+        # not the repository storage root.
+        if path.startswith("crates/fgit-object-fabric/src/artifact/"):
             continue
         src = _strip_rust_comments(_strip_cfg_test_items(raw))
         cleaned[path] = src
@@ -932,20 +951,45 @@ def extract_storage_file_kinds_from_sources(files: dict[str, str]) -> dict[str, 
     known_features: dict[str, str] = {}
 
     def record_path(kind: str, rel_path: str) -> None:
-        paths_map.setdefault(kind, set()).add(rel_path)
+        top = kind.split("/", 1)[0]
+        if top:
+            paths_map.setdefault(top, set()).add(rel_path)
 
     for path, src in cleaned.items():
         consts = local_str_consts[path]
-        for m in _ROOT_JOIN_LIT_RE.finditer(src):
+        is_fabric = path.startswith("crates/fgit-object-fabric/src/")
+        lit_re = _FABRIC_ROOT_JOIN_LIT_RE if is_fabric else _NODE_CLI_ROOT_JOIN_LIT_RE
+        fmt_re = _FABRIC_ROOT_JOIN_FMT_RE if is_fabric else _NODE_CLI_ROOT_JOIN_FMT_RE
+        const_re = _FABRIC_ROOT_JOIN_CONST_RE if is_fabric else _NODE_CLI_ROOT_JOIN_CONST_RE
+
+        for m in lit_re.finditer(src):
             record_path(m.group(1), path)
-        for m in _ROOT_JOIN_CONST_RE.finditer(src):
+        for m in fmt_re.finditer(src):
+            norm = _normalize_format_kind(m.group(1))
+            if norm is not None:
+                record_path(norm, path)
+        for m in const_re.finditer(src):
             const_name = m.group(1)
             resolved = consts.get(const_name) or all_str_consts.get(const_name)
             if resolved is not None:
                 record_path(resolved, path)
+        if path.endswith("/object_publication/fence.rs"):
+            for m in _OBJECT_PUB_FENCE_ROOT_JOIN_CONST_RE.finditer(src):
+                const_name = m.group(1)
+                resolved = consts.get(const_name) or all_str_consts.get(const_name)
+                if resolved is not None:
+                    record_path(resolved, path)
+        if path.endswith("/received_pack_restore.rs"):
+            for m in _FABRIC_ROOT_JOIN_LIT_RE.finditer(src):
+                record_path(m.group(1), path)
+        loop_root_pat = (
+            rf"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*{{var}}\s*\)"
+            if is_fabric
+            else rf"\b(?:(?:self\.)?(?:config\.)?storage_root|(?:base\.)?storage)\s*\.\s*join\s*\(\s*{{var}}\s*\)"
+        )
         for m in _ROOT_JOIN_LOOP_RE.finditer(src):
             var_name, items_raw, body = m.group(1), m.group(2), m.group(3)
-            if re.search(rf"\b(?:self\.)?(?:storage_)?root\s*\.\s*join\s*\(\s*{re.escape(var_name)}\s*\)", body):
+            if re.search(loop_root_pat.format(var=re.escape(var_name)), body):
                 for lit in re.findall(r"\"([^\"]+)\"", items_raw):
                     record_path(lit, path)
         if path.endswith("/local_features.rs"):
@@ -963,14 +1007,15 @@ def extract_storage_file_kinds_from_sources(files: dict[str, str]) -> dict[str, 
 
 
 def extract_storage_file_kinds_at_sha(repo_root: Path, sha: str) -> dict[str, Any]:
+    crate_dirs = [f"crates/{c}/src/" for c in _STORAGE_AUDIT_CRATES]
     tree_proc = run_cmd(
-        ["git", "ls-tree", "-r", "--name-only", sha, "crates/fgit-object-fabric/src/"],
+        ["git", "ls-tree", "-r", "--name-only", sha, *crate_dirs],
         cwd=repo_root,
     )
     wanted = [
         p
         for p in tree_proc.stdout.splitlines()
-        if p.endswith(".rs") and not _is_test_rust_path(p)
+        if p.endswith(".rs") and not _is_storage_audit_test_path(p)
     ]
     cat_input = "".join(f"{sha}:{p}\n" for p in wanted).encode("utf-8")
     proc = subprocess.run(
@@ -1003,14 +1048,29 @@ def extract_storage_file_kinds_at_sha(repo_root: Path, sha: str) -> dict[str, An
 
 
 def extract_storage_file_kinds_from_workspace(repo_root: Path) -> dict[str, Any]:
-    src_root = repo_root / "crates" / "fgit-object-fabric" / "src"
     files: dict[str, str] = {}
-    for rs_path in sorted(src_root.rglob("*.rs")):
-        rel = rs_path.relative_to(repo_root).as_posix()
-        if _is_test_rust_path(rel):
+    for crate in _STORAGE_AUDIT_CRATES:
+        src_root = repo_root / "crates" / crate / "src"
+        if not src_root.is_dir():
             continue
-        files[rel] = rs_path.read_text(encoding="utf-8", errors="replace")
+        for rs_path in sorted(src_root.rglob("*.rs")):
+            rel = rs_path.relative_to(repo_root).as_posix()
+            if _is_storage_audit_test_path(rel):
+                continue
+            files[rel] = rs_path.read_text(encoding="utf-8", errors="replace")
     return extract_storage_file_kinds_from_sources(files)
+
+
+def declared_storage_root_names(policy: dict[str, Any]) -> set[str]:
+    """Return every top-level file/directory name declared in `upgrade_schema_policy.json`."""
+    names = {str(p) for p in policy.get("baseline_storage_paths", [])}
+    names |= {str(p) for p in policy.get("storage_feature_metadata_paths", [])}
+    for row in policy.get("compatible_storage_paths", []):
+        names.add(str(row["path"]))
+    for row in policy.get("storage_features", []):
+        for p in row.get("paths", []):
+            names.add(str(p))
+    return names
 
 
 def audit_storage_features_policy(
@@ -1022,6 +1082,17 @@ def audit_storage_features_policy(
     naming the exact offending source file(s)."""
     baseline_paths = {str(p) for p in policy.get("baseline_storage_paths", [])}
     meta_paths = {str(p) for p in policy.get("storage_feature_metadata_paths", [])}
+    compatible_paths: set[str] = set()
+    for row in policy.get("compatible_storage_paths", []):
+        path = str(row.get("path", "")).strip()
+        uclass = row.get("upgrade_class")
+        if not path or uclass != "compatible":
+            raise UpgradeCampaignError(
+                "invalid_storage_feature_policy",
+                f"invalid compatible_storage_paths entry in scripts/upgrade_schema_policy.json: {row!r}",
+            )
+        compatible_paths.add(path)
+
     declared_features: dict[str, dict[str, Any]] = {}
     feature_paths: dict[str, str] = {}
 
@@ -1044,7 +1115,7 @@ def audit_storage_features_policy(
         for p in paths:
             feature_paths[p] = feat
 
-    allowed_paths = baseline_paths | meta_paths | set(feature_paths)
+    allowed_paths = baseline_paths | meta_paths | compatible_paths | set(feature_paths)
     undeclared_paths: list[dict[str, Any]] = []
     for path_kind, sources in sorted(discovered.get("paths", {}).items()):
         if path_kind not in allowed_paths:

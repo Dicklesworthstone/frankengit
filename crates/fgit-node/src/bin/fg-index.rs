@@ -394,6 +394,12 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) =
+        fgit_object_fabric::local::validate_storage_features_read_only(&command.root)
+    {
+        eprintln!("Open failed: {error}");
+        return ExitCode::from(2);
+    }
     let config = index_node_config(
         &command.root,
         command.tenant,

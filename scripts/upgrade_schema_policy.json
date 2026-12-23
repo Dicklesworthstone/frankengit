@@ -17,7 +17,102 @@
     "staging",
     "staging-owner-v1.lock",
     "manifests",
-    "retention"
+    "retention",
+    "authority.fsqlite",
+    "authority.fsqlite-wal",
+    "authority.fsqlite-shm",
+    "authority.fsqlite-journal",
+    "authority.fsqlite-shm-guard.lock",
+    "authority.fsqlite-wal-fec",
+    "authority.fsqlite-wal-fec.lock",
+    "object-publication-v1.lock"
+  ],
+  "compatible_storage_paths": [
+    {
+      "path": "webhooks",
+      "upgrade_class": "compatible",
+      "rationale": "Local webhook registration, delivery observation, and dead-letter store managed by fg webhook; ignored by older read paths and gated read-only against unknown storage-features.v1."
+    },
+    {
+      "path": "notifications",
+      "upgrade_class": "compatible",
+      "rationale": "Local notification route and dead-letter store managed by fg notification; ignored by older read paths and gated read-only against unknown storage-features.v1."
+    },
+    {
+      "path": "maintenance",
+      "upgrade_class": "compatible",
+      "rationale": "Local maintenance telemetry and joint-budget/combiner operational state; non-canonical and safe across rollback."
+    },
+    {
+      "path": "projections",
+      "upgrade_class": "compatible",
+      "rationale": "Rebuildable local SQLite forge/notification read-model projections; never canonical authority."
+    },
+    {
+      "path": "atp_broker",
+      "upgrade_class": "compatible",
+      "rationale": "Local ATP transfer broker state directory; non-canonical and safe across rollback."
+    },
+    {
+      "path": "agent-check-receipts",
+      "upgrade_class": "compatible",
+      "rationale": "Local agent check receipt sidecar directory; non-canonical and safe across rollback."
+    },
+    {
+      "path": "derived-index-store",
+      "upgrade_class": "compatible",
+      "rationale": "Rebuildable derived lexical/symbol index store; ignored or rebuilt safely on older releases."
+    },
+    {
+      "path": "derived-index-generations",
+      "upgrade_class": "compatible",
+      "rationale": "Rebuildable ancestry/upload-visibility generation caches; ignored or rebuilt safely on older releases."
+    },
+    {
+      "path": "received-pack-cache",
+      "upgrade_class": "compatible",
+      "rationale": "Rebuildable received-pack cache for upload-pack reuse; non-canonical and safe across rollback."
+    },
+    {
+      "path": "raptorq",
+      "upgrade_class": "compatible",
+      "rationale": "Local RaptorQ repair symbol sidecars; optional repair accelerator that never replaces canonical objects."
+    },
+    {
+      "path": "compaction",
+      "upgrade_class": "compatible",
+      "rationale": "Local compaction staging/bookkeeping workspace; visible compacted generations are gated separately by compacted-generation-v1."
+    },
+    {
+      "path": "lfs",
+      "upgrade_class": "compatible",
+      "rationale": "Local LFS blob sidecar store; independent of native Git object layout."
+    },
+    {
+      "path": "attachments",
+      "upgrade_class": "compatible",
+      "rationale": "Local release-attachment sidecar store; independent of native Git object layout."
+    },
+    {
+      "path": "releases",
+      "upgrade_class": "compatible",
+      "rationale": "Local release asset sidecar store; independent of native Git object layout."
+    },
+    {
+      "path": "index",
+      "upgrade_class": "compatible",
+      "rationale": "Rebuildable local object/pack lookup index directory; older releases rebuild it automatically."
+    },
+    {
+      "path": "index.lock",
+      "upgrade_class": "compatible",
+      "rationale": "Advisory local lock file for rebuildable index maintenance."
+    },
+    {
+      "path": "backup-receipt.json",
+      "upgrade_class": "compatible",
+      "rationale": "Operator backup verification receipt written by fg setup/backup."
+    }
   ],
   "storage_feature_metadata_paths": [
     "storage-features.v1",

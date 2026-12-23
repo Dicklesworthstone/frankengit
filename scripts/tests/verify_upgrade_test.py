@@ -300,6 +300,12 @@ class VerifyUpgradeUnitTests(unittest.TestCase):
         self.assertIn("segments", discovered["paths"])
         self.assertIn("compacted", discovered["paths"])
         self.assertIn("dedup_pool_binding.fgdp", discovered["paths"])
+        self.assertIn("webhooks", discovered["paths"])
+        self.assertIn("notifications", discovered["paths"])
+        self.assertIn("maintenance", discovered["paths"])
+        self.assertIn("projections", discovered["paths"])
+        self.assertIn("object-publication-v1.lock", discovered["paths"])
+        self.assertIn("received-pack-cache", discovered["paths"])
         self.assertIn("batch-segments-v1", discovered["known_features"])
         self.assertIn("compacted-generation-v1", discovered["known_features"])
         self.assertIn("dedup-pool-v1", discovered["known_features"])
@@ -307,34 +313,70 @@ class VerifyUpgradeUnitTests(unittest.TestCase):
         audit = vu.audit_storage_features_policy(discovered, policy)
         self.assertEqual(audit["status"], "pass")
 
-        # Planted negative (AC 5): an undeclared file kind in a new storage module MUST fail
-        # closed AND name the exact offending source file.
+        # Planted negative 1 (fgit-object-fabric literal, Path::new, and format!):
         planted_sources = {
             "crates/fgit-object-fabric/src/local_planted_tier.rs": """
                 fn tier_dir(&self) -> PathBuf {
                     self.root.join("planted-pack-v99")
                 }
+                fn tier_fmt(&self, id: u32) -> PathBuf {
+                    Path::new(&self.root).join("planted-path-new-v99")
+                }
+                fn tier_dyn(&self, id: u32) -> PathBuf {
+                    self.root.join(format!("planted-fmt-v99-{id}"))
+                }
             """,
         }
         planted_discovered = vu.extract_storage_file_kinds_from_sources(planted_sources)
+        self.assertIn("planted-pack-v99", planted_discovered["paths"])
+        self.assertIn("planted-path-new-v99", planted_discovered["paths"])
+        self.assertIn("planted-fmt-v99-{id}", planted_discovered["paths"])
         with self.assertRaises(vu.UpgradeCampaignError) as ctx:
             vu.audit_storage_features_policy(planted_discovered, policy)
         self.assertEqual(ctx.exception.cause, "undeclared_storage_feature_file_kind")
         self.assertIn("planted-pack-v99", ctx.exception.message)
         self.assertIn("crates/fgit-object-fabric/src/local_planted_tier.rs", ctx.exception.message)
 
-        # Permitted twin: declaring `planted-pack-v99` in policy passes cleanly.
+        # Permitted twin 1: declaring all three passes cleanly.
         twin_policy = json.loads(json.dumps(policy))
         twin_policy["storage_features"].append(
             {
                 "feature": "planted-pack-v99",
                 "upgrade_class": "refuse-older",
                 "oldest_release": "9.9.0",
-                "paths": ["planted-pack-v99"],
+                "paths": ["planted-pack-v99", "planted-path-new-v99", "planted-fmt-v99-{id}"],
             }
         )
         twin_audit = vu.audit_storage_features_policy(planted_discovered, twin_policy)
         self.assertEqual(twin_audit["status"], "pass")
+
+        # Planted negative 2 (fgit-node storage_root): undeclared file kind written
+        # from fgit-node MUST fail closed naming the exact fgit-node source file.
+        planted_node_sources = {
+            "crates/fgit-node/src/planted_sidecar.rs": """
+                fn sidecar(&self) -> PathBuf {
+                    self.config.storage_root.join("planted-node-sidecar-v99")
+                }
+            """,
+        }
+        planted_node_discovered = vu.extract_storage_file_kinds_from_sources(planted_node_sources)
+        with self.assertRaises(vu.UpgradeCampaignError) as node_ctx:
+            vu.audit_storage_features_policy(planted_node_discovered, policy)
+        self.assertEqual(node_ctx.exception.cause, "undeclared_storage_feature_file_kind")
+        self.assertIn("planted-node-sidecar-v99", node_ctx.exception.message)
+        self.assertIn("crates/fgit-node/src/planted_sidecar.rs", node_ctx.exception.message)
+
+        # Permitted twin 2: declaring it as compatible in policy passes cleanly.
+        node_twin_policy = json.loads(json.dumps(policy))
+        node_twin_policy["compatible_storage_paths"].append(
+            {
+                "path": "planted-node-sidecar-v99",
+                "upgrade_class": "compatible",
+                "rationale": "Test declared compatible sidecar",
+            }
+        )
+        node_twin_audit = vu.audit_storage_features_policy(planted_node_discovered, node_twin_policy)
+        self.assertEqual(node_twin_audit["status"], "pass")
 
 
 if __name__ == "__main__":
