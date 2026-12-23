@@ -103,6 +103,7 @@ def run_cmd(
         [str(c) for c in cmd],
         cwd=str(cwd) if cwd else None,
         env=merged,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
@@ -390,6 +391,13 @@ def exercise_planted_unknown_feature_all_10_commands(
     # (`frankengit-rollback-after-bulk-push-015yy` rework): webhook, notification,
     # index, symbol-index, index-scope, index-maintain, mcp, refs, log, branch,
     # issue, pr, bundle export, atp-inventory, lfs inventory, at, scrub, etc.
+    private_dir = work_dir / "private-0700"
+    private_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(private_dir, 0o700)
+    (work_dir / "twin-maint").mkdir(mode=0o700, exist_ok=True)
+    os.chmod(work_dir / "twin-maint", 0o700)
+    (work_dir / "planted-maint").mkdir(mode=0o700, exist_ok=True)
+    os.chmod(work_dir / "planted-maint", 0o700)
     extra_commands: list[tuple[str, list[str], list[str]]] = [
         (
             "webhook_list",
@@ -433,8 +441,8 @@ def exercise_planted_unknown_feature_all_10_commands(
         ),
         (
             "index_scope_build",
-            [str(fg_bin), "index-scope", "build", str(twin_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(work_dir / "twin-scope-cand")],
-            [str(fg_bin), "index-scope", "build", str(planted_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(work_dir / "planted-scope-cand")],
+            [str(fg_bin), "index-scope", "build", str(twin_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(private_dir / "twin-scope-cand")],
+            [str(fg_bin), "index-scope", "build", str(planted_store), TENANT, REPOSITORY, alg, "refs/heads/main", "--trusted-local", "--prefix", "README", "--candidate-file", str(private_dir / "planted-scope-cand")],
         ),
         (
             "index_maintain",
@@ -443,8 +451,8 @@ def exercise_planted_unknown_feature_all_10_commands(
         ),
         (
             "mcp",
-            [str(fg_bin), "mcp", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--allow-issues"],
-            [str(fg_bin), "mcp", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--allow-issues"],
+            [str(fg_bin), "mcp", str(twin_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg, "--allow-issues"],
+            [str(fg_bin), "mcp", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg, "--allow-issues"],
         ),
         (
             "refs",
@@ -487,8 +495,6 @@ def exercise_planted_unknown_feature_all_10_commands(
             [str(fg_bin), "scrub", str(planted_store), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg],
         ),
     ]
-    (work_dir / "twin-maint").mkdir(exist_ok=True)
-    (work_dir / "planted-maint").mkdir(exist_ok=True)
     for label, twin_cmd, planted_cmd in extra_commands:
         t_cmd = time.monotonic()
         twin_proc = run_cmd(twin_cmd, check=False, timeout=30)

@@ -25,6 +25,11 @@
     "authority.fsqlite-shm-guard.lock",
     "authority.fsqlite-wal-fec",
     "authority.fsqlite-wal-fec.lock",
+    "authority.fsqlite-wal-cert",
+    "authority.fsqlite-wal-cert-head",
+    "authority.fsqlite-fsqlite-ns-gate",
+    "authority.fsqlite-fsqlite-ns-use",
+    "authority.fsqlite.fsqlite-migration-state",
     "object-publication-v1.lock"
   ],
   "compatible_storage_paths": [
