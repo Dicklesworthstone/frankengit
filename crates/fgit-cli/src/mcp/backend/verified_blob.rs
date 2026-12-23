@@ -106,6 +106,7 @@ fn read_refusal(error: fgit_node::VerifiedBlobReadRefusal) -> ToolError {
             ToolError::failed("source_unavailable")
         }
         Refusal::SnapshotMoved => ToolError::failed("source_snapshot_moved"),
+        Refusal::UnknownHead => ToolError::failed("unknown_trusted_head"),
         Refusal::UnsupportedLayout => ToolError::failed("verified_blob_layout_unavailable"),
         Refusal::Proof(error) => proof_refusal(*error),
         Refusal::State(_)

@@ -129,7 +129,13 @@ fn actual_http_blob_proofs_bind_independent_head_ref_path_bytes_and_source_grant
                 "00".repeat(32)
             ),
         );
-        assert_eq!(get(&server.client, &wrong, 'a', "", "GET").0, 409);
+        let (wrong_status, _, wrong_body) = get(&server.client, &wrong, 'a', "", "GET");
+        assert_eq!(wrong_status, 409);
+        assert!(
+            String::from_utf8_lossy(&wrong_body).contains("\"code\":\"unknown_trusted_head\""),
+            "unknown head must return unknown_trusted_head, got: {}",
+            String::from_utf8_lossy(&wrong_body)
+        );
         assert_eq!(
             get(
                 &server.client,

@@ -762,6 +762,29 @@ fn append_authority_check_findings(
         findings.push(wal_finding);
     }
 
+    if let Some(layout) = report.root_layout() {
+        let layout_name = crate::root_layout_cli_name(layout);
+        let summary = crate::root_layout_verified_read_summary(layout);
+        let remediation = if layout.admits_ref_state_membership_proof() {
+            "Verified blob and ref reads are enabled for this layout; path absence proofs are not implemented yet (tracked by frankengit-prove-path-absence-1cjs4)."
+        } else {
+            "Repository uses the legacy whole-body layout and cannot serve verified-blob or ref-membership proofs; create a new repository with `fg init <storage-root> <tenant-id> <repository-id> --root-layout ref-merkle-v2` (or `--root-layout authority-object-merkle-v2`)."
+        };
+        let layout_finding = RepoDoctorFinding {
+            code: "FG_DOCTOR_ROOT_LAYOUT",
+            domain: "verified_reads",
+            severity: "info",
+            claim_class: "CLAIM-006",
+            observed_basis: format!("root_layout={layout_name}; verified_reads={summary}"),
+            auto_repaired: false,
+            remediation,
+            non_claim: "Path absence is not proven in any layout yet (tracked by frankengit-prove-path-absence-1cjs4); verified-read capability describes what this repository layout can prove against an independently trusted head.",
+            passed: true,
+        };
+        top_basis = format!("{top_basis}; {}", layout_finding.observed_basis);
+        findings.push(layout_finding);
+    }
+
     if let Some(first_damage) = checks.damages.first() {
         AuthorityFindingsSummary {
             exit_code: 1,
@@ -1050,9 +1073,17 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
         let generation = rep.authority_head().receipt().generation().get();
         let inc = rep.repository_incarnation_id().to_string();
         let fmt = rep.object_format().as_str();
+        let layout_json = rep.root_layout().map_or_else(
+            || "null".to_owned(),
+            |layout| json_quote(crate::root_layout_cli_name(layout)),
+        );
+        let vr_caps_json = rep.root_layout().map_or_else(
+            || "null".to_owned(),
+            |layout| json_quote(crate::root_layout_verified_read_summary(layout)),
+        );
         let _ = write!(
             out,
-            ",\"generation\":{generation},\"repository_incarnation\":{},\"object_format\":{}",
+            ",\"generation\":{generation},\"repository_incarnation\":{},\"object_format\":{},\"root_layout\":{layout_json},\"verified_read_capabilities\":{vr_caps_json},\"path_absence_proven\":false",
             json_quote(&inc),
             json_quote(fmt),
         );
@@ -1082,7 +1113,7 @@ fn render_envelope(params: &EnvelopeParams<'_>) -> String {
             out.push_str(",\"joint_budget\":null");
         }
     } else {
-        out.push_str(",\"generation\":null,\"repository_incarnation\":null,\"object_format\":null,\"sampled_object\":null,\"joint_budget\":null");
+        out.push_str(",\"generation\":null,\"repository_incarnation\":null,\"object_format\":null,\"root_layout\":null,\"verified_read_capabilities\":null,\"path_absence_proven\":false,\"sampled_object\":null,\"joint_budget\":null");
     }
     match params.recovery_status {
         Some(status) => {

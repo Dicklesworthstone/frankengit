@@ -90,7 +90,7 @@ pub use degradation_runtime::{
     AllowedServiceMode, CanonicalDegradationEvaluator, DegradationDecisionReceipt,
     DegradationMatrix, DegradationPolicy, DegradationPolicyEvaluator, DeploymentProfile,
     DerivedProjectionHealth, FailureClass, ForbiddenBehavior, RuntimeDegradationRefusal,
-    ServiceAction, run_runtime_degradation_conformance_probe,
+    ServiceAction, enforce_head_floor_with_profile, run_runtime_degradation_conformance_probe,
 };
 pub mod evidence_exchange;
 pub mod pipeline_budget;
@@ -447,9 +447,9 @@ pub use loose_import::{
 pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{
-    ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedForgePositionReadRefusal,
-    VerifiedObjectReadRefusal, VerifiedReadQuery, VerifiedReadServingRefusal,
-    VerifiedRefReadRefusal,
+    MAX_VERIFIED_HEAD_CHAIN_HOPS, ServedVerifiedRead, VerifiedBlobReadRefusal,
+    VerifiedForgePositionReadRefusal, VerifiedHeadChainRefusal, VerifiedObjectReadRefusal,
+    VerifiedReadQuery, VerifiedReadServingRefusal, VerifiedRefReadRefusal,
 };
 
 const OBJECT_CODEC_NAMESPACE: &[u8] = b"git-object-body/v1";
@@ -11678,6 +11678,13 @@ impl DoctorReport {
     #[must_use]
     pub const fn authority_checks(&self) -> &DoctorAuthorityChecks {
         &self.authority_checks
+    }
+
+    /// Canonical root layout selected by the authenticated head's configuration
+    /// (`None` only when configuration could not be read).
+    #[must_use]
+    pub const fn root_layout(&self) -> Option<fgit_types::RootLayoutVersion> {
+        self.authority_checks.root_layout
     }
 
     /// Returns `true` when every bounded authority check succeeded with zero

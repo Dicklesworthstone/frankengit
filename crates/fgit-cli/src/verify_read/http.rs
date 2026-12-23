@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
+use fgit_types::RepositoryAuthorityHeadId;
 use fgit_verified_read::blob::MAX_VERIFIED_BLOB_FRAME_BYTES;
 
 use super::options::{Options, Url};
@@ -13,11 +14,26 @@ use super::{Error, head_token, hex};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_HEAD_CHAIN_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEAD_CHAIN_BODIES: usize = fgit_node::MAX_VERIFIED_HEAD_CHAIN_HOPS;
+const MAX_SINGLE_HEAD_BODY_BYTES: usize = 8 * 1024;
 // Match the bounded request profile in fgit_wire::smart_http::HttpLimits.
 // Hex-encoded byte paths may reach this transport limit before their native
 // 4,096-byte path limit; file verification retains the full native limit.
 const MAX_TARGET_BYTES: usize = 4096;
 const MEDIA_TYPE: &str = "application/vnd.frankengit.verified-blob";
+
+/// Outcome of asking the HTTP server for the intermediate canonical
+/// `RepositoryAuthorityHeadBody` chain `(from_head, to_head]`.
+pub(super) enum HeadChainFetch {
+    /// Ordered canonical body bytes from `from_head + 1` up to `to_head`.
+    /// The client still verifies every body through `enforce_head_floor_with_profile`.
+    Chain(Vec<Vec<u8>>),
+    /// Server reported that `to_head` does not descend from `from_head`.
+    Forked(String),
+    /// Server could not supply the chain (unsupported endpoint, pruned gap, or offline mode).
+    Unavailable(String),
+}
 
 fn remaining(deadline: Instant) -> Result<Duration, Error> {
     deadline
@@ -57,6 +73,169 @@ pub(super) fn fetch(
     // not imply anything about a mutation because no transaction was created.
     let _ = stream.shutdown(Shutdown::Both);
     result
+}
+
+pub(super) fn fetch_head_chain(
+    url: &Url,
+    token: &str,
+    from_head: RepositoryAuthorityHeadId,
+    to_head: RepositoryAuthorityHeadId,
+    deadline: Instant,
+) -> HeadChainFetch {
+    let target = format!(
+        "{}/api/v1/source/head-chain?from_head={}&to_head={}",
+        url.route,
+        head_token(from_head),
+        head_token(to_head)
+    );
+    if target.len() > MAX_TARGET_BYTES {
+        return HeadChainFetch::Unavailable(
+            "head-chain HTTP target exceeded the 4,096-byte limit".to_owned(),
+        );
+    }
+    let Ok(timeout) = remaining(deadline) else {
+        return HeadChainFetch::Unavailable("command deadline expired".to_owned());
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&url.address, timeout) else {
+        return HeadChainFetch::Unavailable("could not connect to head-chain endpoint".to_owned());
+    };
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nUser-Agent: FrankenGit/0.0.1\r\nConnection: close\r\n\r\n",
+        url.address
+    );
+    let outcome = (|| {
+        let write_timeout = remaining(deadline).ok()?;
+        stream.set_write_timeout(Some(write_timeout)).ok()?;
+        stream.write_all(request.as_bytes()).ok()?;
+        read_head_chain_response(&mut stream, deadline)
+    })();
+    let _ = stream.shutdown(Shutdown::Both);
+    outcome.unwrap_or_else(|| {
+        HeadChainFetch::Unavailable("server did not supply a valid head-chain response".to_owned())
+    })
+}
+
+fn read_head_chain_response(stream: &mut TcpStream, deadline: Instant) -> Option<HeadChainFetch> {
+    let mut received = Vec::new();
+    let header_end = loop {
+        if let Some(position) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+            if position + 4 > MAX_HEADER_BYTES {
+                return None;
+            }
+            break position + 4;
+        }
+        if received.len() >= MAX_HEADER_BYTES {
+            return None;
+        }
+        let mut chunk = [0_u8; 1024];
+        let length = read(stream, &mut chunk, deadline).ok()?;
+        if length == 0 {
+            return None;
+        }
+        received.extend_from_slice(&chunk[..length]);
+    };
+    let text = std::str::from_utf8(&received[..header_end - 4]).ok()?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next()?;
+    let mut parts = status_line.splitn(3, ' ');
+    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        return None;
+    }
+    let status_code = parts.next()?;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse::<usize>().ok();
+        }
+    }
+    if status_code != "200" {
+        let error_body = read_error_body(stream, &received[header_end..], content_length, deadline);
+        let server_code = extract_server_error_code(&error_body);
+        return match server_code.as_deref() {
+            Some("head_chain_forked") => Some(HeadChainFetch::Forked(
+                "server reported head_chain_forked (offered head does not descend from recorded floor)"
+                    .to_owned(),
+            )),
+            Some(other) => Some(HeadChainFetch::Unavailable(format!(
+                "server returned HTTP {status_code} ({other})"
+            ))),
+            None => Some(HeadChainFetch::Unavailable(format!(
+                "server returned HTTP {status_code} from head-chain endpoint"
+            ))),
+        };
+    }
+    let expected_len = content_length?;
+    if expected_len > MAX_HEAD_CHAIN_BODY_BYTES {
+        return Some(HeadChainFetch::Unavailable(
+            "head-chain response exceeded byte limit".to_owned(),
+        ));
+    }
+    let suffix = &received[header_end..];
+    if suffix.len() > expected_len {
+        return None;
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(expected_len).ok()?;
+    body.extend_from_slice(suffix);
+    let mut chunk = vec![0_u8; 64 * 1024];
+    while body.len() < expected_len {
+        let wanted = (expected_len - body.len()).min(chunk.len());
+        let n = read(stream, &mut chunk[..wanted], deadline).ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    let parsed = fgit_schema::json::parse(&body).ok()?;
+    let fgit_schema::json::Value::Object(map) = parsed else {
+        return None;
+    };
+    if !matches!(
+        map.get("type"),
+        Some(fgit_schema::json::Value::String(kind)) if kind == "authority_head_chain"
+    ) {
+        return None;
+    }
+    let Some(fgit_schema::json::Value::Array(items)) = map.get("bodies_hex") else {
+        return None;
+    };
+    if items.len() > MAX_HEAD_CHAIN_BODIES {
+        return Some(HeadChainFetch::Unavailable(
+            "head-chain response exceeded hop limit".to_owned(),
+        ));
+    }
+    let mut raw_bodies = Vec::with_capacity(items.len());
+    for item in items {
+        let fgit_schema::json::Value::String(encoded) = item else {
+            return None;
+        };
+        let bytes = decode_lowercase_hex(encoded, MAX_SINGLE_HEAD_BODY_BYTES)?;
+        raw_bodies.push(bytes);
+    }
+    Some(HeadChainFetch::Chain(raw_bodies))
+}
+
+fn decode_lowercase_hex(text: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.len().is_multiple_of(2) || text.len() > max_bytes * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 pub(super) fn request_target(url: &Url, options: &Options) -> Result<String, Error> {
@@ -120,7 +299,7 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, E
                 read_error_body(stream, &received[header_end..], content_length, deadline);
             let server_code = extract_server_error_code(&error_body);
             let detail = describe_http_error(&code, server_code.as_deref(), &error_body);
-            return Err(Error::new("http_status", detail));
+            return Err(Error::with_server_code("http_status", server_code, detail));
         }
     };
     let suffix = &received[header_end..];
@@ -217,10 +396,13 @@ fn extract_server_error_code(body: &[u8]) -> Option<String> {
 fn describe_http_error(http_code: &str, server_code: Option<&str>, body: &[u8]) -> String {
     match server_code {
         Some("verified_blob_layout_unavailable") => format!(
-            "proof endpoint returned HTTP {http_code} (reason: verified_blob_layout_unavailable): repository --root-layout is legacy, which cannot publish verified-blob proofs; initialize a new repository with `fg init <storage-root> <tenant-id> <repository-id> --root-layout ref-merkle-v2` (or `authority-object-merkle-v2`) and import or push your history; no proof or head pin was accepted"
+            "proof endpoint returned HTTP {http_code} (reason: verified_blob_layout_unavailable): repository --root-layout is legacy, which cannot publish verified-blob or ref-membership proofs; initialize a new repository with `fg init <storage-root> <tenant-id> <repository-id> --root-layout ref-merkle-v2` (or `--root-layout authority-object-merkle-v2`) and import or push your history; path absence is not proven in any layout yet; no proof or head pin was accepted"
         ),
         Some("snapshot_moved") => format!(
-            "proof endpoint returned HTTP {http_code} (reason: snapshot_moved): field --trusted-head does not match the server's current authority head; obtain the current head independently (for example via `fg at <storage-root> <tenant-id> <repository-id> latest`) and retry; no proof or head pin was accepted"
+            "proof endpoint returned HTTP {http_code} (reason: snapshot_moved): field --trusted-head is a stale historical authority head superseded by a newer head on the server; obtain the current head independently (for example via `fg at <storage-root> <tenant-id> <repository-id> latest`) and retry; no proof or head pin was accepted"
+        ),
+        Some("unknown_trusted_head") => format!(
+            "proof endpoint returned HTTP {http_code} (reason: unknown_trusted_head): field --trusted-head is unknown to this repository (never published here or belongs to another repository/incarnation); verify the repository URL and obtain a valid head commitment independently (for example via `fg at <storage-root> <tenant-id> <repository-id> latest`); no proof or head pin was accepted"
         ),
         Some("not_found") => format!(
             "proof endpoint returned HTTP {http_code} (reason: not_found): field --ref or --path was not found at the pinned head; verify the full reference name (for example `refs/heads/main`) and relative repository path; no proof or head pin was accepted"
@@ -424,14 +606,29 @@ mod tests {
         assert!(msg.contains("ref-merkle-v2"), "{msg}");
 
         let stale_body = br#"{"type":"source_error","schema_version":1,"code":"snapshot_moved","outcome_unknown":false}"#;
-        let stale_msg = describe_http_error(
-            "409",
-            extract_server_error_code(stale_body).as_deref(),
-            stale_body,
-        );
+        let stale_code = extract_server_error_code(stale_body);
+        assert_eq!(stale_code.as_deref(), Some("snapshot_moved"));
+        let stale_msg = describe_http_error("409", stale_code.as_deref(), stale_body);
         assert!(stale_msg.contains("snapshot_moved"), "{stale_msg}");
+        assert!(stale_msg.contains("stale"), "{stale_msg}");
         assert!(stale_msg.contains("--trusted-head"), "{stale_msg}");
         assert!(stale_msg.contains("fg at"), "{stale_msg}");
+
+        let unknown_body = br#"{"type":"source_error","schema_version":1,"code":"unknown_trusted_head","outcome_unknown":false}"#;
+        let unknown_code = extract_server_error_code(unknown_body);
+        assert_eq!(unknown_code.as_deref(), Some("unknown_trusted_head"));
+        let unknown_msg = describe_http_error("409", unknown_code.as_deref(), unknown_body);
+        assert!(
+            unknown_msg.contains("unknown_trusted_head"),
+            "{unknown_msg}"
+        );
+        assert!(
+            unknown_msg.contains("unknown to this repository"),
+            "{unknown_msg}"
+        );
+        assert_ne!(msg, stale_msg);
+        assert_ne!(msg, unknown_msg);
+        assert_ne!(stale_msg, unknown_msg);
 
         let not_found_body =
             br#"{"type":"source_error","schema_version":1,"code":"not_found","outcome_unknown":false}"#;

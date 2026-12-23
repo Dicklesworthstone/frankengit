@@ -10,7 +10,7 @@
 use core::fmt;
 
 mod blob;
-pub use blob::VerifiedBlobReadRefusal;
+pub use blob::{MAX_VERIFIED_HEAD_CHAIN_HOPS, VerifiedBlobReadRefusal, VerifiedHeadChainRefusal};
 mod forge_position;
 pub use forge_position::VerifiedForgePositionReadRefusal;
 mod reference;

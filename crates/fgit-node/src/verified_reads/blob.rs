@@ -6,6 +6,8 @@ use crate::{
     AdmissionMaterializationRefusal, NodeRequestContext, OneNode, PackContextCheckpoint,
     VerifiedFabricPackSource, checkpoint_pack_context,
 };
+use fgit_authority::read_authority_head_body_async;
+use fgit_codec::encode_body;
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body, parse_tree,
 };
@@ -29,6 +31,7 @@ pub enum VerifiedBlobReadRefusal {
     RefUnavailable,
     PathUnavailable,
     SnapshotMoved,
+    UnknownHead,
     UnsupportedLayout,
     Materialization(Box<AdmissionMaterializationRefusal>),
     RefProof(Box<VerifiedReadServingRefusal>),
@@ -41,6 +44,28 @@ impl std::fmt::Display for VerifiedBlobReadRefusal {
     }
 }
 impl std::error::Error for VerifiedBlobReadRefusal {}
+
+/// Maximum number of predecessor edges served in one bounded authority
+/// head-chain request (`GET /api/v1/source/head-chain`).
+pub const MAX_VERIFIED_HEAD_CHAIN_HOPS: usize = 256;
+
+/// Typed refusal for [`OneNode::verified_head_chain_in`].
+#[derive(Debug)]
+pub enum VerifiedHeadChainRefusal {
+    InvalidRequest,
+    State(CellRefusal),
+    Cancelled,
+    UnknownHead,
+    NotDescendant,
+    ChainUnavailable,
+}
+
+impl std::fmt::Display for VerifiedHeadChainRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "verified head chain refused: {self:?}")
+    }
+}
+impl std::error::Error for VerifiedHeadChainRefusal {}
 
 fn live(request: &NodeRequestContext) -> bool {
     !matches!(
@@ -101,14 +126,29 @@ impl OneNode {
         if !scope.permits_ref_disclosure(reference) {
             return Err(VerifiedBlobReadRefusal::RefUnavailable);
         }
-        if materialized.basis().id() != expected_head {
-            return Err(VerifiedBlobReadRefusal::SnapshotMoved);
-        }
         if !materialized
             .root_layout()
             .admits_ref_state_membership_proof()
         {
             return Err(VerifiedBlobReadRefusal::UnsupportedLayout);
+        }
+        if materialized.basis().id() != expected_head {
+            // Distinguish a real superseded historical head of this repository
+            // (`SnapshotMoved`) from a head that was never published in this
+            // repository/incarnation (`UnknownHead`).
+            let is_stale_historical = matches!(
+                read_authority_head_body_async(&self.authority, request.authority(), expected_head)
+                    .await,
+                Ok(historical)
+                    if historical.repository_id == self.repository_id
+                        && historical.generation.get()
+                            < materialized.basis().body().generation.get()
+            );
+            return Err(if is_stale_historical {
+                VerifiedBlobReadRefusal::SnapshotMoved
+            } else {
+                VerifiedBlobReadRefusal::UnknownHead
+            });
         }
         let commit_id = *materialized
             .snapshot()
@@ -250,5 +290,88 @@ impl OneNode {
             .map_err(proof_error)?;
         checkpoint(request)?;
         Ok(envelope)
+    }
+
+    /// Returns the ordered canonical `RepositoryAuthorityHeadBody` sequence
+    /// `(from_head, to_head]` linking an earlier trusted head to a newer head
+    /// in this repository so a client can step every intermediate head through
+    /// its own head-chain freshness guard without trusting server ancestry
+    /// claims.
+    pub async fn verified_head_chain_in(
+        &self,
+        request: &NodeRequestContext,
+        from_head: RepositoryAuthorityHeadId,
+        to_head: RepositoryAuthorityHeadId,
+    ) -> Result<Vec<Vec<u8>>, VerifiedHeadChainRefusal> {
+        if !live(request) {
+            return Err(VerifiedHeadChainRefusal::Cancelled);
+        }
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(VerifiedHeadChainRefusal::State)?;
+        if from_head == to_head {
+            return Ok(Vec::new());
+        }
+        let Ok(to_body) =
+            read_authority_head_body_async(&self.authority, request.authority(), to_head).await
+        else {
+            return Err(VerifiedHeadChainRefusal::UnknownHead);
+        };
+        if !live(request) {
+            return Err(VerifiedHeadChainRefusal::Cancelled);
+        }
+        if to_body.repository_id != self.repository_id {
+            return Err(VerifiedHeadChainRefusal::UnknownHead);
+        }
+        let Ok(from_body) =
+            read_authority_head_body_async(&self.authority, request.authority(), from_head).await
+        else {
+            return Err(VerifiedHeadChainRefusal::NotDescendant);
+        };
+        if from_body.repository_id != self.repository_id {
+            return Err(VerifiedHeadChainRefusal::NotDescendant);
+        }
+        if to_body.generation.get() <= from_body.generation.get() {
+            return Err(VerifiedHeadChainRefusal::NotDescendant);
+        }
+        let needed_hops = to_body
+            .generation
+            .get()
+            .saturating_sub(from_body.generation.get());
+        if needed_hops > MAX_VERIFIED_HEAD_CHAIN_HOPS as u64 {
+            return Err(VerifiedHeadChainRefusal::ChainUnavailable);
+        }
+        let mut descending = Vec::with_capacity(usize::try_from(needed_hops).unwrap_or(0));
+        let mut cursor_body = to_body;
+        for _ in 0..needed_hops {
+            if !live(request) {
+                return Err(VerifiedHeadChainRefusal::Cancelled);
+            }
+            let encoded = encode_body(&cursor_body)
+                .map_err(|_| VerifiedHeadChainRefusal::ChainUnavailable)?;
+            descending.push(encoded);
+            let Some(predecessor_id) = cursor_body.predecessor_head_id else {
+                return Err(VerifiedHeadChainRefusal::NotDescendant);
+            };
+            if predecessor_id == from_head {
+                descending.reverse();
+                return Ok(descending);
+            }
+            let Ok(pred_body) = read_authority_head_body_async(
+                &self.authority,
+                request.authority(),
+                predecessor_id,
+            )
+            .await
+            else {
+                return Err(VerifiedHeadChainRefusal::ChainUnavailable);
+            };
+            if pred_body.repository_id != self.repository_id
+                || pred_body.generation.get().saturating_add(1) != cursor_body.generation.get()
+            {
+                return Err(VerifiedHeadChainRefusal::NotDescendant);
+            }
+            cursor_body = pred_body;
+        }
+        Err(VerifiedHeadChainRefusal::NotDescendant)
     }
 }

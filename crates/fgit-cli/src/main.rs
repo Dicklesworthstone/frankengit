@@ -2464,6 +2464,17 @@ fn print_doctor_authority_report(
         checks.object_closures_verified,
         checks.elapsed_ms,
     );
+    if let Some(layout) = report.root_layout() {
+        println!(
+            "root_layout: layout={}; verified_reads={}",
+            fgit_cli::root_layout_cli_name(layout),
+            fgit_cli::root_layout_verified_read_summary(layout),
+        );
+    } else {
+        println!(
+            "root_layout: layout=unknown; verified_reads=unavailable (configuration body could not be read; path absence is not proven yet)"
+        );
+    }
     if checks.open_repaired_database {
         let detail = checks
             .open_repair_summary

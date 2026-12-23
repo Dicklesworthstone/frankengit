@@ -35,7 +35,10 @@ configuration and retained on reopen. The option also works with
 `--creation-idempotency-key`; an exact retry must retain the original layout.
 It does not migrate an existing repository or reinterpret a historical root.
 An existing legacy repository returns the typed HTTP 409
-`verified_blob_layout_unavailable` when asked for this proof profile.
+`verified_blob_layout_unavailable` when asked for this proof profile, naming
+the `legacy` layout, the missing proof capability, and the `--root-layout`
+option that provides it. `fg doctor` also prints and emits in `--json` the
+repository's active `root_layout` and exact verified-read capabilities.
 
 Proofs retain the exact authority-selected incarnation configuration, including
 schemas 2.0, 2.1 and revocation-aware 2.2. In schema 2.2, both the hidden-ref policy
@@ -130,8 +133,34 @@ proofs.
 ```sh
 frankengit --timeout-secs 60 verify-read --url "$REPO_URL" \
   --token-file "$READER_TOKEN" --trusted-head "$PIN" \
-  --ref refs/heads/main --path README.md --output README.verified
+  --ref refs/heads/main --path README.md --output README.verified \
+  --head-floor "$HOME/.local/state/frankengit/verified-heads.floor"
 ```
+
+### Optional client-side head-floor freshness (`--head-floor`)
+
+Cryptographic validity against a pinned head proves the file belonged to that
+head; it does not by itself stop a server restored from an old backup from
+replaying an older head the client previously trusted. Supply
+`--head-floor <file>` to maintain an atomic, per-repository record of the
+newest verified authority head on the client:
+
+- **First use**: records the verified head atomically and reports that no prior
+  history existed (`first_seen_no_history`).
+- **Older head (backup restore / rollback)**: refused by the shared head-chain
+  guard (`head_floor_stale`) naming both the recorded and offered head IDs.
+- **Forked history or replaced incarnation**: refused (`head_floor_forked`)
+  naming both head IDs.
+- **Ordinary advance**: single-step advances (`predecessor_head_id == floor`)
+  verify immediately. Multi-step jumps query the server's read-only
+  `GET {REPO_URL}/api/v1/source/head-chain?from_head=...&to_head=...` endpoint
+  and step every intermediate canonical head body through the same guard. If
+  the server cannot supply the chain (or in offline `--input` mode), the client
+  refuses with `"newer, ancestry not proven"` (`head_floor_unproven_ancestry`)
+  and does not update the record unless the operator explicitly consents via
+  `--accept-unproven-ancestry`.
+- **Corrupt or unreadable floor file**: fails closed (`head_floor_corrupt`) with
+  a concrete operator remedy and never overwrites the damaged file.
 
 The URL must be explicit numeric-loopback HTTP, for example
 `http://127.0.0.1:8080/repository.git` or `http://[::1]:8080/repository.git`.
@@ -213,13 +242,28 @@ path normalization substitutes another path. Symlink contents are literal
 bytes and cannot redirect traversal.
 
 The current HTTP endpoint requires the supplied head to equal its current
-selected authority basis. Any canonical head movement, even with an unchanged
-branch tip, causes HTTP 409. The client must obtain a new independent pin
-before requesting current content again. An old file proof can still verify
-under its explicitly trusted old pin; it cannot answer a different new pin.
-Cryptographic validity at that head does not establish present freshness,
-authorship, signatures, or current access permission. Retained historical proof
-serving and browser D2 integration are separate work.
+selected authority basis, distinguishing three HTTP 409 refusal codes (surfaced
+as `server_code` and distinct diagnostics by `fg verify-read`):
+
+- `verified_blob_layout_unavailable`: the repository uses the `legacy`
+  whole-body layout, which cannot serve verified-blob or ref-membership proofs.
+- `snapshot_moved`: `--trusted-head` is a real superseded historical head of
+  this repository; obtain the current head independently and retry.
+- `unknown_trusted_head`: `--trusted-head` has never been published in this
+  repository/incarnation (fabricated or wrong repository).
+
+**Explicit non-claim on path absence:** path absence is **not** proven in any
+layout yet. When a requested path does not exist at the pinned head, the server
+returns HTTP 404 (`not_found`) and the client reports only that no proof was
+accepted — never a cryptographic proof of non-existence. Path-absence proofs
+using the existing Git tree objects already carried by verified reads are
+tracked separately in `frankengit-prove-path-absence-1cjs4`.
+
+An old file proof can still verify under its explicitly trusted old pin when
+not blocked by a newer `--head-floor` record; it cannot answer a different new
+pin. Cryptographic validity at that head does not establish authorship,
+signatures, or current access permission. Retained historical proof serving and
+browser D2 integration are separate work.
 
 ## Bounds and output outcomes
 

@@ -109,12 +109,38 @@ fn error_mapping_does_not_disclose_a_hidden_reference_or_make_absence_a_proof() 
         read_error(VerifiedBlobReadRefusal::RefUnavailable).code,
         read_error(VerifiedBlobReadRefusal::PathUnavailable).code
     );
-    assert!(matches!(
-        read_error(VerifiedBlobReadRefusal::SnapshotMoved).status,
-        Status::Conflict
-    ));
-    assert_eq!(
-        read_error(VerifiedBlobReadRefusal::UnsupportedLayout).code,
-        "verified_blob_layout_unavailable"
+    let stale = read_error(VerifiedBlobReadRefusal::SnapshotMoved);
+    let unknown = read_error(VerifiedBlobReadRefusal::UnknownHead);
+    let layout = read_error(VerifiedBlobReadRefusal::UnsupportedLayout);
+    assert!(matches!(stale.status, Status::Conflict));
+    assert!(matches!(unknown.status, Status::Conflict));
+    assert!(matches!(layout.status, Status::Conflict));
+    assert_eq!(stale.code, "snapshot_moved");
+    assert_eq!(unknown.code, "unknown_trusted_head");
+    assert_eq!(layout.code, "verified_blob_layout_unavailable");
+    assert_ne!(stale.code, unknown.code);
+    assert_ne!(stale.code, layout.code);
+    assert_ne!(unknown.code, layout.code);
+}
+
+#[test]
+fn head_chain_route_is_read_only_and_parses_exact_head_bounds() {
+    let target = format!(
+        "/repo.git/api/v1/source/head-chain?from_head=alg:1:{}&to_head=alg:1:{}",
+        "11".repeat(32),
+        "22".repeat(32)
     );
+    let bytes = envelope("GET", &target, "");
+    let parsed_head = head::parse(&bytes, HttpLimits::default()).unwrap().unwrap();
+    let req = HeadChainRequest::parse(&parsed_head).unwrap().unwrap();
+    assert_eq!(req.repository_route, "/repo.git");
+    assert!(req.selection().is_ok());
+    assert!(
+        !super::super::Request::parse(&parsed_head)
+            .unwrap()
+            .is_mutation()
+    );
+    let post = envelope("POST", &target, "");
+    let post_head = head::parse(&post, HttpLimits::default()).unwrap().unwrap();
+    assert!(HeadChainRequest::parse(&post_head).is_err());
 }

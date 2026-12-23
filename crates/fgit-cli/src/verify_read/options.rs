@@ -26,21 +26,36 @@ pub(super) struct Options {
     pub reference: RefName,
     pub path: Vec<u8>,
     pub output: Option<PathBuf>,
+    pub head_floor: Option<PathBuf>,
+    pub accept_unproven_ancestry: bool,
 }
 
 pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
     if arguments.is_empty()
-        || arguments.len() > 16
-        || !arguments.len().is_multiple_of(2)
+        || arguments.len() > 20
         || arguments.iter().any(|value| value.len() > 8192)
         || arguments.iter().map(String::len).sum::<usize>() > 24 * 1024
     {
         return Err(Error::new("invalid_arguments", USAGE));
     }
     let mut fields = BTreeMap::new();
-    for pair in arguments.as_chunks::<2>().0.iter() {
+    let mut accept_unproven_ancestry = false;
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        if flag == "--accept-unproven-ancestry" {
+            if accept_unproven_ancestry {
+                return Err(Error::new(
+                    "invalid_arguments",
+                    "duplicate --accept-unproven-ancestry flag",
+                ));
+            }
+            accept_unproven_ancestry = true;
+            index += 1;
+            continue;
+        }
         if !matches!(
-            pair[0].as_str(),
+            flag,
             "--input"
                 | "--url"
                 | "--token-file"
@@ -50,14 +65,22 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
                 | "--path"
                 | "--path-hex"
                 | "--output"
-        ) || pair[1].is_empty()
-            || fields.insert(pair[0].as_str(), pair[1].as_str()).is_some()
+                | "--head-floor"
+        ) || index + 1 >= arguments.len()
         {
             return Err(Error::new(
                 "invalid_arguments",
                 "unknown, empty, or duplicate option",
             ));
         }
+        let value = arguments[index + 1].as_str();
+        if value.is_empty() || fields.insert(flag, value).is_some() {
+            return Err(Error::new(
+                "invalid_arguments",
+                "unknown, empty, or duplicate option",
+            ));
+        }
+        index += 2;
     }
     let head = head(fields.remove("--trusted-head").ok_or_else(|| {
         Error::new(
@@ -98,6 +121,22 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
             "output must name a new regular file",
         ));
     }
+    let head_floor = fields.remove("--head-floor").map(PathBuf::from);
+    if head_floor
+        .as_ref()
+        .is_some_and(|path| path.file_name().is_none())
+    {
+        return Err(Error::new(
+            "invalid_head_floor",
+            "--head-floor must name a regular file path",
+        ));
+    }
+    if accept_unproven_ancestry && head_floor.is_none() {
+        return Err(Error::new(
+            "invalid_arguments",
+            "--accept-unproven-ancestry requires --head-floor <file>",
+        ));
+    }
     Ok(Options {
         input,
         token,
@@ -105,6 +144,8 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
         reference,
         path,
         output,
+        head_floor,
+        accept_unproven_ancestry,
     })
 }
 

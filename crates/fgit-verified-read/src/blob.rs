@@ -148,6 +148,16 @@ impl VerifiedBlobEnvelope {
         &self.path
     }
 
+    /// The canonical root layout committed by the envelope's configuration.
+    #[must_use]
+    pub fn root_layout(&self) -> fgit_types::RootLayoutVersion {
+        self.ref_proof
+            .exact_configuration()
+            .map_or(fgit_types::RootLayoutVersion::LegacyWholeBody, |config| {
+                config.root_layout()
+            })
+    }
+
     fn validate_shape(&self) -> Result<(), VerifiedBlobRefusal> {
         let components = validate_blob_path(&self.path)?;
         if self.trees.len() != components {

@@ -9,12 +9,12 @@ use fgit_verified_read::blob::{MAX_VERIFIED_BLOB_FRAME_BYTES, encode_verified_bl
 use fgit_wire::smart_http::{BodyFraming, HttpVersion, head::Envelope};
 use fgit_wire::visibility::RefVisibility;
 
-use super::super::issues::{ApiError, parse_form, parse_snapshot};
+use super::super::issues::{ApiError, Reply as JsonReply, parse_form, parse_snapshot};
 use super::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession, OneNode, Status,
     drive_request_while,
 };
-use crate::VerifiedBlobReadRefusal;
+use crate::{VerifiedBlobReadRefusal, VerifiedHeadChainRefusal};
 
 const MEDIA_TYPE: &str = "application/vnd.frankengit.verified-blob";
 
@@ -227,10 +227,156 @@ fn read_error(error: VerifiedBlobReadRefusal) -> ApiError {
             ApiError::not_found()
         }
         VerifiedBlobReadRefusal::SnapshotMoved => ApiError::snapshot_moved(),
+        VerifiedBlobReadRefusal::UnknownHead => {
+            ApiError::new(Status::Conflict, "unknown_trusted_head")
+        }
         VerifiedBlobReadRefusal::UnsupportedLayout => {
             ApiError::new(Status::Conflict, "verified_blob_layout_unavailable")
         }
         _ => ApiError::unavailable(),
+    }
+}
+
+/// Bounded read-only authority head-chain request (`GET /api/v1/source/head-chain`).
+#[derive(Debug)]
+pub(super) struct HeadChainRequest<'a> {
+    pub(super) repository_route: &'a str,
+    query: &'a str,
+}
+
+impl<'a> HeadChainRequest<'a> {
+    pub(super) fn parse(head: &Envelope<'a>) -> Result<Option<Self>, ApiError> {
+        let (path, query) = head
+            .target
+            .split_once('?')
+            .map_or((head.target, None), |(path, query)| (path, Some(query)));
+        let Some((repository_route, action)) = path.split_once("/api/v1/source/") else {
+            return Ok(None);
+        };
+        if action != "head-chain" {
+            return Ok(None);
+        }
+        if repository_route.len() < 2
+            || !repository_route.starts_with('/')
+            || repository_route[1..].split('/').any(|part| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+            })
+        {
+            return Err(ApiError::not_found());
+        }
+        if head.method != "GET" {
+            return Err(ApiError::method());
+        }
+        if !matches!(
+            head.body,
+            BodyFraming::Empty | BodyFraming::ContentLength(0)
+        ) || head.content_type.is_some()
+            || head.git_protocol.is_some()
+        {
+            return Err(ApiError::bad("invalid_head_chain_envelope"));
+        }
+        let query = query
+            .filter(|query| !query.is_empty() && query.len() <= 4096)
+            .ok_or_else(|| ApiError::bad("head_chain_selection_required"))?;
+        Ok(Some(Self {
+            repository_route,
+            query,
+        }))
+    }
+
+    fn selection(
+        &self,
+    ) -> Result<(RepositoryAuthorityHeadId, RepositoryAuthorityHeadId), ApiError> {
+        let mut fields = BTreeMap::new();
+        for (name, value) in parse_form(self.query.as_bytes(), 4)? {
+            if !matches!(name.as_str(), "from_head" | "to_head")
+                || fields.insert(name, value).is_some()
+            {
+                return Err(ApiError::bad("unknown_or_duplicate_head_chain_field"));
+            }
+        }
+        let from_head = parse_snapshot(
+            &fields
+                .remove("from_head")
+                .ok_or_else(|| ApiError::bad("head_chain_selection_required"))?,
+        )?;
+        let to_head = parse_snapshot(
+            &fields
+                .remove("to_head")
+                .ok_or_else(|| ApiError::bad("head_chain_selection_required"))?,
+        )?;
+        Ok((from_head, to_head))
+    }
+}
+
+pub(super) fn execute_head_chain(
+    node: &OneNode,
+    request: &HeadChainRequest<'_>,
+    session: &LoopbackReceiveSession,
+    agent_request: Option<&crate::agent_credentials::AgentRequest>,
+    maximum_response: u64,
+) -> Result<JsonReply, ApiError> {
+    let deadline = GitDaemonSessionDeadline::new(
+        node.git_daemon_session_timeout,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+    let context = request_context(node, session, agent_request, &deadline)?;
+    let (from_head, to_head) = request.selection()?;
+    let bodies = drive_request_while(
+        node,
+        &context,
+        node.verified_head_chain_in(&context, from_head, to_head),
+        &mut || !deadline.expired() && context.is_live(),
+    )
+    .map_err(head_chain_error)?;
+    if deadline.expired() || !context.is_live() {
+        return Err(ApiError::from_status(Status::Timeout, false));
+    }
+    let mut body =
+        String::from("{\"type\":\"authority_head_chain\",\"schema_version\":1,\"bodies_hex\":[");
+    for (idx, raw) in bodies.iter().enumerate() {
+        if idx > 0 {
+            body.push(',');
+        }
+        body.push('"');
+        for byte in raw {
+            use std::fmt::Write as _;
+            let _ = write!(body, "{byte:02x}");
+        }
+        body.push('"');
+    }
+    body.push_str("]}\n");
+    if body.len() as u64 > maximum_response {
+        return Err(ApiError::too_large());
+    }
+    if let Some(request) = agent_request {
+        request.check(0, body.len() as u64).map_err(request_error)?;
+    }
+    Ok(JsonReply {
+        status: Status::Success,
+        body,
+        terminal: None,
+    })
+}
+
+fn head_chain_error(error: VerifiedHeadChainRefusal) -> ApiError {
+    match error {
+        VerifiedHeadChainRefusal::InvalidRequest => ApiError::bad("invalid_head_chain_query"),
+        VerifiedHeadChainRefusal::Cancelled => ApiError::from_status(Status::Timeout, false),
+        VerifiedHeadChainRefusal::UnknownHead => {
+            ApiError::new(Status::Conflict, "unknown_trusted_head")
+        }
+        VerifiedHeadChainRefusal::NotDescendant => {
+            ApiError::new(Status::Conflict, "head_chain_forked")
+        }
+        VerifiedHeadChainRefusal::ChainUnavailable => {
+            ApiError::new(Status::Conflict, "head_chain_unavailable")
+        }
+        VerifiedHeadChainRefusal::State(_) => ApiError::unavailable(),
     }
 }
 

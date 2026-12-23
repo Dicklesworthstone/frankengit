@@ -71,6 +71,7 @@ enum RequestKind<'a> {
     Rebase(rebase::Request<'a>),
     Bundle(bundles::Request<'a>),
     VerifiedBlob(verified_blob::Request<'a>),
+    VerifiedHeadChain(verified_blob::HeadChainRequest<'a>),
     VerifiedRef(verified_ref::Request<'a>),
     VerifiedObject(verified_object::Request<'a>),
     VerifiedForgePosition(verified_forge_position::Request<'a>),
@@ -88,6 +89,9 @@ impl<'a> Request<'a> {
         }
         if let Some(request) = verified_ref::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedRef(request)));
+        }
+        if let Some(request) = verified_blob::HeadChainRequest::parse(envelope)? {
+            return Ok(Self(RequestKind::VerifiedHeadChain(request)));
         }
         if let Some(request) = verified_blob::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedBlob(request)));
@@ -164,6 +168,7 @@ impl<'a> Request<'a> {
             | RequestKind::Symbols(_)
             | RequestKind::Retrieval(_) => false,
             RequestKind::VerifiedBlob(_)
+            | RequestKind::VerifiedHeadChain(_)
             | RequestKind::VerifiedRef(_)
             | RequestKind::VerifiedObject(_)
             | RequestKind::VerifiedForgePosition(_) => false,
@@ -208,6 +213,7 @@ impl<'a> Request<'a> {
                 SOURCE_CANDIDATES
             }),
             RequestKind::VerifiedBlob(_)
+            | RequestKind::VerifiedHeadChain(_)
             | RequestKind::VerifiedRef(_)
             | RequestKind::VerifiedObject(_)
             | RequestKind::VerifiedForgePosition(_) => Some(SOURCE_VERIFIED_READ),
@@ -222,6 +228,7 @@ impl<'a> Request<'a> {
         matches!(
             &self.0,
             RequestKind::VerifiedBlob(_)
+                | RequestKind::VerifiedHeadChain(_)
                 | RequestKind::VerifiedRef(_)
                 | RequestKind::VerifiedObject(_)
                 | RequestKind::VerifiedForgePosition(_)
@@ -282,6 +289,7 @@ impl<'a> Request<'a> {
             RequestKind::Bundle(request) => request.repository_route,
             RequestKind::Rebase(request) => request.repository_route,
             RequestKind::VerifiedBlob(request) => request.repository_route,
+            RequestKind::VerifiedHeadChain(request) => request.repository_route,
             RequestKind::VerifiedRef(request) => request.repository_route,
             RequestKind::VerifiedObject(request) => request.repository_route,
             RequestKind::VerifiedForgePosition(request) => request.repository_route,
@@ -535,6 +543,16 @@ pub(super) fn execute(
         RequestKind::VerifiedRef(request) => {
             return verified_ref::execute(node, request, session, agent_request, maximum_response)
                 .map(|reply| Reply(ReplyBody::VerifiedRef(reply)));
+        }
+        RequestKind::VerifiedHeadChain(request) => {
+            return verified_blob::execute_head_chain(
+                node,
+                request,
+                session,
+                agent_request,
+                maximum_response,
+            )
+            .map(Reply::json);
         }
         RequestKind::VerifiedBlob(request) => {
             return verified_blob::execute(node, request, session, agent_request, maximum_response)

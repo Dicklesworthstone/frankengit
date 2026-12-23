@@ -228,6 +228,9 @@ pub struct DoctorAuthorityChecks {
     pub db_integrity_errors: Vec<String>,
     /// Whether `head.configuration_root` decoded and matched the head.
     pub configuration_verified: bool,
+    /// Canonical root layout selected by the authenticated head's configuration
+    /// (`None` only when configuration could not be read).
+    pub root_layout: Option<fgit_types::RootLayoutVersion>,
     /// Whether `configuration.policy_root` (when present) decoded cleanly.
     pub hidden_ref_policy_verified: bool,
     /// Whether `head.ref_root` decoded, matched its canonical root digest, and
@@ -433,6 +436,7 @@ impl OneNode {
             db_integrity_error_bound: DOCTOR_DB_INTEGRITY_MAX_ERRORS,
             db_integrity_errors: Vec::new(),
             configuration_verified: false,
+            root_layout: None,
             hidden_ref_policy_verified: false,
             ref_state_verified: false,
             refs_total: 0,
@@ -563,6 +567,7 @@ impl OneNode {
         };
 
         // 3. Follow `head.ref_root` to canonical ref state and verify bounded ref set.
+        checks.root_layout = resolved_layout;
         let mut refs_non_empty = false;
         if let Some(root_layout) = resolved_layout {
             match admission_immutable_key(

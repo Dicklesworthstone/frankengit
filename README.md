@@ -942,8 +942,13 @@ section, and its backlog work.
 ### Verifiable reads, not just verifiable writes
 
 **Status: opt-in.** `fg verify-read`, `fg verify-ref` and `fg verify-object` work on
-repositories created with a Merkle layout. The default layout cannot serve these proofs,
-and nothing can prove yet that a file does not exist.
+repositories created with a Merkle layout (`--root-layout ref-merkle-v2` or
+`authority-object-merkle-v2`). `fg doctor` and `fg verify-read` report the
+active layout and what it can prove, and `fg verify-read --head-floor <file>`
+refuses rolled-back or forked heads against the last verified head seen by that
+client. The default `legacy` layout cannot serve these proofs, and **path
+absence is not proven yet** in any layout (`frankengit-prove-path-absence-1cjs4`
+will add path-absence proofs from the existing Git tree objects later).
 
 Every supported FrankenGit read will derive from an authenticated
 `RepositoryAuthorityHead`. The verified-read protocol will let a ref,

@@ -161,6 +161,10 @@ fn hidden_or_absent_source_and_native_failure_never_become_empty_success() {
         "source_snapshot_moved"
     );
     assert_eq!(
+        read_refusal(Refusal::UnknownHead).code,
+        "unknown_trusted_head"
+    );
+    assert_eq!(
         read_refusal(Refusal::UnsupportedLayout).code,
         "verified_blob_layout_unavailable"
     );

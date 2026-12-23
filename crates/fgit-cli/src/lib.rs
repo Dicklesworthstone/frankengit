@@ -2613,6 +2613,55 @@ fn run_doctor(
     }
 }
 
+/// Canonical CLI spelling for a repository's [`fgit_types::RootLayoutVersion`].
+#[must_use]
+pub const fn root_layout_cli_name(layout: fgit_types::RootLayoutVersion) -> &'static str {
+    match layout {
+        fgit_types::RootLayoutVersion::LegacyWholeBody => "legacy",
+        fgit_types::RootLayoutVersion::RefStateMerkleV1 => "ref-merkle-v1",
+        fgit_types::RootLayoutVersion::RefStateAndObjectClosureMerkleV1 => "ref-object-merkle-v1",
+        fgit_types::RootLayoutVersion::RefStateMerkleV2 => "ref-merkle-v2",
+        fgit_types::RootLayoutVersion::RefStateAndObjectClosureMerkleV2 => "ref-object-merkle-v2",
+        fgit_types::RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2 => {
+            "authority-object-merkle-v2"
+        }
+        fgit_types::RootLayoutVersion::AuthorityBoundForgePositionMerkleV2 => {
+            "authority-forge-position-merkle-v2"
+        }
+    }
+}
+
+/// Plain-English statement of what verified reads a repository layout can prove
+/// and what remains unproven (`frankengit-verified-read-default-honesty-wtnrm`).
+#[must_use]
+pub const fn root_layout_verified_read_summary(
+    layout: fgit_types::RootLayoutVersion,
+) -> &'static str {
+    match layout {
+        fgit_types::RootLayoutVersion::LegacyWholeBody => {
+            "none (legacy whole-body layout cannot prove verified blobs, refs, objects, or forge positions; create a new repository with `fg init ... --root-layout ref-merkle-v2` or `--root-layout authority-object-merkle-v2`; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::RefStateMerkleV1 => {
+            "blob-membership,ref-membership,ref-absence (historical v1 layout without authenticated symbolic HEAD; object and forge-position proofs unavailable; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::RefStateAndObjectClosureMerkleV1 => {
+            "blob-membership,ref-membership,ref-absence,object-closure-side-digest (historical v1 layout; authority-bound object and forge-position proofs unavailable; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::RefStateMerkleV2 => {
+            "blob-membership,ref-membership,ref-absence,symbolic-head (authority-bound object proofs require `--root-layout authority-object-merkle-v2`; forge-position proofs require `--root-layout authority-forge-position-merkle-v2`; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::RefStateAndObjectClosureMerkleV2 => {
+            "blob-membership,ref-membership,ref-absence,symbolic-head,object-closure-side-digest (authority-bound object proofs require `--root-layout authority-object-merkle-v2`; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2 => {
+            "blob-membership,ref-membership,ref-absence,symbolic-head,object-membership,object-absence (forge-position proofs require `--root-layout authority-forge-position-merkle-v2`; path absence is not proven yet)"
+        }
+        fgit_types::RootLayoutVersion::AuthorityBoundForgePositionMerkleV2 => {
+            "blob-membership,ref-membership,ref-absence,symbolic-head,object-membership,object-absence,forge-position (path absence is not proven yet)"
+        }
+    }
+}
+
 fn encode_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);

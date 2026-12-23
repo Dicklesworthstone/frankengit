@@ -32,7 +32,7 @@ pub use fgit_policy::degradation::{
 };
 use fgit_types::GitOid;
 use fgit_types::cell::ReadMode;
-use fgit_verified_read::{FreshnessVerdict, HeadChainFloor};
+use fgit_verified_read::{FreshnessRefusal, FreshnessVerdict, HeadChainFloor};
 
 use crate::storage_maintenance::derived_index_store::derived_index_store_root;
 use crate::{NodeRequestContext, OneNode};
@@ -401,6 +401,38 @@ fn count_regular_files_and_bytes(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
+/// Single production head-chain freshness guard routed through
+/// [`CanonicalDegradationEvaluator`] (`FailureClass::HigherAcknowledgedRootUnresolved`,
+/// `DEG-012`).
+///
+/// Shared by both [`OneNode::enforce_head_floor_against`] and the `fg verify-read`
+/// client-side head-floor checker so rollback and fork refusal always execute
+/// through one authoritative guard.
+pub fn enforce_head_floor_with_profile(
+    deployment_profile: DeploymentProfile,
+    floor: &mut HeadChainFloor,
+    observed_head: &RepositoryAuthorityHeadBody,
+) -> Result<FreshnessVerdict, (FreshnessRefusal, RuntimeDegradationRefusal)> {
+    match floor.accept(observed_head) {
+        Ok(verdict) => Ok(verdict),
+        Err(freshness_refusal) => {
+            let evaluator = CanonicalDegradationEvaluator::canonical();
+            let receipt = match evaluator.evaluate(
+                FailureClass::HigherAcknowledgedRootUnresolved,
+                deployment_profile,
+                ServiceAction::Forbidden(ForbiddenBehavior::SilentRollbackToOlderRoot),
+            ) {
+                Err(receipt) | Ok(receipt) => receipt,
+            };
+            let runtime_refusal = RuntimeDegradationRefusal::new(
+                receipt,
+                format!("head chain floor refused rollback/fork: {freshness_refusal:?}"),
+            );
+            Err((freshness_refusal, runtime_refusal))
+        }
+    }
+}
+
 impl OneNode {
     /// Active deployment profile for degradation-policy evaluation (`Hosted`
     /// when configured with an explicit serving cell identity, `Embedded`
@@ -431,21 +463,8 @@ impl OneNode {
         floor: &mut HeadChainFloor,
         observed_head: &RepositoryAuthorityHeadBody,
     ) -> Result<FreshnessVerdict, RuntimeDegradationRefusal> {
-        match floor.accept(observed_head) {
-            Ok(verdict) => Ok(verdict),
-            Err(freshness_refusal) => {
-                let receipt = match self.evaluate_degradation(
-                    FailureClass::HigherAcknowledgedRootUnresolved,
-                    ServiceAction::Forbidden(ForbiddenBehavior::SilentRollbackToOlderRoot),
-                ) {
-                    Err(receipt) | Ok(receipt) => receipt,
-                };
-                Err(RuntimeDegradationRefusal::new(
-                    receipt,
-                    format!("head chain floor refused rollback/fork: {freshness_refusal:?}"),
-                ))
-            }
-        }
+        enforce_head_floor_with_profile(self.deployment_profile(), floor, observed_head)
+            .map_err(|(_, refusal)| refusal)
     }
 
     /// Reads and verifies `id` from local object custody, routing any missing
