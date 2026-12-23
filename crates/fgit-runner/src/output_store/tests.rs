@@ -1202,13 +1202,17 @@ fn trusted_host_v2_receipts_preserve_honest_profile_unmeasured_usage_v1_compat_a
         "decoder must refuse to present a trusted-host payload as legacy isolated v1"
     );
     let mut forged = v2_bytes.clone();
-    // Locate the v2 sandbox=UnsandboxedTrustedHost(3), network=Unrestricted(2) pair
-    // followed by the usage measurement bitmask (0b100001 = 0x21 for cpu + wall_clock).
-    let pos = forged
-        .windows(3)
-        .position(|w| w == [3u8, 2u8, 0x21u8])
-        .expect("locate v2 sandbox+network+usage_mask bytes");
-    forged[pos] = 0; // ProcessIsolated instead of UnsandboxedTrustedHost
+    // Locate the v2 sandbox=UnsandboxedTrustedHost(3), network=Unrestricted(2) pair.
+    // The receipt's logical order follows it, before the outcome and the usage mask.
+    let mut start = vec![3u8, 2u8];
+    start.extend_from_slice(&trusted_receipt.logical_order().to_be_bytes());
+    let found: Vec<usize> = forged
+        .windows(start.len())
+        .enumerate()
+        .filter_map(|(at, window)| (window == start).then_some(at))
+        .collect();
+    assert_eq!(found.len(), 1, "the sandbox byte is found exactly once");
+    forged[found[0]] = 0; // ProcessIsolated instead of UnsandboxedTrustedHost
     assert!(
         codec::decode(&forged, OutputStoreLimits::default(), &|| true).is_err(),
         "decoder must refuse a tampered v2 record claiming ProcessIsolated over trusted-host evidence"
@@ -1220,44 +1224,44 @@ fn trusted_host_v2_receipts_preserve_honest_profile_unmeasured_usage_v1_compat_a
         (
             ResourceUsage {
                 cpu_micros: crate::ResourceMeasurement::Measured(12_345),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
         (
             ResourceUsage {
                 memory_bytes: crate::ResourceMeasurement::Measured(65_536),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
         (
             ResourceUsage {
                 disk_bytes: crate::ResourceMeasurement::Measured(4_096),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
         (
             ResourceUsage {
                 network_bytes: crate::ResourceMeasurement::Measured(512),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
         (
             ResourceUsage {
                 processes: crate::ResourceMeasurement::Measured(3),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
         (
             ResourceUsage {
                 wall_clock_millis: crate::ResourceMeasurement::Measured(77),
-                ..ResourceUsage::all_not_measured()
+                ..ResourceUsage::not_measured()
             },
-            ResourceUsage::all_not_measured(),
+            ResourceUsage::not_measured(),
         ),
     ]
     .into_iter()

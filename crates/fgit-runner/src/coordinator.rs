@@ -1198,6 +1198,7 @@ impl WorkflowCoordinator {
         let available = self
             .ledger
             .ledger()
+            .snapshot()
             .available()
             .get(fgit_resource::Grade::EgressBytes);
         self.ledger
