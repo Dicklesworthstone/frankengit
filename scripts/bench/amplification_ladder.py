@@ -128,8 +128,17 @@ AUTHORITY_EXACT_ROOT_FILES = frozenset(
 )
 OBJECTS_EXACT_ROOT_FILES = frozenset({"object-publication-v1.lock"})
 STAGING_EXACT_ROOT_FILES = frozenset({"staging-owner-v1.lock"})
-# Native restore retains both files after publication for lost-response retries.
-MAINTENANCE_EXACT_ROOT_FILES = frozenset({".restore-intent", ".restore-lock"})
+MAINTENANCE_EXACT_ROOT_FILES = frozenset(
+    {
+        # Native restore retains both files after publication for lost-response retries.
+        ".restore-intent",
+        ".restore-lock",
+        # Rollback guard, written before the first file in a newer storage format:
+        # fgit-object-fabric/src/local_features.rs.
+        "storage-features.v1",
+        ".storage-features.lock",
+    }
+)
 
 
 class LadderError(Exception):

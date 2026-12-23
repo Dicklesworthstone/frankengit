@@ -53,6 +53,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             "maintenance/scrub.log": "maintenance",
             ".restore-intent": "maintenance",
             ".restore-lock": "maintenance",
+            "storage-features.v1": "maintenance",
+            ".storage-features.lock": "maintenance",
         }
         for rel, component in expected.items():
             self.assertEqual(al.classify_storage_path(rel), component, rel)
@@ -82,6 +84,30 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             os.mkfifo(root / ".restore-intent")
             with self.assertRaises(al.UnknownStoragePathError):
                 al.measure_storage_root(root)
+
+    def test_storage_feature_files_require_exact_names_and_regular_files(self) -> None:
+        for name in ("storage-features.v2", "storage-features.v1.tmp", ".storage-features.lock.old", ".storage-features"):
+            with self.subTest(name=name), self.assertRaises(al.UnknownStoragePathError):
+                al.classify_storage_path(name)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "storage-features.v1").write_bytes(b"12345")
+            (root / ".storage-features.lock").touch()
+            maintenance = al.measure_stable_storage_root(root)["maintenance"]
+            self.assertEqual((maintenance.file_count, maintenance.apparent_bytes), (2, 5))
+        for name in ("storage-features.v1", ".storage-features.lock"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / name).mkdir()
+                with self.assertRaises(al.UnknownStoragePathError):
+                    al.measure_storage_root(root)
+            with self.subTest(link=name), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "node"
+                root.mkdir()
+                (Path(td) / "elsewhere").write_bytes(b"data")
+                (root / name).symlink_to(Path(td) / "elsewhere")
+                with self.assertRaises(al.UnknownStoragePathError):
+                    al.measure_storage_root(root)
 
     def test_linked_directories_cannot_hide_storage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
