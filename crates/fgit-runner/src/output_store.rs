@@ -392,6 +392,27 @@ impl FileOutputStore {
         Ok(self.producers.get(&key))
     }
 
+    /// Inspect an exact historical receipt by its canonical SHA-256 evidence
+    /// digest within `trust` (for example, from `fg artifact inspect`). This
+    /// read grants no reuse permission; callers requiring containment must
+    /// still enforce [`CheckReceipt::require_isolation`].
+    pub fn retained_execution_by_receipt_digest(
+        &self,
+        trust: &TrustDomain,
+        receipt_digest: fgit_types::Digest,
+    ) -> Result<Option<&RetainedOutputExecution>, OutputStoreRefusal> {
+        self.healthy()?;
+        Ok(self.producers.iter().find_map(|(key, execution)| {
+            if key.trust_domain() != trust {
+                return None;
+            }
+            let id = execution.receipt.evidence().id();
+            let internal = id.as_internal_object_id();
+            let observed = fgit_types::Digest::new(internal.algorithm(), *internal.digest());
+            (observed == receipt_digest).then_some(execution)
+        }))
+    }
+
     /// Retain an eligible successful execution without replacing its producer.
     /// A validated exact replay returns the existing pin without another append.
     pub fn record_execution(

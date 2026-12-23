@@ -262,6 +262,7 @@ suites-wire-shallow_partial_corpus	frankengit-fg028b-e2e-campaign-ld7	g2	scripts
 suites-wire-submodule_gitlink	frankengit-fg085b-submodule-nondelegation-s87u	g2	scripts/e2e/suites/wire/submodule_gitlink.sh	linux	required	differential	pass
 suites-wire-uploadpack_differential	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/wire/uploadpack_differential.sh	linux	required	differential	pass
 suites-workflow-branch_filters	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/branch_filters.sh	linux	optional	mechanism	pass
+suites-workflow-check_receipt_containment_truth	frankengit-check-receipt-containment-truth-doa10	single-node	scripts/e2e/suites/workflow/check_receipt_containment_truth.sh	linux	optional	mechanism	pass
 suites-workflow-confluent_normal_form_e2e	frankengit-a2e66	single-node	scripts/e2e/suites/workflow/confluent_normal_form_e2e.sh	linux	optional	mechanism	pass
 suites-workflow-continue_on_error	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/continue_on_error.sh	linux	optional	mechanism	pass
 suites-workflow-http_artifacts	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/http_artifacts.sh	linux	optional	mechanism	pass

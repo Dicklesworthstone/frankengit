@@ -187,6 +187,15 @@ assert d["artifact_id"] == sys.argv[4]
 assert d["build_capsule_sha256"] == sys.argv[2]
 assert d["check_receipt_sha256"] == sys.argv[3]
 assert d["payload_verified"] is True
+rec = d["check_receipt"]
+assert isinstance(rec, dict), d
+assert rec["receipt_format"] == "v2_explicit", rec
+assert rec["legacy_v1_weaker_statement"] is False, rec
+assert rec["sandbox_profile"] == "unsandboxed-trusted-host", rec
+assert rec["network_policy"] == "unrestricted", rec
+assert rec["is_isolated"] is False, rec
+assert rec["satisfies_isolated_policy"] is False, rec
+assert rec["usage"]["network_bytes"] == "not_measured", rec
 PY
     fge_assert_eq "CAPSULE-${fmt^^}-001" "1" "$inspect_ok" \
       "fg artifact inspect reports non-null matching build_capsule_sha256 & check_receipt_sha256 (${fmt})"

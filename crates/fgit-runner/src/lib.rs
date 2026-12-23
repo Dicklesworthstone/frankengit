@@ -1514,6 +1514,7 @@ impl RunnerControlPlane {
             log_redaction: observation.log_redaction,
             revoked_secrets,
             evidence,
+            receipt_format: CheckReceiptFormat::V2Explicit,
         })
     }
 }
@@ -1583,7 +1584,9 @@ impl CheckOutcome {
         }
     }
 
-    const fn token(self) -> &'static str {
+    /// Stable canonical token for receipts and inspection output.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
@@ -1622,9 +1625,59 @@ impl ContainmentFailureKind {
     }
 }
 
+/// Record format provenance for a [`CheckReceipt`].
+///
+/// Legacy v1 output-store records predated explicit sandbox/network encoding
+/// and only synthesized `ProcessIsolated`/`Denied` on decode; they therefore
+/// represent the older, weaker statement and cannot satisfy a policy requiring
+/// verified isolation (`frankengit-check-receipt-containment-truth-doa10`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CheckReceiptFormat {
+    /// Decoded from a legacy v1 output-store record that did not record
+    /// sandbox or network policy in its stored bytes.
+    LegacyV1UnverifiedIsolation,
+    /// Explicitly carries enforced sandbox profile, network policy, and
+    /// measured vs. not-measured resource dimensions.
+    V2Explicit,
+}
+
+impl CheckReceiptFormat {
+    /// Stable canonical token for inspection output and provenance records.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::LegacyV1UnverifiedIsolation => "legacy_v1_unverified_isolation",
+            Self::V2Explicit => "v2_explicit",
+        }
+    }
+
+    /// Whether this receipt was decoded from the older legacy v1 record format.
+    #[must_use]
+    pub const fn is_legacy_v1(self) -> bool {
+        matches!(self, Self::LegacyV1UnverifiedIsolation)
+    }
+}
+
+/// Caller policy controlling which [`CheckReceipt`] containment profiles are acceptable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CheckReceiptAcceptancePolicy {
+    /// Requires verified v2 sandbox isolation, at most `max_network` egress,
+    /// and measured values for every resource dimension.
+    RequireIsolation {
+        /// Maximum network egress policy permitted.
+        max_network: NetworkPolicy,
+    },
+    /// Explicitly accepts trusted-host execution (permitted twin of
+    /// [`Self::RequireIsolation`]).
+    AcceptTrustedHost,
+}
+
 /// Typed refusal emitted when an isolation policy rejects a [`CheckReceipt`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IsolationPolicyRefusal {
+    /// The receipt was decoded from a legacy v1 record that did not persist
+    /// enforced sandbox or network policy in its stored bytes.
+    LegacyUnverifiedReceiptFormat,
     /// The receipt records unsandboxed trusted-host execution.
     UnsandboxedExecution {
         /// Observed sandbox profile on the receipt.
@@ -1710,6 +1763,7 @@ pub struct CheckReceipt {
     log_redaction: LogRedactionReceipt,
     revoked_secrets: u16,
     evidence: EvidenceRecord,
+    receipt_format: CheckReceiptFormat,
 }
 
 impl CheckReceipt {
@@ -1806,21 +1860,52 @@ impl CheckReceipt {
         self.runner_request.network
     }
 
-    /// Whether this receipt records isolated execution.
+    /// Record format provenance (`V2Explicit` vs `LegacyV1UnverifiedIsolation`).
+    #[must_use]
+    pub const fn receipt_format(&self) -> CheckReceiptFormat {
+        self.receipt_format
+    }
+
+    /// Whether this receipt was decoded from the older legacy v1 record format.
+    #[must_use]
+    pub const fn is_legacy_v1(&self) -> bool {
+        self.receipt_format.is_legacy_v1()
+    }
+
+    /// Whether this receipt records verified isolated execution (v2 format
+    /// with an isolated sandbox profile).
     #[must_use]
     pub const fn is_isolated(&self) -> bool {
-        self.runner_request.sandbox.is_isolated()
+        !self.receipt_format.is_legacy_v1() && self.runner_request.sandbox.is_isolated()
+    }
+
+    /// Evaluates an explicit [`CheckReceiptAcceptancePolicy`], returning `Ok(())`
+    /// for accepted receipts or a typed [`IsolationPolicyRefusal`].
+    pub fn evaluate_policy(
+        &self,
+        policy: CheckReceiptAcceptancePolicy,
+    ) -> Result<(), IsolationPolicyRefusal> {
+        match policy {
+            CheckReceiptAcceptancePolicy::RequireIsolation { max_network } => {
+                self.require_isolation(max_network)
+            }
+            CheckReceiptAcceptancePolicy::AcceptTrustedHost => Ok(()),
+        }
     }
 
     /// Enforces a policy that requires sandbox isolation and at most
     /// `required_network` egress.
     ///
-    /// Any trusted-host unsandboxed receipt, overly permissive network policy,
-    /// or unmeasured resource dimension is refused fail-closed.
+    /// Any legacy v1 unverified receipt, trusted-host unsandboxed receipt,
+    /// overly permissive network policy, or unmeasured resource dimension is
+    /// refused fail-closed.
     pub fn require_isolation(
         &self,
         required_network: NetworkPolicy,
     ) -> Result<(), IsolationPolicyRefusal> {
+        if self.receipt_format.is_legacy_v1() {
+            return Err(IsolationPolicyRefusal::LegacyUnverifiedReceiptFormat);
+        }
         if !self.runner_request.sandbox.is_isolated() {
             return Err(IsolationPolicyRefusal::UnsandboxedExecution {
                 profile: self.runner_request.sandbox,

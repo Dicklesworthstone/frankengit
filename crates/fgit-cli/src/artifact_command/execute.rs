@@ -56,19 +56,26 @@ fn perform(
         &options.trust,
     )?;
     let store = LocalArtifactStore::open(&options.root, scope)?;
-    let (identity, action, disposition) = match &options.selection {
+    let (identity, action, disposition, check_receipt) = match &options.selection {
         Selection::Put { source, identity } => {
             let mut source = source_file(source)?;
             let disposition = match store.put(identity, &mut source, &operation)? {
                 ArtifactPut::Created => "created",
                 ArtifactPut::AlreadyPresent => "already_present",
             };
-            (identity.clone(), "put", disposition)
+            (identity.clone(), "put", disposition, None)
         }
-        Selection::Inspect { id } => (store.inspect(id, &operation)?, "inspect", "verified"),
-        Selection::Export { id, output } => {
-            (store.export(id, output, &operation)?, "export", "created")
+        Selection::Inspect { id } => {
+            let identity = store.inspect(id, &operation)?;
+            let receipt_json = load_check_receipt_json(options, &identity, live)?;
+            (identity, "inspect", "verified", receipt_json)
         }
+        Selection::Export { id, output } => (
+            store.export(id, output, &operation)?,
+            "export",
+            "created",
+            None,
+        ),
     };
     // Do not reinterpret a late stop/output failure as rollback of a durable link.
     Ok(output::receipt(
@@ -77,7 +84,66 @@ fn perform(
         &identity,
         action,
         disposition,
+        check_receipt.as_deref(),
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn load_check_receipt_json(
+    options: &Options,
+    identity: &fgit_object_fabric::ArtifactIdentity,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<String>, ArtifactStorageError> {
+    let Some(receipt_digest) = identity.check_receipt_id() else {
+        return Ok(None);
+    };
+    let scope = fgit_node::output_store_scope(
+        options.tenant,
+        options.repository,
+        options.incarnation,
+        &options.trust,
+    );
+    let store_dir = fgit_node::output_store_directory(&options.root, scope);
+    let journal_path = store_dir.join("custody.fgos");
+    match fs::symlink_metadata(&journal_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ArtifactStorageError::Io {
+                operation: "inspect check receipt output store",
+                kind: err.kind(),
+            });
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(ArtifactStorageError::UnsafePath);
+        }
+        Ok(_) => {}
+    }
+    let output_store = fgit_node::open_output_store_custody(
+        &options.root,
+        options.tenant,
+        options.repository,
+        options.incarnation,
+        &options.trust,
+        None,
+        live,
+    )
+    .map_err(|_| ArtifactStorageError::CorruptPayload)?;
+    let trust = fgit_runner::RunnerText::parse("trust_domain", &options.trust)
+        .map(fgit_runner::TrustDomain::new)
+        .map_err(|_| ArtifactStorageError::UnsafePath)?;
+    let found = output_store
+        .retained_execution_by_receipt_digest(&trust, *receipt_digest)
+        .map_err(|_| ArtifactStorageError::CorruptPayload)?;
+    Ok(found.map(|execution| output::format_check_receipt(execution.receipt())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn load_check_receipt_json(
+    _options: &Options,
+    _identity: &fgit_object_fabric::ArtifactIdentity,
+    _live: &dyn Fn() -> bool,
+) -> Result<Option<String>, ArtifactStorageError> {
+    Ok(None)
 }
 fn io_error(error: io::Error) -> ArtifactStorageError {
     ArtifactStorageError::Io {

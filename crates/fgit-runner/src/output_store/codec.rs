@@ -3,14 +3,14 @@ use super::{
     Operation, OutputStoreLimits, OutputStoreRefusal, RetainedOutputExecution, checkpoint,
 };
 use crate::{
-    BuildCommand, BuildInputCapsule, CacheNamespace, CheckOutcome, CheckReceipt, Commitment,
-    ContainmentFailureKind, DeterminismDeclaration, EnvironmentBinding, ExecutionRunId,
-    LogRedactionReceipt, LoweredWorkflowStep, MAX_ARTIFACTS, MAX_COMMAND_ARGUMENTS,
-    MAX_ENVIRONMENT_BINDINGS, MAX_RUNNER_TEXT_BYTES, MAX_SECRET_LEASES, MAX_SOURCE_OBJECTS,
-    ResourceDimension, ResourceMeasurement, ResourceUsage, ReuseClass, ReuseKey, ReusePolicy,
-    RunnerText, SourceObject, SpotCheckSchedule, SubstrateObservation, SubstrateRefusal,
-    TrustDomain, VerificationLane, WorkflowStepDeclaration, has_duplicate_commitment,
-    receipt_evidence_parts,
+    BuildCommand, BuildInputCapsule, CacheNamespace, CheckOutcome, CheckReceipt,
+    CheckReceiptFormat, Commitment, ContainmentFailureKind, DeterminismDeclaration,
+    EnvironmentBinding, ExecutionRunId, LogRedactionReceipt, LoweredWorkflowStep, MAX_ARTIFACTS,
+    MAX_COMMAND_ARGUMENTS, MAX_ENVIRONMENT_BINDINGS, MAX_RUNNER_TEXT_BYTES, MAX_SECRET_LEASES,
+    MAX_SOURCE_OBJECTS, ResourceDimension, ResourceMeasurement, ResourceUsage, ReuseClass,
+    ReuseKey, ReusePolicy, RunnerText, SourceObject, SpotCheckSchedule, SubstrateObservation,
+    SubstrateRefusal, TrustDomain, VerificationLane, WorkflowStepDeclaration,
+    has_duplicate_commitment, receipt_evidence_parts,
 };
 use fgit_codec::{DecodeLimits, decode_body};
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes};
@@ -64,9 +64,63 @@ pub(super) fn execution_bytes(
 }
 
 const fn is_v1_receipt(receipt: &CheckReceipt) -> bool {
-    matches!(receipt.sandbox_profile(), SandboxProfile::ProcessIsolated)
+    receipt.is_legacy_v1()
+        && matches!(receipt.sandbox_profile(), SandboxProfile::ProcessIsolated)
         && matches!(receipt.network_policy(), NetworkPolicy::Denied)
         && receipt.usage().all_measured()
+}
+
+#[cfg(test)]
+pub(super) fn encode_legacy_v1_for_test(
+    operation: &Operation,
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, OutputStoreRefusal> {
+    let mut out = Output {
+        bytes: Vec::new(),
+        maximum: limits.record_bytes,
+        live,
+    };
+    match operation {
+        Operation::Record {
+            trust,
+            step,
+            policy,
+            execution,
+        } => {
+            out.byte(1)?;
+            out.text(trust.name())?;
+            out.step(step)?;
+            out.policy(policy)?;
+            out.execution(execution, trust, false)?;
+        }
+        Operation::SpotCheck { key, execution } => {
+            out.byte(2)?;
+            out.text(key.trust_domain().name())?;
+            out.commitment(key.capsule_id().commitment())?;
+            out.text(key.step_id())?;
+            out.execution(execution, key.trust_domain(), false)?;
+        }
+        Operation::Reverify {
+            class,
+            expected_negative,
+            step,
+            policy,
+            executions,
+        } => {
+            out.byte(3)?;
+            out.text(class.trust_domain().name())?;
+            out.text(class.step_id())?;
+            out.commitment(*expected_negative)?;
+            out.step(step)?;
+            out.policy(policy)?;
+            out.count(executions.len(), limits.entries)?;
+            for execution in executions {
+                out.execution(execution, class.trust_domain(), false)?;
+            }
+        }
+    }
+    Ok(out.bytes)
 }
 
 pub(super) fn encode(
@@ -654,6 +708,11 @@ impl<'a> Input<'a> {
             log_redaction,
             revoked_secrets,
             evidence,
+            receipt_format: if v2 {
+                CheckReceiptFormat::V2Explicit
+            } else {
+                CheckReceiptFormat::LegacyV1UnverifiedIsolation
+            },
         };
         validate_receipt(capsule, trust, &receipt)?;
         Ok(receipt)
