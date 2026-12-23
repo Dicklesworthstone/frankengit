@@ -50,12 +50,13 @@ use fgit_authority::{
 use fsqlite::{AsyncConnection, FrankenError, Row, SqliteValue};
 use fsqlite_types::cx::{Cx, cap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::adaptive_retry::{AdaptiveRetrySnapshot, SharedAdaptiveRetryController};
 use crate::body_cache::BodyCache;
-use crate::classify::classify_franken_error;
+use crate::classify::{classify_franken_error, is_commit_io_error};
+use crate::durability::{AuthorityTransactionKind, CommitSyncMode, commit_sync_mode};
 use crate::interpret::{
     CasStep, DisambiguationRefusal, HeadInitStep, ObservedHead, PutStep, compare_stored_body,
     disambiguate_compare_exchange, interpret_compare_exchange, interpret_head_create,
@@ -128,6 +129,16 @@ pub enum EngineError {
     /// Opening strictly read-only could not read the database because WAL-index
     /// or journal recovery would mutate files on disk (`frankengit-doctor-damaged-store-00ziy`).
     ReadOnlyRecoveryRequired,
+    /// `COMMIT` encountered an I/O or WAL-sync failure whose on-disk outcome is
+    /// unknown (`frankengit-push-ack-before-durable-9kt0k`). WAL frames may
+    /// already be present on disk, so this never maps to a refusal; the
+    /// connection is tainted until reopened and reconciled from disk.
+    CommitSyncIndeterminate,
+    /// A prior `COMMIT` on this connection failed its WAL sync, tainting the
+    /// connection (`frankengit-push-ack-before-durable-9kt0k`). Reusing the
+    /// connection after a failed `fsync` could mask the earlier failure; reopen
+    /// the store and reconcile committed state from disk.
+    CommitSyncTainted,
 }
 
 // The contract's errors travel in `Result`s that clippy holds to 128 bytes.
@@ -160,6 +171,16 @@ impl core::fmt::Display for EngineError {
                 "read-only open refused: authority database has an unrecovered WAL/journal state \
                  that cannot be read without modifying sidecar files"
             ),
+            Self::CommitSyncIndeterminate => write!(
+                f,
+                "authority COMMIT sync failed with an I/O error; publication outcome is unknown \
+                 and this connection is tainted until reopened and reconciled from disk"
+            ),
+            Self::CommitSyncTainted => write!(
+                f,
+                "authority connection is tainted after a previous failed COMMIT sync; \
+                 refusing reuse until reopened and reconciled from disk"
+            ),
         }
     }
 }
@@ -190,6 +211,11 @@ impl EngineError {
     pub const fn transient_class(&self) -> TransientClass {
         match self {
             Self::Engine(class) => *class,
+            // A failed COMMIT sync or tainted connection has an unknown on-disk
+            // outcome and must never be retried in place.
+            Self::CommitSyncIndeterminate | Self::CommitSyncTainted => {
+                TransientClass::OutcomeIndeterminate
+            }
             // Nothing else is a property of contention: replaying the whole
             // transaction would produce the identical answer.
             _ => TransientClass::Permanent,
@@ -209,7 +235,9 @@ impl EngineError {
             Self::Disambiguation(DisambiguationRefusal::Contract(refusal)) => {
                 AuthorityFailure::Refused(refusal)
             }
-            Self::Engine(TransientClass::OutcomeIndeterminate) => {
+            Self::Engine(TransientClass::OutcomeIndeterminate)
+            | Self::CommitSyncIndeterminate
+            | Self::CommitSyncTainted => {
                 AuthorityFailure::Ambiguous(fgit_authority::AmbiguityReason::NoResponse)
             }
             // §5.2: client cancellation never proves non-commit, so a cancelled
@@ -242,6 +270,10 @@ pub struct FsqliteAuthorityStore {
     /// Adaptive authority-CAS retry controller (`frankengit-root-doctrine-x2mv.4.37`),
     /// optionally shared across a serving node's pooled `NodeLanes` children.
     contention_retry: Arc<SharedAdaptiveRetryController>,
+    /// Set permanently when a `COMMIT` encounters an I/O/sync failure so the
+    /// connection cannot be reused before reopening and reconciling from disk
+    /// (`frankengit-push-ack-before-durable-9kt0k`).
+    commit_sync_tainted: AtomicBool,
     /// Shared opener lock keeping first-opener `-shm` cleanup mutually exclusive
     /// with every live `AsyncConnection` (`frankengit-stale-wal-index-owayu`).
     /// Declared after `connection` so Rust drop order closes the connection first.
@@ -332,6 +364,7 @@ impl FsqliteAuthorityStore {
                     limits,
                     bodies: BodyCache::new(),
                     contention_retry: Arc::clone(&contention_retry),
+                    commit_sync_tainted: AtomicBool::new(false),
                     shm_guard: ShmOpenGuard::noop(),
                 };
                 match store.establish(cx, instance).await {
@@ -431,6 +464,7 @@ impl FsqliteAuthorityStore {
                 limits,
                 bodies: BodyCache::new(),
                 contention_retry,
+                commit_sync_tainted: AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
             match store.verify_existing_identity(cx).await {
@@ -527,7 +561,7 @@ impl FsqliteAuthorityStore {
         }
     }
 
-    /// Apply the DDL and read or create the identity row.
+    /// Apply `PRAGMA synchronous = FULL`, the DDL, and read or create the identity row.
     async fn establish<Caps>(
         &self,
         cx: &Cx<Caps>,
@@ -537,6 +571,12 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        // Safe default from statement 1 (`frankengit-push-ack-before-durable-9kt0k`):
+        // every writable authority connection commits under `FULL` (per-commit
+        // WAL sync) so no statement can quietly acknowledge unsynced state.
+        let _ = commit_sync_mode(AuthorityTransactionKind::EstablishSchemaAndIdentity);
+        self.execute(cx, "durability.synchronous_full", &[]).await?;
+
         for statement in ddl_statements() {
             self.connection
                 .execute(cx, statement.sql)
@@ -590,6 +630,17 @@ impl FsqliteAuthorityStore {
         // Delegate directly: the engine must still replay a terminal close
         // result even when a subsequent caller's context is already cancelled.
         self.bodies.clear();
+        if self.commit_sync_tainted.load(Ordering::Acquire) {
+            // Never trigger a close-time WAL checkpoint or secondary fsync on a
+            // connection tainted by a failed COMMIT sync: join the worker without
+            // checkpointing so the next fresh opener reconciles directly from WAL.
+            let result = self
+                .connection
+                .close_without_checkpoint_sync()
+                .map_err(|error| EngineError::from(&*error));
+            self.shm_guard.release();
+            return result;
+        }
         let result = self
             .connection
             .close(cx)
@@ -599,6 +650,48 @@ impl FsqliteAuthorityStore {
             self.shm_guard.release();
         }
         result
+    }
+
+    /// Whether a previous `COMMIT` on this connection hit an I/O or sync failure,
+    /// tainting the connection against further reuse until reopen/reconciliation.
+    #[must_use]
+    pub fn is_commit_sync_tainted(&self) -> bool {
+        self.commit_sync_tainted.load(Ordering::Acquire)
+    }
+
+    /// Read the connection's active `PRAGMA synchronous` level (`0`=OFF,
+    /// `1`=NORMAL, `2`=FULL, `3`=EXTRA) through the closed statement set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::CommitSyncTainted`] if this connection is tainted,
+    /// or the classified engine/marshal error if the pragma query fails.
+    pub async fn synchronous_mode<Caps>(&self, cx: &Cx<Caps>) -> Result<u64, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        let _lease = self.operation(cx).await?;
+        let rows = self.query(cx, "durability.synchronous_read", &[]).await?;
+        let row = rows.first().ok_or(EngineError::RowMissing {
+            statement: "durability.synchronous_read",
+        })?;
+        match row.get(0) {
+            Some(SqliteValue::Integer(value)) if *value >= 0 => {
+                Ok(u64::try_from(*value).unwrap_or(u64::MAX))
+            }
+            Some(SqliteValue::Text(text)) => match text.to_ascii_uppercase().as_str() {
+                "OFF" | "0" => Ok(0),
+                "NORMAL" | "1" => Ok(1),
+                "FULL" | "2" => Ok(2),
+                "EXTRA" | "3" => Ok(3),
+                _ => Err(EngineError::Marshal(MarshalError::ColumnTypeUnexpected {
+                    column: 0,
+                    expected: "synchronous mode",
+                })),
+            },
+            _ => read_unsigned(row, 0).map_err(EngineError::from),
+        }
     }
 
     /// This store's identity.
@@ -681,7 +774,13 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        if self.commit_sync_tainted.load(Ordering::Acquire) {
+            return Err(EngineError::CommitSyncTainted);
+        }
         let mut lease = self.operations.acquire(cx).await?;
+        if self.commit_sync_tainted.load(Ordering::Acquire) {
+            return Err(EngineError::CommitSyncTainted);
+        }
         if lease.needs_recovery() {
             // The barrier drains whatever a dropped caller left queued on the
             // worker, and any engine answer proves that drain; only a
@@ -730,15 +829,20 @@ impl FsqliteAuthorityStore {
         &self,
         cx: &Cx<Caps>,
         lease: &mut OperationLease,
+        kind: AuthorityTransactionKind,
     ) -> Result<(), EngineError>
     where
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        self.connection
-            .commit_transaction(cx)
-            .await
-            .map_err(|error| EngineError::from(&error))?;
+        let _sync_mode: CommitSyncMode = commit_sync_mode(kind);
+        if let Err(error) = self.connection.commit_transaction(cx).await {
+            if is_commit_io_error(&error) {
+                self.commit_sync_tainted.store(true, Ordering::Release);
+                return Err(EngineError::CommitSyncIndeterminate);
+            }
+            return Err(EngineError::from(&error));
+        }
         lease.finalized();
         Ok(())
     }
@@ -758,6 +862,14 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        if self.commit_sync_tainted.load(Ordering::Acquire)
+            || matches!(
+                cause,
+                EngineError::CommitSyncIndeterminate | EngineError::CommitSyncTainted
+            )
+        {
+            return cause;
+        }
         if self.connection.rollback_transaction(cx).await.is_ok() {
             lease.finalized();
         }
@@ -949,7 +1061,10 @@ impl FsqliteAuthorityStore {
                 // it is rolled back here like every other failure, keeping
                 // the original error. Propagating it bare left the lease
                 // unfinalized for the next caller to recover (x2mv.4.27).
-                if let Err(cause) = self.commit(cx, &mut lease).await {
+                if let Err(cause) = self
+                    .commit(cx, &mut lease, AuthorityTransactionKind::PutImmutableBody)
+                    .await
+                {
                     return Err(self.rollback_after(cx, &mut lease, cause).await);
                 }
                 // Committed as these exact bytes, or already present as these
@@ -1107,7 +1222,10 @@ impl FsqliteAuthorityStore {
                 // it is rolled back here like every other failure, keeping
                 // the original error. Propagating it bare left the lease
                 // unfinalized for the next caller to recover (x2mv.4.27).
-                if let Err(cause) = self.commit(cx, &mut lease).await {
+                if let Err(cause) = self
+                    .commit(cx, &mut lease, AuthorityTransactionKind::InitializeHead)
+                    .await
+                {
                     return Err(self.rollback_after(cx, &mut lease, cause).await);
                 }
                 Ok(outcome)
@@ -1248,7 +1366,14 @@ impl FsqliteAuthorityStore {
                 // it is rolled back here like every other failure, keeping
                 // the original error. Propagating it bare left the lease
                 // unfinalized for the next caller to recover (x2mv.4.27).
-                if let Err(cause) = self.commit(cx, &mut lease).await {
+                if let Err(cause) = self
+                    .commit(
+                        cx,
+                        &mut lease,
+                        AuthorityTransactionKind::CompareExchangeHead,
+                    )
+                    .await
+                {
                     return Err(self.rollback_after(cx, &mut lease, cause).await);
                 }
                 Ok(outcome)
@@ -1419,7 +1544,14 @@ impl FsqliteAuthorityStore {
                 // it is rolled back here like every other failure, keeping
                 // the original error. Propagating it bare left the lease
                 // unfinalized for the next caller to recover (x2mv.4.27).
-                if let Err(cause) = self.commit(cx, &mut lease).await {
+                if let Err(cause) = self
+                    .commit(
+                        cx,
+                        &mut lease,
+                        AuthorityTransactionKind::PublishHeadWithOutcomes,
+                    )
+                    .await
+                {
                     return Err(self.rollback_after(cx, &mut lease, cause).await);
                 }
                 // The head and these exact write-once outcomes committed

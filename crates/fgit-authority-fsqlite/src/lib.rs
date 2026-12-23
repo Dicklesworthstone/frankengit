@@ -173,6 +173,7 @@ mod adaptive_retry;
 mod body_cache;
 mod classify;
 pub mod companions;
+pub mod durability;
 mod engine;
 mod envelope;
 mod interpret;
@@ -194,7 +195,12 @@ pub use crate::adaptive_retry::{
     pinned_toolchain_channel, toolchain_fingerprint_preimage,
 };
 pub use crate::body_cache::BodyCacheStats;
-pub use crate::classify::{classify_franken_error, is_retryable_engine_error};
+pub use crate::classify::{classify_franken_error, is_commit_io_error, is_retryable_engine_error};
+pub use crate::durability::{
+    ALL_AUTHORITY_TRANSACTION_KINDS, AuthorityTransactionKind, CommitSyncMode,
+    DEFERRED_SYNC_OPT_OUTS, DeferredSyncOptOut, commit_sync_mode, deferred_sync_opt_out,
+    is_publication_transaction,
+};
 pub use crate::engine::portable_store::multihead::{
     MAX_MULTI_HEADS, MultiHeadLimits, MultiHeadSnapshot, decode_multi_head_snapshot,
     encode_multi_head_snapshot,

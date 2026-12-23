@@ -2662,29 +2662,20 @@ pub enum PublicationOutcome {
     ///
     /// Both became true at the same instant: see [`publish_decisions`].
     ///
-    /// # This establishes `Visible`, never `Durable`
+    /// # Durability epoch by backend profile (NPC §9.1 and `NEG-023`)
     ///
-    /// NPC §5.4 requires staged, visible and durable to stay distinct, and
-    /// forbids conflating object existence, canonical visibility, and
-    /// completion of the selected durability profile. **This outcome reports
-    /// the middle one.** The conditional replacement linearized, so the head
-    /// and its terminal outcomes are canonically visible to any reader.
-    ///
-    /// It says nothing about the durability profile having completed. For the
-    /// fsqlite backend the store runs on WAL — measured, not assumed, by
-    /// `fgit-authority-fsqlite`'s `journal_mode_probe` — so a published head
-    /// lives in the write-ahead log until a checkpoint transfers it, and that
-    /// checkpoint is neither driven nor observed from this surface.
-    ///
-    /// So a caller must not read this as an acknowledgement of durability.
-    /// Nothing in the tree does today, which is why the distinction is recorded
-    /// here rather than expressed as a third state on this enum: a
-    /// [`PublicationEpoch`]-shaped return with no consumer would be a surface
-    /// invented for a caller that does not exist.
-    ///
-    /// **Reopen condition:** a caller that needs durable-before-acknowledge.
-    /// That is a real consumer, and it makes the witness worth building; until
-    /// one exists this limit is the honest statement of what we can promise.
+    /// NPC §5.4 and §9 require staged, visible, and durable to stay distinct.
+    /// Generic callers of [`AuthorityStore`] (such as the in-memory reference
+    /// store) observe only `Visible` from this variant. Under the single-node
+    /// production profile (`FsqliteAuthorityStore`, `frankengit-push-ack-before-durable-9kt0k`),
+    /// `publish_head_with_outcomes` commits under `PRAGMA synchronous = FULL`
+    /// (`WalCommitSyncPolicy::PerCommit`), syncing `authority.fsqlite-wal` to
+    /// local disk before returning `Published` (with COMMIT-time I/O failures
+    /// mapped to `AuthorityFailure::Ambiguous(NoResponse)` and connection
+    /// tainting). That establishes single-node local WAL durability (`DurabilitySatisfied`
+    /// before `Visible` per NPC §9.1); it does **not** claim whole-log
+    /// checkpoint backfill into the main `.fsqlite` file or multi-node
+    /// replication (`NEG-023`).
     ///
     /// [`PublicationEpoch`]: fgit_types::vocabulary::PublicationEpoch
     Published(Box<PublishedBatch>),

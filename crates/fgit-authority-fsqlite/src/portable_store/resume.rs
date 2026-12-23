@@ -84,9 +84,13 @@ impl FsqliteAuthorityStore {
         .await;
         match inspected {
             Ok((receipt, true)) => {
-                self.commit(cx, &mut lease)
-                    .await
-                    .map_err(PortableStoreError::Publication)?;
+                self.commit(
+                    cx,
+                    &mut lease,
+                    crate::durability::AuthorityTransactionKind::MultiHeadResume,
+                )
+                .await
+                .map_err(PortableStoreError::Publication)?;
                 // A confirmed commit survives cancellation arriving afterward.
                 Ok(receipt)
             }

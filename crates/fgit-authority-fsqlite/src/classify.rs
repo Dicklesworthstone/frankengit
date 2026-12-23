@@ -112,3 +112,24 @@ pub const fn classify_franken_error(error: &FrankenError) -> TransientClass {
 pub const fn is_retryable_engine_error(error: &FrankenError) -> bool {
     classify_franken_error(error).is_retryable()
 }
+
+/// Whether `error`, observed during `COMMIT`, represents an I/O or sync failure
+/// whose on-disk publication outcome is indeterminate (`frankengit-push-ack-before-durable-9kt0k`).
+///
+/// Before `COMMIT`, I/O errors remain permanent refusals because no commit frame
+/// was submitted. At `COMMIT`, frames may already have reached the WAL before
+/// `fsync`/`fdatasync` failed, so treating the error as a refusal ("nothing was
+/// committed") would lie; callers must receive `AuthorityFailure::Ambiguous` and
+/// the connection must be tainted until reopened and reconciled from disk.
+#[must_use]
+pub const fn is_commit_io_error(error: &FrankenError) -> bool {
+    matches!(
+        error,
+        FrankenError::Io(_)
+            | FrankenError::IoRead { .. }
+            | FrankenError::IoWrite { .. }
+            | FrankenError::ShortRead { .. }
+            | FrankenError::CheckpointFailed { .. }
+            | FrankenError::DatabaseImagePublicationOutcomeIndeterminate { .. }
+    )
+}

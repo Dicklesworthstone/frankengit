@@ -372,7 +372,11 @@ mod tests {
                     PutOutcome::Created
                 );
                 store
-                    .commit(&owner, &mut lease)
+                    .commit(
+                        &owner,
+                        &mut lease,
+                        crate::durability::AuthorityTransactionKind::PutImmutableBody,
+                    )
                     .await
                     .expect("owner commits");
                 drop(lease);

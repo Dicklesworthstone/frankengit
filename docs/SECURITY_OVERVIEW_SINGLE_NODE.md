@@ -40,6 +40,19 @@ of FrankenGit's ratified single-node, single-tenant release profile
   exhaustion, stale pins, missing credentials, and corrupted bytes fail closed
   with typed refusals and never silently fall back to older roots or external
   binaries.
+- **Single-node power-cut durability semantics (`NORMATIVE_PROTOCOL_CONTRACTS.md` §9.1):**
+  Every writable `FsqliteAuthorityStore` connection runs `PRAGMA synchronous = FULL`
+  from its first statement. When `fg` acknowledges (`ok` / HTTP `200`) a Git push,
+  merge, branch deletion, PR approval, token/credential revocation, or `fg agent settle`
+  acknowledgement, the authority WAL (and, for `fg agent settle`, the effect journal)
+  has been `fsync`/`fdatasync`'d to local disk, first-opener `-shm` rebuild (`owayu`)
+  preserves WAL recovery on restart, and `fsqlite 0.4.13` (`iq68j`) syncs the WAL
+  before checkpoint database writes. A revoked token therefore stays revoked across
+  a sudden power cut. If a WAL sync fails at `COMMIT`, `fg` reports an unknown
+  outcome (`outcome_unknown` / HTTP `503`), taints and tears down that connection
+  without checkpointing, and requires retrying with the same idempotency key so
+  reconciliation yields at most one canonical decision. Single-node WAL sync does
+  not claim multi-node replication (`NEG-023`).
 
 ## 3. Threat-model summary
 

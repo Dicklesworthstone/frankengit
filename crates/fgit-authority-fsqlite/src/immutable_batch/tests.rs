@@ -405,7 +405,11 @@ fn cancelled_batch_waiters_cannot_roll_back_the_current_transaction() {
                 .expect("owner writes");
             fixture
                 .store
-                .commit(&fixture.cx, &mut owner)
+                .commit(
+                    &fixture.cx,
+                    &mut owner,
+                    crate::durability::AuthorityTransactionKind::PutImmutableBody,
+                )
                 .await
                 .expect("owner commits");
         });
@@ -443,7 +447,11 @@ fn cancelled_staging_is_never_cached_and_a_live_caller_finishes_rollback() {
         owner.cancel();
         let cause = fixture
             .store
-            .commit(&owner, &mut lease)
+            .commit(
+                &owner,
+                &mut lease,
+                crate::durability::AuthorityTransactionKind::PutImmutableBodyBatch,
+            )
             .await
             .expect_err("cancelled commit");
         assert_eq!(cause, EngineError::Engine(TransientClass::Cancelled));

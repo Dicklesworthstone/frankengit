@@ -345,6 +345,16 @@ Absent -> Staged -> Visible(with DurabilityObligation) -> Durable
 
 A workspace MAY have a local-visible overlay before a root-last durable snapshot. Every acknowledgement names the exact state/profile and outstanding obligation. Upload completion never implies visibility or durability, and visibility never implies a stronger durability class unless the profile proves it.
 
+### 9.1 Single-node embedded durability profile (`FsqliteAuthorityStore`)
+
+Under the ratified single-node release profile (`frankengit-epic-zy8q.2`, `frankengit-push-ack-before-durable-9kt0k`), the embedded `FsqliteAuthorityStore` implements the default ordering `Absent -> Staged -> DurabilitySatisfied -> Visible` for single-node local power-cut durability:
+
+- **Default `PRAGMA synchronous = FULL` from statement 1:** Every writable authority connection executes `PRAGMA synchronous = FULL` (`WalCommitSyncPolicy::PerCommit`) before DDL or any repository write, so every committing write transaction flushes `authority.fsqlite-wal` to local storage before returning.
+- **Explicit pre-head staging opt-out:** Only immutable body staging transactions whose frames are immediately covered by a subsequent `SyncedFull` head-publication commit in the same WAL stream may opt out of intermediate WAL fsyncs, and only when explicitly named at the call site and listed in `fgit_authority_fsqlite::durability::DEFERRED_SYNC_OPT_OUTS`. Every transaction whose reply reports a persisted change — head publication, terminal outcomes, repository/account/token/credential changes, PR approvals, merges, branch deletions, `fg agent settle` acknowledgements, and delivery records — stays `SyncedFull`.
+- **Crash and power-cut recovery closure:** WAL commit sync (`9kt0k`), first-opener stale `-shm` rebuild (`frankengit-stale-wal-index-owayu`), and WAL pre-sync before checkpoint database overwrites (`frankengit-checkpoint-log-sync-iq68j`) compose so an acknowledged push, merge, branch deletion, approval, token/credential revocation, or `fg agent settle` acknowledgement survives a sudden power cut on a local filesystem honoring `fsync`/`fdatasync`.
+- **COMMIT-time sync failure is `Ambiguous`, never `Refused`:** An I/O or sync error observed during `COMMIT` returns `AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse)` (surfaced as `outcome_unknown` / HTTP `503`), permanently taints that connection against reuse (`EngineError::CommitSyncTainted`), and closes without checkpointing so a fresh connection reconciles committed state from disk. Pre-COMMIT I/O failures remain `AuthorityFailure::Refused(AuthorityRefusal::Unavailable)`.
+- **Explicit non-claims:** Local single-node WAL durability proves single-node storage persistence on a filesystem/device that honors `fsync`/`fdatasync`. It does **not** claim whole-log checkpoint backfill into the main `.fsqlite` image (`NEG-023`), nor multi-node / multi-region replication (`frankengit-fg036b-distributed-faults-3ab`).
+
 ## 10. Canonical transaction algorithm
 
 ```text

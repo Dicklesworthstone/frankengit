@@ -1,0 +1,630 @@
+#![forbid(unsafe_code)]
+
+//! Regression and fault-injection tests for `frankengit-push-ack-before-durable-9kt0k`.
+//!
+//! Verifies:
+//! 1. Every writable `FsqliteAuthorityStore` runs with `PRAGMA synchronous = FULL` (2)
+//!    from statement 1 on both fresh creation and reopen.
+//! 2. Every `AuthorityTransactionKind` is either `SyncedFull` or explicitly listed
+//!    in `DEFERRED_SYNC_OPT_OUTS`, and no publication transaction may opt out.
+//! 3. A COMMIT-time I/O or WAL-sync failure maps to `AuthorityFailure::Ambiguous(NoResponse)`
+//!    (never `Refused`, never `Ok`), taints the connection against reuse until reopen,
+//!    closes cleanly without triggering a secondary checkpoint, and allows a fresh
+//!    reopened store to reconcile from disk.
+//! 4. A pre-COMMIT I/O error stays `AuthorityFailure::Refused(Unavailable)` without
+//!    tainting the connection.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fgit_authority::{
+    AmbiguityReason, AsyncAuthorityStore, AuthorityFailure, AuthorityLimits, AuthorityRefusal,
+    CasOutcome, HeadGeneration, HeadInit, HeadKey, HeadRead, ImmutableKey, ImmutableRead,
+    PutOutcome, StoreInstanceId,
+};
+use fgit_authority_fsqlite::{
+    ALL_AUTHORITY_TRANSACTION_KINDS, AuthorityTransactionKind, CommitSyncMode,
+    DEFERRED_SYNC_OPT_OUTS, EngineError, FsqliteAuthorityStore, TransientClass, commit_sync_mode,
+    companions, deferred_sync_opt_out, is_commit_io_error, is_publication_transaction,
+};
+use fgit_runtime::boot::RuntimeProfile;
+use fgit_runtime::meter::BudgetClass;
+use fsqlite::FrankenError;
+use fsqlite_types::cx::Cx;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique = format!(
+            "fgit-9kt0k-{label}-{}-{seq}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&path).expect("create temp scratch dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn writable_authority_store_runs_with_synchronous_full_on_create_and_reopen() {
+    let scratch = ScratchDir::new("sync-full");
+    let db = scratch.path().join(companions::DATABASE);
+    let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+    let cx = Cx::new();
+    cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+
+    runtime.block_on(async {
+        let mut store = FsqliteAuthorityStore::open(
+            &cx,
+            db.to_str().expect("utf8 db path"),
+            StoreInstanceId::from_raw(9001),
+            AuthorityLimits::default(),
+        )
+        .await
+        .expect("open fresh store");
+        assert_eq!(
+            store.synchronous_mode(&cx).await.expect("read synchronous"),
+            2,
+            "fresh authority store must start with PRAGMA synchronous = FULL (2)"
+        );
+        assert!(!store.is_commit_sync_tainted());
+        store.close(&cx).await.expect("close fresh store");
+
+        let mut reopened = FsqliteAuthorityStore::open(
+            &cx,
+            db.to_str().expect("utf8 db path"),
+            StoreInstanceId::from_raw(9001),
+            AuthorityLimits::default(),
+        )
+        .await
+        .expect("reopen existing store");
+        assert_eq!(
+            reopened
+                .synchronous_mode(&cx)
+                .await
+                .expect("read synchronous after reopen"),
+            2,
+            "reopened authority store must retain PRAGMA synchronous = FULL (2)"
+        );
+        reopened.close(&cx).await.expect("close reopened store");
+    });
+}
+
+#[test]
+fn every_authority_transaction_kind_is_synced_or_explicitly_opted_out() {
+    assert!(!ALL_AUTHORITY_TRANSACTION_KINDS.is_empty());
+    for &kind in ALL_AUTHORITY_TRANSACTION_KINDS {
+        match commit_sync_mode(kind) {
+            CommitSyncMode::SyncedFull => {
+                assert!(
+                    deferred_sync_opt_out(kind).is_none(),
+                    "{kind:?} is SyncedFull and cannot also be listed in DEFERRED_SYNC_OPT_OUTS"
+                );
+            }
+            CommitSyncMode::DeferredCoveredByHeadSync { reason } => {
+                assert!(
+                    !is_publication_transaction(kind),
+                    "publication transaction {kind:?} must never opt out of WAL commit sync"
+                );
+                assert!(!reason.trim().is_empty());
+                let entry = deferred_sync_opt_out(kind).expect(
+                    "every DeferredCoveredByHeadSync kind must be listed in DEFERRED_SYNC_OPT_OUTS",
+                );
+                assert_eq!(entry.reason, reason);
+            }
+        }
+    }
+    for entry in DEFERRED_SYNC_OPT_OUTS {
+        assert!(!is_publication_transaction(entry.kind));
+        assert_eq!(
+            commit_sync_mode(entry.kind),
+            CommitSyncMode::DeferredCoveredByHeadSync {
+                reason: entry.reason,
+            }
+        );
+    }
+    // Head publication and standalone writes must always stay SyncedFull.
+    for required_full in [
+        AuthorityTransactionKind::EstablishSchemaAndIdentity,
+        AuthorityTransactionKind::PutImmutableBody,
+        AuthorityTransactionKind::PutImmutableBodyBatch,
+        AuthorityTransactionKind::InitializeHead,
+        AuthorityTransactionKind::CompareExchangeHead,
+        AuthorityTransactionKind::PublishHeadWithOutcomes,
+        AuthorityTransactionKind::PortableImport,
+        AuthorityTransactionKind::MultiHeadImport,
+        AuthorityTransactionKind::MultiHeadResume,
+    ] {
+        assert_eq!(
+            commit_sync_mode(required_full),
+            CommitSyncMode::SyncedFull,
+            "{required_full:?} must remain SyncedFull"
+        );
+    }
+}
+
+#[test]
+fn commit_io_error_classification_and_failure_mapping_are_strictly_ambiguous() {
+    let io_err = FrankenError::Io(io::Error::from_raw_os_error(5));
+    assert!(is_commit_io_error(&io_err));
+    assert!(is_commit_io_error(&FrankenError::IoRead { page: 1 }));
+    assert!(is_commit_io_error(&FrankenError::IoWrite { page: 1 }));
+    assert!(is_commit_io_error(&FrankenError::ShortRead {
+        expected: 4096,
+        actual: 512,
+    }));
+    assert!(is_commit_io_error(&FrankenError::CheckpointFailed {
+        detail: "EIO".to_owned(),
+    }));
+    assert!(!is_commit_io_error(&FrankenError::Busy));
+    assert!(!is_commit_io_error(&FrankenError::Interrupt));
+
+    // Pre-COMMIT I/O stays Permanent -> Refused(Unavailable).
+    assert_eq!(
+        EngineError::from(&io_err).transient_class(),
+        TransientClass::Permanent
+    );
+    assert_eq!(
+        EngineError::from(&io_err).into_failure(),
+        AuthorityFailure::Refused(AuthorityRefusal::Unavailable)
+    );
+
+    // COMMIT-time I/O and subsequent tainted reuse stay OutcomeIndeterminate -> Ambiguous(NoResponse).
+    for err in [
+        EngineError::CommitSyncIndeterminate,
+        EngineError::CommitSyncTainted,
+    ] {
+        assert_eq!(err.transient_class(), TransientClass::OutcomeIndeterminate);
+        assert_eq!(
+            err.into_failure(),
+            AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_commit_sync_faults {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD_MODE_ENV: &str = "FGIT_9KT0K_CHILD_MODE";
+    const CHILD_DIR_ENV: &str = "FGIT_9KT0K_CHILD_DIR";
+
+    fn require_strace() {
+        let out = Command::new("strace")
+            .arg("--version")
+            .output()
+            .expect("strace must be available on Linux to test COMMIT WAL sync faults");
+        assert!(
+            out.status.success(),
+            "strace --version failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn spawn_traced_child(
+        test_name: &str,
+        mode: &str,
+        dir: &Path,
+        trace_path: &Path,
+        extra_strace_args: &[String],
+    ) -> std::process::Output {
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let mut cmd = Command::new("strace");
+        cmd.arg("-f")
+            .arg("-y")
+            .arg("-s")
+            .arg("0")
+            .arg("-o")
+            .arg(trace_path);
+        for arg in extra_strace_args {
+            cmd.arg(arg);
+        }
+        cmd.arg("--")
+            .arg(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env(CHILD_MODE_ENV, mode)
+            .env(CHILD_DIR_ENV, dir);
+        cmd.output().expect("spawn traced child process")
+    }
+
+    fn seed_store_with_head(dir: &Path) -> (HeadKey, fgit_authority::AuthorityVersionToken) {
+        let db = dir.join(companions::DATABASE);
+        let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+        let cx = Cx::new();
+        cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+        let head_key = HeadKey::new(b"repo/head".to_vec()).expect("head key");
+        runtime.block_on(async {
+            let mut store = FsqliteAuthorityStore::open(
+                &cx,
+                db.to_str().expect("utf8 db path"),
+                StoreInstanceId::from_raw(9002),
+                AuthorityLimits::default(),
+            )
+            .await
+            .expect("open seed store");
+            let HeadInit::Created(receipt) = store
+                .initialize_head(&cx, &head_key, HeadGeneration::FIRST, b"head-gen-1")
+                .await
+                .expect("initialize head")
+            else {
+                panic!("expected Created on fresh head");
+            };
+            let body_key = ImmutableKey::new(b"seed/body-1".to_vec()).expect("body key");
+            assert_eq!(
+                store
+                    .put_if_absent(&cx, &body_key, b"seed-payload-1")
+                    .await
+                    .expect("put seed body"),
+                PutOutcome::Created
+            );
+            // Multi-page body so `read_immutable` on a fresh handle must issue
+            // `pread64` against `authority.fsqlite` after `open` completes.
+            let big_key = ImmutableKey::new(b"seed/big-body".to_vec()).expect("big key");
+            let big_payload = vec![0x5Au8; 32 * 1024];
+            assert_eq!(
+                store
+                    .put_if_absent(&cx, &big_key, &big_payload)
+                    .await
+                    .expect("put big seed body"),
+                PutOutcome::Created
+            );
+            store.close(&cx).await.expect("close seed store");
+            (head_key, receipt.token())
+        })
+    }
+
+    #[test]
+    fn commit_sync_eio_returns_ambiguous_taints_connection_and_pre_commit_eio_stays_refused() {
+        let test_fn = "linux_commit_sync_faults::commit_sync_eio_returns_ambiguous_taints_connection_and_pre_commit_eio_stays_refused";
+        match std::env::var(CHILD_MODE_ENV).as_deref() {
+            Ok("commit_sync_eio") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                let head_key = HeadKey::new(b"repo/head".to_vec()).expect("head key");
+                runtime.block_on(async {
+                    let mut store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store before commit fault");
+                    let HeadRead::Present(receipt) =
+                        store.read_head(&cx, &head_key).await.expect("read head")
+                    else {
+                        panic!("expected seeded head");
+                    };
+                    let gen2 = HeadGeneration::try_new(2).expect("gen 2");
+                    // This COMMIT triggers WAL fsync/fdatasync #1 on authority.fsqlite-wal,
+                    // which strace injects with EIO.
+                    let cas_err = AsyncAuthorityStore::compare_exchange_head(
+                        &store,
+                        &cx,
+                        &head_key,
+                        receipt.token(),
+                        gen2,
+                        b"head-gen-2-eio",
+                    )
+                    .await
+                    .expect_err("COMMIT sync EIO must fail with Ambiguous");
+                    assert_eq!(
+                        cas_err,
+                        AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse),
+                        "COMMIT sync EIO must return Ambiguous(NoResponse), never Refused"
+                    );
+                    assert!(
+                        store.is_commit_sync_tainted(),
+                        "connection must be permanently tainted after failed COMMIT sync"
+                    );
+                    // Reusing the same connection for ANY operation must refuse with CommitSyncTainted.
+                    let reuse_err = store
+                        .read_head(&cx, &head_key)
+                        .await
+                        .expect_err("tainted connection must refuse reuse");
+                    assert_eq!(reuse_err, EngineError::CommitSyncTainted);
+                    assert_eq!(
+                        reuse_err.into_failure(),
+                        AuthorityFailure::Ambiguous(AmbiguityReason::NoResponse)
+                    );
+                    // Closing a tainted connection must succeed without checkpointing.
+                    store.close(&cx).await.expect("close tainted connection");
+                });
+                return;
+            }
+            Ok("open_only") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                runtime.block_on(async {
+                    let store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store for read count");
+                    assert!(!store.is_commit_sync_tainted());
+                    std::process::exit(0);
+                });
+                return;
+            }
+            Ok("pre_commit_read_eio") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                let big_key = ImmutableKey::new(b"seed/big-body".to_vec()).expect("big key");
+                runtime.block_on(async {
+                    let mut store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store for pre-commit fault");
+                    // Inject EIO on pread64 of the main DB file before any COMMIT occurs.
+                    let err = AsyncAuthorityStore::read_immutable(&store, &cx, &big_key)
+                        .await
+                        .expect_err("pre-COMMIT read EIO must fail");
+                    assert_eq!(
+                        err,
+                        AuthorityFailure::Refused(AuthorityRefusal::Unavailable),
+                        "pre-COMMIT I/O error must stay Refused(Unavailable), never Ambiguous"
+                    );
+                    assert!(
+                        !store.is_commit_sync_tainted(),
+                        "pre-COMMIT I/O error must not taint the connection"
+                    );
+                    store.close(&cx).await.expect("close untainted connection");
+                });
+                return;
+            }
+            Ok("permitted_commit_sync") => {
+                let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
+                let db = dir.join(companions::DATABASE);
+                let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+                let cx = Cx::new();
+                cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                let head_key = HeadKey::new(b"repo/head".to_vec()).expect("head key");
+                runtime.block_on(async {
+                    let store = FsqliteAuthorityStore::open(
+                        &cx,
+                        db.to_str().expect("utf8 db path"),
+                        StoreInstanceId::from_raw(9002),
+                        AuthorityLimits::default(),
+                    )
+                    .await
+                    .expect("open store for permitted commit");
+                    let HeadRead::Present(receipt) =
+                        store.read_head(&cx, &head_key).await.expect("read head")
+                    else {
+                        panic!("expected seeded head");
+                    };
+                    let gen2 = HeadGeneration::try_new(2).expect("gen 2");
+                    let CasOutcome::Committed(updated) =
+                        AsyncAuthorityStore::compare_exchange_head(
+                            &store,
+                            &cx,
+                            &head_key,
+                            receipt.token(),
+                            gen2,
+                            b"head-gen-2-ok",
+                        )
+                        .await
+                        .expect("permitted CAS succeeds")
+                    else {
+                        panic!("expected Committed");
+                    };
+                    assert_eq!(updated.generation(), gen2);
+                    assert!(!store.is_commit_sync_tainted());
+                    // Exit without close checkpoint so the trace proves COMMIT itself synced WAL.
+                    std::process::exit(0);
+                });
+                return;
+            }
+            _ => {}
+        }
+
+        require_strace();
+
+        // 1. Permitted twin: normal head CAS issues at least one WAL fsync/fdatasync AT COMMIT.
+        let scratch_ok = ScratchDir::new("commit-ok");
+        let (head_key, _) = seed_store_with_head(scratch_ok.path());
+        let wal_ok = scratch_ok.path().join(companions::WAL);
+        let ok_trace = scratch_ok.path().join("ok.strace");
+        let ok_out = spawn_traced_child(
+            test_fn,
+            "permitted_commit_sync",
+            scratch_ok.path(),
+            &ok_trace,
+            &[
+                "-P".to_owned(),
+                wal_ok.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=fsync,fdatasync".to_owned(),
+            ],
+        );
+        assert!(
+            ok_out.status.success(),
+            "permitted child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let ok_raw = fs::read_to_string(&ok_trace).expect("read ok strace");
+        assert!(
+            ok_raw.contains("fsync(") || ok_raw.contains("fdatasync("),
+            "expected at least one WAL fsync/fdatasync during head CAS commit; trace={ok_raw}"
+        );
+
+        // 2. COMMIT sync EIO: maps to Ambiguous(NoResponse), taints connection, and a fresh reopen reconciles cleanly.
+        let scratch_eio = ScratchDir::new("commit-eio");
+        let _ = seed_store_with_head(scratch_eio.path());
+        let wal_eio = scratch_eio.path().join(companions::WAL);
+        let eio_trace = scratch_eio.path().join("eio.strace");
+        let eio_out = spawn_traced_child(
+            test_fn,
+            "commit_sync_eio",
+            scratch_eio.path(),
+            &eio_trace,
+            &[
+                "-P".to_owned(),
+                wal_eio.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=fsync,fdatasync".to_owned(),
+                "-e".to_owned(),
+                "inject=fsync,fdatasync:error=EIO:when=1".to_owned(),
+            ],
+        );
+        assert!(
+            eio_out.status.success(),
+            "commit_sync_eio child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&eio_out.stdout),
+            String::from_utf8_lossy(&eio_out.stderr)
+        );
+        let eio_raw = fs::read_to_string(&eio_trace).expect("read eio strace");
+        assert!(
+            eio_raw.contains("(INJECTED)"),
+            "expected injected EIO on authority.fsqlite-wal sync; trace={eio_raw}"
+        );
+
+        // Fresh reopen reconciles cleanly from disk (either gen 1 or gen 2, never corrupt).
+        let runtime = RuntimeProfile::deterministic().build().expect("runtime");
+        let cx = Cx::new();
+        cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+        let db_eio = scratch_eio.path().join(companions::DATABASE);
+        runtime.block_on(async {
+            let mut reopened = FsqliteAuthorityStore::open(
+                &cx,
+                db_eio.to_str().expect("utf8 db path"),
+                StoreInstanceId::from_raw(9002),
+                AuthorityLimits::default(),
+            )
+            .await
+            .expect("reopen after COMMIT sync EIO must reconcile cleanly");
+            let HeadRead::Present(observed) = reopened
+                .read_head(&cx, &head_key)
+                .await
+                .expect("read head after reconcile")
+            else {
+                panic!("expected reconciled head");
+            };
+            assert!(
+                observed.body() == b"head-gen-1" || observed.body() == b"head-gen-2-eio",
+                "reconciled head must be either predecessor or candidate atomically, got {:?}",
+                observed.body()
+            );
+            reopened.close(&cx).await.expect("close reconciled store");
+        });
+
+        // 3. Pre-COMMIT read I/O EIO: measure exact DB pread64/read count during `open_only`,
+        // then inject EIO on the very next read (`open_reads + 1`) during `read_immutable` of
+        // the uncached 32 KiB body: must return `Refused(Unavailable)` (never `Ambiguous`)
+        // without tainting the connection.
+        let scratch_pre = ScratchDir::new("pre-commit-eio");
+        let _ = seed_store_with_head(scratch_pre.path());
+        let db_pre = scratch_pre.path().join(companions::DATABASE);
+        let open_trace = scratch_pre.path().join("open.strace");
+        let open_out = spawn_traced_child(
+            test_fn,
+            "open_only",
+            scratch_pre.path(),
+            &open_trace,
+            &[
+                "-P".to_owned(),
+                db_pre.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=pread64,read".to_owned(),
+            ],
+        );
+        assert!(
+            open_out.status.success(),
+            "open_only trace failed: {}",
+            String::from_utf8_lossy(&open_out.stderr)
+        );
+        let open_reads = fs::read_to_string(&open_trace)
+            .expect("read open trace")
+            .lines()
+            .filter(|line| line.contains("pread64(") || line.contains("read("))
+            .count();
+        assert!(open_reads > 0, "expected >=1 DB read syscall during open");
+
+        let pre_trace = scratch_pre.path().join("pre.strace");
+        let inject_when = open_reads + 1;
+        let pre_out = spawn_traced_child(
+            test_fn,
+            "pre_commit_read_eio",
+            scratch_pre.path(),
+            &pre_trace,
+            &[
+                "-P".to_owned(),
+                db_pre.to_string_lossy().into_owned(),
+                "-e".to_owned(),
+                "trace=pread64,read".to_owned(),
+                "-e".to_owned(),
+                format!("inject=pread64,read:error=EIO:when={inject_when}"),
+            ],
+        );
+        assert!(
+            pre_out.status.success(),
+            "pre_commit_read_eio child failed (inject_when={inject_when}): stdout={} stderr={}",
+            String::from_utf8_lossy(&pre_out.stdout),
+            String::from_utf8_lossy(&pre_out.stderr)
+        );
+        let pre_raw = fs::read_to_string(&pre_trace).expect("read pre strace");
+        assert!(
+            pre_raw.contains("(INJECTED)"),
+            "expected injected pre-COMMIT EIO on authority.fsqlite read #{inject_when}; trace={pre_raw}"
+        );
+        // Sanity check the seed body is untouched after pre-COMMIT EIO.
+        let body_key = ImmutableKey::new(b"seed/body-1".to_vec()).expect("body key");
+        runtime.block_on(async {
+            let mut check = FsqliteAuthorityStore::open(
+                &cx,
+                db_pre.to_str().expect("utf8 db path"),
+                StoreInstanceId::from_raw(9002),
+                AuthorityLimits::default(),
+            )
+            .await
+            .expect("open pre_commit_eio store cleanly");
+            assert_eq!(
+                check
+                    .read_immutable(&cx, &body_key)
+                    .await
+                    .expect("read seed body"),
+                ImmutableRead::Present(b"seed-payload-1".to_vec())
+            );
+            check.close(&cx).await.expect("close check store");
+        });
+    }
+}

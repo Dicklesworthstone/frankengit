@@ -54,7 +54,14 @@ impl FsqliteAuthorityStore {
             },
             Err(cause) => return Err(self.rollback_after(cx, &mut lease, cause).await),
         };
-        if let Err(cause) = self.commit(cx, &mut lease).await {
+        if let Err(cause) = self
+            .commit(
+                cx,
+                &mut lease,
+                crate::durability::AuthorityTransactionKind::PutImmutableBodyBatch,
+            )
+            .await
+        {
             return Err(self.rollback_after(cx, &mut lease, cause).await);
         }
         // Do not turn a completed COMMIT into cancellation afterwards. These

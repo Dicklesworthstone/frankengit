@@ -340,9 +340,13 @@ impl FsqliteAuthorityStore {
         .await;
         match prepared {
             Ok((receipts, true)) => {
-                self.commit(cx, &mut lease)
-                    .await
-                    .map_err(PortableStoreError::Publication)?;
+                self.commit(
+                    cx,
+                    &mut lease,
+                    crate::durability::AuthorityTransactionKind::MultiHeadImport,
+                )
+                .await
+                .map_err(PortableStoreError::Publication)?;
                 // COMMIT is terminal. A subsequent cancellation cannot erase it.
                 Ok(receipts)
             }

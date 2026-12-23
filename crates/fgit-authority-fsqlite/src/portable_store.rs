@@ -280,6 +280,7 @@ impl FsqliteAuthorityStore {
                 contention_retry: std::sync::Arc::new(
                     crate::adaptive_retry::SharedAdaptiveRetryController::new(),
                 ),
+                commit_sync_tainted: std::sync::atomic::AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
             match candidate.query(cx, "identity.read", &[]).await {
@@ -509,9 +510,13 @@ impl FsqliteAuthorityStore {
             Ok(receipt) => {
                 // Do not poll cancellation after confirmed COMMIT and erase an
                 // already established terminal result. The receipt must survive.
-                self.commit(cx, &mut lease)
-                    .await
-                    .map_err(PortableStoreError::Publication)?;
+                self.commit(
+                    cx,
+                    &mut lease,
+                    crate::durability::AuthorityTransactionKind::PortableImport,
+                )
+                .await
+                .map_err(PortableStoreError::Publication)?;
                 Ok(receipt)
             }
             Err(cause) => Err(self.rollback_portable(cx, &mut lease, cause).await),
