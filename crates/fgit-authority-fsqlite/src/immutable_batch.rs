@@ -46,7 +46,11 @@ impl FsqliteAuthorityStore {
         for (_, body) in entries {
             self.admit_body(body)?;
         }
-        let mut lease = self.operation(cx).await?;
+        let deferred = matches!(
+            crate::durability::commit_sync_mode(kind),
+            crate::durability::CommitSyncMode::DeferredCoveredByHeadSync { .. }
+        );
+        let mut lease = self.operation_with_sync(cx, deferred).await?;
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut all_cached = true;
         for (key, body) in entries {
@@ -65,10 +69,6 @@ impl FsqliteAuthorityStore {
             return settled(outcomes);
         }
 
-        let deferred = matches!(
-            crate::durability::commit_sync_mode(kind),
-            crate::durability::CommitSyncMode::DeferredCoveredByHeadSync { .. }
-        );
         if deferred {
             self.enter_deferred_commit_sync(cx).await?;
         }
@@ -105,9 +105,6 @@ impl FsqliteAuthorityStore {
             }
             return Err(cause);
         }
-        if deferred {
-            self.finalize_deferred_commit_sync_ok(cx).await?;
-        }
         // Do not turn a completed COMMIT into cancellation afterwards. These
         // bounded cache inserts retain already committed bytes only, and the
         // exact terminal answer remains available to the caller.
@@ -140,7 +137,7 @@ impl FsqliteAuthorityStore {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut lease = self.operation(cx).await?;
+        let mut lease = self.operation_with_sync(cx, true).await?;
         let mut results = Vec::with_capacity(keys.len());
         let mut all_cached = true;
         for key in keys {

@@ -678,7 +678,7 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        let _lease = self.operation(cx).await?;
+        let _lease = self.operation_with_sync(cx, true).await?;
         let rows = self.query(cx, "durability.synchronous_read", &[]).await?;
         let row = rows.first().ok_or(EngineError::RowMissing {
             statement: "durability.synchronous_read",
@@ -774,9 +774,28 @@ impl FsqliteAuthorityStore {
     }
 
     /// Recover a previous unfinished operation before serving any new read or
-    /// write. The discarded query is a FIFO worker barrier: a queued BEGIN
-    /// from a dropped future must finish before in_transaction is consulted.
+    /// write, restoring `PRAGMA synchronous = FULL` if an earlier deferred
+    /// pre-head staging batch switched the connection to `NORMAL`.
     async fn operation<Caps>(&self, cx: &Cx<Caps>) -> Result<OperationLease, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        self.operation_with_sync(cx, false).await
+    }
+
+    /// Acquire the exclusive operation lease, optionally preserving an already
+    /// active deferred-sync state across consecutive read-only or pre-head
+    /// staging calls so one push performs at most two `PRAGMA synchronous`
+    /// transitions (`NORMAL` once on the first staged write, `FULL` once before
+    /// the covering `SyncedFull` commit) instead of toggling per write.
+    ///
+    /// Recovery of a dropped predecessor transaction always restores `FULL`.
+    pub(super) async fn operation_with_sync<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        keep_deferred_sync: bool,
+    ) -> Result<OperationLease, EngineError>
     where
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
@@ -788,7 +807,8 @@ impl FsqliteAuthorityStore {
         if self.commit_sync_tainted.load(Ordering::Acquire) {
             return Err(EngineError::CommitSyncTainted);
         }
-        if lease.needs_recovery() {
+        let recovered = lease.needs_recovery();
+        if recovered {
             // The barrier drains whatever a dropped caller left queued on the
             // worker, and any engine answer proves that drain; only a
             // cancelled barrier may never have reached the worker. A
@@ -813,17 +833,29 @@ impl FsqliteAuthorityStore {
             }
             lease.finalized();
         }
-        if self.synchronous_restore_pending.load(Ordering::Acquire) {
-            self.restore_synchronous_full(cx).await?;
+        if (!keep_deferred_sync || recovered)
+            && self.synchronous_restore_pending.load(Ordering::Acquire)
+        {
+            match self.restore_synchronous_full(cx).await {
+                Ok(()) => {}
+                Err(cancelled @ EngineError::Engine(TransientClass::Cancelled)) => {
+                    return Err(cancelled);
+                }
+                Err(_) => {
+                    self.commit_sync_tainted.store(true, Ordering::Release);
+                    return Err(EngineError::CommitSyncIndeterminate);
+                }
+            }
         }
         Ok(lease)
     }
 
     /// Transiently switch the connection to `PRAGMA synchronous = NORMAL` for
     /// an explicitly opted-out pre-head staging transaction while holding the
-    /// exclusive [`OperationLease`]. Marks `synchronous_restore_pending` first
-    /// so even a dropped future forces restoration to `FULL` before any later
-    /// operation begins.
+    /// exclusive [`OperationLease`]. No-op if already in deferred-sync mode from
+    /// an immediately preceding pre-head staging call. Marks
+    /// `synchronous_restore_pending` first so any later `SyncedFull` write or
+    /// recovery unconditionally restores `FULL` before committing.
     pub(super) async fn enter_deferred_commit_sync<Caps>(
         &self,
         cx: &Cx<Caps>,
@@ -832,6 +864,9 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        if self.synchronous_restore_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.synchronous_restore_pending
             .store(true, Ordering::Release);
         self.execute(cx, "durability.synchronous_normal", &[])
@@ -855,31 +890,10 @@ impl FsqliteAuthorityStore {
         Ok(())
     }
 
-    /// Finalize `PRAGMA synchronous = FULL` restoration after a deferred
-    /// staging commit succeeded, tainting the connection if non-cancellation
-    /// restoration fails so no later transaction can ever run under `NORMAL`.
-    pub(super) async fn finalize_deferred_commit_sync_ok<Caps>(
-        &self,
-        cx: &Cx<Caps>,
-    ) -> Result<(), EngineError>
-    where
-        Caps: cap::SubsetOf<cap::All>,
-        cap::None: cap::SubsetOf<Caps>,
-    {
-        match self.restore_synchronous_full(cx).await {
-            Ok(()) => Ok(()),
-            Err(cancelled @ EngineError::Engine(TransientClass::Cancelled)) => Err(cancelled),
-            Err(_) => {
-                self.commit_sync_tainted.store(true, Ordering::Release);
-                Err(EngineError::CommitSyncIndeterminate)
-            }
-        }
-    }
-
     /// Best-effort restoration of `PRAGMA synchronous = FULL` when a deferred
     /// staging transaction failed; if restoration fails, `synchronous_restore_pending`
-    /// remains set so the next `operation(cx)` call restores `FULL` before
-    /// issuing any SQL.
+    /// remains set so the next `SyncedFull` `operation(cx)` call restores `FULL`
+    /// before issuing any SQL (or taints on restore error).
     pub(super) async fn finalize_deferred_commit_sync_err<Caps>(&self, cx: &Cx<Caps>)
     where
         Caps: cap::SubsetOf<cap::All>,
@@ -916,7 +930,14 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        let _sync_mode: CommitSyncMode = commit_sync_mode(kind);
+        if matches!(commit_sync_mode(kind), CommitSyncMode::SyncedFull)
+            && self.synchronous_restore_pending.load(Ordering::Acquire)
+        {
+            // Structural fail-closed guard: no SyncedFull commit may ever
+            // execute while the connection is still in deferred-sync mode.
+            self.commit_sync_tainted.store(true, Ordering::Release);
+            return Err(EngineError::CommitSyncTainted);
+        }
         if let Err(error) = self.connection.commit_transaction(cx).await {
             if is_commit_io_error(&error) {
                 self.commit_sync_tainted.store(true, Ordering::Release);
@@ -1166,7 +1187,11 @@ impl FsqliteAuthorityStore {
         cap::None: cap::SubsetOf<Caps>,
     {
         self.admit_body(body)?;
-        let mut lease = self.operation(cx).await?;
+        let deferred = matches!(
+            commit_sync_mode(kind),
+            CommitSyncMode::DeferredCoveredByHeadSync { .. }
+        );
+        let mut lease = self.operation_with_sync(cx, deferred).await?;
         // Only committed, write-once bytes enter this cache. Comparing them
         // settles both retry and conflict without another BEGIN/count/INSERT/
         // read/COMMIT cycle. The operation lease above still checks caller
@@ -1178,10 +1203,6 @@ impl FsqliteAuthorityStore {
                 PutOutcome::Conflict
             });
         }
-        let deferred = matches!(
-            commit_sync_mode(kind),
-            CommitSyncMode::DeferredCoveredByHeadSync { .. }
-        );
         if deferred {
             self.enter_deferred_commit_sync(cx).await?;
         }
@@ -1204,9 +1225,6 @@ impl FsqliteAuthorityStore {
                         self.finalize_deferred_commit_sync_err(cx).await;
                     }
                     return Err(cause);
-                }
-                if deferred {
-                    self.finalize_deferred_commit_sync_ok(cx).await?;
                 }
                 // Committed as these exact bytes, or already present as these
                 // exact bytes: either way they are the key's bytes for good.
@@ -1301,7 +1319,7 @@ impl FsqliteAuthorityStore {
     {
         // The lease is still taken on a hit: it serializes the worker and
         // carries cancellation and recovery, which a hit must not skip.
-        let _lease = self.operation(cx).await?;
+        let _lease = self.operation_with_sync(cx, true).await?;
         if let Some(body) = self.bodies.get(key.as_bytes()) {
             return Ok(ImmutableRead::Present(body));
         }
@@ -1330,7 +1348,7 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        let _lease = self.operation(cx).await?;
+        let _lease = self.operation_with_sync(cx, true).await?;
         match self.head_row(cx, key).await? {
             None => Ok(HeadRead::Absent),
             Some((token, generation, body)) => Ok(HeadRead::Present(HeadReadReceipt::new(
@@ -1814,7 +1832,7 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        let _lease = self.operation(cx).await?;
+        let _lease = self.operation_with_sync(cx, true).await?;
         let rows = self
             .query(
                 cx,

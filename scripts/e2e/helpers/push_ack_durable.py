@@ -240,6 +240,24 @@ class StepLogger:
 
 _FD_PATH_RE = re.compile(r"^\w+\(\d+<([^>]+)>")
 _RET_RE = re.compile(r"\)\s*=\s*(-?\d+)")
+_LINK_TWO_RE = re.compile(r'^(?:link|rename)\("([^"]+)",\s*"([^"]+)"\)')
+_LINKAT_RE = re.compile(
+    r'^(?:linkat|renameat|renameat2)\(([^,]+),\s*"([^"]+)",\s*([^,]+),\s*"([^"]+)"'
+)
+_DIRFD_PATH_RE = re.compile(r"^\s*\d+<([^>]+)>\s*$")
+_SYNC_TRACE_SPEC = (
+    "trace=write,pwrite64,writev,pwritev,pwritev2,ftruncate,"
+    "fsync,fdatasync,link,linkat,rename,renameat,renameat2,io_uring_enter"
+)
+
+
+def _resolve_at_path(dirfd_token: str, raw_path: str) -> str:
+    if raw_path.startswith("/"):
+        return os.path.normpath(raw_path)
+    m = _DIRFD_PATH_RE.match(dirfd_token)
+    if m:
+        return os.path.normpath(os.path.join(m.group(1), raw_path))
+    return os.path.normpath(raw_path)
 
 
 def reassemble_strace(raw: str) -> list[str]:
@@ -272,11 +290,19 @@ def reassemble_strace(raw: str) -> list[str]:
 
 
 def parse_synced_files(trace_path: Path, watch_roots: list[Path]) -> dict[str, Any]:
-    """Parse real strace write/sync syscalls under `watch_roots`.
+    """Parse real strace write/sync/link/rename syscalls under `watch_roots`.
+
+    Models real POSIX crash-durability semantics:
+      - A file written directly is durable iff its final write/truncate was
+        followed by a successful `fsync`/`fdatasync` (ret == 0).
+      - A file published via `link`/`linkat`/`rename`/`renameat`/`renameat2`
+        from a previously `fsync`-clean staged file is durable iff its parent
+        directory (or the destination itself) received a successful
+        `fsync`/`fdatasync` AFTER the link/rename, with no unsynced write to
+        the destination afterward.
 
     Returns:
-      - `synced_clean`: set of resolved file paths whose final write/truncate
-        was followed by a successful `fsync`/`fdatasync` (ret == 0).
+      - `synced_clean`: set of resolved file paths durable across power cut.
       - `unsynced_written`: set of resolved file paths that were written or
         truncated and NOT synced afterward.
       - `wal_sync_count`: total successful `fsync`/`fdatasync` calls on
@@ -284,17 +310,54 @@ def parse_synced_files(trace_path: Path, watch_roots: list[Path]) -> dict[str, A
       - `io_uring_enter_count`: count of `io_uring_enter` calls (sanity check).
     """
     roots = [str(r.resolve()) for r in watch_roots]
+
+    def in_roots(p: str) -> bool:
+        return any(p == r or p.startswith(r + "/") for r in roots)
+
     raw = trace_path.read_text(encoding="utf-8", errors="replace")
     lines = reassemble_strace(raw)
     last_op: dict[str, str] = {}  # path -> "write" | "sync"
+    last_write_seq: dict[str, int] = {}
+    last_sync_seq: dict[str, int] = {}
+    promoted_links: dict[str, tuple[int, str]] = {}  # dst -> (link_seq, parent_dir)
     wal_sync_count = 0
     io_uring_count = 0
 
-    for line in lines:
+    for seq, line in enumerate(lines):
         if line.startswith("io_uring_enter("):
             io_uring_count += 1
             continue
         syscall = line.split("(", 1)[0]
+        if syscall in ("link", "rename", "linkat", "renameat", "renameat2"):
+            m_ret = _RET_RE.search(line)
+            if not m_ret or int(m_ret.group(1)) != 0:
+                continue
+            if syscall in ("link", "rename"):
+                m_lr = _LINK_TWO_RE.match(line)
+                if not m_lr:
+                    continue
+                src_path = os.path.normpath(m_lr.group(1))
+                dst_path = os.path.normpath(m_lr.group(2))
+            else:
+                m_la = _LINKAT_RE.match(line)
+                if not m_la:
+                    continue
+                src_path = _resolve_at_path(m_la.group(1), m_la.group(2))
+                dst_path = _resolve_at_path(m_la.group(3), m_la.group(4))
+            if not in_roots(dst_path):
+                continue
+            src_durable = last_op.get(src_path) == "sync"
+            if not src_durable and src_path in promoted_links:
+                p_seq, p_parent = promoted_links[src_path]
+                if last_write_seq.get(src_path, -1) <= p_seq and (
+                    last_sync_seq.get(p_parent, -1) > p_seq
+                    or last_sync_seq.get(src_path, -1) > p_seq
+                ):
+                    src_durable = True
+            if src_durable:
+                promoted_links[dst_path] = (seq, str(Path(dst_path).parent))
+            continue
+
         if syscall not in (
             "write",
             "pwrite64",
@@ -310,21 +373,33 @@ def parse_synced_files(trace_path: Path, watch_roots: list[Path]) -> dict[str, A
         m_ret = _RET_RE.search(line)
         if not m_path or not m_ret:
             continue
-        path_str = m_path.group(1)
+        path_str = os.path.normpath(m_path.group(1))
         ret = int(m_ret.group(1))
-        if not any(path_str == r or path_str.startswith(r + "/") for r in roots):
+        if not in_roots(path_str):
             continue
         if syscall in ("fsync", "fdatasync"):
             if ret == 0:
                 last_op[path_str] = "sync"
+                last_sync_seq[path_str] = seq
                 if path_str.endswith("/authority.fsqlite-wal") or path_str.endswith("authority.fsqlite-wal"):
                     wal_sync_count += 1
         else:
             if ret >= 0:
                 last_op[path_str] = "write"
+                last_write_seq[path_str] = seq
+                promoted_links.pop(path_str, None)
 
     synced_clean = {p for p, op in last_op.items() if op == "sync"}
-    unsynced_written = {p for p, op in last_op.items() if op == "write"}
+    for dst_path, (link_seq, parent_dir) in promoted_links.items():
+        if last_write_seq.get(dst_path, -1) > link_seq:
+            continue
+        if (
+            last_sync_seq.get(parent_dir, -1) > link_seq
+            or last_sync_seq.get(dst_path, -1) > link_seq
+        ):
+            synced_clean.add(dst_path)
+
+    unsynced_written = {p for p, op in last_op.items() if op == "write"} - synced_clean
     return {
         "synced_clean": synced_clean,
         "unsynced_written": unsynced_written,
@@ -442,6 +517,7 @@ def start_server(
     *,
     strace_log: Path | None = None,
     extra_strace: list[str] | None = None,
+    extra_fg: list[str] | None = None,
     allow_pulls: bool = True,
 ) -> tuple[subprocess.Popen[str], Any, str]:
     fg_argv = [
@@ -464,6 +540,10 @@ def start_server(
     ]
     if allow_pulls:
         fg_argv.extend(["--allow-pulls", "--allow-issues"])
+    else:
+        fg_argv.append("--allow-issues")
+    if extra_fg:
+        fg_argv.extend(extra_fg)
 
     if strace_log is not None:
         argv = [
@@ -471,12 +551,12 @@ def start_server(
             "-f",
             "-y",
             "-s",
-            "0",
+            "512",
             "-o",
             str(strace_log),
             *(extra_strace or [
                 "-e",
-                "trace=write,pwrite64,writev,pwritev,pwritev2,ftruncate,fsync,fdatasync,io_uring_enter",
+                _SYNC_TRACE_SPEC,
             ]),
             "--",
             *fg_argv,
@@ -848,8 +928,7 @@ def run_ac2_other_writes(
                 "committer": "Durability <dur@example.invalid>",
                 "timestamp": "10",
                 "message": "merge durability pr\n",
-                "method": "merge",
-                "profile": "path-merge/v1",
+                "method": "merge-commit",
             }
         ).encode("utf-8")
         st_p, raw_p, hdr_p = http_req(
@@ -864,6 +943,9 @@ def run_ac2_other_writes(
         if st_p != 200:
             raise RuntimeError(f"prepare PR 1 failed ({st_p}): {raw_p!r}")
         meta, bundle = parse_multipart_bundle(hdr_p["content-type"], raw_p)
+        cand = meta.get("candidate") or meta
+        merge_base = cand["merge_base"]
+        candidate_commit = cand.get("commit") or cand["candidate_commit"]
     finally:
         stop_server(p, fh, stop_pr)
 
@@ -887,8 +969,8 @@ def run_ac2_other_writes(
                 "target_ref": "refs/heads/main",
                 "source_tip": ctx["pr_oid"],
                 "target_tip": ctx["main_oid"],
-                "merge_base": meta["merge_base"],
-                "candidate_commit": meta["candidate_commit"],
+                "merge_base": merge_base,
+                "candidate_commit": candidate_commit,
                 "expected_version": "0",
                 "reason": "durable approval",
             }
@@ -965,9 +1047,9 @@ def run_ac2_other_writes(
                 "target_ref": "refs/heads/main",
                 "source_tip": ctx["pr_oid"],
                 "target_tip": ctx["main_oid"],
-                "merge_base": meta["merge_base"],
-                "candidate_commit": meta["candidate_commit"],
-                "method": "merge",
+                "merge_base": merge_base,
+                "candidate_commit": candidate_commit,
+                "method": "merge-commit",
             }
         )
         ct_m, mb_m = encode_multipart(merge_form, bundle)
@@ -993,12 +1075,12 @@ def run_ac2_other_writes(
         before_root=before_m, after_root=after_m, dest_root=pc_m, trace_info=ti_m, traced_root=storage
     )
     refs_m = read_refs_map(fg_bin, pc_m, fmt)
-    ok_m = refs_m.get("refs/heads/main") == meta["candidate_commit"] and ti_m["wal_sync_count"] >= 1
+    ok_m = refs_m.get("refs/heads/main") == candidate_commit and ti_m["wal_sync_count"] >= 1
     logger.log(
         step="ac2_merge_powercut",
         fmt=fmt,
         inp="POST /api/v1/pulls/1/merge + synced-only power-cut copy",
-        expected=f"main={meta['candidate_commit'][:12]} wal_syncs>=1",
+        expected=f"main={candidate_commit[:12]} wal_syncs>=1",
         actual=f"main={refs_m.get('refs/heads/main', '')[:12]} wal_syncs={ti_m['wal_sync_count']}",
         exit_code=0 if ok_m else 1,
         elapsed_ms=int((time.monotonic() - t0) * 1000),
@@ -1077,11 +1159,11 @@ def run_ac2_other_writes(
             "-f",
             "-y",
             "-s",
-            "0",
+            "512",
             "-o",
             str(tr_rev),
             "-e",
-            "trace=write,pwrite64,writev,pwritev,pwritev2,ftruncate,fsync,fdatasync,io_uring_enter",
+            _SYNC_TRACE_SPEC,
             "--",
             str(fg_bin),
             "agent-credential",
@@ -1143,7 +1225,7 @@ def run_ac2_other_writes(
         area,
         fmt,
         pc_rev,
-        meta["candidate_commit"],
+        candidate_commit,
         incarnation,
         ["README.md", "main_diverge.txt", "pr.txt", "src", "workflow.yml"],
         logger,
@@ -1350,13 +1432,15 @@ def run_ac2_agent_settle(
     manifest_path = settle_area / "manifest.json"
     att_path = settle_area / "att.json"
     j_ok = settle_area / "j_ok"
+    # Warm the fg binary in OS page cache so stage + verify + publish fit comfortably inside 1s.
+    run_cmd([str(fg_bin), "--version"])
     r_exec: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(3):
+    for attempt in range(10):
         # `execute-ecc` derives `ecc_id` using whole-second wall-clock `logical_now`,
-        # so align `--stage-candidate-only` and publish inside the same Unix second.
+        # so align `--stage-candidate-only` and publish right at the start of a fresh Unix second.
         frac = time.time() % 1.0
-        if frac > 0.35:
-            time.sleep(1.02 - frac)
+        if frac > 0.05:
+            time.sleep(1.005 - frac)
         stage_dir = settle_area / f"j_stage_{attempt}"
         j_ok = settle_area / f"j_ok_{attempt}"
         r_stage = run_cmd(
@@ -1426,11 +1510,11 @@ def run_ac2_agent_settle(
             "-f",
             "-y",
             "-s",
-            "0",
+            "512",
             "-o",
             str(tr_settle),
             "-e",
-            "trace=write,pwrite64,writev,pwritev,pwritev2,ftruncate,fsync,fdatasync,io_uring_enter",
+            _SYNC_TRACE_SPEC,
             "--",
             str(fg_bin),
             "agent",
@@ -1546,107 +1630,166 @@ def run_ac2_agent_settle(
 def run_ac4_commit_sync_eio(
     fg_bin: Path, git_bin: Path, area: Path, fmt: str, logger: StepLogger
 ) -> None:
-    t0 = time.monotonic()
     ctx = init_seed_repo(fg_bin, git_bin, area, fmt, "ac4")
     storage: Path = ctx["storage"]
     creds: Path = ctx["creds"]
     wal_path = storage / "authority.fsqlite-wal"
 
-    stop_file = area / "ac4_stop"
-    stderr_log = area / "ac4.err"
-    trace_log = area / "ac4.strace"
-    # Inject EIO on the 1st fsync/fdatasync of authority.fsqlite-wal (which happens at COMMIT of the first mutation!).
-    p, fh, url = start_server(
-        fg_bin,
-        storage,
-        creds,
-        stop_file,
-        stderr_log,
-        fmt,
-        strace_log=trace_log,
-        extra_strace=[
-            "-P",
-            str(wal_path),
-            "-e",
-            "trace=fsync,fdatasync",
-            "-e",
-            "inject=fsync,fdatasync:error=EIO:when=1",
-        ],
-    )
-    parsed = urllib.parse.urlparse(url)
-    host, port, base_route = parsed.hostname or "127.0.0.1", parsed.port or 80, parsed.path.rstrip("/")
-    idem_key = f"ac4-commit-eio-{fmt}"
-    issue_form = urllib.parse.urlencode(
-        {
-            "object_format": fmt,
-            "expected_version": "0",
-            "title": "AC4 COMMIT sync fault",
-            "body": "Must return unknown on EIO and settle to one decision on retry",
-        }
-    ).encode("utf-8")
-    try:
-        # First call hits COMMIT WAL sync EIO: MUST return 503 + outcome_unknown=true (never 200, never 4xx refusal!).
-        st1, body1, _ = http_req(
-            host,
-            port,
-            "POST",
-            f"{base_route}/api/v1/issues/1/open",
-            TOKEN_OWNER,
-            body=issue_form,
-            content_type="application/x-www-form-urlencoded",
-            key=idem_key,
+    for case_name, issue_num, extra_strace, extra_fg, kill_fault_srv in [
+        (
+            "ac4_commit_wal_fsync_eio_and_idempotent_retry",
+            1,
+            [
+                "-P",
+                str(wal_path),
+                "-e",
+                "trace=fsync,fdatasync",
+                "-e",
+                "inject=fsync,fdatasync:error=EIO:when=1..50",
+            ],
+            ["--session-timeout-secs", "2"],
+            True,
+        ),
+        (
+            "ac4_commit_wal_pwrite_eio_taint_and_idempotent_retry",
+            2,
+            [
+                "-P",
+                str(wal_path),
+                "-e",
+                "trace=pwrite64,write",
+                "-e",
+                "inject=pwrite64:error=EIO:when=1",
+            ],
+            [],
+            False,
+        ),
+    ]:
+        t0 = time.monotonic()
+        stop_fault = area / f"{case_name}_fault_stop"
+        stderr_fault = area / f"{case_name}_fault.err"
+        trace_log = area / f"{case_name}.strace"
+        p_fault, fh_fault, url_fault = start_server(
+            fg_bin,
+            storage,
+            creds,
+            stop_fault,
+            stderr_fault,
+            fmt,
+            strace_log=trace_log,
+            extra_strace=extra_strace,
+            extra_fg=extra_fg,
+            allow_pulls=False,
         )
-        doc1 = json.loads(body1.decode("utf-8"))
-        # Second call with SAME idempotency key on the SAME running server: server opens fresh untainted connection
-        # and reconciles to ONE canonical decision (200 committed).
-        st2, body2, _ = http_req(
-            host,
-            port,
-            "POST",
-            f"{base_route}/api/v1/issues/1/open",
-            TOKEN_OWNER,
-            body=issue_form,
-            content_type="application/x-www-form-urlencoded",
-            key=idem_key,
+        parsed = urllib.parse.urlparse(url_fault)
+        host, port, base_route = (
+            parsed.hostname or "127.0.0.1",
+            parsed.port or 80,
+            parsed.path.rstrip("/"),
         )
-        doc2 = json.loads(body2.decode("utf-8"))
-        # Third call with SAME idempotency key: proves exactly ONE decision (same tx_id!).
-        st3, body3, _ = http_req(
-            host,
-            port,
-            "POST",
-            f"{base_route}/api/v1/issues/1/open",
-            TOKEN_OWNER,
-            body=issue_form,
-            content_type="application/x-www-form-urlencoded",
-            key=idem_key,
-        )
-        doc3 = json.loads(body3.decode("utf-8"))
-    finally:
-        stop_server(p, fh, stop_file)
+        idem_key = f"{case_name}-{fmt}"
+        issue_form = urllib.parse.urlencode(
+            {
+                "expected_version": "0",
+                "title": f"AC4 COMMIT fault {issue_num}",
+                "body": "Must return unknown on EIO, refuse tainted reuse, and settle to one decision on retry",
+            }
+        ).encode("utf-8")
+        try:
+            # First call hits COMMIT WAL I/O/sync EIO: MUST return 503 + outcome_unknown=true
+            # (never 200 OK, never 4xx refusal!).
+            st1, body1, _ = http_req(
+                host,
+                port,
+                "POST",
+                f"{base_route}/api/v1/issues/{issue_num}/open",
+                TOKEN_OWNER,
+                body=issue_form,
+                content_type="application/x-www-form-urlencoded",
+                key=idem_key,
+            )
+            doc1 = json.loads(body1.decode("utf-8"))
+            # Second call on the SAME tainted server must refuse reuse with outcome_unknown=true
+            # (never silently reuse a connection whose COMMIT sync failed!).
+            st_tainted, body_tainted, _ = http_req(
+                host,
+                port,
+                "POST",
+                f"{base_route}/api/v1/issues/{issue_num}/open",
+                TOKEN_OWNER,
+                body=issue_form,
+                content_type="application/x-www-form-urlencoded",
+                key=idem_key,
+            )
+            doc_tainted = json.loads(body_tainted.decode("utf-8"))
+        finally:
+            stop_server(p_fault, fh_fault, stop_fault, kill=kill_fault_srv)
 
-    trace_raw = trace_log.read_text(encoding="utf-8", errors="replace")
-    injected = "(INJECTED)" in trace_raw
-    ok = (
-        injected
-        and st1 == 503
-        and doc1.get("outcome_unknown") is True
-        and st2 == 200
-        and doc2.get("outcome") == "committed"
-        and st3 == 200
-        and doc3.get("tx_id") == doc2.get("tx_id")
-    )
-    logger.log(
-        step="ac4_commit_sync_eio_and_idempotent_retry",
-        fmt=fmt,
-        inp="strace EIO on WAL sync at COMMIT -> retry same Idempotency-Key -> replay check",
-        expected="injected=True st1=503 outcome_unknown=True st2=200 st3=200 single_tx=True",
-        actual=f"injected={injected} st1={st1} unknown={doc1.get('outcome_unknown')} st2={st2} st3={st3} same_tx={doc3.get('tx_id') == doc2.get('tx_id')}",
-        exit_code=0 if ok else 1,
-        elapsed_ms=int((time.monotonic() - t0) * 1000),
-    )
-    if not ok:
-        raise AssertionError(f"AC4 failed ({fmt}): st1={st1} {doc1} st2={st2} {doc2} st3={st3} {doc3}")
+        # Restart a fresh untainted server from disk and retry with the IDENTICAL Idempotency-Key:
+        # reconciles cleanly to ONE canonical decision!
+        stop_ok = area / f"{case_name}_ok_stop"
+        stderr_ok = area / f"{case_name}_ok.err"
+        p_ok, fh_ok, url_ok = start_server(
+            fg_bin, storage, creds, stop_ok, stderr_ok, fmt, allow_pulls=False
+        )
+        parsed_ok = urllib.parse.urlparse(url_ok)
+        host_ok, port_ok, route_ok = (
+            parsed_ok.hostname or "127.0.0.1",
+            parsed_ok.port or 80,
+            parsed_ok.path.rstrip("/"),
+        )
+        try:
+            st2, body2, _ = http_req(
+                host_ok,
+                port_ok,
+                "POST",
+                f"{route_ok}/api/v1/issues/{issue_num}/open",
+                TOKEN_OWNER,
+                body=issue_form,
+                content_type="application/x-www-form-urlencoded",
+                key=idem_key,
+            )
+            doc2 = json.loads(body2.decode("utf-8"))
+            st3, body3, _ = http_req(
+                host_ok,
+                port_ok,
+                "POST",
+                f"{route_ok}/api/v1/issues/{issue_num}/open",
+                TOKEN_OWNER,
+                body=issue_form,
+                content_type="application/x-www-form-urlencoded",
+                key=idem_key,
+            )
+            doc3 = json.loads(body3.decode("utf-8"))
+        finally:
+            stop_server(p_ok, fh_ok, stop_ok)
+
+        trace_raw = trace_log.read_text(encoding="utf-8", errors="replace")
+        injected = trace_raw.count("(INJECTED)")
+        ok = (
+            injected >= 1
+            and st1 == 503
+            and doc1.get("outcome_unknown") is True
+            and st_tainted == 503
+            and doc_tainted.get("outcome_unknown") is True
+            and st2 == 200
+            and doc2.get("outcome") == "committed"
+            and st3 == 200
+            and doc3.get("tx_id") == doc2.get("tx_id")
+        )
+        logger.log(
+            step=case_name,
+            fmt=fmt,
+            inp=f"strace EIO ({extra_strace[-1]}) at COMMIT -> tainted reuse refusal -> clean reopen retry same key",
+            expected="injected>=1 st1=503 unknown=True tainted=503 unknown=True st2=200 st3=200 single_tx=True",
+            actual=f"injected={injected} st1={st1} unknown={doc1.get('outcome_unknown')} tainted={st_tainted}/{doc_tainted.get('outcome_unknown')} st2={st2} st3={st3} same_tx={doc3.get('tx_id') == doc2.get('tx_id')}",
+            exit_code=0 if ok else 1,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+        if not ok:
+            raise AssertionError(
+                f"AC4 ({case_name}) failed ({fmt}): injected={injected} st1={st1} {doc1} tainted={st_tainted} {doc_tainted} st2={st2} {doc2} st3={st3} {doc3}"
+            )
 
 
 # ---------------------------------------------------------------------------

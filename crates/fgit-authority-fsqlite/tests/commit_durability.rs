@@ -220,9 +220,9 @@ fn deferred_pre_head_staging_unconditionally_restores_synchronous_full() {
             store
                 .synchronous_mode(&cx)
                 .await
-                .expect("sync after single"),
-            2,
-            "PRAGMA synchronous must return to FULL immediately after staged single put"
+                .expect("sync during staging"),
+            1,
+            "consecutive pre-head staged puts amortize PRAGMA synchronous=NORMAL until the covering SyncedFull commit"
         );
 
         let k2 = ImmutableKey::new(b"stage/two".to_vec()).expect("k2");
@@ -243,8 +243,25 @@ fn deferred_pre_head_staging_unconditionally_restores_synchronous_full() {
         );
         assert_eq!(
             store.synchronous_mode(&cx).await.expect("sync after batch"),
+            1,
+            "deferred staging remains active until a covering SyncedFull write runs"
+        );
+
+        // Any SyncedFull write (durable put or covering head publication) MUST restore FULL before committing!
+        let k_durable = ImmutableKey::new(b"durable/cover".to_vec()).expect("k_durable");
+        assert_eq!(
+            AsyncAuthorityStore::put_if_absent(&store, &cx, &k_durable, b"durable-body")
+                .await
+                .expect("durable covering put"),
+            PutOutcome::Created
+        );
+        assert_eq!(
+            store
+                .synchronous_mode(&cx)
+                .await
+                .expect("sync after covering durable write"),
             2,
-            "PRAGMA synchronous must return to FULL immediately after staged batch put"
+            "PRAGMA synchronous must be restored to FULL before any SyncedFull commit"
         );
 
         // Oversized staged write fails cleanly without leaving NORMAL active.
@@ -266,7 +283,7 @@ fn deferred_pre_head_staging_unconditionally_restores_synchronous_full() {
         assert_eq!(
             store.synchronous_mode(&cx).await.expect("sync after error"),
             2,
-            "PRAGMA synchronous must remain FULL after a failed staged write"
+            "PRAGMA synchronous must remain FULL after a rejected staged write"
         );
 
         store.close(&cx).await.expect("close store");
@@ -432,8 +449,10 @@ mod linux_commit_sync_faults {
                         panic!("expected seeded head");
                     };
                     let gen2 = HeadGeneration::try_new(2).expect("gen 2");
-                    // This COMMIT triggers WAL fsync/fdatasync #1 on authority.fsqlite-wal,
-                    // which strace injects with EIO.
+                    // This COMMIT triggers WAL pwrite64 #1 on authority.fsqlite-wal,
+                    // which strace injects with EIO to force an immediate COMMIT I/O error
+                    // (`EngineError::CommitSyncIndeterminate`) without entering fsqlite's
+                    // transient fsyncgate retry loop.
                     let cas_err = AsyncAuthorityStore::compare_exchange_head(
                         &store,
                         &cx,
@@ -598,7 +617,8 @@ mod linux_commit_sync_faults {
             "expected at least one WAL fsync/fdatasync during head CAS commit; trace={ok_raw}"
         );
 
-        // 2. COMMIT sync EIO: maps to Ambiguous(NoResponse), taints connection, and a fresh reopen reconciles cleanly.
+        // 2. COMMIT WAL I/O EIO: maps to Ambiguous(NoResponse), taints connection,
+        // refuses reuse with CommitSyncTainted, and a fresh reopen reconciles cleanly.
         let scratch_eio = ScratchDir::new("commit-eio");
         let _ = seed_store_with_head(scratch_eio.path());
         let wal_eio = scratch_eio.path().join(companions::WAL);
@@ -612,9 +632,9 @@ mod linux_commit_sync_faults {
                 "-P".to_owned(),
                 wal_eio.to_string_lossy().into_owned(),
                 "-e".to_owned(),
-                "trace=fsync,fdatasync".to_owned(),
+                "trace=pwrite64,write".to_owned(),
                 "-e".to_owned(),
-                "inject=fsync,fdatasync:error=EIO:when=1".to_owned(),
+                "inject=pwrite64:error=EIO:when=1".to_owned(),
             ],
         );
         assert!(
@@ -626,7 +646,7 @@ mod linux_commit_sync_faults {
         let eio_raw = fs::read_to_string(&eio_trace).expect("read eio strace");
         assert!(
             eio_raw.contains("(INJECTED)"),
-            "expected injected EIO on authority.fsqlite-wal sync; trace={eio_raw}"
+            "expected injected EIO on authority.fsqlite-wal COMMIT write; trace={eio_raw}"
         );
 
         // Fresh reopen reconciles cleanly from disk (either gen 1 or gen 2, never corrupt).
@@ -784,7 +804,7 @@ mod linux_commit_sync_faults {
                         .expect("staged batch"),
                         vec![PutOutcome::Created]
                     );
-                    assert_eq!(store.synchronous_mode(&cx).await.expect("sync mode"), 2);
+                    assert_eq!(store.synchronous_mode(&cx).await.expect("sync mode"), 1);
                     // Exit without close/head publication so WAL is unsynced.
                     std::process::exit(0);
                 });
@@ -849,6 +869,14 @@ mod linux_commit_sync_faults {
                     .expect("covering SyncedFull head publish") else {
                         panic!("expected Committed");
                     };
+                    assert_eq!(
+                        store
+                            .synchronous_mode(&cx)
+                            .await
+                            .expect("sync mode after covering head publish"),
+                        2,
+                        "covering SyncedFull head publication must restore PRAGMA synchronous=FULL"
+                    );
                     // Exit immediately without orderly close checkpoint.
                     std::process::exit(0);
                 });
