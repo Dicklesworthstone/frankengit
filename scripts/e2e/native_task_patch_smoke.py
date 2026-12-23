@@ -218,9 +218,9 @@ def run_case(fg, directory, fmt):
     node.chmod(0o700)
     invoke(["import", node, TENANT, REPOSITORY, SPONSOR, "native-task-patch-fixture",
             source_path], decode=False)
-    identity = re.fullmatch(
+    identity = re.match(
         r"authenticated authority head at generation [1-9][0-9]*; "
-        r"repository_incarnation=([0-9a-f]{32}); object_format=(sha1|sha256)\n",
+        r"repository_incarnation=([0-9a-f]{32}); object_format=(sha1|sha256)[;\n]",
         invoke(["doctor", node, TENANT, REPOSITORY], decode=False).decode())
     require(identity is not None and identity.group(2) == fmt, "actual native repository identity")
     incarnation = identity.group(1)

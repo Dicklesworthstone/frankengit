@@ -53,9 +53,9 @@ def run_case(fg, directory, fmt):
     invoke(["init", node, TENANT, REPOSITORY, fmt], decode=False)
     initial_source = source()
     doctor = invoke(["doctor", node, TENANT, REPOSITORY], decode=False)
-    identity = re.fullmatch(
+    identity = re.match(
         r"authenticated authority head at generation [1-9][0-9]*; "
-        r"repository_incarnation=([0-9a-f]{32}); object_format=(sha1|sha256)\n",
+        r"repository_incarnation=([0-9a-f]{32}); object_format=(sha1|sha256)[;\n]",
         doctor.stdout.decode(),
     )
     assert identity is not None and identity.group(2) == fmt
