@@ -230,24 +230,22 @@ fn artifact_cli_output_failure_does_not_undo_persisted_payload() {
 #[cfg(target_os = "linux")]
 #[test]
 fn artifact_cli_inspect_prints_check_receipt_fields_and_fails_closed_on_tamper() {
-    use fgit_resource::kinds::ContainmentClass;
+    use fgit_resource::kinds::{ContainmentClass, ExitClass, RunnerReaped};
+    use fgit_runner::output_store::{FileOutputStore, OutputStoreLimits};
     use fgit_runner::{
-        BuildCommand, BuildInputCapsule, Commitment, DeterminismDeclaration, EnvironmentBinding,
-        ExecutionRunId, ExitClass, FileOutputStore, JobRequest, LogRedactionReceipt,
-        LoweredWorkflowStep, OutputStoreLimits, ResourceCeilings, ResourceMeasurement,
-        ResourceUsage, ReuseClass, ReusePolicy, RunnerControlPlane, RunnerPolicy, RunnerReaped,
-        RunnerText, SecretBroker, SourceObject, SpotCheckSchedule, SubstrateObservation,
-        TrustDomain, WorkflowStepDeclaration,
+        BuildCommand, BuildInputCapsule, Commitment, ContainmentSubstrate, DeterminismDeclaration,
+        EnvironmentBinding, ExecutionRunId, JobRequest, LogRedactionReceipt, ResourceCeilings,
+        ResourceMeasurement, ResourceUsage, ReusePolicy, RunnerControlPlane, RunnerPolicy,
+        RunnerText, SandboxPlan, SecretBroker, SourceObject, SpotCheckSchedule,
+        SubstrateObservation, SubstrateRefusal, TrustDomain, WorkflowStepDeclaration,
     };
 
     struct StaticSubstrate(SubstrateObservation);
-    impl fgit_runner::RunnerSubstrate for StaticSubstrate {
+    impl ContainmentSubstrate for StaticSubstrate {
         fn launch(
             &mut self,
-            _request: &fgit_runner::RunnerRequest,
-            _secrets: &[fgit_runner::ScopedSecretLease],
-            _observer: &mut dyn fgit_runner::ExecutionObserver,
-        ) -> Result<SubstrateObservation, fgit_runner::SubstrateRefusal> {
+            _plan: &SandboxPlan,
+        ) -> Result<SubstrateObservation, SubstrateRefusal> {
             Ok(self.0.clone())
         }
     }
@@ -256,7 +254,8 @@ fn artifact_cli_inspect_prints_check_receipt_fields_and_fails_closed_on_tamper()
     let payload = b"honest-trusted-host-artifact";
     let base_opts = temp.options(payload);
     let trust = TrustDomain::new(RunnerText::parse("trust_domain", &base_opts.trust).unwrap());
-    let ceilings = ResourceCeilings::new(100_000, 100_000, 100_000, 100_000, 8, 10_000).unwrap();
+    // Above every measurement below: only a successful execution is retained.
+    let ceilings = ResourceCeilings::new(100_000, 2_097_152, 100_000, 100_000, 8, 10_000).unwrap();
     let capsule = BuildInputCapsule::new(
         Commitment::of_bytes(b"head-inspect-test"),
         vec![SourceObject::new(Commitment::of_bytes(b"src"), 8)],
@@ -321,40 +320,34 @@ fn artifact_cli_inspect_prints_check_receipt_fields_and_fails_closed_on_tamper()
         .create(&store_dir)
         .unwrap();
     let journal_path = store_dir.join("custody.fgos");
-    let mut output_store = FileOutputStore::open(
-        &journal_path,
-        scope,
-        OutputStoreLimits::default(),
-        None,
-        &|| true,
-    )
-    .unwrap();
-    let step = LoweredWorkflowStep::new(
+    let mut output_store =
+        FileOutputStore::create(&journal_path, scope, OutputStoreLimits::default()).unwrap();
+    let step = WorkflowStepDeclaration::new(
         RunnerText::parse("step_id", "job-build").unwrap(),
-        WorkflowStepDeclaration::new(
-            DeterminismDeclaration::ImpureExternal,
-            ReuseClass::NonReusable,
-            None,
-        )
-        .unwrap(),
-    );
+        DeterminismDeclaration::DeclaredDeterministic,
+    )
+    .lower();
     let schedule = SpotCheckSchedule::new(0, 1, Commitment::of_bytes(b"spot-seed")).unwrap();
-    let reuse_policy = ReusePolicy::release_verification(schedule);
-    let run_id = ExecutionRunId::new(RunnerText::parse("run_id", "run-1").unwrap());
+    // The policy must permit the step, or nothing is retained.
+    let reuse_policy = ReusePolicy::new(vec![step.step_id().clone()], schedule).unwrap();
+    let run_id = ExecutionRunId::parse("run-1").unwrap();
     output_store
         .record_execution(
-            &trust,
-            step,
-            reuse_policy,
-            capsule.clone(),
+            trust,
+            &capsule,
+            &step,
+            &reuse_policy,
             run_id,
-            check_receipt.clone(),
+            &check_receipt,
             &|| true,
         )
         .unwrap();
+    // `inspect` takes the journal's lock itself.
+    drop(output_store);
 
     // Store an artifact bound to this capsule + check receipt digest.
-    let receipt_id = check_receipt.evidence().id().as_internal_object_id();
+    let evidence_id = check_receipt.evidence().id();
+    let receipt_id = evidence_id.as_internal_object_id();
     let receipt_hex = output::hex(receipt_id.digest().as_bytes());
     let capsule_hex = output::hex(capsule.id().commitment().digest().bytes().as_bytes());
     let mut put_vals = put();

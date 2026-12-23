@@ -2391,40 +2391,44 @@ mod tests {
             lanes.restore(recovered).unwrap();
             lanes.close().unwrap();
         }
+    }
 
-        #[test]
-        fn watermark_persist_refuses_dir_sync_failure_and_succeeds_on_retry() {
-            let (scratch, config) = repository();
-            let path = scratch.0.join("maintenance").join(WATERMARK_FILE_NAME);
-            let incarnation = RepositoryIncarnationId::from_bytes([0x44; 16]);
-            let head_id = RepositoryAuthorityHeadId::from_digest(
-                DigestAlgorithmId::try_new(2).unwrap(),
-                CodecVersion::new(1, 0),
-                DigestBytes::try_new(&[0x55; 32]).unwrap(),
+    #[test]
+    fn watermark_persist_refuses_dir_sync_failure_and_succeeds_on_retry() {
+        let (scratch, config) = repository();
+        let path = scratch.0.join("maintenance").join(WATERMARK_FILE_NAME);
+        // Reading the watermark back checks it against the configured incarnation.
+        let incarnation = config
+            .resolution_input
+            .map(crate::RepositoryResolutionInput::repository_incarnation_id)
+            .unwrap();
+        let head_id = RepositoryAuthorityHeadId::from_digest(
+            DigestAlgorithmId::try_new(2).unwrap(),
+            CodecVersion::new(1, 0),
+            DigestBytes::try_new(&[0x55; 32]).unwrap(),
+        );
+        let watermark = HeadWatermark {
+            generation: HeadGeneration::try_new(3).unwrap(),
+            head_id,
+        };
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            assert!(
+                persist_watermark_atomic(&path, &config, incarnation, watermark).is_err(),
+                "injected folder sync failure must refuse watermark persist"
             );
-            let watermark = HeadWatermark {
-                generation: HeadGeneration::try_new(3).unwrap(),
-                head_id,
-            };
-            {
-                let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
-                assert!(
-                    persist_watermark_atomic(&path, &config, incarnation, watermark).is_err(),
-                    "injected folder sync failure must refuse watermark persist"
-                );
-            }
-            // Bump generation to 4 so the retry actually rewrites (generation 3 became visible
-            // before dir sync failed, and monotonic check skips <= existing generation).
-            let retry_watermark = HeadWatermark {
-                generation: HeadGeneration::try_new(4).unwrap(),
-                head_id,
-            };
-            persist_watermark_atomic(&path, &config, incarnation, retry_watermark)
-                .expect("permitted twin must succeed");
-            let loaded = read_persisted_watermark(&path, &config)
-                .unwrap()
-                .expect("persisted watermark must load");
-            assert_eq!(loaded, retry_watermark);
         }
+        // Bump generation to 4 so the retry actually rewrites (generation 3 became visible
+        // before dir sync failed, and monotonic check skips <= existing generation).
+        let retry_watermark = HeadWatermark {
+            generation: HeadGeneration::try_new(4).unwrap(),
+            head_id,
+        };
+        persist_watermark_atomic(&path, &config, incarnation, retry_watermark)
+            .expect("permitted twin must succeed");
+        let loaded = read_persisted_watermark(&path, &config)
+            .unwrap()
+            .expect("persisted watermark must load");
+        assert_eq!(loaded, retry_watermark);
     }
 }

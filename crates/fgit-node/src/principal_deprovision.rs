@@ -2261,6 +2261,8 @@ mod durability_tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let dest = root.join("credentials.txt");
+        // Deprovisioning rewrites a file that exists; a missing one is refused.
+        fs::write(&dest, "with the departed principal\n").unwrap();
 
         {
             let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);

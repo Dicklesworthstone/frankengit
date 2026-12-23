@@ -1053,7 +1053,7 @@ mod durability_tests {
         ));
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
-        let node = crate::OneNode::init(crate::NodeConfig::new(
+        let (node, _) = crate::OneNode::init(crate::NodeConfig::new(
             root.join("repo"),
             fgit_types::TenantId::from_bytes([0x11; 16]),
             fgit_types::RepositoryId::from_bytes([0x22; 16]),

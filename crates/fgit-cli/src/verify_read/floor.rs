@@ -683,14 +683,15 @@ mod tests {
             head.configuration_root.algorithm(),
             DigestBytes::try_new(&[cfg_byte; 32]).unwrap(),
         );
-        head.latest_repository_sequence = Some(fgit_types::RepositorySequence::new(salt));
+        head.latest_repository_sequence =
+            Some(fgit_types::RepositorySequence::try_new(salt).unwrap());
         chain.push(head.clone());
         for step in 1..len {
             let prev_id = authority_head_identity(&head).unwrap();
-            head.generation = HeadGeneration::new(head.generation.get() + 1);
+            head.generation = head.generation.next().unwrap();
             head.predecessor_head_id = Some(prev_id);
             head.latest_repository_sequence =
-                Some(fgit_types::RepositorySequence::new(salt + step as u64));
+                Some(fgit_types::RepositorySequence::try_new(salt + step as u64).unwrap());
             chain.push(head.clone());
         }
         chain
@@ -770,7 +771,8 @@ mod tests {
 
         // 4a. Fork at same generation is refused with BOTH ids.
         let mut fork_same_gen = chain[1].clone();
-        fork_same_gen.latest_repository_sequence = Some(fgit_types::RepositorySequence::new(999));
+        fork_same_gen.latest_repository_sequence =
+            Some(fgit_types::RepositorySequence::try_new(999).unwrap());
         let fork_same_id = authority_head_identity(&fork_same_gen).unwrap();
         let fork_err =
             check_and_update_floor(&floor_path, &fork_same_gen, false, deadline(), |_, _| {
@@ -882,7 +884,7 @@ mod tests {
         // 5c. Explicit consent (`accept_unproven_ancestry = true`) across a gap succeeds & records!
         let mut g6 = chain[4].clone();
         let g5_id = authority_head_identity(&g6).unwrap();
-        g6.generation = HeadGeneration::new(6);
+        g6.generation = HeadGeneration::try_new(6).unwrap();
         g6.predecessor_head_id = Some(g5_id);
         let g6_id = authority_head_identity(&g6).unwrap();
         let consented = check_and_update_floor(&floor_path, &g6, true, deadline(), |_, _| {

@@ -3337,7 +3337,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let lock = SharedLedgerLock::acquire(&dir, true).unwrap().unwrap();
-        let state = SharedLedgerState::new(&JointBudgetProfile::default(), false, 1_000);
+        let state =
+            SharedLedgerState::new(&JointBudgetProfile::default_node_profile(), false, 1_000);
         {
             let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
             assert!(lock.write_state(&state).is_err());

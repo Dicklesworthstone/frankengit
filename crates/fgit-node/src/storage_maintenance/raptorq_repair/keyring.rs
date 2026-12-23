@@ -1202,7 +1202,7 @@ mod tests {
         let Some(root_os) = std::env::var_os("FGIT_TEST_KEYRING_CRASH_ROOT") else {
             return;
         };
-        let root = PathBuf::from(root_os);
+        let root = std::path::PathBuf::from(root_os);
         let mode = std::env::var("FGIT_TEST_KEYRING_CRASH_MODE").unwrap_or_default();
         if mode == "rotate" {
             let key_path = root.join("raptorq.key");

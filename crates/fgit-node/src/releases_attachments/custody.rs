@@ -819,135 +819,108 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<File, ReleaseAttachment
 #[cfg(all(test, unix))]
 mod durability_tests {
     use super::*;
-    use std::io::Cursor;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn release_attachment_dir_sync_failure_refuses_and_retry_completes_with_single_copy() {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn scratch(name: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "fg-release-custody-sync-{}-{}",
+            "fg-release-{name}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&root).unwrap();
-        let tenant = TenantId::from_bytes([0x11; 16]);
-        let repo = RepositoryId::from_bytes([0x22; 16]);
-        let inc = RepositoryIncarnationId::from_bytes([0x33; 16]);
+        fs::create_dir_all(root.join("exports")).unwrap();
+        root
+    }
 
-        // AC 1: Injected folder sync failure during custody root creation refuses cleanly.
-        {
-            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
-            let err = ReleaseAttachmentCustody::open(&root, tenant, repo, inc)
-                .expect_err("injected folder sync failure must refuse custody root creation");
-            assert!(matches!(err, ReleaseAttachmentRefusal::CustodyIo { .. }));
-        }
+    fn open(root: &Path) -> Result<ForgeCustodyStore, ReleaseAttachmentRefusal> {
+        ForgeCustodyStore::open_or_create(
+            root,
+            TenantId::from_bytes([0x11; 16]),
+            RepositoryId::from_bytes([0x22; 16]),
+            RepositoryIncarnationId::from_bytes([0x33; 16]),
+            CustodyDomain::ReleaseAsset,
+            DEFAULT_MAX_CUSTODY_BYTES,
+        )
+    }
 
-        // Permitted twin: custody opens cleanly once folder sync works.
-        let custody = ReleaseAttachmentCustody::open(&root, tenant, repo, inc).unwrap();
-        let payload = b"release-binary-bytes-v1";
-        let stored = custody
-            .ingest_reader(
-                &mut Cursor::new(payload),
-                1024,
-                Duration::from_secs(5),
-                &|| true,
-            )
+    fn put(custody: &ForgeCustodyStore, payload: &[u8]) {
+        let sha256 = fgit_crypto::sha256_digest(payload);
+        custody
+            .put_verified_bytes(sha256, payload.len() as u64, payload, TIMEOUT, &|| true)
             .unwrap();
+    }
 
-        // AC 1 + AC 2 + AC 4: Export with injected folder sync failure refuses; retry with
-        // allow_identical_existing completes cleanly leaving complete verified bytes and 1 file.
-        let export_dir = root.join("exports");
-        fs::create_dir_all(&export_dir).unwrap();
-        let export_path = export_dir.join("artifact.bin");
-        {
-            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
-            let err = custody
-                .export_to_new_file(
-                    &stored.artifact_id,
-                    stored.sha256,
-                    stored.byte_length,
-                    &export_path,
-                    true,
-                    Duration::from_secs(5),
-                    &|| true,
-                )
-                .expect_err("injected folder sync failure must refuse release export");
-            assert!(matches!(err, ReleaseAttachmentRefusal::CustodyIo { .. }));
-        }
-        // Crash/reopen check (AC 4): reopen custody and verify export retry completes with exact bytes.
-        let reopened = ReleaseAttachmentCustody::open(&root, tenant, repo, inc).unwrap();
-        reopened
-            .export_to_new_file(
-                &stored.artifact_id,
-                stored.sha256,
-                stored.byte_length,
-                &export_path,
-                true,
-                Duration::from_secs(5),
-                &|| true,
-            )
-            .expect("retry after dir-sync failure must succeed");
-        assert_eq!(fs::read(&export_path).unwrap(), payload);
-        assert_eq!(
-            fs::read_dir(&export_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .count(),
-            1
-        );
-        let _ = fs::remove_dir_all(&root);
+    fn export(
+        custody: &ForgeCustodyStore,
+        payload: &[u8],
+        destination: &Path,
+    ) -> Result<(), ReleaseAttachmentRefusal> {
+        custody.export_verified_to_file(
+            fgit_crypto::sha256_digest(payload),
+            payload.len() as u64,
+            destination,
+            true,
+            TIMEOUT,
+            &|| true,
+        )
+    }
+
+    fn assert_only_file(destination: &Path, expected: &[u8]) {
+        assert_eq!(fs::read(destination).unwrap(), expected);
+        let names = fs::read_dir(destination.parent().unwrap()).unwrap();
+        assert_eq!(names.map(Result::unwrap).count(), 1, "no other file");
     }
 
     #[test]
+    fn release_attachment_dir_sync_failure_refuses_and_retry_completes_with_single_copy() {
+        let root = scratch("custody-sync");
+        // AC 1: a failed folder sync refuses the creation of the custody root.
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = open(&root).expect_err("the custody root is not durable");
+            assert!(matches!(err, ReleaseAttachmentRefusal::CustodyIo { .. }));
+        }
+        // Permitted twin: the same call works once the folder can be synced.
+        let custody = open(&root).unwrap();
+        let payload = b"release-binary-bytes-v1";
+        put(&custody, payload);
+
+        // AC 1 and 2: the export refuses as well, and its retry leaves one complete file.
+        let destination = root.join("exports").join("artifact.bin");
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let err = export(&custody, payload, &destination)
+                .expect_err("the name of the exported file is not durable");
+            assert!(matches!(err, ReleaseAttachmentRefusal::CustodyIo { .. }));
+        }
+        let reopened = open(&root).unwrap();
+        export(&reopened, payload, &destination).expect("the retry succeeds");
+        assert_only_file(&destination, payload);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    const CRASH_PAYLOAD: &[u8] = b"release-binary-new-v2";
+
+    #[test]
     fn release_attachment_crash_between_rename_and_dir_sync_child_helper() {
-        let Some(root_os) = std::env::var_os("FGIT_TEST_RELEASE_CRASH_ROOT") else {
+        let Some(root) = std::env::var_os("FGIT_TEST_RELEASE_CRASH_ROOT") else {
             return;
         };
-        let root = PathBuf::from(root_os);
-        let tenant = TenantId::from_bytes([0x11; 16]);
-        let repo = RepositoryId::from_bytes([0x22; 16]);
-        let inc = RepositoryIncarnationId::from_bytes([0x33; 16]);
-        let custody = ReleaseAttachmentCustody::open(&root, tenant, repo, inc).unwrap();
-        let payload = b"release-binary-new-v2";
-        let stored = custody
-            .ingest_reader(
-                &mut Cursor::new(payload),
-                1024,
-                Duration::from_secs(5),
-                &|| true,
-            )
-            .unwrap();
-        let export_path = root.join("exports").join("artifact.bin");
-        let _ = custody.export_to_new_file(
-            &stored.artifact_id,
-            stored.sha256,
-            stored.byte_length,
-            &export_path,
-            true,
-            Duration::from_secs(5),
-            &|| true,
-        );
+        let root = PathBuf::from(root);
+        let custody = open(&root).unwrap();
+        put(&custody, CRASH_PAYLOAD);
+        let destination = root.join("exports").join("artifact.bin");
+        let _ = export(&custody, CRASH_PAYLOAD, &destination);
     }
 
     #[test]
     fn release_attachment_process_kill_between_rename_and_dir_sync_reopens_complete_state() {
-        use std::process::Command;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "fg-release-crash-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let export_dir = root.join("exports");
-        fs::create_dir_all(&export_dir).unwrap();
-        let tenant = TenantId::from_bytes([0x11; 16]);
-        let repo = RepositoryId::from_bytes([0x22; 16]);
-        let inc = RepositoryIncarnationId::from_bytes([0x33; 16]);
-        let _custody = ReleaseAttachmentCustody::open(&root, tenant, repo, inc).unwrap();
-        let export_path = export_dir.join("artifact.bin");
+        use std::os::unix::process::ExitStatusExt;
 
-        let status = Command::new(std::env::current_exe().unwrap())
+        let root = scratch("crash");
+        let destination = root.join("exports").join("artifact.bin");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("release_attachment_crash_between_rename_and_dir_sync_child_helper")
             .arg("--nocapture")
             .env("FGIT_TEST_RELEASE_CRASH_ROOT", &root)
@@ -958,47 +931,16 @@ mod durability_tests {
             .status()
             .unwrap();
         assert!(
-            !status.success(),
-            "child process must terminate abruptly between release export rename and folder sync"
+            status.signal().is_some(),
+            "the child must die between the link and the folder sync, not fail before: {status}"
         );
+        // AC 4: the name was already visible, so all of its bytes must be there.
+        assert_only_file(&destination, CRASH_PAYLOAD);
 
-        let expected = b"release-binary-new-v2";
-        let reopened = ReleaseAttachmentCustody::open(&root, tenant, repo, inc).unwrap();
-        if export_path.exists() {
-            assert_eq!(
-                fs::read(&export_path).unwrap(),
-                expected,
-                "if visible after crash, release attachment must have complete new bytes"
-            );
-        }
-        // Retry completes cleanly and leaves exact bytes and a single file.
-        let stored = reopened
-            .ingest_reader(
-                &mut Cursor::new(expected),
-                1024,
-                Duration::from_secs(5),
-                &|| true,
-            )
-            .unwrap();
-        reopened
-            .export_to_new_file(
-                &stored.artifact_id,
-                stored.sha256,
-                stored.byte_length,
-                &export_path,
-                true,
-                Duration::from_secs(5),
-                &|| true,
-            )
-            .expect("retry after process crash must complete cleanly");
-        assert_eq!(fs::read(&export_path).unwrap(), expected);
-        assert_eq!(
-            fs::read_dir(&export_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .count(),
-            1
-        );
+        let reopened = open(&root).unwrap();
+        put(&reopened, CRASH_PAYLOAD);
+        export(&reopened, CRASH_PAYLOAD, &destination).expect("the retry succeeds");
+        assert_only_file(&destination, CRASH_PAYLOAD);
         let _ = fs::remove_dir_all(&root);
     }
 }

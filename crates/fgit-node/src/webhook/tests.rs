@@ -7,7 +7,8 @@ use fgit_forge::webhook::{
     WebhookEventFilter, WebhookId, WebhookRetrySchedule, WebhookSecret, WebhookSecretRotation,
 };
 use fgit_forge::{
-    AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload, IssueNumber,
+    AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
+    PullRequestNumber,
 };
 use fgit_types::{Digest, DigestAlgorithmId, DigestBytes};
 
@@ -883,9 +884,9 @@ fn dual_secret_rotation_window_emits_previous_signature_only_inside_window() {
     let new_secret = WebhookSecret::new(vec![0xCD; 32]).unwrap();
     let events = ForgeEventBatch {
         events: vec![ForgeEvent {
-            aggregate: AggregateId::Issue(IssueNumber::try_new(7).unwrap()),
+            aggregate: AggregateId::PullRequest(PullRequestNumber::try_new(7).unwrap()),
             version: AggregateVersion::FIRST,
-            payload: ForgeEventPayload::IssueClosed,
+            payload: ForgeEventPayload::PullRequestClosed { withdrawn: true },
         }],
     };
     let payload_root = fgit_admission::evidence::evidence_root(&events).unwrap();
