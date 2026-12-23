@@ -19,10 +19,6 @@ use std::path::{Path, PathBuf};
 /// source, each paired with its durability reason.
 const ALLOWED_IGNORED_OR_REBUILDABLE: &[(&str, &str)] = &[
     (
-        "crates/fgit-node/src/storage_maintenance/derived_index_store.rs",
-        "Rebuildable sharded derived search/symbol index cache; counted and logged once via sync_dir_rebuildable.",
-    ),
-    (
         "crates/fgit-node/src/ancestry_metadata/persistent.rs",
         "Rebuildable derived ancestry graph metadata cache; counted and logged once via sync_dir_rebuildable.",
     ),

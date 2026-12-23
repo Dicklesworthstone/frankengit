@@ -10,7 +10,17 @@
 //! descriptors stay in `authority.sqlite`.
 //!
 //! Reads fall back to `authority.sqlite` only when a payload file is absent on
-//! disk, preserving seamless compatibility with pre-existing nodes. GC derives
+//! disk, preserving seamless compatibility with pre-existing nodes.
+//!
+//! A build writes thousands of small payloads, and nobody can see any of them
+//! before the generation that names them is activated. They are therefore made
+//! durable together: each one keeps a temporary name until its bytes are on
+//! disk, gets its final name afterwards, and every touched folder is synced
+//! once. All of that ends before the store passes on any authority write, so
+//! an active generation never names a payload that a power cut can take away,
+//! and a torn payload never has a final name.
+//!
+//! GC derives
 //! retention roots exclusively from fresh authenticated reads of live index
 //! head slots plus active in-process and cross-process (`flock`) generation
 //! pins, revalidates immediately before unlinking any superseded payload
@@ -20,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fgit_authority::{
@@ -47,6 +57,13 @@ const BUILD_LOCK_FILE: &str = ".build.lock";
 const FRAME_MAGIC: &[u8; 8] = b"FGIDX01\0";
 const MAX_DERIVED_BODY_SCAN: usize = 131_072;
 const MAX_KEY_BYTES: usize = 4096;
+/// Written payload files that stay open until they are synced together. It
+/// bounds the descriptors and the unsynced bytes of one build. The files stay
+/// open because a failed write-back is reported reliably only to a descriptor
+/// that was open when it happened.
+const SYNC_GROUP: usize = 64;
+/// Syncs that run at the same time. The file system can then combine them.
+const PARALLEL_SYNCS: usize = 16;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -522,11 +539,138 @@ impl IndexBuildFence {
 /// automatically pins the exact returned generation (with head-recheck retry)
 /// for the lifetime of this store handle so concurrent GC cannot delete a
 /// generation that moved immediately after head selection.
+///
+/// Payloads written through this handle become visible to others, and durable,
+/// with the next authority write through the same handle. A handle that is
+/// dropped before that takes its unpublished files with it.
 pub struct DerivedIndexStore<'a> {
     authority: &'a FsqliteAuthorityStore,
     store_root: PathBuf,
     active_pins: Option<&'a Arc<ActiveIndexPins>>,
     held_pins: Mutex<Vec<IndexGenerationPin>>,
+    staging: Mutex<Staging>,
+}
+
+/// Payloads of one build that no authority write depends on yet.
+#[derive(Default)]
+struct Staging {
+    /// Written files whose bytes may not be on disk yet.
+    unsynced: Vec<File>,
+    /// Payload key to its temporary and its final path.
+    payloads: BTreeMap<Vec<u8>, (PathBuf, PathBuf)>,
+    /// Folders whose entries the next authority write depends on.
+    folders: BTreeSet<PathBuf>,
+    /// A sync failed. The operating system may report the next one as
+    /// successful although the bytes are lost, so this handle stays unusable.
+    failed: bool,
+}
+
+const UNAVAILABLE: AuthorityFailure = AuthorityFailure::Refused(AuthorityRefusal::Unavailable);
+
+/// Sync every file or folder, several at a time. True only if all succeeded.
+fn sync_together(files: &[File]) -> bool {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        while !failed.load(Ordering::Relaxed)
+            && let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if file.sync_all().is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..PARALLEL_SYNCS.min(files.len()) {
+            let helper = std::thread::Builder::new()
+                .name("fg-index-sync".into())
+                .spawn_scoped(scope, work);
+            if helper.is_err() {
+                break; // Fewer threads only make it slower.
+            }
+        }
+        work();
+    });
+    !failed.load(Ordering::Relaxed)
+}
+
+impl Staging {
+    fn sync_files(&mut self) -> Result<(), AuthorityFailure> {
+        if !sync_together(&self.unsynced) {
+            self.failed = true;
+            return Err(UNAVAILABLE);
+        }
+        self.unsynced.clear();
+        Ok(())
+    }
+
+    /// Give every staged payload its final name and make all of it durable.
+    fn publish(
+        &mut self,
+        max_body: usize,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<(), AuthorityFailure> {
+        let mut check = || {
+            if live() {
+                Ok(())
+            } else {
+                Err(AuthorityFailure::Ambiguous(
+                    fgit_authority::AmbiguityReason::Cancelled,
+                ))
+            }
+        };
+        if self.failed {
+            return Err(UNAVAILABLE);
+        }
+        if self.payloads.is_empty() && self.folders.is_empty() {
+            return Ok(());
+        }
+        check()?;
+        self.sync_files()?;
+        while let Some(entry) = self.payloads.first_entry() {
+            check()?;
+            let (staged, final_path) = entry.get();
+            match fs::hard_link(staged, final_path) {
+                Ok(()) => {}
+                // Another build published the same payload in the meantime.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let ours = DerivedIndexStore::read_framed_body(staged, entry.key(), max_body)?;
+                    let theirs =
+                        DerivedIndexStore::read_framed_body(final_path, entry.key(), max_body)?;
+                    if ours.is_none() || ours != theirs {
+                        return Err(UNAVAILABLE);
+                    }
+                }
+                Err(_) => return Err(UNAVAILABLE),
+            }
+            let _ = fs::remove_file(staged);
+            entry.remove();
+        }
+        let folders: Vec<_> = self.folders.iter().collect();
+        for group in folders.chunks(SYNC_GROUP) {
+            check()?;
+            let opened: std::io::Result<Vec<_>> = group.iter().map(File::open).collect();
+            if !opened.is_ok_and(|folders| sync_together(&folders)) {
+                self.failed = true;
+                return Err(UNAVAILABLE);
+            }
+        }
+        self.folders.clear();
+        Ok(())
+    }
+}
+
+impl Drop for DerivedIndexStore<'_> {
+    fn drop(&mut self) {
+        // Only this handle's own temporary files. Nothing refers to them.
+        let staging = self
+            .staging
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (staged, _) in staging.payloads.values() {
+            let _ = fs::remove_file(staged);
+        }
+    }
 }
 
 impl<'a> DerivedIndexStore<'a> {
@@ -537,6 +681,7 @@ impl<'a> DerivedIndexStore<'a> {
             store_root: derived_index_store_root(storage_root),
             active_pins: None,
             held_pins: Mutex::new(Vec::new()),
+            staging: Mutex::default(),
         }
     }
 
@@ -551,6 +696,7 @@ impl<'a> DerivedIndexStore<'a> {
             store_root: derived_index_store_root(storage_root),
             active_pins: Some(active_pins),
             held_pins: Mutex::new(Vec::new()),
+            staging: Mutex::default(),
         }
     }
 
@@ -603,6 +749,8 @@ impl<'a> DerivedIndexStore<'a> {
         Ok(Some(body_bytes.to_vec()))
     }
 
+    /// Write one payload under a temporary name. `Created` means that the
+    /// next authority write through this handle publishes it durably or fails.
     fn write_framed_if_absent(
         &self,
         key: &ImmutableKey,
@@ -616,20 +764,37 @@ impl<'a> DerivedIndexStore<'a> {
             }));
         }
         let key_bytes = key.as_bytes();
-        let key_len = u32::try_from(key_bytes.len())
-            .map_err(|_| AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
-        let body_len = u32::try_from(body.len())
-            .map_err(|_| AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
+        let key_len = u32::try_from(key_bytes.len()).map_err(|_| UNAVAILABLE)?;
+        let body_len = u32::try_from(body.len()).map_err(|_| UNAVAILABLE)?;
         let (shard, final_path, hex) = self.payload_path(key);
-        if let Some(existing) = Self::read_framed_body(&final_path, key_bytes, max_body)? {
+        let mut staging = self.staging.lock().map_err(|_| UNAVAILABLE)?;
+        if staging.failed {
+            return Err(UNAVAILABLE);
+        }
+        let existing = match staging.payloads.get(key_bytes) {
+            Some((staged, _)) => Self::read_framed_body(staged, key_bytes, max_body)?,
+            None => {
+                let published = Self::read_framed_body(&final_path, key_bytes, max_body)?;
+                if published.is_some() {
+                    // Another build may have named it without syncing the folder yet.
+                    staging.folders.insert(shard.clone());
+                }
+                published
+            }
+        };
+        if let Some(existing) = existing {
             return Ok(if existing == body {
                 PutOutcome::IdenticalRetry
             } else {
                 PutOutcome::Conflict
             });
         }
-        fs::create_dir_all(&shard)
-            .map_err(|_| AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
+        if !shard.is_dir() {
+            fs::create_dir_all(&shard).map_err(|_| UNAVAILABLE)?;
+            // The new folder's own entry, and those of its parents, count too.
+            let parents = shard.ancestors().skip(1).take(3);
+            staging.folders.extend(parents.map(Path::to_path_buf));
+        }
 
         let frame_prefix_len = FRAME_MAGIC.len() + 4 + key_bytes.len() + 4 + body.len();
         let mut frame = Vec::with_capacity(frame_prefix_len + 32);
@@ -642,43 +807,40 @@ impl<'a> DerivedIndexStore<'a> {
         frame.extend_from_slice(&checksum);
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = shard.join(format!(".tmp-{}-{seq}-{hex}", std::process::id()));
-        {
-            let mut tmp = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|_| AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
-            if tmp.write_all(&frame).is_err() || tmp.sync_all().is_err() {
-                drop(tmp);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
-            }
+        let staged = shard.join(format!(".tmp-{}-{seq}-{hex}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|_| UNAVAILABLE)?;
+        if file.write_all(&frame).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&staged);
+            return Err(UNAVAILABLE);
         }
-        let link_result = fs::hard_link(&tmp_path, &final_path);
-        let _ = fs::remove_file(&tmp_path);
-        match link_result {
-            Ok(()) => {
-                // Rebuildable derived index cache: count and log once per class
-                // without disclosing private store paths (petfr Deliver 2).
-                let _ = crate::durable_fs::sync_dir_rebuildable(
-                    &shard,
-                    "put_derived_index_shard",
-                    "rebuildable_derived_index_store",
-                );
-                Ok(PutOutcome::Created)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let existing = Self::read_framed_body(&final_path, key_bytes, max_body)?
-                    .ok_or(AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
-                Ok(if existing == body {
-                    PutOutcome::IdenticalRetry
-                } else {
-                    PutOutcome::Conflict
-                })
-            }
-            Err(_) => Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable)),
+        staging.unsynced.push(file);
+        staging.folders.insert(shard);
+        staging
+            .payloads
+            .insert(key_bytes.to_vec(), (staged, final_path));
+        if staging.unsynced.len() >= SYNC_GROUP {
+            staging.sync_files()?;
         }
+        Ok(PutOutcome::Created)
+    }
+
+    /// Everything written through this handle is durable and has its final
+    /// name before any authority write that could refer to it.
+    fn publish_staged(
+        &self,
+        cx: &<FsqliteAuthorityStore as AsyncAuthorityStore>::Context,
+    ) -> Result<(), AuthorityFailure> {
+        self.staging
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .publish(self.authority.limits().body_bytes, &mut || {
+                cx.checkpoint().is_ok()
+            })
     }
 }
 
@@ -765,6 +927,7 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
         if is_derived_index_payload_key(key) {
             self.write_framed_if_absent(key, body)
         } else {
+            self.publish_staged(cx)?;
             <FsqliteAuthorityStore as AsyncAuthorityStore>::put_if_absent(
                 self.authority,
                 cx,
@@ -786,7 +949,14 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
             ));
         }
         if is_derived_index_payload_key(key) {
-            let (_, path, _) = self.payload_path(key);
+            let staged = self
+                .staging
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .payloads
+                .get(key.as_bytes())
+                .map(|(staged, _)| staged.clone());
+            let path = staged.unwrap_or_else(|| self.payload_path(key).1);
             if let Some(bytes) =
                 Self::read_framed_body(&path, key.as_bytes(), self.authority.limits().body_bytes)?
             {
@@ -806,6 +976,7 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
         generation: HeadGeneration,
         body: &[u8],
     ) -> Result<HeadInit, AuthorityFailure> {
+        self.publish_staged(cx)?;
         <FsqliteAuthorityStore as AsyncAuthorityStore>::initialize_head(
             self.authority,
             cx,
@@ -886,6 +1057,7 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
         new_generation: HeadGeneration,
         new_body: &[u8],
     ) -> Result<CasOutcome, AuthorityFailure> {
+        self.publish_staged(cx)?;
         <FsqliteAuthorityStore as AsyncAuthorityStore>::compare_exchange_head(
             self.authority,
             cx,
@@ -907,6 +1079,7 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
         outcomes: &[(ImmutableKey, Vec<u8>)],
         witness: &DuplicateAbsenceWitness,
     ) -> Result<CasOutcome, AuthorityFailure> {
+        self.publish_staged(cx)?;
         <FsqliteAuthorityStore as AsyncAuthorityStore>::publish_head_with_outcomes(
             self.authority,
             cx,
@@ -1449,3 +1622,6 @@ impl OneNode {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
