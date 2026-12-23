@@ -13,6 +13,12 @@ texts in parentheses are not compared. After a difference the reference takes
 over fg's refs and the session goes on, so that a common difference cannot hide
 a rare one.
 
+After a `hide` step both servers have the same rules for hidden refs. Pushes go
+to stock Git with those rules. Reads are compared with a stock repository that
+does not have the hidden refs at all, because an answer to someone who may not
+see a ref must be the answer of a server without it. In addition everything fg
+sends is searched for the names and object ids that only hidden refs have.
+
 Two kinds of step have no counterpart in the reference and are checked against
 a rule instead: `race` (two clients push to one ref at the same moment) and
 `cutpush` (the server is killed during a push).
@@ -39,6 +45,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import dataclasses
 import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
@@ -66,6 +73,7 @@ TRANSPORTS = ("http", "ssh", "git")
 SIDES = ("stock", "fg")
 START = 1_700_000_000
 INTENDED = Path(__file__).with_name("generated_sessions_intended.tsv")
+UNREACHED = "a commit that no ref reaches"
 REGRESSIONS = Path(__file__).with_name("generated_sessions_regressions.tsv")
 Step = tuple[str, int, int, int]
 
@@ -73,7 +81,7 @@ FILES = ["a.txt", "b.txt", "dir/a.txt", "dir/b.txt", "dir/sub/c.txt", "ü ñ.txt
          "UPPER.TXT", "upper.txt", 'q"uote.txt', "tab\there"]
 BRANCHES = ["main", "dev", "feat/one", "feat/two", "feat", "release-1.0", "ünï", "a.b", "v1"]
 TAGS = ["v1", "v1.0", "rel/2026", "t-1", "ünï-tag"]
-OTHER_REFS = ["refs/changes/01/1/1", "refs/notes/commits", "refs/meta/config", "refs/for/x", "refs/pull/7/head", "refs/x/y"]
+OTHER_REFS = ["refs/changes/01/1/1", "refs/notes/commits", "refs/meta/config", "refs/for/x", "refs/pull/7/head", "refs/x/y", "refs/x/y/z"]
 FILTERS = ["blob:none", "tree:0", "blob:limit=1k", "tree:1", "object:type=commit"]
 
 
@@ -101,6 +109,39 @@ def masked(text: str) -> str:
     text = re.sub(r"(?:Read from remote host|client_loop:|Connection (?:to|closed by|reset by)) [^\n]*\n?", "", text)
     text = re.sub(r"\b[0-9a-f]{7,64}\b", "<id>", text)
     return re.sub(r"127\.0\.0\.1:\d+", "<host>", text)
+
+
+def hides(rules: list[str], name: str) -> bool:
+    """Whether these transfer.hideRefs rules hide a ref. The last rule that matches decides."""
+    for rule in reversed(rules):
+        pattern = rule.removeprefix("!")
+        if name == pattern or name.startswith(pattern + "/"):
+            return pattern == rule
+    return False
+
+
+def shown(trace: bytes, error: str, names: set[str], ids: set[str]) -> list[str]:
+    """What a server sent about hidden refs that the client had not sent first: ref names, object ids, shortened ids.
+
+    `trace` is Git's own GIT_TRACE_PACKET log. It writes a byte that is not printable as an octal number.
+    """
+    sent, received = [], [line for line in error.split("\n") if line.startswith("remote:")]
+    for line in trace.split(b"\n"):
+        packet = re.search(rb"packet: +(\S+)([<>]) (.*)", line)
+        # A stock server that runs on this machine writes its own packets into the same log.
+        if packet and packet[1] not in (b"upload-pack", b"receive-pack"):
+            raw = re.sub(rb"\\([0-7]{1,11})", lambda octal: bytes([int(octal[1], 8) & 255]), packet[3])
+            (sent if packet[2] == b">" else received).append(raw.decode("utf-8", "replace"))
+    asked, answer = "\n".join(sent), "\n".join(received)
+    found = []
+    for name in sorted(names):
+        whole = re.compile(re.escape(name) + r"(?![^\s\0'\"^:,;)\]])")
+        if whole.search(answer) and not whole.search(asked):
+            found.append(name)
+    for word in sorted(set(re.findall(r"(?<![0-9a-f])[0-9a-f]{7,64}(?![0-9a-f])", answer))):
+        if word not in asked and any(oid.startswith(word) for oid in ids):
+            found.append("the id of a hidden object")
+    return list(dict.fromkeys(found))
 
 
 def digest(value: Any) -> str:
@@ -146,9 +187,10 @@ class FgServer:
 
     def __init__(self, fg: str, work: Path, object_format: str, transport: str, token: str) -> None:
         self.work, self.stop_file, self.log = work, work / "fg.stop", work / "fg.log"
+        self.fg, self.object_format, self.policy_epoch = fg, object_format, 1
         self.port = open_port()
         self.node = work / "node"
-        scope = [str(self.node), TENANT, REPOSITORY]
+        scope = self.scope = [str(self.node), TENANT, REPOSITORY]
         self._run([fg, "init", *scope, object_format, "--initial-branch", "main"])
         address = f"127.0.0.1:{self.port}"
         common = ["--continuous", "--stop-file", str(self.stop_file), "--max-in-flight", "8"]
@@ -188,7 +230,7 @@ class FgServer:
     def _run(command: list[str]) -> str:
         done = subprocess.run(command, capture_output=True, text=True, check=False)
         if done.returncode:
-            raise HarnessError(f"{Path(command[0]).name} {command[1]} failed: {masked(done.stderr[-400:])}")
+            raise HarnessError(f"{Path(command[0]).name} {command[1]} failed: {masked((done.stderr or done.stdout)[-400:])}")
         return done.stdout
 
     def _private(self, name: str, text: str) -> str:
@@ -201,6 +243,16 @@ class FgServer:
         with self.log.open("a") as sink:
             self.process = subprocess.Popen(self.command, stdout=sink, stderr=subprocess.STDOUT)
         wait_for(self.port, self.process, self.log)
+
+    def hide(self, rules: list[str]) -> None:
+        """Replace the rules for hidden refs while the server runs. It must use them from the next connection on."""
+        answer = json.loads(self._run([self.fg, "hidden-refs", "set", *self.scope, "--trusted-local", "--object-format", self.object_format,
+                                       "--principal", PRINCIPAL, "--idempotency-key", f"hide-{self.policy_epoch}",
+                                       "--expected-epoch", str(self.policy_epoch),
+                                       *(part for rule in rules for part in ("--rule", rule)), *([] if rules else ["--clear"])]))
+        if not answer["committed"]:
+            raise HarnessError(f"fg refused the hide rules: {answer.get('refusal_code')}")
+        self.policy_epoch = answer["committed_policy_epoch"]
 
     def kill(self) -> None:
         self.process.send_signal(signal.SIGKILL)
@@ -277,17 +329,18 @@ class Session:
         for role in ("AUTHOR", "COMMITTER"):
             self.env |= {f"GIT_{role}_NAME": "t", f"GIT_{role}_EMAIL": "t@example.invalid"}
         self.source = work / "source"
-        self.git(work, "init", "-q", "--bare", "-b", "main", f"--object-format={object_format}", "stock.git")
-        # fg serves these without a setting: DIV-TA-001 and DIV-TA-002 in docs/GIT_COMPATIBILITY_MATRIX.md.
-        for key in ("uploadpack.allowReachableSHA1InWant", "uploadpack.allowFilter", "http.receivepack"):
-            self.git(work / "stock.git", "config", key, "true")
+        self.rules: list[str] = []
+        self.hidden_names: set[str] = set()
+        self.hidden_ids: set[str] = set()
+        self.traces, self.hidings = itertools.count(), itertools.count(1)
+        self.reads = self.stock_repository("stock.git")
         self.git(work, "init", "-q", "-b", "main", f"--object-format={object_format}", "source")
         self.fg = FgServer(fg, work, object_format, transport, token)
         self.stock = StockServer(work, transport)
         self.env |= self.fg.environment
         self.url = {"stock": self.stock.url, "fg": self.fg.url}
-        for side, url in self.url.items():
-            self.git(self.source, "config", f"remote.{side}.url", url)
+        self.push_url = dict(self.url)
+        self.add_remotes(self.source)
 
     def close(self) -> str | None:
         problem = self.fg.stop()
@@ -295,11 +348,76 @@ class Session:
         self.pool.shutdown()
         return problem
 
+    def stock_repository(self, name: str) -> Path:
+        self.git(self.work, "init", "-q", "--bare", "-b", "main", f"--object-format={self.format}", name)
+        # fg serves these without a setting: DIV-TA-001 and DIV-TA-002 in docs/GIT_COMPATIBILITY_MATRIX.md.
+        for key in ("uploadpack.allowReachableSHA1InWant", "uploadpack.allowFilter", "http.receivepack"):
+            self.git(self.work / name, "config", key, "true")
+        return self.work / name
+
+    def add_remotes(self, clone: Path) -> None:
+        for side in SIDES:
+            self.git(clone, "config", f"remote.{side}.url", self.url[side])
+            self.git(clone, "config", f"remote.{side}.pushurl", self.push_url[side])
+
+    # -- hidden refs -----------------------------------------------------------------------
+
+    def hide(self, rules: list[str]) -> None:
+        """Give both servers the same rules. From now on stock Git answers reads from a repository without the hidden refs."""
+        stock = self.work / "stock.git"
+        if self.rules:
+            self.git(stock, "config", "--unset-all", "transfer.hideRefs")
+        for rule in rules:
+            self.git(stock, "config", "--add", "transfer.hideRefs", rule)
+        self.fg.hide(rules)
+        self.rules = rules
+        # A new one each time, so that it never stores an object that only a hidden ref needs.
+        self.reads = self.stock_repository(f"visible{next(self.hidings)}.git")
+        if hides(rules, "refs/heads/main"):
+            # Without this it would name the hidden branch, as the branch that HEAD will have. See docs/HIDDEN_REFS.md.
+            self.git(self.reads, "config", "transfer.hideRefs", "HEAD")
+        self.url["stock"] = self.push_url["stock"].removesuffix("stock.git") + self.reads.name
+        self.add_remotes(self.source)
+        if self.readers:
+            self.git(self.readers["stock"], "config", "remote.o.url", self.url["stock"])
+
+    def refresh(self) -> None:
+        """Bring the repository for reads up to date, and note what is hidden now."""
+        stock = self.work / "stock.git"
+        if self.reads == stock:
+            return
+        # Stock Git applies the rules here: its server for `stock.git` does not offer the hidden refs.
+        self.git(self.reads, "fetch", "-q", "--prune", "--no-tags", "--update-head-ok", str(stock), "+refs/*:refs/*")
+
+        def difference(*command: str) -> set[str]:
+            every, visible = (self.git(where, *command).split("\n")[:-1] for where in (stock, self.reads))
+            return {line.split(" ")[0] for line in every} - {line.split(" ")[0] for line in visible}
+
+        self.hidden_names = difference("for-each-ref", "--format=%(refname)")
+        self.hidden_ids = difference("rev-list", "--objects", "--all") if self.hidden_names else set()
+
     # -- running Git -----------------------------------------------------------------------
 
-    def call(self, cwd: Path, *args: str, timeout: float = 120) -> tuple[int, str, str]:
+    def ask(self, side: str, cwd: Path, *args: str) -> tuple[int, str, str]:
+        """A command that reaches a server. The answer must not show a hidden ref."""
+        if not self.hidden_names:
+            return self.call(cwd, *args)
+        trace = self.work / f"packets{next(self.traces)}-{side}"
+        got = self.call(cwd, *args, more={"GIT_TRACE_PACKET": str(trace)})
+        found = shown(trace.read_bytes(), got[2], self.hidden_names, self.hidden_ids) if trace.exists() else []
+        if side == "stock":
+            # Stock Git names a hidden ref that stands in the way of a new one. That shows that the search works.
+            if found:
+                self.step_log["stock_shows"] = found
+        else:
+            self.step_log["searched"] = self.step_log.get("searched", 0) + 1
+            if found:
+                raise Difference("an answer of fg shows a hidden ref", "nothing about it", found)
+        return got
+
+    def call(self, cwd: Path, *args: str, timeout: float = 120, more: dict[str, str] | None = None) -> tuple[int, str, str]:
         when = f"{self.clock} +0000"
-        env = self.env | {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+        env = self.env | {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when} | (more or {})
         try:
             done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, env=env, timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
@@ -334,8 +452,10 @@ class Session:
         log["expected"], log["actual"] = expected, actual
 
     def state(self, what: str) -> None:
+        self.refresh()
+
         def read(side: str) -> tuple[int, list[str], str]:
-            code, out, error = self.call(self.source, "ls-remote", "--symref", side)
+            code, out, error = self.ask(side, self.source, "ls-remote", "--symref", side)
             return code, sorted(out.split("\n")), masked(error[-300:]) if code else ""
 
         got = self.both(read)
@@ -349,9 +469,14 @@ class Session:
     def push(self, what: str, *args: str, cwd: Path | None = None, protocol: int = 2) -> None:
         """`@` in the arguments stands for the remote."""
         def send(side: str) -> tuple[int, list[list[str]], str]:
-            code, out, error = self.call(cwd or self.source, "-c", f"protocol.version={protocol}", "push", "--porcelain",
-                                         *[side if arg == "@" else arg for arg in args])
+            code, out, error = self.ask(side, cwd or self.source, "-c", f"protocol.version={protocol}", "push", "--porcelain",
+                                        *[side if arg == "@" else arg for arg in args])
             rows = [line.split("\t") for line in out.split("\n") if "\t" in line]
+            for row in rows:
+                target = row[1].rsplit(":", 1)[-1]
+                if hides(self.rules, target):
+                    # The client words the refusal of a hidden ref by the server's reason, which is not compared.
+                    row[1:] = [target, "a hidden ref"]
             shown = sorted([row[0], masked(row[1]), masked(re.sub(r"\(.*", "", row[2]).strip()) if len(row) > 2 else ""] for row in rows)
             return code, shown, masked(" ; ".join(row[2] for row in rows if row[0] == "!" and len(row) > 2) + " | " + error)[-420:]
 
@@ -382,9 +507,13 @@ class Session:
             if stock == fg:
                 continue
             left, right = (set(stock), set(fg)) if isinstance(stock, list) else ({str(stock)}, {str(fg)})
+            unreached = set()
+            if part == "shallow list" and left < right:
+                unreached = right - left - set(self.git(self.reads, "rev-list", "--all").split())
 
             def kinds(items: set[str]) -> dict[str, int]:
-                return dict(collections.Counter(item.split(" ")[-1] if part == "objects" else masked(item) for item in sorted(items)))
+                return dict(collections.Counter(
+                    item.split(" ")[-1] if part == "objects" else UNREACHED if item in unreached else masked(item) for item in sorted(items)))
 
             raise Difference(f"{what}: {part}", kinds(left - right), kinds(right - left))
 
@@ -404,7 +533,7 @@ class Session:
     def clone(self, what: str, *args: str, protocol: int = 2) -> dict[str, Path] | None:
         self.copies += 1
         clones = {side: self.work / f"clone{self.copies}-{side}" for side in SIDES}
-        got = self.both(lambda side: self.call(self.work, "-c", f"protocol.version={protocol}", "clone", "-q", "--no-checkout", "-o", "o",
+        got = self.both(lambda side: self.ask(side, self.work, "-c", f"protocol.version={protocol}", "clone", "-q", "--no-checkout", "-o", "o",
                                                *args, self.url[side], str(clones[side])))
         command = ["clone", f"v{protocol}", *args]
         if not self.outcomes("clone", what, command, got):
@@ -423,7 +552,7 @@ class Session:
 
         def run(side: str) -> tuple[int, str, str]:
             own = [arg for arg in args if not arg.startswith("--deepen=")] if plain and side == "stock" else args
-            return self.call(readers[side], "-c", f"protocol.version={protocol}", "fetch", "-q", *own)
+            return self.ask(side, readers[side], "-c", f"protocol.version={protocol}", "fetch", "-q", *own)
 
         got = self.both(run)
         command = ["fetch", f"v{protocol}", *args]
@@ -438,7 +567,7 @@ class Session:
         nothing, so the same fetch without it is the reference. Without a branch the client answers by itself.
         """
         assert self.readers
-        stock = self.work / "stock.git"
+        stock = self.reads
         if not self.git(stock, "for-each-ref", "--count=1", "refs/heads"):
             return False
         marker = self.readers["stock"] / ".git/shallow"
@@ -449,11 +578,16 @@ class Session:
         """After a difference: give the reference fg's refs and start with new readers."""
         self.readers = None
         stock = self.work / "stock.git"
+        if self.rules:
+            self.fg.hide([])
         wanted = {line.split("\t")[1] for line in self.git(self.source, "ls-remote", "--refs", "fg").split("\n") if "\t" in line}
         for name in set(self.git(stock, "for-each-ref", "--format=%(refname)").split("\n")[:-1]) - wanted:
             self.git(stock, "update-ref", "-d", name)
         if wanted:
             self.git(stock, "fetch", "-q", "--no-tags", "--update-head-ok", self.url["fg"], "+refs/*:refs/*")
+        if self.rules:
+            self.fg.hide(self.rules)
+        self.refresh()
 
     # -- what exists now -------------------------------------------------------------------
 
@@ -700,7 +834,17 @@ def do_push_lease(s: Session, a: int, b: int, c: int) -> None:
 @step(1)
 def do_push_atomic(s: Session, a: int, b: int, c: int) -> None:
     names = [f"refs/heads/{name}" for name in s.heads()[:4]] + [f"refs/tags/{name}" for name in s.tags()[:2]]
-    s.push("push --atomic of several refs", "--atomic", "@", *names, protocol=version(c))
+    if not any(hides(s.rules, name) for name in names):
+        s.push("push --atomic of several refs", "--atomic", "@", *names, protocol=version(c))
+        return
+    # Stock Git 2.56.1 refuses the hidden ref and still updates the others. Atomic means that nothing changes.
+    what = "push --atomic of several refs, one hidden"
+    code, out, _ = s.ask("fg", s.source, "-c", f"protocol.version={version(c)}", "push", "--porcelain", "--atomic", "fg", *names)
+    flags = "".join(sorted({line[0] for line in out.split("\n") if "\t" in line}))
+    s.note("push", ["push", f"v{version(c)}", "--atomic", "@", *names], {"fg": code}, "all refused", "all refused" if code and flags in ("!", "!=") else flags)
+    if not code or flags not in ("!", "!="):
+        raise Difference(what, "all refused", [f"exit {code}, flags {flags}"])
+    s.state(what)
 
 
 @step(1)
@@ -739,19 +883,32 @@ def do_push_two_names(s: Session, a: int, b: int, c: int) -> None:
     s.push("push one commit to two names", "@", f"+HEAD:refs/heads/two/{a % 2}", f"+HEAD:refs/tags/two{b % 2}", protocol=version(c))
 
 
-def add_remotes(s: Session, clone: Path) -> None:
-    for side, url in s.url.items():
-        s.git(clone, "config", f"remote.{side}.url", url)
+@step(3, needs_commit=False)
+def do_hide(s: Session, a: int, b: int, c: int) -> bool | None:
+    """Hide up to three refs or folders of refs that exist, perhaps with an exception, or show everything again."""
+    # force_both must always be able to push to the last two.
+    names = set(s.git(s.work / "stock.git", "for-each-ref", "--format=%(refname)").split("\n")[:-1]) - {"refs/heads/race", "refs/heads/cut"}
+    folders = {"/".join(name.split("/")[:depth]) for name in names for depth in range(2, name.count("/") + 1)} - {"refs/heads"}
+    choices = sorted(names | folders) or ["refs/heads/dev"]
+    rules = [pick(choices, a + number) for number in range(c % 4)]
+    if rules and b % 3 == 0:
+        rules.append("!" + pick(choices, b // 3))
+    rules = list(dict.fromkeys(rules))
+    if rules == s.rules:
+        return False
+    s.hide(rules)
+    s.state("refs were hidden or shown again")
+    return None
 
 
 @step(2)
 def do_push_from_second_clone(s: Session, a: int, b: int, c: int) -> bool | None:
     s.copies += 1
     other = s.work / f"other{s.copies}"
-    s.git(s.work, "clone", "-q", "-o", "o", str(s.work / "stock.git"), str(other))
+    s.git(s.work, "clone", "-q", "-o", "o", str(s.reads), str(other))
     if not s.born(other):
         return False
-    add_remotes(s, other)
+    s.add_remotes(other)
     (other / f"other{a % 3}").write_text(str(b))
     s.git(other, "add", "-A")
     s.git(other, "commit", "-q", "-m", "other")
@@ -765,7 +922,7 @@ def do_push_from_shallow_clone(s: Session, a: int, b: int, c: int) -> bool | Non
         return False
     clone = clones["stock"]
     s.git(clone, "checkout", "-q", "-f")
-    add_remotes(s, clone)
+    s.add_remotes(clone)
     s.git(clone, "commit", "-q", "--allow-empty", "-m", "from shallow")
     return s.push("push from a shallow clone", "@", f"HEAD:refs/heads/shallow{a % 3}", cwd=clone, protocol=version(c))
 
@@ -776,8 +933,8 @@ def do_push_from_partial_clone(s: Session, a: int, b: int, c: int) -> bool | Non
     if not clones or not s.born(clones["fg"]):
         return False
     clone = clones["fg"]
-    add_remotes(s, clone)
-    code, _, error = s.call(clone, "checkout", "-q", "-f")
+    s.add_remotes(clone)
+    code, _, error = s.ask("fg", clone, "checkout", "-q", "-f")
     if code:
         raise Difference("checkout in a partial clone", 0, masked(error[-300:]))
     (clone / "p").write_text(str(a))
@@ -840,7 +997,7 @@ def do_clone_reject_shallow(s: Session, a: int, b: int, c: int) -> None:
 
 
 def checkout_partial(s: Session, clones: dict[str, Path]) -> None:
-    got = s.both(lambda side: s.call(clones[side], "checkout", "-q", "-f", "HEAD"))
+    got = s.both(lambda side: s.ask(side, clones[side], "checkout", "-q", "-f", "HEAD"))
     if s.outcomes("fetch", "checkout in a partial clone", ["checkout"], got):
         s.same("fetch", "checkout in a partial clone", ["checkout"], {side: value[0] for side, value in got.items()}, clones)
 
@@ -858,7 +1015,7 @@ def do_partial_fetch(s: Session, a: int, b: int, c: int) -> bool | None:
         return False
     do_commit(s, b, c, a)
     s.push("push one branch", "@", s.current())
-    got = s.both(lambda side: s.call(clones[side], "-c", f"protocol.version={version(c)}", "fetch", "-q"))
+    got = s.both(lambda side: s.ask(side, clones[side], "-c", f"protocol.version={version(c)}", "fetch", "-q"))
     if s.outcomes("fetch", "fetch in a partial clone", ["fetch", f"v{version(c)}"], got):
         s.same("fetch", "fetch in a partial clone", ["fetch", f"v{version(c)}"], {side: value[0] for side, value in got.items()}, clones)
     return None
@@ -930,7 +1087,7 @@ def do_fetch_no_tags(s: Session, a: int, b: int, c: int) -> bool:
 @step(1, needs_commit=False)
 def do_fetch_again(s: Session, a: int, b: int, c: int) -> bool:
     # Without a branch to ask for, stock Git's client waits for a pack that its own server never sends.
-    if not s.git(s.work / "stock.git", "for-each-ref", "--count=1", "refs/heads"):
+    if not s.git(s.reads, "for-each-ref", "--count=1", "refs/heads"):
         return False
     return s.fetch("fetch --refetch", "--refetch", protocol=version(c))
 
@@ -938,7 +1095,7 @@ def do_fetch_again(s: Session, a: int, b: int, c: int) -> bool:
 @step(1, needs_commit=False)
 def do_ls_remote(s: Session, a: int, b: int, c: int) -> None:
     args = [*(["--symref"] if b % 2 else []), "@", *([pick(["HEAD", "refs/heads/*", "v1*", "main"], a)] if a % 2 else [])]
-    got = s.both(lambda side: s.call(s.source, "-c", f"protocol.version={version(c)}", "ls-remote", *[side if arg == "@" else arg for arg in args]))
+    got = s.both(lambda side: s.ask(side, s.source, "-c", f"protocol.version={version(c)}", "ls-remote", *[side if arg == "@" else arg for arg in args]))
     seen = {side: [value[0], [masked(line) for line in value[1].split("\n")[:-1]]] for side, value in got.items()}
     s.note("list", ["ls-remote", f"v{version(c)}", *args], {side: value[0] for side, value in got.items()},
            {"lines": len(seen["stock"][1]), "sha256": digest(got["stock"][1])}, {"lines": len(seen["fg"][1]), "sha256": digest(got["fg"][1])})
@@ -952,14 +1109,14 @@ def do_ls_remote(s: Session, a: int, b: int, c: int) -> None:
 def force_both(s: Session, commit: str, name: str) -> None:
     """The outcome of a race or a cut depends on timing. The next step must not."""
     for side in SIDES:
-        code, _, error = s.call(s.source, "push", "-q", "--force", side, f"{commit}:{name}")
+        code, _, error = s.ask(side, s.source, "push", "-q", "--force", side, f"{commit}:{name}")
         if code:
             raise Difference(f"push --force of a race or cut branch to {side}", 0, [code, masked(error[-300:])])
     s.state("push --force of a race or cut branch")
 
 
 def tip(s: Session, name: str) -> str:
-    code, out, error = s.call(s.source, "ls-remote", "fg", name)
+    code, out, error = s.ask("fg", s.source, "ls-remote", "fg", name)
     if code:
         raise Difference("ls-remote after a race or a restart", 0, [code, masked(error[-300:])])
     return out.split("\t")[0]
@@ -987,7 +1144,7 @@ def do_cut_push(s: Session, a: int, b: int, c: int) -> None:
     new = child(s, old, f"cut {b}")
     timer = threading.Timer(a % 40 / 100, s.fg.kill)
     timer.start()
-    code = s.call(s.source, "push", "-q", "fg", f"{new}:{name}")[0]
+    code = s.ask("fg", s.source, "push", "-q", "fg", f"{new}:{name}")[0]
     timer.join()
     s.fg.start()
     now = tip(s, name)
@@ -1011,7 +1168,7 @@ def do_race(s: Session, a: int, b: int, c: int) -> None:
 
     def racer(commit: str) -> tuple[int, str]:
         gate.wait()
-        code, out, error = s.call(s.source, "-c", f"protocol.version={version(c)}", "push", "--porcelain", "fg", f"{commit}:{name}")
+        code, out, error = s.ask("fg", s.source, "-c", f"protocol.version={version(c)}", "push", "--porcelain", "fg", f"{commit}:{name}")
         rows = [line for line in out.split("\n") if line.count("\t") >= 2]
         return code, rows[0] if rows else error[-300:]
 
@@ -1251,6 +1408,9 @@ class Campaign:
         print(f"sessions={sessions} steps={sum(len(result.records) for result in results)} "
               f"comparisons={sum(record.get('comparisons', 0) for result in results for record in result.records)} "
               f"kinds_of_step={len(STEPS)} kinds_never_compared={len(never)} kinds_of_difference={len(self.kinds)} unexpected={unexpected} seen_once={once}")
+        records = [record for result in results for record in result.records]
+        print(f"answers searched for hidden refs: {sum(record.get('searched', 0) for record in records)}, "
+              f"steps where stock Git itself shows a hidden ref: {sum('stock_shows' in record for record in records)}")
         print("sessions per object format and transport: " + ", ".join(f"{' '.join(pair)} {count}" for pair, count in sorted(pairs.items())))
         print(f"shards={len(shards)} slowest_shard_s={slowest:.0f} median_session_s={sorted(result.seconds for result in results)[sessions // 2]:.1f} stored_mib={self.bytes >> 20}")
         print(f"A kind of difference that shows in at least {3 / sessions:.2%} of such sessions would have been seen with 95% probability.")

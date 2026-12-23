@@ -2,8 +2,11 @@
 """Tests for the parts of generated_sessions.py that need no server."""
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,6 +71,44 @@ class IntendedDifferences(unittest.TestCase):
         refusal = "fatal: remote error: no such thing\n"
         late = "Read from remote host 127.0.0.1: Connection reset by peer\r\nclient_loop: send disconnect: Broken pipe\r\n" + refusal
         self.assertEqual(sessions.masked(late), refusal)
+
+
+class HiddenRefs(unittest.TestCase):
+    NAMES = {"refs/heads/dev", "refs/heads/ünï"}
+    SECRET = "1234567890abcdef" * 2 + "12345678"
+
+    def found(self, *packets: str, error: str = "") -> list[str]:
+        log = "\n".join(f"12:00:00.1 pkt-line.c:85 packet: {packet}" for packet in packets)
+        return sessions.shown(log.encode(), error, self.NAMES, {self.SECRET})
+
+    def test_the_last_matching_rule_decides_and_names_match_whole(self) -> None:
+        rules = ["refs/heads", "!refs/heads/feat", "refs/heads/feat/one"]
+        names = ("refs/heads", "refs/heads/dev", "refs/heads/feat", "refs/heads/feat/two", "refs/heads/feat/one", "refs/headsx/a", "refs/tags/v1")
+        self.assertEqual([name for name in names if sessions.hides(rules, name)], ["refs/heads", "refs/heads/dev", "refs/heads/feat/one"])
+
+    def test_finds_a_name_and_an_id_wherever_the_server_puts_them(self) -> None:
+        for packet in (f"   ls-remote< {self.SECRET} refs/heads/main", f"       fetch< ERR upload-pack: not our ref {self.SECRET}",
+                       f"    sideband< \\2error: object {self.SECRET[:9]} is missing"):
+            self.assertEqual(self.found(packet), ["the id of a hidden object"], packet)
+        for packet in ("        push< ng refs/heads/x 'refs/heads/dev' exists", "   ls-remote< 00 HEAD symref-target:refs/heads/dev",
+                       "         git< 00 refs/heads/dev\\0report-status"):
+            self.assertEqual(self.found(packet), ["refs/heads/dev"], packet)
+        self.assertEqual(self.found(error="remote: no access to refs/heads/dev\n"), ["refs/heads/dev"])
+
+    def test_what_the_client_sent_and_other_names_do_not_count(self) -> None:
+        self.assertEqual(self.found(f"        push> 00 {self.SECRET} refs/heads/dev", "        push< ng refs/heads/dev stale info",
+                                    f"        push< ng refs/heads/y needs {self.SECRET}"), [])
+        self.assertEqual(self.found("   ls-remote< 99 refs/heads/devel", "   ls-remote< 99 refs/heads/dev/x"), [])
+
+    def test_reads_the_log_that_this_git_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "packets"
+            git = ["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run([*git, "init", "-q", "-b", "ünï"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run([*git, "ls-remote", folder], env={**os.environ, "GIT_TRACE_PACKET": str(log)}, capture_output=True, check=True)
+            self.assertEqual(sessions.shown(log.read_bytes(), "", self.NAMES, {head}), ["refs/heads/ünï", "the id of a hidden object"])
 
 
 class Linearizability(unittest.TestCase):

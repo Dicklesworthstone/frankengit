@@ -65,14 +65,14 @@ HISTORIES="$(fge_artifact_path generated_histories.ndjson)"
 sessions() {
   local name="$1"
   shift
-  python3 -IB "$HELPERS/generated_sessions.py" --fg "$FG_BIN" --work "$SESSIONS/$name" \
+  python3 -IB "$HELPERS/generated_sessions.py" --fg "${SESSIONS_FG:-$FG_BIN}" --work "$SESSIONS/$name" \
     --source-sha "$SOURCE_SHA" --workers "$WORKERS" --first-seed "$FIRST_SEED" "$@"
 }
 
 fge_phase action
 fge_run helper-tests python3 -B "$HELPERS/test_generated_sessions.py" || true
 fge_assert_eq GENSESS-002 0 "$FGE_LAST_EXIT" \
-  'shrinking, the list of intended differences and the linearizability check work on fixed inputs'
+  'shrinking, the list of intended differences, the search for hidden refs and the linearizability check work on fixed inputs'
 
 regress=0
 fge_capture regressions sessions regressions --ndjson "$RECORDS" regress || regress=$?
@@ -88,6 +88,23 @@ fge_capture intended-control sessions control --ndjson "$WORK/control.ndjson" \
   regress --regressions "$WORK/intended-only.tsv" || control=$?
 fge_assert_exit GENSESS-004 1 "$control" \
   'an intended difference passes only while its line is in the list'
+
+# An fg that says it hides refs and does not: every session with hidden refs must fail.
+HIDDEN="$WORK/hidden.tsv"
+grep '^hidden-' "$HELPERS/generated_sessions_regressions.tsv" >"$HIDDEN"
+cat >"$WORK/fg-ignores-hiding" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == hidden-refs ]]; then echo '{"committed":true,"committed_policy_epoch":2}'; exit 0; fi
+exec $(printf %q "$FG_BIN") "\$@"
+EOF
+chmod 700 "$WORK/fg-ignores-hiding"
+SESSIONS_FG="$WORK/fg-ignores-hiding" fge_capture hidden-control sessions hidden-control \
+  --ndjson "$WORK/hidden-control.ndjson" --explain 0 regress --regressions "$HIDDEN" || true
+fge_assert_eq GENSESS-009 "$(($(wc -l <"$HIDDEN") * 2))" \
+  "$(grep -c '^FAIL hidden-.*an answer of fg shows a hidden ref' "$FGE_LAST_STDOUT_FILE" || true)" \
+  'every session with hidden refs fails when fg does not apply the rules'
+fge_assert_cmd GENSESS-010 'the search for hidden refs finds the one that stock Git itself names' \
+  jq -es '[.[] | select(.stock_shows == ["refs/x/y/z"])] | length == 2' "$RECORDS"
 
 campaign=0
 fge_capture campaign sessions campaign --ndjson "$RECORDS" \

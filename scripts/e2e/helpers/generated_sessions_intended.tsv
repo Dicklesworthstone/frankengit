@@ -3,3 +3,4 @@
 # columns, tab-separated: name, transport or "any", pattern for the whole kind of difference, document, reason
 unreachable-want	any	fetch( --depth)? of one commit id, protocol 2 \| not our ref	docs/GIT_COMPATIBILITY_MATRIX.md DIV-TA-005	fg does not give out a stored commit that no visible ref reaches; stock Git does over protocol 2
 tree-tag-without-trees	any	clone --filter=(tree:0|object:type=(commit|tag|blob)) \| succeeded	docs/GIT_COMPATIBILITY_MATRIX.md DIV-TA-007	stock Git cannot clone without trees when a lightweight tag names a commit's root tree; fg sends the tree the client asked for
+unshallow-replaced-tip	any	fetch --unshallow: shallow list \| \['a commit that no ref reaches'\]	docs/GIT_COMPATIBILITY_MATRIX.md DIV-TA-005	a replaced commit that the client still has stays shallow, because fg sends no history that no visible ref reaches; stock Git sends it until it has run git gc

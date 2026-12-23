@@ -430,6 +430,12 @@ Upload-pack's visible-object boundary has an additional deliberate divergence:
   upstream's v0 unreachable-commit diagnostic. Stored-but-unreachable and
   never-stored objects have identical diagnostics; reachable twins still
   succeed. This boundary does not change when the visible advertisement is empty.
+  The same boundary decides `git fetch --unshallow` when the client still has a
+  shallow commit that was replaced on the server, for example by a forced push.
+  Every current branch gets its full history, but the replaced commit stays
+  shallow, because `fg` does not send what no visible ref reaches. Stock Git
+  completes it as long as the commit is still stored and leaves it shallow after
+  `git gc --prune=now` (measured with 2.56.1, SHA-1 and SHA-256).
 - DIV-TA-007: a clone with a filter that leaves trees out (`tree:0`,
   `object:type=commit`, `object:type=tag`, `object:type=blob`) when a
   lightweight tag names the root tree of a commit in the same clone. The client
@@ -798,6 +804,7 @@ command-list | push-cert )`), across SHA-1 and SHA-256
   A parent present only in hidden history and a parent that does not exist emit
   byte-identical refusals. In a non-atomic push, sibling refs with complete
   visible closures still publish; in an atomic push, neither ref publishes.
+  Stock Git 2.56.1 publishes the complete ref even with `--atomic`.
 - **Transaction identity decision:** `shallow` packets are deliberately excluded
   from the sealed `SemanticRequest` and `TxId` because they carry no canonical
   authority and never alter repository state. A byte-identical retry (or an
