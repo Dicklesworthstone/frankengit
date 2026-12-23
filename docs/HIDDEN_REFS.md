@@ -44,7 +44,7 @@ Rules use upstream Git `transfer.hideRefs` semantics:
 
 ## Authority, Coexistence, and Live Reload
 
-- **Sealed transitions & idempotency:** Every `fg hidden-refs set` seals its `expected_epoch`, acting principal, and exact rule list under `--idempotency-key`. Replaying the same key with identical arguments returns the original terminal decision; reusing the same key with different rules or `--expected-epoch` is refused. A wrong `--expected-epoch` is refused (`EvidenceStale`).
+- **Sealed transitions & idempotency:** Every `fg hidden-refs set` seals its `expected_epoch`, acting principal, and exact rule list under `--idempotency-key`. Replaying the same key with identical arguments returns the original terminal decision; reusing the same key with different rules or `--expected-epoch` is refused. A wrong `--expected-epoch` is refused (`EvidenceStale`). Setting exactly the rules that are already in force under a new key is refused with the same code, because nothing would change: compare with `fg hidden-refs show` first.
 - **Branch-protection coexistence:** Hidden-ref policies and branch protection (`fg protection set`) can be installed in either order. Installing hidden refs first preserves them when branch protection is later installed; installing hidden refs after branch protection requires `--principal` to be one of the current branch-protection administrators and preserves all branch-protection rules intact.
 - **Principal attribution:** Every committed transition records a canonical `PrincipalSnapshotRecord`, so `fg hidden-refs show` reports `updated_by` across restarts.
 - **Live reload without restart:** `fg serve-http`, `fg serve-ssh`, and `fg serve` (`git://`) invalidate cached visibility state whenever `RepositoryAuthorityHead.configuration_root` changes, so the updated policy takes effect on the next Git session with no server restart.
@@ -57,7 +57,7 @@ Across stock Git over HTTP, SSH, and `git://` (wire protocols v0, v1, and v2; bo
 1. **Ref advertisements (`ls-remote`, `clone`, `fetch`, `ls-refs`, `receive-pack`):** Hidden refs and their peeled (`^{}`) records are omitted from ref advertisements and symbolic-ref targets.
 2. **Wants by object ID (`upload-pack` v0/v1/v2, `object-info`, negotiation):** Objects reachable solely from hidden refs are refused with the same unknown/unavailable errors as absent objects; `have`/`common` negotiation and `object-info` do not confirm hidden-only tips.
 3. **Bundles and exports (`fg export`, `fg bundle`, ATP transfers):** Hidden refs and hidden-only object closures are excluded from visible exports and bundle generation.
-4. **Push reports (`receive-pack`):** Pushing to a hidden ref is refused with `HiddenRefUnauthorized` before checking old-OID expectations, so the response does not reveal whether the hidden ref exists or disclose its current object ID.
+4. **Push reports (`receive-pack`):** Pushing to a hidden ref is refused with `HiddenRefUnauthorized` before checking old-OID expectations, so the response does not reveal whether the hidden ref exists or disclose its current object ID. An atomic push that names a hidden ref is refused as a whole. Stock Git 2.56.1 still updates the other refs of such a push.
 5. **Restricted sessions and forge reads:** Verified reads, PR/queue/notification/graph views, and restricted error messages omit hidden ref names and hidden-only object IDs unless the client supplied them itself.
 
 ## Explicit Non-Claims (What Hiding Does Not Cover)
