@@ -19,6 +19,7 @@ pub(super) enum Selection {
         id: Digest,
         output: PathBuf,
     },
+    QuarantineOutputStore,
 }
 #[derive(Debug)]
 pub(super) struct Options {
@@ -39,7 +40,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         return Err(USAGE.into());
     }
     let operation = args[0].as_str();
-    if !matches!(operation, "put" | "inspect" | "export") {
+    if !matches!(
+        operation,
+        "put" | "inspect" | "export" | "quarantine-output-store"
+    ) {
         return Err(USAGE.into());
     }
     let root = absolute(&args[1])?;
@@ -82,6 +86,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     | "--check-receipt"
             ),
             "inspect" => name == "--id",
+            "quarantine-output-store" => false,
             _ => matches!(name, "--id" | "--output"),
         };
         if !allowed {
@@ -155,6 +160,11 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             return Err("artifact identity differs from --expected-id; no storage opened".into());
         }
         Selection::Put { source, identity }
+    } else if operation == "quarantine-output-store" {
+        if fields.contains_key("--max-payload-mib") {
+            return Err("unsupported quarantine-output-store option \"--max-payload-mib\"".into());
+        }
+        Selection::QuarantineOutputStore
     } else {
         let id = digest(required("--id")?)?;
         if operation == "inspect" {

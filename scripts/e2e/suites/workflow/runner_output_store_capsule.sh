@@ -97,8 +97,48 @@ wf = (
     b"      - name: emit-artifact\n"
     b"        run: mkdir -p dist; printf 'CAPSULE-E2E-PAYLOAD\\n' > dist/out.txt; printf 'LOG-OK\\n'\n"
 )
+rotate_wf = (
+    b"name: capsule-rotate-e2e\n"
+    b"on: workflow_dispatch\n"
+    b"jobs:\n"
+    b"  j1:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'ROTATE-1\\n' > dist/j1.txt\n"
+    b"  j2:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'ROTATE-2\\n' > dist/j2.txt\n"
+    b"  j3:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'ROTATE-3\\n' > dist/j3.txt\n"
+    b"  j4:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'ROTATE-4\\n' > dist/j4.txt\n"
+    b"  j5:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'ROTATE-5\\n' > dist/j5.txt\n"
+)
+fail_wf = (
+    b"name: capsule-fail-e2e\n"
+    b"on: workflow_dispatch\n"
+    b"jobs:\n"
+    b"  failjob:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: mkdir -p dist; printf 'FAIL-DIAG-PAYLOAD\\n' > dist/diag.txt; exit 7\n"
+)
 wf_oid = write_obj("blob", wf)
-wf_tree = b"100644 capsule.yml\0" + wf_oid
+rotate_wf_oid = write_obj("blob", rotate_wf)
+fail_wf_oid = write_obj("blob", fail_wf)
+wf_tree = (
+    b"100644 capsule.yml\0" + wf_oid
+    + b"100644 fail.yml\0" + fail_wf_oid
+    + b"100644 rotate.yml\0" + rotate_wf_oid
+)
 wf_tree_oid = write_obj("tree", wf_tree)
 gh_tree = b"40000 workflows\0" + wf_tree_oid
 gh_tree_oid = write_obj("tree", gh_tree)
@@ -240,10 +280,213 @@ PY
       --trusted-local --trust-domain "$trust" --id "$out_id" --output "$restored_out" >/dev/null
     fge_assert_eq "CAPSULE-${fmt^^}-006" "CAPSULE-E2E-PAYLOAD" "$(cat "$restored_out")" \
       "restored artifact blob succeeds cleanly (${fmt})"
+
+    # 5. Crossing the per-segment entry limit with --output-store-max-entries 2 rotates
+    #    seamlessly across custody.seg-NNNNNN + custody.chain, keeps archived receipts
+    #    inspectable via fg artifact inspect, and matches its empty-root twin.
+    local rot_store="$work/${fmt}-rot-store"
+    local twin_store="$work/${fmt}-twin-store"
+    mkdir -p "$rot_store" "$twin_store"
+    chmod 700 "$rot_store" "$twin_store"
+    local rot_nonce="88888888888888888888888888888881"
+    local rot_json
+    rot_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/rotate.yml \
+      --run-parent "$runs" \
+      --run-id "$rot_nonce" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$rot_store" \
+      --artifact-logs \
+      --output-store-max-entries 2 \
+      --artifact .github/workflows/rotate.yml:j1:dist/j1.txt \
+      --artifact .github/workflows/rotate.yml:j2:dist/j2.txt \
+      --artifact .github/workflows/rotate.yml:j3:dist/j3.txt \
+      --artifact .github/workflows/rotate.yml:j4:dist/j4.txt \
+      --artifact .github/workflows/rotate.yml:j5:dist/j5.txt)"
+
+    local rot_ids
+    rot_ids="$(python3 - "$rot_json" "$rot_store" <<'PY'
+import json, pathlib, stat, sys
+run = json.loads(sys.argv[1])["run"]
+assert run["succeeded"] is True and run["workspaces_closed"] is True
+assert len(run["artifacts"]) == 5
+for item in run["artifacts"]:
+    assert "output_store_record_missing" not in item, item
+store = pathlib.Path(sys.argv[2])
+os_dirs = [p for p in store.iterdir() if p.is_dir() and p.name.startswith("output-store-")]
+assert len(os_dirs) == 1, os_dirs
+d = os_dirs[0]
+for name in [
+    "custody.fgos",
+    "custody.pin",
+    "custody.chain",
+    "custody.seg-000001.fgos",
+    "custody.seg-000001.pin",
+    "custody.seg-000002.fgos",
+    "custody.seg-000002.pin",
+]:
+    p = d / name
+    assert p.is_file() and stat.S_IMODE(p.stat().st_mode) == 0o600, name
+first_id = run["artifacts"][0]["outputs"][0]["artifact_id_sha256"]
+last_id = run["artifacts"][4]["outputs"][0]["artifact_id_sha256"]
+print(f"{first_id} {last_id}")
+PY
+)"
+    local rot_first_id rot_last_id
+    read -r rot_first_id rot_last_id <<<"$rot_ids"
+    local rot_inspect_ok=0
+    local insp_first insp_last
+    insp_first="$("$fg_bin" artifact inspect "$rot_store" "$tenant" "$repo" "$inc" \
+      --trusted-local --trust-domain "$trust" --id "$rot_first_id")"
+    insp_last="$("$fg_bin" artifact inspect "$rot_store" "$tenant" "$repo" "$inc" \
+      --trusted-local --trust-domain "$trust" --id "$rot_last_id")"
+    python3 - "$insp_first" "$insp_last" <<'PY' && rot_inspect_ok=1
+import json, sys
+for raw in sys.argv[1:]:
+    d = json.loads(raw)
+    assert d["payload_verified"] is True
+    assert isinstance(d["check_receipt"], dict) and d["check_receipt"]["outcome"] == "succeeded", d
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-007" "1" "$rot_inspect_ok" \
+      "5-job workflow crossing --output-store-max-entries 2 rotates cleanly and archived+active receipts remain inspectable (${fmt})"
+
+    local twin_nonce="88888888888888888888888888888882"
+    local twin_json
+    twin_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/rotate.yml \
+      --run-parent "$runs" \
+      --run-id "$twin_nonce" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$twin_store" \
+      --artifact-logs \
+      --artifact .github/workflows/rotate.yml:j1:dist/j1.txt \
+      --artifact .github/workflows/rotate.yml:j2:dist/j2.txt \
+      --artifact .github/workflows/rotate.yml:j3:dist/j3.txt \
+      --artifact .github/workflows/rotate.yml:j4:dist/j4.txt \
+      --artifact .github/workflows/rotate.yml:j5:dist/j5.txt)"
+    local twin_ok=0
+    python3 - "$rot_json" "$twin_json" <<'PY' && twin_ok=1
+import json, sys
+rot = json.loads(sys.argv[1])["run"]
+twin = json.loads(sys.argv[2])["run"]
+assert twin["succeeded"] is True and len(twin["artifacts"]) == 5
+assert [a["outputs"][0]["payload_sha256"] for a in rot["artifacts"]] == [
+    a["outputs"][0]["payload_sha256"] for a in twin["artifacts"]
+]
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-008" "1" "$twin_ok" \
+      "empty-root twin succeeds identically with matching output digests (${fmt})"
+
+    # 6. Corrupt output store omits record non-fatally while reuse is off, and
+    #    fg artifact quarantine-output-store puts the damaged store aside cleanly.
+    local journal_file
+    journal_file="$(find "$store" -maxdepth 2 -type f -name "custody.fgos" | head -n 1)"
+    python3 - "$journal_file" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+b = bytearray(p.read_bytes())
+b[-1] ^= 0xff
+p.write_bytes(bytes(b))
+PY
+    local deg_nonce="88888888888888888888888888888883"
+    local deg_json
+    deg_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/capsule.yml \
+      --run-parent "$runs" \
+      --run-id "$deg_nonce" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$store" \
+      --artifact-logs \
+      --artifact .github/workflows/capsule.yml:build:dist/out.txt)"
+    local deg_ok=0
+    python3 - "$deg_json" "$runs/workflow-${deg_nonce}" <<'PY' && deg_ok=1
+import json, pathlib, sys
+run = json.loads(sys.argv[1])["run"]
+assert run["succeeded"] is True and run["workspaces_closed"] is True
+art = run["artifacts"][0]
+assert art.get("output_store_record_missing") is True, art
+assert "CorruptJournal" in art.get("output_store_omitted_reason", ""), art
+rec = json.loads((pathlib.Path(sys.argv[2]) / "job-000-artifacts.json").read_text())
+assert rec.get("output_store_record_missing") is True, rec
+assert "CorruptJournal" in rec.get("output_store_omitted_reason", ""), rec
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-009" "1" "$deg_ok" \
+      "corrupt output store omits record non-fatally and reports reason while reuse is off (${fmt})"
+
+    local quar_json
+    quar_json="$("$fg_bin" artifact quarantine-output-store "$store" "$tenant" "$repo" "$inc" \
+      --trusted-local --trust-domain "$trust")"
+    local recov_nonce="88888888888888888888888888888884"
+    local recov_json
+    recov_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/capsule.yml \
+      --run-parent "$runs" \
+      --run-id "$recov_nonce" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$store" \
+      --artifact-logs \
+      --artifact .github/workflows/capsule.yml:build:dist/out.txt)"
+    local quar_ok=0
+    python3 - "$quar_json" "$recov_json" "$store" <<'PY' && quar_ok=1
+import json, pathlib, sys
+q = json.loads(sys.argv[1])
+assert q["disposition"] == "quarantined", q
+assert q["evidence_deleted"] is False, q
+q_path = pathlib.Path(bytes.fromhex(q["quarantined_directory_hex"]).decode())
+assert (q_path / "custody.fgos").is_file()
+run = json.loads(sys.argv[2])["run"]
+assert run["succeeded"] is True
+assert "output_store_record_missing" not in run["artifacts"][0], run["artifacts"][0]
+store = pathlib.Path(sys.argv[3])
+live_dirs = [p for p in store.iterdir() if p.is_dir() and p.name.startswith("output-store-") and ".quarantined-" not in p.name]
+assert len(live_dirs) == 1 and (live_dirs[0] / "custody.fgos").is_file()
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-010" "1" "$quar_ok" \
+      "fg artifact quarantine-output-store preserves damaged store and subsequent run starts cleanly (${fmt})"
+
+    # 7. Failed job saving an artifact reports outcome=failed (never refused) and saves output.
+    local fail_nonce="88888888888888888888888888888885"
+    local fail_json=""
+    local fail_exit=0
+    fail_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/fail.yml \
+      --run-parent "$runs" \
+      --run-id "$fail_nonce" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$store" \
+      --artifact-logs \
+      --artifact .github/workflows/fail.yml:failjob:dist/diag.txt)" || fail_exit=$?
+    local fail_diag_id
+    fail_diag_id="$(python3 - "$fail_exit" "$fail_json" <<'PY'
+import json, sys
+exit_code = int(sys.argv[1])
+assert exit_code == 1, exit_code
+run = json.loads(sys.argv[2])["run"]
+assert run["succeeded"] is False
+assert run["execution"]["jobs"][0]["outcome"] == "failed", run["execution"]["jobs"][0]
+assert len(run["artifacts"]) == 1, run["artifacts"]
+print(run["artifacts"][0]["outputs"][0]["artifact_id_sha256"])
+PY
+)"
+    local fail_export="$work/${fmt}-fail-diag.txt"
+    "$fg_bin" artifact export "$store" "$tenant" "$repo" "$inc" \
+      --trusted-local --trust-domain "$trust" --id "$fail_diag_id" --output "$fail_export" >/dev/null
+    fge_assert_eq "CAPSULE-${fmt^^}-011" "FAIL-DIAG-PAYLOAD" "$(cat "$fail_export")" \
+      "failed job with --artifact reports outcome=failed and preserves saved artifact (${fmt})"
   done
 
   fge_phase teardown
-  fge_note summary 'verified live fg workflow run + fg artifact inspect/export + FileOutputStore custody, bit-flip refusal, and cross-trust-domain refusal across SHA-1 and SHA-256'
+  fge_note summary 'verified live fg workflow run + fg artifact inspect/export/quarantine-output-store + chained segment rotation + empty-root twin + non-fatal damaged store + failed-job artifact custody across SHA-1 and SHA-256'
 }
 
 main "$@"

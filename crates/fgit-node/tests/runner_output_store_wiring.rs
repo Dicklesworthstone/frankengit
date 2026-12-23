@@ -846,3 +846,297 @@ jobs:
         assert_eq!(mem % 1024, 0, "VmHWM must be KiB-aligned");
     }
 }
+
+#[test]
+fn output_store_rotates_segments_past_entry_limit_and_keeps_archived_receipts_inspectable() {
+    let workflow = "\
+name: rotate-segments
+on: push
+jobs:
+  j1:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'payload-1\\n' > out1.txt
+  j2:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'payload-2\\n' > out2.txt
+  j3:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'payload-3\\n' > out3.txt
+  j4:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'payload-4\\n' > out4.txt
+  j5:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'payload-5\\n' > out5.txt
+";
+    let fixture = Fixture::new(GitHashAlgorithm::Sha256, workflow);
+    let selections = vec![
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j1", b"out1.txt").unwrap(),
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j2", b"out2.txt").unwrap(),
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j3", b"out3.txt").unwrap(),
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j4", b"out4.txt").unwrap(),
+        TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j5", b"out5.txt").unwrap(),
+    ];
+
+    let rotated_root = fixture.private_dir("rotated-artifacts");
+    let rotated_cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        rotated_root.clone(),
+        selections.clone(),
+        4096,
+        65_536,
+    )
+    .unwrap()
+    .with_output_store_max_entries(2)
+    .unwrap();
+    let run = fixture
+        .execute(&rotated_cfg, 0x81, WorkflowLimits::default())
+        .expect("5-job run crossing entry limit twice must succeed");
+    assert!(run.succeeded());
+    assert_eq!(run.artifacts.len(), 5);
+    for saved in &run.artifacts {
+        assert!(saved.output_store_pin.is_some());
+        assert!(saved.output_store_omitted_reason.is_none());
+    }
+
+    let scope = output_store_scope(
+        run.tenant,
+        run.repository,
+        run.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+    );
+    let store_dir = output_store_directory(&rotated_root, scope);
+    for name in [
+        "custody.fgos",
+        "custody.pin",
+        "custody.chain",
+        "custody.seg-000001.fgos",
+        "custody.seg-000001.pin",
+        "custody.seg-000002.fgos",
+        "custody.seg-000002.pin",
+    ] {
+        let path = store_dir.join(name);
+        let meta = fs::metadata(&path).unwrap_or_else(|e| panic!("missing {name}: {e}"));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+    }
+
+    // Every job's CheckReceipt (including archived segments 1 and 2 as well as active segment 3)
+    // remains verifiable through find_retained_execution_by_receipt_digest.
+    for saved in &run.artifacts {
+        let found = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &rotated_root,
+            run.tenant,
+            run.repository,
+            run.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            saved.check_receipt_id,
+            &|| true,
+        )
+        .expect("receipt lookup across active + archived segments")
+        .expect("receipt must be found");
+        assert_eq!(
+            found
+                .receipt()
+                .evidence()
+                .id()
+                .as_internal_object_id()
+                .digest(),
+            saved.check_receipt_id.bytes()
+        );
+    }
+
+    // Tampering with an archived segment fails closed rather than silently skipping it.
+    let seg1_path = store_dir.join("custody.seg-000001.fgos");
+    let seg1_orig = fs::read(&seg1_path).unwrap();
+    let mut seg1_bad = seg1_orig.clone();
+    *seg1_bad.last_mut().unwrap() ^= 0x01;
+    fs::write(&seg1_path, &seg1_bad).unwrap();
+    let tampered = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+        &rotated_root,
+        run.tenant,
+        run.repository,
+        run.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        run.artifacts[0].check_receipt_id,
+        &|| true,
+    );
+    assert!(matches!(tampered, Err(OutputStoreRefusal::CorruptJournal)));
+    fs::write(&seg1_path, &seg1_orig).unwrap();
+
+    // Paired empty-root twin: exact same workflow succeeds on a clean empty root.
+    let twin_root = fixture.private_dir("empty-twin-artifacts");
+    let twin_cfg =
+        TrustedWorkflowArtifactConfig::new_with_logs(twin_root, selections, 4096, 65_536).unwrap();
+    let twin = fixture
+        .execute(&twin_cfg, 0x82, WorkflowLimits::default())
+        .expect("empty-root twin must succeed");
+    assert!(twin.succeeded());
+    assert_eq!(twin.artifacts.len(), 5);
+    for (rotated_art, twin_art) in run.artifacts.iter().zip(twin.artifacts.iter()) {
+        assert_eq!(
+            rotated_art.outputs[0].payload_sha256,
+            twin_art.outputs[0].payload_sha256
+        );
+    }
+}
+
+#[test]
+fn damaged_output_store_omits_record_non_fatally_while_reuse_off_and_quarantine_recovers() {
+    let workflow = "\
+name: damaged-store-recovery
+on: push
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'good-output\\n' > out.bin; printf 'good-log\\n'
+";
+    let fixture = Fixture::new(GitHashAlgorithm::Sha256, workflow);
+    let store_root = fixture.private_dir("damaged-artifacts");
+    let artifact_cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        store_root.clone(),
+        vec![TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"out.bin").unwrap()],
+        4096,
+        16_384,
+    )
+    .unwrap();
+    let baseline = fixture
+        .execute(&artifact_cfg, 0x91, WorkflowLimits::default())
+        .expect("baseline run");
+    assert!(baseline.succeeded());
+    assert!(baseline.artifacts[0].output_store_pin.is_some());
+
+    // Corrupt custody.fgos in place.
+    let scope = output_store_scope(
+        baseline.tenant,
+        baseline.repository,
+        baseline.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+    );
+    let store_dir = output_store_directory(&store_root, scope);
+    let journal_path = store_dir.join("custody.fgos");
+    let mut bad_bytes = fs::read(&journal_path).unwrap();
+    *bad_bytes.last_mut().unwrap() ^= 0xff;
+    fs::write(&journal_path, &bad_bytes).unwrap();
+
+    // 1. Artifact + log run against damaged store MUST STILL SUCCEED while reuse is off,
+    //    reporting output_store_record_missing + reason in run JSON and job receipt.
+    let degraded = fixture
+        .execute(&artifact_cfg, 0x92, WorkflowLimits::default())
+        .expect("damaged output store must not turn a successful job into a failed one");
+    assert!(degraded.succeeded());
+    assert_eq!(degraded.artifacts.len(), 1);
+    assert!(degraded.artifacts[0].output_store_pin.is_none());
+    let reason = degraded.artifacts[0]
+        .output_store_omitted_reason
+        .as_deref()
+        .expect("omitted reason must be reported");
+    assert!(reason.contains("CorruptJournal"), "{reason}");
+    assert!(reason.contains("quarantine-output-store"), "{reason}");
+    let run_json = degraded.to_json();
+    assert!(run_json.contains("\"output_store_record_missing\":true"));
+    assert!(run_json.contains("CorruptJournal"));
+    let receipt_json =
+        fs::read_to_string(degraded.run_directory.join("job-000-artifacts.json")).unwrap();
+    assert!(receipt_json.contains("\"output_store_record_missing\":true"));
+    assert!(receipt_json.contains("CorruptJournal"));
+
+    // 2. Logs-only run against the same damaged store MUST ALSO SUCCEED and report why.
+    let logs_only_cfg =
+        TrustedWorkflowArtifactConfig::new_with_logs(store_root.clone(), vec![], 4096, 16_384)
+            .unwrap();
+    let degraded_logs = fixture
+        .execute(&logs_only_cfg, 0x93, WorkflowLimits::default())
+        .expect("logs-only run against damaged store must still succeed");
+    assert!(degraded_logs.succeeded());
+    assert_eq!(degraded_logs.artifact_logs.len(), 1);
+    assert!(degraded_logs.artifact_logs[0].output_store_pin.is_none());
+    assert!(
+        degraded_logs.artifact_logs[0]
+            .output_store_omitted_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CorruptJournal"))
+    );
+    let log_receipt_json =
+        fs::read_to_string(degraded_logs.run_directory.join("job-000-logs.json")).unwrap();
+    assert!(log_receipt_json.contains("\"output_store_record_missing\":true"));
+
+    // 3. Quarantine the damaged store without deleting any files, then recover cleanly.
+    let quarantined = TrustedWorkflowArtifactConfig::quarantine_damaged_output_store(
+        &store_root,
+        baseline.tenant,
+        baseline.repository,
+        baseline.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+    )
+    .expect("quarantine succeeds")
+    .expect("damaged store directory was moved aside");
+    assert!(!store_dir.exists());
+    assert_eq!(
+        fs::read(quarantined.join("custody.fgos")).unwrap(),
+        bad_bytes
+    );
+
+    let recovered = fixture
+        .execute(&artifact_cfg, 0x94, WorkflowLimits::default())
+        .expect("run after quarantine starts a fresh healthy output store");
+    assert!(recovered.succeeded());
+    assert!(recovered.artifacts[0].output_store_pin.is_some());
+    assert!(recovered.artifacts[0].output_store_omitted_reason.is_none());
+    assert!(!recovered.to_json().contains("output_store_record_missing"));
+}
+
+#[test]
+fn failed_job_with_selected_artifact_reports_failed_not_refused_and_preserves_output() {
+    let workflow = "\
+name: failed-with-artifact
+on: push
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'failure-diag\\n' > diag.bin; exit 7
+";
+    let fixture = Fixture::new(GitHashAlgorithm::Sha256, workflow);
+    let store_root = fixture.private_dir("failed-artifacts");
+    let cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        store_root.clone(),
+        vec![TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"diag.bin").unwrap()],
+        4096,
+        16_384,
+    )
+    .unwrap();
+    let run = fixture
+        .execute(&cfg, 0x95, WorkflowLimits::default())
+        .expect("failed job settles cleanly");
+    assert!(!run.succeeded());
+    assert_eq!(
+        run.execution.jobs[0].outcome,
+        fgit_runner::workflow::JobOutcome::Failed
+    );
+    assert_eq!(run.artifacts.len(), 1);
+    assert!(run.artifacts[0].output_store_pin.is_none());
+    assert!(run.artifacts[0].output_store_omitted_reason.is_none());
+    assert_eq!(run.artifact_logs.len(), 1);
+
+    let local_store = LocalArtifactStore::open(
+        &store_root,
+        ArtifactScope::new(
+            run.tenant,
+            run.repository,
+            run.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let op = ArtifactOperation::new(1024 * 1024, Duration::from_secs(30), &|| true).unwrap();
+    let (_, bytes) = local_store
+        .read_payload(&run.artifacts[0].outputs[0].artifact_id, &op)
+        .expect("saved artifact from failed job remains readable");
+    assert_eq!(bytes, b"failure-diag\n");
+}

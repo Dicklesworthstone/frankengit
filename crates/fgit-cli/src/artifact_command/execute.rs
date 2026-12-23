@@ -18,6 +18,9 @@ pub(super) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
+    if matches!(options.selection, Selection::QuarantineOutputStore) {
+        return run_quarantine_output_store(options, live, out, err);
+    }
     match perform(options, timeout, live) {
         Ok(receipt) => output::completed(out, err, &receipt),
         Err(error) => {
@@ -25,6 +28,7 @@ pub(super) fn run(
             let id = match &options.selection {
                 Selection::Put { identity, .. } => identity.artifact_id(),
                 Selection::Inspect { id } | Selection::Export { id, .. } => id,
+                Selection::QuarantineOutputStore => unreachable!("handled above"),
             };
             output::error(
                 err,
@@ -76,6 +80,7 @@ fn perform(
             "created",
             None,
         ),
+        Selection::QuarantineOutputStore => unreachable!("handled in run()"),
     };
     // Do not reinterpret a late stop/output failure as rollback of a durable link.
     Ok(output::receipt(
@@ -89,6 +94,57 @@ fn perform(
 }
 
 #[cfg(target_os = "linux")]
+fn run_quarantine_output_store(
+    options: &Options,
+    live: &dyn Fn() -> bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if !live() {
+        return output::error(err, "refused", "request stopped before quarantine", 2);
+    }
+    let scope = fgit_node::output_store_scope(
+        options.tenant,
+        options.repository,
+        options.incarnation,
+        &options.trust,
+    );
+    let store_dir = fgit_node::output_store_directory(&options.root, scope);
+    match fgit_node::TrustedWorkflowArtifactConfig::quarantine_damaged_output_store(
+        &options.root,
+        options.tenant,
+        options.repository,
+        options.incarnation,
+        &options.trust,
+    ) {
+        Ok(quarantined) => {
+            let receipt = output::quarantine_output_store_receipt(
+                options,
+                &store_dir,
+                quarantined.as_deref(),
+            );
+            output::completed(out, err, &receipt)
+        }
+        Err(error) => output::error(err, "refused", &error, 2),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_quarantine_output_store(
+    _options: &Options,
+    _live: &dyn Fn() -> bool,
+    _out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    output::error(
+        err,
+        "unsupported_platform",
+        "output store quarantine requires Linux; no fallback selected",
+        2,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn load_check_receipt_json(
     options: &Options,
     identity: &fgit_object_fabric::ArtifactIdentity,
@@ -97,43 +153,22 @@ fn load_check_receipt_json(
     let Some(receipt_digest) = identity.check_receipt_id() else {
         return Ok(None);
     };
-    let scope = fgit_node::output_store_scope(
-        options.tenant,
-        options.repository,
-        options.incarnation,
-        &options.trust,
-    );
-    let store_dir = fgit_node::output_store_directory(&options.root, scope);
-    let journal_path = store_dir.join("custody.fgos");
-    match fs::symlink_metadata(&journal_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(ArtifactStorageError::Io {
-                operation: "inspect check receipt output store",
-                kind: err.kind(),
-            });
-        }
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(ArtifactStorageError::UnsafePath);
-        }
-        Ok(_) => {}
-    }
-    let output_store = fgit_node::open_output_store_custody(
-        &options.root,
-        options.tenant,
-        options.repository,
-        options.incarnation,
-        &options.trust,
-        None,
-        live,
-    )
-    .map_err(|_| ArtifactStorageError::InvalidEncoding)?;
-    let trust = fgit_runner::RunnerText::parse("trust_domain", &options.trust)
-        .map(fgit_runner::TrustDomain::new)
-        .map_err(|_| ArtifactStorageError::UnsafePath)?;
-    let found = output_store
-        .retained_execution_by_receipt_digest(&trust, *receipt_digest)
-        .map_err(|_| ArtifactStorageError::InvalidEncoding)?;
+    let found =
+        fgit_node::TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &options.root,
+            options.tenant,
+            options.repository,
+            options.incarnation,
+            &options.trust,
+            *receipt_digest,
+            live,
+        )
+        .map_err(|refusal| match refusal {
+            fgit_runner::output_store::OutputStoreRefusal::Cancelled => {
+                ArtifactStorageError::Cancelled
+            }
+            _ => ArtifactStorageError::InvalidEncoding,
+        })?;
     Ok(found.map(|execution| output::format_check_receipt(execution.receipt())))
 }
 

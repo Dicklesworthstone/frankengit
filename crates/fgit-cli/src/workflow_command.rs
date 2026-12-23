@@ -37,6 +37,7 @@ const USAGE: &str = "usage: fg workflow run <storage-root> <tenant-id> <reposito
   [--artifact-logs] [--artifact <workflow:job:output> ...]
   [--artifact-hex <workflow-path-hex:job:output-path-hex> ...]
   [--max-artifact-mib <1..64>] [--max-artifact-total-mib <1..512>]
+  [--output-store-max-entries <1..16384>]
   [--artifact-input <workflow:consumer:producer:output:destination> ...]
   [--artifact-retained-input <workflow:consumer:manifest-sha256:artifact-sha256:output:destination> ...]
   [--artifact-retained-input-hex <workflow-hex:consumer:manifest-sha256:artifact-sha256:output-hex:destination-hex> ...]
@@ -273,6 +274,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 | "--artifact-hex"
                 | "--max-artifact-mib"
                 | "--max-artifact-total-mib"
+                | "--output-store-max-entries"
                 | "--artifact-input"
                 | "--artifact-input-hex"
                 | "--artifact-retained-input"
@@ -998,10 +1000,13 @@ mod tests {
             "2".into(),
             "--max-artifact-total-mib".into(),
             "3".into(),
+            "--output-store-max-entries".into(),
+            "4".into(),
         ]);
         let options = parse(&input).unwrap();
         let contract = options.artifacts.unwrap().node_config().unwrap();
         assert!(!contract.capture_logs());
+        assert_eq!(contract.output_store_max_entries(), Some(4));
         assert_eq!(
             contract.root(),
             std::path::Path::new("/not-opened-artifact-root")

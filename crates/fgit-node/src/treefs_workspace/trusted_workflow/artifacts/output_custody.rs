@@ -19,11 +19,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_resource::kinds::{ContainmentClass, ExitClass, RunnerReaped};
 use fgit_runner::output_store::{
     FileOutputStore, OutputStoreLimits, OutputStorePin, OutputStoreRefusal, OutputStoreScope,
+    RetainedOutputExecution,
 };
 use fgit_runner::workflow::{JobOutcome, JobReport, StepProcessUsage};
 use fgit_runner::{
@@ -52,6 +54,12 @@ const LOG_ROOT_DOMAIN: &[u8] = b"frankengit/trusted-workflow-log-root/v1\0";
 const SPOT_CHECK_SEED_DOMAIN: &[u8] = b"frankengit/trusted-workflow-spot-check-seed/v1\0";
 const PIN_MAGIC: &[u8; 8] = b"FGOP0001";
 const PIN_BYTES: usize = 8 + 8 + 32;
+const CHAIN_MAGIC: &[u8; 8] = b"FGOC0001";
+const CHAIN_LINK_DOMAIN: &[u8] = b"frankengit/trusted-workflow-output-store-chain/v1\0";
+const CHAIN_HEADER_BYTES: usize = 8 + 32;
+const CHAIN_ENTRY_BYTES: usize = 8 + 8 + 32 + 32;
+const MAX_ARCHIVED_SEGMENTS: usize = 100_000;
+const HEADER_BYTES: u64 = 72;
 const POLICY_EPOCH_V1: &str = "trusted-local-policy-epoch-v1";
 const TOOLCHAIN_V1: &str = "fgit-trusted-local/v1";
 
@@ -204,15 +212,22 @@ pub fn read_output_store_pin(
 ) -> Result<Option<OutputStorePin>, OutputStoreRefusal> {
     let scope = output_store_scope(tenant, repository, incarnation, trust_domain);
     let dir = output_store_directory(artifact_root, scope);
-    let pin_path = dir.join("custody.pin");
-    match fs::symlink_metadata(&pin_path) {
+    read_pin_file(&dir.join("custody.pin"))
+}
+
+fn read_pin_file(pin_path: &Path) -> Result<Option<OutputStorePin>, OutputStoreRefusal> {
+    match fs::symlink_metadata(pin_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(OutputStoreRefusal::StorageUnavailable),
         Ok(meta) => {
-            if !meta.file_type().is_file() || meta.len() != PIN_BYTES as u64 {
+            if !meta.file_type().is_file()
+                || (meta.mode() & 0o077) != 0
+                || meta.nlink() != 1
+                || meta.len() != PIN_BYTES as u64
+            {
                 return Err(OutputStoreRefusal::CorruptJournal);
             }
-            let bytes = fs::read(&pin_path).map_err(|_| OutputStoreRefusal::StorageUnavailable)?;
+            let bytes = fs::read(pin_path).map_err(|_| OutputStoreRefusal::StorageUnavailable)?;
             decode_pin(&bytes).map(Some)
         }
     }
@@ -249,6 +264,153 @@ pub fn open_output_store_custody(
         pin,
         live,
     )
+}
+
+/// Searches the active output store segment and any chained archived segments
+/// (`custody.seg-NNNNNN.fgos`, verified against `custody.chain` and their
+/// segment pins) for a retained execution matching `receipt_digest`.
+///
+/// Returns `Ok(None)` when no output store exists for the scope (including
+/// after a damaged store has been quarantined) or when the digest is absent.
+/// Fails closed if the active segment, chain file, or any checked archived
+/// segment is damaged, mismatched in scope, or rolled back.
+pub(super) fn find_retained_execution_by_receipt_digest(
+    artifact_root: &Path,
+    tenant: TenantId,
+    repository: RepositoryId,
+    incarnation: RepositoryIncarnationId,
+    trust_domain: &str,
+    receipt_digest: Digest,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<RetainedOutputExecution>, OutputStoreRefusal> {
+    if !live() {
+        return Err(OutputStoreRefusal::Cancelled);
+    }
+    let scope = output_store_scope(tenant, repository, incarnation, trust_domain);
+    let dir = output_store_directory(artifact_root, scope);
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(OutputStoreRefusal::StorageUnavailable),
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || (meta.mode() & 0o077) != 0 {
+                return Err(OutputStoreRefusal::StorageUnavailable);
+            }
+        }
+    }
+    let trust = TrustDomain::new(
+        RunnerText::parse("trust_domain", trust_domain)
+            .map_err(|_| OutputStoreRefusal::StorageUnavailable)?,
+    );
+    let journal_path = dir.join("custody.fgos");
+    match fs::symlink_metadata(&journal_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(OutputStoreRefusal::StorageUnavailable),
+        Ok(_) => {
+            let pin = read_pin_file(&dir.join("custody.pin"))?;
+            let store = FileOutputStore::open(
+                &journal_path,
+                scope,
+                OutputStoreLimits::default(),
+                pin,
+                live,
+            )?;
+            if let Some(found) =
+                store.retained_execution_by_receipt_digest(&trust, receipt_digest)?
+            {
+                return Ok(Some(found.clone()));
+            }
+            drop(store);
+        }
+    }
+    let chain = read_segment_chain(&dir, scope)?;
+    for entry in chain.iter().rev() {
+        if !live() {
+            return Err(OutputStoreRefusal::Cancelled);
+        }
+        let seg_pin_path = dir.join(segment_pin_name(entry.segment_number));
+        let seg_journal_path = dir.join(segment_journal_name(entry.segment_number));
+        let stored_pin = read_pin_file(&seg_pin_path)?.ok_or(OutputStoreRefusal::CorruptJournal)?;
+        if stored_pin != entry.archived_pin {
+            return Err(OutputStoreRefusal::CheckpointMismatch);
+        }
+        let seg_store = FileOutputStore::open(
+            &seg_journal_path,
+            scope,
+            OutputStoreLimits::default(),
+            Some(entry.archived_pin),
+            live,
+        )?;
+        if let Some(found) =
+            seg_store.retained_execution_by_receipt_digest(&trust, receipt_digest)?
+        {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Moves a damaged or unwanted output-store directory aside to a sibling
+/// timestamped `.quarantined-*` directory beneath `artifact_root` without
+/// deleting any files or modifying stored artifact payloads, then synchronizes
+/// `artifact_root` so future workflow runs can start a fresh output store.
+///
+/// Returns `Ok(None)` when no output-store directory exists for the scope.
+pub(super) fn quarantine_damaged_output_store(
+    artifact_root: &Path,
+    tenant: TenantId,
+    repository: RepositoryId,
+    incarnation: RepositoryIncarnationId,
+    trust_domain: &str,
+) -> Result<Option<PathBuf>, String> {
+    validate_trust_domain(trust_domain).map_err(str::to_owned)?;
+    if !artifact_root.is_absolute() {
+        return Err("artifact root must be an absolute private directory".into());
+    }
+    let root_meta = fs::symlink_metadata(artifact_root)
+        .map_err(|e| format!("inspect artifact root for output store quarantine: {e}"))?;
+    if !root_meta.file_type().is_dir() || (root_meta.mode() & 0o077) != 0 {
+        return Err("artifact root must be a private 0700 directory".into());
+    }
+    let scope = output_store_scope(tenant, repository, incarnation, trust_domain);
+    let dir = output_store_directory(artifact_root, scope);
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("inspect output store directory: {error}")),
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || (meta.mode() & 0o077) != 0 {
+                return Err("output store directory must be a private 0700 directory".into());
+            }
+        }
+    }
+    let base_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "invalid output store directory name".to_owned())?;
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let pid = std::process::id();
+    for seq in 0u32..1000 {
+        let candidate =
+            artifact_root.join(format!("{base_name}.quarantined-{unix_secs}-{pid}-{seq}"));
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(&dir, &candidate)
+                    .map_err(|e| format!("move damaged output store into quarantine: {e}"))?;
+                File::open(artifact_root)
+                    .and_then(|root| root.sync_all())
+                    .map_err(|e| {
+                        format!("sync artifact root after output store quarantine: {e}")
+                    })?;
+                return Ok(Some(candidate));
+            }
+            Err(error) => {
+                return Err(format!("inspect quarantine destination: {error}"));
+            }
+            Ok(_) => {}
+        }
+    }
+    Err("could not allocate unique quarantine directory name".into())
 }
 
 /// Canonical lowered step identifier derived for a workflow job ID.
@@ -532,85 +694,724 @@ pub(super) const fn check_receipt_digest(receipt: &CheckReceipt) -> Digest {
     Digest::new(internal.algorithm(), *internal.digest())
 }
 
-/// Persists one successful `(capsule, check_receipt)` into the isolated
-/// [`FileOutputStore`] root-last, enforcing anti-rollback via `custody.pin`.
-pub(super) fn record_in_file_output_store(
-    artifact_root: &Path,
-    tenant: TenantId,
-    repository: RepositoryId,
-    incarnation: RepositoryIncarnationId,
-    trust_domain: &str,
-    run_id: [u8; 16],
-    job_index: usize,
-    job_id: &str,
-    capsule: &BuildInputCapsule,
-    receipt: &CheckReceipt,
-    live: &dyn Fn() -> bool,
-) -> Result<OutputStorePin, String> {
-    if !live() {
-        return Err("request stopped before output store custody publication".into());
+/// Outcome of recording a successful execution into the run-scoped output store.
+///
+/// While `cache_reuse_authorized == false`, non-cancellation store failures
+/// (e.g. a damaged journal or unavailable filesystem) omit the record and report
+/// why rather than turning a successful job into a failed/refused one.
+pub(super) enum OutputStoreRecordOutcome {
+    Recorded(OutputStorePin),
+    Omitted { reason: String },
+}
+
+enum RunOutputStoreState {
+    Unopened,
+    Open {
+        store: FileOutputStore,
+        pin_synced: bool,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Holds at most ONE open [`FileOutputStore`] handle for an entire workflow run
+/// so per-job recording is O(1) rather than replaying the journal on every job,
+/// automatically rotates full segments into a hash-chained archive
+/// (`custody.seg-NNNNNN.{fgos,pin}` + `custody.chain`), and caches fatal
+/// non-cancellation open errors for the remainder of the run.
+pub(super) struct RunOutputStoreSession {
+    artifact_root: PathBuf,
+    scope: OutputStoreScope,
+    dir: PathBuf,
+    trust_domain: String,
+    limits: OutputStoreLimits,
+    state: RunOutputStoreState,
+}
+
+impl RunOutputStoreSession {
+    pub(super) fn new(
+        artifact_root: PathBuf,
+        tenant: TenantId,
+        repository: RepositoryId,
+        incarnation: RepositoryIncarnationId,
+        trust_domain: String,
+        limits: OutputStoreLimits,
+    ) -> Self {
+        let scope = output_store_scope(tenant, repository, incarnation, &trust_domain);
+        let dir = output_store_directory(&artifact_root, scope);
+        Self {
+            artifact_root,
+            scope,
+            dir,
+            trust_domain,
+            limits,
+            state: RunOutputStoreState::Unopened,
+        }
     }
-    let scope = output_store_scope(tenant, repository, incarnation, trust_domain);
-    let dir = output_store_directory(artifact_root, scope);
-    ensure_private_directory(artifact_root, &dir)?;
-    let journal_path = dir.join("custody.fgos");
-    let pin_path = dir.join("custody.pin");
-    let limits = OutputStoreLimits::default();
 
-    let mut store = match fs::symlink_metadata(&journal_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&pin_path).is_ok() {
-                return Err(
-                    "output store custody journal missing while anti-rollback pin exists".into(),
-                );
+    pub(super) fn record(
+        &mut self,
+        run_id: [u8; 16],
+        job_index: usize,
+        job_id: &str,
+        capsule: &BuildInputCapsule,
+        receipt: &CheckReceipt,
+        live: &dyn Fn() -> bool,
+    ) -> Result<OutputStoreRecordOutcome, String> {
+        if !live() {
+            return Err("request stopped before output store custody publication".into());
+        }
+        if let Some(reason) = self.ensure_open(live)? {
+            return Ok(OutputStoreRecordOutcome::Omitted { reason });
+        }
+
+        let trust = match RunnerText::parse("trust_domain", &self.trust_domain) {
+            Ok(text) => TrustDomain::new(text),
+            Err(error) => {
+                let reason = format!("runner trust domain: {error}");
+                return Ok(self.mark_unavailable(reason));
             }
-            FileOutputStore::create(&journal_path, scope, limits)
-                .map_err(|e| format!("create output store: {e}"))?
-        }
-        Err(error) => return Err(format!("inspect output store journal: {error}")),
-        Ok(_) => {
-            let minimum =
-                read_output_store_pin(artifact_root, tenant, repository, incarnation, trust_domain)
-                    .map_err(|e| format!("read output store pin: {e}"))?;
-            FileOutputStore::open(&journal_path, scope, limits, minimum, live)
-                .map_err(|e| format!("open output store: {e}"))?
-        }
-    };
+        };
+        let step = match lowered_job_step(job_id) {
+            Ok(step) => step,
+            Err(error) => return Ok(self.mark_unavailable(error)),
+        };
 
-    let trust = TrustDomain::new(
-        RunnerText::parse("trust_domain", trust_domain)
-            .map_err(|e| format!("runner trust domain: {e}"))?,
-    );
-    let step = lowered_job_step(job_id)?;
-    let already_retained = store
-        .retained_execution(&trust, capsule, &step)
-        .map_err(|e| format!("inspect retained execution: {e}"))?
-        .is_some();
+        let pin_path = self.dir.join("custody.pin");
+        let already_retained = match &self.state {
+            RunOutputStoreState::Open { store, .. } => {
+                match store.retained_execution(&trust, capsule, &step) {
+                    Ok(found) => found.is_some(),
+                    Err(OutputStoreRefusal::Cancelled) => {
+                        return Err("request stopped while inspecting output store".into());
+                    }
+                    Err(error) => {
+                        let reason = format_custody_omission("inspect retained execution", error);
+                        return Ok(self.mark_unavailable(reason));
+                    }
+                }
+            }
+            RunOutputStoreState::Unavailable { reason } => {
+                return Ok(OutputStoreRecordOutcome::Omitted {
+                    reason: reason.clone(),
+                });
+            }
+            RunOutputStoreState::Unopened => {
+                return Ok(self.mark_unavailable(
+                    "output store session unexpectedly closed before record".into(),
+                ));
+            }
+        };
 
-    if !already_retained {
+        if already_retained {
+            let (pin, need_pin_sync) = match &self.state {
+                RunOutputStoreState::Open { store, pin_synced } => (store.pin(), !*pin_synced),
+                _ => unreachable!("state checked above"),
+            };
+            if need_pin_sync {
+                match write_pin_atomic(&self.dir, &pin_path, pin, live) {
+                    Ok(()) => {
+                        if let RunOutputStoreState::Open { pin_synced, .. } = &mut self.state {
+                            *pin_synced = true;
+                        }
+                    }
+                    Err(error) if !live() => return Err(error),
+                    Err(error) => return Ok(self.mark_unavailable(error)),
+                }
+            }
+            return Ok(OutputStoreRecordOutcome::Recorded(pin));
+        }
+
         let seed = Commitment::of_bytes(SPOT_CHECK_SEED_DOMAIN);
-        let schedule = SpotCheckSchedule::new(0, 1, seed)
-            .map_err(|e| format!("output store schedule: {e}"))?;
-        let record_policy = ReusePolicy::new(vec![step.step_id().clone()], schedule)
-            .map_err(|e| format!("output store record policy: {e}"))?;
-        let exec_run_id = ExecutionRunId::parse(&format!("run-{}-j{job_index:03}", hex(&run_id)))
-            .map_err(|e| format!("output store run id: {e}"))?;
-        store
-            .record_execution(
-                trust,
+        let schedule = match SpotCheckSchedule::new(0, 1, seed) {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                return Ok(self.mark_unavailable(format!("output store schedule: {error}")));
+            }
+        };
+        let record_policy = match ReusePolicy::new(vec![step.step_id().clone()], schedule) {
+            Ok(policy) => policy,
+            Err(error) => {
+                return Ok(self.mark_unavailable(format!("output store record policy: {error}")));
+            }
+        };
+        let exec_run_id =
+            match ExecutionRunId::parse(&format!("run-{}-j{job_index:03}", hex(&run_id))) {
+                Ok(id) => id,
+                Err(error) => {
+                    return Ok(self.mark_unavailable(format!("output store run id: {error}")));
+                }
+            };
+
+        let record_result = match &mut self.state {
+            RunOutputStoreState::Open { store, .. } => store.record_execution(
+                trust.clone(),
                 capsule,
                 &step,
                 &record_policy,
-                exec_run_id,
+                exec_run_id.clone(),
                 receipt,
                 live,
-            )
-            .map_err(|e| format!("record output store execution: {e}"))?;
+            ),
+            _ => unreachable!("state checked above"),
+        };
+
+        match record_result {
+            Ok(()) => {
+                let pin = match &self.state {
+                    RunOutputStoreState::Open { store, .. } => store.pin(),
+                    _ => unreachable!("state checked above"),
+                };
+                match write_pin_atomic(&self.dir, &pin_path, pin, live) {
+                    Ok(()) => {
+                        if let RunOutputStoreState::Open { pin_synced, .. } = &mut self.state {
+                            *pin_synced = true;
+                        }
+                        Ok(OutputStoreRecordOutcome::Recorded(pin))
+                    }
+                    Err(error) if !live() => Err(error),
+                    Err(error) => Ok(self.mark_unavailable(error)),
+                }
+            }
+            Err(OutputStoreRefusal::Cancelled) => {
+                Err("request stopped during output store custody record".into())
+            }
+            Err(OutputStoreRefusal::JournalFull) => {
+                let can_rotate = matches!(
+                    &self.state,
+                    RunOutputStoreState::Open { store, .. } if store.pin().byte_len() > HEADER_BYTES
+                );
+                if !can_rotate {
+                    return Ok(self.mark_unavailable(format_custody_omission(
+                        "record output store execution",
+                        OutputStoreRefusal::JournalFull,
+                    )));
+                }
+                let previous = match std::mem::replace(
+                    &mut self.state,
+                    RunOutputStoreState::Unavailable {
+                        reason: "output store segment rotation interrupted".into(),
+                    },
+                ) {
+                    RunOutputStoreState::Open { store, .. } => store,
+                    _ => unreachable!("state checked above"),
+                };
+                let mut rotated =
+                    match rotate_active_segment(&self.dir, self.scope, self.limits, previous, live)
+                    {
+                        Ok(fresh) => fresh,
+                        Err(error) if !live() => return Err(error),
+                        Err(error) => return Ok(self.mark_unavailable(error)),
+                    };
+                match rotated.record_execution(
+                    trust,
+                    capsule,
+                    &step,
+                    &record_policy,
+                    exec_run_id,
+                    receipt,
+                    live,
+                ) {
+                    Ok(()) => {
+                        let pin = rotated.pin();
+                        match write_pin_atomic(&self.dir, &pin_path, pin, live) {
+                            Ok(()) => {
+                                self.state = RunOutputStoreState::Open {
+                                    store: rotated,
+                                    pin_synced: true,
+                                };
+                                Ok(OutputStoreRecordOutcome::Recorded(pin))
+                            }
+                            Err(error) if !live() => Err(error),
+                            Err(error) => Ok(self.mark_unavailable(error)),
+                        }
+                    }
+                    Err(OutputStoreRefusal::Cancelled) => {
+                        Err("request stopped during rotated output store custody record".into())
+                    }
+                    Err(error) => {
+                        let reason =
+                            format_custody_omission("record rotated output store execution", error);
+                        Ok(self.mark_unavailable(reason))
+                    }
+                }
+            }
+            Err(error) => {
+                let reason = format_custody_omission("record output store execution", error);
+                Ok(self.mark_unavailable(reason))
+            }
+        }
     }
 
-    let pin = store.pin();
-    write_pin_atomic(&dir, &pin_path, pin, live)?;
-    Ok(pin)
+    fn mark_unavailable(&mut self, reason: String) -> OutputStoreRecordOutcome {
+        self.state = RunOutputStoreState::Unavailable {
+            reason: reason.clone(),
+        };
+        OutputStoreRecordOutcome::Omitted { reason }
+    }
+
+    /// Lazily opens or creates the active [`FileOutputStore`] once per run.
+    /// Returns `Ok(None)` when `self.state` is now `Open`, `Ok(Some(reason))`
+    /// when non-cancellation storage damage prevents recording, or `Err` on
+    /// cooperative cancellation.
+    fn ensure_open(&mut self, live: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+        match &self.state {
+            RunOutputStoreState::Open { .. } => return Ok(None),
+            RunOutputStoreState::Unavailable { reason } => return Ok(Some(reason.clone())),
+            RunOutputStoreState::Unopened => {}
+        }
+        if !live() {
+            return Err("request stopped before opening output store".into());
+        }
+        if let Err(error) = ensure_private_directory(&self.artifact_root, &self.dir) {
+            if !live() {
+                return Err(error);
+            }
+            self.state = RunOutputStoreState::Unavailable {
+                reason: error.clone(),
+            };
+            return Ok(Some(error));
+        }
+
+        let journal_path = self.dir.join("custody.fgos");
+        let pin_path = self.dir.join("custody.pin");
+        match fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let existing_pin = match read_pin_file(&pin_path) {
+                    Ok(pin) => pin,
+                    Err(refusal) => {
+                        let reason = format_custody_omission("read output store pin", refusal);
+                        self.state = RunOutputStoreState::Unavailable {
+                            reason: reason.clone(),
+                        };
+                        return Ok(Some(reason));
+                    }
+                };
+                if let Some(pin) = existing_pin {
+                    // Recover only if a prior crash happened right between
+                    // updating custody.chain and creating the fresh segment.
+                    let interrupted_rotation =
+                        verify_interrupted_rotation(&self.dir, self.scope, pin, live)?;
+                    if !interrupted_rotation {
+                        let reason = "output store custody journal missing while anti-rollback pin exists; run `fg artifact quarantine-output-store` to set aside the damaged store and continue".to_owned();
+                        self.state = RunOutputStoreState::Unavailable {
+                            reason: reason.clone(),
+                        };
+                        return Ok(Some(reason));
+                    }
+                }
+                match FileOutputStore::create(&journal_path, self.scope, self.limits) {
+                    Ok(store) => {
+                        let pin = store.pin();
+                        match write_pin_atomic(&self.dir, &pin_path, pin, live) {
+                            Ok(()) => {
+                                self.state = RunOutputStoreState::Open {
+                                    store,
+                                    pin_synced: true,
+                                };
+                                Ok(None)
+                            }
+                            Err(error) if !live() => Err(error),
+                            Err(error) => {
+                                self.state = RunOutputStoreState::Unavailable {
+                                    reason: error.clone(),
+                                };
+                                Ok(Some(error))
+                            }
+                        }
+                    }
+                    Err(OutputStoreRefusal::Cancelled) => {
+                        Err("request stopped while creating output store".into())
+                    }
+                    Err(refusal) => {
+                        let reason = format_custody_omission("create output store", refusal);
+                        self.state = RunOutputStoreState::Unavailable {
+                            reason: reason.clone(),
+                        };
+                        Ok(Some(reason))
+                    }
+                }
+            }
+            Err(error) => {
+                let reason = format!("inspect output store journal: {error}");
+                self.state = RunOutputStoreState::Unavailable {
+                    reason: reason.clone(),
+                };
+                Ok(Some(reason))
+            }
+            Ok(_) => {
+                let minimum = match read_pin_file(&pin_path) {
+                    Ok(pin) => pin,
+                    Err(refusal) => {
+                        let reason = format_custody_omission("read output store pin", refusal);
+                        self.state = RunOutputStoreState::Unavailable {
+                            reason: reason.clone(),
+                        };
+                        return Ok(Some(reason));
+                    }
+                };
+                match FileOutputStore::open(&journal_path, self.scope, self.limits, minimum, live) {
+                    Ok(store) => {
+                        let pin_synced = minimum == Some(store.pin());
+                        self.state = RunOutputStoreState::Open { store, pin_synced };
+                        Ok(None)
+                    }
+                    Err(OutputStoreRefusal::Cancelled) => {
+                        Err("request stopped while opening output store".into())
+                    }
+                    Err(OutputStoreRefusal::JournalFull) => {
+                        // A valid journal created under a higher entry limit
+                        // can be safely rotated when reopened with a tighter
+                        // configured limit; corrupt journals still fail closed.
+                        match FileOutputStore::open(
+                            &journal_path,
+                            self.scope,
+                            OutputStoreLimits::default(),
+                            minimum,
+                            live,
+                        ) {
+                            Ok(existing) if existing.pin().byte_len() > HEADER_BYTES => {
+                                match rotate_active_segment(
+                                    &self.dir,
+                                    self.scope,
+                                    self.limits,
+                                    existing,
+                                    live,
+                                ) {
+                                    Ok(fresh) => {
+                                        self.state = RunOutputStoreState::Open {
+                                            store: fresh,
+                                            pin_synced: true,
+                                        };
+                                        Ok(None)
+                                    }
+                                    Err(error) if !live() => Err(error),
+                                    Err(error) => {
+                                        self.state = RunOutputStoreState::Unavailable {
+                                            reason: error.clone(),
+                                        };
+                                        Ok(Some(error))
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                let reason = format_custody_omission(
+                                    "open output store",
+                                    OutputStoreRefusal::JournalFull,
+                                );
+                                self.state = RunOutputStoreState::Unavailable {
+                                    reason: reason.clone(),
+                                };
+                                Ok(Some(reason))
+                            }
+                            Err(OutputStoreRefusal::Cancelled) => {
+                                Err("request stopped while verifying full output store".into())
+                            }
+                            Err(refusal) => {
+                                let reason = format_custody_omission("open output store", refusal);
+                                self.state = RunOutputStoreState::Unavailable {
+                                    reason: reason.clone(),
+                                };
+                                Ok(Some(reason))
+                            }
+                        }
+                    }
+                    Err(refusal) => {
+                        let reason = format_custody_omission("open output store", refusal);
+                        self.state = RunOutputStoreState::Unavailable {
+                            reason: reason.clone(),
+                        };
+                        Ok(Some(reason))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_custody_omission(phase: &str, refusal: OutputStoreRefusal) -> String {
+    let hint = match refusal {
+        OutputStoreRefusal::CorruptJournal
+        | OutputStoreRefusal::CheckpointMismatch
+        | OutputStoreRefusal::ScopeMismatch
+        | OutputStoreRefusal::FailedJournal => {
+            "; run `fg artifact quarantine-output-store` to set aside the damaged store and continue"
+        }
+        _ => "",
+    };
+    format!("{phase}: {refusal}{hint}")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SegmentChainEntry {
+    segment_number: u64,
+    archived_pin: OutputStorePin,
+    link_hash: [u8; 32],
+}
+
+fn segment_journal_name(segment_number: u64) -> String {
+    format!("custody.seg-{segment_number:06}.fgos")
+}
+
+fn segment_pin_name(segment_number: u64) -> String {
+    format!("custody.seg-{segment_number:06}.pin")
+}
+
+fn chain_header_bytes(scope: OutputStoreScope) -> [u8; CHAIN_HEADER_BYTES] {
+    let mut header = [0u8; CHAIN_HEADER_BYTES];
+    header[..8].copy_from_slice(CHAIN_MAGIC);
+    header[8..40].copy_from_slice(scope.store_id.digest().bytes().as_bytes());
+    header
+}
+
+fn compute_chain_link_hash(
+    previous_link: &[u8; 32],
+    segment_number: u64,
+    archived_pin: OutputStorePin,
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(CHAIN_LINK_DOMAIN.len() + 32 + 8 + 8 + 32);
+    preimage.extend_from_slice(CHAIN_LINK_DOMAIN);
+    preimage.extend_from_slice(previous_link);
+    preimage.extend_from_slice(&segment_number.to_be_bytes());
+    preimage.extend_from_slice(&archived_pin.byte_len().to_be_bytes());
+    preimage.extend_from_slice(archived_pin.tail().digest().bytes().as_bytes());
+    sha256_digest(&preimage)
+}
+
+fn read_segment_chain(
+    dir: &Path,
+    scope: OutputStoreScope,
+) -> Result<Vec<SegmentChainEntry>, OutputStoreRefusal> {
+    let chain_path = dir.join("custody.chain");
+    let meta = match fs::symlink_metadata(&chain_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(OutputStoreRefusal::StorageUnavailable),
+        Ok(meta) => meta,
+    };
+    let max_bytes = (CHAIN_HEADER_BYTES + MAX_ARCHIVED_SEGMENTS * CHAIN_ENTRY_BYTES) as u64;
+    if !meta.file_type().is_file()
+        || (meta.mode() & 0o077) != 0
+        || meta.nlink() != 1
+        || meta.len() < CHAIN_HEADER_BYTES as u64
+        || meta.len() > max_bytes
+    {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    let body_len = (meta.len() as usize) - CHAIN_HEADER_BYTES;
+    if !body_len.is_multiple_of(CHAIN_ENTRY_BYTES) {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    let bytes = fs::read(&chain_path).map_err(|_| OutputStoreRefusal::StorageUnavailable)?;
+    if bytes.len() != meta.len() as usize {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    let expected_header = chain_header_bytes(scope);
+    if &bytes[..8] != CHAIN_MAGIC {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    if &bytes[8..CHAIN_HEADER_BYTES] != &expected_header[8..CHAIN_HEADER_BYTES] {
+        return Err(OutputStoreRefusal::ScopeMismatch);
+    }
+    let mut previous_link = sha256_digest(&expected_header);
+    let count = body_len / CHAIN_ENTRY_BYTES;
+    let mut entries = Vec::with_capacity(count);
+    for idx in 0..count {
+        let base = CHAIN_HEADER_BYTES + idx * CHAIN_ENTRY_BYTES;
+        let segment_number = u64::from_be_bytes(
+            bytes[base..base + 8]
+                .try_into()
+                .map_err(|_| OutputStoreRefusal::CorruptJournal)?,
+        );
+        if segment_number != (idx as u64) + 1 {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        let archived_byte_len = u64::from_be_bytes(
+            bytes[base + 8..base + 16]
+                .try_into()
+                .map_err(|_| OutputStoreRefusal::CorruptJournal)?,
+        );
+        let tail_bytes = DigestBytes::try_new(&bytes[base + 16..base + 48])
+            .map_err(|_| OutputStoreRefusal::CorruptJournal)?;
+        let tail_digest = Digest::new(DigestAlgorithm::Sha256.id(), tail_bytes);
+        let tail = Commitment::try_from_digest(tail_digest)
+            .map_err(|_| OutputStoreRefusal::CorruptJournal)?;
+        let archived_pin = OutputStorePin::new(archived_byte_len, tail);
+        let expected_link = compute_chain_link_hash(&previous_link, segment_number, archived_pin);
+        let stored_link: [u8; 32] = bytes[base + 48..base + 80]
+            .try_into()
+            .map_err(|_| OutputStoreRefusal::CorruptJournal)?;
+        if stored_link != expected_link {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        previous_link = stored_link;
+        entries.push(SegmentChainEntry {
+            segment_number,
+            archived_pin,
+            link_hash: stored_link,
+        });
+    }
+    Ok(entries)
+}
+
+fn write_segment_chain_atomic(
+    dir: &Path,
+    scope: OutputStoreScope,
+    entries: &[SegmentChainEntry],
+    live: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if !live() {
+        return Err("request stopped before output store chain persistence".into());
+    }
+    let header = chain_header_bytes(scope);
+    let mut encoded = Vec::with_capacity(CHAIN_HEADER_BYTES + entries.len() * CHAIN_ENTRY_BYTES);
+    encoded.extend_from_slice(&header);
+    for entry in entries {
+        encoded.extend_from_slice(&entry.segment_number.to_be_bytes());
+        encoded.extend_from_slice(&entry.archived_pin.byte_len().to_be_bytes());
+        encoded.extend_from_slice(entry.archived_pin.tail().digest().bytes().as_bytes());
+        encoded.extend_from_slice(&entry.link_hash);
+    }
+    let chain_path = dir.join("custody.chain");
+    let pending = dir.join(format!(".custody.chain.{}.pending", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        if !live() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "request stopped before output store chain rename",
+            ));
+        }
+        fs::rename(&pending, &chain_path)?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("persist output store segment chain: {error}"));
+    }
+    Ok(())
+}
+
+fn verify_interrupted_rotation(
+    dir: &Path,
+    scope: OutputStoreScope,
+    pin: OutputStorePin,
+    live: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let chain = match read_segment_chain(dir, scope) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(false),
+    };
+    let Some(last) = chain.last() else {
+        return Ok(false);
+    };
+    if last.archived_pin != pin {
+        return Ok(false);
+    }
+    let seg_journal = dir.join(segment_journal_name(last.segment_number));
+    match FileOutputStore::open(
+        &seg_journal,
+        scope,
+        OutputStoreLimits::default(),
+        Some(pin),
+        live,
+    ) {
+        Ok(_) => Ok(true),
+        Err(OutputStoreRefusal::Cancelled) => {
+            Err("request stopped while verifying archived output store segment".into())
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+fn rotate_active_segment(
+    dir: &Path,
+    scope: OutputStoreScope,
+    limits: OutputStoreLimits,
+    active_store: FileOutputStore,
+    live: &dyn Fn() -> bool,
+) -> Result<FileOutputStore, String> {
+    if !live() {
+        return Err("request stopped before output store segment rotation".into());
+    }
+    let archived_pin = active_store.pin();
+    let mut chain = read_segment_chain(dir, scope)
+        .map_err(|e| format_custody_omission("read output store segment chain", e))?;
+    if chain.len() >= MAX_ARCHIVED_SEGMENTS {
+        return Err("output store archived segment limit exceeded".into());
+    }
+    let next_segment = (chain.len() as u64) + 1;
+    let seg_journal_path = dir.join(segment_journal_name(next_segment));
+    let seg_pin_path = dir.join(segment_pin_name(next_segment));
+    if fs::symlink_metadata(&seg_journal_path).is_ok()
+        || fs::symlink_metadata(&seg_pin_path).is_ok()
+    {
+        return Err(format!(
+            "output store archived segment {next_segment:06} already exists; run `fg artifact quarantine-output-store` to set aside the damaged store and continue"
+        ));
+    }
+
+    // Release the exclusive advisory lock on custody.fgos before renaming it.
+    drop(active_store);
+
+    let seg_pin_pending = dir.join(format!(
+        ".custody.seg-{next_segment:06}.pin.{}.pending",
+        std::process::id()
+    ));
+    let encoded_pin = encode_pin(archived_pin);
+    let stage_pin = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&seg_pin_pending)?;
+        file.write_all(&encoded_pin)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = stage_pin {
+        let _ = fs::remove_file(&seg_pin_pending);
+        return Err(format!("stage archived output store pin: {error}"));
+    }
+
+    let journal_path = dir.join("custody.fgos");
+    let pin_path = dir.join("custody.pin");
+    if let Err(error) = fs::rename(&journal_path, &seg_journal_path) {
+        let _ = fs::remove_file(&seg_pin_pending);
+        return Err(format!("archive full output store segment: {error}"));
+    }
+    if let Err(error) = fs::rename(&seg_pin_pending, &seg_pin_path) {
+        let _ = fs::remove_file(&seg_pin_pending);
+        return Err(format!("install archived output store pin: {error}"));
+    }
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("sync archived output store segment: {e}"))?;
+
+    let previous_link = chain.last().map_or_else(
+        || sha256_digest(&chain_header_bytes(scope)),
+        |e| e.link_hash,
+    );
+    let link_hash = compute_chain_link_hash(&previous_link, next_segment, archived_pin);
+    chain.push(SegmentChainEntry {
+        segment_number: next_segment,
+        archived_pin,
+        link_hash,
+    });
+    write_segment_chain_atomic(dir, scope, &chain, live)?;
+
+    let fresh_store = FileOutputStore::create(&journal_path, scope, limits)
+        .map_err(|e| format_custody_omission("create rotated output store segment", e))?;
+    write_pin_atomic(dir, &pin_path, fresh_store.pin(), live)?;
+    Ok(fresh_store)
 }
 
 /// Validates a custom or default trust domain string for BOTH `LocalArtifactStore`
@@ -752,6 +1553,14 @@ fn decode_pin(bytes: &[u8]) -> Result<OutputStorePin, OutputStoreRefusal> {
     Ok(OutputStorePin::new(byte_len, tail))
 }
 
+fn encode_pin(pin: OutputStorePin) -> [u8; PIN_BYTES] {
+    let mut encoded = [0u8; PIN_BYTES];
+    encoded[..8].copy_from_slice(PIN_MAGIC);
+    encoded[8..16].copy_from_slice(&pin.byte_len().to_be_bytes());
+    encoded[16..48].copy_from_slice(pin.tail().digest().bytes().as_bytes());
+    encoded
+}
+
 fn write_pin_atomic(
     dir: &Path,
     pin_path: &Path,
@@ -761,10 +1570,7 @@ fn write_pin_atomic(
     if !live() {
         return Err("request stopped before output store pin persistence".into());
     }
-    let mut encoded = Vec::with_capacity(PIN_BYTES);
-    encoded.extend_from_slice(PIN_MAGIC);
-    encoded.extend_from_slice(&pin.byte_len().to_be_bytes());
-    encoded.extend_from_slice(pin.tail().digest().bytes().as_bytes());
+    let encoded = encode_pin(pin);
 
     let pending = dir.join(format!(".custody.pin.{}.pending", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {

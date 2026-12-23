@@ -110,15 +110,66 @@ account that controls both custody and its independently retained pin.
 ## Resource and platform boundaries
 
 `OutputStoreLimits` bounds total journal bytes, historical record count,
-individual record bytes and cached entry count. The default envelope is
-128 MiB, 4,096 records, 4 MiB per record and 1,024 entries. Capacity includes
-history, so repeated samples consume capacity even when they confirm the same
-output. There is no automatic compaction, eviction or quarantine reset.
+individual record bytes and cached entry count for a single `FGOS0001` segment.
+The default envelope is 128 MiB, 4,096 records, 4 MiB per record and 1,024
+entries. Within one `FileOutputStore` file, capacity includes history and there
+is no in-place compaction, eviction, or quarantine reset; reaching capacity is
+a typed `JournalFull` refusal so older evidence is never silently dropped.
+
+## Trusted-workflow custody: per-run handle, segment rotation, non-fatal omission, and quarantine recovery
+
+When `fgit-node` trusted local shell workflows capture artifacts (`--artifact`)
+or logs (`--artifact-logs`), they record canonical `BuildInputCapsule` and
+`CheckReceipt` evidence for successful jobs in a scope-isolated directory
+(`<artifact-root>/output-store-<store-id-hex>/`) while keeping
+`cache_reuse_authorized = false`. Four operational rules govern this wiring:
+
+1. **One open handle per run.** Each workflow run opens `custody.fgos` lazily on
+   its first successful recorded job and keeps that single handle open for the
+   duration of the run, so per-job append cost is O(1) and does not replay the
+   journal once per job. Failed, cancelled, timed-out, or output-limited jobs
+   are never passed to `FileOutputStore::record_execution` (their saved
+   artifacts and logs still persist under `LocalArtifactStore` with their real
+   non-green job outcome intact).
+2. **Automatic chained segment rotation.** When the active `custody.fgos`
+   segment reaches its entry, record, or byte ceiling (`OutputStoreRefusal::JournalFull`,
+   configurable per run via `fg workflow run --output-store-max-entries <1..16384>`),
+   the active non-empty segment and its final pin are archived as
+   `custody.seg-NNNNNN.fgos` and `custody.seg-NNNNNN.pin`, a hash-chained link
+   binding `(segment_number, archived_byte_len, archived_tail)` to the store
+   scope and predecessor chain tip is atomically persisted in `custody.chain`
+   (`FGOC0001`), and a fresh `custody.fgos` + `custody.pin` segment is opened
+   before recording the new job. Rotation never runs on `CorruptJournal`,
+   `CheckpointMismatch`, or `ScopeMismatch`. `fg artifact inspect` searches the
+   active segment and then verifies and searches archived segments through
+   `custody.chain` so historical receipts remain inspectable across rotations.
+3. **Non-fatal omission while reuse is off.** While `cache_reuse_authorized` is
+   `false`, a damaged, rolled-back, or otherwise unavailable output store never
+   turns a successful workflow job into a failed or refused one (cooperative
+   cancellation still propagates). Instead, the workflow run report and the
+   per-job receipt JSON set `"output_store_record_missing": true` and
+   `"output_store_omitted_reason"` naming the typed refusal and recovery path.
+4. **Quarantining a damaged store.** A damaged `custody.fgos`, `custody.pin`,
+   or `custody.chain` fails closed and is never silently deleted or rewritten.
+   To set the damaged output-store directory aside without deleting any files
+   or altering retained artifacts, run:
+
+   ```bash
+   ./fg artifact quarantine-output-store <private-artifact-root> \
+     <tenant-id> <repository-id> <incarnation-id> \
+     --trusted-local --trust-domain <label>
+   ```
+
+   This atomically renames `output-store-<store-id-hex>` to
+   `output-store-<store-id-hex>.quarantined-<unix-secs>-<pid>-<seq>` and syncs
+   the artifact root so subsequent workflow runs start a clean active segment
+   while preserving the damaged files for forensic inspection.
 
 Reopen checks record lengths before allocating payload buffers and checks a
 cooperative `live` predicate during bounded reads and replay. Callers choose
-limits appropriate to their memory and execution budget. Reaching capacity is
-a typed refusal; the store does not drop older evidence to make room.
+limits appropriate to their memory and execution budget. Reaching capacity in
+a single `FileOutputStore` file is a typed refusal; the store never drops older
+evidence to make room.
 
 This profile requires Unix private regular files with one link and a private
 parent, a filesystem honoring synchronization, and cooperating owners honoring

@@ -104,6 +104,98 @@ fn artifact_options_refuse_ambiguous_unbounded_and_cross_operation_inputs() {
     assert!(options::parse(&export).is_err());
     export.extend(["--output".into(), "/new/file".into()]);
     assert!(options::parse(&export).is_ok());
+    let mut quarantine = args("quarantine-output-store");
+    let parsed = options::parse(&quarantine).unwrap();
+    assert!(matches!(
+        parsed.selection,
+        options::Selection::QuarantineOutputStore
+    ));
+    for extra in [
+        vec!["--id", &"a".repeat(64)],
+        vec!["--max-payload-mib", "16"],
+    ] {
+        let mut invalid = quarantine.clone();
+        invalid.extend(extra.into_iter().map(str::to_owned));
+        assert!(options::parse(&invalid).is_err());
+    }
+    quarantine.retain(|s| s != "--trusted-local");
+    assert!(options::parse(&quarantine).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn artifact_cli_quarantine_output_store_moves_damaged_dir_aside_without_deleting() {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir().join(format!(
+        "fg-cli-quarantine-output-store-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let mut values = args("quarantine-output-store");
+    values[1] = base.to_string_lossy().into_owned();
+    let parsed = options::parse(&values).unwrap();
+    let scope = fgit_node::output_store_scope(
+        parsed.tenant,
+        parsed.repository,
+        parsed.incarnation,
+        &parsed.trust,
+    );
+    let store_dir = fgit_node::output_store_directory(&base, scope);
+
+    // Absent store reports disposition=absent cleanly.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = execute::run(
+        &parsed,
+        std::time::Duration::from_secs(30),
+        &|| true,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let absent_json = String::from_utf8(out).unwrap();
+    assert!(absent_json.contains("\"disposition\":\"absent\""));
+    assert!(absent_json.contains("\"quarantined_directory_hex\":null"));
+
+    // Populated damaged store is renamed aside intact without deleting any file.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&store_dir)
+        .unwrap();
+    std::fs::write(store_dir.join("custody.fgos"), b"corrupt-bytes").unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = execute::run(
+        &parsed,
+        std::time::Duration::from_secs(30),
+        &|| true,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let moved_json = String::from_utf8(out).unwrap();
+    assert!(moved_json.contains("\"disposition\":\"quarantined\""));
+    assert!(moved_json.contains("\"evidence_deleted\":false"));
+    assert!(!store_dir.exists());
+    let moved: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".quarantined-"))
+        })
+        .collect();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        std::fs::read(moved[0].join("custody.fgos")).unwrap(),
+        b"corrupt-bytes"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 #[test]
 fn artifact_output_failure_keeps_completed_receipt() {

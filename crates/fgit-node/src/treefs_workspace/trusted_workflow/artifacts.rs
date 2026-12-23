@@ -19,7 +19,9 @@ use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactScope, Lo
 use fgit_object_fabric::artifact::{
     ArtifactIdentity, ArtifactPayloadKind, MediaType, RetentionProfile,
 };
-use fgit_runner::output_store::OutputStorePin;
+use fgit_runner::output_store::{
+    OutputStoreLimits, OutputStorePin, OutputStoreRefusal, RetainedOutputExecution,
+};
 use fgit_runner::workflow::JobOutcome;
 use fgit_runner::{BuildInputCapsule, Commitment};
 use fgit_treefs::FileMode;
@@ -116,6 +118,7 @@ pub struct TrustedWorkflowArtifactConfig {
     inputs: Vec<TrustedWorkflowArtifactInput>,
     retained_inputs: Vec<TrustedWorkflowRetainedArtifactInput>,
     input_total_bytes: usize,
+    output_store_max_entries: Option<usize>,
 }
 impl TrustedWorkflowArtifactConfig {
     pub fn new(
@@ -180,6 +183,7 @@ impl TrustedWorkflowArtifactConfig {
             inputs: Vec::new(),
             retained_inputs: Vec::new(),
             input_total_bytes: DEFAULT_ARTIFACT_INPUT_TOTAL_BYTES,
+            output_store_max_entries: None,
         })
     }
     /// Selects an explicit isolated trust domain (e.g., fork vs trusted branch)
@@ -192,6 +196,70 @@ impl TrustedWorkflowArtifactConfig {
         output_custody::validate_trust_domain(&trust_domain)?;
         self.trust_domain = trust_domain;
         Ok(self)
+    }
+    /// Sets the per-segment entry ceiling (`1..=16_384`) before the output
+    /// store rotates to a chained archive segment.
+    pub fn with_output_store_max_entries(
+        mut self,
+        max_entries: usize,
+    ) -> Result<Self, &'static str> {
+        if !(1..=16_384).contains(&max_entries) {
+            return Err("output store max entries must be in 1..=16384");
+        }
+        self.output_store_max_entries = Some(max_entries);
+        Ok(self)
+    }
+    #[must_use]
+    pub const fn output_store_max_entries(&self) -> Option<usize> {
+        self.output_store_max_entries
+    }
+    pub(super) fn output_store_limits(&self) -> OutputStoreLimits {
+        let mut limits = OutputStoreLimits::default();
+        if let Some(entries) = self.output_store_max_entries {
+            limits.entries = entries;
+            limits.records = limits.records.max(entries);
+        }
+        limits
+    }
+    /// Searches the active output store segment and any chained archived
+    /// segments for a retained execution matching `receipt_digest`.
+    pub fn find_retained_execution_by_receipt_digest(
+        artifact_root: &Path,
+        tenant: TenantId,
+        repository: RepositoryId,
+        incarnation: RepositoryIncarnationId,
+        trust_domain: &str,
+        receipt_digest: Digest,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<RetainedOutputExecution>, OutputStoreRefusal> {
+        output_custody::find_retained_execution_by_receipt_digest(
+            artifact_root,
+            tenant,
+            repository,
+            incarnation,
+            trust_domain,
+            receipt_digest,
+            live,
+        )
+    }
+    /// Moves a damaged output store directory aside to a sibling
+    /// `.quarantined-*` directory beneath `artifact_root` without deleting any
+    /// files or altering retained artifacts, allowing subsequent runs to start
+    /// a fresh active journal.
+    pub fn quarantine_damaged_output_store(
+        artifact_root: &Path,
+        tenant: TenantId,
+        repository: RepositoryId,
+        incarnation: RepositoryIncarnationId,
+        trust_domain: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        output_custody::quarantine_damaged_output_store(
+            artifact_root,
+            tenant,
+            repository,
+            incarnation,
+            trust_domain,
+        )
     }
     #[must_use]
     pub fn trust_domain(&self) -> &str {
@@ -250,6 +318,11 @@ impl TrustedWorkflowArtifactConfig {
             json.push_str(
                 ",\"log_capture\":{\"schema_version\":1,\"streams\":[\"stdout\",\"stderr\"]}}",
             );
+        }
+        if let Some(entries) = self.output_store_max_entries {
+            json.pop();
+            write!(json, ",\"output_store_max_entries\":{entries}}}")
+                .expect("writing to a String cannot fail");
         }
         json
     }
@@ -411,11 +484,12 @@ pub struct TrustedWorkflowJobArtifacts {
     pub build_input_capsule_id: Digest,
     pub check_receipt_id: Digest,
     pub output_store_pin: Option<OutputStorePin>,
+    pub output_store_omitted_reason: Option<String>,
     pub outputs: Vec<TrustedWorkflowArtifactOutput>,
 }
 impl TrustedWorkflowJobArtifacts {
     pub(super) fn to_json(&self) -> String {
-        format!(
+        let mut json = format!(
             "{{\"job_id_hex\":\"{}\",\"manifest_id_sha256\":\"{}\",\"outputs\":[{}]}}",
             hex(self.job_id.as_bytes()),
             digest_hex(self.manifest_id),
@@ -424,15 +498,15 @@ impl TrustedWorkflowJobArtifacts {
                 .map(TrustedWorkflowArtifactOutput::to_json)
                 .collect::<Vec<_>>()
                 .join(","),
-        )
+        );
+        append_output_store_omission(&mut json, self.output_store_omitted_reason.as_deref());
+        json
     }
 }
 
 pub(super) struct Collector<'a> {
     session: &'a Session<'a>,
-    tenant: TenantId,
-    repository: RepositoryId,
-    incarnation: RepositoryIncarnationId,
+    output_store: output_custody::RunOutputStoreSession,
     source_head: RepositoryAuthorityHeadId,
     source_rcr_id: RepositoryCommitId,
     source_commit: GitOid,
@@ -465,11 +539,17 @@ impl<'a> Collector<'a> {
         let source_rcr = (source.algorithm() == DigestAlgorithm::Sha256.id()
             && source.digest().as_bytes().len() == 32)
             .then(|| Digest::new(source.algorithm(), *source.digest()));
+        let output_store = output_custody::RunOutputStoreSession::new(
+            session.config.root().to_path_buf(),
+            report.tenant,
+            report.repository,
+            report.incarnation,
+            session.config.trust_domain().to_owned(),
+            session.config.output_store_limits(),
+        );
         Self {
             session,
-            tenant: report.tenant,
-            repository: report.repository,
-            incarnation: report.incarnation,
+            output_store,
             source_head: report.source_head,
             source_rcr_id: report.source_rcr,
             source_commit: report.source_commit,
@@ -544,26 +624,22 @@ impl<'a> Collector<'a> {
     }
 
     pub(super) fn record_output_store_receipt(
-        &self,
+        &mut self,
         index: usize,
         job_id: &str,
         capsule: &BuildInputCapsule,
         receipt: &fgit_runner::CheckReceipt,
         live: &dyn Fn() -> bool,
-    ) -> Result<OutputStorePin, String> {
-        output_custody::record_in_file_output_store(
-            self.session.config.root(),
-            self.tenant,
-            self.repository,
-            self.incarnation,
-            self.session.config.trust_domain(),
-            self.run_id,
-            index,
-            job_id,
-            capsule,
-            receipt,
-            live,
-        )
+    ) -> Result<(Option<OutputStorePin>, Option<String>), String> {
+        match self
+            .output_store
+            .record(self.run_id, index, job_id, capsule, receipt, live)?
+        {
+            output_custody::OutputStoreRecordOutcome::Recorded(pin) => Ok((Some(pin), None)),
+            output_custody::OutputStoreRecordOutcome::Omitted { reason } => {
+                Ok((None, Some(reason)))
+            }
+        }
     }
 
     pub(super) fn selects(&self, job: &str) -> bool {
@@ -726,22 +802,30 @@ impl<'a> Collector<'a> {
         )?;
         // 3. Persist the canonical BuildInputCapsule + CheckReceipt durably in
         //    fgit_runner::output_store::FileOutputStore (root-last, trust-scoped)
-        //    before linking the immutable local artifact receipt.
-        let output_store_pin =
-            self.record_output_store_receipt(index, job, &capsule, &check_receipt, live)?;
+        //    ONLY for successful jobs (matching logs.rs). While cache reuse is
+        //    off (cache_reuse_authorized == false), a damaged/unavailable
+        //    output store omits the store record and reports why instead of
+        //    turning a successful job into a failed/refused one.
+        let (output_store_pin, output_store_omitted_reason) = if outcome == JobOutcome::Succeeded {
+            self.record_output_store_receipt(index, job, &capsule, &check_receipt, live)?
+        } else {
+            (None, None)
+        };
         let saved = TrustedWorkflowJobArtifacts {
             job_id: job.to_owned(),
             manifest_id: *identity.artifact_id(),
             build_input_capsule_id,
             check_receipt_id,
-            output_store_pin: Some(output_store_pin),
+            output_store_pin,
+            output_store_omitted_reason,
             outputs,
         };
-        let receipt = format!(
+        let mut receipt = format!(
             "{{\"type\":\"trusted_workflow_artifact_receipt\",\"manifest_id_sha256\":\"{}\",\"manifest\":{}}}",
             digest_hex(saved.manifest_id),
             manifest,
         );
+        append_output_store_omission(&mut receipt, saved.output_store_omitted_reason.as_deref());
         if !live() {
             return Err("request stopped before artifact receipt publication".into());
         }
@@ -881,6 +965,38 @@ fn digest(bytes: &[u8]) -> Digest {
 }
 fn digest_hex(value: Digest) -> String {
     hex(value.bytes().as_bytes())
+}
+
+pub(super) fn append_output_store_omission(json: &mut String, reason: Option<&str>) {
+    if let Some(reason) = reason {
+        json.pop();
+        write!(
+            json,
+            ",\"output_store_record_missing\":true,\"output_store_omitted_reason\":{}}}",
+            json_string(reason)
+        )
+        .expect("writing to a String cannot fail");
+    }
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                write!(out, "\\u{:04x}", c as u32).expect("writing to a String cannot fail");
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

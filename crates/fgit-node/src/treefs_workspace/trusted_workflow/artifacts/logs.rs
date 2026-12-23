@@ -4,7 +4,8 @@
 
 use super::{
     ArtifactOperation, ArtifactPayloadKind, Collector, Digest, Duration, File, MAX_MANIFEST_BYTES,
-    Path, PathBuf, WorkerFailure, digest_hex, fs, hex, remove_stage, stage_bytes,
+    OutputStorePin, Path, PathBuf, WorkerFailure, append_output_store_omission, digest_hex, fs,
+    hex, remove_stage, stage_bytes,
 };
 use fgit_runner::Commitment;
 use fgit_runner::workflow::{JobOutcome, JobReport, StepOutcome};
@@ -75,18 +76,22 @@ pub struct TrustedWorkflowJobLogs {
     pub manifest_id: Digest,
     pub build_input_capsule_id: Digest,
     pub check_receipt_id: Digest,
+    pub output_store_pin: Option<OutputStorePin>,
+    pub output_store_omitted_reason: Option<String>,
     pub observed_outcome: JobOutcome,
     pub logs: Vec<TrustedWorkflowStepLog>,
 }
 impl TrustedWorkflowJobLogs {
     pub(in crate::treefs_workspace::trusted_workflow) fn to_json(&self) -> String {
-        format!(
+        let mut json = format!(
             "{{\"job_id_hex\":\"{}\",\"manifest_id_sha256\":\"{}\",\"observed_job_outcome\":\"{}\",\"logs\":[{}]}}",
             hex(self.job_id.as_bytes()),
             digest_hex(self.manifest_id),
             self.observed_outcome.token(),
             logs_json(&self.logs),
-        )
+        );
+        append_output_store_omission(&mut json, self.output_store_omitted_reason.as_deref());
+        json
     }
 }
 
@@ -284,31 +289,32 @@ impl Collector<'_> {
         )?;
         // Persist successful logs-only jobs into FileOutputStore root-last
         // (jobs that also captured selected outputs already recorded their
-        // canonical capsule receipt in capture_inner).
-        if report.outcome == JobOutcome::Succeeded
+        // canonical capsule receipt in capture_inner). While cache reuse is
+        // off, a damaged/unavailable store omits the record and reports why.
+        let (output_store_pin, output_store_omitted_reason) = if report.outcome
+            == JobOutcome::Succeeded
             && !self.jobs.iter().any(|saved| saved.job_id == report.id)
         {
-            let _ = self.record_output_store_receipt(
-                index,
-                &report.id,
-                &capsule,
-                &check_receipt,
-                live,
-            )?;
-        }
+            self.record_output_store_receipt(index, &report.id, &capsule, &check_receipt, live)?
+        } else {
+            (None, None)
+        };
         let saved = TrustedWorkflowJobLogs {
             job_id: report.id.clone(),
             manifest_id: *identity.artifact_id(),
             build_input_capsule_id,
             check_receipt_id,
+            output_store_pin,
+            output_store_omitted_reason,
             observed_outcome: report.outcome,
             logs,
         };
-        let receipt = format!(
+        let mut receipt = format!(
             "{{\"type\":\"trusted_workflow_log_receipt\",\"manifest_id_sha256\":\"{}\",\"manifest\":{}}}",
             digest_hex(saved.manifest_id),
             manifest,
         );
+        append_output_store_omission(&mut receipt, saved.output_store_omitted_reason.as_deref());
         if !live() {
             return Err("log finalization stopped before receipt publication".into());
         }

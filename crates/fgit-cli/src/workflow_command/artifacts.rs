@@ -105,6 +105,7 @@ pub struct Options {
     inputs: Vec<InputSelection>,
     retained_inputs: Vec<RetainedInputSelection>,
     input_total_bytes: usize,
+    output_store_max_entries: Option<usize>,
 }
 
 pub fn selection(value: &str, encoded: bool) -> Result<Selection, String> {
@@ -164,7 +165,8 @@ pub fn options_with_retained_inputs(
     let capture_logs = flags.contains_key("--artifact-logs");
     let has_limit = flags.contains_key("--max-artifact-mib")
         || flags.contains_key("--max-artifact-total-mib")
-        || flags.contains_key("--max-artifact-input-total-mib");
+        || flags.contains_key("--max-artifact-input-total-mib")
+        || flags.contains_key("--output-store-max-entries");
     if root.is_none()
         && selections.is_empty()
         && inputs.is_empty()
@@ -288,6 +290,23 @@ pub fn options_with_retained_inputs(
         }
         Ok(count * 1024 * 1024)
     };
+    let output_store_max_entries = match flags.get("--output-store-max-entries") {
+        None => None,
+        Some(value)
+            if !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && (value.len() == 1 || !value.starts_with('0')) =>
+        {
+            let count = value
+                .parse::<usize>()
+                .map_err(|_| "invalid --output-store-max-entries".to_owned())?;
+            if !(1..=16_384).contains(&count) {
+                return Err("--output-store-max-entries must be in 1..=16384".into());
+            }
+            Some(count)
+        }
+        Some(_) => return Err("invalid --output-store-max-entries".into()),
+    };
     Ok(Some(Options {
         root,
         selections,
@@ -297,6 +316,7 @@ pub fn options_with_retained_inputs(
         inputs,
         retained_inputs,
         input_total_bytes: mib("--max-artifact-input-total-mib", 64, 512)?,
+        output_store_max_entries,
     }))
 }
 
@@ -319,7 +339,7 @@ impl Options {
                     .map_err(str::to_owned)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let config = if !self.retained_inputs.is_empty() {
+        let mut config = if !self.retained_inputs.is_empty() {
             let digest = |bytes: &[u8]| {
                 fgit_types::Digest::new(
                     fgit_crypto::DigestAlgorithm::Sha256.id(),
@@ -366,6 +386,11 @@ impl Options {
             )
         }
         .map_err(str::to_owned)?;
+        if let Some(max_entries) = self.output_store_max_entries {
+            config = config
+                .with_output_store_max_entries(max_entries)
+                .map_err(str::to_owned)?;
+        }
         if self.inputs.is_empty() {
             return Ok(config);
         }
@@ -538,11 +563,25 @@ mod tests {
             ("--max-artifact-mib", "01"),
             ("--max-artifact-mib", "+1"),
             ("--max-artifact-total-mib", "513"),
+            ("--output-store-max-entries", "0"),
+            ("--output-store-max-entries", "16385"),
+            ("--output-store-max-entries", "01"),
         ] {
             let mut flags = base.clone();
             flags.insert(flag, value);
             assert!(options(&flags, vec![selected.clone()]).is_err());
         }
+        let mut bounded = base;
+        bounded.insert("--output-store-max-entries", "3");
+        let parsed = options(&bounded, vec![selected]).unwrap().unwrap();
+        assert_eq!(parsed.output_store_max_entries, Some(3));
+        assert!(
+            options(
+                &BTreeMap::from([("--output-store-max-entries", "3")]),
+                vec![],
+            )
+            .is_err()
+        );
         assert!(options(&BTreeMap::from([("--max-artifact-mib", "4")]), vec![],).is_err());
         assert!(options(&BTreeMap::new(), vec![]).unwrap().is_none());
     }

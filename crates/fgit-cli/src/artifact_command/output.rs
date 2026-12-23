@@ -7,6 +7,10 @@ use fgit_resource::kinds::{ContainmentClass, NetworkPolicy};
 use fgit_runner::{CheckReceipt, ResourceMeasurement};
 use fgit_types::Digest;
 use std::io::Write;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -106,6 +110,38 @@ pub(super) fn receipt(
         check_receipt_json.unwrap_or("null"),
         optional(identity.source_rcr()),
         quote(&hex(&identity.retention_profile().encode_canonical()))
+    )
+}
+#[cfg(target_os = "linux")]
+pub(super) fn quarantine_output_store_receipt(
+    options: &Options,
+    store_dir: &Path,
+    quarantined_dir: Option<&Path>,
+) -> String {
+    let disposition = if quarantined_dir.is_some() {
+        "quarantined"
+    } else {
+        "absent"
+    };
+    let quarantined_hex = quarantined_dir.map_or_else(
+        || "null".to_owned(),
+        |path| quote(&hex(path.as_os_str().as_bytes())),
+    );
+    format!(
+        concat!(
+            "{{\"type\":\"artifact_output_store_quarantine_result\",\"schema_version\":1,",
+            "\"operation\":\"quarantine-output-store\",\"disposition\":{},",
+            "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation_id\":{},\"trust_domain\":{},",
+            "\"store_directory_hex\":{},\"quarantined_directory_hex\":{},",
+            "\"artifacts_modified\":false,\"refs_changed\":false,\"evidence_deleted\":false}}"
+        ),
+        quote(disposition),
+        quote(&hex(options.tenant.as_bytes())),
+        quote(&hex(options.repository.as_bytes())),
+        quote(&hex(options.incarnation.as_bytes())),
+        quote(&options.trust),
+        quote(&hex(store_dir.as_os_str().as_bytes())),
+        quarantined_hex,
     )
 }
 pub(super) fn error(err: &mut dyn Write, kind: &str, detail: &str, code: u8) -> u8 {

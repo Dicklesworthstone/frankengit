@@ -8,7 +8,7 @@ mod retention;
 mod tests;
 use std::io::Write;
 
-const USAGE: &str = "usage: fg [--timeout-secs <seconds>] artifact <put|inspect|export>
+const USAGE: &str = "usage: fg [--timeout-secs <seconds>] artifact <put|inspect|export|quarantine-output-store>
   <private-artifact-root> <tenant-id> <repository-id> <incarnation-id>
   --trusted-local --trust-domain <label> [--max-payload-mib <1..512>]
 put: --source <absolute-regular-file> --payload-sha256 <sha256> --payload-bytes <decimal>
@@ -19,6 +19,7 @@ put: --source <absolute-regular-file> --payload-sha256 <sha256> --payload-bytes 
   [--source-rcr <sha256>] [--build-capsule <sha256>] [--check-receipt <sha256>]
 inspect: --id <artifact-sha256>
 export: --id <artifact-sha256> --output <absolute-new-file>
+quarantine-output-store: move a damaged workflow output-store directory aside without deleting files or modifying stored artifacts
 
 Digests are exactly 64 lowercase hexadecimal digits. Unix trusted-local only.
 Put verifies supplied length/digest and retained bytes before immutable install.
