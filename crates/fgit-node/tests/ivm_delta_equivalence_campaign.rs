@@ -1394,26 +1394,32 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
                 .all(|c| matches!(c.terminal.outcome, DecisionOutcome::Committed { .. }))
         );
 
+        // Alternate 3 full 6,645-file lexical builds with 5 incremental 3-file
+        // refreshes so median-vs-median comparison is immune to single-sample
+        // host disk spikes, and record per-phase timings (diff vs refresh/encode/sync)
+        // on every round (`frankengit-2fbv`).
+        let mut raw_full_us_samples: Vec<u64> = Vec::with_capacity(3);
+        let mut raw_delta_us_samples: Vec<u64> = Vec::with_capacity(SAMPLES);
+        let mut phase_rows: Vec<String> = Vec::with_capacity(SAMPLES);
+        let mut last_skipped_subtrees = 0_u64;
+        let mut last_changed_files = 0_u64;
+
         let build_req = OperatorDeadline::default()
             .request(&node, BudgetClass::BackgroundController)
             .expect("background controller build request");
         let full_t0 = Instant::now();
         let (_, mut lex_act) = node
             .runtime()
-            .block_on(node.reconcile_source_index_local_in(
+            .block_on(node.build_source_index_local_in(
                 &build_req,
                 &main_ref,
                 None,
+                Some(commits[0]),
                 None,
                 Default::default(),
-                LexicalReadLimits::default(),
             ))
             .expect("initial full lexical index on 6645 files");
-        let full_rebuild_us = u64::try_from(full_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-
-        let mut raw_delta_us_samples: Vec<u64> = Vec::with_capacity(SAMPLES);
-        let mut last_skipped_subtrees = 0_u64;
-        let mut last_changed_files = 0_u64;
+        raw_full_us_samples.push(u64::try_from(full_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         for round in 1..=SAMPLES {
             let round_req = node.request_context();
@@ -1452,10 +1458,12 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
                     &TreeDiffPolicy::default(),
                 )
                 .expect("diff_commits_ivm 6645");
+            let diff_us = u64::try_from(dt0.elapsed().as_micros()).unwrap_or(u64::MAX);
             assert_eq!(ivm.decision.mode, IvmExecutionMode::IncrementalDelta);
             assert_eq!(ivm.delta_outcome.changed_files, 3);
             assert_eq!(ivm.delta_outcome.subtrees_skipped_unchanged, 64);
 
+            let rt0 = Instant::now();
             let (src, next_act, stats) = node
                 .runtime()
                 .block_on(node.refresh_source_index_local_in(
@@ -1468,6 +1476,7 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
                     LexicalReadLimits::default(),
                 ))
                 .expect("refresh 6645 lexical");
+            let refresh_us = u64::try_from(rt0.elapsed().as_micros()).unwrap_or(u64::MAX);
             let delta_us = u64::try_from(dt0.elapsed().as_micros()).unwrap_or(u64::MAX);
             assert_eq!(src.commit, next);
             assert_eq!(stats.rebuilt_documents, 3);
@@ -1477,6 +1486,13 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
             last_skipped_subtrees = ivm.delta_outcome.subtrees_skipped_unchanged;
             last_changed_files = ivm.delta_outcome.changed_files;
             raw_delta_us_samples.push(delta_us);
+            phase_rows.push(format!(
+                "{{\"round\":{round},\"diff_us\":{diff_us},\"refresh_encode_sync_us\":{refresh_us},\"total_us\":{delta_us},\"rebuilt_docs\":{},\"reused_docs\":{},\"prev_payload_bytes\":{},\"build_work_bytes\":{}}}",
+                stats.rebuilt_documents,
+                stats.reused_documents,
+                stats.previous_payload_bytes_read,
+                stats.build_work_bytes,
+            ));
 
             // Search MUST immediately find the new token and NOT return the retracted token!
             let search_req = node.request_context();
@@ -1529,29 +1545,79 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
                 "retracted token from round {} must return 0 hits",
                 round - 1
             );
+
+            // Alternate full rebuilds after rounds 2 and 4 so we collect 3 interleaved
+            // full 6,645-file build samples under the same host load regime.
+            if round == 2 || round == 4 {
+                let alt_build_req = OperatorDeadline::default()
+                    .request(&node, BudgetClass::BackgroundController)
+                    .expect("alternating full build request");
+                let ft = Instant::now();
+                let (_, rebuilt_act) = node
+                    .runtime()
+                    .block_on(node.build_source_index_local_in(
+                        &alt_build_req,
+                        &main_ref,
+                        None,
+                        Some(next),
+                        Some(lex_act.generation_id),
+                        Default::default(),
+                    ))
+                    .expect("alternating full 6645 lexical build");
+                raw_full_us_samples
+                    .push(u64::try_from(ft.elapsed().as_micros()).unwrap_or(u64::MAX));
+                lex_act = rebuilt_act;
+            }
         }
 
-        let mut sorted = raw_delta_us_samples.clone();
-        sorted.sort_unstable();
-        let p95_us = sorted[sorted.len() - 1];
+        let mut sorted_full = raw_full_us_samples.clone();
+        sorted_full.sort_unstable();
+        let full_median_us = sorted_full[sorted_full.len() / 2];
+
+        let mut sorted_delta = raw_delta_us_samples.clone();
+        sorted_delta.sort_unstable();
+        let delta_median_us = sorted_delta[sorted_delta.len() / 2];
+        let p95_us = sorted_delta[sorted_delta.len() - 1];
+
+        eprintln!(
+            "[2fbv][{}] full_us={:?} (median={}us) delta_us={:?} (median={}us, max={}us) phases=[{}]",
+            format.as_str(),
+            raw_full_us_samples,
+            full_median_us,
+            raw_delta_us_samples,
+            delta_median_us,
+            p95_us,
+            phase_rows.join(","),
+        );
         assert!(
-            p95_us < full_rebuild_us,
-            "incremental 3-file refresh p95 ({p95_us} us) must beat 6,645-file full rebuild ({full_rebuild_us} us)"
+            delta_median_us < full_median_us,
+            "[{}] incremental 3-file refresh median ({delta_median_us} us) must beat 6,645-file full rebuild median ({full_median_us} us); raw_full_us={:?}, raw_delta_us={:?}, phases=[{}]",
+            format.as_str(),
+            raw_full_us_samples,
+            raw_delta_us_samples,
+            phase_rows.join(","),
         );
 
         node.shutdown().expect("shutdown 6645 node");
+        let full_str: Vec<String> = raw_full_us_samples.iter().map(u64::to_string).collect();
         let samples_str: Vec<String> = raw_delta_us_samples.iter().map(u64::to_string).collect();
         format_rows.push(format!(
-            "{{\"hash_algorithm\":{:?},\"ivm_mode\":\"incremental_delta\",\"files_total\":{},\"changed_files\":{},\"subtrees_skipped_unchanged\":{},\"full_rebuild_ms\":{},\"delta_p95_ms\":{},\"full_rebuild_us\":{},\"delta_p95_us\":{},\"raw_delta_us_samples\":[{}]}}",
+            "{{\"hash_algorithm\":{:?},\"ivm_mode\":\"incremental_delta\",\"files_total\":{},\"changed_files\":{},\"subtrees_skipped_unchanged\":{},\"full_rebuild_ms\":{},\"full_median_ms\":{},\"delta_median_ms\":{},\"delta_p95_ms\":{},\"full_rebuild_us\":{},\"full_median_us\":{},\"delta_median_us\":{},\"delta_p95_us\":{},\"raw_full_us_samples\":[{}],\"raw_delta_us_samples\":[{}],\"refresh_phases\":[{}]}}",
             format.as_str(),
             TOTAL_FILES,
             last_changed_files,
             last_skipped_subtrees,
-            full_rebuild_us / 1000,
+            full_median_us / 1000,
+            full_median_us / 1000,
+            delta_median_us / 1000,
             p95_us / 1000,
-            full_rebuild_us,
+            full_median_us,
+            full_median_us,
+            delta_median_us,
             p95_us,
+            full_str.join(","),
             samples_str.join(","),
+            phase_rows.join(","),
         ));
     }
 

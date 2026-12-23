@@ -123,8 +123,10 @@ for row in rc["bench_6645"]["formats"]:
     assert row["ivm_mode"] == "incremental_delta", row
     assert row["changed_files"] == 3, row
     assert row["subtrees_skipped_unchanged"] >= 64, row
-    assert row["delta_p95_ms"] < row["full_rebuild_ms"], row
+    assert row["delta_median_us"] < row["full_median_us"], row
+    assert len(row["raw_full_us_samples"]) >= 3, row
     assert len(row["raw_delta_us_samples"]) >= 5, row
+    assert len(row["refresh_phases"]) >= 5, row
 faults = rc["faults"]
 assert faults["sigkill_recovery_outcome"] == "atomic_rollback_and_exact_convergence", faults
 assert faults["corrupt_fallback_verified"] is True, faults
