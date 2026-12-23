@@ -87,19 +87,39 @@ fn current_head_token(storage: &Path, tenant: &str, repo: &str, _format: &str) -
         .to_owned()
 }
 
+fn extract_candidate_commit(stdout: &[u8], tag: &str) -> String {
+    let parsed = fgit_schema::json::parse(stdout)
+        .unwrap_or_else(|e| panic!("invalid patch preparation JSON ({tag}): {e}"));
+    let fgit_schema::json::Value::Object(map) = parsed else {
+        panic!("patch preparation JSON not an object ({tag})");
+    };
+    let Some(fgit_schema::json::Value::String(commit)) = map.get("candidate_commit") else {
+        panic!("missing candidate_commit in patch preparation JSON ({tag}): {map:?}");
+    };
+    commit.clone()
+}
+
+fn flip_last_hex_nibble(head: &str) -> String {
+    let mut chars: Vec<char> = head.chars().collect();
+    let last = chars.last_mut().expect("non-empty head token");
+    *last = if *last == '0' { '1' } else { '0' };
+    chars.into_iter().collect()
+}
+
 fn commit_readme(
     storage: &Path,
     tenant: &str,
     repo: &str,
+    format: &str,
     scratch: &Path,
     tag: &str,
-    initial: bool,
+    base_commit: Option<&str>,
     old_line: Option<&str>,
     new_line: &str,
-) {
+) -> String {
     let patch_path = scratch.join(format!("p-{tag}.patch"));
     let bundle_path = scratch.join(format!("p-{tag}.bundle"));
-    let patch = if initial {
+    let patch = if base_commit.is_none() {
         format!(
             "diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+{new_line}\n"
         )
@@ -110,24 +130,7 @@ fn commit_readme(
         )
     };
     fs::write(&patch_path, patch).unwrap();
-    let prep = if initial {
-        run_fg(&[
-            "patch",
-            "prepare-initial",
-            storage.to_str().unwrap(),
-            tenant,
-            repo,
-            "refs/heads/main",
-            patch_path.to_str().unwrap(),
-            bundle_path.to_str().unwrap(),
-            "--author",
-            "Tester <tester@example.invalid>",
-            "--message",
-            tag,
-            "--timestamp",
-            "100",
-        ])
-    } else {
+    let prep = if let Some(base) = base_commit {
         run_fg(&[
             "patch",
             "prepare",
@@ -137,6 +140,13 @@ fn commit_readme(
             "refs/heads/main",
             patch_path.to_str().unwrap(),
             bundle_path.to_str().unwrap(),
+            "--trusted-local",
+            "--profile",
+            "exact-v1",
+            "--workspace-id",
+            "55555555555555555555555555555555",
+            "--expected-base",
+            base,
             "--author",
             "Tester <tester@example.invalid>",
             "--message",
@@ -144,42 +154,83 @@ fn commit_readme(
             "--timestamp",
             "101",
         ])
+    } else {
+        run_fg(&[
+            "patch",
+            "prepare-initial",
+            storage.to_str().unwrap(),
+            tenant,
+            repo,
+            "refs/heads/main",
+            patch_path.to_str().unwrap(),
+            bundle_path.to_str().unwrap(),
+            "--trusted-local",
+            "--profile",
+            "exact-v1",
+            "--object-format",
+            format,
+            "--author",
+            "Tester <tester@example.invalid>",
+            "--message",
+            tag,
+            "--timestamp",
+            "100",
+        ])
     };
     assert_eq!(
         prep.status.code(),
         Some(0),
-        "patch prepare failed ({tag}): {}",
+        "patch prepare failed ({tag}): stdout={} stderr={}",
+        String::from_utf8_lossy(&prep.stdout),
         String::from_utf8_lossy(&prep.stderr)
     );
-    let apply = if initial {
-        run_fg(&[
-            "patch",
-            "apply-initial",
-            storage.to_str().unwrap(),
-            tenant,
-            repo,
-            PRINCIPAL,
-            &format!("key-{tag}"),
-            bundle_path.to_str().unwrap(),
-        ])
-    } else {
+    let candidate_commit = extract_candidate_commit(&prep.stdout, tag);
+    let key = format!("key-{tag}");
+    let apply = if let Some(base) = base_commit {
         run_fg(&[
             "patch",
             "apply",
             storage.to_str().unwrap(),
             tenant,
             repo,
-            PRINCIPAL,
-            &format!("key-{tag}"),
+            "refs/heads/main",
             bundle_path.to_str().unwrap(),
+            "--trusted-local",
+            "--principal",
+            PRINCIPAL,
+            "--idempotency-key",
+            &key,
+            "--expected-base",
+            base,
+            "--expected-commit",
+            &candidate_commit,
+        ])
+    } else {
+        run_fg(&[
+            "patch",
+            "apply-initial",
+            storage.to_str().unwrap(),
+            tenant,
+            repo,
+            "refs/heads/main",
+            bundle_path.to_str().unwrap(),
+            "--trusted-local",
+            "--principal",
+            PRINCIPAL,
+            "--idempotency-key",
+            &key,
+            "--expected-commit",
+            &candidate_commit,
         ])
     };
     assert_eq!(
         apply.status.code(),
         Some(0),
-        "patch apply failed ({tag}): {}",
+        "patch apply failed ({tag}): stdout={} stderr={}",
+        String::from_utf8_lossy(&apply.stdout),
         String::from_utf8_lossy(&apply.stderr)
     );
+    candidate_commit
 }
 
 struct RunningHttp {
@@ -294,13 +345,14 @@ fn verified_read_honesty_covers_doctor_three_codes_backup_rollback_fork_and_two_
                 .code(),
             Some(0)
         );
-        commit_readme(
+        let _ = commit_readme(
             &legacy_dir,
             TENANT,
             REPO_A,
+            format,
             &scratch.0,
             "leg1",
-            true,
+            None,
             None,
             "legacy-v1",
         );
@@ -383,13 +435,14 @@ fn verified_read_honesty_covers_doctor_three_codes_backup_rollback_fork_and_two_
             .code(),
             Some(0)
         );
-        commit_readme(
+        let c1 = commit_readme(
             &merkle_dir,
             TENANT,
             REPO_A,
+            format,
             &scratch.0,
             "m1",
-            true,
+            None,
             None,
             "merkle-v1",
         );
@@ -403,37 +456,40 @@ fn verified_read_honesty_covers_doctor_three_codes_backup_rollback_fork_and_two_
         copy_dir_recursive(&merkle_dir, &fork_dir);
 
         // Advance primary repo twice: h1 -> h2 -> h3.
-        commit_readme(
+        let c2 = commit_readme(
             &merkle_dir,
             TENANT,
             REPO_A,
+            format,
             &scratch.0,
             "m2",
-            false,
+            Some(&c1),
             Some("merkle-v1"),
             "merkle-v2",
         );
         let h2 = current_head_token(&merkle_dir, TENANT, REPO_A, format);
-        commit_readme(
+        let _c3 = commit_readme(
             &merkle_dir,
             TENANT,
             REPO_A,
+            format,
             &scratch.0,
             "m3",
-            false,
+            Some(&c2),
             Some("merkle-v2"),
             "merkle-v3",
         );
         let h3 = current_head_token(&merkle_dir, TENANT, REPO_A, format);
 
         // Advance forked copy on a diverging commit from h1 -> h_fork!
-        commit_readme(
+        let _cfork = commit_readme(
             &fork_dir,
             TENANT,
             REPO_A,
+            format,
             &scratch.0,
             "fork2",
-            false,
+            Some(&c1),
             Some("merkle-v1"),
             "forked-v2",
         );
@@ -479,7 +535,7 @@ fn verified_read_honesty_covers_doctor_three_codes_backup_rollback_fork_and_two_
         );
 
         // AC 1: Unknown fabricated head -> unknown_trusted_head!
-        let fake_head = format!("alg:1:{}", "00".repeat(32));
+        let fake_head = flip_last_hex_nibble(&h1);
         let unk_vr = run_fg(&[
             "verify-read",
             "--url",
@@ -727,13 +783,14 @@ fn verified_read_honesty_covers_doctor_three_codes_backup_rollback_fork_and_two_
             .code(),
             Some(0)
         );
-        commit_readme(
+        let _ = commit_readme(
             &repo_b_dir,
             TENANT,
             REPO_B,
+            format,
             &scratch.0,
             "mb1",
-            true,
+            None,
             None,
             "repo-b-v1",
         );

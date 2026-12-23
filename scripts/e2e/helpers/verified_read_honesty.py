@@ -79,30 +79,58 @@ class Runner:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
 
-    def commit_readme(self, storage: pathlib.Path, repo: str, tag: str, initial: bool, old_line: str | None, new_line: str) -> None:
+    def commit_readme(
+        self,
+        storage: pathlib.Path,
+        repo: str,
+        fmt: str,
+        tag: str,
+        base_commit: str | None,
+        old_line: str | None,
+        new_line: str,
+    ) -> str:
         patch_path = self.work / f"p-{tag}.patch"
         bundle_path = self.work / f"p-{tag}.bundle"
-        if initial:
+        if base_commit is None:
             patch = f"diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+{new_line}\n"
-            prep_cmd = "prepare-initial"
-            apply_cmd = "apply-initial"
+            prep_args = [
+                "patch", "prepare-initial", str(storage), TENANT, repo, "refs/heads/main",
+                str(patch_path), str(bundle_path),
+                "--trusted-local", "--profile", "exact-v1", "--object-format", fmt,
+                "--author", "E2E <e2e@example.invalid>", "--message", tag, "--timestamp", "200",
+            ]
         else:
             patch = f"diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-{old_line}\n+{new_line}\n"
-            prep_cmd = "prepare"
-            apply_cmd = "apply"
+            prep_args = [
+                "patch", "prepare", str(storage), TENANT, repo, "refs/heads/main",
+                str(patch_path), str(bundle_path),
+                "--trusted-local", "--profile", "exact-v1",
+                "--workspace-id", "55555555555555555555555555555555",
+                "--expected-base", base_commit,
+                "--author", "E2E <e2e@example.invalid>", "--message", tag, "--timestamp", "201",
+            ]
         patch_path.write_text(patch, encoding="utf-8")
-        rc, _, err, _ = self.run_fg([
-            "patch", prep_cmd, str(storage), TENANT, repo, "refs/heads/main",
-            str(patch_path), str(bundle_path),
-            "--author", "E2E <e2e@example.invalid>", "--message", tag, "--timestamp", "200",
-        ])
+        rc, prep_out, err, _ = self.run_fg(prep_args)
         if rc != 0:
-            raise RuntimeError(f"patch {prep_cmd} ({tag}) failed: {err}")
-        rc, _, err, _ = self.run_fg([
-            "patch", apply_cmd, str(storage), TENANT, repo, PRINCIPAL, f"key-{tag}", str(bundle_path),
-        ])
+            raise RuntimeError(f"patch prepare ({tag}) failed: stdout={prep_out} stderr={err}")
+        candidate_commit = json.loads(prep_out)["candidate_commit"]
+        if base_commit is None:
+            apply_args = [
+                "patch", "apply-initial", str(storage), TENANT, repo, "refs/heads/main",
+                str(bundle_path), "--trusted-local", "--principal", PRINCIPAL,
+                "--idempotency-key", f"key-{tag}", "--expected-commit", candidate_commit,
+            ]
+        else:
+            apply_args = [
+                "patch", "apply", str(storage), TENANT, repo, "refs/heads/main",
+                str(bundle_path), "--trusted-local", "--principal", PRINCIPAL,
+                "--idempotency-key", f"key-{tag}",
+                "--expected-base", base_commit, "--expected-commit", candidate_commit,
+            ]
+        rc, apply_out, err, _ = self.run_fg(apply_args)
         if rc != 0:
-            raise RuntimeError(f"patch {apply_cmd} ({tag}) failed: {err}")
+            raise RuntimeError(f"patch apply ({tag}) failed: stdout={apply_out} stderr={err}")
+        return candidate_commit
 
     def current_head(self, storage: pathlib.Path, repo: str, _fmt: str) -> str:
         rc, out, err, _ = self.run_fg([
@@ -162,7 +190,7 @@ class Runner:
         legacy = base / "legacy"
         rc, _, err, _ = self.run_fg(["init", str(legacy), TENANT, REPO_A, fmt])
         assert rc == 0, err
-        self.commit_readme(legacy, REPO_A, f"{fmt}-leg1", True, None, "legacy-v1")
+        self.commit_readme(legacy, REPO_A, fmt, f"{fmt}-leg1", None, None, "legacy-v1")
         rc, doc_out, doc_err, ms = self.run_fg(["doctor", str(legacy), TENANT, REPO_A, "--json"])
         assert rc == 0 and '"root_layout":"legacy"' in doc_out and '"path_absence_proven":false' in doc_out, doc_out + doc_err
         self.log_step(fmt, "doctor legacy --json", "exit=0 root_layout=legacy path_absence_proven=false", "root_layout=legacy", rc, ms)
@@ -183,18 +211,18 @@ class Runner:
         merkle = base / "merkle"
         rc, _, err, _ = self.run_fg(["init", str(merkle), TENANT, REPO_A, fmt, "--root-layout", "ref-merkle-v2"])
         assert rc == 0, err
-        self.commit_readme(merkle, REPO_A, f"{fmt}-m1", True, None, "v1")
+        c1 = self.commit_readme(merkle, REPO_A, fmt, f"{fmt}-m1", None, None, "v1")
         h1 = self.current_head(merkle, REPO_A, fmt)
         backup_h1 = base / "backup-h1"
         fork_h1 = base / "fork-h1"
         shutil.copytree(merkle, backup_h1)
         shutil.copytree(merkle, fork_h1)
 
-        self.commit_readme(merkle, REPO_A, f"{fmt}-m2", False, "v1", "v2")
-        self.commit_readme(merkle, REPO_A, f"{fmt}-m3", False, "v2", "v3")
+        c2 = self.commit_readme(merkle, REPO_A, fmt, f"{fmt}-m2", c1, "v1", "v2")
+        self.commit_readme(merkle, REPO_A, fmt, f"{fmt}-m3", c2, "v2", "v3")
         h3 = self.current_head(merkle, REPO_A, fmt)
 
-        self.commit_readme(fork_h1, REPO_A, f"{fmt}-f2", False, "v1", "fork-v2")
+        self.commit_readme(fork_h1, REPO_A, fmt, f"{fmt}-f2", c1, "v1", "fork-v2")
         h_fork = self.current_head(fork_h1, REPO_A, fmt)
 
         rc, doc_m, _, ms = self.run_fg(["doctor", str(merkle), TENANT, REPO_A, "--json"])
@@ -213,9 +241,10 @@ class Runner:
             assert rc == 2 and '"server_code":"snapshot_moved"' in err_s, err_s
             self.log_step(fmt, "verify-read stale head", "exit=2 server_code=snapshot_moved", "snapshot_moved", rc, ms)
 
+            fake_head = h1[:-1] + ("1" if h1[-1] == "0" else "0")
             rc, _, err_u, ms = self.run_fg([
                 "verify-read", "--url", u_m, "--token-file", str(t_m),
-                "--trusted-head", "alg:1:" + "00" * 32, "--ref", "refs/heads/main", "--path", "README.md",
+                "--trusted-head", fake_head, "--ref", "refs/heads/main", "--path", "README.md",
             ])
             assert rc == 2 and '"server_code":"unknown_trusted_head"' in err_u, err_u
             self.log_step(fmt, "verify-read unknown head", "exit=2 server_code=unknown_trusted_head", "unknown_trusted_head", rc, ms)

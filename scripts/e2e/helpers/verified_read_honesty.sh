@@ -18,7 +18,7 @@ FG_BIN="${FG_BIN:-}"
 fge_assert_cmd VR-HONESTY-001 'FG_BIN names a prebuilt fg executable' test -x "$FG_BIN"
 WORK="$(fge_tempdir verified-read-honesty)"
 NDJSON="$WORK/steps.ndjson"
-GIT_SHA="$(git -C "$E2E_ROOT/../.." rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="${FGE_REVISION:-unknown}"
 fge_phase action
 fge_capture vr-honesty python3 "$E2E_ROOT/helpers/verified_read_honesty.py" \
   --fg "$FG_BIN" --work-dir "$WORK" --ndjson "$NDJSON" --git-sha "$GIT_SHA" || true
