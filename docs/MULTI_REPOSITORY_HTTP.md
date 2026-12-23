@@ -124,6 +124,13 @@ Continuous mode requires an initially absent stop file and refuses
 `--max-sessions` or `--idle-timeout-secs`. Stop files, SIGTERM and SIGINT use the
 existing [service lifetime controls](GIT_SERVICE_LIFETIME.md).
 
+Five more options limit connections and refused sign-ins. They have the same
+names, ranges and defaults as in the single-repository server, and each limit
+holds for the whole listener, across all of its repositories:
+`--head-timeout-secs`, `--max-pre-head-total`, `--max-pre-head-per-peer`,
+`--auth-failure-limit` and `--auth-failure-window-secs`. [HTTP service
+lifetime](HTTP_SERVICE_LIFETIME.md) explains when to raise the sign-in limit.
+
 The shared `--session-timeout-secs` and `--processing-timeout-secs` bounds each
 accept 1..3,600 seconds and default to 300. After the complete receive-pack
 body arrives, quarantine, the writer-capacity wait and publication share the

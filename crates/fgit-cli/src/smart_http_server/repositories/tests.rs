@@ -359,6 +359,12 @@ fn argument_and_numeric_limits_refuse_before_open() {
         ["--max-in-flight", "18446744073709551615"],
         ["--idle-timeout-secs", "86401"],
         ["--max-sessions", "--allow-receive"],
+        ["--head-timeout-secs", "301"],
+        ["--max-pre-head-total", "4097"],
+        ["--max-pre-head-per-peer", "513"],
+        ["--auth-failure-limit", "0"],
+        ["--auth-failure-limit", "10001"],
+        ["--auth-failure-window-secs", "3601"],
     ] {
         assert!(parse(&arguments(&extra)).is_err(), "{extra:?}");
     }
@@ -384,6 +390,37 @@ fn argument_and_numeric_limits_refuse_before_open() {
     nul[3].push('\0');
     assert!(parse(&nul).is_err());
     assert!(parse(&[]).is_err());
+}
+
+#[test]
+fn every_catalog_route_carries_the_configured_connection_and_sign_in_limits() {
+    let record = record();
+    let args = arguments(&[]);
+    let default = configuration(&record, &parse(&args).unwrap(), 2).unwrap();
+    assert_eq!(default.http_ingress_policy(), HttpIngressPolicy::new());
+    let args = arguments(&[
+        "--head-timeout-secs",
+        "15",
+        "--max-pre-head-total",
+        "128",
+        "--max-pre-head-per-peer",
+        "12",
+        "--auth-failure-limit",
+        "10000",
+        "--auth-failure-window-secs",
+        "120",
+    ]);
+    let options = parse(&args).unwrap();
+    for count in [1, MAX_HTTP_REPOSITORY_ROUTES] {
+        let policy = configuration(&record, &options, count)
+            .unwrap()
+            .http_ingress_policy();
+        assert_eq!(policy.head_timeout(), Duration::from_secs(15));
+        assert_eq!(policy.max_pre_head_total(), 128);
+        assert_eq!(policy.max_pre_head_per_peer(), 12);
+        assert_eq!(policy.auth_failure_max_per_window(), 10_000);
+        assert_eq!(policy.auth_failure_window(), Duration::from_secs(120));
+    }
 }
 
 #[test]

@@ -85,8 +85,10 @@ after the `401` (`frankengit-normal-sign-in-hits-limit-77i0x`). Above the limit
 every request with credentials from that address gets `429` with `Retry-After`
 until the window has passed. That includes a correct token: one badly configured
 client can lock out others that share its address, for example behind one office
-router. Raise the limit there. Behind a trusted proxy the limit does not apply,
-since all clients share the proxy's address; limit sign-ins at the proxy.
+router. Raise the limit there. A server with several repositories takes the same
+two options and counts across all of its repositories. Behind a trusted proxy the
+limit does not apply, since all clients share the proxy's address; limit sign-ins
+at the proxy.
 
 ## One lifetime, not repeating bounded windows
 

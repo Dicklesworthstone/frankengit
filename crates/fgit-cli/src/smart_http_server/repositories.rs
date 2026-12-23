@@ -28,7 +28,7 @@ use fgit_node::smart_http::server::{
 };
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
-    GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
+    GitDaemonSessionTimeout, HttpIngressPolicy, HttpTrustedOrigin, NodeConfig, OneNode,
 };
 #[cfg(test)]
 use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
@@ -38,7 +38,9 @@ pub const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy
   [--trusted-proxy-profile <private-file>]
   [--allow-receive] [--allow-issues] [--allow-outcomes] [--allow-pulls] [--allow-source]
   [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
-  [--idle-timeout-secs <1..86400>] [--session-timeout-secs <1..3600>]
+  [--idle-timeout-secs <1..86400>] [--head-timeout-secs <1..300>] [--session-timeout-secs <1..3600>]
+  [--max-pre-head-total <1..4096>] [--max-pre-head-per-peer <1..512>]
+  [--auth-failure-limit <1..10000>] [--auth-failure-window-secs <1..3600>]
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--processing-timeout-secs <1..3600>] [--continuous --stop-file <absent-path>]
   [--reload-file <absent-path>]
@@ -64,6 +66,8 @@ payload custody only; it grants no LFS transfer endpoint or credential scope.
 No global credential, principal, incarnation, LFS, artifact, index or workflow
 options are accepted in catalog mode. Continuous mode requires a stop file and
 excludes --max-sessions and --idle-timeout-secs. The listener remains loopback-only.
+The connection and sign-in limits hold for the whole listener, across all of its
+repositories; fg serve-http --help explains them.
 See docs/MULTI_REPOSITORY_HTTP.md.";
 
 struct Options<'a> {
@@ -76,6 +80,7 @@ struct Options<'a> {
     reload: Option<PathBuf>,
     residency: Option<CatalogResidencyPolicy>,
     trusted_proxy: Option<fgit_node::HttpTrustedProxyProfile>,
+    ingress: HttpIngressPolicy,
     flags: BTreeMap<&'a str, &'a str>,
 }
 
@@ -112,6 +117,50 @@ fn number(
         return Err(format!("{name} must be in 1..={maximum}"));
     }
     Ok(value)
+}
+
+/// Connection and sign-in limits of one listener. The one-repository and the
+/// multi-repository server share them, so both accept the same values.
+pub(super) fn ingress_policy(flags: &BTreeMap<&str, &str>) -> Result<HttpIngressPolicy, String> {
+    let head_timeout = Duration::from_secs(number(
+        flags,
+        "--head-timeout-secs",
+        HttpIngressPolicy::DEFAULT_HEAD_TIMEOUT.as_secs(),
+        HttpIngressPolicy::MAX_HEAD_TIMEOUT.as_secs(),
+    )?);
+    let max_pre_head_total = usize::try_from(number(
+        flags,
+        "--max-pre-head-total",
+        HttpIngressPolicy::DEFAULT_MAX_PRE_HEAD_TOTAL as u64,
+        HttpIngressPolicy::MAX_PRE_HEAD_TOTAL as u64,
+    )?)
+    .map_err(|_| "--max-pre-head-total out of range".to_owned())?;
+    let max_pre_head_per_peer = usize::try_from(number(
+        flags,
+        "--max-pre-head-per-peer",
+        HttpIngressPolicy::DEFAULT_MAX_PRE_HEAD_PER_PEER as u64,
+        HttpIngressPolicy::MAX_PRE_HEAD_PER_PEER as u64,
+    )?)
+    .map_err(|_| "--max-pre-head-per-peer out of range".to_owned())?;
+    let auth_failure_limit = u32::try_from(number(
+        flags,
+        "--auth-failure-limit",
+        u64::from(HttpIngressPolicy::DEFAULT_AUTH_FAILURE_LIMIT),
+        u64::from(HttpIngressPolicy::MAX_AUTH_FAILURE_LIMIT),
+    )?)
+    .map_err(|_| "--auth-failure-limit out of range".to_owned())?;
+    let auth_failure_window = Duration::from_secs(number(
+        flags,
+        "--auth-failure-window-secs",
+        HttpIngressPolicy::DEFAULT_AUTH_FAILURE_WINDOW.as_secs(),
+        HttpIngressPolicy::MAX_AUTH_FAILURE_WINDOW.as_secs(),
+    )?);
+    HttpIngressPolicy::new()
+        .with_head_timeout(head_timeout)
+        .and_then(|p| p.with_max_pre_head_total(max_pre_head_total))
+        .and_then(|p| p.with_max_pre_head_per_peer(max_pre_head_per_peer))
+        .and_then(|p| p.with_auth_failure_limit(auth_failure_limit, auth_failure_window))
+        .map_err(str::to_owned)
 }
 
 fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
@@ -153,6 +202,11 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--max-sessions"
                     | "--max-in-flight"
                     | "--idle-timeout-secs"
+                    | "--head-timeout-secs"
+                    | "--max-pre-head-total"
+                    | "--max-pre-head-per-peer"
+                    | "--auth-failure-limit"
+                    | "--auth-failure-window-secs"
                     | "--session-timeout-secs"
                     | "--session-secs-per-mib"
                     | "--session-max-extension-secs"
@@ -279,6 +333,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         reload,
         residency,
         trusted_proxy,
+        ingress: ingress_policy(&flags)?,
         flags,
     })
 }
@@ -396,6 +451,7 @@ fn configuration(
     };
     let mut config = NodeConfig::new(record.root.clone(), record.tenant, record.repository)
         .with_expected_repository_incarnation(record.incarnation)
+        .with_http_ingress_policy(options.ingress)
         .with_git_daemon_session_timeout(timeout)
         .with_git_daemon_receive_processing_timeout(processing)
         .with_git_daemon_receive_byte_envelope(
