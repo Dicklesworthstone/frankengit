@@ -61,6 +61,7 @@ suites-constitution-settled_decisions_gate	frankengit-root-doctrine-x2mv.4.85	g0
 suites-crypto-key_abuse	frankengit-fg057b-crypto-keyabuse-mh89	g5	scripts/e2e/suites/crypto/key_abuse.sh	any	required	security	pass
 suites-crypto-key_lifecycle	frankengit-fg057-crypto-keys-q04	single-node	scripts/e2e/suites/crypto/key_lifecycle.sh	linux	optional	mechanism	pass
 suites-crypto-sha1_collision_admission	frankengit-6e92	single-node	scripts/e2e/suites/crypto/sha1_collision_admission.sh	linux	optional	security	pass
+suites-crypto-sha1_collision_all_admission_paths	frankengit-sha1-screening-all-admission-paths-k9a94	single-node	scripts/e2e/suites/crypto/sha1_collision_all_admission_paths.sh	linux	optional	security	pass
 suites-deflate-inflate_bomb_corpus	frankengit-fg092-inflate-codec-ff3u	g2	scripts/e2e/suites/deflate/inflate_bomb_corpus.sh	any	required	security	pass
 suites-diff-merge_differential	frankengit-fg044c-merge-evidence-utkg	g3	scripts/e2e/suites/diff/merge_differential.sh	linux	required	differential	pass
 suites-doc-doc_equivalence	frankengit-fg027b-doc-evidence-vsx	g2	scripts/e2e/suites/doc/doc_equivalence.sh	any	required	mechanism	pass
