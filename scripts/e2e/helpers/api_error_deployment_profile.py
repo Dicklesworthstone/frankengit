@@ -76,7 +76,7 @@ def init_and_seed_repo(
     root.mkdir(parents=True, exist_ok=True)
     run_cmd([str(fg), "init", str(root), TENANT_HEX, REPO_HEX, fmt])
 
-    inv = run_cmd([str(fg), "backup", "inventory", str(root), TENANT_HEX, REPO_HEX, "--json"])
+    inv = run_cmd([str(fg), "backup", "inventory", str(root), TENANT_HEX, REPO_HEX, "--trusted-local"])
     record = json.loads(inv.stdout)
     incarnation = str(record["incarnation_id"])
 
