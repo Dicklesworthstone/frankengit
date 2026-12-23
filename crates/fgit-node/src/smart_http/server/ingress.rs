@@ -9,7 +9,9 @@
 //!
 //! Many clients can share one address and connect together, so the pool reads
 //! what a connection has already sent before it closes it, and new connections
-//! do not count towards the per-peer bound yet (`frankengit-82bb7`).
+//! do not count towards the per-peer bound yet. While a full pool holds only
+//! new connections, the listener leaves further clients in the kernel's queue
+//! (`frankengit-82bb7`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
@@ -25,8 +27,14 @@ use crate::HttpIngressPolicy;
 
 /// How long a new connection may take to send its head before it counts towards
 /// the per-peer bound. The request of an honest client follows its connection
-/// by a round trip, and an office or a proxy sends many clients from one address.
+/// at once, but an office or a proxy sends many clients from one address.
 const PER_PEER_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a connection may be silent before a full pool closes it to make
+/// room. Long enough for one lost packet to be sent again. Short enough that
+/// silent connections cannot hold up the others: they give way at a rate of the
+/// total bound per this time.
+const FULL_POOL_GRACE: Duration = Duration::from_millis(250);
 
 const MAX_READ_STEPS_PER_TICK: usize = 4;
 const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
@@ -94,12 +102,24 @@ impl PreHeadPool {
         self.ready.len()
     }
 
-    /// Whether as many complete requests queue here as the pool may hold. The
-    /// listener then stops accepting: further clients wait in the kernel's
-    /// queue and take no file descriptor of this process.
+    /// Whether the listener may accept one more connection. If not, further
+    /// clients wait in the kernel's queue and take no file descriptor of this
+    /// process. That is so while as many complete requests queue here as the
+    /// pool may hold, and while the pool is full and the connection that
+    /// [`Self::admit`] would close is younger than [`FULL_POOL_GRACE`].
     #[must_use]
-    pub(super) fn ready_is_full(&self) -> bool {
-        self.ready.len() >= self.policy.max_pre_head_total()
+    pub(super) fn can_admit(&self, now: Instant, trusted_proxy_active: bool) -> bool {
+        let limit = self.policy.max_pre_head_total();
+        if self.ready.len() >= limit {
+            return false;
+        }
+        self.waiting.len() < limit
+            || self
+                .oldest(self.crowded_peer(trusted_proxy_active))
+                .is_some_and(|index| {
+                    let accepted_at = self.waiting[index].accepted_at;
+                    now.saturating_duration_since(accepted_at) >= FULL_POOL_GRACE
+                })
     }
 
     #[must_use]
@@ -153,12 +173,7 @@ impl PreHeadPool {
             }
         }
         while self.waiting.len() >= self.policy.max_pre_head_total() {
-            let peer = if trusted_proxy_active {
-                None
-            } else {
-                self.busiest_peer()
-            };
-            evicted += self.retire_oldest(peer, limits, now);
+            evicted += self.retire_oldest(self.crowded_peer(trusted_proxy_active), limits, now);
         }
         let head_deadline = now.checked_add(self.policy.head_timeout()).unwrap_or(now);
         self.waiting.push(PreHeadConn {
@@ -174,9 +189,14 @@ impl PreHeadPool {
         }
     }
 
-    /// The peer with the most waiting connections; of several such peers, the
-    /// one whose oldest connection has waited longest.
-    fn busiest_peer(&self) -> Option<IpAddr> {
+    /// The peer that a full pool takes a connection from: the one with the most
+    /// waiting connections and, of several such peers, the one whose oldest
+    /// connection has waited longest. Behind a proxy all share one address, so
+    /// there is no such peer.
+    fn crowded_peer(&self, trusted_proxy_active: bool) -> Option<IpAddr> {
+        if trusted_proxy_active {
+            return None;
+        }
         let mut peers = BTreeMap::new();
         for entry in &self.waiting {
             let since = Reverse(entry.accepted_at);
@@ -188,19 +208,22 @@ impl PreHeadPool {
         busiest.map(|(peer, _)| peer)
     }
 
+    /// The oldest waiting connection of `peer`, or of all.
+    fn oldest(&self, peer: Option<IpAddr>) -> Option<usize> {
+        self.waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| peer.is_none_or(|peer| entry.peer_ip == peer))
+            .min_by_key(|(_, entry)| entry.accepted_at)
+            .map(|(index, _)| index)
+    }
+
     /// Takes the oldest waiting connection (of `peer`, or of all) out of the
     /// waiting list and returns how many were closed for lack of room: none
     /// when its complete head has arrived. The listener accepts several
     /// connections in a row before [`Self::poll`] looks at any of them.
     fn retire_oldest(&mut self, peer: Option<IpAddr>, limits: HttpLimits, now: Instant) -> usize {
-        let oldest = self
-            .waiting
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| peer.is_none_or(|peer| entry.peer_ip == peer))
-            .min_by_key(|(_, entry)| entry.accepted_at)
-            .map(|(index, _)| index);
-        if let Some(index) = oldest
+        if let Some(index) = self.oldest(peer)
             && self.advance(index, &mut [0_u8; IO_CHUNK], limits, now)
         {
             close_silently(self.waiting.swap_remove(index).stream);
@@ -640,7 +663,40 @@ mod tests {
                 "poll reports what admit promoted as well"
             );
             assert_eq!(pool.ready_len(), 11);
-            assert!(pool.ready_is_full());
+            let later = t0 + Duration::from_secs(60);
+            assert!(!pool.can_admit(later, trusted_proxy), "the queue is full");
+        }
+    }
+
+    #[test]
+    fn a_full_pool_leaves_new_clients_in_the_kernel_queue_until_one_has_been_silent() {
+        const HEAD: &[u8] = b"GET /repo.git/info/refs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let limits = HttpLimits::default();
+        let policy = HttpIngressPolicy::default()
+            .with_max_pre_head_total(3)
+            .unwrap();
+        let t0 = Instant::now();
+        for trusted_proxy in [false, true] {
+            let mut pool = PreHeadPool::new(policy);
+            let mut clients = Vec::new();
+            for step in 0..3 {
+                let now = t0 + Duration::from_millis(step);
+                assert!(pool.can_admit(now, trusted_proxy));
+                let (client, server) = socket_pair();
+                clients.push(client);
+                assert_eq!(
+                    pool.admit(server, peer, now, trusted_proxy, limits).evicted,
+                    0
+                );
+            }
+            let just_before = t0 + FULL_POOL_GRACE - Duration::from_millis(1);
+            assert!(!pool.can_admit(just_before, trusted_proxy));
+            assert!(pool.can_admit(t0 + FULL_POOL_GRACE, trusted_proxy));
+            // A request that arrives makes room without closing anything.
+            clients[1].write_all(HEAD).unwrap();
+            assert_eq!(pool.poll(limits, just_before).promoted, 1);
+            assert!(pool.can_admit(just_before, trusted_proxy));
         }
     }
 

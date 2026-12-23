@@ -1281,7 +1281,7 @@ fn serve_smart_http_profiles_on_runtime(
         // connections even while all `max_in_flight` worker slots are occupied
         // so idle unauthenticated peers can never lock out honest clients.
         let mut made_progress = false;
-        if accepting && !pre_head.ready_is_full() {
+        if accepting {
             let http_limits = profiles.http_limits();
             let max_burst = match acceptance {
                 lifetime::Acceptance::Bounded { max_sessions, .. } => max_sessions
@@ -1290,6 +1290,9 @@ fn serve_smart_http_profiles_on_runtime(
                 lifetime::Acceptance::UntilStopped(_) => ACCEPT_BURST_PER_TICK,
             };
             for _ in 0..max_burst {
+                if !pre_head.can_admit(Instant::now(), trusted_proxy.is_some()) {
+                    break;
+                }
                 let (stream, peer) = match listener.accept() {
                     Ok(connection) => {
                         idle_accept_poll = IDLE_ACCEPT_POLL_MIN;

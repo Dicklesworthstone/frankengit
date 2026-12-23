@@ -223,10 +223,43 @@ fn a_burst_of_complete_requests_from_one_address_is_answered_completely() {
 }
 
 /// The same when all are connected before the first of them sends anything, as
-/// it happens when the requests need a round trip longer than the connections.
+/// it happens when the clients share one busy machine.
 #[test]
 fn a_burst_of_clients_that_send_after_connecting_is_answered_completely() {
     burst("late-burst", 48, Some(Duration::from_millis(100)));
+}
+
+/// And when there are more of them than the pool may hold: those that do not
+/// fit wait in the kernel's queue until others have sent their request.
+#[test]
+fn more_clients_than_the_pool_holds_are_answered_completely() {
+    let clients = 2 * HttpIngressPolicy::DEFAULT_MAX_PRE_HEAD_TOTAL + 20;
+    let tmp = TempDir::new("crowd");
+    let (addr, _, stop, handle) = start_server(
+        tmp.path(),
+        HttpIngressPolicy::new(),
+        Duration::from_secs(60),
+    );
+    // Each client sends its own request soon after connecting. If one thread
+    // connected them all first, a busy machine could keep the first ones silent
+    // longer than a full pool allows, and closing those is correct.
+    let crowd: Vec<_> = (0..clients)
+        .map(|_| {
+            thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                thread::sleep(Duration::from_millis(20));
+                // A closed connection shows below as one without an answer.
+                let _ = stream.write_all(info_refs_request(addr).as_bytes());
+                answered(&mut stream)
+            })
+        })
+        .collect();
+    let unanswered = crowd
+        .into_iter()
+        .map(|client| client.join().unwrap())
+        .filter(|answered| !answered)
+        .count();
+    finish_burst(unanswered, clients, &stop, handle);
 }
 
 fn burst(name: &str, clients: usize, pause: Option<Duration>) {
@@ -236,9 +269,7 @@ fn burst(name: &str, clients: usize, pause: Option<Duration>) {
         HttpIngressPolicy::new(),
         Duration::from_secs(60),
     );
-    let request = format!(
-        "GET /{REPO}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
-    );
+    let request = info_refs_request(addr);
     let mut streams = Vec::new();
     for _ in 0..clients {
         let mut stream = TcpStream::connect(addr).unwrap();
@@ -254,21 +285,38 @@ fn burst(name: &str, clients: usize, pause: Option<Duration>) {
             let _ = stream.write_all(request.as_bytes());
         }
     }
-    let mut unanswered = 0;
-    for stream in &mut streams {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
-        let mut reply = Vec::new();
-        let _ = stream.read_to_end(&mut reply);
-        if !reply.starts_with(b"HTTP/1.1 200 OK\r\n") {
-            unanswered += 1;
-        }
-    }
-    assert_eq!(unanswered, 0, "of {clients} clients");
+    let unanswered = streams
+        .iter_mut()
+        .map(answered)
+        .filter(|answered| !answered)
+        .count();
+    finish_burst(unanswered, clients, &stop, handle);
+}
 
+fn info_refs_request(addr: SocketAddr) -> String {
+    format!(
+        "GET /{REPO}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn answered(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    reply.starts_with(b"HTTP/1.1 200 OK\r\n")
+}
+
+fn finish_burst(
+    unanswered: usize,
+    clients: usize,
+    stop: &AtomicBool,
+    server: thread::JoinHandle<fgit_node::GitDaemonServerReceipt>,
+) {
+    assert_eq!(unanswered, 0, "of {clients} clients");
     stop.store(true, Ordering::Release);
-    let receipt = handle.join().unwrap();
+    let receipt = server.join().unwrap();
     assert_eq!(receipt.completed_sessions(), clients);
     assert_eq!(receipt.refused_sessions(), 0);
 }
