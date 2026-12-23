@@ -8,6 +8,7 @@
 // - /forge/<slug>/* are pages generated from a forge's repository and stored in KV
 //   (src/viewer/generate.ts writes them; src/viewer/route.ts serves them).
 // - Everything else is the static site in ./out.
+import { SUPPORTED_FRAME_LAYOUTS } from "./src/viewer/keys.ts";
 import { viewer } from "./src/viewer/route.ts";
 import { configuredRepository, readPublicRepositoryVisibility } from "./src/visibility.ts";
 import { authRoutes } from "./src/auth/routes.ts";
@@ -227,7 +228,13 @@ async function status(request, env, url) {
     }
   }
   const response = Response.json(
-    { up: Boolean(refs), ms: Date.now() - started, checked: new Date().toISOString(), ...refs },
+    {
+      up: Boolean(refs),
+      ms: Date.now() - started,
+      checked: new Date().toISOString(),
+      frameLayouts: [...SUPPORTED_FRAME_LAYOUTS],
+      ...refs,
+    },
     { headers: { "cache-control": "no-store" } },
   );
   return privateResponse(request.method === "HEAD" ? new Response(null, response) : response);

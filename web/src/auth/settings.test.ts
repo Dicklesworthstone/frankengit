@@ -337,3 +337,20 @@ test("recorded account contract: noncanonical decimal IDs are refused without re
   }
 });
 
+test("AUTH_SIGNIN_ENABLED=false disables all /account* routes as unavailable without contacting fg", async () => {
+  const env: HostedAuthEnvironment = {
+    AUTH_SIGNIN_ENABLED: "false",
+    AUTH_PUBLIC_ORIGIN: PUBLIC, AUTH_FORGE_SLUG: "frankengit", FORGE_ORIGIN: NATIVE, FORGE_ROUTE: ROUTE,
+    FORGE_REPOSITORY_ID: "11".repeat(16), FORGE_TOKEN: "visibility-only-never-used-for-account",
+    AUTH_TENANT_ID: "12".repeat(16), AUTH_PLANE_KEY_ID: "signin",
+    AUTH_PLANE_SIGNING_KEY_PKCS8: Buffer.from(`302e020100300506032b657004220420${"45".repeat(32)}`, "hex").toString("base64"),
+    AUTH_CREDENTIAL_KEY_ID: "13".repeat(32), GITHUB_OAUTH_CLIENT_ID: "fixture-client", GITHUB_OAUTH_CLIENT_SECRET: "fixture-secret",
+  };
+  for (const path of ["/account", "/account/ssh-keys", "/account/lifecycle"]) {
+    const response = await settingsRoutes(new Request(`${PUBLIC}${path}`, { headers: { cookie: `${SESSION_COOKIE}=${SESSION}` } }), env);
+    assert.equal(response?.status, 503, path);
+    assertPrivate(response!);
+    assert.ok(!(await response!.text()).includes(env.FORGE_TOKEN!));
+  }
+});
+

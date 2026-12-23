@@ -42,10 +42,20 @@ import {
 } from "./forge";
 import { type Commit, splitOn, type TreeEntry } from "./git";
 import { completeKvReceipt } from "./kv";
-import { chromeKey, filesKey, idsKey, navigationSource, pageKey, rawKey, repositoryScope } from "./keys";
+import {
+  chromeKey, filesKey, FRAME_LAYOUT_INDEXED_V1, FRAME_LAYOUT_LEGACY, GENERATOR_FRAME_LAYOUT, idsKey,
+  navigationSource, pageKey, rawKey, repositoryScope, SUPPORTED_FRAME_LAYOUTS,
+} from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { blob, commitList, commitPage, containingPages, diffSection, home, issuePages, languages, MAX_INLINE_TEXT, pageSources, provenance, pullCommentCount, pullImport, pullPages, pullRecords, readmeOf, readmeText, recordList, refList, type Repo, resolveCommit, tree } from "./pages";
-import { publicPageStore } from "./publication";
+import {
+  checkWorkerFrameLayout,
+  PublicationCompatibilityError,
+  PublicationReadbackError,
+  publishedPageReadbackTarget,
+  publicPageStore,
+  verifyPublishedPageReadback,
+} from "./publication";
 import {
   createRecoveryCounters,
   probePublishedPage,
@@ -8117,6 +8127,220 @@ describe("independent recovery probe, version skew, and observability fault isol
       expect(visibilityProbes).toBeGreaterThanOrEqual(14);
     } finally {
       origin.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Worker frame-layout handshake and post-publish readback (frankengit-site-worker-older-than-pages-07dbk)", () => {
+  const REPO_ID = "77".repeat(16);
+  const TOKEN = "fg_pat_" + "66".repeat(32);
+
+  test("/forge/_status reports supported frameLayouts and checkWorkerFrameLayout refuses incompatible or legacy Workers", async () => {
+    const statusRes = await worker.fetch(
+      new Request("https://frankengit.com/forge/_status?repository=absent"),
+      {
+        ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
+        PAGES: undefined,
+      } as never,
+    );
+    expect(statusRes.status).toBe(200);
+    const body = await statusRes.json() as { frameLayouts?: unknown };
+    expect(body.frameLayouts).toEqual([...SUPPORTED_FRAME_LAYOUTS]);
+
+    // Permitted twin: real Worker /forge/_status satisfies GENERATOR_FRAME_LAYOUT.
+    const layouts = await checkWorkerFrameLayout("https://frankengit.com", GENERATOR_FRAME_LAYOUT, {
+      fetch: (async (input: string | URL | Request) =>
+        worker.fetch(new Request(input), {
+          ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
+        } as never)) as unknown as typeof fetch,
+    });
+    expect(layouts).toContain(FRAME_LAYOUT_INDEXED_V1);
+
+    // Refused twins: Dec-9 Worker omitting frameLayouts, legacy-only Worker, 503, and malformed JSON.
+    const refusedBodies: Array<() => Response> = [
+      () => Response.json({ up: true, ms: 5, checked: "2026-12-22T00:00:00Z" }),
+      () => Response.json({ up: true, ms: 5, frameLayouts: [FRAME_LAYOUT_LEGACY] }),
+      () => new Response("unavailable", { status: 503 }),
+      () => new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
+    ];
+    for (const makeResp of refusedBodies) {
+      let caught: unknown;
+      try {
+        await checkWorkerFrameLayout("https://frankengit.com", GENERATOR_FRAME_LAYOUT, {
+          fetch: (async () => makeResp()) as unknown as typeof fetch,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(PublicationCompatibilityError);
+    }
+  });
+
+  test("verifyPublishedPageReadback passes on a real indexed-v1 page and fails on missing, stale, or mismatched pages", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-07dbk-readback-"));
+    const kvDir = join(dir, "kv");
+    const stateDir = join(dir, "state");
+    mkdirSync(kvDir, { recursive: true });
+    const tip = "a".repeat(40);
+    const generatedAt = "2026-12-23T19:30:00.000Z";
+    const scope = repositoryScope("demo", REPO_ID);
+
+    const origin = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === `/${REPO_ID}.git/api/v1/visibility`) {
+          return Response.json({
+            type: "repository_visibility",
+            schema_version: 1,
+            repository_id: REPO_ID,
+            route: `/${REPO_ID}.git`,
+            controlled: true,
+            visibility: "public",
+            version: 2,
+            account_state: "active",
+            deletion_date: null,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const store = new Store(stateDir, { kind: "dir", dir: kvDir }, 9);
+      store.beginPages(scope);
+      const commitHtml = `<article><h1>Commit ${tip}</h1><p>Verified commit content</p></article>`;
+      await store.put({
+        key: await pageKey(scope, `commit/${tip}`),
+        value: Bun.gzipSync(commitHtml, { level: 9 }),
+        metadata: pageMetadata(`Commit ${tip.slice(0, 10)}`, "commits"),
+      });
+      const pageIndex = await store.sealPages();
+      await store.flush();
+      const chrome = {
+        repository: { origin: origin.url.origin, route: `/${REPO_ID}.git`, repositoryId: REPO_ID },
+        pageIndex,
+        slug: "demo",
+        owner: "org",
+        name: "demo",
+        description: "demo repo",
+        branch: "main",
+        tip,
+        objectFormat: "sha1" as const,
+        counts: { commits: 1, branches: 1, tags: 0, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0, files: 1 },
+        generatedAt,
+      };
+      await store.put({ key: chromeKey("demo"), value: bytes(JSON.stringify(chrome)) });
+      await store.close();
+
+      const env = {
+        FORGE_REPOSITORIES: JSON.stringify({
+          demo: { origin: origin.url.origin, route: `/${REPO_ID}.git`, repositoryId: REPO_ID, token: TOKEN },
+        }),
+        PAGES: dirKv(kvDir),
+        ASSETS: { fetch: async () => new Response("asset", { status: 200 }) },
+      } as never;
+
+      const target = await publishedPageReadbackTarget("demo", chrome, scope);
+      expect(target.path).toBe(`/forge/demo/commit/${tip}`);
+
+      // Permitted twin: real Worker serves the newly published indexed-v1 commit page.
+      await verifyPublishedPageReadback("https://frankengit.com", target, {
+        fetch: (async (input: string | URL | Request) => worker.fetch(new Request(input), env)) as unknown as typeof fetch,
+        attempts: 1,
+        retryDelayMs: 0,
+      });
+
+      // Refused twins: 404 (legacy p: Worker), 409 (source changed), and 200 stale HTML from an older timestamp.
+      for (const badResponse of [
+        () => new Response("Not found", { status: 404, headers: { "content-type": "text/html" } }),
+        () => new Response("Repository changed", { status: 409, headers: { "content-type": "text/html" } }),
+        () => new Response(`<html><body>Old Dec 14 page ${tip} fg_source=${target.source}</body></html>`, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+      ]) {
+        let caught: unknown;
+        try {
+          await verifyPublishedPageReadback("https://frankengit.com", target, {
+            fetch: (async () => badResponse()) as unknown as typeof fetch,
+            attempts: 1,
+            retryDelayMs: 0,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(PublicationReadbackError);
+      }
+    } finally {
+      origin.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("generate.ts --public-origin refuses legacy Workers before writing any keys and fails on missing readback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-07dbk-gen-"));
+    const tokenFile = join(dir, "token");
+    writeFileSync(tokenFile, TOKEN, { mode: 0o600 });
+    const stateDir = join(dir, "state");
+    const outDir = join(dir, "out");
+    const cfgPath = join(dir, "repo.json");
+
+    // Legacy Worker server returning Dec-9-style /forge/_status without frameLayouts.
+    let forgeContacts = 0;
+    const fakeForge = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        forgeContacts++;
+        return new Response("should not be reached", { status: 500 });
+      },
+    });
+    const legacyWorker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        if (new URL(req.url).pathname === "/forge/_status") {
+          return Response.json({ up: true, ms: 3, checked: "2026-12-23T00:00:00Z" });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    try {
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          slug: "demo",
+          owner: "org",
+          name: "demo",
+          description: "demo",
+          forge: `${fakeForge.url.origin}/${REPO_ID}.git`,
+          tokenFile,
+          state: stateDir,
+          namespaceId: "ns-demo",
+        }),
+      );
+      const genScript = resolve(import.meta.dir, "generate.ts");
+      const proc = Bun.spawn(
+        ["bun", genScript, "--config", cfgPath, "--local", outDir, "--public-origin", legacyWorker.url.origin],
+        { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+      );
+      const [exitCode, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stderr).text(),
+      ]);
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("Refusing to publish layout indexed-v1");
+      expect(stderr).toContain("frameLayouts");
+      expect(existsSync(stateDir)).toBe(false);
+      expect(existsSync(outDir)).toBe(false);
+      expect(forgeContacts).toBe(0);
+    } finally {
+      legacyWorker.stop(true);
+      fakeForge.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });

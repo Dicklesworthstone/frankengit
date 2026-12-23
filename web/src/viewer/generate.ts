@@ -41,7 +41,10 @@ import {
   verifyTree,
   wholeTree,
 } from "./forge";
-import { chromeKey, directoryPage, discussionPage, filesKey, idsKey, milestonePage, pageKey, rawKey, refPage, repositoryScope } from "./keys";
+import {
+  chromeKey, directoryPage, discussionPage, filesKey, GENERATOR_FRAME_LAYOUT, idsKey, milestonePage, pageKey, rawKey,
+  refPage, repositoryScope,
+} from "./keys";
 import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
@@ -75,7 +78,16 @@ import {
   tree as treePage,
 } from "./pages";
 import type { Chrome } from "./shell";
-import { generationRepository, publicPageStore } from "./publication";
+import {
+  checkWorkerFrameLayout,
+  generationRepository,
+  normalizePublicSiteOrigin,
+  PublicationCompatibilityError,
+  PublicationReadbackError,
+  publishedPageReadbackTarget,
+  publicPageStore,
+  verifyPublishedPageReadback,
+} from "./publication";
 import { pageMetadata } from "./store";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
@@ -101,6 +113,8 @@ interface Config {
   namespaceId: string;
   cloneUrl?: string;
   liveUi?: string;
+  /** Public Worker origin checked before upload (`/_status`) and read back after publication. */
+  publicOrigin?: string;
   /**
    * The principal that ran a GitHub import into this forge. Only records it wrote may carry the
    * import's attribution block (author login, dates, source URL); in any other record the block is
@@ -111,7 +125,7 @@ interface Config {
 
 function usage(message: string): never {
   console.error(message);
-  console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]");
+  console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--public-origin <origin>] [--no-mirror-fallback]");
   process.exit(2);
 }
 
@@ -119,26 +133,37 @@ function usage(message: string): never {
 function parseArgs(args: string[]) {
   let configPath: string | undefined;
   let local: string | undefined;
+  let publicOrigin: string | undefined;
   const seen = new Set<string>();
   for (let i = 0; i < args.length; i++) {
     const name = args[i]!;
     if (seen.has(name)) usage(`duplicate option ${name}`);
     seen.add(name);
     if (name === "--no-mirror-fallback") continue;
-    if (name !== "--config" && name !== "--local") usage(`unexpected argument at position ${i + 1}`);
+    if (name !== "--config" && name !== "--local" && name !== "--public-origin") usage(`unexpected argument at position ${i + 1}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) usage(`missing value for ${name}`);
     if (name === "--config") configPath = value;
-    else local = value;
+    else if (name === "--local") local = value;
+    else publicOrigin = value;
   }
   if (!configPath) usage("missing --config");
-  return { configPath, local };
+  return { configPath, local, publicOrigin };
 }
 
-const { configPath, local } = parseArgs(process.argv.slice(2));
+const { configPath, local, publicOrigin: cliPublicOrigin } = parseArgs(process.argv.slice(2));
 const cfg: Config = JSON.parse(readFileSync(configPath, "utf8"));
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
+
+function resolvePublicOrigin(): string | undefined {
+  const explicit = cliPublicOrigin ?? cfg.publicOrigin;
+  if (explicit) return normalizePublicSiteOrigin(explicit);
+  if (local) return undefined;
+  if (cfg.liveUi) return normalizePublicSiteOrigin(new URL(cfg.liveUi).origin);
+  if (cfg.cloneUrl) return normalizePublicSiteOrigin(new URL(cfg.cloneUrl).origin);
+  return "https://frankengit.com";
+}
 
 function readVisibilityToken(tokenFile: string): string {
   try {
@@ -157,6 +182,11 @@ let quotaRetries = 0;
 let transportResets = 0;
 const repository = generationRepository(cfg.forge, cfg.repositoryId);
 const scope = repositoryScope(cfg.slug, repository.repositoryId);
+const verifyOrigin = resolvePublicOrigin();
+if (verifyOrigin) {
+  const layouts = await checkWorkerFrameLayout(verifyOrigin, GENERATOR_FRAME_LAYOUT);
+  step(`verified Worker at ${verifyOrigin} supports frame layout ${GENERATOR_FRAME_LAYOUT} (advertised: ${layouts.join(", ")})`);
+}
 const forge: Forge = {
   url: repository.origin + repository.route,
   token: "",
@@ -715,6 +745,12 @@ await requirePublicRepository(repository, readVisibilityToken(cfg.tokenFile), { 
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 
+if (verifyOrigin) {
+  const target = await publishedPageReadbackTarget(cfg.slug, chrome, scope);
+  await verifyPublishedPageReadback(verifyOrigin, target);
+  step(`verified public readback of ${verifyOrigin}${target.path}`);
+}
+
 const breakdown = [...requestCounts.entries()]
   .sort((a, b) => b[1] - a[1])
   .map(([k, v]) => `${k}=${v}`)
@@ -722,7 +758,11 @@ const breakdown = [...requestCounts.entries()]
 step(`forge requests: ${totalRequests} total (${breakdown}; quota_retries=${quotaRetries}, transport_resets=${transportResets})`);
 step(`done: ${store.written.length} keys written, ${store.unchanged} unchanged, ${store.skipped} skipped as current, ${unselected} saved outside this frame`);
 } catch (error) {
-  if (error instanceof PublicRepositoryPermitError) {
+  if (
+    error instanceof PublicRepositoryPermitError
+    || error instanceof PublicationCompatibilityError
+    || error instanceof PublicationReadbackError
+  ) {
     console.error(error.message);
     process.exit(1);
   }

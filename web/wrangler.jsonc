@@ -24,6 +24,9 @@
     "not_found_handling": "404-page",
   },
   "vars": {
+    // Keep hosted sign-in and /account* routes unavailable until sign-in is
+    // accepted and rehearsed live; flip this one setting to "true" to enable.
+    "AUTH_SIGNIN_ENABLED": "false",
     "AUTH_PUBLIC_ORIGIN": "https://frankengit.com",
     // The Cloudflare Tunnel hostname in front of `fg serve-http`, and the repository's route on it.
     // FORGE_TOKEN authenticates visibility probes only. Visitor content uses its own credential

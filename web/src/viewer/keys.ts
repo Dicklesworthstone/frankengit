@@ -28,6 +28,13 @@ const MAX_KEY_BYTES = 480;
 
 /** A frame selects only this run's logical keys, including pages reused without rendering. */
 export type PageIndex = { version: 1; entries: Record<string, string> } | { version: 1; shards: Record<string, string> };
+/** Frame layouts supported by this Worker (`p:` legacy keys and `v:`/`i:` indexed frames). */
+export const FRAME_LAYOUT_LEGACY = "legacy-p-v0";
+export const FRAME_LAYOUT_INDEXED_V1 = "indexed-v1";
+export const SUPPORTED_FRAME_LAYOUTS = [FRAME_LAYOUT_LEGACY, FRAME_LAYOUT_INDEXED_V1] as const;
+export type FrameLayout = (typeof SUPPORTED_FRAME_LAYOUTS)[number];
+/** The frame layout emitted by `src/viewer/generate.ts`. */
+export const GENERATOR_FRAME_LAYOUT: FrameLayout = FRAME_LAYOUT_INDEXED_V1;
 export const INLINE_ENTRIES = 128;
 export const SHARD_BYTES = 4 * 1024 * 1024;
 export const payloadKey = (scope: string, id: string, hash: string) => `v:${scope}:${id}:${hash}`;

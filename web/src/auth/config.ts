@@ -19,6 +19,7 @@ export interface HostedSignInNamespace {
 }
 
 export interface HostedAuthEnvironment extends RepositoryEnvironment {
+  AUTH_SIGNIN_ENABLED?: string;
   HOSTED_SIGNIN?: HostedSignInNamespace;
   AUTH_PUBLIC_ORIGIN?: string;
   AUTH_FORGE_SLUG?: string;
@@ -80,7 +81,18 @@ function signingKey(value: unknown): string {
   return encoded;
 }
 
+/**
+ * Single deployment toggle gating hosted sign-in and account routes.
+ * Setting `AUTH_SIGNIN_ENABLED="false"` (or any value other than `"true"`)
+ * makes every `/signin`, `/auth/*`, and `/account*` route fail closed as
+ * unavailable without calling the Durable Object or upstream forge.
+ */
+export function signInEnabled(env: HostedAuthEnvironment): boolean {
+  return env.AUTH_SIGNIN_ENABLED === undefined || env.AUTH_SIGNIN_ENABLED === "true";
+}
+
 export function loadAuthConfig(env: HostedAuthEnvironment): HostedAuthConfig {
+  if (!signInEnabled(env)) invalid();
   const origin = publicOrigin(env.AUTH_PUBLIC_ORIGIN);
   const forgeSlug = required(env.AUTH_FORGE_SLUG ?? "frankengit", SLUG);
   const binding = configuredRepository(env, forgeSlug);

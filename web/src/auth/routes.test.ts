@@ -510,3 +510,45 @@ test("logout-all without an authenticated session cannot claim that other sessio
   assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, "all_sessions_end_unconfirmed");
   assert.equal(calls, 0);
 });
+
+test("single AUTH_SIGNIN_ENABLED setting disables all sign-in routes fail-closed and wrangler.jsonc ships disabled (frankengit-site-worker-older-than-pages-07dbk)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const wranglerText = readFileSync(resolve(import.meta.dirname, "../../wrangler.jsonc"), "utf8");
+  assert.match(wranglerText, /"AUTH_SIGNIN_ENABLED"\s*:\s*"false"/);
+
+  let brokerCalls = 0;
+  const disabledBroker = {
+    idFromName(name: string) { return name; },
+    get() {
+      return {
+        async fetch() {
+          brokerCalls++;
+          throw new Error("broker must not be contacted while sign-in is disabled");
+        },
+      };
+    },
+  };
+  for (const flag of ["false", "0", "", "disabled", "TRUE"]) {
+    const env: HostedAuthEnvironment = { ...BASE_ENV, AUTH_SIGNIN_ENABLED: flag, HOSTED_SIGNIN: disabledBroker };
+    assert.throws(() => loadAuthConfig(env), assertRefusal("auth_configuration_unavailable", 503));
+    for (const [method, path] of [
+      ["GET", "/signin"],
+      ["POST", "/auth/github/start"],
+      ["GET", "/auth/github/callback?state=deadbeef&code=abc"],
+      ["POST", "/auth/logout"],
+      ["POST", "/auth/logout-all"],
+    ] as const) {
+      const response = await authRoutes(browser(path, { method, headers: { origin: CONFIG.publicOrigin } }), env);
+      assert.equal(response?.status, 503, `${flag} ${method} ${path}`);
+      assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, "auth_configuration_unavailable");
+    }
+  }
+  assert.equal(brokerCalls, 0);
+
+  // Permitted twin: AUTH_SIGNIN_ENABLED="true" restores /signin cleanly.
+  const enabledEnv: HostedAuthEnvironment = { ...BASE_ENV, AUTH_SIGNIN_ENABLED: "true", HOSTED_SIGNIN: disabledBroker };
+  const ok = await authRoutes(browser("/signin"), enabledEnv);
+  assert.equal(ok?.status, 200);
+  assert.match(await ok!.text(), /Sign in to FrankenGit/);
+});
