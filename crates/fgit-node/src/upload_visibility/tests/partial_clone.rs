@@ -97,6 +97,58 @@ fn minimum_tree_depth_is_shared_across_paths_and_selected_commit_roots() {
     }
 }
 
+/// Stock Git counts depth from below a tree that the client asked for itself,
+/// for example through a tag, unless a sent commit has that tree as its root.
+#[test]
+fn entries_of_a_requested_tree_have_depth_zero_unless_it_is_a_commit_root() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = MemorySource::new(format);
+        let deep_file = source.put(ObjectType::Blob, b"deep".to_vec());
+        let file = source.put(ObjectType::Blob, b"file".to_vec());
+        let inner = source.tree(&[(b"100644", b"deep", deep_file)]);
+        let tagged = source.tree(&[(b"100644", b"file", file), (b"40000", b"inner", inner)]);
+        let main_file = source.put(ObjectType::Blob, b"main".to_vec());
+        let root = source.tree(&[(b"100644", b"main", main_file)]);
+        let main = source.commit(root, &[]);
+        let same_tree = source.commit(tagged, &[]);
+        let tag = source.put(ObjectType::Tag, tag_bytes(tagged, "tree"));
+        let depth_filtered = |tips: &[GitOid], depth: u32| {
+            let graph = graph(&source, tips);
+            let all = graph.closure.objects().iter().copied().collect::<Vec<_>>();
+            let filter = Some(ObjectFilter::TreeDepth(depth));
+            apply(&graph, &all, &request(tips.to_vec(), vec![], filter))
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
+        let commits_only = BTreeSet::from([main, root]);
+        for (named, own) in [(tag, vec![tag, tagged]), (tagged, vec![tagged])] {
+            let tips = [main, named];
+            let own = BTreeSet::from_iter(own);
+            let expected = |extra: &[GitOid]| {
+                let mut all = own.clone();
+                all.extend(extra);
+                all
+            };
+            assert_eq!(depth_filtered(&tips, 0), expected(&[main]));
+            assert_eq!(
+                depth_filtered(&tips, 1),
+                &expected(&[file, inner]) | &commits_only
+            );
+            assert_eq!(
+                depth_filtered(&tips, 2),
+                &expected(&[file, inner, deep_file, main_file]) | &commits_only
+            );
+            // The same tree is now also the root of a sent commit.
+            let tips = [same_tree, named];
+            assert_eq!(depth_filtered(&tips, 1), expected(&[same_tree]));
+            assert_eq!(
+                depth_filtered(&tips, 2),
+                expected(&[same_tree, file, inner])
+            );
+        }
+    }
+}
+
 #[test]
 fn explicit_lazy_roots_override_filters_without_treating_a_have_commit_as_a_blob_have() {
     let mut source = MemorySource::new(GitHashAlgorithm::Sha256);

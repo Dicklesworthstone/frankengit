@@ -439,6 +439,10 @@ pub(super) fn apply_selection_with_sparse(
 
 /// Multi-source shortest tree depth, not first-visit DFS depth. All commit
 /// roots and explicitly requested trees seed depth zero before expansion.
+///
+/// The entries of an explicitly requested tree have depth zero as well, because
+/// stock Git starts to count below a tree that the client named itself. A tree
+/// that is also the root of a selected commit is counted as that root.
 fn tree_depths(
     objects: &BTreeMap<GitOid, FilterObject>,
     selected: &BTreeSet<GitOid>,
@@ -448,6 +452,14 @@ fn tree_depths(
     let mut depths = BTreeMap::new();
     let mut frontier = BTreeSet::new();
     let mut tag_seen = BTreeSet::new();
+    let mut requested_trees = BTreeSet::new();
+    for &id in explicit {
+        work.tick()?;
+        if selected.contains(&id) && object(objects, id)?.kind == ObjectType::Tree {
+            requested_trees.insert(id);
+        }
+    }
+    work.count(requested_trees.len())?;
     let seed = |id, depths: &mut BTreeMap<GitOid, u32>, frontier: &mut BTreeSet<(u32, GitOid)>| {
         if selected.contains(&id) && depths.insert(id, 0) != Some(0) {
             frontier.insert((0, id));
@@ -461,6 +473,7 @@ fn tree_depths(
                 for &(child, kind) in &item.edges {
                     work.tick()?;
                     if kind == ObjectType::Tree {
+                        requested_trees.remove(&child);
                         seed(child, &mut depths, &mut frontier);
                     }
                 }
@@ -489,6 +502,12 @@ fn tree_depths(
                 }
             }
             _ => {}
+        }
+    }
+    for id in requested_trees {
+        for &(child, _) in &object(objects, id)?.edges {
+            work.tick()?;
+            seed(child, &mut depths, &mut frontier);
         }
     }
     work.count(depths.len())?;
