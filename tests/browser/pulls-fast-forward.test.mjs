@@ -121,13 +121,13 @@ test('terminal receipts must match all selected coordinates and native reference
   assert.throws(() => publication(good, { ...p, observedPrincipal: 'cd'.repeat(16) }, 200), /principal changed/);
   assert.throws(() => publication(good, p, 409), /HTTP status/);
   assert.deepEqual(publication(good, p, 200), { terminal: true, outcome: 'committed', tx: 'transaction',
-    principal: 'ab'.repeat(16), rcr: 'commit-record', refusal: null, deliveryAcknowledged: null });
+    principal: 'ab'.repeat(16), rcr: 'commit-record', refusal: null, reviewPolicyNote: null, deliveryAcknowledged: null });
 });
 
 test('a canonical refusal is terminal but never a successful or acknowledged merge', () => {
   const p = pending(), refused = receipt(p, 'refused');
   assert.deepEqual(publication(refused, p, 409), { terminal: true, outcome: 'refused', tx: 'transaction',
-    principal: 'ab'.repeat(16), rcr: null, refusal: 'NonFastForwardRefused', deliveryAcknowledged: null });
+    principal: 'ab'.repeat(16), rcr: null, refusal: 'NonFastForwardRefused', reviewPolicyNote: null, deliveryAcknowledged: null });
   assert.throws(() => publication(refused, p, 200), /HTTP status/);
   assert.throws(() => publication({ ...refused, repository_commit_id: 'commit' }, p, 409), /Conflicting/);
 });

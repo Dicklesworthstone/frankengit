@@ -14,6 +14,7 @@ async function clientWith(handler, algorithm = 'sha1') {
   }));
   await client.connect(token); await client.list(); return { client, calls };
 }
+const people = count => Array.from({ length: count }, (_, index) => (index + 1).toString(16).padStart(32, '0'));
 async function inspected(handler = () => { throw new Error('Unexpected request'); }) {
   const result = await clientWith((url, options, client) => String(url).endsWith('/inspect') ? json(f.inspection) : handler(url, options, client));
   await result.client.inspect(1, f.fields, f.bundle); return result;
@@ -81,11 +82,16 @@ test('inspection validates byte-exact text hunk spans and preserves binary/objec
   assert.equal((await inspectionReply(report, f.artifact, webcrypto)).reply.comparison.entries[1].content.type, 'binary');
   entries[0].content.hunks[0].old.line_count = 2; await assert.rejects(inspectionReply(report, f.artifact, webcrypto));
 });
-test('review grammar keeps independent reviewer-stream versions and explicit nonempty merge requirements', () => {
+test('review grammar keeps independent reviewer-stream versions and bounded, distinct extra merge reviewers', () => {
   assert.equal(collaborationCommand('approve', { ...f.fields, expected_version: 0, reason: 'exact' }).expected_version, 0);
   for (const [action, fields] of [['approve', { ...f.fields, expected_version: 0, reason: 'exact', reviewer }],
-    ['withdraw', { ...f.fields, expected_version: 0, reason: 'withdraw' }], ['merge', { ...f.fields, required_reviewer: [] }],
+    ['withdraw', { ...f.fields, expected_version: 0, reason: 'withdraw' }], ['merge', { ...f.fields, required_reviewer: reviewer }],
+    ['merge', { ...f.fields, required_reviewer: ['admin'] }], ['merge', { ...f.fields, required_reviewer: people(33) }],
     ['merge', { ...f.fields, required_reviewer: [reviewer, reviewer] }], ['merge', { ...f.fields, required_reviewer: [reviewer], expected_version: 1 }]]) assert.throws(() => collaborationCommand(action, fields));
+  // No extra reviewer is a valid request: the node applies branch protection.
+  assert.deepEqual(collaborationCommand('merge', { ...f.fields, required_reviewer: [] }).required_reviewer, []);
+  assert.deepEqual(collaborationCommand('merge', { ...f.fields }).required_reviewer, []);
+  assert.equal(collaborationCommand('merge', { ...f.fields, required_reviewer: people(32) }).required_reviewer.length, 32);
 });
 test('metadata staging is network-free and later editor changes cannot alter its sealed request', async () => {
   const { client, calls } = await clientWith(() => { throw new Error('No HTTP expected'); });
@@ -127,6 +133,17 @@ test('merge sends explicitly chosen reviewers, never automatically promotes disp
   assert.deepEqual(client.pending.fields.required_reviewer, [reviewer, '6'.repeat(32)]);
   assert.equal(publication(terminal(client.pending), client.pending, 200).outcome, 'committed');
   assert.throws(() => publication(terminal(client.pending, { required_reviewers: [reviewer] }), client.pending, 200));
+});
+test('a merge without extra reviewers returns the policy that governed it and refuses invented reviewers or malformed policy', async () => {
+  const { client } = await inspected(); await client.stageMerge(); const pending = client.pending;
+  assert.deepEqual(pending.fields.required_reviewer, []);
+  const note = 'no review required by policy example', digest = 'frankengit/policy/example';
+  assert.equal(publication(terminal(pending, { review_policy_note: note, review_policy_digest: digest }), pending, 200).reviewPolicyNote, note);
+  assert.equal(publication(terminal(pending), pending, 200).reviewPolicyNote, null);
+  for (const extra of [{ required_reviewers: [reviewer] }, { required_reviewers: null }, { review_policy_note: '' }, { review_policy_note: 7 },
+    { review_policy_note: 'x'.repeat(513) }, { review_policy_note: 'two\nlines' }, { review_policy_digest: '' }, { review_policy_digest: 7 }]) {
+    assert.throws(() => publication(terminal(pending, extra), pending, 200));
+  }
 });
 test('withdrawal is an exact form command with no candidate bytes, not a merge grant', async () => {
   const { client, calls } = await inspected((_url, _options, owner) => json(terminal(owner.pending)));

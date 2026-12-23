@@ -160,7 +160,13 @@ test('squash preparation, inspection, review and merge keep distinct explicit wi
   assert.equal(Object.hasOwn(client.pending.fields, 'method'), false);
   assert.equal(client.pending.fields.candidate_commit, sample.fields.candidate_commit);
   client.discardUnsent();
-  await assert.rejects(client.stageMerge([]), /explicit required reviewers/);
+  await assert.rejects(client.stageMerge([reviewer, reviewer]), /Duplicate required reviewer/);
+  await client.stageMerge([]);
+  assert.deepEqual(client.pending.fields.required_reviewer, []); assert.equal(client.pending.fields.method, 'squash');
+  const wire = fields => Buffer.from(requestBody('merge', fields, sample.bundle, '1'.repeat(32)).bytes).toString();
+  assert.doesNotMatch(wire(client.pending.fields), /required_reviewer/);
+  assert.match(wire({ ...client.pending.fields, required_reviewer: [reviewer] }), new RegExp('&required_reviewer=' + reviewer));
+  client.discardUnsent();
   await client.stageMerge([reviewer]);
   const frozen = client.pending; client.pending.fields.method = 'merge-commit'; client.candidate.method = 'merge-commit';
   client.invalidateCandidate();
@@ -315,11 +321,12 @@ test('resolved squash refuses a substituted base, choice, content or two-parent 
   }
 });
 
-async function mountedSquash(sample, { conflicted = false, resolve = null, inspect = null } = {}) {
+async function mountedSquash(sample, { conflicted = false, resolve = null, inspect = null, policy = null } = {}) {
   const doc = fakeDocument(), calls = [];
   const observed = show({ object_format: sample.fields.object_format });
   observed.pull_request.data = { ...observed.pull_request.data, object_format: sample.fields.object_format,
     source_tip: sample.fields.source_tip, target_tip: sample.fields.target_tip };
+  if (policy) observed.merge_review_policy = policy;
   const ui = mountPulls(doc, { cryptoImpl: webcrypto, downloadImpl: () => {}, fetchImpl: (url, init) => {
     const call = { url: String(url), ...init }; calls.push(call);
     if (url.pathname.endsWith('/pulls/1')) return json(observed);
@@ -346,7 +353,8 @@ for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': page prepares an
   assert.ok(ui.node('candidate').textContent.includes('Merge profile: ' + sample.metadata.profile));
   assert.equal(ui.client.candidate.method, 'squash'); assert.equal(ui.node('merge-heading').textContent, 'Reviewed squash');
   assert.equal(ui.node('merge-stage').textContent, 'Prepare squash — do not send');
-  assert.equal(ui.node('merge-reviewer-fields').hidden, false); assert.equal(ui.node('required-reviewers').required, true);
+  assert.equal(ui.node('merge-reviewer-fields').hidden, false); assert.equal(ui.node('required-reviewers').required, false);
+  assert.match(ui.node('merge-policy-status').textContent, /policy was not reported .* still enforced at publication/);
   assert.match(ui.node('merge-method-guidance').textContent, /target as its only parent/);
   assert.equal(new URLSearchParams(ui.calls.find(call => call.url.endsWith('/prepare')).body).get('method'), 'squash');
   ui.node('required-reviewers').value = reviewer; ui.node('confirm').checked = true;
@@ -365,6 +373,24 @@ for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': page prepares an
   assert.equal(writes.length, 1); assert.equal(writes[0].headers['Idempotency-Key'], frozen.key);
   assert.match(await writes[0].body.text(), /&method=squash\r\n/);
   assert.equal(ui.client.pending, null); ui.disconnect();
+});
+
+for (const reviewed of [false, true]) test('page states ' + (reviewed ? 'protected' : 'unprotected') + ' branch policy and still needs confirmation without extra reviewers', async () => {
+  const note = reviewed ? '1 approval required by policy example' : 'no review required by policy example';
+  const policy = { policy_epoch: 4, policy_digest: 'frankengit/policy/example', review_required: reviewed, required_approvals: reviewed ? 1 : 0,
+    eligible_reviewers: reviewed ? [reviewer] : [], path_review_rules: 0, require_authenticated_reviewers: false, note };
+  const ui = await mountedSquash(squashFixture('sha1', true), { policy });
+  const shown = ui.node('merge-policy-status').textContent;
+  assert.ok(shown.startsWith((reviewed ? 'Protected' : 'Unprotected') + ' target branch at policy epoch 4: ' + note), shown);
+  assert.match(shown, reviewed ? /approvals never count/ : /rechecks canonical policy at publication/);
+  assert.equal(ui.node('required-reviewers').value, '', 'eligible reviewers are never filled in');
+  ui.node('confirm').checked = true;
+  const reads = ui.calls.length; ui.submit('merge');
+  await until(() => ui.client.pending && !ui.client.busy);
+  assert.deepEqual(ui.client.pending.fields.required_reviewer, []); assert.equal(ui.client.pending.sent, false);
+  assert.equal(ui.node('confirm').checked, false); assert.equal(ui.node('send').disabled, true);
+  ui.node('send').click(); assert.equal(ui.calls.length, reads, 'an unconfirmed merge is never sent');
+  ui.disconnect();
 });
 
 function resolutionWidgets(ui) {
@@ -401,7 +427,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: page resolves ex
   assert.ok(ui.node('candidate').textContent.includes('Merge profile: ' + metadata.profile));
   assert.equal(ui.client.candidate.method, 'squash'); assert.equal(ui.client.conflict, null); assert.equal(ui.client.pending, null);
   assert.equal(ui.node('resolution').hidden, true); assert.equal(ui.node('resolution-paths').textContent, '');
-  assert.equal(ui.node('merge-heading').textContent, 'Reviewed squash'); assert.equal(ui.node('required-reviewers').required, true);
+  assert.equal(ui.node('merge-heading').textContent, 'Reviewed squash'); assert.equal(ui.node('required-reviewers').required, false);
   assert.ok(ui.calls.every(call => call.headers['Idempotency-Key'] === undefined));
   const reads = ui.calls.length;
   ui.node('required-reviewers').value = reviewer; ui.node('confirm').checked = true; ui.submit('merge');
