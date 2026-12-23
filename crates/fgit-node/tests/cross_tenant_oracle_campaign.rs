@@ -49,7 +49,9 @@ use fgit_node::smart_http::server::{
     CatalogReloadRequest, HttpRepositoryRoute, HttpRepositoryServices,
     serve_http_catalog_until_stopped_with_reload,
 };
-use fgit_node::{IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode};
+use fgit_node::{
+    HttpIngressPolicy, IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode,
+};
 use fgit_object_fabric::artifact::storage::{
     ArtifactOperation, ArtifactPut, ArtifactScope, LocalArtifactStore,
 };
@@ -222,8 +224,16 @@ fn init_serving_node(
     identity: Option<IdentityAuthorityConfig>,
 ) -> OneNode {
     fs::create_dir_all(root).expect("node dir");
+    // Domain 8 sends more wrong credentials than one address may send by default.
+    let ingress = HttpIngressPolicy::new()
+        .with_auth_failure_limit(
+            HttpIngressPolicy::MAX_AUTH_FAILURE_LIMIT,
+            Duration::from_secs(60),
+        )
+        .expect("ingress policy");
     let mut cfg = NodeConfig::new(root.to_path_buf(), tenant, repo)
         .with_object_format(format)
+        .with_http_ingress_policy(ingress)
         .with_worker_threads(2);
     if let Some(id_cfg) = identity {
         cfg = cfg.with_identity_authority(id_cfg);
@@ -1055,9 +1065,9 @@ fn domain_8_live_http_catalog_unauthorized_equivalence_and_timing_floor() {
         )
     });
 
-    let probe = |target: &str| -> (Vec<u8>, u128) {
+    let probe_as = |target: &str, authorization: &str| -> (Vec<u8>, u128) {
         let req = format!(
-            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{authorization}Connection: close\r\n\r\n",
             addr.port()
         );
         let t0 = Instant::now();
@@ -1071,6 +1081,41 @@ fn domain_8_live_http_catalog_unauthorized_equivalence_and_timing_floor() {
         let elapsed_us = t0.elapsed().as_micros();
         (resp, elapsed_us)
     };
+    let probe = |target: &str| probe_as(target, "");
+
+    // A token without a valid format gets the helpful text, and a well-formed
+    // unknown one the short text, whether or not the repository exists
+    // (frankengit-nb52q).
+    let unknown = format!("Authorization: Bearer {}\r\n", "ab".repeat(32));
+    for (authorization, explains_format) in [
+        ("Authorization: Bearer not-a-token\r\n", true),
+        ("Authorization: Basic eDpiYWQtdG9rZW4=\r\n", true), // x:bad-token
+        ("Authorization: Bearer fg_pat_short\r\n", true),
+        ("Authorization: Bearer fgagent_short\r\n", true),
+        (unknown.as_str(), false),
+    ] {
+        for suffix in [
+            "/info/refs?service=git-upload-pack",
+            "/api/v1/issues",
+            "/api/v1/account",
+            "/ui/",
+        ] {
+            let (private, _) = probe_as(&format!("/tenant-a/vault.git{suffix}"), authorization);
+            let (absent, _) = probe_as(&format!("/tenant-a/absent.git{suffix}"), authorization);
+            let text = String::from_utf8_lossy(&private);
+            assert_eq!(
+                text,
+                String::from_utf8_lossy(&absent),
+                "{authorization} {suffix}: private and absent differ"
+            );
+            assert!(text.starts_with("HTTP/1.1 401 "), "{suffix}: {text}");
+            assert_eq!(
+                text.contains("unsupported format"),
+                explains_format,
+                "{authorization} {suffix}: {text}"
+            );
+        }
+    }
 
     // Warmup both routes once before measuring.
     let _ = probe("/tenant-a/absent.git/info/refs?service=git-upload-pack");

@@ -215,6 +215,64 @@ fn idle_unauthenticated_connections_cannot_lock_out_honest_clients_and_metrics_r
     assert!(receipt.completed_sessions() >= 1);
 }
 
+/// frankengit-82bb7: with the default limits, clients behind one address that
+/// all connect at the same moment each get an answer.
+#[test]
+fn a_burst_of_complete_requests_from_one_address_is_answered_completely() {
+    burst("burst", 100, None);
+}
+
+/// The same when all are connected before the first of them sends anything, as
+/// it happens when the requests need a round trip longer than the connections.
+#[test]
+fn a_burst_of_clients_that_send_after_connecting_is_answered_completely() {
+    burst("late-burst", 48, Some(Duration::from_millis(100)));
+}
+
+fn burst(name: &str, clients: usize, pause: Option<Duration>) {
+    let tmp = TempDir::new(name);
+    let (addr, _, stop, handle) = start_server(
+        tmp.path(),
+        HttpIngressPolicy::new(),
+        Duration::from_secs(60),
+    );
+    let request = format!(
+        "GET /{REPO}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    let mut streams = Vec::new();
+    for _ in 0..clients {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        if pause.is_none() {
+            stream.write_all(request.as_bytes()).unwrap();
+        }
+        streams.push(stream);
+    }
+    if let Some(pause) = pause {
+        thread::sleep(pause);
+        for stream in &mut streams {
+            // A closed connection shows below as one without an answer.
+            let _ = stream.write_all(request.as_bytes());
+        }
+    }
+    let mut unanswered = 0;
+    for stream in &mut streams {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        if !reply.starts_with(b"HTTP/1.1 200 OK\r\n") {
+            unanswered += 1;
+        }
+    }
+    assert_eq!(unanswered, 0, "of {clients} clients");
+
+    stop.store(true, Ordering::Release);
+    let receipt = handle.join().unwrap();
+    assert_eq!(receipt.completed_sessions(), clients);
+    assert_eq!(receipt.refused_sessions(), 0);
+}
+
 #[test]
 fn fragmented_honest_head_and_slow_body_beyond_head_timeout_both_succeed_without_spurious_timeout()
 {

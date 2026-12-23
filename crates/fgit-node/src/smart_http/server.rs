@@ -1281,7 +1281,8 @@ fn serve_smart_http_profiles_on_runtime(
         // connections even while all `max_in_flight` worker slots are occupied
         // so idle unauthenticated peers can never lock out honest clients.
         let mut made_progress = false;
-        if accepting {
+        if accepting && !pre_head.ready_is_full() {
+            let http_limits = profiles.http_limits();
             let max_burst = match acceptance {
                 lifetime::Acceptance::Bounded { max_sessions, .. } => max_sessions
                     .saturating_sub(accepted)
@@ -1337,8 +1338,13 @@ fn serve_smart_http_profiles_on_runtime(
                     });
                     continue;
                 }
-                let admit_counts =
-                    pre_head.admit(stream, peer.ip(), Instant::now(), trusted_proxy.is_some());
+                let admit_counts = pre_head.admit(
+                    stream,
+                    peer.ip(),
+                    Instant::now(),
+                    trusted_proxy.is_some(),
+                    http_limits,
+                );
                 let dropped = admit_counts.evicted.saturating_add(admit_counts.rejected);
                 if dropped != 0 {
                     refused.fetch_add(dropped, Ordering::Relaxed);
@@ -2496,6 +2502,8 @@ fn serve_connection_with_ingress(
     // 401. Only a refused credential is a failed sign-in
     // (frankengit-normal-sign-in-hits-limit-77i0x).
     let mut credential_presented = false;
+    // Known as soon as the request turns out to name a repository.
+    let mut malformed_token = None;
     let mut served = (|| -> Result<(), Status> {
         let bytes = initial_head_result?;
         // This shared policy precedes every adapter return, including an
@@ -2675,6 +2683,7 @@ fn serve_connection_with_ingress(
                 service_class = metrics::ServiceClass::GitUpload;
             }
         }
+        malformed_token = Some(credentials::has_malformed_token(envelope.authorization()));
         let base_profile = match routes {
             Some(routes) => routes.select(envelope.target).ok_or(Status::Unauthorized)?,
             None => ingress,
@@ -3436,6 +3445,22 @@ fn serve_connection_with_ingress(
         }
         result
     })();
+    // An absent repository is refused before its token is read. If only an
+    // existing one said that the token has a wrong format, that would show that
+    // it exists. The format is a fact about the request alone, so it is decided
+    // here for every unauthorized answer alike (frankengit-nb52q).
+    if let Some(malformed) = malformed_token
+        && matches!(
+            served,
+            Err(Status::Unauthorized | Status::UnauthorizedMalformedToken)
+        )
+    {
+        served = Err(if malformed {
+            Status::UnauthorizedMalformedToken
+        } else {
+            Status::Unauthorized
+        });
+    }
     if !trusted_proxy_active
         && credential_presented
         && matches!(

@@ -9844,8 +9844,9 @@ impl HttpIngressPolicy {
     pub const DEFAULT_MAX_PRE_HEAD_TOTAL: usize = 64;
     /// Upper bound for configurable total pre-head connections.
     pub const MAX_PRE_HEAD_TOTAL: usize = 4_096;
-    /// Default per-peer bound for connections awaiting a complete HTTP head
-    /// (bypassed under trusted-proxy mode where all traffic shares one IP).
+    /// Default per-peer bound for connections that have been awaiting a complete
+    /// HTTP head for longer than one second (bypassed under trusted-proxy mode
+    /// where all traffic shares one IP).
     pub const DEFAULT_MAX_PRE_HEAD_PER_PEER: usize = 8;
     /// Upper bound for configurable per-peer pre-head connections.
     pub const MAX_PRE_HEAD_PER_PEER: usize = 512;

@@ -18,7 +18,7 @@ use fgit_types::PrincipalId;
 use fgit_wire::smart_http::{BodyFraming, HttpVersion, head::Envelope};
 
 use super::super::drive_request_while;
-use super::credentials::{CredentialFailure, CredentialSource, Grant};
+use super::credentials::{CredentialFailure, CredentialSource, Grant, has_malformed_token};
 use super::routing::{MAX_HTTP_REPOSITORY_ROUTES, Profiles};
 use super::{Profile, Status, bearer_only, issues};
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling};
@@ -262,10 +262,12 @@ pub(super) fn authenticate_routes<'a>(
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     if !is_canonical_pat && !is_hex64 {
-        if token.starts_with(fgit_forge::event::account::ACCOUNT_SESSION_TOKEN_PREFIX) {
-            return Err(Status::Unauthorized);
-        }
-        return Err(Status::UnauthorizedMalformedToken);
+        // An agent or session token has a valid format, only no use here.
+        return Err(if has_malformed_token(Some(authorization)) {
+            Status::UnauthorizedMalformedToken
+        } else {
+            Status::Unauthorized
+        });
     }
     let mut profiles = Vec::new();
     profiles

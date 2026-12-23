@@ -352,6 +352,9 @@ async function main() {
       "--identity-repository", ID_REPO,
       "--allow-receive", "--allow-issues", "--allow-outcomes", "--allow-pulls", "--allow-source",
       "--metrics-address", "127.0.0.1:0",
+      // This suite compares many refusals from one address, more than the default
+      // limit on refused credentials allows in a minute. That limit has its own tests.
+      "--auth-failure-limit", "10000",
       "--continuous", "--stop-file", stopFile,
     ],
     { stdio: ["ignore", "pipe", "pipe"] }
@@ -486,6 +489,8 @@ async function main() {
     for (const actor of [
       { role: "anonymous", bearer: null },
       { role: "stranger", bearer: pats.dave },
+      // frankengit-nb52q: only the existing repository explained the format.
+      { role: "badly formatted token", bearer: "not-a-token" },
     ]) {
       for (const s of surfaces) {
         const priv = await rawHttp({ port: srvPort, method: s.method, target: `${PRIV_ROUTE}${s.suffix}`, bearer: actor.bearer, contentType: s.contentType, body: s.body });

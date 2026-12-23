@@ -303,17 +303,30 @@ fn missing_basic_malformed_and_sponsored_credentials_never_probe_files() {
         identity,
         true,
     ));
-    for authorization in [
-        None,
-        Some("Basic ZmdpdDph".to_owned()),
-        Some(format!("Bearer fgagent_{}", "a".repeat(64))),
-        Some(format!("Bearer {}", "A".repeat(64))),
-        Some(format!("Bearer  {}", "a".repeat(64))),
-        Some(format!("Bearer {}", "a".repeat(63))),
+    for (authorization, expected) in [
+        (None, Status::Unauthorized),
+        (Some("Basic ZmdpdDph".to_owned()), Status::Unauthorized),
+        (
+            Some(format!("Bearer fgagent_{}", "a".repeat(64))),
+            Status::Unauthorized,
+        ),
+        (
+            Some(format!("Bearer {}", "A".repeat(64))),
+            Status::UnauthorizedMalformedToken,
+        ),
+        (
+            Some(format!("Bearer  {}", "a".repeat(64))),
+            Status::UnauthorizedMalformedToken,
+        ),
+        (
+            Some(format!("Bearer {}", "a".repeat(63))),
+            Status::UnauthorizedMalformedToken,
+        ),
     ] {
         assert_eq!(
             list(&routes, authorization.as_deref()),
-            Err(Status::Unauthorized)
+            Err(expected),
+            "{authorization:?}"
         );
     }
     // A structurally valid operator token does consult the current file. An

@@ -1226,6 +1226,15 @@ pub(super) fn credential_digest(
     token_digest(&user_pass[separator + 1..])
 }
 
+/// Whether the request carries a token that no repository could accept. This
+/// depends on the request alone, never on the repository that it names.
+pub(super) fn has_malformed_token(authorization: Option<&str>) -> bool {
+    matches!(
+        credential_digest(authorization),
+        Err(CredentialFailure::MalformedTokenFormat)
+    )
+}
+
 fn token_digest(token: &[u8]) -> Result<[u8; 32], CredentialFailure> {
     let is_legacy_hex = token.len() == 64
         && token

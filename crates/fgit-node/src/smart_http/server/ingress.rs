@@ -4,9 +4,14 @@
 //! Idle or slow unauthenticated TCP connections stay in [`PreHeadPool`] without
 //! consuming any `max_in_flight` worker slot. Each connection carries a short
 //! head deadline separate from the full session timeout; when the pre-head pool
-//! reaches its per-peer (direct mode) or total bound, the oldest incomplete
+//! reaches its per-peer (direct mode) or total bound, an old incomplete
 //! connection is closed and evicted so new honest clients are never locked out.
+//!
+//! Many clients can share one address and connect together, so the pool reads
+//! what a connection has already sent before it closes it, and new connections
+//! do not count towards the per-peer bound yet (`frankengit-82bb7`).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
@@ -17,6 +22,11 @@ use fgit_wire::smart_http::{HttpLimits, head};
 
 use super::{IO_CHUNK, Status, append_bounded};
 use crate::HttpIngressPolicy;
+
+/// How long a new connection may take to send its head before it counts towards
+/// the per-peer bound. The request of an honest client follows its connection
+/// by a round trip, and an office or a proxy sends many clients from one address.
+const PER_PEER_GRACE: Duration = Duration::from_secs(1);
 
 const MAX_READ_STEPS_PER_TICK: usize = 4;
 const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
@@ -58,15 +68,19 @@ pub(super) struct PreHeadPool {
     policy: HttpIngressPolicy,
     waiting: Vec<PreHeadConn>,
     ready: VecDeque<ReadyConn>,
+    /// What [`Self::admit`] did besides evicting; the next [`Self::poll`]
+    /// reports it.
+    unreported: PreHeadPollCounts,
 }
 
 impl PreHeadPool {
     #[must_use]
-    pub(super) const fn new(policy: HttpIngressPolicy) -> Self {
+    pub(super) fn new(policy: HttpIngressPolicy) -> Self {
         Self {
             policy,
             waiting: Vec::new(),
             ready: VecDeque::new(),
+            unreported: PreHeadPollCounts::default(),
         }
     }
 
@@ -78,6 +92,14 @@ impl PreHeadPool {
     #[must_use]
     pub(super) fn ready_len(&self) -> usize {
         self.ready.len()
+    }
+
+    /// Whether as many complete requests queue here as the pool may hold. The
+    /// listener then stops accepting: further clients wait in the kernel's
+    /// queue and take no file descriptor of this process.
+    #[must_use]
+    pub(super) fn ready_is_full(&self) -> bool {
+        self.ready.len() >= self.policy.max_pre_head_total()
     }
 
     #[must_use]
@@ -92,16 +114,20 @@ impl PreHeadPool {
 
     /// Admits a newly accepted TCP connection into the pre-head pool.
     ///
-    /// When the per-peer bound (direct mode only; skipped under trusted-proxy
-    /// mode where all clients arrive via one proxy IP) or the total bound is
-    /// full, the oldest incomplete connection is cleanly closed and evicted so
-    /// the pool itself cannot become a secondary lockout surface.
+    /// When the peer has as many connections older than [`PER_PEER_GRACE`] as
+    /// the per-peer bound allows, its oldest one is cleanly closed and evicted.
+    /// When the pool is full, that happens to the oldest one of the peer with
+    /// the most, so one peer cannot push out the others. Under trusted-proxy
+    /// mode all clients arrive via one proxy IP: only the total bound applies,
+    /// to the oldest connection of all. A connection that has sent its complete
+    /// head by then becomes ready instead.
     pub(super) fn admit(
         &mut self,
         stream: TcpStream,
         peer_ip: IpAddr,
         now: Instant,
         trusted_proxy_active: bool,
+        limits: HttpLimits,
     ) -> PreHeadAdmitCounts {
         if stream.set_nonblocking(true).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -116,39 +142,23 @@ impl PreHeadPool {
             while self
                 .waiting
                 .iter()
-                .filter(|entry| entry.peer_ip == peer_ip)
+                .filter(|entry| {
+                    entry.peer_ip == peer_ip
+                        && now.saturating_duration_since(entry.accepted_at) >= PER_PEER_GRACE
+                })
                 .count()
                 >= per_peer_limit
             {
-                if let Some((oldest_idx, _)) = self
-                    .waiting
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.peer_ip == peer_ip)
-                    .min_by_key(|(_, entry)| entry.accepted_at)
-                {
-                    let removed = self.waiting.swap_remove(oldest_idx);
-                    close_silently(removed.stream);
-                    evicted += 1;
-                } else {
-                    break;
-                }
+                evicted += self.retire_oldest(Some(peer_ip), limits, now);
             }
         }
-        let total_limit = self.policy.max_pre_head_total();
-        while self.waiting.len() >= total_limit {
-            if let Some((oldest_idx, _)) = self
-                .waiting
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.accepted_at)
-            {
-                let removed = self.waiting.swap_remove(oldest_idx);
-                close_silently(removed.stream);
-                evicted += 1;
+        while self.waiting.len() >= self.policy.max_pre_head_total() {
+            let peer = if trusted_proxy_active {
+                None
             } else {
-                break;
-            }
+                self.busiest_peer()
+            };
+            evicted += self.retire_oldest(peer, limits, now);
         }
         let head_deadline = now.checked_add(self.policy.head_timeout()).unwrap_or(now);
         self.waiting.push(PreHeadConn {
@@ -164,117 +174,159 @@ impl PreHeadPool {
         }
     }
 
+    /// The peer with the most waiting connections; of several such peers, the
+    /// one whose oldest connection has waited longest.
+    fn busiest_peer(&self) -> Option<IpAddr> {
+        let mut peers = BTreeMap::new();
+        for entry in &self.waiting {
+            let since = Reverse(entry.accepted_at);
+            let (count, oldest) = peers.entry(entry.peer_ip).or_insert((0_usize, since));
+            *count += 1;
+            *oldest = since.max(*oldest);
+        }
+        let busiest = peers.into_iter().max_by_key(|(_, load)| *load);
+        busiest.map(|(peer, _)| peer)
+    }
+
+    /// Takes the oldest waiting connection (of `peer`, or of all) out of the
+    /// waiting list and returns how many were closed for lack of room: none
+    /// when its complete head has arrived. The listener accepts several
+    /// connections in a row before [`Self::poll`] looks at any of them.
+    fn retire_oldest(&mut self, peer: Option<IpAddr>, limits: HttpLimits, now: Instant) -> usize {
+        let oldest = self
+            .waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| peer.is_none_or(|peer| entry.peer_ip == peer))
+            .min_by_key(|(_, entry)| entry.accepted_at)
+            .map(|(index, _)| index);
+        if let Some(index) = oldest
+            && self.advance(index, &mut [0_u8; IO_CHUNK], limits, now)
+        {
+            close_silently(self.waiting.swap_remove(index).stream);
+            return 1;
+        }
+        0
+    }
+
     /// Non-blockingly advances every waiting connection, promoting completed
     /// heads into the ready queue and retiring timed-out or malformed peers.
     pub(super) fn poll(&mut self, limits: HttpLimits, now: Instant) -> PreHeadPollCounts {
-        let mut counts = PreHeadPollCounts::default();
         let mut buffer = [0_u8; IO_CHUNK];
         let mut index = 0_usize;
         while index < self.waiting.len() {
-            enum Step {
-                KeepWaiting,
-                Ready,
-                TimedOut,
-                Refused(Option<Status>),
-            }
-
-            let step = {
-                let entry = &mut self.waiting[index];
-                let mut outcome = Step::KeepWaiting;
-                for _ in 0..MAX_READ_STEPS_PER_TICK {
-                    match head::parse(&entry.buf, limits) {
-                        Ok(Some(_)) => {
-                            outcome = Step::Ready;
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            outcome = Step::Refused(Some(Status::from(err)));
-                            break;
-                        }
-                    }
-                    let count = buffer
-                        .len()
-                        .min(limits.max_head_bytes.saturating_sub(entry.buf.len()));
-                    if count == 0 {
-                        outcome = Step::Refused(Some(Status::HeaderTooLarge));
-                        break;
-                    }
-                    match entry.stream.read(&mut buffer[..count]) {
-                        Ok(0) => {
-                            outcome = Step::Refused(None);
-                            break;
-                        }
-                        Ok(read) => {
-                            if let Err(status) = append_bounded(
-                                &mut entry.buf,
-                                &buffer[..read],
-                                limits.max_head_bytes as u64,
-                            ) {
-                                outcome = Step::Refused(Some(status));
-                                break;
-                            }
-                            match head::parse(&entry.buf, limits) {
-                                Ok(Some(_)) => {
-                                    outcome = Step::Ready;
-                                    break;
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    outcome = Step::Refused(Some(Status::from(err)));
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            if now >= entry.head_deadline {
-                                outcome = Step::TimedOut;
-                            }
-                            break;
-                        }
-                        Err(_) => {
-                            outcome = Step::Refused(None);
-                            break;
-                        }
-                    }
-                }
-                if matches!(outcome, Step::KeepWaiting) && now >= entry.head_deadline {
-                    outcome = Step::TimedOut;
-                }
-                outcome
-            };
-
-            match step {
-                Step::KeepWaiting => {
-                    index += 1;
-                }
-                Step::Ready => {
-                    let entry = self.waiting.swap_remove(index);
-                    self.ready.push_back(ReadyConn {
-                        stream: entry.stream,
-                        peer_ip: entry.peer_ip,
-                        prefetched_head: entry.buf,
-                    });
-                    counts.promoted += 1;
-                }
-                Step::TimedOut => {
-                    let mut entry = self.waiting.swap_remove(index);
-                    write_best_effort_status(&mut entry.stream, Status::Timeout);
-                    close_silently(entry.stream);
-                    counts.head_timeouts += 1;
-                }
-                Step::Refused(status) => {
-                    let mut entry = self.waiting.swap_remove(index);
-                    if let Some(code) = status {
-                        write_best_effort_status(&mut entry.stream, code);
-                    }
-                    close_silently(entry.stream);
-                    counts.pre_request_refusals += 1;
-                }
+            if self.advance(index, &mut buffer, limits, now) {
+                index += 1;
             }
         }
-        counts
+        std::mem::take(&mut self.unreported)
+    }
+
+    /// Reads what one waiting connection has received, without blocking, and
+    /// returns whether it still waits. Otherwise it has left the waiting list.
+    fn advance(
+        &mut self,
+        index: usize,
+        buffer: &mut [u8; IO_CHUNK],
+        limits: HttpLimits,
+        now: Instant,
+    ) -> bool {
+        enum Step {
+            KeepWaiting,
+            Ready,
+            TimedOut,
+            Refused(Option<Status>),
+        }
+
+        let step = {
+            let entry = &mut self.waiting[index];
+            let mut outcome = Step::KeepWaiting;
+            for _ in 0..MAX_READ_STEPS_PER_TICK {
+                match head::parse(&entry.buf, limits) {
+                    Ok(Some(_)) => {
+                        outcome = Step::Ready;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        outcome = Step::Refused(Some(Status::from(err)));
+                        break;
+                    }
+                }
+                let count = buffer
+                    .len()
+                    .min(limits.max_head_bytes.saturating_sub(entry.buf.len()));
+                if count == 0 {
+                    outcome = Step::Refused(Some(Status::HeaderTooLarge));
+                    break;
+                }
+                match entry.stream.read(&mut buffer[..count]) {
+                    Ok(0) => {
+                        outcome = Step::Refused(None);
+                        break;
+                    }
+                    Ok(read) => {
+                        if let Err(status) = append_bounded(
+                            &mut entry.buf,
+                            &buffer[..read],
+                            limits.max_head_bytes as u64,
+                        ) {
+                            outcome = Step::Refused(Some(status));
+                            break;
+                        }
+                        match head::parse(&entry.buf, limits) {
+                            Ok(Some(_)) => {
+                                outcome = Step::Ready;
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                outcome = Step::Refused(Some(Status::from(err)));
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        outcome = Step::Refused(None);
+                        break;
+                    }
+                }
+            }
+            if matches!(outcome, Step::KeepWaiting) && now >= entry.head_deadline {
+                outcome = Step::TimedOut;
+            }
+            outcome
+        };
+
+        match step {
+            Step::KeepWaiting => return true,
+            Step::Ready => {
+                let entry = self.waiting.swap_remove(index);
+                self.ready.push_back(ReadyConn {
+                    stream: entry.stream,
+                    peer_ip: entry.peer_ip,
+                    prefetched_head: entry.buf,
+                });
+                self.unreported.promoted += 1;
+            }
+            Step::TimedOut => {
+                let mut entry = self.waiting.swap_remove(index);
+                write_best_effort_status(&mut entry.stream, Status::Timeout);
+                close_silently(entry.stream);
+                self.unreported.head_timeouts += 1;
+            }
+            Step::Refused(status) => {
+                let mut entry = self.waiting.swap_remove(index);
+                if let Some(code) = status {
+                    write_best_effort_status(&mut entry.stream, code);
+                }
+                close_silently(entry.stream);
+                self.unreported.pre_request_refusals += 1;
+            }
+        }
+        false
     }
 
     pub(super) fn pop_ready(&mut self) -> Option<ReadyConn> {
@@ -451,21 +503,39 @@ mod tests {
         let peer_b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         let t0 = Instant::now();
 
-        // Direct mode: per-peer limit of 2 evicts oldest from peer_a on 3rd admission.
+        // Direct mode: per-peer limit of 2 evicts oldest from peer_a on 3rd admission,
+        // once the two others have been waiting for longer than the grace time.
         let mut direct = PreHeadPool::new(policy);
         let (mut c1, s1) = socket_pair();
         let (_c2, s2) = socket_pair();
         let (_c3, s3) = socket_pair();
-        assert_eq!(direct.admit(s1, peer_a, t0, false).evicted, 0);
         assert_eq!(
             direct
-                .admit(s2, peer_a, t0 + Duration::from_millis(10), false)
+                .admit(s1, peer_a, t0, false, HttpLimits::default())
                 .evicted,
             0
         );
         assert_eq!(
             direct
-                .admit(s3, peer_a, t0 + Duration::from_millis(20), false)
+                .admit(
+                    s2,
+                    peer_a,
+                    t0 + Duration::from_millis(10),
+                    false,
+                    HttpLimits::default()
+                )
+                .evicted,
+            0
+        );
+        assert_eq!(
+            direct
+                .admit(
+                    s3,
+                    peer_a,
+                    t0 + PER_PEER_GRACE + Duration::from_millis(10),
+                    false,
+                    HttpLimits::default()
+                )
                 .evicted,
             1
         );
@@ -478,7 +548,13 @@ mod tests {
         let (_cb1, sb1) = socket_pair();
         assert_eq!(
             direct
-                .admit(sb1, peer_b, t0 + Duration::from_millis(30), false)
+                .admit(
+                    sb1,
+                    peer_b,
+                    t0 + PER_PEER_GRACE + Duration::from_millis(30),
+                    false,
+                    HttpLimits::default()
+                )
                 .evicted,
             0
         );
@@ -494,7 +570,13 @@ mod tests {
             clients.push(c);
             assert_eq!(
                 proxied
-                    .admit(s, peer_a, t0 + Duration::from_millis(step * 10), true)
+                    .admit(
+                        s,
+                        peer_a,
+                        t0 + Duration::from_millis(step * 10),
+                        true,
+                        HttpLimits::default()
+                    )
                     .evicted,
                 0
             );
@@ -503,7 +585,13 @@ mod tests {
         let (_c5, s5) = socket_pair();
         assert_eq!(
             proxied
-                .admit(s5, peer_a, t0 + Duration::from_millis(50), true)
+                .admit(
+                    s5,
+                    peer_a,
+                    t0 + Duration::from_millis(50),
+                    true,
+                    HttpLimits::default()
+                )
                 .evicted,
             1
         );
@@ -511,6 +599,106 @@ mod tests {
         let _ = clients[0].set_read_timeout(Some(Duration::from_millis(200)));
         assert_eq!(clients[0].read(&mut probe).unwrap(), 0);
         let _ = proxied.close_waiting();
+    }
+
+    #[test]
+    fn a_burst_of_complete_requests_is_never_closed_for_lack_of_room() {
+        const HEAD: &[u8] = b"GET /repo.git/info/refs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t0 = Instant::now();
+        // The total bound applies in direct mode and behind a proxy.
+        for (trusted_proxy, per_peer, total) in [(false, 2, 2), (true, 1, 2)] {
+            let policy = HttpIngressPolicy::default()
+                .with_max_pre_head_per_peer(per_peer)
+                .unwrap()
+                .with_max_pre_head_total(total)
+                .unwrap();
+            let mut pool = PreHeadPool::new(policy);
+            // The listener admits the whole burst before anything polls the
+            // pool. One client in the middle has sent only part of its head.
+            let mut clients = Vec::new();
+            let mut evicted = 0;
+            for step in 0..12_u64 {
+                let (mut client, server) = socket_pair();
+                let sent = if step == 5 { &HEAD[..10] } else { HEAD };
+                client.write_all(sent).unwrap();
+                clients.push(client);
+                let now = t0 + Duration::from_millis(step);
+                evicted += pool
+                    .admit(server, peer, now, trusted_proxy, HttpLimits::default())
+                    .evicted;
+            }
+            assert_eq!(evicted, 1, "only the incomplete request may be closed");
+            assert_eq!((pool.ready_len(), pool.waiting_len()), (9, 2));
+            let polled = pool.poll(HttpLimits::default(), t0 + Duration::from_millis(20));
+            assert_eq!(
+                polled,
+                PreHeadPollCounts {
+                    promoted: 11,
+                    ..PreHeadPollCounts::default()
+                },
+                "poll reports what admit promoted as well"
+            );
+            assert_eq!(pool.ready_len(), 11);
+            assert!(pool.ready_is_full());
+        }
+    }
+
+    #[test]
+    fn clients_that_connect_together_and_send_later_are_not_closed() {
+        const HEAD: &[u8] = b"GET /repo.git/info/refs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let office = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let policy = HttpIngressPolicy::default()
+            .with_max_pre_head_per_peer(2)
+            .unwrap()
+            .with_max_pre_head_total(12)
+            .unwrap();
+        let t0 = Instant::now();
+        let mut pool = PreHeadPool::new(policy);
+        let mut clients = Vec::new();
+        for step in 0..12 {
+            let (client, server) = socket_pair();
+            clients.push(client);
+            let now = t0 + Duration::from_millis(step);
+            let counts = pool.admit(server, office, now, false, HttpLimits::default());
+            assert_eq!(counts.evicted, 0, "client {step}");
+        }
+        for client in &mut clients {
+            client.write_all(HEAD).unwrap();
+        }
+        let polled = pool.poll(HttpLimits::default(), t0 + Duration::from_millis(20));
+        assert_eq!(polled.promoted, 12);
+    }
+
+    #[test]
+    fn a_full_pool_closes_a_connection_of_the_peer_that_holds_the_most() {
+        let limits = HttpLimits::default();
+        let policy = HttpIngressPolicy::default()
+            .with_max_pre_head_total(4)
+            .unwrap();
+        let [single, crowd, late] =
+            [1, 2, 3].map(|last| IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)));
+        let t0 = Instant::now();
+        let mut pool = PreHeadPool::new(policy);
+        let mut clients = Vec::new();
+        // The oldest connection of all belongs to a peer that has only one.
+        for (step, peer) in [single, crowd, crowd, crowd, late].into_iter().enumerate() {
+            let (client, server) = socket_pair();
+            clients.push(client);
+            let now = t0 + Duration::from_millis(step as u64);
+            let counts = pool.admit(server, peer, now, false, limits);
+            assert_eq!(counts.evicted, usize::from(peer == late));
+        }
+        let waiting = pool.waiting.iter().map(|entry| entry.peer_ip);
+        let mut waiting = waiting.collect::<Vec<_>>();
+        waiting.sort_unstable();
+        assert_eq!(waiting, [single, crowd, crowd, late]);
+        // It was the oldest one of that peer.
+        let mut probe = [0_u8; 1];
+        clients[1]
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(clients[1].read(&mut probe).unwrap(), 0);
     }
 
     #[test]
@@ -525,8 +713,8 @@ mod tests {
         // Fragmented honest client + trailing body bytes in final chunk.
         let (mut honest_c, honest_s) = socket_pair();
         let (mut idle_c, idle_s) = socket_pair();
-        pool.admit(honest_s, peer, t0, false);
-        pool.admit(idle_s, peer, t0, false);
+        pool.admit(honest_s, peer, t0, false, HttpLimits::default());
+        pool.admit(idle_s, peer, t0, false, HttpLimits::default());
 
         honest_c
             .write_all(b"POST /repo.git/git-receive-pack ")
