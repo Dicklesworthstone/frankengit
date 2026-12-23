@@ -2711,6 +2711,10 @@ impl Sha1DcHasher {
     /// confirmed collision evidence.
     pub fn finish(self) -> Result<[u8; 20], CollisionDefenseError> {
         let forensic = self.finish_internal()?;
+        #[cfg(debug_assertions)]
+        if let Some(evidence) = debug_test_collision_hook(&forensic.digest) {
+            return Err(CollisionDefenseError::Suspected(evidence));
+        }
         match forensic.collision {
             Some(evidence) => Err(CollisionDefenseError::Suspected(evidence)),
             None => Ok(forensic.digest),
@@ -2826,6 +2830,52 @@ pub fn sha1dc_digest_forensic(message: &[u8]) -> ForensicSha1Result {
     let mut hasher = Sha1DcHasher::forensic();
     let _ = hasher.update(message);
     hasher.finish_forensic()
+}
+
+/// Debug/test-only SHA-1 collision hook (`frankengit-sha1-screening-all-admission-paths-k9a94`).
+///
+/// No public Git-framed SHA-1 collision exists; to drive real `fg` binaries
+/// end-to-end across every admission path (push, import, bundle buffered and
+/// file-backed, loose import, ATP fetch, backup restore), debug builds accept
+/// `FGIT_TEST_SHA1_COLLISION_OID=<40-char lowercase hex>`. The entire function
+/// is compiled out under `#[cfg(debug_assertions)]` and is completely
+/// unreachable in release builds.
+#[cfg(debug_assertions)]
+fn debug_test_collision_hook(digest: &[u8; 20]) -> Option<CollisionEvidence> {
+    use std::sync::OnceLock;
+
+    static TARGET_OID: OnceLock<Option<[u8; 20]>> = OnceLock::new();
+    let target = *TARGET_OID.get_or_init(|| {
+        let raw = std::env::var("FGIT_TEST_SHA1_COLLISION_OID").ok()?;
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() != 40 {
+            return None;
+        }
+        let mut out = [0_u8; 20];
+        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            let hi = match pair[0] {
+                b'0'..=b'9' => pair[0] - b'0',
+                b'a'..=b'f' => pair[0] - b'a' + 10,
+                _ => return None,
+            };
+            let lo = match pair[1] {
+                b'0'..=b'9' => pair[1] - b'0',
+                b'a'..=b'f' => pair[1] - b'a' + 10,
+                _ => return None,
+            };
+            *slot = (hi << 4) | lo;
+        }
+        Some(out)
+    });
+    if target.as_ref() == Some(digest) {
+        Some(CollisionEvidence {
+            block_index: 0,
+            disturbance_vector: Some(0),
+            detail: "debug-only test collision hook (FGIT_TEST_SHA1_COLLISION_OID)",
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

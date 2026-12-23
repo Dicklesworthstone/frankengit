@@ -321,6 +321,7 @@ pub fn receive_validation_authority(
 /// reachability walk decides whether it belongs in the admitted closure.
 #[derive(Debug)]
 struct VerifiedObject {
+    screened: fgit_crypto::ScreenedGitOid,
     object_type: ObjectType,
     body: ObjectBody,
     /// Commit, tree and tag structure. A blob's parse is a second copy of its
@@ -632,9 +633,18 @@ impl ProductionQuarantineValidator<'_> {
         body: Vec<u8>,
     ) -> Result<(GitOid, VerifiedObject), RefusalCode> {
         let (id, parsed) = self.identify_resolved_object(object_type, &body)?;
+        let kind = match object_type {
+            ObjectType::Commit => fgit_crypto::GitObjectKind::Commit,
+            ObjectType::Tree => fgit_crypto::GitObjectKind::Tree,
+            ObjectType::Blob => fgit_crypto::GitObjectKind::Blob,
+            ObjectType::Tag => fgit_crypto::GitObjectKind::Tag,
+        };
+        let screened = fgit_crypto::ScreenedGitOid::screen(self.node.object_format, kind, &body)
+            .map_err(|_| RefusalCode::EvidenceInvalid)?;
         Ok((
             id,
             VerifiedObject {
+                screened,
                 object_type,
                 body: ObjectBody::Resident(body),
                 parsed,
@@ -713,8 +723,9 @@ impl ProductionQuarantineValidator<'_> {
             false,
             deadline,
             &|error| self.pack_refusal(error),
-            |_, object_type, body, parsed, _, deadline| {
+            |screened, object_type, body, parsed, _, deadline| {
                 let object = VerifiedObject {
+                    screened,
                     object_type,
                     body: ObjectBody::Resident(body),
                     parsed,
@@ -742,7 +753,7 @@ impl ProductionQuarantineValidator<'_> {
         deadline: &mut D,
         pack_refusal: &dyn Fn(PackError) -> RefusalCode,
         mut consume: impl FnMut(
-            GitOid,
+            fgit_crypto::ScreenedGitOid,
             ObjectType,
             Vec<u8>,
             Option<ParsedObject>,
@@ -807,14 +818,17 @@ impl ProductionQuarantineValidator<'_> {
             // Only exact native reconstructions wake dependent entries. The
             // cursor resumes after these structure, scope and canonical checks,
             // and retains the repeated scan's successful object order.
-            let id = identified.identity();
+            let screened = identified
+                .screened_identity()
+                .ok_or(RefusalCode::EvidenceInvalid)?;
+            let id = screened.as_oid();
             let object_type = identified.kind();
             let parsed = self.parse_identified_object(object_type, identified.body())?;
             let std::collections::btree_map::Entry::Vacant(slot) = verified.entry(id) else {
                 return Err(RefusalCode::PackFramingInvalid);
             };
             slot.insert(consume(
-                id,
+                screened,
                 object_type,
                 identified.into_body(),
                 parsed,
@@ -829,33 +843,28 @@ impl ProductionQuarantineValidator<'_> {
 
     fn stage(
         &self,
-        id: GitOid,
+        screened: fgit_crypto::ScreenedGitOid,
         object_type: ObjectType,
         body: Vec<u8>,
         deadline: &mut impl Deadline,
     ) -> Result<(), RefusalCode> {
         checkpoint(deadline)?;
+        let limit = self.placement_limit(object_type);
+        let placed = self
+            .node
+            .verified_prescreened_git_object_within(object_type, screened, body, limit)
+            .map_err(staging_refusal)?;
+        if placed.identity() != screened.as_oid() {
+            return Err(RefusalCode::NativeObjectIdMismatch);
+        }
         if let Some(staging) = self.staging {
-            let limit = self.placement_limit(object_type);
-            let placed = self
-                .node
-                .verified_git_object_within(object_type, body, limit)
-                .map_err(staging_refusal)?;
-            if placed.identity() != id {
-                return Err(RefusalCode::NativeObjectIdMismatch);
-            }
             return staging
                 .stage(self.node, &[placed], &mut || deadline.checkpoint())
                 .map_err(placement_refusal);
         }
-        let stored = self
-            .node
-            .put_git_object(object_type, body)
-            .map_err(staging_refusal)?;
-        if stored.identity() != id {
-            return Err(RefusalCode::NativeObjectIdMismatch);
-        }
-        Ok(())
+        self.node
+            .put_verified_git_objects(&[placed], &mut || deadline.checkpoint())
+            .map_err(placement_refusal)
     }
 
     /// Stages every newly uploaded member of the validated closure, in
@@ -882,19 +891,32 @@ impl ProductionQuarantineValidator<'_> {
                 }
                 let body = match object.body {
                     ObjectBody::Resident(body) => body,
-                    // Placement re-identifies the bytes below, so a damaged
-                    // read refuses as a native identity mismatch.
+                    // Spooled bytes left memory: re-verify plain native object ID
+                    // against the already-screened identity without paying SHA-1DC
+                    // collision screening a second time.
                     ObjectBody::Spooled(handle) => {
                         checkpoint(deadline)?;
-                        spool
+                        let body = spool
                             .read(handle)
-                            .map_err(|_| RefusalCode::DurabilityProfileUnavailable)?
+                            .map_err(|_| RefusalCode::DurabilityProfileUnavailable)?;
+                        let kind = match object.object_type {
+                            ObjectType::Commit => fgit_crypto::GitObjectKind::Commit,
+                            ObjectType::Tree => fgit_crypto::GitObjectKind::Tree,
+                            ObjectType::Blob => fgit_crypto::GitObjectKind::Blob,
+                            ObjectType::Tag => fgit_crypto::GitObjectKind::Tag,
+                        };
+                        if fgit_crypto::git_object_id(self.node.object_format, kind, &body)
+                            != object.screened.as_oid()
+                        {
+                            return Err(RefusalCode::NativeObjectIdMismatch);
+                        }
+                        body
                     }
                 };
                 if body.len() > STAGING_BATCH_BYTES {
                     // Alone, as import places a large object. The batch stays
                     // identity-sorted because nothing is inserted into it.
-                    self.stage(*id, object.object_type, body, deadline)?;
+                    self.stage(object.screened, object.object_type, body, deadline)?;
                     continue;
                 }
                 if batch.objects.len() == STAGING_BATCH_OBJECTS
@@ -905,7 +927,12 @@ impl ProductionQuarantineValidator<'_> {
                 let limit = self.placement_limit(object.object_type);
                 let placed = self
                     .node
-                    .verified_git_object_within(object.object_type, body, limit)
+                    .verified_prescreened_git_object_within(
+                        object.object_type,
+                        object.screened,
+                        body,
+                        limit,
+                    )
                     .map_err(staging_refusal)?;
                 if placed.identity() != *id {
                     return Err(RefusalCode::NativeObjectIdMismatch);

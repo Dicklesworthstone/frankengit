@@ -16828,6 +16828,24 @@ impl OneNode {
         self.build_verified_git_object(object_type, identity, body)
     }
 
+    /// Build a [`VerifiedObject`] from bytes that were ALREADY screened by
+    /// `fgit-pack` / `ScreenedGitOid` during pack quarantine so receive push
+    /// does not pay for SHA-1 collision screening twice
+    /// (`frankengit-sha1-screening-all-admission-paths-k9a94`).
+    pub(crate) fn verified_prescreened_git_object_within(
+        &self,
+        object_type: ObjectType,
+        identity: fgit_crypto::ScreenedGitOid,
+        body: Vec<u8>,
+        maximum: u64,
+    ) -> Result<VerifiedObject, NodeRefusal> {
+        let offered = u64::try_from(body.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
+        if offered > maximum {
+            return Err(NodeRefusal::ObjectTooLarge { offered, maximum });
+        }
+        self.build_verified_git_object(object_type, identity, body)
+    }
+
     fn build_verified_git_object(
         &self,
         object_type: ObjectType,

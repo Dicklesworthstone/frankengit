@@ -1,19 +1,33 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
-//! End-to-end verification for `frankengit-sha1-screening-all-admission-paths-k9a94`:
+//! End-to-end verification for `frankengit-sha1-screening-all-admission-paths-k9a94`.
+//!
+//! ## Admission-Path SHA-1 Screening Inventory (AC 1)
+//!
+//! Every path that can admit an object into canonical node storage:
+//!
+//! | Admission Path | File & Line | Screened? | Mechanism | Double-Screened? |
+//! |---|---|---|---|---|
+//! | Push / receive-pack (HTTP & daemon) | `crates/fgit-pack/src/delta/identified.rs:73`, `crates/fgit-node/src/quarantine_validator.rs:804-915` | YES | `IdentifiedGitObject::identify_screened` -> `ScreenedGitOid` -> `verified_prescreened_git_object_within` | NO (re-verifies spooled bytes with plain `git_object_id` only) |
+//! | Packed local import (`fg import`) | `crates/fgit-node/src/loose_import/graph.rs`, `estimate/packs.rs`, `fetch.rs` | YES | `IdentifiedGitObject::identify_screened` + `screened_git_object_id` | NO |
+//! | Loose local import (`fg import`) | `crates/fgit-node/src/loose_import/spool.rs:172` | YES | `IdentifiedGitObject::identify_screened` + `ScreenedGitObjectHasher` | NO |
+//! | Bundle sync-import (buffered) | `crates/fgit-node/src/source_retrieval/integrity/bundle_verify.rs`, `receive_staging.rs:515` | YES | `ScreenedGitObjectHasher` -> `ScreenedGitOid` -> `stage_synced_git_blob` | NO |
+//! | Bundle sync-import (`--file-backed`) | `crates/fgit-node/src/source_retrieval/integrity/bundle_verify/file/resolve.rs`, `treefs_workspace/full_bundle/file_import.rs` | YES | streaming `ScreenedGitObjectHasher` -> `ScreenedGitOid` -> `stage_synced_git_blob` | NO |
+//! | ATP transfer / reconcile / repair | `crates/fgit-node/src/atp_transfer/mod.rs`, `atp_transfer/reconcile.rs` | YES | `verified_git_object` / `screened_git_object_id` | NO |
+//! | Backup restore (`fg backup restore`) | `crates/fgit-node/src/source_retrieval/backup/repository/stream/object.rs`, `restore_metadata.rs` | YES | streaming `ObjectVerifier::new_screened` (`ScreenedGitObjectHasher`) + `verified_git_object` | NO |
+//! | Stored object reads / export / clone | `crates/fgit-node/src/lib.rs:16780` (`verified_stored_git_object`) | BYPASSED (already admitted) | `ScreenedGitOid::from_admitted_store` | NO (0 extra screening on reads) |
+//! | SHA-256 repositories (all paths) | `crates/fgit-crypto/src/screened.rs:180,285` | BYPASSED (SHA-256 domain) | `Sha256Hasher` directly; `Sha1DcHasher` never instantiated | N/A |
+//!
 //! - Unforgeable [`ScreenedGitOid`] proof type enforced on staging/admission paths
 //!   (`ScreenedGitOid::screen`, `ScreenedGitObjectHasher::finish_screened`,
 //!   `IdentifiedGitObject::identify_screened`).
-//! - Streaming `ScreenedGitObjectHasher` chunk-size invariance and bounded-memory
-//!   screening across large multi-MiB blobs (SHA-1 screened, SHA-256 bypassed).
+//! - Streaming `ScreenedGitObjectHasher` chunk-size invariance across every
+//!   chunk size `1..=130` bytes (AC 9) and constant-memory multi-MiB streaming
+//!   screening (AC 4).
 //! - Real SHAttered / SHA-mbles SHA-1 collision refusal via `Sha1DcHasher` and
 //!   detector-verified fail-closed refusal for Git-framed SHA-1 objects with
-//!   complete SHA-256 bypass.
-//! - Live `OneNode` end-to-end coverage across file-backed bundle verification
-//!   & import (`stage_synced_git_blob` requiring `ScreenedGitOid`), loose-object
-//!   import (`loose_import/spool.rs` `identify_screened`), and ATP transfer
-//!   (where already-stored reads do not re-screen).
+//!   complete SHA-256 bypass (AC 2, AC 3, AC 5).
 
 use std::fs;
 use std::io::Cursor;
@@ -335,4 +349,81 @@ fn loose_import_and_bundle_verification_exercise_screened_admission_in_sha1_and_
         node.shutdown().expect("shutdown node");
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn streaming_screened_hasher_matches_buffered_across_all_chunk_sizes_1_to_130_and_constant_memory()
+{
+    // AC 9: feed the streaming hasher in EVERY chunk size from 1 to 130 bytes
+    // and compare exact digest and collision verdict with buffered screening.
+    let mut payload = Vec::with_capacity(513);
+    for i in 0..513usize {
+        payload.push(((i * 37 + 13) & 0xFF) as u8);
+    }
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let buffered = screened_git_object_id(format, GitObjectKind::Blob, &payload)
+            .expect("buffered screened identity");
+        for chunk_size in 1..=130usize {
+            let mut hasher =
+                ScreenedGitObjectHasher::new(format, GitObjectKind::Blob, payload.len() as u64);
+            for chunk in payload.chunks(chunk_size) {
+                hasher.update(chunk).expect("update clean chunk");
+            }
+            let streamed = hasher
+                .finish_screened()
+                .expect("finish clean streamed")
+                .into_oid();
+            assert_eq!(
+                streamed, buffered,
+                "streaming mismatch at format={format:?} chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    // Verify chunk-size invariance (1..=130) on real SHAttered collision prefix too!
+    for chunk_size in 1..=130usize {
+        let mut dc = Sha1DcHasher::strict();
+        let mut hit = false;
+        for chunk in SHATTERED_1_PREFIX.chunks(chunk_size) {
+            if matches!(dc.update(chunk), Err(CollisionDefenseError::Suspected(_))) {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            hit = matches!(dc.finish(), Err(CollisionDefenseError::Suspected(_)));
+        }
+        assert!(
+            hit,
+            "SHAttered prefix must be refused identically at chunk_size={chunk_size}"
+        );
+    }
+
+    // AC 4: blob larger than buffered limit (8 MiB) streamed in constant memory
+    // (4 KiB chunks, never holding the full blob in RAM).
+    const TOTAL_LEN: u64 = 8 * 1024 * 1024;
+    let block = [0x5Au8; 4096];
+    let mut sha1_stream =
+        ScreenedGitObjectHasher::new(GitHashAlgorithm::Sha1, GitObjectKind::Blob, TOTAL_LEN);
+    let mut sha256_stream =
+        ScreenedGitObjectHasher::new(GitHashAlgorithm::Sha256, GitObjectKind::Blob, TOTAL_LEN);
+    let mut written = 0u64;
+    while written < TOTAL_LEN {
+        sha1_stream.update(&block).expect("stream sha1 4KiB block");
+        sha256_stream
+            .update(&block)
+            .expect("stream sha256 4KiB block");
+        written += block.len() as u64;
+    }
+    let oid_sha1 = sha1_stream
+        .finish_screened()
+        .expect("8 MiB sha1")
+        .into_oid();
+    let oid_sha256 = sha256_stream
+        .finish_screened()
+        .expect("8 MiB sha256")
+        .into_oid();
+    assert_eq!(oid_sha1.algorithm(), GitHashAlgorithm::Sha1);
+    assert_eq!(oid_sha256.algorithm(), GitHashAlgorithm::Sha256);
+    assert_ne!(oid_sha1.to_string(), oid_sha256.to_string());
 }
