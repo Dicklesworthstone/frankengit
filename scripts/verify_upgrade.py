@@ -1352,6 +1352,9 @@ def serve_and_exercise_git(
 
     out_path = work_dir / "serve.out"
     err_path = work_dir / "serve.err"
+    stop_path = work_dir / "serve.stop"
+    if stop_path.exists():
+        stop_path.unlink()
     args = [
         str(fg_bin),
         "serve-http",
@@ -1364,14 +1367,13 @@ def serve_and_exercise_git(
         str(token_file),
         "--principal",
         OWNER,
-        "--idle-timeout-secs",
-        "2",
+        "--continuous",
+        "--stop-file",
+        str(stop_path),
         "--session-timeout-secs",
         "60",
         "--processing-timeout-secs",
         "60",
-        "--max-sessions",
-        "32",
         "--max-in-flight",
         "4",
     ]
@@ -1463,6 +1465,7 @@ def serve_and_exercise_git(
                     cwd=clone_dir,
                 )
 
+            stop_path.write_text("stop\n", encoding="utf-8")
             proc.wait(timeout=30)
             if proc.returncode != 0:
                 raise UpgradeCampaignError(
@@ -1476,8 +1479,12 @@ def serve_and_exercise_git(
             return {"clone_ok": True, "pushed_oid": pushed_oid}
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+                try:
+                    stop_path.write_text("stop\n", encoding="utf-8")
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=10)
 
 
 def _snapshot_tree_digests(root: Path) -> dict[str, str]:
