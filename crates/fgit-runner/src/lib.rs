@@ -1701,6 +1701,9 @@ pub enum IsolationPolicyRefusal {
 impl fmt::Display for IsolationPolicyRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyUnverifiedReceiptFormat => formatter.write_str(
+                "check receipt refused: decoded from legacy v1 format that did not record enforced sandbox or network policy",
+            ),
             Self::UnsandboxedExecution { profile } => {
                 write!(
                     formatter,
