@@ -56,9 +56,9 @@ fgit-witness.workspace = true
 fsqlite-types = { version = "=0.4.13", default-features = false, features = ["native"] }
 
 [target.'cfg(unix)'.dependencies]
-# DEP-118: bounded deploy-key reads reject symlinks/FIFOs before reading.
-# Reuses the admitted std/fs capability; no new package or feature is added.
-rustix.workspace = true
+# DEP-118: bounded deploy-key reads reject symlinks/FIFOs before reading, and
+# `net` gives the HTTP listener a longer queue than the 128 of std (frankengit-82bb7).
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 fgit-identity = { workspace = true, features = ["test-root"] }

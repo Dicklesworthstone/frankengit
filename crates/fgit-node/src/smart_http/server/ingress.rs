@@ -36,6 +36,14 @@ const PER_PEER_GRACE: Duration = Duration::from_secs(1);
 /// total bound per this time.
 const FULL_POOL_GRACE: Duration = Duration::from_millis(250);
 
+/// How many connected clients the kernel keeps for the listener. The standard
+/// library asks for 128. When that queue is full, the kernel drops a client's
+/// request and takes it only when the client repeats it, up to seconds later:
+/// by then the connection looks silent, or the client has been reset.
+/// Linux lowers the value to `net.core.somaxconn` (4096 by default).
+#[cfg(unix)]
+const LISTEN_QUEUE: i32 = 4_096;
+
 const MAX_READ_STEPS_PER_TICK: usize = 4;
 const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
 
@@ -70,10 +78,19 @@ pub(super) struct PreHeadPollCounts {
     pub(super) pre_request_refusals: usize,
 }
 
+/// Lets more clients wait in the kernel's queue than the listener was opened
+/// with. Calling `listen` again on a listening socket changes only that.
+#[cfg(unix)]
+pub(super) fn lengthen_listen_queue(listener: &std::net::TcpListener) -> io::Result<()> {
+    Ok(rustix::net::listen(listener, LISTEN_QUEUE)?)
+}
+
 /// Bounded non-blocking staging pool for TCP connections that have not yet sent
 /// a complete HTTP request head.
 pub(super) struct PreHeadPool {
     policy: HttpIngressPolicy,
+    /// In the order of arrival. Taking one out must keep that order: requests
+    /// that arrived together are answered in it.
     waiting: Vec<PreHeadConn>,
     ready: VecDeque<ReadyConn>,
     /// What [`Self::admit`] did besides evicting; the next [`Self::poll`]
@@ -226,7 +243,7 @@ impl PreHeadPool {
         if let Some(index) = self.oldest(peer)
             && self.advance(index, &mut [0_u8; IO_CHUNK], limits, now)
         {
-            close_silently(self.waiting.swap_remove(index).stream);
+            close_silently(self.waiting.remove(index).stream);
             return 1;
         }
         0
@@ -326,7 +343,7 @@ impl PreHeadPool {
         match step {
             Step::KeepWaiting => return true,
             Step::Ready => {
-                let entry = self.waiting.swap_remove(index);
+                let entry = self.waiting.remove(index);
                 self.ready.push_back(ReadyConn {
                     stream: entry.stream,
                     peer_ip: entry.peer_ip,
@@ -335,13 +352,13 @@ impl PreHeadPool {
                 self.unreported.promoted += 1;
             }
             Step::TimedOut => {
-                let mut entry = self.waiting.swap_remove(index);
+                let mut entry = self.waiting.remove(index);
                 write_best_effort_status(&mut entry.stream, Status::Timeout);
                 close_silently(entry.stream);
                 self.unreported.head_timeouts += 1;
             }
             Step::Refused(status) => {
-                let mut entry = self.waiting.swap_remove(index);
+                let mut entry = self.waiting.remove(index);
                 if let Some(code) = status {
                     write_best_effort_status(&mut entry.stream, code);
                 }
@@ -668,6 +685,26 @@ mod tests {
         }
     }
 
+    /// Nothing accepts here. With the queue of the standard library the kernel
+    /// drops the 130th client, and connecting times out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn more_clients_than_the_default_queue_connect_while_nobody_accepts() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        lengthen_listen_queue(&listener).unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients: Vec<_> = (0..200)
+            .map(|n| {
+                TcpStream::connect_timeout(&address, Duration::from_millis(900))
+                    .unwrap_or_else(|error| panic!("client {n}: {error}"))
+            })
+            .collect();
+        // They really waited: the listener still hands out every one of them.
+        for _ in &clients {
+            listener.accept().unwrap();
+        }
+    }
+
     #[test]
     fn a_full_pool_leaves_new_clients_in_the_kernel_queue_until_one_has_been_silent() {
         const HEAD: &[u8] = b"GET /repo.git/info/refs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
@@ -698,6 +735,31 @@ mod tests {
             assert_eq!(pool.poll(limits, just_before).promoted, 1);
             assert!(pool.can_admit(just_before, trusted_proxy));
         }
+    }
+
+    #[test]
+    fn requests_that_arrive_together_are_answered_in_the_order_of_arrival() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let limits = HttpLimits::default();
+        let now = Instant::now();
+        let mut pool = PreHeadPool::new(HttpIngressPolicy::default());
+        let mut clients = Vec::new();
+        for n in 0..6 {
+            let (mut client, server) = socket_pair();
+            // The third one has not finished its request.
+            let end = if n == 2 { "" } else { "\r\n" };
+            write!(client, "GET /{n} HTTP/1.1\r\nHost: 127.0.0.1\r\n{end}").unwrap();
+            clients.push(client);
+            pool.admit(server, peer, now, false, limits);
+        }
+        // On loopback the bytes are there as soon as the write has returned.
+        assert_eq!(pool.poll(limits, now).promoted, 5);
+        clients[2].write_all(b"\r\n").unwrap();
+        assert_eq!(pool.poll(limits, now).promoted, 1);
+        let order: Vec<_> = std::iter::from_fn(|| pool.pop_ready())
+            .map(|ready| char::from(ready.prefetched_head[5]))
+            .collect();
+        assert_eq!(order, ['0', '1', '3', '4', '5', '2']);
     }
 
     #[test]

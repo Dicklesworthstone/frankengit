@@ -850,6 +850,9 @@ fn serve_smart_http_profiles_on_runtime(
             "Smart HTTP requires a loopback listener",
         ));
     }
+    #[cfg(unix)]
+    ingress::lengthen_listen_queue(listener)
+        .map_err(|source| io_error("lengthen the queue of the HTTP listener", source))?;
     let plane_check = anchor.map_or_else(
         || {
             let first_cfg = &profiles.first().config;
