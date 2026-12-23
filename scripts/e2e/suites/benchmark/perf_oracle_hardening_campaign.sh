@@ -75,6 +75,8 @@ assert s["mutant_5_strict_and_replay"]["strict_exit_code"] != 0, s
 assert s["mutant_5_strict_and_replay"]["advisory_oracle_failures"] == 0, s
 assert s["orphans"] == [], s
 assert s["obligations_outstanding"] == 0, s
+assert s["sigint_cancellation"]["fg_serve_http_observed_before_sigint"] >= 1, s
+assert s["sigint_cancellation"]["orphan_negative_control_caught"] is True, s
 ' "$SUMMARY_JSON"
 
 fge_note perf-oracle-hardening-complete 'Verified 5/5 planted perf_targets.py oracle mutations killed, clean SHA-1 & SHA-256 live replay with raw A/A samples, explicit gzl_smoke_mode & threshold_enforcement_state disclosure, and SIGINT no-credit cancellation.'

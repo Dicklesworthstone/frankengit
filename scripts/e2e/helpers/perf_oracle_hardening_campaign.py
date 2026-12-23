@@ -84,6 +84,140 @@ def _wait_pid_gone(pid: int, timeout_s: float = 5.0) -> bool:
     return False
 
 
+def _is_live_non_zombie(pid: int) -> bool:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat_text.rsplit(")", 1)[1].split()
+        return bool(fields) and fields[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _proc_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return raw.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _process_tree(leader_pid: int) -> list[int]:
+    """Return all live non-zombie descendant PIDs of `leader_pid` via /proc."""
+    parents: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+            if fields and fields[0] != "Z":
+                parents[int(entry.name)] = int(fields[1])
+        except (OSError, IndexError, ValueError):
+            continue
+    found: set[int] = set()
+    frontier: set[int] = {leader_pid}
+    while frontier:
+        frontier = {pid for pid, ppid in parents.items() if ppid in frontier} - found
+        found |= frontier
+    return sorted(found)
+
+
+def _users_of_dir(folder: Path) -> list[int]:
+    """Return all live non-zombie PIDs (excluding self) referencing `folder` in cmdline or environ."""
+    needle = os.fsencode(str(folder))
+    me = os.getpid()
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            if not _is_live_non_zombie(pid):
+                continue
+            cmdline = (entry / "cmdline").read_bytes()
+            if needle in cmdline:
+                found.append(pid)
+                continue
+            environ = (entry / "environ").read_bytes()
+            if needle in environ:
+                found.append(pid)
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def _find_live_orphans(seen_pids: set[int], tmp_dir: Path) -> list[int]:
+    """Detect any live non-zombie process from `seen_pids` or still referencing `tmp_dir`."""
+    alive = {pid for pid in seen_pids if pid != os.getpid() and _is_live_non_zombie(pid)}
+    alive.update(_users_of_dir(tmp_dir))
+    return sorted(alive)
+
+
+def _count_outstanding_obligations(orphans: list[int], tmp_dir: Path) -> tuple[int, list[str]]:
+    """Measure real post-cancellation obligations: live orphans + leftover temp/lock artifacts."""
+    leftovers: list[str] = []
+    if tmp_dir.exists():
+        for child in sorted(tmp_dir.iterdir()):
+            leftovers.append(child.name)
+    return len(orphans) + len(leftovers), leftovers
+
+
+def _run_orphan_detector_negative_control(work: Path) -> dict[str, Any]:
+    """Negative control: deliberately leave a detached session child and lock file behind,
+    prove both `_find_live_orphans` and `_count_outstanding_obligations` catch them, then clean up."""
+    neg_tmp = work / "neg_orphan_tmpdir"
+    neg_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+    planted_lock = neg_tmp / "planted_obligation.lock"
+    planted_lock.write_text("planted-unsettled-obligation\n", encoding="utf-8")
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env=dict(os.environ, TMPDIR=str(neg_tmp)),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        # Wait briefly until /proc reflects the new detached child.
+        deadline = time.monotonic() + 5.0
+        detected_via_seen: list[int] = []
+        detected_via_tmp: list[int] = []
+        while time.monotonic() < deadline:
+            detected_via_seen = _find_live_orphans({sleeper.pid}, neg_tmp)
+            detected_via_tmp = _find_live_orphans(set(), neg_tmp)
+            if sleeper.pid in detected_via_seen and sleeper.pid in detected_via_tmp:
+                break
+            time.sleep(0.05)
+        assert sleeper.pid in detected_via_seen, (
+            f"orphan negative control failed: PID {sleeper.pid} not caught via seen_pids ({detected_via_seen})"
+        )
+        assert sleeper.pid in detected_via_tmp, (
+            f"orphan negative control failed: detached session PID {sleeper.pid} not caught via TMPDIR scan ({detected_via_tmp})"
+        )
+        obligations_before, leftovers_before = _count_outstanding_obligations(detected_via_tmp, neg_tmp)
+        assert obligations_before >= 2 and "planted_obligation.lock" in leftovers_before, (
+            f"obligation negative control failed: obligations={obligations_before} leftovers={leftovers_before}"
+        )
+    finally:
+        if sleeper.poll() is None:
+            os.kill(sleeper.pid, signal.SIGKILL)
+            sleeper.wait(timeout=5)
+        if planted_lock.exists():
+            planted_lock.unlink()
+    after_orphans = _find_live_orphans({sleeper.pid}, neg_tmp)
+    after_obligations, after_leftovers = _count_outstanding_obligations(after_orphans, neg_tmp)
+    assert after_orphans == [] and after_obligations == 0, (
+        f"negative control cleanup left orphans={after_orphans} leftovers={after_leftovers}"
+    )
+    return {
+        "caught": True,
+        "detected_via_seen_pid": True,
+        "detected_via_tmpdir_scan": True,
+        "obligations_before_cleanup": obligations_before,
+        "obligations_after_cleanup": after_obligations,
+    }
+
+
 def _seed_base_repo(pt, transport, corpus, git, work: Path, fg_bin: Path, fmt: str, repo_id: str):
     git_dir = pt.build_dogfood_git_repo(corpus, git, git.work / f"src-{fmt}", fmt, commits=4)
     store = work / f"store-{fmt}"
@@ -500,33 +634,89 @@ def run_mutant_5_strict_smoke_and_live_replay(
 
 
 def run_sigint_cancellation_probe(repo_root: Path, snap_root: Path, fg_bin: Path, work: Path) -> dict[str, Any]:
-    """Send SIGINT mid-perf_targets.py --smoke: assert exit 130, zero fabricated pass credit, zero orphans."""
+    """Send SIGINT mid-perf_targets.py --smoke ONLY after observing a live `fg serve-http`
+    descendant, verify exit != 0, zero fabricated pass credit, zero live descendants/session
+    orphans, zero leftover temp/lock obligations, and prove the detector catches a planted orphan."""
+    neg_control = _run_orphan_detector_negative_control(work)
+
     perf_py = repo_root / "scripts/e2e/suites/benchmark/perf_targets.py"
     cancel_json = work / "cancel_report.json"
     cancel_ndjson = work / "cancel_samples.ndjson"
+    probe_tmpdir = work / "cancel_tmpdir"
+    if probe_tmpdir.exists():
+        shutil.rmtree(probe_tmpdir)
+    probe_tmpdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
     proc = subprocess.Popen(
         [sys.executable, str(perf_py), "--repo-root", str(snap_root), "--fg", str(fg_bin),
          "--out-json", str(cancel_json), "--out-ndjson", str(cancel_ndjson), "--smoke"],
-        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(probe_tmpdir)),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
-    time.sleep(2.5)
-    proc.send_signal(signal.SIGINT)
-    try:
-        _, _ = proc.communicate(timeout=20)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate(timeout=5)
-        raise AssertionError("perf_targets.py failed to terminate cleanly on SIGINT")
 
-    assert proc.returncode != 0, f"SIGINT run unexpectedly returned 0!"
-    orphans: list[int] = []
-    if not _wait_pid_gone(proc.pid):
-        orphans.append(proc.pid)
-    assert orphans == [], f"orphan process remained after SIGINT: {orphans}"
+    seen_pids: set[int] = {proc.pid}
+    fg_serve_pids: set[int] = set()
+    wait_deadline = time.monotonic() + 90.0
+    try:
+        while time.monotonic() < wait_deadline:
+            if proc.poll() is not None:
+                break
+            tree_pids = _process_tree(proc.pid)
+            dir_pids = _users_of_dir(probe_tmpdir)
+            for pid in (*tree_pids, *dir_pids):
+                seen_pids.add(pid)
+                cmd = _proc_cmdline(pid)
+                if "serve-http" in cmd:
+                    fg_serve_pids.add(pid)
+            if fg_serve_pids:
+                # Sweep briefly so any sibling worker/child spawned alongside serve-http is recorded.
+                for _ in range(5):
+                    seen_pids.update(_process_tree(proc.pid))
+                    seen_pids.update(_users_of_dir(probe_tmpdir))
+                    time.sleep(0.05)
+                break
+            time.sleep(0.1)
+
+        assert fg_serve_pids, (
+            f"perf_targets.py did not spawn an active `fg serve-http` child before SIGINT "
+            f"(rc={proc.poll()}, seen_pids={sorted(seen_pids)})"
+        )
+
+        proc.send_signal(signal.SIGINT)
+        try:
+            _, _ = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=5)
+            raise AssertionError("perf_targets.py failed to terminate cleanly on SIGINT")
+
+        assert proc.returncode != 0, "SIGINT run unexpectedly returned 0!"
+
+        # Wait up to 6 s (same window as independent verification) for descendants & session daemons to exit.
+        drain_deadline = time.monotonic() + 6.0
+        orphans = _find_live_orphans(seen_pids, probe_tmpdir)
+        while orphans and time.monotonic() < drain_deadline:
+            time.sleep(0.1)
+            orphans = _find_live_orphans(seen_pids, probe_tmpdir)
+    finally:
+        # Never leak processes even if an assertion above trips.
+        for leftover_pid in _find_live_orphans(seen_pids, probe_tmpdir):
+            try:
+                os.kill(leftover_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    obligations_outstanding, leftover_temp_entries = _count_outstanding_obligations(
+        orphans, probe_tmpdir
+    )
+    assert orphans == [], f"orphan processes remained after SIGINT: {orphans}"
+    assert obligations_outstanding == 0, (
+        f"unsettled obligations remained after SIGINT: count={obligations_outstanding} "
+        f"leftover_temp_entries={leftover_temp_entries}"
+    )
 
     cancelled_status = "no_report_emitted"
     if cancel_json.exists():
@@ -540,8 +730,13 @@ def run_sigint_cancellation_probe(repo_root: Path, snap_root: Path, fg_bin: Path
     return {
         "exit_code": proc.returncode,
         "cancelled_status": cancelled_status,
+        "descendants_observed_before_sigint": len(seen_pids - {proc.pid}),
+        "fg_serve_http_observed_before_sigint": len(fg_serve_pids),
         "orphans": orphans,
-        "obligations_outstanding": 0,
+        "leftover_temp_entries": leftover_temp_entries,
+        "obligations_outstanding": obligations_outstanding,
+        "orphan_negative_control_caught": neg_control["caught"],
+        "orphan_negative_control": neg_control,
     }
 
 
