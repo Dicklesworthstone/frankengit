@@ -152,15 +152,24 @@ export async function run(args, { signal, output = text => new Promise((resolve,
 async function main() {
   // The write callback reports output failure; do not let the stream's error
   // event terminate before the retained terminal is reported on stderr.
-  process.stdout.on('error', () => {});
+  const pipe = () => {};
+  process.stdout.on('error', pipe); process.stderr.on('error', pipe);
   const controller = new AbortController(), stop = () => controller.abort();
   process.once('SIGTERM', stop); process.once('SIGINT', stop);
-  try { process.exitCode = await run(process.argv.slice(2), { signal: controller.signal }); }
+  let code = 2;
+  try { code = await run(process.argv.slice(2), { signal: controller.signal }); }
   catch (error) {
-    process.stderr.write(canonical({ type: 'protection_operator_error', code: error instanceof ProtectionError ? error.code : 'local_io_or_output_failure',
+    const diagnostic = canonical({ type: 'protection_operator_error', code: error instanceof ProtectionError ? error.code : 'local_io_or_output_failure',
       outcome_unknown: error?.observation?.summary.terminal ? false : error?.outcomeUnknown === true ? true : null, absence_proves_non_commit: false, status: error?.status ?? null,
-      observation: error?.observation ?? null }));
-    process.exitCode = error?.observation?.summary.terminal ? 4 : error?.outcomeUnknown ? 3 : 2;
-  } finally { process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
+      observation: error?.observation ?? null });
+    await new Promise(resolve => {
+      try { process.stderr.write(diagnostic, () => resolve()); } catch { resolve(); }
+    });
+    code = error?.observation?.summary.terminal ? 4 : error?.outcomeUnknown ? 3 : 2;
+  } finally {
+    process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop);
+    process.stdout.removeListener('error', pipe); process.stderr.removeListener('error', pipe);
+  }
+  process.exit(code);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

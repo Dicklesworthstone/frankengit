@@ -124,9 +124,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const stop = new AbortController(), abort = () => stop.abort(), pipe = () => {};
   process.on('SIGINT', abort); process.on('SIGTERM', abort);
   process.stdout.on('error', pipe); process.stderr.on('error', pipe);
-  try { process.exitCode = await run(process.argv.slice(2), { signal: stop.signal }); }
+  let code = 2;
+  try { code = await run(process.argv.slice(2), { signal: stop.signal }); }
   finally {
     process.removeListener('SIGINT', abort); process.removeListener('SIGTERM', abort);
     process.stdout.removeListener('error', pipe); process.stderr.removeListener('error', pipe);
   }
+  process.exit(code);
 }

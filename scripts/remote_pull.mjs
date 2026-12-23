@@ -154,7 +154,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   // Event listeners keep a broken pipe observable by the awaited write callback.
   const pipe = () => {}; process.stdout.on('error', pipe); process.stderr.on('error', pipe);
-  try { process.exitCode = await run(process.argv.slice(2), { output: text => write(process.stdout, text),
+  let code = 2;
+  try { code = await run(process.argv.slice(2), { output: text => write(process.stdout, text),
     errorOutput: text => write(process.stderr, text), signal: controller.signal }); }
   finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
+  process.exit(code);
 }

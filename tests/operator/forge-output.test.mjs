@@ -156,9 +156,11 @@ async function walkScriptFiles(directory, root = directory, out = []) {
 async function auditExplicitMainExits(scriptsDirectory) {
   const files = await walkScriptFiles(scriptsDirectory);
   const checked = [], offending = [];
-  const assignsExitCode = /process\.exitCode\s*=\s*await\s+main\s*\(/;
-  const callsProcessExit = /process\.exit\(\s*await\s+main\s*\(/;
+  const assignsExitCode = /process\.exitCode\s*=\s*await\s+[A-Za-z_$][\w$]*\s*\(/;
+  const callsProcessExit = /process\.exit\(\s*(?:await\s+[A-Za-z_$][\w$]*\s*\(|[A-Za-z_$][\w$]*\s*\))/;
   const invokesArgvMain = /import\.meta\.url\s*===\s*pathToFileURL\(\s*process\.argv\[1\]\s*\)\.href[\s\S]*?await\s+main\s*\(\s*process\.argv\.slice\(/;
+  const invokesArgvEntry = /(?:import\.meta\.url\s*===\s*pathToFileURL\(\s*process\.argv\[1\]\s*\)\.href|resolve\(\s*process\.argv\[1\]\s*\)\s*===\s*fileURLToPath\(\s*import\.meta\.url\s*\))[\s\S]*?await\s+[A-Za-z_$][\w$]*\s*\(\s*process\.argv\.slice\(/;
+  const hasBoundedOutputTimeout = /output_timeout|outputTimeout|output_deadline|writeBounded/;
   for (const file of files) {
     const source = await readFile(file.full, 'utf8');
     if (assignsExitCode.test(source)) {
@@ -166,7 +168,7 @@ async function auditExplicitMainExits(scriptsDirectory) {
       offending.push(file.rel);
     } else if (callsProcessExit.test(source)) {
       checked.push(file.rel);
-    } else if (invokesArgvMain.test(source)) {
+    } else if (invokesArgvMain.test(source) || (hasBoundedOutputTimeout.test(source) && invokesArgvEntry.test(source))) {
       checked.push(file.rel);
       offending.push(file.rel);
     }
@@ -174,39 +176,52 @@ async function auditExplicitMainExits(scriptsDirectory) {
   return { checked, offending };
 }
 
-test('every CLI command under scripts/ that runs main with argv exits explicitly', async t => {
+test('every CLI command under scripts/ that runs an entry function with argv exits explicitly', async t => {
   const live = await auditExplicitMainExits(resolve('scripts'));
-  assert.ok(live.checked.length >= 30, `expected >= 30 operator CLI commands, found ${live.checked.length}`);
+  assert.ok(live.checked.length >= 35, `expected >= 35 operator CLI commands, found ${live.checked.length}`);
   assert.deepEqual(
     live.offending,
     [],
-    `commands setting process.exitCode instead of calling process.exit(await main(...)): ${live.offending.join(', ')}`,
+    `commands setting process.exitCode instead of calling process.exit(...): ${live.offending.join(', ')}`,
   );
 
-  // Negative control + permitted twin: planted command setting only exitCode must be caught.
+  // Negative controls + permitted twins: planted commands setting only exitCode
+  // (whether entry is named main or run) or bounding output without process.exit must be caught.
   const scratch = await mkdtemp(join(tmpdir(), 'fg-exit-audit-'));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   await writeFile(
-    join(scratch, 'good_cmd.mjs'),
+    join(scratch, 'good_main_cmd.mjs'),
     "if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(await main(process.argv.slice(2)));\n",
   );
+  await writeFile(
+    join(scratch, 'good_run_cmd.mjs'),
+    "if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) { let code = 2; try { code = await run(process.argv.slice(2)); } finally {} process.exit(code); }\n",
+  );
   const clean = await auditExplicitMainExits(scratch);
-  assert.deepEqual(clean.checked, ['good_cmd.mjs']);
+  assert.deepEqual(clean.checked, ['good_main_cmd.mjs', 'good_run_cmd.mjs']);
   assert.deepEqual(clean.offending, []);
 
   await writeFile(
-    join(scratch, 'planted_exitcode_only.mjs'),
+    join(scratch, 'planted_exitcode_main.mjs'),
     "if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));\n",
   );
+  await writeFile(
+    join(scratch, 'planted_exitcode_run.mjs'),
+    "if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) { try { process.exitCode = await run(process.argv.slice(2), { signal: stop.signal }); } finally {} }\n",
+  );
+  await writeFile(
+    join(scratch, 'planted_timeout_no_exit.mjs'),
+    "const err = new Error('demo_output_timeout');\nif (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await run(process.argv.slice(2));\n",
+  );
   const caught = await auditExplicitMainExits(scratch);
-  assert.deepEqual(caught.offending, ['planted_exitcode_only.mjs']);
+  assert.deepEqual(caught.offending, ['planted_exitcode_main.mjs', 'planted_exitcode_run.mjs', 'planted_timeout_no_exit.mjs']);
 });
 
-test('all 13 newly hardened operator commands exit on blocked stdout/stderr and preserve slow-reader output',
+test('all 14 newly hardened operator commands exit on blocked stdout/stderr and preserve slow-reader output',
   { concurrency: 6 }, async t => {
     const commands = [
       'archive_native_discussions', 'archive_native_pulls', 'capture_github_issue_migration',
-      'discover_github_pulls', 'fg_pull_sync', 'fg_pull_sync_watch',
+      'discover_github_pulls', 'fg_branch_transaction', 'fg_pull_sync', 'fg_pull_sync_watch',
       'migrate_github_issues', 'migrate_github_pull_collection', 'migrate_github_pulls',
       'migrate_native_discussions', 'migrate_native_issues', 'migrate_native_pulls',
       'remote_bundle',

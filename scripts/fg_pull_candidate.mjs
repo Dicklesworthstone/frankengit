@@ -193,6 +193,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const controller = new AbortController(), stop = () => controller.abort(), pipe = () => {};
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   process.stdout.on('error', pipe); process.stderr.on('error', pipe);
-  try { process.exitCode = await run(process.argv.slice(2), { signal: controller.signal }); }
+  let code = 2;
+  try { code = await run(process.argv.slice(2), { signal: controller.signal }); }
   finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
+  process.exit(code);
 }
