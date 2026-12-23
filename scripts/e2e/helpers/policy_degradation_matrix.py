@@ -677,7 +677,15 @@ def run_live_domain(
         shutil.copytree(store_root, deg1_store)
         deg1_db = _find_authority_db(deg1_store)
         assert deg1_db is not None, "real authority.fsqlite MUST exist under store_root"
-        orig_deg1_db = deg1_db.read_bytes()
+        # Save the full authority file group (main DB + WAL/SHM/cert sidecars)
+        # because shm_guard may clear stale -shm during a failed open; restoring
+        # only the main DB without its matching sidecars leaves an unrecovered
+        # WAL that strict read-only `fg doctor` properly refuses.
+        orig_deg1_files = {
+            p.name: p.read_bytes()
+            for p in deg1_db.parent.iterdir()
+            if p.is_file() and p.name.startswith(deg1_db.name)
+        }
         deg1_db.write_bytes(b"AUTHORITY_UNAVAILABLE_FAULT_FG088")
         try:
             deg1_db.chmod(0o000)
@@ -699,9 +707,13 @@ def run_live_domain(
         assert deg1_mut_emb.returncode != 0, (
             "embedded canonical mutation MUST refuse when authority.fsqlite is unavailable"
         )
-        # Restore authority.fsqlite -> doctor passes (recovery verified).
+        # Restore the complete authority file group -> strict read-only doctor passes.
         deg1_db.chmod(0o600)
-        deg1_db.write_bytes(orig_deg1_db)
+        for name, data in orig_deg1_files.items():
+            target = deg1_db.parent / name
+            if target.exists():
+                target.chmod(0o600)
+            target.write_bytes(data)
         _run([str(fg_bin), "doctor", str(deg1_store), tenant, repo_id])
 
         # Hosted loopback: read-only degraded serving refuses canonical push while
