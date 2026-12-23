@@ -204,7 +204,7 @@ EOF
     continue
   fi
 
-  archive_sha="$(sha256sum "$out_file" | awk '{print $1}')"
+  read -r archive_sha _ < <(sha256sum "$out_file")
   archive_bytes="$(stat -c%s "$out_file")"
   exp_fields="$("$FG_BIN" backup installation-read-fields "$export_json" sha256 head_generation objects)"
   IFS=$'\t' read -r exp_sha exp_head_gen exp_objects <<< "$exp_fields"
@@ -260,7 +260,7 @@ fi
 meta_archive="${staging_dir}/installation-metadata.tar.gz"
 tar -czf "$meta_archive" -C "$(dirname "$CONFIG_DIR")" "$(basename "$CONFIG_DIR")"
 chmod 0600 "$meta_archive"
-meta_sha="$(sha256sum "$meta_archive" | awk '{print $1}')"
+read -r meta_sha _ < <(sha256sum "$meta_archive")
 meta_bytes="$(stat -c%s "$meta_archive")"
 
 acct_archive_rel=""
@@ -270,7 +270,7 @@ if [[ -n "$ACCOUNT_STATE_DIR" ]]; then
     acct_archive="${staging_dir}/account-state.tar.gz"
     tar -czf "$acct_archive" -C "$(dirname "$ACCOUNT_STATE_DIR")" "$(basename "$ACCOUNT_STATE_DIR")"
     chmod 0600 "$acct_archive"
-    acct_sha="$(sha256sum "$acct_archive" | awk '{print $1}')"
+    read -r acct_sha _ < <(sha256sum "$acct_archive")
     acct_archive_rel="account-state.tar.gz"
   else
     echo "frankengit-backup: configured FG_ACCOUNT_STATE_DIR missing at $ACCOUNT_STATE_DIR" >&2
@@ -285,7 +285,7 @@ if [[ -n "$SSH_HOST_KEY_DIR" ]]; then
     ssh_archive="${staging_dir}/ssh-host-keys.tar.gz"
     tar -czf "$ssh_archive" -C "$(dirname "$SSH_HOST_KEY_DIR")" "$(basename "$SSH_HOST_KEY_DIR")"
     chmod 0600 "$ssh_archive"
-    ssh_sha="$(sha256sum "$ssh_archive" | awk '{print $1}')"
+    read -r ssh_sha _ < <(sha256sum "$ssh_archive")
     ssh_archive_rel="ssh-host-keys.tar.gz"
   else
     echo "frankengit-backup: configured FG_SSH_HOST_KEY_DIR missing at $SSH_HOST_KEY_DIR" >&2
@@ -339,7 +339,7 @@ if "$FG_BIN" backup installation-plan-drill \
 
     mkdir -p "$RESTORE_DRILL_SCRATCH_ROOT"
     chmod 0700 "$RESTORE_DRILL_SCRATCH_ROOT"
-    avail_bytes="$(df -PB1 "$RESTORE_DRILL_SCRATCH_ROOT" | awk 'NR==2 {print $4}')"
+    { read -r _; read -r _ _ _ avail_bytes _; } < <(df -PB1 "$RESTORE_DRILL_SCRATCH_ROOT")
     if [[ -n "$RESTORE_DRILL_MIN_FREE_BYTES" ]]; then
       needed_bytes="$RESTORE_DRILL_MIN_FREE_BYTES"
     else

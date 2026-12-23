@@ -32,7 +32,7 @@ REPO_SHA256 = "22222222222222222222222222222222"
 TENANT_LARGE = "11111111111111111111111111111113"
 REPO_LARGE = "22222222222222222222222222222223"
 OPERATOR_TOKEN = "a" * 64
-FULL_SCOPES = "read,write,receive,issues-read,issues-write,pulls-read,pulls-write,source-read,lfs-read,lfs-write,outcomes-read"
+FULL_SCOPES = "read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,lfs-read,lfs-write,releases-read,releases-write,attachments-read,attachments-write"
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -228,8 +228,6 @@ def init_node_with_payloads(
             repo,
             f"127.0.0.1:{port}",
             "--trusted-local",
-            "--object-format",
-            obj_format,
             "--credentials-file",
             str(cred_path),
             "--lfs-root",
@@ -247,7 +245,11 @@ def init_node_with_payloads(
     )
     try:
         assert srv.stdout is not None
-        ready = json.loads(srv.stdout.readline().strip())
+        ready_line = srv.stdout.readline().strip()
+        if not ready_line:
+            err_text = srv.stderr.read() if srv.stderr else ""
+            raise RuntimeError(f"seed serve-http exited early: stderr={err_text!r}")
+        ready = json.loads(ready_line)
         assert ready["type"] == "smart_http_listening", ready
         repo_url = ready["url"]
 
@@ -565,8 +567,6 @@ def scrape_metrics(
             repo_info["repo"],
             f"127.0.0.1:{port}",
             "--trusted-local",
-            "--object-format",
-            repo_info["format"],
             "--credentials-file",
             str(repo_info["creds"]),
             "--metrics-address",
@@ -583,7 +583,11 @@ def scrape_metrics(
     )
     try:
         assert srv.stdout is not None
-        ready = json.loads(srv.stdout.readline().strip())
+        ready_line = srv.stdout.readline().strip()
+        if not ready_line:
+            err_text = srv.stderr.read() if srv.stderr else ""
+            raise RuntimeError(f"seed serve-http exited early: stderr={err_text!r}")
+        ready = json.loads(ready_line)
         metrics_url = ready.get("metrics_url")
         assert isinstance(metrics_url, str) and metrics_url, ready
         deadline = time.monotonic() + 8.0
@@ -807,8 +811,6 @@ def main() -> int:
                 info["repo"],
                 f"127.0.0.1:{port}",
                 "--trusted-local",
-                "--object-format",
-                info["format"],
                 "--credentials-file",
                 str(info["creds"]),
                 "--lfs-root",

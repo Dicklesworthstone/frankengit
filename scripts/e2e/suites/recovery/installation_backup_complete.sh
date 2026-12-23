@@ -82,5 +82,3 @@ raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 for forbidden in summary["forbidden_log_tokens"]:
     assert forbidden not in raw, f"NDJSON log leaked forbidden token: {forbidden}"
 ' "$SUMMARY_JSON" "$NDJSON_LOG"
-
-fge_finish
