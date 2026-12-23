@@ -698,7 +698,7 @@ mod tests {
             vec!["--mainline", "65536"],
             vec!["--force", "true"],
             vec!["--max-commits", "0"],
-            vec!["--max-output-bytes", "33554433"],
+            vec!["--max-output-bytes", "67108865"],
             vec!["--source-ref-hex", "726566732f68656164732f6d61696e"],
             vec!["--message-file", "file"],
         ] {

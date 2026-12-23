@@ -565,7 +565,7 @@ mod tests {
             ["--author", "Somebody"],
             ["--message", "rewrite"],
             ["--max-commits", "0"],
-            ["--max-output-bytes", "33554433"],
+            ["--max-output-bytes", "67108865"],
             ["--timestamp", "02"],
         ] {
             let mut input = args(40);

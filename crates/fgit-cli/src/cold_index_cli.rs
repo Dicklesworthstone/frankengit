@@ -122,7 +122,7 @@ pub fn run_cold_index_cli(arguments: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let request = node.request_context();
+    let request = crate::command_request_context(&node);
     let result = node.runtime().block_on(node.build_sharded_cold_index_in(
         &request,
         &reference,

@@ -681,7 +681,7 @@ pub fn run_export_revocation_proof(args: &[String]) -> Result<u8, String> {
         );
     let node = OneNode::open_existing(cfg).map_err(|e| format!("open repository: {e}"))?;
     let res = {
-        let req = node.request_context();
+        let req = crate::command_request_context(&node);
         node.runtime()
             .block_on(node.prove_capability_chain_non_revocation_in(&req, &ids))
     };
@@ -878,7 +878,7 @@ pub fn run_verify_discharge(args: &[String]) -> Result<u8, String> {
             supplied_revocation_proof: supplied_proof.as_ref(),
         };
         let res = {
-            let req = node.request_context();
+            let req = crate::command_request_context(&node);
             node.runtime()
                 .block_on(node.verify_attenuated_capability_submission_in(
                     &req,

@@ -373,7 +373,7 @@ fn run_sync(args: &[String]) -> Result<u8, String> {
 
     let node = open_node(storage_root, tenant_id, repository_id, format)?;
     let sync_res = node.runtime().block_on(async {
-        let req = node.request_context();
+        let req = fgit_cli::command_request_context(&node);
         let mut live = || true;
         node.sync_objects_to_dedup_pool_in(&req, pool_root.clone(), &mut live)
             .await

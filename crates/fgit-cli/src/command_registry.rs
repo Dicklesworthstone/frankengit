@@ -54,9 +54,9 @@ pub(crate) fn render_short_help_for(prog: &str) -> String {
         "FrankenGit ({prog}) — pure-Rust, Git-compatible forge\n\
          \n\
          Start here:\n\
-           {prog} setup        Interactive first-time repository and service setup\n\
-           {prog} import       Import refs and objects from a local Git directory\n\
-           {prog} serve-http   Serve Smart HTTP Git and native forge REST APIs\n\
+         \x20 {prog} setup        Interactive first-time repository and service setup\n\
+         \x20 {prog} import       Import refs and objects from a local Git directory\n\
+         \x20 {prog} serve-http   Serve Smart HTTP Git and native forge REST APIs\n\
          \n\
          Run '{prog} --help' to list all commands, or '{prog} <command> --help' for command options.\n"
     )
