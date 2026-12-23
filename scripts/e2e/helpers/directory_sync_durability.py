@@ -110,15 +110,29 @@ def main() -> int:
             "diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+hello\n",
             encoding="utf-8",
         )
-        rc, _, err, _ = run_fg(fg, [
+        rc, prep_out, err, _ = run_fg(fg, [
             "patch", "prepare-initial", str(store), TENANT, REPO, "refs/heads/main",
-            str(patch), str(bundle), "--author", "E2E <e2e@example.invalid>", "--message", "init", "--timestamp", "100",
+            str(patch), str(bundle),
+            "--trusted-local", "--profile", "exact-v1", "--object-format", fmt,
+            "--author", "E2E <e2e@example.invalid>", "--message", "init", "--timestamp", "100",
         ])
-        assert rc == 0, err
-        rc, _, err, _ = run_fg(fg, [
-            "patch", "apply-initial", str(store), TENANT, REPO, PRINCIPAL, f"k-init-{fmt}", str(bundle),
+        assert rc == 0, f"patch prepare-initial failed: {prep_out} {err}"
+        cand_commit = json.loads(prep_out)["candidate_commit"]
+        rc, apply_out, err, _ = run_fg(fg, [
+            "patch", "apply-initial", str(store), TENANT, REPO, "refs/heads/main",
+            str(bundle), "--trusted-local", "--principal", PRINCIPAL,
+            "--idempotency-key", f"k-init-{fmt}", "--expected-commit", cand_commit,
         ])
-        assert rc == 0, err
+        assert rc == 0, f"patch apply-initial failed: {apply_out} {err}"
+
+        # Create tag refs/tags/v1.0.0 pointing at cand_commit so release #1 binds to it.
+        rc, tag_out, err, _ = run_fg(fg, [
+            "tag", "create", str(store), TENANT, REPO, "--trusted-local",
+            "--principal", PRINCIPAL, "--idempotency-key", f"k-tag-{fmt}",
+            "--ref", "refs/tags/v1.0.0", "--target", cand_commit,
+            "--object-format", fmt,
+        ])
+        assert rc == 0, f"tag create failed: {tag_out} {err}"
 
         # Create release #1 on normal filesystem.
         rc, _, err, _ = run_fg(fg, [
