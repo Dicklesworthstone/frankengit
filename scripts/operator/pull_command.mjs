@@ -255,7 +255,7 @@ export function validatePullPublication(value, input, status) {
   const names = ['type', 'schema_version', ...Object.keys(intent.scope), ...(review ? [] : ['number']), 'action', 'tx_id', 'outcome', 'decision_sequence',
     'repository_commit_id', 'refusal_record_id', 'refusal_code', 'refusal_code_point', 'delivery_acknowledged',
     ...(review ? ['subject', 'merge_base', 'candidate_commit', 'required_reviewers', 'review_expected_version',
-      ...(intent.action === 'merge' ? ['method', ...(Object.hasOwn(value ?? {}, 'review_policy_digest') ? ['review_policy_digest', 'review_policy_note'] : [])]
+      ...(intent.action === 'merge' ? ['method', ...(Object.hasOwn(value ?? {}, 'review_policy_digest') || Object.hasOwn(value ?? {}, 'review_policy_note') ? ['review_policy_digest', 'review_policy_note'] : [])]
         : intent.fields.method === 'rebase' ? ['method'] : [])]
       : ff ? ['pull_request_version', 'source_ref', 'source_ref_hex', 'target_ref', 'target_ref_hex', 'source_tip', 'target_tip']
       : labels ? ['expected_version', 'labels', 'labels_version', 'refs_changed', 'pull_request_version_changed']
@@ -392,4 +392,11 @@ function checkCandidatePublication(value, intent) {
   if (!merge && f.method === 'rebase' && value.method !== f.method) failPull('pull_review_method_changed');
   if (merge ? value.method !== f.method || JSON.stringify(value.required_reviewers) !== JSON.stringify(f.required_reviewers)
     : value.required_reviewers !== null) failPull('pull_merge_requirements_changed');
+  if (merge && (Object.hasOwn(value, 'review_policy_digest') || Object.hasOwn(value, 'review_policy_note'))) {
+    if (value.review_policy_digest !== null) opaque(value.review_policy_digest);
+    if (value.review_policy_note !== null) {
+      const note = text(value.review_policy_note, 512);
+      if (!note.trim() || /[\u0000-\u001f\u007f]/.test(note)) failPull('pull_merge_policy_invalid');
+    }
+  }
 }

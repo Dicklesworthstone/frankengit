@@ -103,6 +103,20 @@ test('a merge without extra reviewers names none and leaves review to branch pro
   assert.deepEqual(validatePullIntent(intent), intent);
   const receipt = reviewPublication(intent);
   assert.deepEqual(validatePullPublication(receipt, intent, 200), receipt);
+  const policyReceipt = { ...receipt, review_policy_digest: 'alg:1:example', review_policy_note: 'no review required by policy alg:1:example' };
+  assert.deepEqual(validatePullPublication(policyReceipt, intent, 200), policyReceipt);
+  for (const extra of [
+    { review_policy_digest: 'alg:1:example' },
+    { review_policy_note: 'no review required by policy alg:1:example' },
+    { review_policy_digest: '', review_policy_note: 'ok' },
+    { review_policy_digest: 7, review_policy_note: 'ok' },
+    { review_policy_digest: 'alg:1:example', review_policy_note: '' },
+    { review_policy_digest: 'alg:1:example', review_policy_note: 7 },
+    { review_policy_digest: 'alg:1:example', review_policy_note: 'x'.repeat(513) },
+    { review_policy_digest: 'alg:1:example', review_policy_note: 'two\nlines' },
+  ]) {
+    assert.throws(() => validatePullPublication({ ...receipt, ...extra }, intent, 200));
+  }
   assert.throws(() => validatePullPublication({ ...receipt, required_reviewers: ['5'.repeat(32)] }, intent, 200), { code: 'pull_merge_requirements_changed' });
 });
 test('finite binary bounds, exact fingerprints and boundary collisions refuse locally', () => {

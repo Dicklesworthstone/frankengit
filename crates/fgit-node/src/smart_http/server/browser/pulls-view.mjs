@@ -738,6 +738,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       if (fastForward) fastForward.reason.textContent = 'A terminal decision was observed. Reload the PR explicitly before preparing another merge from current coordinates.';
     }
     status(result.terminal ? `Canonical ${result.outcome}: transaction ${result.tx}${result.rcr ? `, record ${result.rcr}` : `, refusal ${result.refusal}`}. ` +
+      (result.reviewPolicyNote ? `Policy: ${result.reviewPolicyNote}. ` : '') +
       'External delivery acknowledgement is not established. Reload PR state explicitly.'
       : `Outcome unknown (${result.state}). No request was reexecuted. Absence never proves non-commit; keep and reuse the original request.`);
   }

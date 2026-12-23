@@ -79,10 +79,16 @@ test('merge method/reviewer choices are explicit, detached, and never granted fr
   const draft = draftPullReview(capture, selected); selected.required_reviewers.push(person(9));
   assert.deepEqual(draft.fields.required_reviewers, [person(888)]); assert.equal(draft.fields.method, 'merge-commit');
   // A named reviewer need not have an approval: the native sender/admission checks this, not the read client.
-  for (const edit of [c => delete c.method, c => c.method = 'fast-forward', c => c.required_reviewers = [],
+  for (const edit of [c => delete c.method, c => c.method = 'fast-forward', c => c.required_reviewers = '',
     c => c.required_reviewers = [c.principal_id], c => c.required_reviewers = [person(1), person(1)],
     c => c.candidate_commit = '0'.repeat(40), c => c.merge_base = 'sha1:' + c.merge_base, c => c.force = true]) {
     const bad = choice('merge'); edit(bad); assert.throws(() => draftPullReview(capture, bad));
+  }
+  for (const edit of [c => c.required_reviewers = [], c => delete c.required_reviewers]) {
+    const solo = choice('merge'); edit(solo);
+    const drafted = draftPullReview(capture, solo);
+    assert.deepEqual(drafted.fields.required_reviewers, []);
+    assert.equal(drafted.fields.method, 'squash');
   }
 });
 for (const kind of ['missing', 'closed', 'no-vote', 'legacy-vote', 'exhausted']) test(`draft refuses unsupported ${kind} without inventing a subject`, async t => {

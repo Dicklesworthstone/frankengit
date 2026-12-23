@@ -24,8 +24,8 @@ export function draftPullReview(input, choice) {
   if (!['approve', 'request-changes', 'withdraw', 'merge'].includes(action)) failReview('explicit_review_action_required');
   const merge = action === 'merge', withdraw = action === 'withdraw';
   const required = ['action', 'principal_id', ...(withdraw ? [] : ['merge_base', 'candidate_commit']),
-    ...(merge ? ['method', 'required_reviewers'] : ['reason'])];
-  reviewFields(choice, [...required, ...(merge ? [] : ['method'])], required);
+    ...(merge ? ['method'] : ['reason'])];
+  reviewFields(choice, [...required, ...(merge ? ['required_reviewers'] : ['method'])], required);
   const principal = reviewPrincipal(choice.principal_id), { selection, pull } = capture;
   if (!pull.found) failReview('review_pull_missing');
   const row = capture.review_pages.flatMap(page => page.reviews).find(row => row.reviewer === principal);
@@ -52,8 +52,9 @@ export function draftPullReview(input, choice) {
   for (const name of ['merge_base', 'candidate_commit']) fields[name] = nativeInput(candidate[name], selection.scope.object_format);
   if (merge) {
     if (!['merge-commit', 'squash', 'rebase'].includes(choice.method)) failReview('explicit_review_merge_method_required');
-    if (!Array.isArray(choice.required_reviewers) || choice.required_reviewers.length < 1 || choice.required_reviewers.length > 32) failReview('invalid_reviewers');
-    const reviewers = Array.from(choice.required_reviewers, reviewPrincipal).sort();
+    const rawReviewers = choice.required_reviewers === undefined ? [] : choice.required_reviewers;
+    if (!Array.isArray(rawReviewers) || rawReviewers.length > 32) failReview('invalid_reviewers');
+    const reviewers = Array.from(rawReviewers, reviewPrincipal).sort();
     if (new Set(reviewers).size !== reviewers.length || reviewers.includes(principal)) failReview('invalid_reviewers');
     fields.required_reviewers = reviewers; fields.method = choice.method;
     // The explicit set is not inferred from displayed approvals. Eligibility,

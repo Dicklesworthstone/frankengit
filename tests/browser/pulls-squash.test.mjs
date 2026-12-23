@@ -321,7 +321,7 @@ test('resolved squash refuses a substituted base, choice, content or two-parent 
   }
 });
 
-async function mountedSquash(sample, { conflicted = false, resolve = null, inspect = null, policy = null } = {}) {
+async function mountedSquash(sample, { conflicted = false, resolve = null, inspect = null, policy = null, mergeExtra = null } = {}) {
   const doc = fakeDocument(), calls = [];
   const observed = show({ object_format: sample.fields.object_format });
   observed.pull_request.data = { ...observed.pull_request.data, object_format: sample.fields.object_format,
@@ -335,7 +335,7 @@ async function mountedSquash(sample, { conflicted = false, resolve = null, inspe
     if (url.pathname.endsWith('/resolve')) { assert.equal(typeof resolve, 'function'); return resolve(call); }
     if (url.pathname.endsWith('/inspect')) return inspect ? inspect(call) : json(sample.inspection);
     assert.ok(url.pathname.endsWith('/merge'), 'squash must keep its reviewed-merge endpoint');
-    return json(terminal(ui.client.pending, { method: 'squash' }));
+    return json(terminal(ui.client.pending, { method: 'squash', ...(mergeExtra ?? {}) }));
   } });
   const node = id => { const value = doc.getElementById(id); assert.ok(value); return value; };
   const submit = id => node(id).dispatchEvent(new Event('submit', { cancelable: true }));
@@ -470,5 +470,19 @@ test('a contradictory resolved method preserves squash choices and cannot enable
   assert.equal(ui.calls.filter(call => call.url.endsWith('/prepare')).length, 1);
   assert.equal(ui.calls.filter(call => call.url.endsWith('/resolve')).length, 1);
   assert.equal(ui.calls.some(call => call.url.endsWith('/inspect')), false); ui.disconnect();
+});
+
+test('a solo merge displays the returned review_policy_note in the terminal status message', async () => {
+  const sample = squashFixture('sha1', true), note = 'no review required by policy alg:1:example', digest = 'alg:1:example';
+  const ui = await mountedSquash(sample, {
+    mergeExtra: { review_policy_note: note, review_policy_digest: digest },
+  });
+  ui.node('required-reviewers').value = '';
+  ui.submit('merge');
+  await until(() => ui.client.pending && !ui.client.busy);
+  ui.node('confirm').checked = true; ui.node('confirm').dispatchEvent(new Event('change')); ui.node('send').click();
+  await until(() => /Canonical committed/.test(ui.node('status').textContent));
+  assert.ok(ui.node('status').textContent.includes(note), ui.node('status').textContent);
+  ui.disconnect();
 });
 
