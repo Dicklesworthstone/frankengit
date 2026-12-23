@@ -10,11 +10,11 @@ Use `fg hidden-refs` to inspect, install, replace, or clear the hidden-ref polic
 
 ```bash
 # Inspect current rules, policy epoch, and acting principal:
-fg hidden-refs show <storage-root> <tenant-id> <repository-id> --trusted-local \
+frankengit hidden-refs show <storage-root> <tenant-id> <repository-id> --trusted-local \
   [--object-format sha1|sha256]
 
 # Install or replace ordered hide/unhide rules:
-fg hidden-refs set <storage-root> <tenant-id> <repository-id> --trusted-local \
+frankengit hidden-refs set <storage-root> <tenant-id> <repository-id> --trusted-local \
   --principal <admin-or-operator-id> \
   --idempotency-key <durable-retry-key> \
   --expected-epoch <current-policy-epoch> \
@@ -23,7 +23,7 @@ fg hidden-refs set <storage-root> <tenant-id> <repository-id> --trusted-local \
   [--object-format sha1|sha256]
 
 # Clear all hidden-ref rules so every ref is visible again:
-fg hidden-refs set <storage-root> <tenant-id> <repository-id> --trusted-local \
+frankengit hidden-refs set <storage-root> <tenant-id> <repository-id> --trusted-local \
   --principal <admin-or-operator-id> \
   --idempotency-key <durable-retry-key> \
   --expected-epoch <current-policy-epoch> \
