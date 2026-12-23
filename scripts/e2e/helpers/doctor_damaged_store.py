@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -29,13 +30,12 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 TENANT_ID = "11111111111111111111111111111111"
 REPO_ID = "22222222222222222222222222222222"
 PRINCIPAL_ID = "33333333333333333333333333333333"
+BEARER_TOKEN = "d" * 64
 GIT_ENV_BASE = {
     "GIT_AUTHOR_NAME": "Doctor E2E",
     "GIT_AUTHOR_EMAIL": "doctor@example.test",
@@ -151,83 +151,114 @@ def run_cmd(
     return res.returncode, res.stdout, res.stderr, elapsed_ms
 
 
-def wait_server_ready(port: int, proc: subprocess.Popen[str], timeout_s: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    url = f"http://127.0.0.1:{port}/repo.git/info/refs?service=git-upload-pack"
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return False
-        try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, OSError, TimeoutError):
-            time.sleep(0.05)
-    return False
+def auth_git_env() -> dict[str, str]:
+    return {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {BEARER_TOKEN}",
+    }
 
 
 def start_http_server(
     fg_bin: Path,
     storage_root: Path,
-    port: int,
+    work_dir: Path,
     *,
     allow_push: bool = False,
-) -> subprocess.Popen[str]:
+) -> tuple[subprocess.Popen[str], Path, Path, str]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    token_file = work_dir / "token.txt"
+    token_file.write_text(f"{BEARER_TOKEN}\n", encoding="utf-8")
+    os.chmod(token_file, 0o600)
+    stop_file = work_dir / "stop.flag"
+    if stop_file.exists():
+        stop_file.unlink()
+    stderr_log = work_dir / "serve_http.stderr"
     cmd = [
         str(fg_bin),
         "serve-http",
         str(storage_root),
         TENANT_ID,
         REPO_ID,
-        f"127.0.0.1:{port}",
-        "--allow-unauthenticated-local-read",
+        "127.0.0.1:0",
+        "--trusted-local",
+        "--token-file",
+        str(token_file),
+        "--principal",
+        PRINCIPAL_ID,
+        "--continuous",
+        "--stop-file",
+        str(stop_file),
     ]
     if allow_push:
-        cmd.extend(["--receive-principal", PRINCIPAL_ID])
-    return subprocess.Popen(
+        cmd.append("--allow-receive")
+    stderr_fh = stderr_log.open("wb")
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=stderr_fh,
         text=True,
+        start_new_session=True,
     )
+    stderr_fh.close()
+    assert proc.stdout is not None
+    url = ""
+    ready = proc.stdout.readline()
+    if ready:
+        ready_s = ready.strip()
+        if ready_s.startswith("{"):
+            try:
+                url = str(json.loads(ready_s).get("url", ""))
+            except json.JSONDecodeError:
+                url = ""
+        if not url:
+            m = re.search(r"(https?://\S+)", ready_s)
+            if m:
+                url = m.group(1)
+    return proc, stop_file, stderr_log, url
 
 
-def stop_server(proc: subprocess.Popen[str], *, sigkill: bool = False) -> None:
+def stop_server(proc: subprocess.Popen[str], stop_file: Path, *, sigkill: bool = False) -> None:
     if proc.poll() is None:
         if sigkill:
             proc.send_signal(signal.SIGKILL)
         else:
-            proc.terminate()
+            try:
+                stop_file.write_text("stop\n", encoding="utf-8")
+            except OSError:
+                proc.terminate()
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
 
 
 def test_clone_store(fg_bin: Path, git_bin: Path, storage_root: Path, work_dir: Path) -> tuple[bool, int, str]:
-    port = pick_free_port()
-    proc = start_http_server(fg_bin, storage_root, port, allow_push=False)
+    proc, stop_file, stderr_log, url = start_http_server(
+        fg_bin, storage_root, work_dir / "srv", allow_push=False
+    )
     try:
-        if not wait_server_ready(port, proc, timeout_s=8.0):
+        if not url:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
             rc = proc.poll()
-            err = ""
-            if proc.stderr is not None:
-                try:
-                    err = proc.stderr.read()[:200]
-                except Exception:
-                    err = ""
+            err = stderr_log.read_text(encoding="utf-8", errors="replace")[:200] if stderr_log.exists() else ""
             return False, rc if rc is not None else 1, f"server_refused_start:{err}"
         clone_dst = work_dir / "cloned"
         if clone_dst.exists():
             shutil.rmtree(clone_dst)
         rc, _out, err, _ms = run_cmd(
-            [str(git_bin), "clone", f"http://127.0.0.1:{port}/repo.git", str(clone_dst)],
+            [str(git_bin), "clone", url, str(clone_dst)],
+            env=auth_git_env(),
             timeout=60,
         )
         return rc == 0, rc, err.strip()[:200]
     finally:
-        stop_server(proc, sigkill=False)
+        stop_server(proc, stop_file, sigkill=False)
 
 
 def init_and_populate_store(
@@ -250,12 +281,13 @@ def init_and_populate_store(
     if rc != 0:
         raise RuntimeError(f"git init failed ({fmt}): {err}")
 
-    port = pick_free_port()
-    proc = start_http_server(fg_bin, store, port, allow_push=True)
+    proc, stop_file, stderr_log, url = start_http_server(
+        fg_bin, store, work_dir / f"seed-srv-{fmt}", allow_push=True
+    )
     try:
-        if not wait_server_ready(port, proc):
-            raise RuntimeError(f"fg serve-http failed to start for seed ({fmt})")
-        url = f"http://127.0.0.1:{port}/repo.git"
+        if not url:
+            err_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+            raise RuntimeError(f"fg serve-http failed to start for seed ({fmt}): {err_txt}")
         for idx in range(1, 5):
             (seed / f"file_{idx}.txt").write_text(f"payload {fmt} commit {idx}\n", encoding="utf-8")
             run_cmd([str(git_bin), "-C", str(seed), "add", "."])
@@ -264,11 +296,14 @@ def init_and_populate_store(
             )
             if rc != 0:
                 raise RuntimeError(f"git commit {idx} failed ({fmt}): {err}")
-            rc, _, err, _ = run_cmd([str(git_bin), "-C", str(seed), "push", url, "main"])
+            rc, _, err, _ = run_cmd(
+                [str(git_bin), "-C", str(seed), "push", url, "main"],
+                env=auth_git_env(),
+            )
             if rc != 0:
                 raise RuntimeError(f"git push {idx} failed ({fmt}): {err}")
     finally:
-        stop_server(proc, sigkill=False)
+        stop_server(proc, stop_file, sigkill=False)
 
     return store, seed
 
@@ -504,21 +539,24 @@ def run_format_suite(
     # AC 2c + AC 6: Post-SIGKILL store exits 0 and changes zero bytes on disk.
     sigkill_store = fmt_work / "sigkill-store"
     shutil.copytree(populated, sigkill_store)
-    port = pick_free_port()
-    proc = start_http_server(fg_bin, sigkill_store, port, allow_push=True)
+    proc, stop_file, stderr_log, url = start_http_server(
+        fg_bin, sigkill_store, fmt_work / "sigkill-srv", allow_push=True
+    )
     try:
-        if not wait_server_ready(port, proc):
-            raise RuntimeError(f"sigkill server failed to start ({fmt})")
+        if not url:
+            err_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+            raise RuntimeError(f"sigkill server failed to start ({fmt}): {err_txt}")
         (seed / "after_kill_test.txt").write_text(f"sigkill payload {fmt}\n", encoding="utf-8")
         run_cmd([str(git_bin), "-C", str(seed), "add", "."])
         run_cmd([str(git_bin), "-C", str(seed), "commit", "-m", "before sigkill"])
         rc_p, _, err_p, _ = run_cmd(
-            [str(git_bin), "-C", str(seed), "push", f"http://127.0.0.1:{port}/repo.git", "main"]
+            [str(git_bin), "-C", str(seed), "push", url, "main"],
+            env=auth_git_env(),
         )
         if rc_p != 0:
             raise RuntimeError(f"push before sigkill failed ({fmt}): {err_p}")
     finally:
-        stop_server(proc, sigkill=True)
+        stop_server(proc, stop_file, sigkill=True)
     kill_before = snapshot_tree(sigkill_store)
     rc_k, out_k, err_k, ms_k = run_cmd(
         [str(fg_bin), "doctor", str(sigkill_store), TENANT_ID, REPO_ID]
@@ -648,23 +686,25 @@ def run_format_suite(
     if rc != 0:
         raise RuntimeError(f"update-ref 10k failed ({fmt}): {err}")
 
-    port = pick_free_port()
-    proc = start_http_server(fg_bin, tenk_store, port, allow_push=True)
+    proc, stop_file, stderr_log, url = start_http_server(
+        fg_bin, tenk_store, fmt_work / "tenk-srv", allow_push=True
+    )
     try:
-        if not wait_server_ready(port, proc):
-            raise RuntimeError(f"10k server failed to start ({fmt})")
-        url = f"http://127.0.0.1:{port}/repo.git"
+        if not url:
+            err_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+            raise RuntimeError(f"10k server failed to start ({fmt}): {err_txt}")
         # Push in chunks of 2,500 refs so push stays well within receive command bounds.
         for start_idx in range(0, 10000, 2500):
             refs = [f"refs/heads/bulk/b-{i:05d}" for i in range(start_idx, start_idx + 2500)]
             rc, _, err, _ = run_cmd(
                 [str(git_bin), "-C", str(tenk_seed), "push", url, *refs],
+                env=auth_git_env(),
                 timeout=180,
             )
             if rc != 0:
                 raise RuntimeError(f"10k push chunk {start_idx} failed ({fmt}): {err}")
     finally:
-        stop_server(proc, sigkill=False)
+        stop_server(proc, stop_file, sigkill=False)
 
     rc_10k, out_10k, err_10k, ms_10k = run_cmd(
         [str(fg_bin), "doctor", str(tenk_store), TENANT_ID, REPO_ID, "--json"]
@@ -723,7 +763,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[3]
     git_sha = git_head_sha(repo_root)
     fg_digest = sha256_file(fg_bin)
-    forbidden = (TENANT_ID, REPO_ID, PRINCIPAL_ID, "fg_pat_", "fg_setup_")
+    forbidden = (TENANT_ID, REPO_ID, PRINCIPAL_ID, BEARER_TOKEN, "fg_pat_", "fg_setup_")
     logger = NdjsonLogger(ndjson_path, git_sha, fg_digest, forbidden)
 
     results = {}
