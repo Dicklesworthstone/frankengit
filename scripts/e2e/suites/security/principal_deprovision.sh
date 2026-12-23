@@ -838,16 +838,37 @@ async function main() {
     await probeAll(ALICE, aliceCreds, "after_deprovision", receiptMeta, false);
     await probeAll(BOB, bobCreds, "after_deprovision", receiptMeta, true);
 
-    // STAGE D: Idempotent rerun with exact same `--idempotency-key`: returns original receipt verbatim and revokes NOTHING new!
+    // STAGE D1: A deprovisioned principal gets no new token until it is reactivated.
+    const createPat = (key, account) => [
+      "account", "token", "create", storage, TENANT, REPO,
+      "--trusted-local", "--principal", ADMIN,
+      "--idempotency-key", key,
+      "--account", account, "--number", "99",
+      "--scopes", "read", "--label", "post-deprov-check",
+    ];
+    t0 = Date.now();
+    const refusedPat = runFg(createPat("post-deprov-pat-alice", "2"), { allowFail: true });
+    assert.equal(refusedPat.status, 3, `a deprovisioned principal must get no new token, got exit ${refusedPat.status}: ${refusedPat.stderr}`);
+    const patRefusal = parseJsonLine(refusedPat.stdout, "refused post-deprovision token");
+    assert.equal(patRefusal.type, "account_refusal");
+    assert.equal(patRefusal.refusal_cause, "invalid_lifecycle_transition");
+    logProbe({
+      principal: ALICE,
+      credential_kind: "personal_access_token",
+      credential_id_digest: sha256Hex("post-deprov-pat-alice"),
+      stage: "issue_after_deprovision",
+      receipt_id: receipt.receipt_id,
+      revoked_at: receipt.recorded_at,
+      outcome: "refused",
+      refusal_cause: patRefusal.refusal_cause,
+      elapsed_ms: Date.now() - t0,
+    });
+
+    // STAGE D2: The same command succeeds for active Bob. An idempotent rerun with the
+    // same `--idempotency-key` returns the original receipt and revokes nothing new.
     const freshPostPat = parseJsonLine(
-      runFg([
-        "account", "token", "create", storage, TENANT, REPO,
-        "--trusted-local", "--principal", ADMIN,
-        "--idempotency-key", "post-deprov-pat-99",
-        "--account", "2", "--number", "99",
-        "--scopes", "read", "--label", "post-deprov-check",
-      ]).stdout,
-      "post-deprov pat #99"
+      runFg(createPat("post-deprov-pat-bob", "3")).stdout,
+      "token #99 issued to an active principal after the deprovisioning"
     );
     t0 = Date.now();
     const replay = parseJsonLine(
