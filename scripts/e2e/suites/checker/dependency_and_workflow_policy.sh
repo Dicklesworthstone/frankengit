@@ -76,9 +76,17 @@ dwp_copy_tree() {
       cp "$DWP_REPO/$file" "$root/$file"
     fi
   done
-  if [[ -f "$DWP_REPO/web/worker.js" ]]; then
-    cp "$DWP_REPO/web/worker.js" "$root/web/worker.js"
-  fi
+  for file in worker.js README.md; do
+    if [[ -f "$DWP_REPO/web/$file" ]]; then
+      cp "$DWP_REPO/web/$file" "$root/web/$file"
+    fi
+  done
+  local web_dir
+  for web_dir in src scripts sdk static engine react-reference; do
+    if [[ -d "$DWP_REPO/web/$web_dir" ]]; then
+      cp -al "$DWP_REPO/web/$web_dir" "$root/web/" 2>/dev/null || cp -a "$DWP_REPO/web/$web_dir" "$root/web/"
+    fi
+  done
   local dir
   for dir in crates registries docs ops scripts proofs tests; do
     if [[ -d "$DWP_REPO/$dir" ]]; then
