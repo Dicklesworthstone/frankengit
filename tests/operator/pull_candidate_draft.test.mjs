@@ -55,11 +55,20 @@ for (const edit of corrupt) test(`closed review choices refuse: ${edit}`, LINUX_
   const v = await localCapture(), c = choice(v); edit(c);
   await assert.rejects(draftCandidateReview(v.capture, v.bundle, c));
 });
-for (const edit of [c => c.method = 'squash', c => c.required_reviewers = [], c => c.required_reviewers = [ACTOR],
+for (const edit of [c => c.method = 'squash', c => c.required_reviewers = '', c => c.required_reviewers = [ACTOR],
   c => c.required_reviewers = [REVIEWER, REVIEWER], c => c.required_reviewers = ['bad'], c => c.required_reviewers = Array(33).fill(REVIEWER),
   c => c.reason = 'not applicable', c => delete c.method]) test(`explicit merge requirements refuse: ${edit}`, LINUX_ORACLE, async () => {
   const v = await localCapture(), c = choice(v, 'merge', ACTOR); edit(c);
   await assert.rejects(draftCandidateReview(v.capture, v.bundle, c));
+});
+test('an empty or absent reviewer list drafts a merge that names no extra reviewer', LINUX_ORACLE, async () => {
+  const v = await localCapture();
+  for (const edit of [c => c.required_reviewers = [], c => delete c.required_reviewers]) {
+    const c = choice(v, 'merge', ACTOR); edit(c);
+    const d = await draftCandidateReview(v.capture, v.bundle, c);
+    assert.deepEqual(d.fields.required_reviewers, []);
+    assert.equal(Object.hasOwn(d, 'merge_authorized'), false);
+  }
 });
 test('merge requirements are explicit, not inferred from current approval labels', LINUX_ORACLE, async () => {
   const v = await localCapture(), c = choice(v, 'merge', ACTOR);

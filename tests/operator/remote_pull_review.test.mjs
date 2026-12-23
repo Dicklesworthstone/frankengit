@@ -84,13 +84,26 @@ test('merge reviewer set and method must be explicit, distinct and not the submi
   const v = reviewInput('https://forge.test/repo.git', 'merge');
   assert.doesNotThrow(() => preparePull(v, TOKEN, BUNDLE));
   for (const edit of [x => delete x.fields.method, x => x.fields.method = 'auto', x => x.fields.reason = 'approve',
-    x => x.fields.required_reviewers = [], x => x.fields.required_reviewers.push(x.fields.required_reviewers[0]),
+    x => delete x.fields.required_reviewers, x => x.fields.required_reviewers = '',
+    x => x.fields.required_reviewers.push(x.fields.required_reviewers[0]),
     x => x.fields.required_reviewers = [x.scope.principal_id], x => x.fields.required_reviewers = ['5'.repeat(31)],
     x => x.fields.required_reviewers = new Array(33).fill('5'.repeat(32))]) {
     const bad = structuredClone(v); edit(bad); assert.throws(() => preparePull(bad, TOKEN, BUNDLE));
   }
   const w = reviewInput(v.endpoint, 'withdraw'); assert.doesNotThrow(() => preparePull(w, TOKEN));
   assert.throws(() => preparePull(w, TOKEN, BUNDLE)); w.fields.expected_version = '0'; assert.throws(() => preparePull(w, TOKEN));
+});
+test('a merge without extra reviewers names none and leaves review to branch protection', () => {
+  const v = reviewInput('https://forge.test/repo.git', 'merge'), named = preparePull(v, TOKEN, BUNDLE);
+  assert.deepEqual(new URLSearchParams(named.body).getAll('required_reviewer'), named.fields.required_reviewers);
+  v.fields.required_reviewers = [];
+  const intent = preparePull(v, TOKEN, BUNDLE);
+  assert.deepEqual(intent.fields.required_reviewers, []);
+  assert.equal(new URLSearchParams(intent.body).has('required_reviewer'), false);
+  assert.deepEqual(validatePullIntent(intent), intent);
+  const receipt = reviewPublication(intent);
+  assert.deepEqual(validatePullPublication(receipt, intent, 200), receipt);
+  assert.throws(() => validatePullPublication({ ...receipt, required_reviewers: ['5'.repeat(32)] }, intent, 200), { code: 'pull_merge_requirements_changed' });
 });
 test('finite binary bounds, exact fingerprints and boundary collisions refuse locally', () => {
   const input = reviewInput('https://forge.test/repo.git');
