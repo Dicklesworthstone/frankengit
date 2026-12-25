@@ -131,13 +131,40 @@ fail_wf = (
     b"    steps:\n"
     b"      - run: mkdir -p dist; printf 'FAIL-DIAG-PAYLOAD\\n' > dist/diag.txt; exit 7\n"
 )
+long_wf = (
+    b"name: capsule-long-e2e\n"
+    b"on: workflow_dispatch\n"
+    b"jobs:\n"
+    b"  quick:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: printf 'QUICK-OK\\n'\n"
+    b"  slow:\n"
+    b"    needs: quick\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: sleep 4; printf 'SLOW-OK\\n'\n"
+)
+short_wf = (
+    b"name: capsule-short-e2e\n"
+    b"on: workflow_dispatch\n"
+    b"jobs:\n"
+    b"  one:\n"
+    b"    runs-on: fgit-trusted-local\n"
+    b"    steps:\n"
+    b"      - run: printf 'SHORT-OK\\n'\n"
+)
 wf_oid = write_obj("blob", wf)
 rotate_wf_oid = write_obj("blob", rotate_wf)
 fail_wf_oid = write_obj("blob", fail_wf)
+long_wf_oid = write_obj("blob", long_wf)
+short_wf_oid = write_obj("blob", short_wf)
 wf_tree = (
     b"100644 capsule.yml\0" + wf_oid
     + b"100644 fail.yml\0" + fail_wf_oid
+    + b"100644 long.yml\0" + long_wf_oid
     + b"100644 rotate.yml\0" + rotate_wf_oid
+    + b"100644 short.yml\0" + short_wf_oid
 )
 wf_tree_oid = write_obj("tree", wf_tree)
 gh_tree = b"40000 workflows\0" + wf_tree_oid
@@ -483,10 +510,197 @@ PY
       --trusted-local --trust-domain "$trust" --id "$fail_diag_id" --output "$fail_export" >/dev/null
     fge_assert_eq "CAPSULE-${fmt^^}-011" "FAIL-DIAG-PAYLOAD" "$(cat "$fail_export")" \
       "failed job with --artifact reports outcome=failed and preserves saved artifact (${fmt})"
+
+    # 8. DEFECT 5 table: while a long run with a finished quick job and sleeping second
+    #    job is active on the same artifact root:
+    #    - `fg artifact inspect` of an older intact artifact exits 0 and shows check_receipt;
+    #    - a second `fg workflow run --artifact-logs` exits 0 with no omitted record;
+    #    - permitted twins after the long run finishes also succeed identically.
+    local conc_store="$work/${fmt}-conc-store"
+    mkdir -p "$conc_store"
+    chmod 700 "$conc_store"
+    local conc_seed_json
+    conc_seed_json="$("$fg_bin" workflow run "$node" "$tenant" "$repo" refs/heads/main \
+      --trusted-local \
+      --workflow .github/workflows/capsule.yml \
+      --run-parent "$runs" \
+      --run-id "99999999999999999999999999999901" \
+      --input .github \
+      --object-format "$fmt" \
+      --artifact-root "$conc_store" \
+      --artifact-logs \
+      --artifact .github/workflows/capsule.yml:build:dist/out.txt)"
+    local conc_art_id
+    conc_art_id="$(python3 - "$conc_seed_json" <<'PY'
+import json, sys
+run = json.loads(sys.argv[1])["run"]
+assert run["succeeded"] is True
+print(run["artifacts"][0]["outputs"][0]["artifact_id_sha256"])
+PY
+)"
+    local conc_ok=0
+    python3 - "$fg_bin" "$node" "$tenant" "$repo" "$inc" "$trust" "$fmt" "$runs" "$conc_store" "$conc_art_id" <<'PY' && conc_ok=1
+import json, subprocess, sys, time
+
+fg, node, tenant, repo, inc, trust, fmt, runs, store, art_id = sys.argv[1:]
+
+def run_wf(run_id, wf_name):
+    return subprocess.Popen(
+        [
+            fg, "workflow", "run", node, tenant, repo, "refs/heads/main",
+            "--trusted-local", "--workflow", f".github/workflows/{wf_name}",
+            "--run-parent", runs, "--run-id", run_id, "--input", ".github",
+            "--object-format", fmt, "--artifact-root", store, "--artifact-logs",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+def inspect_art():
+    proc = subprocess.run(
+        [fg, "artifact", "inspect", store, tenant, repo, inc,
+         "--trusted-local", "--trust-domain", trust, "--id", art_id],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    doc = json.loads(proc.stdout)
+    assert isinstance(doc.get("check_receipt"), dict), doc
+
+# Baseline inspect before long run
+inspect_art()
+
+# Launch long run (quick job finishes immediately, slow job sleeps 4s)
+long_proc = run_wf("99999999999999999999999999999902", "long.yml")
+time.sleep(1.5)
+assert long_proc.poll() is None, "long run should still be running"
+
+# Row 1: inspect older artifact while long run is sleeping
+inspect_art()
+
+# Row 2: second concurrent run while long run is sleeping must not lose its record
+short_proc = run_wf("99999999999999999999999999999903", "short.yml")
+short_out, short_err = short_proc.communicate(timeout=30)
+assert short_proc.returncode == 0, (short_proc.returncode, short_out, short_err)
+short_run = json.loads(short_out)["run"]
+assert short_run["succeeded"] is True
+for log in short_run["artifact_logs"]:
+    assert "output_store_record_missing" not in log, log
+
+assert long_proc.poll() is None, "long run should still be working after short run"
+long_out, long_err = long_proc.communicate(timeout=30)
+assert long_proc.returncode == 0, (long_proc.returncode, long_out, long_err)
+long_run = json.loads(long_out)["run"]
+assert long_run["succeeded"] is True
+for log in long_run["artifact_logs"]:
+    assert "output_store_record_missing" not in log, log
+
+# Row 3 (permitted twins after long run ended): inspect & later run succeed identically
+inspect_art()
+later_proc = run_wf("99999999999999999999999999999904", "short.yml")
+later_out, later_err = later_proc.communicate(timeout=30)
+assert later_proc.returncode == 0, (later_proc.returncode, later_out, later_err)
+later_run = json.loads(later_out)["run"]
+assert later_run["succeeded"] is True
+for log in later_run["artifact_logs"]:
+    assert "output_store_record_missing" not in log, log
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-012" "1" "$conc_ok" \
+      "concurrent long run never blocks fg artifact inspect or second workflow run, matching post-run twins (${fmt})"
+
+    # 9. DEFECT 6 table: crash cuts A, B, C during segment rotation all recover automatically
+    #    without losing records or requiring quarantine, matching the uncut control twin,
+    #    while genuine rollback truncation still fails closed.
+    local cuts_ok=0
+    python3 - "$fg_bin" "$node" "$tenant" "$repo" "$inc" "$trust" "$fmt" "$runs" "$work/${fmt}-cuts" <<'PY' && cuts_ok=1
+import json, pathlib, shutil, subprocess, sys
+
+fg, node, tenant, repo, inc, trust, fmt, runs, cut_base_s = sys.argv[1:]
+cut_base = pathlib.Path(cut_base_s)
+cut_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+seq = iter(range(1, 50))
+
+def run_rot(art_dir, wf_name, extra_args=()):
+    rid = f"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{next(seq):02x}"
+    proc = subprocess.run(
+        [
+            fg, "workflow", "run", node, tenant, repo, "refs/heads/main",
+            "--trusted-local", "--workflow", f".github/workflows/{wf_name}",
+            "--run-parent", runs, "--run-id", rid, "--input", ".github",
+            "--object-format", fmt, "--artifact-root", str(art_dir),
+            "--artifact-logs", "--output-store-max-entries", "1", *extra_args,
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout)["run"]
+
+whole = cut_base / "whole"
+whole.mkdir(mode=0o700)
+seed = run_rot(whole, "capsule.yml", ("--artifact", ".github/workflows/capsule.yml:build:dist/out.txt"))
+first_art_id = seed["artifacts"][0]["outputs"][0]["artifact_id_sha256"]
+before = cut_base / "before"
+shutil.copytree(whole, before)
+# Trigger rotation into seg-000001 + custody.chain + fresh custody.fgos
+run_rot(whole, "short.yml")
+
+def verify_case(label, case_dir):
+    # First check read-only inspect of archived artifact works even before next write!
+    insp0 = subprocess.run(
+        [fg, "artifact", "inspect", str(case_dir), tenant, repo, inc,
+         "--trusted-local", "--trust-domain", trust, "--id", first_art_id],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert insp0.returncode == 0, (label, "pre-write inspect", insp0.returncode, insp0.stderr)
+    assert isinstance(json.loads(insp0.stdout).get("check_receipt"), dict), (label, insp0.stdout)
+    # Next two runs must succeed with zero omissions
+    for wf in ("short.yml", "capsule.yml"):
+        r = run_rot(case_dir, wf)
+        for log in r["artifact_logs"]:
+            assert "output_store_record_missing" not in log, (label, wf, log)
+    # Post-recovery inspect of archived artifact still shows receipt
+    insp1 = subprocess.run(
+        [fg, "artifact", "inspect", str(case_dir), tenant, repo, inc,
+         "--trusted-local", "--trust-domain", trust, "--id", first_art_id],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert insp1.returncode == 0 and isinstance(json.loads(insp1.stdout).get("check_receipt"), dict), label
+
+# Control: nothing cut
+verify_case("control", shutil.copytree(whole, cut_base / "control"))
+
+# Cut A: journal renamed to seg-000001.fgos + seg-000001.pin written, custody.chain NOT yet written
+a_dir = next(before.glob("output-store-*"))
+shutil.copy2(a_dir / "custody.pin", a_dir / "custody.seg-000001.pin")
+(a_dir / "custody.fgos").rename(a_dir / "custody.seg-000001.fgos")
+verify_case("cut-A", before)
+
+# Cut B: chain written and new 72-byte header-only journal created, custody.pin still holds old pin
+b_root = shutil.copytree(whole, cut_base / "b")
+b_dir = next(b_root.glob("output-store-*"))
+(b_dir / "custody.fgos").write_bytes((b_dir / "custody.fgos").read_bytes()[:72])
+shutil.copy2(b_dir / "custody.seg-000001.pin", b_dir / "custody.pin")
+verify_case("cut-B", b_root)
+
+# Cut C: chain written, new journal not yet created, custody.pin still holds old pin
+c_root = shutil.copytree(whole, cut_base / "c")
+c_dir = next(c_root.glob("output-store-*"))
+(c_dir / "custody.fgos").rename(cut_base / "c-set-aside")
+shutil.copy2(c_dir / "custody.seg-000001.pin", c_dir / "custody.pin")
+verify_case("cut-C", c_root)
+
+# Negative twin: genuine active-journal truncation where custody.pin does NOT match chain tip
+neg_root = shutil.copytree(whole, cut_base / "neg")
+neg_dir = next(neg_root.glob("output-store-*"))
+(neg_dir / "custody.fgos").write_bytes((neg_dir / "custody.fgos").read_bytes()[:72])
+neg_run = run_rot(neg_root, "short.yml")
+assert neg_run["artifact_logs"][0].get("output_store_record_missing") is True, neg_run
+assert "CheckpointMismatch" in neg_run["artifact_logs"][0].get("output_store_omitted_reason", ""), neg_run
+PY
+    fge_assert_eq "CAPSULE-${fmt^^}-013" "1" "$cuts_ok" \
+      "rotation cuts A, B, C recover automatically with preserved receipts while genuine rollback refuses (${fmt})"
   done
 
   fge_phase teardown
-  fge_note summary 'verified live fg workflow run + fg artifact inspect/export/quarantine-output-store + chained segment rotation + empty-root twin + non-fatal damaged store + failed-job artifact custody across SHA-1 and SHA-256'
+  fge_note summary 'verified live fg workflow run + fg artifact inspect/export/quarantine-output-store + chained segment rotation + empty-root twin + non-fatal damaged store + failed-job artifact custody + concurrent long-run lock freedom + Cut A/B/C rotation recovery across SHA-1 and SHA-256'
 }
 
 main "$@"

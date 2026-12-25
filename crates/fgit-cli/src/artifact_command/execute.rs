@@ -145,6 +145,28 @@ fn run_quarantine_output_store(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) const fn map_output_store_refusal(
+    refusal: fgit_runner::output_store::OutputStoreRefusal,
+) -> ArtifactStorageError {
+    match refusal {
+        fgit_runner::output_store::OutputStoreRefusal::Cancelled => ArtifactStorageError::Cancelled,
+        fgit_runner::output_store::OutputStoreRefusal::LockUnavailable => {
+            ArtifactStorageError::Io {
+                operation: "lock workflow output store (busy)",
+                kind: io::ErrorKind::WouldBlock,
+            }
+        }
+        fgit_runner::output_store::OutputStoreRefusal::StorageUnavailable => {
+            ArtifactStorageError::Io {
+                operation: "open workflow output store",
+                kind: io::ErrorKind::Other,
+            }
+        }
+        _ => ArtifactStorageError::InvalidEncoding,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn load_check_receipt_json(
     options: &Options,
     identity: &fgit_object_fabric::ArtifactIdentity,
@@ -163,12 +185,7 @@ fn load_check_receipt_json(
             *receipt_digest,
             live,
         )
-        .map_err(|refusal| match refusal {
-            fgit_runner::output_store::OutputStoreRefusal::Cancelled => {
-                ArtifactStorageError::Cancelled
-            }
-            _ => ArtifactStorageError::InvalidEncoding,
-        })?;
+        .map_err(map_output_store_refusal)?;
     Ok(found.map(|execution| output::format_check_receipt(execution.receipt())))
 }
 

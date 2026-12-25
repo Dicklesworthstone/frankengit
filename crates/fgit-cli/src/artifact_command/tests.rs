@@ -197,6 +197,28 @@ fn artifact_cli_quarantine_output_store_moves_damaged_dir_aside_without_deleting
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_store_busy_lock_is_reported_distinctly_from_corrupt_encoding() {
+    use fgit_object_fabric::artifact::storage::ArtifactStorageError;
+    use fgit_runner::output_store::OutputStoreRefusal;
+    assert!(matches!(
+        execute::map_output_store_refusal(OutputStoreRefusal::LockUnavailable),
+        ArtifactStorageError::Io {
+            kind: std::io::ErrorKind::WouldBlock,
+            ..
+        }
+    ));
+    assert!(matches!(
+        execute::map_output_store_refusal(OutputStoreRefusal::CorruptJournal),
+        ArtifactStorageError::InvalidEncoding
+    ));
+    assert!(matches!(
+        execute::map_output_store_refusal(OutputStoreRefusal::Cancelled),
+        ArtifactStorageError::Cancelled
+    ));
+}
 #[test]
 fn artifact_output_failure_keeps_completed_receipt() {
     struct Broken(bool);

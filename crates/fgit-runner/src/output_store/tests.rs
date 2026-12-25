@@ -1361,3 +1361,101 @@ fn trusted_host_v2_receipts_preserve_honest_profile_unmeasured_usage_v1_compat_a
         })
     );
 }
+
+#[test]
+fn detach_reattach_releases_lock_catches_up_incrementally_and_open_readonly_shares_locks() {
+    let temp = Temp::new();
+    let journal = temp.path();
+    let mut store = create(&temp);
+    let cap1 = capsule("detach-1");
+    let rec1 = receipt(&cap1, 1, &["a"]);
+    record(&mut store, &cap1, "run-1", &rec1).unwrap();
+    let pin1 = store.pin();
+
+    // Detach drops the exclusive lock so BOTH concurrent read-only opens and
+    // another exclusive writer can open the journal immediately.
+    let detached = store.detach().unwrap();
+    let reader_a = FileOutputStore::open_readonly(
+        &journal,
+        scope(),
+        OutputStoreLimits::default(),
+        Some(pin1),
+        &|| true,
+    )
+    .expect("first shared reader succeeds while writer is detached");
+    let reader_b = FileOutputStore::open_readonly(
+        &journal,
+        scope(),
+        OutputStoreLimits::default(),
+        Some(pin1),
+        &|| true,
+    )
+    .expect("second concurrent shared reader succeeds alongside first");
+    assert!(
+        reader_a
+            .retained_execution(&trust(), &cap1, &step())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        reader_b
+            .retained_execution(&trust(), &cap1, &step())
+            .unwrap()
+            .is_some()
+    );
+    // Read-only handle refuses mutations and detach.
+    let mut reader_mut = reader_a;
+    let cap_ro = capsule("ro-attempt");
+    let rec_ro = receipt(&cap_ro, 2, &["ro"]);
+    assert_eq!(
+        record(&mut reader_mut, &cap_ro, "run-ro", &rec_ro),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    );
+    assert!(matches!(
+        reader_mut.detach(),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    ));
+    drop(reader_b);
+
+    // Another writer appends cap2 while our original session is detached.
+    let mut peer = open(&temp, Some(pin1)).unwrap();
+    let cap2 = capsule("detach-2");
+    let rec2 = receipt(&cap2, 3, &["b"]);
+    record(&mut peer, &cap2, "run-2", &rec2).unwrap();
+    let pin2 = peer.pin();
+    drop(peer);
+
+    // Reattaching catches up incrementally from pin1..pin2 and sees both cap1 and cap2.
+    let mut reattached = detached
+        .reattach(&journal, Some(pin2), &|| true)
+        .expect("reattach incrementally catches up after peer append");
+    assert_eq!(reattached.pin(), pin2);
+    assert!(
+        reattached
+            .retained_execution(&trust(), &cap1, &step())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        reattached
+            .retained_execution(&trust(), &cap2, &step())
+            .unwrap()
+            .is_some()
+    );
+
+    // Uncontended detach -> reattach at exact same pin succeeds in O(1).
+    let detached2 = reattached.detach().unwrap();
+    let reattached2 = detached2
+        .reattach(&journal, Some(pin2), &|| true)
+        .expect("uncontended reattach succeeds");
+    assert_eq!(reattached2.pin(), pin2);
+
+    // Truncation while detached still fails closed with CheckpointMismatch.
+    let detached3 = reattached2.detach().unwrap();
+    let truncated = fs::read(&journal).unwrap()[..HEADER_BYTES as usize].to_vec();
+    fs::write(&journal, truncated).unwrap();
+    assert!(matches!(
+        detached3.reattach(&journal, Some(pin2), &|| true),
+        Err(OutputStoreRefusal::CheckpointMismatch)
+    ));
+}

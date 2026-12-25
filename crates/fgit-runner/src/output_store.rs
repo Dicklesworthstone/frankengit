@@ -183,6 +183,99 @@ enum Operation {
         executions: Vec<RetainedOutputExecution>,
     },
 }
+/// Replayed in-memory state detached from its open file descriptor and lock.
+///
+/// Allows a long-running workflow session to release the exclusive advisory
+/// lock immediately after each job record so concurrent readers (`fg artifact
+/// inspect`) and concurrent workflow runs are never blocked while jobs run.
+/// Reattaching checks `(dev, ino)` and replays only frames appended after
+/// `pin.byte_len()` (O(1) when uncontended; full reopen if rotated).
+pub struct DetachedOutputStore {
+    scope: OutputStoreScope,
+    limits: OutputStoreLimits,
+    pin: OutputStorePin,
+    records: usize,
+    dev: u64,
+    ino: u64,
+    store: OutputStore,
+    producers: BTreeMap<ReuseKey, RetainedOutputExecution>,
+}
+impl DetachedOutputStore {
+    #[must_use]
+    pub const fn scope(&self) -> OutputStoreScope {
+        self.scope
+    }
+    #[must_use]
+    pub const fn pin(&self) -> OutputStorePin {
+        self.pin
+    }
+
+    /// Re-acquire the exclusive advisory lock on `path` and catch up with any
+    /// frames appended since detaching. If the file was replaced by a segment
+    /// rotation (`(dev, ino)` changed), falls back cleanly to a full open of
+    /// the fresh active segment. Shrinkage/rollback still fails closed with
+    /// [`OutputStoreRefusal::CheckpointMismatch`].
+    pub fn reattach(
+        self,
+        path: &Path,
+        minimum: Option<OutputStorePin>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<FileOutputStore, OutputStoreRefusal> {
+        self.limits.validate()?;
+        checkpoint(live)?;
+        check_parent(path)?;
+        let mut file = private_file(path, false, false, live)?;
+        let meta = file.metadata().map_err(storage)?;
+        let end = meta.len();
+        if end < HEADER_BYTES {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        if end > self.limits.journal_bytes {
+            return Err(OutputStoreRefusal::JournalFull);
+        }
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino)
+            || minimum.is_some_and(|pin| pin.byte_len() < self.pin.bytes)
+        {
+            drop(file);
+            return FileOutputStore::open(path, self.scope, self.limits, minimum, live);
+        }
+        if end < self.pin.bytes {
+            return Err(OutputStoreRefusal::CheckpointMismatch);
+        }
+        let mut header = [0; HEADER_BYTES as usize];
+        file.read_exact(&mut header).map_err(read_error)?;
+        if header.as_slice() != self.scope.header() {
+            return Err(OutputStoreRefusal::ScopeMismatch);
+        }
+        file.seek(SeekFrom::Start(self.pin.bytes))
+            .map_err(storage)?;
+        let mut journal = FileOutputStore {
+            file,
+            scope: self.scope,
+            limits: self.limits,
+            pin: self.pin,
+            records: self.records,
+            failed: false,
+            read_only: false,
+            dev: self.dev,
+            ino: self.ino,
+            store: self.store,
+            producers: self.producers,
+        };
+        let mut pin_seen = minimum.is_none() || minimum == Some(journal.pin);
+        replay_frames(&mut journal, end, minimum, &mut pin_seen, live)?;
+        checkpoint(live)?;
+        if !pin_seen {
+            return Err(OutputStoreRefusal::CheckpointMismatch);
+        }
+        if journal.file.metadata().map_err(storage)?.len() != end {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        journal.file.sync_all().map_err(storage)?;
+        Ok(journal)
+    }
+}
+
 /// Locked append log plus indexes reconstructed only from validated operations.
 pub struct FileOutputStore {
     file: File,
@@ -191,6 +284,9 @@ pub struct FileOutputStore {
     pin: OutputStorePin,
     records: usize,
     failed: bool,
+    read_only: bool,
+    dev: u64,
+    ino: u64,
     store: OutputStore,
     producers: BTreeMap<ReuseKey, RetainedOutputExecution>,
 }
@@ -204,7 +300,7 @@ impl FileOutputStore {
     ) -> Result<Self, OutputStoreRefusal> {
         limits.validate()?;
         check_parent(path)?;
-        let mut file = private_file(path, true, &|| true)?;
+        let mut file = private_file(path, true, false, &|| true)?;
         file.write_all(&scope.header())
             .and_then(|()| file.sync_all())
             .map_err(storage)?;
@@ -214,7 +310,15 @@ impl FileOutputStore {
         )
         .and_then(|parent| parent.sync_all())
         .map_err(storage)?;
-        Ok(Self::empty(file, scope, limits))
+        let meta = file.metadata().map_err(storage)?;
+        Ok(Self::empty(
+            file,
+            scope,
+            limits,
+            false,
+            meta.dev(),
+            meta.ino(),
+        ))
     }
 
     /// Reopen the selected instance and replay every bounded operation. A
@@ -230,11 +334,35 @@ impl FileOutputStore {
         minimum: Option<OutputStorePin>,
         live: &dyn Fn() -> bool,
     ) -> Result<Self, OutputStoreRefusal> {
+        Self::open_with_mode(path, scope, limits, minimum, false, live)
+    }
+
+    /// Reopen the selected instance read-only under a shared advisory lock so
+    /// concurrent inspections never block one another and never mutate files.
+    pub fn open_readonly(
+        path: &Path,
+        scope: OutputStoreScope,
+        limits: OutputStoreLimits,
+        minimum: Option<OutputStorePin>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Self, OutputStoreRefusal> {
+        Self::open_with_mode(path, scope, limits, minimum, true, live)
+    }
+
+    fn open_with_mode(
+        path: &Path,
+        scope: OutputStoreScope,
+        limits: OutputStoreLimits,
+        minimum: Option<OutputStorePin>,
+        read_only: bool,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Self, OutputStoreRefusal> {
         limits.validate()?;
         checkpoint(live)?;
         check_parent(path)?;
-        let mut file = private_file(path, false, live)?;
-        let end = file.metadata().map_err(storage)?.len();
+        let mut file = private_file(path, false, read_only, live)?;
+        let meta = file.metadata().map_err(storage)?;
+        let end = meta.len();
         if end < HEADER_BYTES {
             return Err(OutputStoreRefusal::CorruptJournal);
         }
@@ -246,69 +374,9 @@ impl FileOutputStore {
         if header.as_slice() != scope.header() {
             return Err(OutputStoreRefusal::ScopeMismatch);
         }
-        let mut journal = Self::empty(file, scope, limits);
+        let mut journal = Self::empty(file, scope, limits, read_only, meta.dev(), meta.ino());
         let mut pin_seen = minimum.is_none() || minimum == Some(journal.pin);
-        while journal.pin.bytes < end {
-            checkpoint(live)?;
-            if journal.records >= limits.records {
-                return Err(OutputStoreRefusal::JournalFull);
-            }
-            let mut length = [0; 4];
-            journal.file.read_exact(&mut length).map_err(read_error)?;
-            let count = u32::from_be_bytes(length) as usize;
-            if count == 0 || count > limits.record_bytes {
-                return Err(OutputStoreRefusal::CorruptJournal);
-            }
-            let next = journal
-                .pin
-                .bytes
-                .checked_add(4 + count as u64 + 32)
-                .ok_or(OutputStoreRefusal::CorruptJournal)?;
-            if next > end {
-                return Err(OutputStoreRefusal::CorruptJournal);
-            }
-            let mut payload = vec![0; count];
-            // Large payload reads remain cooperatively cancellable.
-            for chunk in payload.chunks_mut(64 * 1024) {
-                checkpoint(live)?;
-                journal.file.read_exact(chunk).map_err(read_error)?;
-            }
-            let mut expected = [0; 32];
-            journal.file.read_exact(&mut expected).map_err(read_error)?;
-            let hash = frame_hash(journal.pin.tail, &payload);
-            if hash.digest().bytes().as_bytes() != expected {
-                return Err(OutputStoreRefusal::CorruptJournal);
-            }
-            let operation = codec::decode(&payload, limits, live)?;
-            if let Operation::Record {
-                trust,
-                step,
-                execution,
-                ..
-            } = &operation
-            {
-                let key = ReuseKey::new(
-                    trust.clone(),
-                    execution.capsule.id(),
-                    step.step_id().clone(),
-                );
-                if journal
-                    .producers
-                    .get(&key)
-                    .is_some_and(|original| original != execution)
-                {
-                    return Err(OutputStoreRefusal::CorruptJournal);
-                }
-            }
-            apply(&mut journal.store, &operation, limits, live).map_err(replay_error)?;
-            journal.retain_producer(operation);
-            journal.pin = OutputStorePin {
-                bytes: next,
-                tail: hash,
-            };
-            journal.records += 1;
-            pin_seen |= minimum == Some(journal.pin);
-        }
+        replay_frames(&mut journal, end, minimum, &mut pin_seen, live)?;
         checkpoint(live)?;
         if !pin_seen {
             return Err(OutputStoreRefusal::CheckpointMismatch);
@@ -316,11 +384,36 @@ impl FileOutputStore {
         if journal.file.metadata().map_err(storage)?.len() != end {
             return Err(OutputStoreRefusal::CorruptJournal);
         }
-        journal.file.sync_all().map_err(storage)?;
+        if !read_only {
+            journal.file.sync_all().map_err(storage)?;
+        }
         Ok(journal)
     }
 
-    fn empty(file: File, scope: OutputStoreScope, limits: OutputStoreLimits) -> Self {
+    /// Release the file descriptor and advisory lock while retaining the
+    /// validated in-memory replay state for O(1) incremental reattachment.
+    pub fn detach(self) -> Result<DetachedOutputStore, OutputStoreRefusal> {
+        self.healthy_writable()?;
+        Ok(DetachedOutputStore {
+            scope: self.scope,
+            limits: self.limits,
+            pin: self.pin,
+            records: self.records,
+            dev: self.dev,
+            ino: self.ino,
+            store: self.store,
+            producers: self.producers,
+        })
+    }
+
+    fn empty(
+        file: File,
+        scope: OutputStoreScope,
+        limits: OutputStoreLimits,
+        read_only: bool,
+        dev: u64,
+        ino: u64,
+    ) -> Self {
         Self {
             file,
             scope,
@@ -331,6 +424,9 @@ impl FileOutputStore {
             },
             records: 0,
             failed: false,
+            read_only,
+            dev,
+            ino,
             store: OutputStore::new(),
             producers: BTreeMap::new(),
         }
@@ -425,7 +521,7 @@ impl FileOutputStore {
         receipt: &CheckReceipt,
         live: &dyn Fn() -> bool,
     ) -> Result<(), OutputStoreRefusal> {
-        self.healthy()?;
+        self.healthy_writable()?;
         checkpoint(live)?;
         codec::validate_policy(policy)?;
         if codec::execution_bytes(capsule, &run_id, receipt)
@@ -480,7 +576,7 @@ impl FileOutputStore {
         receipt: &CheckReceipt,
         live: &dyn Fn() -> bool,
     ) -> Result<SpotCheckResult, OutputStoreRefusal> {
-        self.healthy()?;
+        self.healthy_writable()?;
         checkpoint(live)?;
         if !reuse.spot_check_scheduled() {
             return Err(ReuseRefusal::SpotCheckNotScheduled.into());
@@ -532,7 +628,7 @@ impl FileOutputStore {
         reexecutions: &[ReuseReverification<'_>],
         live: &dyn Fn() -> bool,
     ) -> Result<(), OutputStoreRefusal> {
-        self.healthy()?;
+        self.healthy_writable()?;
         checkpoint(live)?;
         let current = self
             .store
@@ -609,6 +705,13 @@ impl FileOutputStore {
             return Err(OutputStoreRefusal::CorruptJournal);
         }
         Ok(())
+    }
+
+    fn healthy_writable(&self) -> Result<(), OutputStoreRefusal> {
+        if self.read_only {
+            return Err(OutputStoreRefusal::StorageUnavailable);
+        }
+        self.healthy()
     }
 
     fn append(
@@ -846,9 +949,82 @@ fn check_parent(path: &Path) -> Result<(), OutputStoreRefusal> {
     }
     Ok(())
 }
+fn replay_frames(
+    journal: &mut FileOutputStore,
+    end: u64,
+    minimum: Option<OutputStorePin>,
+    pin_seen: &mut bool,
+    live: &dyn Fn() -> bool,
+) -> Result<(), OutputStoreRefusal> {
+    let limits = journal.limits;
+    while journal.pin.bytes < end {
+        checkpoint(live)?;
+        if journal.records >= limits.records {
+            return Err(OutputStoreRefusal::JournalFull);
+        }
+        let mut length = [0; 4];
+        journal.file.read_exact(&mut length).map_err(read_error)?;
+        let count = u32::from_be_bytes(length) as usize;
+        if count == 0 || count > limits.record_bytes {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        let next = journal
+            .pin
+            .bytes
+            .checked_add(4 + count as u64 + 32)
+            .ok_or(OutputStoreRefusal::CorruptJournal)?;
+        if next > end {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        let mut payload = vec![0; count];
+        // Large payload reads remain cooperatively cancellable.
+        for chunk in payload.chunks_mut(64 * 1024) {
+            checkpoint(live)?;
+            journal.file.read_exact(chunk).map_err(read_error)?;
+        }
+        let mut expected = [0; 32];
+        journal.file.read_exact(&mut expected).map_err(read_error)?;
+        let hash = frame_hash(journal.pin.tail, &payload);
+        if hash.digest().bytes().as_bytes() != expected {
+            return Err(OutputStoreRefusal::CorruptJournal);
+        }
+        let operation = codec::decode(&payload, limits, live)?;
+        if let Operation::Record {
+            trust,
+            step,
+            execution,
+            ..
+        } = &operation
+        {
+            let key = ReuseKey::new(
+                trust.clone(),
+                execution.capsule.id(),
+                step.step_id().clone(),
+            );
+            if journal
+                .producers
+                .get(&key)
+                .is_some_and(|original| original != execution)
+            {
+                return Err(OutputStoreRefusal::CorruptJournal);
+            }
+        }
+        apply(&mut journal.store, &operation, limits, live).map_err(replay_error)?;
+        journal.retain_producer(operation);
+        journal.pin = OutputStorePin {
+            bytes: next,
+            tail: hash,
+        };
+        journal.records += 1;
+        *pin_seen |= minimum == Some(journal.pin);
+    }
+    Ok(())
+}
+
 fn private_file(
     path: &Path,
     create: bool,
+    read_only: bool,
     live: &dyn Fn() -> bool,
 ) -> Result<File, OutputStoreRefusal> {
     if !create {
@@ -857,13 +1033,12 @@ fn private_file(
             return Err(OutputStoreRefusal::StorageUnavailable);
         }
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(create)
-        .mode(0o600)
-        .open(path)
-        .map_err(storage)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if !read_only {
+        options.write(true).create_new(create).mode(0o600);
+    }
+    let file = options.open(path).map_err(storage)?;
     // A sibling thread can fork a workflow child while a journal is owned.
     // Its inherited open description can retain the lock until CLOEXEC, even
     // after the owner's drop. The existing custody journals allow this short
@@ -871,7 +1046,12 @@ fn private_file(
     let started = std::time::Instant::now();
     loop {
         checkpoint(live)?;
-        match file.try_lock() {
+        let locked = if read_only {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match locked {
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock)
                 if started.elapsed() < std::time::Duration::from_millis(250) =>

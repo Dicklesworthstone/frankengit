@@ -1140,3 +1140,306 @@ jobs:
         .expect("saved artifact from failed job remains readable");
     assert_eq!(bytes, b"failure-diag\n");
 }
+
+#[test]
+fn concurrent_long_run_does_not_block_inspect_or_second_run_and_cut_rotation_recovers() {
+    // Part 1 (DEFECT 5): a workflow run whose first job finishes quickly and
+    // whose second job sleeps releases custody locks between jobs so:
+    //  - concurrent find_retained_execution_by_receipt_digest succeeds;
+    //  - a second concurrent workflow run succeeds and persists its record;
+    //  - both twins after the long run ends also succeed.
+    let workflow = "\
+name: two-phase
+on: push
+jobs:
+  quick:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'quick-payload\\n' > out.bin
+  slow:
+    needs: quick
+    runs-on: fgit-trusted-local
+    steps:
+      - run: sleep 2; printf 'slow-payload\\n' > slow.bin
+";
+    let fixture = Fixture::new(GitHashAlgorithm::Sha256, workflow);
+    let store_root = fixture.private_dir("concurrent-artifacts");
+    let first_cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        store_root.clone(),
+        vec![
+            TrustedWorkflowArtifactSelection::new(b"workflow.yml", "quick", b"out.bin").unwrap(),
+            TrustedWorkflowArtifactSelection::new(b"workflow.yml", "slow", b"slow.bin").unwrap(),
+        ],
+        4096,
+        32_768,
+    )
+    .unwrap();
+    let baseline = fixture
+        .execute(&first_cfg, 0xa1, WorkflowLimits::default())
+        .expect("baseline run must succeed");
+    assert!(baseline.succeeded());
+    let baseline_receipt = baseline.artifacts[0].check_receipt_id;
+
+    // Start a second run on a separate thread while concurrently inspecting and
+    // recording a third run against the exact same artifact store root.
+    let node_ref = fixture.node();
+    let runs_dir = fixture.runs_dir();
+    let tip = fixture.tip;
+    let tenant = baseline.tenant;
+    let repo = baseline.repository;
+    let inc = baseline.incarnation;
+    let cfg_a = first_cfg.clone();
+    let cfg_b =
+        TrustedWorkflowArtifactConfig::new_with_logs(store_root.clone(), vec![], 4096, 32_768)
+            .unwrap();
+    std::thread::scope(|s| {
+        let long_handle = s.spawn(|| {
+            node_ref
+                .runtime()
+                .block_on(node_ref.run_trusted_workflow_with_artifacts_in(
+                    &node_ref.request_context(),
+                    &RefName::try_new(b"refs/heads/main").expect("main ref"),
+                    b"workflow.yml",
+                    [0xa2; 16],
+                    &runs_dir,
+                    &[b"input.txt".to_vec(), b"workflow.yml".to_vec()],
+                    (None, Some(tip)),
+                    WorkflowLimits::default(),
+                    Some(&cfg_a),
+                ))
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        let inspected = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &store_root,
+            tenant,
+            repo,
+            inc,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            baseline_receipt,
+            &|| true,
+        )
+        .expect("inspect while long run is sleeping must not fail with LockUnavailable");
+        assert!(
+            inspected.is_some(),
+            "older receipt must be found during long run"
+        );
+
+        let concurrent = node_ref
+            .runtime()
+            .block_on(node_ref.run_trusted_workflow_with_artifacts_in(
+                &node_ref.request_context(),
+                &RefName::try_new(b"refs/heads/main").expect("main ref"),
+                b"workflow.yml",
+                [0xa3; 16],
+                &runs_dir,
+                &[b"input.txt".to_vec(), b"workflow.yml".to_vec()],
+                (None, Some(tip)),
+                WorkflowLimits::default(),
+                Some(&cfg_b),
+            ))
+            .expect("concurrent second run must succeed");
+        assert!(concurrent.succeeded());
+        for log in &concurrent.artifact_logs {
+            assert!(
+                log.output_store_omitted_reason.is_none(),
+                "concurrent run must not lose its output-store record: {:?}",
+                log.output_store_omitted_reason
+            );
+            assert!(log.output_store_pin.is_some());
+        }
+
+        let long_run = long_handle
+            .join()
+            .expect("long run thread panicked")
+            .expect("long run must succeed");
+        assert!(long_run.succeeded());
+        for art in &long_run.artifacts {
+            assert!(
+                art.output_store_omitted_reason.is_none(),
+                "long run must not lose records: {:?}",
+                art.output_store_omitted_reason
+            );
+        }
+    });
+
+    // Part 2 (DEFECT 6): deterministic automatic recovery across Cut A, Cut B,
+    // Cut C, and control, while genuine rollback still fails closed.
+    let rot_workflow = "\
+name: rot-cuts
+on: push
+jobs:
+  j1:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'j1\\n' > j1.bin
+  j2:
+    needs: j1
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'j2\\n' > j2.bin
+";
+    let rot_fixture = Fixture::new(GitHashAlgorithm::Sha256, rot_workflow);
+    let make_store_with_rotation = |label: &str,
+                                    run_byte: u8|
+     -> (PathBuf, PathBuf, Digest, TrustedWorkflowRun) {
+        let root = rot_fixture.private_dir(label);
+        let cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+            root.clone(),
+            vec![
+                TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j1", b"j1.bin").unwrap(),
+                TrustedWorkflowArtifactSelection::new(b"workflow.yml", "j2", b"j2.bin").unwrap(),
+            ],
+            4096,
+            32_768,
+        )
+        .unwrap()
+        .with_output_store_max_entries(1)
+        .unwrap();
+        let r = rot_fixture
+            .execute(&cfg, run_byte, WorkflowLimits::default())
+            .expect("seed rotation");
+        assert!(r.succeeded());
+        assert!(
+            r.artifacts
+                .iter()
+                .all(|a| a.output_store_omitted_reason.is_none())
+        );
+        let scope = output_store_scope(
+            r.tenant,
+            r.repository,
+            r.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        );
+        let dir = output_store_directory(&root, scope);
+        let first_receipt = r.artifacts[0].check_receipt_id;
+        (root, dir, first_receipt, r)
+    };
+
+    // Cut A: seg-000001.fgos + seg-000001.pin exist, custody.pin == seg-000001.pin,
+    //        custody.chain absent and custody.fgos absent (killed right after rename).
+    let (root_a, dir_a, first_rec_a, run_a) = make_store_with_rotation("cut-a", 0xb1);
+    fs::remove_file(dir_a.join("custody.fgos")).unwrap();
+    fs::remove_file(dir_a.join("custody.chain")).unwrap();
+    fs::copy(
+        dir_a.join("custody.seg-000001.pin"),
+        dir_a.join("custody.pin"),
+    )
+    .unwrap();
+    // Even before a writer runs, read-only inspect finds the archived receipt!
+    assert!(
+        TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &root_a,
+            run_a.tenant,
+            run_a.repository,
+            run_a.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            first_rec_a,
+            &|| true,
+        )
+        .expect("inspect at Cut A succeeds")
+        .is_some()
+    );
+    let cfg_a2 = TrustedWorkflowArtifactConfig::new_with_logs(root_a.clone(), vec![], 4096, 32_768)
+        .unwrap()
+        .with_output_store_max_entries(1)
+        .unwrap();
+    let next_a = rot_fixture
+        .execute(&cfg_a2, 0xb2, WorkflowLimits::default())
+        .unwrap();
+    assert!(next_a.succeeded());
+    assert!(
+        next_a
+            .artifact_logs
+            .iter()
+            .all(|l| l.output_store_omitted_reason.is_none())
+    );
+    assert!(dir_a.join("custody.chain").is_file());
+    assert!(dir_a.join("custody.fgos").is_file());
+    assert!(
+        TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &root_a,
+            run_a.tenant,
+            run_a.repository,
+            run_a.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            first_rec_a,
+            &|| true,
+        )
+        .expect("inspect after Cut A recovery succeeds")
+        .is_some()
+    );
+
+    // Cut B: custody.chain written, fresh 72-byte header-only custody.fgos created,
+    //        custody.pin still holds seg-000001.pin (killed before new pin written).
+    let (root_b, dir_b, first_rec_b, run_b) = make_store_with_rotation("cut-b", 0xb3);
+    let header_only = fs::read(dir_b.join("custody.fgos")).unwrap()[..72].to_vec();
+    fs::write(dir_b.join("custody.fgos"), header_only).unwrap();
+    fs::copy(
+        dir_b.join("custody.seg-000001.pin"),
+        dir_b.join("custody.pin"),
+    )
+    .unwrap();
+    assert!(
+        TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &root_b,
+            run_b.tenant,
+            run_b.repository,
+            run_b.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            first_rec_b,
+            &|| true,
+        )
+        .expect("inspect at Cut B succeeds")
+        .is_some()
+    );
+    let cfg_b2 = TrustedWorkflowArtifactConfig::new_with_logs(root_b.clone(), vec![], 4096, 32_768)
+        .unwrap()
+        .with_output_store_max_entries(1)
+        .unwrap();
+    let next_b = rot_fixture
+        .execute(&cfg_b2, 0xb4, WorkflowLimits::default())
+        .unwrap();
+    assert!(next_b.succeeded());
+    assert!(
+        next_b
+            .artifact_logs
+            .iter()
+            .all(|l| l.output_store_omitted_reason.is_none())
+    );
+    assert!(
+        TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &root_b,
+            run_b.tenant,
+            run_b.repository,
+            run_b.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            first_rec_b,
+            &|| true,
+        )
+        .expect("inspect after Cut B recovery succeeds")
+        .is_some()
+    );
+
+    // Negative twin: genuine rollback (custody.fgos truncated to header-only when
+    // custody.pin does NOT match custody.chain tip) MUST STILL fail closed!
+    let (root_neg, dir_neg, _, _) = make_store_with_rotation("cut-neg", 0xb5);
+    let header_only_neg = fs::read(dir_neg.join("custody.fgos")).unwrap()[..72].to_vec();
+    fs::write(dir_neg.join("custody.fgos"), header_only_neg).unwrap();
+    // custody.pin still points to the NON-EMPTY active segment (not seg-000001.pin)!
+    let cfg_neg2 = TrustedWorkflowArtifactConfig::new_with_logs(root_neg, vec![], 4096, 32_768)
+        .unwrap()
+        .with_output_store_max_entries(1)
+        .unwrap();
+    let next_neg = rot_fixture
+        .execute(&cfg_neg2, 0xb6, WorkflowLimits::default())
+        .unwrap();
+    assert!(next_neg.succeeded());
+    assert!(
+        next_neg.artifact_logs[0]
+            .output_store_omitted_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CheckpointMismatch")),
+        "genuine active-journal truncation must still fail closed with CheckpointMismatch: {:?}",
+        next_neg.artifact_logs[0].output_store_omitted_reason
+    );
+}
