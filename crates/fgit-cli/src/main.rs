@@ -1213,7 +1213,19 @@ fn cmd_release(arguments: &[String]) -> ExitCode {
             }
         };
     }
-    if arguments.get(1).is_some_and(|sub| sub == "rc-manifest") {
+    if arguments.get(1).is_some_and(|sub| {
+        matches!(
+            sub.as_str(),
+            "rc-manifest"
+                | "sbom"
+                | "provenance"
+                | "notes"
+                | "prepare-sign"
+                | "offline-sign"
+                | "assemble-signed"
+                | "publish-bundle"
+        )
+    }) {
         return match fgit_cli::release_rc_commands::run_release(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

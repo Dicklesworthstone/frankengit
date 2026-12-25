@@ -103,12 +103,28 @@ pub(crate) fn safe_command_label(raw: &str) -> String {
     out
 }
 
+pub(crate) fn render_version_line(prog: &str) -> String {
+    let channel_label = match option_env!("FG_RELEASE_CHANNEL") {
+        Some("release") => "release",
+        Some("rehearsal") => "rehearsal - NOT A RELEASE",
+        _ => "dev - NOT A RELEASE",
+    };
+    format!(
+        "{prog} {} ({channel_label}; LicenseRef-MIT-OpenAI-Anthropic-Rider)\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 pub(crate) fn dispatch(commands: &[CommandSpec], arguments: &[String]) -> ExitCode {
     let prog = fgit_cli::program_name::program_name();
     let Some(first) = arguments.first().map(String::as_str) else {
         print!("{}", render_short_help_for(prog));
         return ExitCode::SUCCESS;
     };
+    if matches!(first, "--version" | "-V") && arguments.len() == 1 {
+        print!("{}", render_version_line(prog));
+        return ExitCode::SUCCESS;
+    }
     if matches!(first, "--help" | "-h") && arguments.len() == 1 {
         print!("{}", render_full_help_for(commands, prog));
         return ExitCode::SUCCESS;

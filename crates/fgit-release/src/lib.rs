@@ -44,7 +44,10 @@ use fgit_types::label::{SchemaFamily, SchemaId};
 use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 
 mod attempt_runner;
+pub mod notes;
+pub mod publication;
 mod release_key;
+pub mod sbom;
 mod source_snapshot;
 
 pub use attempt_runner::{
@@ -52,7 +55,21 @@ pub use attempt_runner::{
     TargetAsset, TargetMatrix, TargetRecord, TargetSpec, TargetStep, TargetStepResult,
     UnavailableTargetStep,
 };
+pub use notes::{
+    GeneratedReleaseNotes, KnownLimitBug, generate_release_notes, parse_notes_recorded_bug_ids,
+    parse_open_p0_p1_bugs_from_jsonl, verify_notes_fresh,
+};
+pub use publication::{
+    DEFAULT_MANIFEST_FILENAME, DirectoryPublicationStore, GateReceipt, PreparedSigningBody,
+    PublicationStore, PublishInputs, PublishReport, REHEARSAL_ASSET_MARKER, ReleaseChannel,
+    SigningKeyRole, assemble_signed_manifest, decode_detached_signature, encode_detached_signature,
+    publish_verified_release, sign_prepared_body_offline, validate_channel_contract,
+};
 pub use release_key::{FileReleaseKeyProvider, ReleaseKeyProvider, ReleaseKeyRefusal};
+pub use sbom::{
+    LockedPackage, RELEASE_LICENSE_SPDX, generate_cyclonedx_sbom_json, generate_provenance_json,
+    parse_cargo_lock,
+};
 pub use source_snapshot::{CommitDerivedSnapshot, GitObjectTreeAssembler, SourceSnapshotRefusal};
 
 /// Stable repository-owned entrypoint name used by the dormant release lane.
@@ -190,6 +207,38 @@ pub enum ReleaseRefusal {
         /// Revision evaluated by `CompatibilityLedger`.
         ledger_revision: String,
     },
+    /// Locked dependency input for SBOM generation was missing or malformed.
+    SbomInputInvalid {
+        /// Exact structural reason.
+        reason: &'static str,
+    },
+    /// Issue-tracker or notes-metadata input for release notes was malformed.
+    ReleaseNotesInputInvalid {
+        /// Exact structural reason.
+        reason: &'static str,
+    },
+    /// At least one open P0 or P1 bug appeared after release notes were generated.
+    ReleaseNotesStale {
+        /// Newly opened P0/P1 bug IDs not present in the generated notes.
+        newly_opened: Vec<String>,
+    },
+    /// Build channel, key role, or asset naming violated channel separation.
+    ChannelPolicyViolation {
+        /// Actionable explanation of the channel violation.
+        detail: String,
+    },
+    /// Single-node gate receipt was absent, red, incomplete, or mismatched.
+    GateReceiptInvalid {
+        /// Actionable explanation of why the gate receipt did not clear.
+        reason: String,
+    },
+    /// Publication store I/O failed before or during reconciliation.
+    PublicationTransportFailed {
+        /// Operation name.
+        operation: &'static str,
+        /// Underlying failure detail.
+        detail: String,
+    },
 }
 
 impl fmt::Display for ReleaseRefusal {
@@ -266,6 +315,27 @@ impl fmt::Display for ReleaseRefusal {
                 "compatibility ledger revision {ledger_revision} does not match manifest \
                  source commit {manifest_commit}"
             ),
+            Self::SbomInputInvalid { reason } => {
+                write!(f, "SBOM dependency input is invalid: {reason}")
+            }
+            Self::ReleaseNotesInputInvalid { reason } => {
+                write!(f, "release notes input is invalid: {reason}")
+            }
+            Self::ReleaseNotesStale { newly_opened } => write!(
+                f,
+                "release notes are stale: {} open P0/P1 bug(s) appeared after notes were generated ({}); regenerate release notes before publishing",
+                newly_opened.len(),
+                newly_opened.join(", ")
+            ),
+            Self::ChannelPolicyViolation { detail } => {
+                write!(f, "release channel policy violation: {detail}")
+            }
+            Self::GateReceiptInvalid { reason } => {
+                write!(f, "release gate receipt refused: {reason}")
+            }
+            Self::PublicationTransportFailed { operation, detail } => {
+                write!(f, "publication transport {operation} failed: {detail}")
+            }
         }
     }
 }

@@ -25,6 +25,8 @@ use fgit_types::{GitHashAlgorithm, GitOid};
 
 use crate::bounded_file::{read_regular_bytes, read_regular_bytes_if_present};
 
+mod publish_pipeline;
+
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PUBKEY_FILE_BYTES: usize = 256;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -270,16 +272,20 @@ pub fn verify_binary_against_signed_manifest(
 /// Returns an actionable usage or verification error.
 pub fn run_release(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
-        println!("{USAGE}");
+        println!("{USAGE}\n{}", publish_pipeline::PUBLISH_USAGE);
         return Ok(0);
     }
-    if args[0] != "rc-manifest" {
-        return Err(USAGE.to_owned());
-    }
-    match args.get(1).map(String::as_str) {
-        Some("sign") => run_sign(&args[2..]),
-        Some("verify") => run_verify(&args[2..]),
-        _ => Err(USAGE.to_owned()),
+    match args[0].as_str() {
+        "rc-manifest" => match args.get(1).map(String::as_str) {
+            Some("sign") => run_sign(&args[2..]),
+            Some("verify") => run_verify(&args[2..]),
+            _ => Err(USAGE.to_owned()),
+        },
+        sub @ ("sbom" | "provenance" | "notes" | "prepare-sign" | "offline-sign"
+        | "assemble-signed" | "publish-bundle") => {
+            publish_pipeline::run_subcommand(sub, &args[1..])
+        }
+        _ => Err(format!("{USAGE}\n{}", publish_pipeline::PUBLISH_USAGE)),
     }
 }
 

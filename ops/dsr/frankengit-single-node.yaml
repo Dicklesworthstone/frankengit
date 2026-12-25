@@ -1,0 +1,61 @@
+# Doodlestein Self-Releaser (DSR) entry for the FrankenGit single-node profile
+# (`frankengit-release-publish-and-install-4x9ar`).
+#
+# Standing Policy (AGENTS.md): DSR ONLY — NEVER GitHub Actions.
+# Every command below is repository-owned and runs locally or through DSR.
+# Licensing: LicenseRef-MIT-OpenAI-Anthropic-Rider (not OSI-approved open source).
+tool_name: frankengit-single-node
+repo: Dicklesworthstone/frankengit
+language: rust
+main_package: fgit-cli
+binary_name: fg
+release_profile: single-node
+license: LicenseRef-MIT-OpenAI-Anthropic-Rider
+workflow: .github/workflows/docs-integrity.yml
+
+# Local act/DSR dispatch mapping (DSR only; never GitHub-hosted Actions).
+act_job_map:
+  linux/amd64: docs-integrity
+
+# Owner ruling (2026-12-21, frankengit-fg035-dsr-release-crz):
+# First release ships Linux x86-64 only. Every other target is "not yet available"
+# with no date (see docs/RELEASE_TARGETS.md).
+targets:
+  - name: linux/amd64
+    rust_target: x86_64-unknown-linux-gnu
+
+# Split offline signing boundary: automation prepares exact canonical bytes to
+# sign; the repository owner signs offline on their own machine with the
+# production key (never created or handled by automation).
+signing:
+  mode: split_offline
+  prepare_command: fg release prepare-sign
+  offline_sign_command: fg release offline-sign
+  assemble_command: fg release assemble-signed
+  publish_command: fg release publish-bundle
+
+# Repository-owned verification gates required before release publication.
+checks:
+  - ./scripts/license_gate.sh
+  - ./scripts/verify.sh docs
+  - ./scripts/verify.sh constitution
+  - ./scripts/verify.sh fast
+  - ./scripts/verify.sh release-single-node
+
+include_files:
+  - README.md
+  - LICENSE
+  - SECURITY.md
+  - docs/INSTALL_SINGLE_NODE.md
+  - docs/RELEASE_TARGETS.md
+  - docs/SINGLE_NODE_RELEASE_PROFILE.md
+  - docs/SECURITY_OVERVIEW_SINGLE_NODE.md
+  - ops/packaging/single-node/install.sh
+  - ops/packaging/single-node/frankengit-http.service
+  - ops/packaging/single-node/frankengit-http-stop.sh
+  - ops/packaging/single-node/frankengit-backup.service
+  - ops/packaging/single-node/frankengit-backup.timer
+  - ops/packaging/single-node/frankengit-backup.sh
+  - ops/packaging/single-node/installation.conf.example
+  - ops/packaging/single-node/frankengit.env.example
+  - ops/packaging/single-node/repositories.table.example

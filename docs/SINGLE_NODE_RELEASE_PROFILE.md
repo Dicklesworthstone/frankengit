@@ -13,6 +13,21 @@ Any release produced under the `single-node` profile is a **pre-1.0 profile rele
 
 FrankenGit is distributed under `LicenseRef-MIT-OpenAI-Anthropic-Rider` (see [`docs/LICENSING_DECISION.md`](LICENSING_DECISION.md)). Because that rider withholds rights from named parties, it is **not** OSI-approved open source.
 
+### First-Release Target Availability (2026-12-21 Owner Ruling)
+
+Per the 2026-12-21 owner ruling recorded on `frankengit-fg035-dsr-release-crz`, the first single-node release ships **Linux `x86_64-unknown-linux-gnu` only**. Every other target is listed as `"not yet available"` with no promised date (full asset, signing, and verification details live in [`docs/RELEASE_TARGETS.md`](RELEASE_TARGETS.md)):
+
+| Target Triple | Status |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Shipped (first single-node release) |
+| `aarch64-unknown-linux-gnu` | not yet available |
+| `x86_64-unknown-linux-musl` | not yet available |
+| `aarch64-unknown-linux-musl` | not yet available |
+| `aarch64-apple-darwin` | not yet available |
+| `x86_64-apple-darwin` | not yet available |
+| `x86_64-pc-windows-msvc` | not yet available |
+| `aarch64-pc-windows-msvc` | not yet available |
+
 ## 2. What the Single-Node Profile Claims
 
 When `./scripts/verify.sh release-single-node` exits `0` at a clean, named commit SHA:
@@ -55,7 +70,7 @@ The 2026-12-21 owner ruling on `frankengit-release-gate-unsupported-cells-olg41`
 
 `account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `pack`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `smokes`, `tier-a`, `transport`, `treefs`, `wire`, `workflow`.
 
-The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 191 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 192 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
 The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 
