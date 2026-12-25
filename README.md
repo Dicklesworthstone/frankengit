@@ -45,7 +45,7 @@ frankengit setup claim "$HERE/config" --idempotency-key first --token "$(value s
 frankengit serve-http 127.0.0.1:8476 --trusted-local --repositories-file "$HERE/config/repositories.table" \
   --continuous --stop-file "$HERE/stop" \
   --allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source > server.log 2>&1 &
-sleep 1
+for second in 1 2 3 4 5 6 7 8 9; do grep -q listening server.log && break; sleep 1; done
 ```
 
 **2. Use it with ordinary Git.** Your access token goes into a private file, not onto the command line.
