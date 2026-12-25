@@ -83,10 +83,10 @@ fi
 fge_phase action
 if [[ -n "$SCHEMA_GEN_BIN" && -x "$SCHEMA_GEN_BIN" ]]; then
   fge_run_timeout 60 schema-ts-drift-gate \
-    "$SCHEMA_GEN_BIN" check --workspace-root "$REPO_ROOT" || true
+    "$SCHEMA_GEN_BIN" check "$REPO_ROOT/crates/fgit-schema/generated" --workspace-root "$REPO_ROOT" || true
 else
   fge_run_timeout "${TAPJ_SCHEMA_BUILD_TIMEOUT:-600}" schema-ts-drift-gate \
-    cargo run --offline --locked -p fgit-schema --bin fgit-schema-gen -- check --workspace-root "$REPO_ROOT" || true
+    cargo run --offline --locked -p fgit-schema --bin fgit-schema-gen -- check "$REPO_ROOT/crates/fgit-schema/generated" --workspace-root "$REPO_ROOT" || true
 fi
 fge_assert_exit TAPJ-SCHEMA-001 0 "$FGE_LAST_EXIT" \
   "fgit-schema-gen check confirms web/sdk/generated is byte-identical to canonical descriptors"
