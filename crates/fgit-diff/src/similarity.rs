@@ -127,9 +127,10 @@ pub struct ChunkFingerprint {
 impl ChunkFingerprint {
     /// Builds a deterministic multiset of 64-byte line-bounded chunks.
     ///
-    /// Text and binary files use the exact same deterministic chunking rule:
-    /// accumulate bytes until `b'\n'` (inclusive) or 64 bytes, hash each chunk
-    /// to a 64-bit key, and sum byte weights per hash.
+    /// Matches Git's `diffcore-delta.c` chunking split: text blobs accumulate
+    /// bytes until `b'\n'` (inclusive) or 64 bytes; binary blobs (containing a
+    /// NUL byte in the first 8,000 bytes) use fixed 64-byte blocks so an
+    /// incidental `0x0A` edit never shifts subsequent blocks out of alignment.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
@@ -138,18 +139,24 @@ impl ChunkFingerprint {
                 chunks: Vec::new(),
             };
         }
+        let is_binary = bytes[..bytes.len().min(8_000)].contains(&0);
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
         let mut pos = 0usize;
         while pos < bytes.len() {
             let max_end = (pos + SIMILARITY_CHUNK_MAX_BYTES).min(bytes.len());
-            let mut end = pos;
-            while end < max_end {
-                let b = bytes[end];
-                end += 1;
-                if b == b'\n' {
-                    break;
+            let end = if is_binary {
+                max_end
+            } else {
+                let mut cursor = pos;
+                while cursor < max_end {
+                    let b = bytes[cursor];
+                    cursor += 1;
+                    if b == b'\n' {
+                        break;
+                    }
                 }
-            }
+                cursor
+            };
             let chunk = &bytes[pos..end];
             let hash = hash_similarity_chunk(chunk);
             let weight = chunk.len() as u64;
@@ -967,7 +974,9 @@ mod tests {
             let mut used_a = BTreeSet::new();
             let mut bf_matches = Vec::new();
             for (dp, ap, sc) in bf_sorted {
-                if used_d.insert(dp.clone()) && used_a.insert(ap.clone()) {
+                if !used_d.contains(&dp) && !used_a.contains(&ap) {
+                    used_d.insert(dp.clone());
+                    used_a.insert(ap.clone());
                     bf_matches.push((dp, ap, sc));
                 }
             }
