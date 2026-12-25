@@ -102,9 +102,20 @@ pub fn encode_pull_show_page_for_archive(
     number: fgit_forge::PullRequestNumber,
     expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
     result: &fgit_admission::merge::native::pull_request::PullRequestPage,
+    merge_review_policy: Option<
+        &fgit_admission::merge::native::protection::DerivedBranchReviewRequirement,
+    >,
     maximum: usize,
 ) -> Result<(bool, String), ApiError> {
-    output::show(node, number, expected_head, None, result, None, maximum)
+    output::show(
+        node,
+        number,
+        expected_head,
+        None,
+        result,
+        merge_review_policy,
+        maximum,
+    )
 }
 
 pub fn encode_pull_reviews_page_for_archive(

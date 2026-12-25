@@ -820,11 +820,43 @@ pub async fn export_pulls_part_in(
                     part: ExportPartKind::Pulls,
                     detail: err.to_string(),
                 })?;
+            let merge_review_policy = if let Some(data) = show_res
+                .pull_requests
+                .first()
+                .filter(|pr| pr.number == num)
+                .and_then(|pr| pr.data.as_ref())
+            {
+                let derived = node
+                    .read_branch_review_policy_at_in(
+                        request,
+                        show_res.source_head,
+                        &data.target_ref,
+                    )
+                    .await
+                    .map_err(|err| {
+                        if err.is_snapshot_unavailable() {
+                            AccountExportRefusal::SnapshotMoved {
+                                repository_id: repo_id,
+                                part: ExportPartKind::Pulls,
+                            }
+                        } else {
+                            AccountExportRefusal::Source {
+                                repository_id: repo_id,
+                                part: ExportPartKind::Pulls,
+                                detail: err.to_string(),
+                            }
+                        }
+                    })?;
+                Some(derived)
+            } else {
+                None
+            };
             let (found, raw_show) = archive_encoders::encode_pull_show_page_for_archive(
                 node,
                 num,
                 Some(head),
                 &show_res,
+                merge_review_policy.as_ref(),
                 bounds.max_page_bytes,
             )
             .map_err(|err| map_page_encode_error(repo_id, ExportPartKind::Pulls, bounds, err))?;
