@@ -103,6 +103,21 @@ When restoring a storage copy for rollback:
 4. Start the older `fg` binary and verify with `fg doctor`, `fg fsck`, and a
    test `git clone`.
 
+### Never let two different `fg` versions write to one store
+
+Stop the running server before a different `fg` version starts on the same
+store, and do not run commands of one version that write (`fg branch`,
+`fg issue`, `fg token`, imports) beside a server of another.
+
+Since `frankengit-fmpze`, one process at a time writes to the authority
+database: each write transaction holds an exclusive lock on
+`authority.fsqlite-write-gate.lock`. Processes of versions that have this lock
+wait for each other, and `authority.fsqlite-write-queue.lock` makes them take
+turns. A version without the lock ignores it, and two processes that write at
+the same moment can then damage the database: `fsqlite 0.4.13` and older store
+one row in two places, and the store can refuse every later read. Commands that
+only read are not affected.
+
 ### Authority engine upgrade (`fsqlite 0.4.10` to `0.4.13`, `frankengit-checkpoint-log-sync-iq68j`)
 
 Upgrading from a build carrying `fsqlite 0.4.10` to `fsqlite 0.4.13` (which

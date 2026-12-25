@@ -111,6 +111,8 @@ fn native_wal_checkpoint_and_fec_files_belong_to_the_closed_authority_image() {
             "authority.fsqlite-wal-cert-head",
             "authority.fsqlite-wal-fec",
             "authority.fsqlite-wal-fec.lock",
+            "authority.fsqlite-write-gate.lock",
+            "authority.fsqlite-write-queue.lock",
             "authority.fsqlite.fsqlite-migration-state",
         ]
         .map(std::ffi::OsString::from);

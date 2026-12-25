@@ -49,6 +49,7 @@ use fgit_authority::{
 };
 use fsqlite::{AsyncConnection, FrankenError, Row, SqliteValue};
 use fsqlite_types::cx::{Cx, cap};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -70,11 +71,12 @@ use crate::retry::{
     decide_after_failure,
 };
 use crate::schema::{SCHEMA_VERSION, ddl_statements, operation_statement};
-use crate::shm_guard::{ShmOpenGuard, read_only_has_stale_shm};
+use crate::shm_guard::{ShmOpenGuard, is_guarded_file_path, read_only_has_stale_shm};
 use crate::token::{TokenMintError, mint_token, next_issuance_after};
 
 #[path = "operation.rs"]
 mod operation;
+use crate::write_gate::WriteGate;
 use operation::{OperationGate, OperationLease};
 
 #[path = "immutable_batch.rs"]
@@ -263,6 +265,9 @@ impl EngineError {
 pub struct FsqliteAuthorityStore {
     connection: AsyncConnection,
     operations: OperationGate,
+    /// What [`Self::fresh_connection`] opens. `None` for a handle that cannot
+    /// write and for a database that no second connection can reach.
+    path: Option<String>,
     instance: StoreInstanceId,
     limits: AuthorityLimits,
     /// Write-once bodies already read or accepted; see [`BodyCache`].
@@ -272,8 +277,9 @@ pub struct FsqliteAuthorityStore {
     contention_retry: Arc<SharedAdaptiveRetryController>,
     /// Set permanently when a `COMMIT` encounters an I/O/sync failure so the
     /// connection cannot be reused before reopening and reconciling from disk
-    /// (`frankengit-push-ack-before-durable-9kt0k`).
-    commit_sync_tainted: AtomicBool,
+    /// (`frankengit-push-ack-before-durable-9kt0k`). Shared with a connection from
+    /// [`Self::fresh_connection`]: both write the same log.
+    commit_sync_tainted: Arc<AtomicBool>,
     /// Set before an explicitly opted-out pre-head staging transaction switches
     /// `PRAGMA synchronous = NORMAL` and cleared only after `PRAGMA synchronous = FULL`
     /// has been restored, so even a dropped or cancelled staging future cannot
@@ -364,12 +370,13 @@ impl FsqliteAuthorityStore {
 
                 let mut store = Self {
                     connection,
-                    operations: OperationGate::new(),
+                    operations: OperationGate::new(WriteGate::beside(&path)),
+                    path: is_guarded_file_path(&path).then(|| path.clone()),
                     instance,
                     limits,
                     bodies: BodyCache::new(),
                     contention_retry: Arc::clone(&contention_retry),
-                    commit_sync_tainted: AtomicBool::new(false),
+                    commit_sync_tainted: Arc::new(AtomicBool::new(false)),
                     synchronous_restore_pending: AtomicBool::new(false),
                     shm_guard: ShmOpenGuard::noop(),
                 };
@@ -465,12 +472,14 @@ impl FsqliteAuthorityStore {
 
             let mut store = Self {
                 connection,
-                operations: OperationGate::new(),
+                // A handle that cannot write needs no writers' lock.
+                operations: OperationGate::new(WriteGate::none()),
+                path: None,
                 instance,
                 limits,
                 bodies: BodyCache::new(),
                 contention_retry,
-                commit_sync_tainted: AtomicBool::new(false),
+                commit_sync_tainted: Arc::new(AtomicBool::new(false)),
                 synchronous_restore_pending: AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
@@ -584,6 +593,18 @@ impl FsqliteAuthorityStore {
         let _ = commit_sync_mode(AuthorityTransactionKind::EstablishSchemaAndIdentity);
         self.execute(cx, "durability.synchronous_full", &[]).await?;
 
+        // The first opener writes the schema and the identity row, so it takes
+        // the writers' lock. In an established store the statements below
+        // change nothing, and opening it never waits for a writer.
+        let established = self
+            .query(cx, "identity.read", &[])
+            .await
+            .is_ok_and(|rows| !rows.is_empty());
+        let mut lease = self.operations.acquire(cx).await?;
+        if !established {
+            lease.exclude_other_writers(cx).await?;
+        }
+
         for statement in ddl_statements() {
             self.connection
                 .execute(cx, statement.sql)
@@ -613,6 +634,41 @@ impl FsqliteAuthorityStore {
         )
         .await?;
         Ok(proposed)
+    }
+
+    /// Another connection to the same database, for an operation that this one
+    /// cannot finish (`frankengit-zr5py`).
+    ///
+    /// After the log has restarted, `fsqlite 0.4.13` can compute the commit
+    /// clock of a connection too low. The engine then refuses each of its
+    /// writes to a page that a commit above that clock has changed, until some
+    /// other connection commits. A new connection starts with the right clock,
+    /// and its commit corrects the old one.
+    ///
+    /// A failed disk sync on either connection stops both.
+    ///
+    /// `fsqlite 0.6.0` computes the clock correctly (`bd-r0n0h` upstream);
+    /// remove this with that upgrade (`frankengit-eg5mu`).
+    ///
+    /// The result has a boxed type of its own: without it, proving that the
+    /// retrying operations are `Send` exceeds the compiler's recursion limit.
+    fn fresh_connection<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> Pin<Box<dyn Future<Output = Option<Self>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut fresh = Self::open_with_retry_controller(
+                cx,
+                self.path.clone()?,
+                self.instance,
+                self.limits,
+                Arc::clone(&self.contention_retry),
+            )
+            .await
+            .ok()?;
+            fresh.commit_sync_tainted = Arc::clone(&self.commit_sync_tainted);
+            Some(fresh)
+        })
     }
 
     /// Close the connection, awaiting quiescence.
@@ -791,7 +847,7 @@ impl FsqliteAuthorityStore {
     /// the covering `SyncedFull` commit) instead of toggling per write.
     ///
     /// Recovery of a dropped predecessor transaction always restores `FULL`.
-    pub(super) async fn operation_with_sync<Caps>(
+    async fn operation_with_sync<Caps>(
         &self,
         cx: &Cx<Caps>,
         keep_deferred_sync: bool,
@@ -904,6 +960,21 @@ impl FsqliteAuthorityStore {
         }
     }
 
+    /// Begin a transaction that writes, once every other writer has finished.
+    async fn begin_write<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        lease: &mut OperationLease,
+    ) -> Result<(), EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        lease.exclude_other_writers(cx).await?;
+        self.begin(cx, lease).await
+    }
+
+    /// Begin a transaction that only reads. Writers use [`Self::begin_write`].
     async fn begin<Caps>(
         &self,
         cx: &Cx<Caps>,
@@ -938,12 +1009,25 @@ impl FsqliteAuthorityStore {
             self.commit_sync_tainted.store(true, Ordering::Release);
             return Err(EngineError::CommitSyncTainted);
         }
+        lease.commit_sent();
         if let Err(error) = self.connection.commit_transaction(cx).await {
             if is_commit_io_error(&error) {
+                lease.commit_answered();
                 self.commit_sync_tainted.store(true, Ordering::Release);
                 return Err(EngineError::CommitSyncIndeterminate);
             }
-            return Err(EngineError::from(&error));
+            let error = EngineError::from(&error);
+            // A cancelled caller stops waiting while the worker may still be
+            // committing. Every other class is the worker's own answer.
+            if !matches!(
+                error,
+                EngineError::Engine(
+                    TransientClass::Cancelled | TransientClass::OutcomeIndeterminate
+                )
+            ) {
+                lease.commit_answered();
+            }
+            return Err(error);
         }
         lease.finalized();
         Ok(())
@@ -1206,7 +1290,7 @@ impl FsqliteAuthorityStore {
         if deferred {
             self.enter_deferred_commit_sync(cx).await?;
         }
-        if let Err(cause) = self.begin(cx, &mut lease).await {
+        if let Err(cause) = self.begin_write(cx, &mut lease).await {
             if deferred {
                 self.finalize_deferred_commit_sync_err(cx).await;
             }
@@ -1379,7 +1463,7 @@ impl FsqliteAuthorityStore {
     {
         self.admit_body(body)?;
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         match self.create_head(cx, key, generation, body).await {
             Ok(outcome) => {
                 // A failed COMMIT leaves the connection in its transaction
@@ -1520,7 +1604,7 @@ impl FsqliteAuthorityStore {
     {
         self.admit_body(new_body)?;
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         match self
             .exchange_head(cx, key, expected, new_generation, new_body)
             .await
@@ -1698,7 +1782,7 @@ impl FsqliteAuthorityStore {
         }
 
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         match self
             .publish_atomically(cx, key, expected, new_generation, new_body, outcomes)
             .await
@@ -2055,6 +2139,9 @@ fn parent_remaining_ms(cx: &Cx) -> Option<u64> {
 /// the last real error is mapped exactly as a single attempt would be, so an
 /// exhausted contention retry is still `Refused(Throttled)`: no effect, never
 /// an ambiguity.
+///
+/// [`Self::needs_fresh_connection`] tells the driver when repeating the
+/// transaction on the same connection has become pointless.
 struct OperationRetry<'a> {
     cx: &'a Cx,
     controller: &'a SharedAdaptiveRetryController,
@@ -2065,7 +2152,13 @@ struct OperationRetry<'a> {
     attempts_started: u32,
     contended: bool,
     completed: bool,
+    outdated_in_a_row: u32,
 }
+
+/// Refusals for an outdated snapshot in a row after which an operation moves to
+/// a fresh connection. Writers take turns ([`crate::write_gate`]) and every
+/// attempt begins a new transaction, so a real conflict does not repeat itself.
+const OUTDATED_BEFORE_FRESH_CONNECTION: u32 = 3;
 
 impl<'a> OperationRetry<'a> {
     fn new(
@@ -2095,7 +2188,17 @@ impl<'a> OperationRetry<'a> {
             attempts_started: 0,
             contended: false,
             completed: false,
+            outdated_in_a_row: 0,
         }
+    }
+
+    /// Whether the last few attempts all failed on an outdated snapshot. True
+    /// again after as many further ones, in case no connection could be opened.
+    const fn needs_fresh_connection(&self) -> bool {
+        self.outdated_in_a_row != 0
+            && self
+                .outdated_in_a_row
+                .is_multiple_of(OUTDATED_BEFORE_FRESH_CONNECTION)
     }
 
     const fn start_attempt(&mut self) {
@@ -2119,6 +2222,11 @@ impl<'a> OperationRetry<'a> {
         error: EngineError,
     ) -> Result<asupersync::time::Sleep, AuthorityFailure> {
         self.contended |= error.transient_class().is_retryable();
+        self.outdated_in_a_row = if error.transient_class() == TransientClass::BusySnapshot {
+            self.outdated_in_a_row + 1
+        } else {
+            0
+        };
         // SQL work and operation-gate waits consume the parent's time too;
         // subtracting only our planned sleeps could otherwise extend a retry
         // beyond the deadline, under either the fixed or adaptive policy.
@@ -2220,16 +2328,22 @@ async fn wait_for_retry(cx: &Cx, wait: asupersync::time::Sleep) -> Result<(), Au
 }
 
 /// Re-run `$operation` (one whole SQL transaction) under [`OperationRetry`].
+/// `$store` names the connection each attempt runs on: this handle's own, or a
+/// fresh one once [`OperationRetry::needs_fresh_connection`] says so.
 /// A macro rather than a generic driver keeps each trait future a plain state
 /// machine over the operation's own future, so proving it `Send` stays local.
 macro_rules! with_transient_retry {
-    ($store:expr, $cx:expr, $operation:expr) => {{
-        let retry_store = $store;
-        let mut retry =
-            OperationRetry::new(retry_store.instance, $cx, &retry_store.contention_retry);
+    ($own:expr, $cx:expr, $store:ident => $operation:expr) => {{
+        let own: &FsqliteAuthorityStore = $own;
+        let mut fresh: Option<FsqliteAuthorityStore> = None;
+        let mut retry = OperationRetry::new(own.instance, $cx, &own.contention_retry);
         let outcome = loop {
             retry.start_attempt();
-            match $operation.await {
+            let attempt = {
+                let $store = fresh.as_ref().unwrap_or(own);
+                $operation.await
+            };
+            match attempt {
                 Ok(value) => break Ok(value),
                 Err(error) => match retry.after_failure(error) {
                     Ok(wait) => {
@@ -2240,8 +2354,16 @@ macro_rules! with_transient_retry {
                     Err(failure) => break Err(failure),
                 },
             }
+            if fresh.is_none() && retry.needs_fresh_connection() {
+                fresh = own.fresh_connection($cx).await;
+            }
         };
         retry.complete(&outcome);
+        if let Some(mut fresh) = fresh {
+            // The outcome is settled; a failed close only leaves its cleanup
+            // to the next opener.
+            let _ = fresh.close($cx).await;
+        }
         outcome
     }};
 }
@@ -2278,7 +2400,7 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         body: &[u8],
     ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
         Box::pin(async move {
-            with_transient_retry!(self, cx, Self::put_if_absent(self, cx, key, body))
+            with_transient_retry!(self, cx, store => Self::put_if_absent(store, cx, key, body))
         })
     }
 
@@ -2296,12 +2418,12 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             // Retry one complete transaction from a fresh snapshot. An interrupted
             // native batch exposes no individually settled prefix: its COMMIT may
             // have executed, so the caller must reconcile every requested key.
-            with_transient_retry!(self, cx, self.put_batch_once(cx, entries)).map_err(|source| {
-                fgit_authority::ImmutableBatchFailure::Interrupted {
+            with_transient_retry!(self, cx, store => store.put_batch_once(cx, entries)).map_err(
+                |source| fgit_authority::ImmutableBatchFailure::Interrupted {
                     completed: 0,
                     source,
-                }
-            })
+                },
+            )
         })
     }
 
@@ -2316,8 +2438,8 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             with_transient_retry!(
                 self,
                 cx,
-                Self::put_if_absent_staged_for_head_publication(
-                    self,
+                store => Self::put_if_absent_staged_for_head_publication(
+                    store,
                     cx,
                     key,
                     body,
@@ -2344,7 +2466,7 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             } else {
                 AuthorityTransactionKind::StageImmutableBodyBatchForHeadPublication
             };
-            with_transient_retry!(self, cx, self.put_batch_once_with_kind(cx, entries, kind))
+            with_transient_retry!(self, cx, store => store.put_batch_once_with_kind(cx, entries, kind))
                 .map_err(
                     |source| fgit_authority::ImmutableBatchFailure::Interrupted {
                         completed: 0,
@@ -2359,9 +2481,9 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         cx: &Self::Context,
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
-        Box::pin(
-            async move { with_transient_retry!(self, cx, Self::read_immutable(self, cx, key)) },
-        )
+        Box::pin(async move {
+            with_transient_retry!(self, cx, store => Self::read_immutable(store, cx, key))
+        })
     }
 
     fn read_immutable_batch(
@@ -2369,7 +2491,9 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         cx: &Self::Context,
         keys: &[ImmutableKey],
     ) -> impl Future<Output = Result<Vec<ImmutableRead>, AuthorityFailure>> + Send {
-        Box::pin(async move { with_transient_retry!(self, cx, self.read_batch_once(cx, keys)) })
+        Box::pin(async move {
+            with_transient_retry!(self, cx, store => store.read_batch_once(cx, keys))
+        })
     }
 
     fn initialize_head(
@@ -2383,7 +2507,7 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             with_transient_retry!(
                 self,
                 cx,
-                Self::initialize_head(self, cx, key, generation, body)
+                store => Self::initialize_head(store, cx, key, generation, body)
             )
         })
     }
@@ -2393,7 +2517,9 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         cx: &Self::Context,
         key: &HeadKey,
     ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
-        Box::pin(async move { with_transient_retry!(self, cx, Self::read_head(self, cx, key)) })
+        Box::pin(async move {
+            with_transient_retry!(self, cx, store => Self::read_head(store, cx, key))
+        })
     }
 
     fn compare_exchange_head(
@@ -2408,7 +2534,7 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             with_transient_retry!(
                 self,
                 cx,
-                Self::compare_exchange_head(self, cx, key, expected, new_generation, new_body)
+                store => Self::compare_exchange_head(store, cx, key, expected, new_generation, new_body)
             )
         })
     }
@@ -2427,8 +2553,8 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
             with_transient_retry!(
                 self,
                 cx,
-                Self::publish_head_with_outcomes(
-                    self,
+                store => Self::publish_head_with_outcomes(
+                    store,
                     cx,
                     key,
                     expected,
@@ -2447,7 +2573,7 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         receipt: &HeadReadReceipt,
     ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
         Box::pin(async move {
-            with_transient_retry!(self, cx, Self::authenticate_head_receipt(self, cx, receipt))
+            with_transient_retry!(self, cx, store => Self::authenticate_head_receipt(store, cx, receipt))
         })
     }
 }
@@ -2455,6 +2581,10 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
 #[cfg(test)]
 #[path = "retry_integration_tests.rs"]
 mod retry_integration_tests;
+
+#[cfg(test)]
+#[path = "outdated_clock_tests.rs"]
+mod outdated_clock_tests;
 
 #[cfg(test)]
 mod tests {

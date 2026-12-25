@@ -200,7 +200,7 @@ fn production_driver_retries_whole_attempts_and_records_one_actual_cas_observati
             TransientClass::PageBufferCapacityExhausted,
         ];
         let mut attempts = 0_usize;
-        let result = with_transient_retry!(&store, &cx, async {
+        let result = with_transient_retry!(&store, &cx, _own => async {
             attempts += 1;
             if let Some(class) = failures.get(attempts - 1) {
                 Err(EngineError::Engine(*class))
@@ -247,7 +247,7 @@ fn production_contention_regime_shift_selects_fallback_for_the_next_call() {
         warm(&store, &cx, &key).await;
         for _ in 0..24 {
             let mut attempts = 0;
-            with_transient_retry!(&store, &cx, async {
+            with_transient_retry!(&store, &cx, _own => async {
                 attempts += 1;
                 if attempts <= 3 {
                     Err(EngineError::Engine(TransientClass::BusySnapshot))
@@ -307,7 +307,7 @@ fn production_driver_keeps_nonretryable_errors_and_ambiguity_terminal() {
         ] {
             let before = store.contention_retry_snapshot().total_observations;
             let mut attempts = 0;
-            let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &cx, async {
+            let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &cx, _own => async {
                 attempts += 1;
                 Err(EngineError::Engine(class))
             });
@@ -354,7 +354,7 @@ fn cancellation_during_backoff_wakes_without_starting_another_attempt() {
                 Err(AuthorityFailure::Ambiguous(AmbiguityReason::Cancelled))
             );
             let mut attempts = 0;
-            let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &cx, async {
+            let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &cx, _own => async {
                 attempts += 1;
                 Err(EngineError::Engine(TransientClass::WriteConflict))
             });
@@ -434,7 +434,7 @@ fn production_retry_budget_includes_time_spent_inside_the_failed_attempt() {
     node.block_on(async {
         let short = context(&node, Duration::from_millis(10));
         let mut attempts = 0;
-        let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &short, async {
+        let result: Result<(), AuthorityFailure> = with_transient_retry!(&store, &short, _own => async {
             attempts += 1;
             let timer = runtime_timer().expect("runtime timer");
             asupersync::time::sleep(timer.now(), Duration::from_millis(20)).await;

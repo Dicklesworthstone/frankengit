@@ -67,7 +67,7 @@ impl FsqliteAuthorityStore {
             return Err(PortableStoreError::SameStoreInstance);
         }
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         let inspected = async {
             let observed = self.export_portable_snapshot(cx, limits).await?;
             live(cx)?;

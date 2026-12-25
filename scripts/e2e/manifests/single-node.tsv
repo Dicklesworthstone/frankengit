@@ -148,6 +148,7 @@ suites-recovery-repository_deletion_states	frankengit-fg059-incarnations-migrati
 suites-recovery-sheaf_coherence_e2e	frankengit-joc0i	single-node	scripts/e2e/suites/recovery/sheaf_coherence_e2e.sh	linux	optional	mechanism	pass
 suites-recovery-source_backup_preflight	frankengit-root-doctrine-x2mv.4.11	single-node	scripts/e2e/suites/recovery/source_backup_preflight.sh	linux	optional	mechanism	pass
 suites-recovery-stale_wal_index	frankengit-stale-wal-index-owayu	single-node	scripts/e2e/suites/recovery/stale_wal_index.sh	linux	optional	fault	pass
+suites-recovery-two_writing_processes	frankengit-fmpze	single-node	scripts/e2e/suites/recovery/two_writing_processes.sh	linux	optional	mechanism	pass
 suites-release-compat_ledger	frankengit-fg090-compat-ledger-u9y9	g6	scripts/e2e/suites/release/compat_ledger.sh	linux	required	mechanism	pass
 suites-release-dsr_policy_hygiene	frankengit-fg035-dsr-release-crz.1	g6	scripts/e2e/suites/release/dsr_policy_hygiene.sh	any	required	mechanism	pass
 suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	scripts/e2e/suites/release/dsr_release_contract.sh	linux	required	mechanism	pass

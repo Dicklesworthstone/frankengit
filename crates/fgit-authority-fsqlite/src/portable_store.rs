@@ -10,7 +10,8 @@ use super::operation::{OperationGate, OperationLease};
 use super::{EngineError, FsqliteAuthorityStore, sleep_open_retry_backoff};
 use crate::marshal::{blob, read_blob, read_unsigned, unsigned};
 use crate::schema::SCHEMA_VERSION;
-use crate::shm_guard::ShmOpenGuard;
+use crate::shm_guard::{ShmOpenGuard, is_guarded_file_path};
+use crate::write_gate::WriteGate;
 use crate::{
     BundleRefusal, ExportBundle, ExportedBody, ExportedHead, ExportedIssuance, IssuanceSequence,
     MAX_EXPORT_BODIES, MAX_EXPORT_ISSUANCE, mint_token,
@@ -273,14 +274,15 @@ impl FsqliteAuthorityStore {
             };
             let mut candidate = Self {
                 connection,
-                operations: OperationGate::new(),
+                operations: OperationGate::new(WriteGate::beside(&path)),
+                path: is_guarded_file_path(&path).then(|| path.clone()),
                 instance: StoreInstanceId::from_raw(0),
                 limits,
                 bodies: crate::body_cache::BodyCache::new(),
                 contention_retry: std::sync::Arc::new(
                     crate::adaptive_retry::SharedAdaptiveRetryController::new(),
                 ),
-                commit_sync_tainted: std::sync::atomic::AtomicBool::new(false),
+                commit_sync_tainted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 synchronous_restore_pending: std::sync::atomic::AtomicBool::new(false),
                 shm_guard: ShmOpenGuard::noop(),
             };
@@ -526,7 +528,7 @@ impl FsqliteAuthorityStore {
             return Err(PortableStoreError::SameStoreInstance);
         }
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         match self.import_portable_snapshot(cx, bundle).await {
             Ok(receipt) => {
                 // Do not poll cancellation after confirmed COMMIT and erase an

@@ -184,6 +184,7 @@ mod retry;
 mod schema;
 mod shm_guard;
 mod token;
+mod write_gate;
 
 pub use crate::adaptive_retry::{
     AdaptiveRetryConfig, AdaptiveRetryController, AdaptiveRetryEpochLog, AdaptiveRetryRefusal,

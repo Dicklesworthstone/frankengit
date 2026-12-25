@@ -34,6 +34,16 @@
   ],
   "compatible_storage_paths": [
     {
+      "path": "authority.fsqlite-write-gate.lock",
+      "upgrade_class": "compatible",
+      "rationale": "Empty advisory lock file that lets one process at a time write to the authority database (frankengit-fmpze); older releases ignore it, so an older fg must not write beside a newer one."
+    },
+    {
+      "path": "authority.fsqlite-write-queue.lock",
+      "upgrade_class": "compatible",
+      "rationale": "Empty advisory lock file that decides which process writes next (frankengit-fmpze); it only spreads the turns, and older releases ignore it."
+    },
+    {
       "path": "webhooks",
       "upgrade_class": "compatible",
       "rationale": "Local webhook registration, delivery observation, and dead-letter store managed by fg webhook; ignored by older read paths and gated read-only against unknown storage-features.v1."

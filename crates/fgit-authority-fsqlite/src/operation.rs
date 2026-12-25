@@ -3,7 +3,8 @@
 //! The engine worker orders commands, but does not associate a SQL transaction
 //! with its caller. The lease therefore covers reads as well as writes. An
 //! unfinished transaction stays marked across future drop; acquiring a lease
-//! alone never proves that the worker has finalized it.
+//! alone never proves that the worker has finalized it. The lease also carries
+//! the writers' lock of its handle ([`crate::write_gate`]).
 
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
@@ -16,10 +17,14 @@ use asupersync::sync::{LockError, Mutex, OwnedMutexGuard};
 use fsqlite_types::cx::{Cx, cap};
 
 use super::{EngineError, TransientClass};
+use crate::write_gate::WriteGate;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OperationState {
     unfinalized: bool,
+    /// A `COMMIT` went to the worker and its answer has not been seen.
+    commit_unanswered: bool,
+    writers: WriteGate,
 }
 
 #[derive(Debug)]
@@ -28,9 +33,14 @@ pub(super) struct OperationGate {
 }
 
 impl OperationGate {
-    pub(super) fn new() -> Self {
+    /// A gate whose write operations also hold `writers`.
+    pub(super) fn new(writers: WriteGate) -> Self {
         Self {
-            state: Arc::new(Mutex::new(OperationState::default())),
+            state: Arc::new(Mutex::new(OperationState {
+                unfinalized: false,
+                commit_unanswered: false,
+                writers,
+            })),
         }
     }
 
@@ -115,6 +125,30 @@ impl OperationLease {
         self.state.unfinalized
     }
 
+    /// Keep every other writer out, in this process and in others, until this
+    /// operation is finalized. Must come before BEGIN: a transaction that began
+    /// earlier would not see what the previous writer committed.
+    pub(super) async fn exclude_other_writers<Caps>(
+        &mut self,
+        cx: &Cx<Caps>,
+    ) -> Result<(), EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        self.state.writers.acquire(cx).await
+    }
+
+    /// Mark before COMMIT can enter the worker queue, including a dropped await.
+    pub(super) fn commit_sent(&mut self) {
+        self.state.commit_unanswered = true;
+    }
+
+    /// The worker has answered COMMIT, whether it succeeded or not.
+    pub(super) fn commit_answered(&mut self) {
+        self.state.commit_unanswered = false;
+    }
+
     /// Mark before BEGIN can enter the worker queue, including a dropped await.
     pub(super) fn begin_attempted(&mut self) {
         self.state.unfinalized = true;
@@ -123,6 +157,20 @@ impl OperationLease {
     /// Called only after an awaited finalizer or a drained, idle worker state.
     pub(super) fn finalized(&mut self) {
         self.state.unfinalized = false;
+        self.state.commit_unanswered = false;
+        self.state.writers.release();
+    }
+}
+
+impl Drop for OperationLease {
+    /// An operation given up before its COMMIT was sent can only be rolled back
+    /// later, so it must not keep other writers waiting. A COMMIT without an
+    /// answer may still take effect: its lock stays until this handle's next
+    /// operation has recovered, or until the handle is closed.
+    fn drop(&mut self) {
+        if !self.state.commit_unanswered {
+            self.state.writers.release();
+        }
     }
 }
 
@@ -330,6 +378,147 @@ mod tests {
             );
         });
         node.block_on(store.close(&cx)).expect("close");
+    }
+
+    /// Three handles on one database file, as three processes would have them.
+    fn handles(
+        node: &NodeRuntime,
+        label: &str,
+    ) -> (std::path::PathBuf, Cx, [FsqliteAuthorityStore; 3]) {
+        let directory = std::env::temp_dir().join(format!(
+            "fgit-authority-writers-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        let path = directory.join("authority.fsqlite");
+        let cx = context(node);
+        let stores = std::array::from_fn(|_| {
+            node.block_on(FsqliteAuthorityStore::open(
+                &cx,
+                path.to_string_lossy(),
+                StoreInstanceId::from_raw(906),
+                AuthorityLimits::default(),
+            ))
+            .expect("open one of several handles")
+        });
+        (directory, cx, stores)
+    }
+
+    fn finish(
+        node: &NodeRuntime,
+        cx: &Cx,
+        directory: &std::path::Path,
+        stores: [FsqliteAuthorityStore; 3],
+    ) {
+        for mut store in stores {
+            node.block_on(store.close(cx)).expect("close");
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_writer_waits_for_another_handles_commit_and_starts_from_it() {
+        let node = RuntimeProfile::deterministic().build().expect("runtime");
+        let (directory, cx, stores) = handles(&node, "order");
+        let [first, second, reader] = &stores;
+        let shared = key(b"shared");
+        node.block_on(async {
+            let mut lease = first.operation(&cx).await.expect("owner");
+            first
+                .begin_write(&cx, &mut lease)
+                .await
+                .expect("nobody writes");
+            first
+                .put_body(&cx, &shared, b"from the first")
+                .await
+                .expect("stage");
+            {
+                let mut waiting =
+                    std::pin::pin!(second.put_if_absent(&cx, &shared, b"from the second"));
+                for _ in 0..3 {
+                    poll_fn(|task| {
+                        assert!(waiting.as_mut().poll(task).is_pending(), "must wait");
+                        Poll::Ready(())
+                    })
+                    .await;
+                    // Reading never waits for a writer, and does not see it early.
+                    assert_eq!(
+                        reader.read_immutable(&cx, &shared).await,
+                        Ok(ImmutableRead::Absent)
+                    );
+                }
+                first
+                    .commit(
+                        &cx,
+                        &mut lease,
+                        crate::durability::AuthorityTransactionKind::PutImmutableBody,
+                    )
+                    .await
+                    .expect("commit");
+                // The lease is still alive: the commit let the next writer in,
+                // and that writer decides from what was committed.
+                assert_eq!(waiting.await, Ok(PutOutcome::Conflict));
+            }
+            drop(lease);
+            assert_eq!(
+                reader.read_immutable(&cx, &shared).await,
+                Ok(ImmutableRead::Present(b"from the first".to_vec()))
+            );
+        });
+        finish(&node, &cx, &directory, stores);
+    }
+
+    #[test]
+    fn only_a_commit_without_an_answer_keeps_other_writers_out() {
+        let node = RuntimeProfile::deterministic().build().expect("runtime");
+        let (directory, cx, stores) = handles(&node, "given-up");
+        let [first, second, _] = &stores;
+        node.block_on(async {
+            // Given up after BEGIN and an INSERT: it can only be rolled back.
+            let mut lease = first.operation(&cx).await.expect("owner");
+            first.begin_write(&cx, &mut lease).await.expect("begin");
+            first
+                .put_body(&cx, &key(b"given up"), b"never committed")
+                .await
+                .expect("stage");
+            drop(lease);
+            let mut next = second.operation(&cx).await.expect("owner");
+            next.exclude_other_writers(&cx)
+                .await
+                .expect("the lock is free at once");
+            drop(next);
+            // The engine itself keeps the abandoned rows until that handle's
+            // next operation has rolled them back.
+            assert_eq!(
+                first.read_immutable(&cx, &key(b"given up")).await,
+                Ok(ImmutableRead::Absent)
+            );
+            assert_eq!(
+                second.put_if_absent(&cx, &key(b"next"), b"committed").await,
+                Ok(PutOutcome::Created)
+            );
+
+            // Given up while a COMMIT may still take effect.
+            let mut lease = first.operation(&cx).await.expect("owner");
+            first.begin_write(&cx, &mut lease).await.expect("begin");
+            lease.commit_sent();
+            drop(lease);
+            let after = key(b"after");
+            let mut waiting = std::pin::pin!(second.put_if_absent(&cx, &after, b"committed"));
+            poll_fn(|task| {
+                assert!(waiting.as_mut().poll(task).is_pending(), "must wait");
+                Poll::Ready(())
+            })
+            .await;
+            // The next operation of that handle settles it and lets go.
+            assert_eq!(
+                first.read_immutable(&cx, &key(b"next")).await,
+                Ok(ImmutableRead::Present(b"committed".to_vec()))
+            );
+            assert_eq!(waiting.await, Ok(PutOutcome::Created));
+        });
+        finish(&node, &cx, &directory, stores);
     }
 
     #[test]

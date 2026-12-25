@@ -72,7 +72,7 @@ impl FsqliteAuthorityStore {
         if deferred {
             self.enter_deferred_commit_sync(cx).await?;
         }
-        if let Err(cause) = self.begin(cx, &mut lease).await {
+        if let Err(cause) = self.begin_write(cx, &mut lease).await {
             if deferred {
                 self.finalize_deferred_commit_sync_err(cx).await;
             }

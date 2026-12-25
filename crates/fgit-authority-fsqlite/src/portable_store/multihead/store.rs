@@ -316,7 +316,7 @@ impl FsqliteAuthorityStore {
             return Err(PortableStoreError::SameStoreInstance);
         }
         let mut lease = self.operation(cx).await?;
-        self.begin(cx, &mut lease).await?;
+        self.begin_write(cx, &mut lease).await?;
         let prepared = async {
             let mut empty = true;
             for statement in ["body.count", "head.count", "issuance.count"] {

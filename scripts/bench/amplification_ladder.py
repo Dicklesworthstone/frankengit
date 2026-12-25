@@ -120,6 +120,8 @@ AUTHORITY_EXACT_ROOT_FILES = frozenset(
         "authority.fsqlite-lock-reserved",
         "authority.fsqlite-lock-pending",
         "authority.fsqlite-shm-guard.lock",
+        "authority.fsqlite-write-gate.lock",
+        "authority.fsqlite-write-queue.lock",
         "authority.fsqlite.fsqlite-shm",
         "authority.fsqlite-fsqlite-ns-gate",
         "authority.fsqlite-fsqlite-ns-use",

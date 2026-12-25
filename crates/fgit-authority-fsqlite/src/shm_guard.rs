@@ -192,7 +192,7 @@ where
         .map_err(|_| EngineError::Engine(TransientClass::Permanent))
 }
 
-fn is_guarded_file_path(path: &str) -> bool {
+pub(crate) fn is_guarded_file_path(path: &str) -> bool {
     !path.is_empty() && path != ":memory:" && !path.starts_with("file:")
 }
 
