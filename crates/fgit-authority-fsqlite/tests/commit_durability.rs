@@ -332,10 +332,46 @@ fn commit_io_error_classification_and_failure_mapping_are_strictly_ambiguous() {
 #[cfg(target_os = "linux")]
 mod linux_commit_sync_faults {
     use super::*;
+    use std::collections::BTreeMap;
     use std::process::Command;
 
     const CHILD_MODE_ENV: &str = "FGIT_9KT0K_CHILD_MODE";
     const CHILD_DIR_ENV: &str = "FGIT_9KT0K_CHILD_DIR";
+    const PHASE_BEFORE_READ: &str = ".phase-before-read";
+    const PAD_BODY_COUNT: usize = 24;
+
+    fn parse_read_entry(line: &str) -> Option<(String, &'static str)> {
+        let trimmed = line.trim_start();
+        let (pid, rest) = if let Some(after) = trimmed.strip_prefix("[pid ") {
+            let end = after.find(']')?;
+            (
+                after[..end].trim().to_owned(),
+                after[end + 1..].trim_start(),
+            )
+        } else if let Some((head, tail)) = trimmed.split_once(char::is_whitespace)
+            && !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_digit())
+        {
+            (head.to_owned(), tail.trim_start())
+        } else {
+            ("main".to_owned(), trimmed)
+        };
+        // Ignore resumed/signal/exit lines so each syscall entry is counted once
+        // per thread, matching strace `-f -e inject=...:when=N`.
+        if rest.starts_with("pread64(") {
+            Some((pid, "pread64"))
+        } else if rest.starts_with("read(") {
+            Some((pid, "read"))
+        } else {
+            None
+        }
+    }
+
+    fn is_authority_storage_fd_line(line: &str) -> bool {
+        let db_fd_suffix = format!("{}>", companions::DATABASE);
+        let wal_fd_suffix = format!("{}>", companions::WAL);
+        line.contains(&db_fd_suffix) || line.contains(&wal_fd_suffix)
+    }
 
     fn require_strace() {
         let out = Command::new("strace")
@@ -407,6 +443,21 @@ mod linux_commit_sync_faults {
                     .expect("put seed body"),
                 PutOutcome::Created
             );
+            // Seed pad bodies so the worker thread's per-thread `pread64`/`read`
+            // count advances strictly past any open-time reads on other threads
+            // before we inject EIO on `seed/big-body`.
+            for i in 0..PAD_BODY_COUNT {
+                let pad_key =
+                    ImmutableKey::new(format!("seed/pad-{i}").into_bytes()).expect("pad key");
+                let pad_payload = vec![0x33u8.wrapping_add(u8::try_from(i).unwrap_or(0)); 4096];
+                assert_eq!(
+                    store
+                        .put_if_absent(&cx, &pad_key, &pad_payload)
+                        .await
+                        .expect("put pad seed body"),
+                    PutOutcome::Created
+                );
+            }
             // Multi-page body so `read_immutable` on a fresh handle must issue
             // `pread64` against `authority.fsqlite` after `open` completes.
             let big_key = ImmutableKey::new(b"seed/big-body".to_vec()).expect("big key");
@@ -487,12 +538,13 @@ mod linux_commit_sync_faults {
                 });
                 return;
             }
-            Ok("open_only") => {
+            Ok("probe_pre_commit_read") => {
                 let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir"));
                 let db = dir.join(companions::DATABASE);
                 let runtime = RuntimeProfile::deterministic().build().expect("runtime");
                 let cx = Cx::new();
                 cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+                let big_key = ImmutableKey::new(b"seed/big-body".to_vec()).expect("big key");
                 runtime.block_on(async {
                     let store = FsqliteAuthorityStore::open(
                         &cx,
@@ -501,7 +553,20 @@ mod linux_commit_sync_faults {
                         AuthorityLimits::default(),
                     )
                     .await
-                    .expect("open store for read count");
+                    .expect("open store for probe");
+                    for i in 0..PAD_BODY_COUNT {
+                        let pad_key = ImmutableKey::new(format!("seed/pad-{i}").into_bytes())
+                            .expect("pad key");
+                        let got = AsyncAuthorityStore::read_immutable(&store, &cx, &pad_key)
+                            .await
+                            .expect("read pad body in probe");
+                        assert!(matches!(got, ImmutableRead::Present(_)));
+                    }
+                    fs::write(dir.join(PHASE_BEFORE_READ), b"1").expect("write before-read marker");
+                    let got = AsyncAuthorityStore::read_immutable(&store, &cx, &big_key)
+                        .await
+                        .expect("read big body in probe");
+                    assert_eq!(got, ImmutableRead::Present(vec![0x5Au8; 32 * 1024]));
                     assert!(!store.is_commit_sync_tainted());
                     std::process::exit(0);
                 });
@@ -523,7 +588,15 @@ mod linux_commit_sync_faults {
                     )
                     .await
                     .expect("open store for pre-commit fault");
-                    // Inject EIO on pread64 of the main DB file before any COMMIT occurs.
+                    for i in 0..PAD_BODY_COUNT {
+                        let pad_key = ImmutableKey::new(format!("seed/pad-{i}").into_bytes())
+                            .expect("pad key");
+                        let got = AsyncAuthorityStore::read_immutable(&store, &cx, &pad_key)
+                            .await
+                            .expect("read pad body before fault");
+                        assert!(matches!(got, ImmutableRead::Present(_)));
+                    }
+                    // Inject EIO on the target read syscall of `authority.fsqlite` before any COMMIT occurs.
                     let err = AsyncAuthorityStore::read_immutable(&store, &cx, &big_key)
                         .await
                         .expect_err("pre-COMMIT read EIO must fail");
@@ -678,64 +751,107 @@ mod linux_commit_sync_faults {
             reopened.close(&cx).await.expect("close reconciled store");
         });
 
-        // 3. Pre-COMMIT read I/O EIO: measure exact DB pread64/read count during `open_only`,
-        // then inject EIO on the very next read (`open_reads + 1`) during `read_immutable` of
-        // the uncached 32 KiB body: must return `Refused(Unavailable)` (never `Ambiguous`)
-        // without tainting the connection.
+        // 3. Pre-COMMIT read I/O EIO: on Linux, `fsqlite-core 0.4.13` opens file-backed
+        // databases through `IoUringVfs`, which reads data pages via `io_uring_enter`
+        // unless `io_uring_setup` is unavailable (in which case it falls back cleanly
+        // to `UnixFile` `pread64`). Inject `io_uring_setup:error=ENOSYS` in both probe
+        // and fault runs so `read_immutable` deterministically issues `pread64` on
+        // `authority.fsqlite` or `authority.fsqlite-wal` on every Linux kernel. Because
+        // `-P <path>` filters out non-path syscalls like `io_uring_setup`, run without
+        // `-P`: advance the worker thread's per-thread read counter past any `ld.so`
+        // startup reads on other threads via `PAD_BODY_COUNT`, probe the exact
+        // `(pid, syscall, per_pid_count)` of the first `authority.fsqlite>` or
+        // `authority.fsqlite-wal>` read after `PHASE_BEFORE_READ`, assert
+        // `other_pid_max < inject_when`, and assert `(INJECTED)` lands on authority storage.
         let scratch_pre = ScratchDir::new("pre-commit-eio");
         let _ = seed_store_with_head(scratch_pre.path());
         let db_pre = scratch_pre.path().join(companions::DATABASE);
-        let open_trace = scratch_pre.path().join("open.strace");
-        let open_out = spawn_traced_child(
+        let probe_trace = scratch_pre.path().join("probe.strace");
+        let probe_out = spawn_traced_child(
             test_fn,
-            "open_only",
+            "probe_pre_commit_read",
             scratch_pre.path(),
-            &open_trace,
+            &probe_trace,
             &[
-                "-P".to_owned(),
-                db_pre.to_string_lossy().into_owned(),
                 "-e".to_owned(),
-                "trace=pread64,read".to_owned(),
+                "trace=openat,pread64,read,io_uring_setup".to_owned(),
+                "-e".to_owned(),
+                "inject=io_uring_setup:error=ENOSYS".to_owned(),
             ],
         );
         assert!(
-            open_out.status.success(),
-            "open_only trace failed: {}",
-            String::from_utf8_lossy(&open_out.stderr)
+            probe_out.status.success(),
+            "probe_pre_commit_read failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&probe_out.stdout),
+            String::from_utf8_lossy(&probe_out.stderr)
         );
-        let open_reads = fs::read_to_string(&open_trace)
-            .expect("read open trace")
-            .lines()
-            .filter(|line| line.contains("pread64(") || line.contains("read("))
-            .count();
-        assert!(open_reads > 0, "expected >=1 DB read syscall during open");
+        let probe_raw = fs::read_to_string(&probe_trace).expect("read probe trace");
+        let mut per_pid_counts: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+        let mut saw_marker = false;
+        let mut target_read: Option<(String, &'static str, usize)> = None;
+        for line in probe_raw.lines() {
+            if line.contains(PHASE_BEFORE_READ) {
+                saw_marker = true;
+                continue;
+            }
+            if let Some((pid, syscall)) = parse_read_entry(line) {
+                let count = per_pid_counts.entry((pid.clone(), syscall)).or_insert(0);
+                *count += 1;
+                if saw_marker && target_read.is_none() && is_authority_storage_fd_line(line) {
+                    target_read = Some((pid, syscall, *count));
+                }
+            }
+        }
+        assert!(
+            saw_marker,
+            "probe trace never saw {PHASE_BEFORE_READ}; trace={probe_raw}"
+        );
+        let (target_pid, target_syscall, inject_when) = target_read.unwrap_or_else(|| {
+            panic!(
+                "probe trace saw no authority storage read after {PHASE_BEFORE_READ}; trace={probe_raw}"
+            )
+        });
+        let other_pid_max = per_pid_counts
+            .iter()
+            .filter(|((pid, sc), _)| pid != &target_pid && *sc == target_syscall)
+            .map(|(_, &c)| c)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            other_pid_max < inject_when,
+            "another thread reached {target_syscall} count {other_pid_max} >= target when={inject_when} before read_immutable; counts={per_pid_counts:?}"
+        );
 
         let pre_trace = scratch_pre.path().join("pre.strace");
-        let inject_when = open_reads + 1;
         let pre_out = spawn_traced_child(
             test_fn,
             "pre_commit_read_eio",
             scratch_pre.path(),
             &pre_trace,
             &[
-                "-P".to_owned(),
-                db_pre.to_string_lossy().into_owned(),
                 "-e".to_owned(),
-                "trace=pread64,read".to_owned(),
+                format!("trace={target_syscall},io_uring_setup"),
                 "-e".to_owned(),
-                format!("inject=pread64,read:error=EIO:when={inject_when}"),
+                "inject=io_uring_setup:error=ENOSYS".to_owned(),
+                "-e".to_owned(),
+                format!("inject={target_syscall}:error=EIO:when={inject_when}"),
             ],
         );
+        let pre_raw = fs::read_to_string(&pre_trace).expect("read pre strace");
+        let injected_on_storage = pre_raw
+            .lines()
+            .any(|line| line.contains("(INJECTED)") && is_authority_storage_fd_line(line));
         assert!(
-            pre_out.status.success(),
-            "pre_commit_read_eio child failed (inject_when={inject_when}): stdout={} stderr={}",
+            injected_on_storage,
+            "pre-COMMIT EIO injection missed on authority storage {target_syscall} #{inject_when} (target_pid={target_pid}); trace={pre_raw}; child_stdout={}; child_stderr={}",
             String::from_utf8_lossy(&pre_out.stdout),
             String::from_utf8_lossy(&pre_out.stderr)
         );
-        let pre_raw = fs::read_to_string(&pre_trace).expect("read pre strace");
         assert!(
-            pre_raw.contains("(INJECTED)"),
-            "expected injected pre-COMMIT EIO on authority.fsqlite read #{inject_when}; trace={pre_raw}"
+            pre_out.status.success(),
+            "pre_commit_read_eio child failed ({target_syscall} when={inject_when}): stdout={} stderr={}",
+            String::from_utf8_lossy(&pre_out.stdout),
+            String::from_utf8_lossy(&pre_out.stderr)
         );
         // Sanity check the seed body is untouched after pre-COMMIT EIO.
         let body_key = ImmutableKey::new(b"seed/body-1".to_vec()).expect("body key");
