@@ -577,7 +577,6 @@ def run_rust_campaign(campaign_bin: Path | None, repo_root: Path) -> dict[str, A
     else:
         argv = [
             "cargo",
-            "+nightly-2026-08-31",
             "test",
             "--offline",
             "-p",
