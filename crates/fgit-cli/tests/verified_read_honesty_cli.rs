@@ -240,6 +240,34 @@ struct RunningHttp {
     token_file: PathBuf,
 }
 
+fn read_incarnation(storage: &Path, tenant: &str, repo: &str) -> String {
+    let out = run_fg(&["doctor", storage.to_str().unwrap(), tenant, repo]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fg doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("UTF-8 fg doctor output");
+    for token in text.split_whitespace() {
+        if let Some(val) = token.strip_prefix("repository_incarnation=") {
+            return val.trim_end_matches([',', ')', ';']).to_owned();
+        }
+    }
+    panic!("could not parse repository_incarnation from fg doctor output: {text:?}");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = fgit_crypto::sha256_digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 impl RunningHttp {
     fn start(
         storage: &Path,
@@ -251,6 +279,17 @@ impl RunningHttp {
     ) -> Self {
         let token_file = scratch.join(format!("tok-{label}"));
         write_private(&token_file, format!("{token_hex}\n").as_bytes());
+        let incarnation = read_incarnation(storage, tenant, repo);
+        let creds_file = scratch.join(format!("creds-{label}"));
+        let token_sha = sha256_hex(token_hex.as_bytes());
+        write_private(
+            &creds_file,
+            format!(
+                "frankengit-http-credentials-v4 {tenant} {repo} {incarnation}\n\
+                 {token_sha} {PRINCIPAL} read,source-read,source-verified-read none token never\n"
+            )
+            .as_bytes(),
+        );
         let stop_file = scratch.join(format!("stop-{label}"));
         let mut child = Command::new(fg_bin())
             .args([
@@ -260,10 +299,8 @@ impl RunningHttp {
                 repo,
                 "127.0.0.1:0",
                 "--trusted-local",
-                "--token-file",
-                token_file.to_str().unwrap(),
-                "--principal",
-                PRINCIPAL,
+                "--credentials-file",
+                creds_file.to_str().unwrap(),
                 "--allow-source",
                 "--continuous",
                 "--stop-file",
@@ -284,7 +321,13 @@ impl RunningHttp {
             );
             line.clear();
             let n = reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "serve-http exited before listening");
+            if n == 0 {
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
+                }
+                panic!("serve-http exited before listening: stderr={err_buf}");
+            }
             if line.contains("smart_http_listening") {
                 let parsed = fgit_schema::json::parse(line.as_bytes()).unwrap();
                 let fgit_schema::json::Value::Object(map) = parsed else {
